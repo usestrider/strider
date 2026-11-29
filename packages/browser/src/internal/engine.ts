@@ -4897,18 +4897,29 @@ export function engine(render: (root: SnapNode) => string) {
   const validationObservers = new Map<string, () => Array<string>>()
   /**
    * The document's stopped animations, shared by every capture that stopped them: the captures' tokens, the
-   * infinite animations cancelled, and the roots listened to for animations that start. They play again, and the
-   * listeners go, when the last token resumes.
+   * animations finished or cancelled, the infinite ones cancelled, and the roots listened to for animations that
+   * start. The cancelled play again, and the listeners go, when the last token resumes.
    */
   let animationsStopped:
     | {
       readonly tokens: Set<string>
+      readonly handled: Set<Animation>
       readonly cancelled: Set<Animation>
       readonly roots: Map<Document | ShadowRoot, () => void>
     }
     | undefined
-  const stopRootAnimations = (root: Document | ShadowRoot, cancelled: Set<Animation>) => {
+  /** Finishes or cancels the root's animations: whether any was new to the capture. */
+  const stopRootAnimations = (
+    root: Document | ShadowRoot,
+    handled: Set<Animation>,
+    cancelled: Set<Animation>
+  ): boolean => {
+    let found = false
     for (const animation of root.getAnimations()) {
+      if (!handled.has(animation)) {
+        found = true
+        handled.add(animation)
+      }
       try {
         // An animation with no effect or at a playback rate of 0 has no end to reach, and `finish` refuses one
         // at rate 0, which stays as it is
@@ -4925,10 +4936,11 @@ export function engine(render: (root: SnapNode) => string) {
         // An animation the browser won't finish is left as it is
       }
     }
+    return found
   }
   /**
    * Stops the animations of the document and of every open shadow root now in it, listening to roots new to it:
-   * whether there were any.
+   * whether there was a new root or a new animation.
    */
   const stopAllAnimations = (): boolean => {
     const stopped = animationsStopped
@@ -4945,7 +4957,7 @@ export function engine(render: (root: SnapNode) => string) {
           root.removeEventListener("animationstart", listener)
         })
       }
-      stopRootAnimations(root, stopped.cancelled)
+      if (stopRootAnimations(root, stopped.handled, stopped.cancelled)) found = true
       const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT)
       for (let node = walker.nextNode(); node !== null; node = walker.nextNode()) {
         const shadow = (node as Element).shadowRoot
@@ -4992,12 +5004,14 @@ export function engine(render: (root: SnapNode) => string) {
     return count
   }
   const stopAnimations = async (token: string): Promise<Response> => {
-    animationsStopped ??= { tokens: new Set(), cancelled: new Set(), roots: new Map() }
+    animationsStopped ??= { tokens: new Set(), handled: new Set(), cancelled: new Set(), roots: new Map() }
     animationsStopped.tokens.add(token)
     stopAllAnimations()
     // The end events are dispatched as the next frame's animations update, before its animation frame callbacks.
-    // What their handlers added is stopped too, a frame at a time until a walk finds no new shadow root: a root
-    // attached since has no listener yet, and its animations' start events stop at it
+    // What their handlers added is stopped too, a frame at a time until a walk finds no new shadow root and no
+    // animation it hadn't stopped: a root attached since has no listener yet, and its animations' start events stop
+    // at it, and a Web Animation a handler starts dispatches no start event at all. A handler that finishes one only
+    // to start another keeps it walking until the operation's deadline
     do await new Promise((resolve) => requestAnimationFrame(resolve))
     while (stopAllAnimations())
     return { _tag: "Animations", frames: framesToStop() }
