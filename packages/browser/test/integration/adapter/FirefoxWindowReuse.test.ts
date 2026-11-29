@@ -1,13 +1,16 @@
 /**
- * Firefox keeps a closed page's window for its user context's next page, by a blank tab of the adapter's own. These
- * cases read the browser's own tree, over the same connection, to see windows and tabs the model never holds.
+ * Firefox keeps a closed page's window for the next page, in any user context, by a blank tab of the adapter's own in
+ * the default user context. These cases read the browser's own tree, over the same connection, to see windows and
+ * tabs the model never holds.
  */
 import * as NodeServices from "@effect/platform-node/NodeServices"
 import * as NodeSocket from "@effect/platform-node/NodeSocket"
 import { assert, describe, layer } from "@effect/vitest"
 import * as Effect from "effect/Effect"
+import * as Exit from "effect/Exit"
 import * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
+import * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
 import type * as Adapter from "../../../src/internal/adapter.ts"
 import * as BidiAdapter from "../../../src/internal/bidiAdapter.ts"
@@ -54,17 +57,32 @@ const tapped = (transport: Transport.Transport) => {
   return { transport: wrapped, tops }
 }
 
-const open = Effect.gen(function*() {
+/** Connects over `transport`, noting the browser's top-level contexts there before any case's page. */
+const connect = Effect.fnUntraced(function*(
+  transport: Transport.Transport,
+  ownership: "launched" | "attached",
+  exited?: Effect.Effect<unknown, unknown>
+) {
   const facts = makeRecorder()
-  const { transport } = yield* FirefoxLauncher.launch({ executablePath: firefox.executable })
   const tap = tapped(transport)
-  const adapter = yield* BidiAdapter.connect(tap.transport, { sink: facts.sink, ownership: "launched" })
+  const adapter = yield* BidiAdapter.connect(tap.transport, { sink: facts.sink, ownership, exited })
   const context = () => adapter.createUserContext({ proxy: Option.none(), acceptInsecureCerts: false })
   // Firefox's own first tab, there before any case's page
   const initial = new Set(facts.facts.flatMap((fact) => fact._tag === "PageAdded" ? [fact.page] : []))
   const added = () =>
     facts.facts.flatMap((fact) => fact._tag === "PageAdded" && !initial.has(fact.page) ? [fact.page] : [])
-  return { adapter, facts, tops: tap.tops, context, added }
+  const before = new Set((yield* tap.tops).map((top) => top.context))
+  /** The adapter's blank tabs: the default user context's tops that weren't there at connect. */
+  const blanks = Effect.map(
+    tap.tops,
+    (tops) => tops.filter((top) => top.userContext === "default" && !before.has(top.context))
+  )
+  return { adapter, facts, tops: tap.tops, blanks, context, added }
+})
+
+const open = Effect.gen(function*() {
+  const { transport } = yield* FirefoxLauncher.launch({ executablePath: firefox.executable })
+  return yield* connect(transport, "launched")
 })
 
 type World = Effect.Success<typeof open>
@@ -100,74 +118,152 @@ const closed = (world: World, page: Target.NavigableId) =>
     world.facts.when("NavigableRemoved", (fact) => fact.navigable === page)
   )
 
-/** The browser's top-level contexts in a user context, once there are `count` of them, or what there were at 5 s. */
-const settled = Effect.fnUntraced(function*(world: World, userContext: string, count: number) {
+/** What `read` gives once it has `count` entries, or what it gave at 5 s. */
+const settledOn = Effect.fnUntraced(function*<A>(read: Effect.Effect<ReadonlyArray<A>>, count: number) {
   for (let attempt = 0; attempt < 50; attempt++) {
-    const tops = (yield* world.tops).filter((top) => top.userContext === userContext)
-    if (tops.length === count) return tops
+    const found = yield* read
+    if (found.length === count) return found
     yield* Effect.sleep("100 millis")
   }
-  return (yield* world.tops).filter((top) => top.userContext === userContext)
+  return yield* read
 })
+
+/** The browser's top-level contexts in a user context, once there are `count` of them, or what there were at 5 s. */
+const settled = (world: World, userContext: string, count: number) =>
+  settledOn(Effect.map(world.tops, (tops) => tops.filter((top) => top.userContext === userContext)), count)
+
+/** The user context of the newest top-level context outside the default one. */
+const userContextOf = (world: World, known: ReadonlyArray<string> = []) =>
+  Effect.map(
+    world.tops,
+    (tops) => tops.find((top) => top.userContext !== "default" && !known.includes(top.userContext))!.userContext
+  )
+
+const fullRate =
+  "() => new Promise((resolve) => { let frames = 0; const start = performance.now(); const tick = () => { frames++; if (performance.now() - start < 500) requestAnimationFrame(tick); else resolve(document.visibilityState + ' ' + frames) }; requestAnimationFrame(tick) })"
 
 describe("Firefox window reuse", () => {
   layer(Layer.mergeAll(NodeServices.layer, NodeSocket.layerWebSocketConstructor), { excludeTestServices: true })(
     (it) => {
       it.effect(
-        "keeps a closed page's window for its own context's next page, and hides the tab that keeps it",
+        "keeps a closed page's window for another context's next page, and hides the tab that keeps it",
         () =>
           Effect.gen(function*() {
             const world = yield* open
             const a = yield* world.context()
             const b = yield* world.context()
             const first = yield* world.adapter.createPage(a)
-            const [firstTop] = (yield* world.tops).filter((top) => top.userContext !== "default")
+            const inA = yield* userContextOf(world)
+            const [firstTop] = yield* settled(world, inA, 1)
             yield* closed(world, first)
-            // The window stays, with one tab the model never saw
-            const kept = yield* settled(world, firstTop!.userContext, 1)
+            // The window stays, with one blank tab in the default user context that the model never saw
+            const kept = yield* settledOn(world.blanks, 1)
             assert.strictEqual(kept.length, 1)
             assert.strictEqual(kept[0]!.clientWindow, firstTop!.clientWindow)
-            const other = yield* world.adapter.createPage(b)
-            const otherTop = (yield* world.tops).find((top) =>
-              top.userContext !== firstTop!.userContext && top.userContext !== "default"
-            )!
-            assert.notStrictEqual(otherTop.clientWindow, firstTop!.clientWindow, "another context's page reused it")
-            const second = yield* world.adapter.createPage(a)
-            const inA = (yield* world.tops).filter((top) => top.userContext === firstTop!.userContext)
-            assert.strictEqual(inA.length, 2)
-            assert.isTrue(inA.every((top) => top.clientWindow === firstTop!.clientWindow), "the next page reused it")
-            assert.sameMembers(world.added(), [first, other, second])
+            const second = yield* world.adapter.createPage(b)
+            const [secondTop] = yield* settled(world, yield* userContextOf(world, [inA]), 1)
+            assert.strictEqual(
+              secondTop!.clientWindow,
+              firstTop!.clientWindow,
+              "another context's page didn't reuse it"
+            )
+            assert.sameMembers(world.added(), [first, second])
             // It renders as a window's only page does
             const realm = yield* realmOf(world, second)
-            const seen = yield* evaluate(
-              world.adapter,
-              realm,
-              "() => new Promise((resolve) => { let frames = 0; const start = performance.now(); const tick = () => { frames++; if (performance.now() - start < 500) requestAnimationFrame(tick); else resolve(document.visibilityState + ' ' + frames) }; requestAnimationFrame(tick) })"
-            )
-            const [visibility, frames] = String(seen).split(" ")
+            const [visibility, frames] = String(yield* evaluate(world.adapter, realm, fullRate)).split(" ")
             assert.strictEqual(visibility, "visible")
             assert.isAbove(Number(frames), 20, "a reused window's page renders at full rate")
           }),
         timeout
       )
 
-      it.effect("closes a context's third idle window, and its idle windows with it", () =>
+      it.effect(
+        "keeps two idle windows across the browser, closing the oldest beyond them",
+        () =>
+          Effect.gen(function*() {
+            const world = yield* open
+            const pages = []
+            for (let i = 0; i < 3; i++) {
+              const context = yield* world.context()
+              pages.push(yield* world.adapter.createPage(context))
+            }
+            for (const page of pages) yield* closed(world, page)
+            const idle = yield* settledOn(world.blanks, 2)
+            assert.strictEqual(idle.length, 2)
+            assert.strictEqual(new Set(idle.map((top) => top.clientWindow)).size, 2)
+            assert.sameMembers(world.added(), pages)
+          }),
+        timeout
+      )
+
+      it.effect("leaves a removed context's idle window with only its blank tab", () =>
         Effect.gen(function*() {
           const world = yield* open
           const a = yield* world.context()
-          const pages = [
-            yield* world.adapter.createPage(a),
-            yield* world.adapter.createPage(a),
-            yield* world.adapter.createPage(a)
-          ]
-          const userContext = (yield* world.tops).find((top) => top.userContext !== "default")!.userContext
-          for (const page of pages) yield* closed(world, page)
-          const idle = yield* settled(world, userContext, 2)
-          assert.strictEqual(idle.length, 2)
-          assert.strictEqual(new Set(idle.map((top) => top.clientWindow)).size, 2)
+          const page = yield* world.adapter.createPage(a)
+          const inA = yield* userContextOf(world)
+          yield* closed(world, page)
           yield* world.adapter.removeUserContext(a)
-          assert.deepStrictEqual(yield* settled(world, userContext, 0), [])
-          assert.sameMembers(world.added(), pages)
+          assert.deepStrictEqual(yield* settled(world, inA, 0), [])
+          const [blank] = yield* settledOn(world.blanks, 1)
+          assert.isDefined(blank, "the idle window closed with the context")
+          const inWindow = (yield* world.tops).filter((top) => top.clientWindow === blank!.clientWindow)
+          assert.deepStrictEqual(inWindow.map((top) => top.context), [blank!.context])
+          // And a later context's page still reuses it
+          const b = yield* world.context()
+          yield* world.adapter.createPage(b)
+          const [reused] = yield* settled(world, yield* userContextOf(world, [inA]), 1)
+          assert.strictEqual(reused!.clientWindow, blank!.clientWindow)
+        }), timeout)
+
+      it.effect("closes the browser with idle windows, which exits on its own", () =>
+        Effect.gen(function*() {
+          const { launched, transport } = yield* FirefoxLauncher.launch({ executablePath: firefox.executable })
+          const scope = yield* Scope.make()
+          const world = yield* connect(transport, "launched", launched.handle.exitCode).pipe(Scope.provide(scope))
+          const a = yield* world.context()
+          yield* closed(world, yield* world.adapter.createPage(a))
+          assert.strictEqual((yield* settledOn(world.blanks, 1)).length, 1)
+          yield* Scope.close(scope, Exit.void)
+          // It exited at `browser.close`, not at the release's signal, which hasn't run yet
+          const exit = yield* launched.handle.exitCode.pipe(Effect.timeoutOption("100 millis"), Effect.orDie)
+          assert.isTrue(Option.isSome(exit), "the browser hadn't exited")
+        }), timeout)
+
+      it.effect(
+        "closes its idle windows as it disconnects from a browser it didn't launch",
+        () =>
+          Effect.gen(function*() {
+            const { transport } = yield* FirefoxLauncher.launch({ executablePath: firefox.executable })
+            const scope = yield* Scope.make()
+            const first = yield* connect(transport, "attached").pipe(Scope.provide(scope))
+            const a = yield* first.context()
+            const page = yield* first.adapter.createPage(a)
+            yield* first.adapter.createPage(a)
+            yield* closed(first, page)
+            const blanks = (yield* settledOn(first.blanks, 1)).map((top) => top.context)
+            assert.strictEqual(blanks.length, 1)
+            const before = (yield* first.tops).filter((top) => top.userContext === "default").map((top) => top.context)
+            yield* Scope.close(scope, Exit.void)
+            // A second connection sees the browser's tree: the blank tab is gone, the user's pages stay
+            const second = yield* connect(transport, "attached")
+            const left = (yield* second.tops).filter((top) => top.userContext === "default").map((top) => top.context)
+            assert.sameMembers(left, before.filter((context) => !blanks.includes(context)))
+            assert.strictEqual((yield* second.tops).filter((top) => top.userContext !== "default").length, 1)
+          }),
+        timeout
+      )
+
+      it.effect("never keeps a window the browser had when it connected", () =>
+        Effect.gen(function*() {
+          const world = yield* open
+          const [initial] = [...world.facts.facts.flatMap((fact) => fact._tag === "PageAdded" ? [fact.page] : [])]
+          const a = yield* world.context()
+          yield* world.adapter.createPage(a)
+          yield* closed(world, initial!)
+          const tops = yield* settledOn(world.tops, 1)
+          assert.strictEqual(tops.length, 1, "the first window stayed")
+          assert.notStrictEqual(tops[0]!.userContext, "default")
         }), timeout)
 
       it.effect(
@@ -178,13 +274,12 @@ describe("Firefox window reuse", () => {
             const a = yield* world.context()
             const first = yield* world.adapter.createPage(a)
             yield* world.adapter.closePage(first, { runBeforeUnload: false })
-            const next = yield* world.adapter.createPage(a)
+            const next = yield* world.adapter.createPage(world.adapter.defaultContext)
             yield* world.facts.when("NavigableRemoved", (fact) => fact.navigable === first)
             assert.isTrue(world.facts.facts.some((fact) => fact._tag === "PageAdded" && fact.page === next))
           }),
         timeout
       )
-
       it.effect(
         "takes back the blank tab a refused close added, leaving the page alone in its window",
         () =>
@@ -200,13 +295,15 @@ describe("Firefox window reuse", () => {
             assert(ended.outcome._tag === "Committed")
             const realm = yield* world.adapter.realm(ended.outcome.document, { _tag: "Main" })
             yield* evaluate(world.adapter, realm, "() => document.title", true)
-            const userContext = (yield* world.tops).find((top) => top.userContext !== "default")!.userContext
+            const userContext = yield* userContextOf(world)
             yield* world.adapter.closePage(page, { runBeforeUnload: true })
             const opened = yield* world.facts.when("ObligationOpened", (fact) => fact.subject._tag === "Prompt")
             yield* world.adapter.resolve(opened.obligation, { _tag: "Dismiss" })
             yield* world.facts.when("PromptClosed")
-            const left = yield* settled(world, userContext, 1)
-            assert.strictEqual(left.length, 1, "the refused close's blank tab stayed")
+            const [left] = yield* settled(world, userContext, 1)
+            assert.deepStrictEqual(yield* settledOn(world.blanks, 0), [], "the refused close's blank tab stayed")
+            const inWindow = (yield* world.tops).filter((top) => top.clientWindow === left!.clientWindow)
+            assert.strictEqual(inWindow.length, 1)
           }),
         timeout
       )
