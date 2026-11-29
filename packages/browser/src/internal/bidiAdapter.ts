@@ -427,11 +427,11 @@ export const connect: (
       const exited = options.exited
       yield* Effect.addFinalizer(() => Launch.closeGracefully("Firefox.close", BidiBrowser.close().pipe(on), exited))
     }
-    // A browser Strider didn't launch outlives the connection: its idle windows, Strider's own, close before the
-    // session ends
+    // A browser Strider didn't launch outlives the connection: the blank tabs that keep its windows, Strider's own,
+    // close before the session ends
     if (options.ownership !== "launched") {
       yield* Effect.addFinalizer(() =>
-        Windows.closeIdle(state).pipe(Effect.timeoutOption("1 second"), Effect.ignore, BrowserClock.onLive)
+        Windows.closeAll(state).pipe(Effect.timeoutOption("1 second"), Effect.ignore, BrowserClock.onLive)
       )
     }
 

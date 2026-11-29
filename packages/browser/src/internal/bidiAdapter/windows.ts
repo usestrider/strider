@@ -5,6 +5,7 @@
  * blank tabs are the adapter's own: they never reach the model, its events or a rebuild from the tree. In the default
  * user context, they outlive the context whose page closed, so its idle window serves the next context's pages.
  */
+import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as BrowsingContext from "../../bidi-protocol/BrowsingContext.ts"
 import type { State } from "./state.ts"
@@ -28,6 +29,10 @@ export interface Windows {
   readonly pages: Map<string, string | undefined>
   /** The pages whose close is adding their window's blank tab, which a refused close takes away again. */
   readonly added: Set<string>
+  /** Each blank tab creation not yet answered, done once it is. */
+  readonly creating: Set<Deferred.Deferred<void>>
+  /** Set as Strider disconnects from a browser it didn't launch: no blank tab is created or reused after. */
+  ending: boolean
 }
 
 const all = new WeakMap<State, Windows>()
@@ -35,7 +40,16 @@ const all = new WeakMap<State, Windows>()
 export const of = (state: State): Windows => {
   let windows = all.get(state)
   if (windows === undefined) {
-    windows = { pending: 0, parked: [], blanks: new Set(), idle: [], pages: new Map(), added: new Set() }
+    windows = {
+      pending: 0,
+      parked: [],
+      blanks: new Set(),
+      idle: [],
+      pages: new Map(),
+      added: new Set(),
+      creating: new Set(),
+      ending: false
+    }
     all.set(state, windows)
   }
   return windows
@@ -53,14 +67,25 @@ export const mayBeBlank = (state: State, info: BrowsingContext.Info): boolean =>
 export const close = (state: State, blank: string) =>
   Effect.ignore(state.send(BrowsingContext.close({ context: blank as BrowsingContext.BrowsingContext })))
 
-/** Closes every idle window, as Strider disconnects from a browser it didn't launch. */
-export const closeIdle = (state: State) =>
-  Effect.suspend(() =>
-    Effect.forEach(of(state).idle.splice(0), (blank) => close(state, blank), {
-      concurrency: "unbounded",
-      discard: true
-    })
-  )
+/**
+ * Closes every blank tab the adapter made, as Strider disconnects from a browser it didn't launch: idle windows close,
+ * and a window whose page is open or closing keeps only that page. Blank tab creations in flight are waited for first,
+ * so the tabs they make close too, and none is created or reused after.
+ */
+export const closeAll = (state: State) =>
+  Effect.suspend(() => {
+    const windows = of(state)
+    windows.ending = true
+    windows.idle.splice(0)
+    return Effect.forEach([...windows.creating], Deferred.await, { discard: true }).pipe(
+      Effect.andThen(Effect.suspend(() =>
+        Effect.forEach([...windows.blanks], (blank) => close(state, blank), {
+          concurrency: "unbounded",
+          discard: true
+        })
+      ))
+    )
+  })
 
 /** Forgets a blank tab that ended, idle or not. */
 export const ended = (state: State, blank: string) => {
@@ -79,7 +104,10 @@ export const idle = (state: State, blank: string): ReadonlyArray<string> => {
 }
 
 /** Takes the newest idle window, by its blank tab. */
-export const take = (state: State): string | undefined => of(state).idle.pop()
+export const take = (state: State): string | undefined => {
+  const windows = of(state)
+  return windows.ending ? undefined : windows.idle.pop()
+}
 
 /**
  * The blank tab a page's close added, when a beforeunload prompt refused the close: the page stays, alone in its

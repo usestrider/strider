@@ -4,6 +4,7 @@
  * viewport precedence for existing pages is resolved by the declaration registry.
  */
 import * as Cause from "effect/Cause"
+import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Option from "effect/Option"
 import * as Redacted from "effect/Redacted"
@@ -398,6 +399,8 @@ const openBlank = (state: State, page: BrowsingContext.BrowsingContext) =>
   Effect.suspend(() => {
     const windows = Windows.of(state)
     windows.pending++
+    const answered = Deferred.makeUnsafe<void>()
+    windows.creating.add(answered)
     return state.send(
       BrowsingContext.create({
         type: "tab",
@@ -409,6 +412,8 @@ const openBlank = (state: State, page: BrowsingContext.BrowsingContext) =>
     ).pipe(
       Effect.tap((created) => Effect.sync(() => windows.blanks.add(created.context))),
       Effect.ensuring(Effect.sync(() => {
+        windows.creating.delete(answered)
+        Deferred.doneUnsafe(answered, Effect.void)
         windows.pending--
         if (windows.pending > 0) return
         for (const info of windows.parked.splice(0)) {
@@ -461,8 +466,9 @@ export const closePage = Effect.fnUntraced(
     if (closing !== undefined) navigable.closing = closing
     else navigable.closeRequested = true
     const windows = Windows.of(state)
-    // A page alone in a window Strider opened leaves the window idle for the next page, kept by a blank tab
-    const keep = windows.pages.has(navigable.bidi) && windows.pages.get(navigable.bidi) === undefined
+    // A page alone in a window Strider opened leaves the window idle for the next page, kept by a blank tab, unless
+    // Strider is disconnecting
+    const keep = !windows.ending && windows.pages.has(navigable.bidi) && windows.pages.get(navigable.bidi) === undefined
     // The reply may wait on a beforeunload prompt, which the context's end reports
     state.buffer.start(
       (keep
