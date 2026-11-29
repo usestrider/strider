@@ -1930,7 +1930,7 @@ and query, anything else its path up to the last `/`), its path's `.` and
 `..` segments are removed (RFC 3986, 5.2.4), and it is then read as a glob, a `URLPattern`, or an exact URL as
 before. A host after `//` takes the URL parser's lowercased, decoded form only when that adds no pattern syntax (none
 of `*{}()\`, and no `:` before a letter or `_` the written host didn't have), and is kept as written otherwise, so a
-literal host means what it would in an absolute pattern; the rest of the pattern's text is kept as written, as an
+literal host means what it would in an absolute pattern; userinfo before the host, up to its last `@`, and the rest of the pattern's text is kept as written, as an
 absolute pattern's is. Resolving the pattern with the URL parser, its syntax
 set aside under placeholders, was rejected: the parser can make placeholder text out of a literal host, by
 lowercasing, percent-decoding, or mapping full-width characters, and that text would come back as a wildcard. A WebSocket route's pattern resolves against the base with `http:` made

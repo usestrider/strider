@@ -109,7 +109,8 @@ export const Pattern = Schema.String.pipe(Schema.brand("~@usestrider/browser/Url
  * `"http://localhost:3000/api/**"`, and `"/products/:id"` a `URLPattern`. A host after `//` is written as a URL
  * writes it, in lower case and decoded, only when that adds no pattern syntax: none of `*`, `{`, `}`, `(`, `)`, or
  * `\`, and no `:` before a letter or `_` that the host as given didn't have. Otherwise it is kept as given, so a
- * literal host means what it would in an absolute pattern: `"//%2A.example/a"` matches no other host.
+ * literal host means what it would in an absolute pattern: `"//%2A.example/a"` matches no other host. Userinfo before
+ * the host, up to its last `@`, is kept as given: `"//user@EXAMPLE.com/a"` is `"http://user@example.com/a"`.
  *
  * An invalid pattern fails with `InvalidInput` at once.
  *

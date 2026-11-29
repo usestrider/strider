@@ -10,7 +10,7 @@
  *   its path and query, and anything else the base's path up to its last `/`. Then the `.` and `..` segments of the
  *   path, before any `?` or `#`, are removed. The pattern's own text is kept as written, so its `*`, `**` and
  *   `URLPattern` syntax mean what they did. A host after `//` is written as a URL writes it, in lower case and
- *   decoded, only when that adds no pattern syntax: none of `*{}()\`, and no `:` before a letter or `_` that the
+ *   decoded, only when that adds no pattern syntax (userinfo before it, up to its last `@`, is kept as written): none of `*{}()\`, and no `:` before a letter or `_` that the
  *   written host didn't have. Otherwise it is kept as written, so a literal host means what it would in an absolute
  *   pattern: `//%2A.example/a` matches no other host. The pattern is then read as a glob, a `URLPattern` or an exact
  *   URL, as an absolute pattern is.
@@ -44,9 +44,12 @@ export const pattern = (input: string, base: string | undefined): string => {
   const authority = `${parsed.protocol}//${parsed.host}`
   if (input.startsWith("//")) {
     const end = input.slice(2).search(/[/?#]/)
-    const host = end === -1 ? input.slice(2) : input.slice(2, end + 2)
+    const written = end === -1 ? input.slice(2) : input.slice(2, end + 2)
     const rest = end === -1 ? "" : input.slice(end + 2)
-    return `${parsed.protocol}//${normalised(host, parsed.protocol)}${withoutDotSegments(rest)}`
+    // Only the host and port are normalised; userinfo, up to the last `@`, is kept as written
+    const at = written.lastIndexOf("@") + 1
+    const host = normalised(written.slice(at), parsed.protocol)
+    return `${parsed.protocol}//${written.slice(0, at)}${host}${withoutDotSegments(rest)}`
   }
   if (input.startsWith("/")) return `${authority}${withoutDotSegments(input)}`
   if (input.startsWith("?")) return `${authority}${parsed.pathname}${input}`
@@ -57,7 +60,7 @@ export const pattern = (input: string, base: string | undefined): string => {
 }
 
 /**
- * An authority as a URL writes it, when that adds no pattern syntax; otherwise as written, so a literal host means
+ * A host and port as a URL writes it, when that adds no pattern syntax; otherwise as written, so a literal host means
  * what it would in an absolute pattern. Decoding can add syntax: `%2A` and a full-width asterisk both become `*`.
  */
 const normalised = (host: string, protocol: string): string => {
