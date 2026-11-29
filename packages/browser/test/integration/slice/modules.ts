@@ -190,6 +190,51 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
           assert.strictEqual(error.reason._tag, "UserContextRemoved")
         }), timeout)
 
+      it.effect("names a download's page, and the path of its file", () =>
+        Effect.gen(function*() {
+          if (yield* refused("downloads", (page) => Download.next(page))) return
+          const { url } = yield* fixture(() => `<a href="/download" download>Export</a>`)
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url)
+            const fromPage = yield* Download.next(page)
+            yield* page.getByText("Export").click()
+            const first = yield* fromPage
+            assert.isTrue(first.page === page)
+            const written = yield* first.path
+            assert.strictEqual(fs.readFileSync(written, "utf8"), "hello, download")
+            const fromContext = yield* Download.next(page.context)
+            yield* page.getByText("Export").click()
+            const second = yield* fromContext
+            assert.isTrue(second.page === page)
+            assert.notStrictEqual(yield* second.path, written)
+          }))
+        }), timeout)
+
+      it.effect("deletes a download's file, and refuses to read it after", () =>
+        Effect.gen(function*() {
+          if (yield* refused("downloads", (page) => Download.next(page))) return
+          const { url } = yield* fixture(() => `<a href="/download" download>Export</a>`)
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url)
+            const download = yield* Download.next(page)
+            yield* page.getByText("Export").click()
+            const file = yield* download
+            const written = yield* file.path
+            yield* file.delete
+            assert.isFalse(fs.existsSync(written))
+            yield* file.delete
+            const deleted = (error: unknown) => {
+              assert(Download.isDownloadError(error), String(error))
+              assert.strictEqual(error.reason._tag, "DownloadDeleted")
+            }
+            deleted(yield* file.saveAs(path.join(temporary(), "deleted.txt")).pipe(Effect.flip))
+            deleted(yield* file.path.pipe(Effect.flip))
+            deleted(yield* Stream.runDrain(file.stream).pipe(Effect.flip))
+          }))
+        }), timeout)
+
       it.effect(
         "cancels a download where the backend can, and reports progress where it does",
         () =>
