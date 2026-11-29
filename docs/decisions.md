@@ -1528,7 +1528,12 @@ redirect hops was rejected because attribution must remain correct.
 ## Context proxy routing and authentication
 
 Route a context through an HTTP proxy at its creation, leaving omitted proxy settings unchanged and keeping
-loopback destinations direct. Use native per-context proxy settings on CDP/BiDi and isolated process environment
+loopback destinations direct. A launch's default context takes its proxy as the whole browser's (Chromium's command
+line, the Firefox session's capability, stock WebKit's first process), because the default context exists before any
+context option could reach it; Chromium and Firefox would give that proxy to every later context, so a context
+created without one is set explicitly to go direct rather than inherit a setting it never asked for. Rejected: a
+separate browser-wide launch proxy that later contexts inherit, which would route them through a proxy nothing in
+their own options names. Use native per-context proxy settings on CDP/BiDi and isolated process environment
 overrides for launched stock WebKit, whose command-line proxy setting does not apply in automation mode. Keep
 proxy credentials separate from endpoint URLs and Redacted through protocol encoding. Answer only positively
 identified proxy challenges, once per request, retaining website auth routes. Reject WebKit credentials and

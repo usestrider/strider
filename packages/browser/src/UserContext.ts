@@ -725,7 +725,8 @@ export interface Options {
    * })
    * ```
    *
-   * @default existing browser proxy settings; bypass defaults to [], credentials to none
+   * @default existing browser proxy settings, or direct after a launch whose `defaultContext` set a proxy; bypass
+   * defaults to [], credentials to none
    */
   readonly proxy?: {
     readonly server: string
