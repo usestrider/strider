@@ -3912,6 +3912,81 @@ export const contents = (
           }))
         }), timeout)
 
+      it.effect("keeps an important caret hidden until overlapping captures both end", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(fixtureUrl(origin, `<input id="field" style="caret-color:red !important">`), {
+              waitUntil: "load"
+            })
+            const field = page.locator("#field")
+            yield* field.focus()
+            assert(field instanceof LocatorImpl)
+            const adapter = field.owner.runtime.model.adapter
+            const firstReady = yield* Deferred.make<void>()
+            const secondReady = yield* Deferred.make<void>()
+            let calls = 0
+            const hook = vi.spyOn(adapter, "screenshot").mockImplementation(() =>
+              Effect.suspend(() => {
+                const ready = ++calls === 1 ? firstReady : secondReady
+                return Deferred.succeed(ready, undefined).pipe(Effect.andThen(Effect.never))
+              })
+            )
+            yield* Effect.addFinalizer(() => Effect.sync(() => hook.mockRestore()))
+            const first = yield* page.screenshot().pipe(Effect.forkChild)
+            yield* Deferred.await(firstReady)
+            const second = yield* page.screenshot().pipe(Effect.forkChild)
+            yield* Deferred.await(secondReady)
+            yield* Fiber.interrupt(first)
+            const during = yield* page.evaluateInMainWorld(() =>
+              getComputedStyle(document.querySelector("input")!).caretColor
+            )
+            yield* Fiber.interrupt(second)
+            assert.strictEqual(
+              yield* page.evaluateInMainWorld(() => getComputedStyle(document.querySelector("input")!).caretColor),
+              "rgb(255, 0, 0)"
+            )
+            assert.strictEqual(during, "rgba(0, 0, 0, 0)")
+          }))
+        }), timeout)
+
+      it.effect("hides an important caret when focus changes during a capture", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(
+              fixtureUrl(
+                origin,
+                `<input id="first" style="caret-color:red !important"><input id="second" style="caret-color:blue !important">`
+              ),
+              { waitUntil: "load" }
+            )
+            const first = page.locator("#first")
+            yield* first.focus()
+            assert(first instanceof LocatorImpl)
+            const adapter = first.owner.runtime.model.adapter
+            const ready = yield* Deferred.make<void>()
+            const hook = vi.spyOn(adapter, "screenshot").mockImplementation(() =>
+              Deferred.succeed(ready, undefined).pipe(Effect.andThen(Effect.never))
+            )
+            yield* Effect.addFinalizer(() => Effect.sync(() => hook.mockRestore()))
+            const pending = yield* page.screenshot().pipe(Effect.forkChild)
+            yield* Deferred.await(ready)
+            yield* page.locator("#second").focus()
+            const during = yield* page.evaluateInMainWorld(() => getComputedStyle(document.activeElement!).caretColor)
+            yield* Fiber.interrupt(pending)
+            assert.deepStrictEqual(
+              yield* page.evaluateInMainWorld(() =>
+                Array.from(document.querySelectorAll("input"), (input) => getComputedStyle(input).caretColor)
+              ),
+              ["rgb(255, 0, 0)", "rgb(0, 0, 255)"]
+            )
+            assert.strictEqual(during, "rgba(0, 0, 0, 0)")
+          }))
+        }), timeout)
+
       it.effect("hides the caret by inheritance in a shadow root attached during the capture", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
