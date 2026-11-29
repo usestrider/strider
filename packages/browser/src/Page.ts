@@ -192,7 +192,8 @@ export const FrameTree: Schema.Codec<FrameTree, FrameTreeEncoded> = Schema.Struc
  *
  * **Details**
  *
- * `quality` exists only for JPEG: `{ format: "jpeg", quality: 80 }`.
+ * `quality` exists only for JPEG and WebP: `{ format: "jpeg", quality: 80 }`. Stock WebKit captures PNG only, and
+ * refuses the others as `Unsupported`.
  *
  * @stability unstable
  * @category models
@@ -287,7 +288,7 @@ export type ControlScreenshotOptions = ScreenshotOptions & {
 }
 
 /**
- * A screenshot's image format: PNG, or JPEG with a quality from 0 to 100.
+ * A screenshot's image format: PNG, or JPEG or WebP with a quality from 0 to 100.
  *
  * @stability unstable
  * @category models
@@ -307,6 +308,13 @@ export type ScreenshotFormat =
     readonly format: "jpeg"
     /**
      * The JPEG quality, from 0 to 100.
+     */
+    readonly quality: number
+  }
+  | {
+    readonly format: "webp"
+    /**
+     * The WebP quality, from 0 to 100.
      */
     readonly quality: number
   }
