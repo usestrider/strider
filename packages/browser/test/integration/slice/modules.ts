@@ -236,6 +236,31 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
         }), timeout)
 
       it.effect(
+        "deletes a download in a caller-owned directory after its context closes",
+        () =>
+          Effect.gen(function*() {
+            if (yield* refused("downloads", (page) => Download.next(page))) return
+            const { url } = yield* fixture(() => `<a href="/download" download>Export</a>`)
+            const directory = yield* Effect.acquireRelease(
+              Effect.sync(temporary),
+              (directory) => Effect.sync(() => fs.rmSync(directory, { recursive: true, force: true }))
+            )
+            const { file, written } = yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* Browser.newPage({ downloads: { directory } })
+              yield* page.goto(url)
+              const download = yield* Download.next(page)
+              yield* page.getByText("Export").click()
+              const file = yield* download
+              return { file, written: yield* file.path }
+            }))
+            assert.isTrue(fs.existsSync(written))
+            yield* file.delete
+            assert.isFalse(fs.existsSync(written))
+          }),
+        timeout
+      )
+
+      it.effect(
         "cancels a download where the backend can, and reports progress where it does",
         () =>
           Effect.gen(function*() {
