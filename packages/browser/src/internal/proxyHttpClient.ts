@@ -15,7 +15,6 @@ import * as HttpClientRequest from "effect/http/HttpClientRequest"
 import * as HttpClientResponse from "effect/http/HttpClientResponse"
 import * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
-import * as Stream from "effect/Stream"
 import * as http from "node:http"
 import * as https from "node:https"
 import type * as net from "node:net"
@@ -177,10 +176,24 @@ const redirects = new Set([301, 302, 303, 307, 308])
 /** How many redirects a discovery follows, as `fetch` does. */
 const maxRedirects = 20
 
+/** The headers `fetch` removes from a redirect to another origin. */
+const credentials = ["authorization", "cookie", "proxy-authorization"]
+
+/** Cancels a response's body, which closes its connection rather than reading the rest. */
+const discard = (response: HttpClientResponse.HttpClientResponse) =>
+  Effect.promise(() =>
+    Option.match(HttpClientResponse.toWeb(response), {
+      onNone: () => Promise.resolve(),
+      onSome: (web) => web.body?.cancel().catch(() => {}) ?? Promise.resolve()
+    })
+  )
+
 /**
  * The discovery client: `fetch`'s, from `FetchHttpClient`, with a request the environment names a proxy for sent
- * through that proxy instead. Through a proxy, redirects are followed as `fetch` follows them, each hop asked
- * through the proxy its URL calls for, unless `FetchHttpClient.RequestInit` sets `redirect: "manual"`.
+ * through that proxy instead. Redirects are followed as `fetch` follows them, at most 20, unless
+ * `FetchHttpClient.RequestInit` sets `redirect: "manual"`: each hop is asked directly or through the proxy its own
+ * URL calls for, a hop to another origin drops `Authorization` and `Cookie`, and a redirect's body is cancelled
+ * rather than read. A `Location` that isn't a URL fails the request.
  */
 export const layer: Layer.Layer<HttpClient.HttpClient> = Layer.effect(HttpClient.HttpClient)(
   Effect.map(
@@ -188,21 +201,34 @@ export const layer: Layer.Layer<HttpClient.HttpClient> = Layer.effect(HttpClient
     (direct) =>
       HttpClient.make((request, url, signal) =>
         Effect.gen(function*() {
-          const init = yield* Effect.serviceOption(FetchHttpClient.RequestInit)
-          const manual = Option.isSome(init) && init.value.redirect === "manual"
+          const init = Option.getOrElse(
+            yield* Effect.serviceOption(FetchHttpClient.RequestInit),
+            (): RequestInit => ({})
+          )
+          const manual = init.redirect === "manual"
           let current = request
           let target = url
           for (let hop = 0;; hop++) {
             const proxy = yield* proxyFor(target)
-            if (proxy === undefined) return yield* direct.execute(current)
-            const response = yield* viaProxy(current, target, proxy, signal)
+            const response = proxy === undefined
+              ? yield* direct.execute(current).pipe(
+                Effect.provideService(FetchHttpClient.RequestInit, { ...init, redirect: "manual" })
+              )
+              : yield* viaProxy(current, target, proxy, signal)
             const location = response.headers.location
             if (manual || !redirects.has(response.status) || location === undefined) return response
+            yield* discard(response)
             if (hop === maxRedirects) {
               return yield* Effect.fail(transportError(request, `more than ${maxRedirects} redirects`))
             }
-            yield* Effect.ignore(response.stream.pipe(Stream.runDrain))
-            target = new URL(location, target)
+            const next = URL.parse(location, target)
+            if (next === null) {
+              return yield* Effect.fail(transportError(request, `a redirect to ${location}, which isn't a URL`))
+            }
+            if (next.origin !== target.origin) {
+              for (const name of credentials) current = HttpClientRequest.removeHeader(current, name)
+            }
+            target = next
             current = HttpClientRequest.setUrl(current, target.href)
           }
         })
