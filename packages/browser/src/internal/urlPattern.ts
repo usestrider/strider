@@ -39,9 +39,23 @@ export const normalize = (pattern: Url.Pattern | string): string =>
 export const isRegExp = (filter: Url.Filter): filter is RegExp =>
   Object.prototype.toString.call(filter) === "[object RegExp]"
 
-/** Whether a filter is a `URLPattern` object, told by its brand, as a `RegExp` is. */
-export const isUrlPatternObject = (filter: Url.Filter): filter is URLPattern =>
-  Object.prototype.toString.call(filter) === "[object URLPattern]"
+/**
+ * Whether a filter is a `URLPattern` object: one tagged as one, as in another realm, or one this runtime's
+ * `URLPattern` accepts as its own. Node before 24.22 doesn't tag its `URLPattern`, so a getter of its prototype is
+ * called on the filter, which throws for anything else.
+ */
+export const isUrlPatternObject = (filter: Url.Filter): filter is URLPattern => {
+  if (Object.prototype.toString.call(filter) === "[object URLPattern]") return true
+  const own = (globalThis as { URLPattern?: typeof URLPattern }).URLPattern
+  const protocol = own === undefined ? undefined : Object.getOwnPropertyDescriptor(own.prototype, "protocol")?.get
+  if (protocol === undefined || typeof filter !== "object") return false
+  try {
+    protocol.call(filter)
+    return true
+  } catch {
+    return false
+  }
+}
 
 const components = ["protocol", "username", "password", "hostname", "port", "pathname", "search", "hash"] as const
 

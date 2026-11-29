@@ -55,6 +55,13 @@ describe("A URLPattern filter", () => {
     assert.isFalse(UrlPattern.compile(new URLPattern("https://shop.example/API/:id"))("https://shop.example/api/42"))
   })
 
+  it("is recognized without its tag, as Node before 24.22 makes one", () => {
+    const pattern = new URLPattern({ pathname: "/api/*" })
+    Object.defineProperty(pattern, Symbol.toStringTag, { value: undefined })
+    assert.strictEqual(Object.prototype.toString.call(pattern), "[object Object]")
+    assert.isTrue(UrlPattern.compile(pattern)("https://shop.example/api/items"))
+  })
+
   it("is described as no string pattern is", () => {
     assert.strictEqual(
       UrlPattern.describe(new URLPattern({ pathname: "/api/*" })),
