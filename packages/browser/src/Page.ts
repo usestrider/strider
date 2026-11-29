@@ -1191,6 +1191,9 @@ export interface Page extends ReadonlyPage {
    * - `options.phase` (`"request"`, `"response"`, or `"auth"`) decides what the handler is given and may decide.
    * - Each request's handler runs in a fiber of the registration's scope, under the `Deadline.DefaultBudget` in
    *   effect where `route` was called.
+   * - `pattern` is a `Url.Filter`: a URL pattern string, a `RegExp`, or a `URLPattern` object. A string pattern
+   *   pauses only the requests it can match; a `RegExp` or a `URLPattern` object, which the browser can't read,
+   *   pauses every request of the page while the route is registered, and each waits while Strider tests it.
    *
    * **Gotchas**
    *
@@ -1224,22 +1227,22 @@ export interface Page extends ReadonlyPage {
    * ```
    */
   route<E, R, P extends Route.Phase = "request">(
-    pattern: Url.Pattern | string,
+    pattern: Url.Filter,
     handler: Route.Handler<E, R, NoInfer<P>>,
     options: Route.Options<P> & { readonly phase: P }
   ): Effect.Effect<Route.Registration, Route.RouteError | Target.TargetGone | Deadline.Timeout, Scope.Scope | R>
   route<E, R>(
-    pattern: Url.Pattern | string,
+    pattern: Url.Filter,
     handler: Route.Handler<E, R>,
     options?: Route.Options | undefined
   ): Effect.Effect<Route.Registration, Route.RouteError | Target.TargetGone | Deadline.Timeout, Scope.Scope | R>
   route<E, R, P extends Route.Phase = "request">(
-    pattern: Url.Pattern | string,
+    pattern: Url.Filter,
     handler: Route.Handler<E, R, NoInfer<P> | "request">,
     options?: Route.Options<P> | undefined
   ): Effect.Effect<Route.Registration, Route.RouteError | Target.TargetGone | Deadline.Timeout, Scope.Scope | R>
   route<E, R, P extends Route.Phase = "request", D extends Route.Phase = P | "request">(
-    pattern: Url.Pattern | string,
+    pattern: Url.Filter,
     handler: RoutePhaseDiagnostic.Handler<E, R, NoInfer<P> | "request", D>,
     options?: Route.Options<P> | undefined
   ): Effect.Effect<Route.Registration, Route.RouteError | Target.TargetGone | Deadline.Timeout, Scope.Scope | R>

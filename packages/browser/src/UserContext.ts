@@ -304,6 +304,10 @@ export interface UserContext extends ObservedUserContext {
    * dedicated workers bypass the browser's HTTP cache, so a request the route continues reaches the server. The
    * cache is used again once the last such route is removed; an `"auth"` route leaves it alone.
    *
+   * A `RegExp` or a `URLPattern` object, which the browser can't read, pauses every request of the context while
+   * the route is registered, and each waits while Strider tests it; a string pattern pauses only the requests it
+   * can match.
+   *
    * **Gotchas**
    *
    * On Chromium, the cache setting is confirmed before this returns, except on a page a navigation is under way
@@ -330,22 +334,22 @@ export interface UserContext extends ObservedUserContext {
    * ```
    */
   route<E, R, P extends Route.Phase = "request">(
-    pattern: Url.Pattern | string,
+    pattern: Url.Filter,
     handler: Route.Handler<E, R, NoInfer<P>>,
     options: Route.Options<P> & { readonly phase: P }
   ): Effect.Effect<Route.Registration, Route.RouteError | Target.TargetGone | Deadline.Timeout, Scope.Scope | R>
   route<E, R>(
-    pattern: Url.Pattern | string,
+    pattern: Url.Filter,
     handler: Route.Handler<E, R>,
     options?: Route.Options | undefined
   ): Effect.Effect<Route.Registration, Route.RouteError | Target.TargetGone | Deadline.Timeout, Scope.Scope | R>
   route<E, R, P extends Route.Phase = "request">(
-    pattern: Url.Pattern | string,
+    pattern: Url.Filter,
     handler: Route.Handler<E, R, NoInfer<P> | "request">,
     options?: Route.Options<P> | undefined
   ): Effect.Effect<Route.Registration, Route.RouteError | Target.TargetGone | Deadline.Timeout, Scope.Scope | R>
   route<E, R, P extends Route.Phase = "request", D extends Route.Phase = P | "request">(
-    pattern: Url.Pattern | string,
+    pattern: Url.Filter,
     handler: RoutePhaseDiagnostic.Handler<E, R, NoInfer<P> | "request", D>,
     options?: Route.Options<P> | undefined
   ): Effect.Effect<Route.Registration, Route.RouteError | Target.TargetGone | Deadline.Timeout, Scope.Scope | R>

@@ -69,6 +69,7 @@ import * as Routes from "./routes.ts"
 import * as Runtime from "./runtime.ts"
 import * as Storage from "./storage.ts"
 import * as StorageStates from "./storageState.ts"
+import * as UrlPattern from "./urlPattern.ts"
 import * as Watchable from "./watchable.ts"
 import * as WebSocketRoutes from "./webSocketRoutes.ts"
 import * as WorkerImpl from "./worker.ts"
@@ -242,7 +243,7 @@ const makeContext = (
           : Option.none()
     }, entry),
     route: (<E, R, P extends Route.Phase = "request">(
-      pattern: Url.Pattern | string,
+      pattern: Url.Filter,
       handler: Route.Handler<E, R, P>,
       options?: Route.Options<P>
     ) =>
@@ -402,10 +403,10 @@ const makeDeniedContext = (
       setTime: () => notInstalled("PageClock.setTime"),
       resume: Effect.suspend(() => notInstalled("PageClock.resume"))
     },
-    route: (pattern: Url.Pattern | string) =>
+    route: (pattern: Url.Filter) =>
       Effect.fail(
         new Route.RouteError({
-          pattern: Url.Pattern.make(String(pattern)),
+          pattern: Url.Pattern.make(UrlPattern.describe(pattern)),
           reason: notPermitted("UserContext.route"),
           diagnostics: Operation.diagnostics(id())
         })

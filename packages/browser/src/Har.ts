@@ -67,11 +67,12 @@ export interface Options {
    */
   readonly detail?: "full" | "minimal" | undefined
   /**
-   * Record only requests to matching URLs.
+   * Record only requests to matching URLs: a URL pattern string, a `RegExp` tested against the whole URL, or a
+   * `URLPattern` object, as `Url.Filter` says. A string is joined to the context's `baseURL`; the others aren't.
    *
    * @default every request
    */
-  readonly url?: Url.Pattern | string | undefined
+  readonly url?: Url.Filter | undefined
   /**
    * Record WebSocket frames; unsupported on BiDi.
    *
@@ -247,10 +248,17 @@ export const record = (
     let matches: (url: string) => boolean = () => true
     if (options.url !== undefined) {
       try {
-        matches = UrlPattern.compile(BaseUrl.pattern(options.url, BaseUrl.of(found.behind.entry)))
+        const url = options.url
+        matches = UrlPattern.compile(
+          typeof url === "string" ? BaseUrl.pattern(url, BaseUrl.of(found.behind.entry)) : url
+        )
       } catch (error) {
         return yield* Effect.fail(fail(
-          new Reason.InvalidInput({ input: "url", expected: "a URL pattern", hint: String(error) })
+          new Reason.InvalidInput({
+            input: "url",
+            expected: "a URL pattern, a RegExp, or a URLPattern",
+            hint: `${UrlPattern.describe(options.url)} doesn't compile: ${String(error)}`
+          })
         ))
       }
     }
