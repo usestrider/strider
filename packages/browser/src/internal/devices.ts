@@ -127,6 +127,61 @@ const unsupported = (owner: Owner, capability: string) =>
       )
   })
 
+/**
+ * The keys a gesture holds before its key: those held already, and the modifiers it presses around the key, which
+ * are the left-hand keys, pressed only where no key of that modifier is held.
+ */
+const gestureHolds = (state: Input.State, wanted: ReadonlyArray<Keyboard.Modifier>): ReadonlyArray<Keys.Definition> => [
+  ...state.keys,
+  ...wanted.filter((modifier) => !state.keys.some((held) => held.key === modifier)).map(Keys.modifier)
+]
+
+/**
+ * What refuses a key the backend can't send as asked, read from its capability table before the input permit and
+ * applied to the input state under it, with the modifiers held and asked for:
+ *
+ * - a code naming a layout's place where a US keyboard types its character, with Shift or not, on another key, on
+ *   a backend that sends characters rather than places, which would type it at its US place (`input.keyboardLayout`);
+ * - a modifier's one side while its other side is held, or pressed by the same gesture as a modifier it asks for,
+ *   on a backend that tracks a held key by its value, which would release both at the first release
+ *   (`input.modifierSides`).
+ */
+export const keyRefusal = (owner: Owner) =>
+  Effect.map(SubscriptionRef.get(owner.runtime.model.adapter.capabilities), (capabilities) => {
+    const entryOf = (name: string) => capabilities.entries.find((each) => each.name === name)
+    const layoutEntry = entryOf("input.keyboardLayout")
+    const sidesEntry = entryOf("input.modifierSides")
+    const refusal = (capability: string, hint: string) =>
+      new Reason.Unsupported({ capability, backend: owner.runtime.backend, hint })
+    return (
+      state: Input.State,
+      key: string,
+      layout: Keyboard.Layout,
+      wanted: ReadonlyArray<Keyboard.Modifier> = []
+    ): Reason.Unsupported | undefined => {
+      const shift = Input.modifiers(state, wanted).shift
+      if (
+        layoutEntry !== undefined && layoutEntry.status !== "supported" && Keys.placedOffUs(key, layout, shift)
+      ) {
+        return refusal(
+          "input.keyboardLayout",
+          `${key}${shift ? " with Shift" : ""} on the ${layout} layout: ${layoutEntry.limitations.join("; ")}`
+        )
+      }
+      const definition = Keys.definition(key, layout)
+      if (
+        sidesEntry !== undefined && sidesEntry.status === "unsupported" && definition !== undefined &&
+        Keys.otherSideHeld(gestureHolds(state, wanted), definition)
+      ) {
+        return refusal(
+          "input.modifierSides",
+          `${key} while its other side is held: ${sidesEntry.limitations.join("; ")}`
+        )
+      }
+      return undefined
+    }
+  })
+
 /** Releases a held input in its scope's finalizer; a release that fails on a live page breaks its input state. */
 const releasing = (
   owner: Owner,
@@ -186,14 +241,17 @@ export const layoutOf = (_runtime: Runtime.Runtime, page: Model.PageEntry): Keyb
   page.contextEntry.state.getUnsafe().settings.keyboardLayout
 
 export const keyboard = (owner: Owner): Keyboard.Keyboard => ({
-  press: (key, options) =>
-    sending(
+  press: Effect.fnUntraced(function*(key: Keyboard.Key | string, options?: Keyboard.PressOptions) {
+    const layout = layoutOf(owner.runtime, owner.page)
+    const refused = yield* keyRefusal(owner)
+    const wanted = options?.modifiers ?? []
+    yield* sending(
       owner,
       "Keyboard.press",
       keyboardError("Keyboard.press"),
-      (state) =>
-        Input.type(state, key, layoutOf(owner.runtime, owner.page), options?.modifiers ?? []) ?? unknownKey(key)
-    ),
+      (state) => refused(state, key, layout, wanted) ?? Input.type(state, key, layout, wanted) ?? unknownKey(key)
+    )
+  }),
   pressSequentially: (text, options) => {
     const characters = Array.from(Redacted.isRedacted(text) ? Redacted.value(text) : text)
     const delay = options?.delay === undefined ? Duration.zero : Duration.fromInputUnsafe(options.delay)
@@ -221,15 +279,24 @@ export const keyboard = (owner: Owner): Keyboard.Keyboard => ({
       text: Redacted.isRedacted(text) ? Redacted.value(text) : text
     }]),
   hold: Effect.fnUntraced(function*(key: Keyboard.Key | string) {
-    const definition = Keys.definition(key, layoutOf(owner.runtime, owner.page))
-    if (definition === undefined) {
+    const layout = layoutOf(owner.runtime, owner.page)
+    const unshifted = Keys.definition(key, layout)
+    if (unshifted === undefined) {
       return yield* Effect.fail(keyboardError("Keyboard.hold")(unknownKey(key), Operation.idNow()))
     }
+    const refused = yield* keyRefusal(owner)
+    // The key Shift held makes of it, as a press would: the one held, and the one its release sends
+    let definition = unshifted
     yield* sending(
       owner,
       "Keyboard.hold",
       keyboardError("Keyboard.hold"),
-      (state) => [Input.keyDown(state, definition)],
+      (state) => {
+        const refusal = refused(state, key, layout)
+        if (refusal !== undefined) return refusal
+        definition = Input.modifiers(state).shift ? Keys.withShift(unshifted, layout) : unshifted
+        return [Input.keyDown(state, definition)]
+      },
       (state) => state.keys.push(definition)
     )
     const release = releasing(owner, `the ${key} key`, (state) => [Input.keyUp(state, definition)], (state) => {

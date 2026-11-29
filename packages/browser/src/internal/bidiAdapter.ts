@@ -30,7 +30,7 @@ import * as Browser from "../Browser.ts"
 import * as Protocol from "../protocol/Protocol.ts"
 import type * as Transport from "../protocol/Transport.ts"
 import * as L1Target from "../Target.ts"
-import type * as Adapter from "./adapter.ts"
+import * as Adapter from "./adapter.ts"
 import * as Kit from "./adapterKit.ts"
 import * as Capture from "./bidiAdapter/capture.ts"
 import * as Contexts from "./bidiAdapter/contexts.ts"
@@ -67,6 +67,7 @@ export const capabilities = (info: Browser.Info, ownership: Adapter.ConnectOptio
         "context opt-in; native counts only; ambiguous cache and redirect evidence unavailable"
       ]),
       entry("network.sizes.request", "unsupported", ["no proven native sent-byte counts"]),
+      entry("browser.close", "supported"),
       entry("network.sizes.responseHeaders", "supported"),
       entry("network.sizes.responseBody", "partial"),
       entry("network.sizes.encoded", "supported"),
@@ -195,6 +196,10 @@ export const capabilities = (info: Browser.Info, ownership: Adapter.ConnectOptio
       ]),
       entry("input.keyboardLayout", "partial", [
         "WebDriver BiDi sends a key as its value: the code is Firefox's for that key on a US keyboard, and there is no AltGr or dead key"
+      ]),
+      entry("input.mediaKeys", "unsupported", ["WebDriver has no keys for the audio and media keys"]),
+      entry("input.modifierSides", "unsupported", [
+        "Firefox tracks a held key by its value, so a modifier's two sides are one key, released at the first release"
       ]),
       entry("input.dragAndDrop", "unsupported", [
         "Firefox starts an HTML drag from WebDriver actions, and never drops it"
@@ -455,6 +460,12 @@ export const connect: (
       capabilities: capabilitySet,
       pauseScope: "context",
       closing: Kit.closing(state),
+      closeBrowser: () =>
+        Kit.closeBrowser(
+          state,
+          BidiBrowser.close().pipe(on),
+          options.ownership === "launched" && options.exited !== undefined ? options.exited : client.closed
+        ),
       // Its `historyUpdated` is also what a `history.pushState` to the same URL sends
       reportsDocumentOpen: false,
       defaultContext: state.defaultContext,
@@ -513,6 +524,7 @@ export const connect: (
         ),
       cookies: (context) => Storage.cookies(state, context),
       setCookies: (context, list) => Storage.setCookies(state, context, list),
+      deleteCookies: (context, list) => Storage.setCookies(state, context, Adapter.expired(list)),
       clearCookies: (context) => Storage.clearCookies(state, context),
       grantPermissions: (context, origin, permissions, setting) =>
         Storage.grantPermissions(state, context, origin, permissions, setting),

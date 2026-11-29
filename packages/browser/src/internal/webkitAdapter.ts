@@ -93,6 +93,10 @@ export interface Options extends Adapter.ConnectOptions {
 const refuse = (capability: string, hint: string) => () =>
   Effect.fail(Adapter.unsent(Kit.unsupported(capability, hint)))
 
+const noClose =
+  "neither stock WebKit's inspector nor its Automation protocol has a command that ends the browser; close the " +
+  "scope a launched browser's layer runs in, which ends its processes"
+
 const noPages = "stock WebKit's inspector makes no contexts or pages, and closes none"
 
 /**
@@ -219,6 +223,7 @@ export const connect: (
         ),
       cookies: (context) => Storage.cookiesAttached(state, context),
       setCookies: (context, list) => Storage.setCookiesAttached(state, context, list),
+      deleteCookies: (context, list) => Storage.setCookiesAttached(state, context, Adapter.expired(list)),
       clearCookies: (context) => Storage.clearCookiesAttached(state, context),
       grantPermissions: refuse("permissions", "stock WebKit's inspector has no Emulation domain"),
       resetPermissions: refuse("permissions", "stock WebKit's inspector has no Emulation domain"),
@@ -238,7 +243,8 @@ export const connect: (
       pausedResponseBody: (obligation) => Obligations.pausedResponseBody(state, obligation),
       setInputFiles: refuse("fileChooser", "stock WebKit's inspector can't set a file input's files"),
       downloadPath: refuse("downloads", "stock WebKit's inspector reports no downloads"),
-      cancelDownload: refuse("downloads.cancel", "stock WebKit's inspector reports no downloads")
+      cancelDownload: refuse("downloads.cancel", "stock WebKit's inspector reports no downloads"),
+      closeBrowser: refuse("browser.close", noClose)
     } satisfies Adapter.AdapterConnection
     if (options.automation === undefined) return attached
     return {
@@ -254,6 +260,7 @@ export const connect: (
       dispatchInput: (page, events) => Input.dispatchInputLaunched(state, page, events),
       cookies: (context) => Storage.cookiesLaunched(state, context),
       setCookies: (context, list) => Storage.setCookiesLaunched(state, context, list),
+      deleteCookies: (context, list) => Storage.setCookiesLaunched(state, context, Adapter.expired(list)),
       clearCookies: (context, options) => Storage.clearCookiesLaunched(state, context, options),
       setInputFiles: (node, files) => Input.setInputFilesLaunched(state, node, files),
       contentFrame: (node) => Input.contentFrameLaunched(state, node)

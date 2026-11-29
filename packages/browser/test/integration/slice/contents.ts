@@ -2201,6 +2201,103 @@ export const contents = (
           }))
         }), timeout)
 
+      it.effect("Checks.animationFrame checks a page function again on each frame, with no DOM change", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(fixtureUrl(origin, "<p>still</p>"), { waitUntil: "load" })
+            let checks = 0
+            // The first check sets the global 300 ms later; nothing changes the DOM
+            const flag = Effect.suspend(() =>
+              ++checks === 1
+                ? page.evaluateInMainWorld(() => {
+                  setTimeout(() =>
+                    (window as { flag?: boolean }).flag = true, 300)
+                  return false
+                })
+                : page.evaluateInMainWorld(() =>
+                  (window as { flag?: boolean }).flag === true
+                )
+            )
+            yield* Expect.that(flag, Condition.make("set", (set: boolean) => set)).pipe(
+              Expect.withChecks(Expect.Checks.animationFrame(page)),
+              Deadline.within("5 seconds")
+            )
+            // A wait that only ended at its one-second cap would have checked twice
+            assert.isAbove(checks, 3)
+          }))
+        }), timeout)
+
+      it.effect("Checks.mutation checks a page function again on a DOM mutation, and not on a global's change", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(fixtureUrl(origin, "<p>still</p>"), { waitUntil: "load" })
+            let checks = 0
+            const flag = (appendAfter: number | undefined) =>
+              Effect.suspend(() =>
+                ++checks === 1
+                  ? page.evaluateInMainWorld((append: number | null) => {
+                    const global = window as { flag?: boolean }
+                    global.flag = false
+                    setTimeout(() =>
+                      global.flag = true, 50)
+                    if (append !== null) {
+                      setTimeout(() =>
+                        document.body.append(document.createElement("p")), append)
+                    }
+                    return false
+                  }, appendAfter ?? null)
+                  : page.evaluateInMainWorld(() =>
+                    (window as { flag?: boolean }).flag === true
+                  )
+              )
+            const set = Condition.make("set", (value: boolean) => value)
+            // Long enough for the global's change and many frames; a wait's cap is the unit tests' (Expect.test.ts)
+            const unseen = yield* Expect.that(flag(undefined), set).pipe(
+              Expect.withChecks(Expect.Checks.mutation(page)),
+              Deadline.within("300 millis"),
+              Effect.flip
+            )
+            assert(Expect.isExpectationFailed(unseen), String(unseen))
+            assert.strictEqual(unseen.checks.count, 1)
+            assert.strictEqual(checks, 1)
+            checks = 0
+            yield* Expect.that(flag(300), set).pipe(
+              Expect.withChecks(Expect.Checks.mutation(page)),
+              Deadline.within("5 seconds")
+            )
+            assert.strictEqual(checks, 2)
+          }))
+        }), timeout)
+
+      it.effect("Checks.mutation ends within its deadline when a dialog blocks the page it watches", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          // Closing the page at the scope's end closes the dialog left open
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* Browser.newPage({ dialogs: "leaveOpen" })
+            yield* page.goto(fixtureUrl(origin, "<p>still</p>"), { waitUntil: "load" })
+            yield* page.evaluateInMainWorld(() => {
+              setTimeout(() =>
+                confirm("Stop?"), 200)
+            })
+            const ready = page.evaluateInMainWorld(() =>
+              (window as { ready?: boolean }).ready === true
+            )
+            const started = Date.now()
+            // The watches it armed can't be released behind the dialog, and the expectation doesn't wait for them
+            yield* Expect.that(ready, Condition.make("ready", (value: boolean) => value)).pipe(
+              Expect.withChecks(Expect.Checks.mutation(page)),
+              Deadline.within("1 second"),
+              Effect.flip
+            )
+            assert.isBelow(Date.now() - started, 2000)
+          }))
+        }), timeout)
+
       it.effect("toSatisfy waits for its match, then for the page function to return true after a change", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
@@ -2238,7 +2335,9 @@ export const contents = (
             if (
               yield* isolatedRefused(Expect.toSatisfy(page.locator("#x"), () =>
                 true))
-            ) return
+            ) {
+              return
+            }
             const expected = yield* page.evaluateHandle(() => ({ text: "hello" }))
             yield* Expect.toSatisfy(
               page.locator("#x"),
@@ -2259,7 +2358,9 @@ export const contents = (
             const page = yield* SharedContext.newPage
             yield* page.goto(fixtureUrl(origin, `<p id="x">hello</p>`), { waitUntil: "load" })
             const later = async (element: Element) => {
-              await new Promise((resume) => setTimeout(resume, 20))
+              await new Promise((resume) =>
+                setTimeout(resume, 20)
+              )
               return element.textContent === "hello"
             }
             if (yield* isolatedRefused(page.locator("#x").pipe(Expect.toSatisfy(later)))) return
@@ -3924,6 +4025,65 @@ export const contents = (
           }))
         }), timeout)
 
+      it.effect("removes cookies by name pattern, by path, and by partition", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* Browser.newPage()
+            const jar = page.context.cookies
+            for (const name of ["pref_a", "pref_b", "keep"]) {
+              yield* jar.set({ name, value: "1", scope: { url: origin } })
+            }
+            yield* jar.set({ name: "scoped", value: "1", scope: { url: `${origin}/app/page` } })
+            // Where a context's list is the cookies its pages are sent (QUIRKS.md, Q225), this page is sent all four
+            yield* page.goto(`${origin}/app/page`)
+            const names = Effect.map(jar.list, (cookies) =>
+              cookies.map((cookie) => cookie.name).sort())
+            assert.deepStrictEqual(yield* names, ["keep", "pref_a", "pref_b", "scoped"])
+            yield* jar.remove({ name: /^pref_/g })
+            assert.deepStrictEqual(yield* names, ["keep", "scoped"])
+            yield* jar.remove({ path: "/app" })
+            assert.deepStrictEqual(yield* names, ["keep"])
+            if (!(yield* fullySupports("cookies.partitioned"))) {
+              const refused = reasonOf(yield* Effect.exit(jar.remove({ partitionKey: { _tag: "Unpartitioned" } })))
+              assert.deepInclude((refused as unknown as CookieJar.CookieJarError).reason, {
+                _tag: "Unsupported",
+                capability: "cookies.partitioned"
+              })
+              assert.deepStrictEqual(yield* names, ["keep"])
+              return
+            }
+            const chip = {
+              name: "chip",
+              scope: { url: "https://shop.example/" },
+              secure: true,
+              sameSite: "none"
+            } as const
+            const news = {
+              _tag: "Partitioned",
+              topLevelSite: Url.Site.make("https://news.example"),
+              crossSiteAncestor: Option.none()
+            } as const
+            yield* jar.set({ ...chip, value: "partitioned", partitionKey: news })
+            yield* jar.set({ ...chip, value: "unpartitioned" })
+            yield* jar.remove({ name: "chip", partitionKey: news })
+            const left = (yield* jar.list).filter((cookie) => cookie.name === "chip")
+            assert.deepStrictEqual(left.map((cookie) => [cookie.partitionKey._tag, Redacted.value(cookie.value)]), [[
+              "Unpartitioned",
+              "unpartitioned"
+            ]])
+            // Setting an unspecified ancestor bit uses false; removing that key must preserve the true partition.
+            yield* jar.set({
+              ...chip,
+              value: "cross-site",
+              partitionKey: { ...news, crossSiteAncestor: Option.some(true) }
+            })
+            assert.strictEqual((yield* jar.list).filter((cookie) => cookie.name === "chip").length, 2)
+            yield* jar.remove({ name: "chip", partitionKey: news })
+            assert.strictEqual((yield* jar.list).filter((cookie) => cookie.name === "chip").length, 2)
+          }))
+        }), timeout)
+
       it.effect("reads and writes the current origin's storage from the isolated world", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
@@ -3937,9 +4097,7 @@ export const contents = (
             assert.deepStrictEqual(yield* page.localStorage.get("missing"), Option.none())
             yield* page.localStorage.set("b", Redacted.make("2"))
             assert.strictEqual(
-              yield* page.evaluateInMainWorld(() =>
-                localStorage.getItem("b")
-              ),
+              yield* page.evaluateInMainWorld(() => localStorage.getItem("b")),
               "2"
             )
             assert.deepStrictEqual(
@@ -4302,7 +4460,9 @@ document.getElementById("form").addEventListener("submit", (event) => {
             )
             if (yield* supports("isolatedWorlds")) {
               assert.strictEqual(
-                yield* frame.evaluate(() => Reflect.get(window, "innerGlobal") ?? null),
+                yield* frame.evaluate(() =>
+                  Reflect.get(window, "innerGlobal") ?? null
+                ),
                 null
               )
               assert.strictEqual(
