@@ -135,16 +135,23 @@ export const animations = <R>(it: ReturnType<typeof SharedContext.guard<R>>) => 
 
   it.effect("captures with a frame still loading", () =>
     Effect.gen(function*() {
-      const page = yield* opened(`${infinite()}<div class="box"></div>`)
+      const served = yield* site
+      // The site holds the frame's page until the case releases it after the capture, or its scope closes
+      const release = yield* served.hold("/held-frame")
+      const page = yield* newPage
+      yield* page.goto(fixtureUrl(served.origin, `${infinite()}<div class="box"></div>`), { waitUntil: "load" })
       yield* page.evaluateInMainWorld(() => {
         const frame = document.createElement("iframe")
-        frame.src = "/slow-page"
+        frame.src = "/held-frame"
         document.body.append(frame)
       })
-      // The slow page takes a second to answer; a capture that waited for its frame would take at least that
-      const started = Date.now()
+      yield* served.requested("/held-frame")
       const png = yield* page.screenshot({ animations: "disabled" }).pipe(Deadline.within("3 seconds"))
-      assert.isBelow(Date.now() - started, 500)
+      const committed = yield* page.evaluateInMainWorld(() =>
+        document.querySelector("iframe")!.contentWindow!.location.href !== "about:blank"
+      )
+      yield* release
+      assert.isFalse(committed)
       assert.isTrue(pixelsAt(png, 10, 10, isRed))
     }))
 
