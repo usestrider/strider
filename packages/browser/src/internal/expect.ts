@@ -463,22 +463,29 @@ interface OwnedWatch {
   readonly document: Target.DocumentId
 }
 
-/** Releases the watches in `owned`, emptying it: what a release can't reach expires in the page. */
+/**
+ * Starts the release of each watch in `owned`, emptying it, without waiting for any: a release stays queued while
+ * its document can't run it, as behind a dialog or a long script, so an expectation ends at its own exit, not at
+ * the release's. A watch its release never reaches expires in the page after 60 seconds.
+ */
 const releaseWatches = (runtime: Runtime.Runtime, owned: Array<OwnedWatch>, id: Diagnostics.OperationId) =>
   Effect.suspend(() => Effect.forEach(owned.splice(0), (watch) => releaseWatch(runtime, watch, id), { discard: true }))
 
+/** Starts a watch's release in the model's scope, and returns once it has started. */
 const releaseWatch = (runtime: Runtime.Runtime, watch: OwnedWatch, id: Diagnostics.OperationId) =>
   Runtime.releaseInDocument(runtime, watch.document, { op: "unwatch", token: watch.token }, id).pipe(
-    Effect.ignore,
-    Operation.detached
+    Operation.detached,
+    Effect.catchCause((cause) => Effect.logWarning("Expectation watch cleanup failed", cause)),
+    Effect.forkIn(runtime.model.scope, { startImmediately: true }),
+    Effect.asVoid
   )
 
 /**
  * A sequence of waits on a document's change signals, each reading the watch the one before armed. Each request
  * names the watch it arms, and that watch joins `owned` for each document the request is sent to before it is
  * sent, so one whose answer never arrives, as when the wait is interrupted or cut by the deadline, is still
- * released. A watch the answer shows consumed leaves `owned`; one armed in a document the wait didn't end in is
- * released at once, and leaves `owned` only when its release completes.
+ * released. A watch the answer shows consumed leaves `owned`; one armed in a document the wait didn't end in
+ * leaves `owned` once its release has started.
  */
 const changeWatcher = (
   runtime: Runtime.Runtime,
@@ -514,7 +521,7 @@ const changeWatcher = (
               if (watch.token !== read && watch.token !== next) continue
               // The watch read is consumed where the wait ended; the next is armed there and nowhere else
               if (watch.token === next && watch.document === routed.document) continue
-              // A stale watch stays owned until its release completes, so an interrupted release leaves it to `release`
+              // A stale watch stays owned until its release starts, so an interruption before then leaves it to `release`
               if (watch.document !== routed.document) stale.push(watch)
               else owned.splice(index, 1)
             }
