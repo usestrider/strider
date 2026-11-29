@@ -226,3 +226,23 @@ const exportedHeader = Effect.fn("exportedHeader")(function*(page: Page.Page) {
   The default, a temporary directory, is removed with the context; a `{ directory }` of yours never is.
 - `saveAs` copies it out once complete; `stream` gives its bytes; `finished` waits for it to end.
 - WebKit reports no downloads: `Download.next` fails there with `Unsupported`.
+
+A download's `page` is the page it came from, and its `path` names the file once complete. `delete` removes the
+file before its context closes, in either kind of directory; running it again does nothing, and `path`, `saveAs`,
+and `stream` then fail with `DownloadDeleted`:
+
+```ts
+import { Download, Page } from "@usestrider/browser"
+import { Effect, FileSystem } from "effect"
+
+const exportSize = Effect.fn("exportSize")(function*(page: Page.Page) {
+  const fs = yield* FileSystem.FileSystem
+  const csv = yield* Download.next(page)
+  yield* page.getByRole("button", { name: "Export CSV" }).click()
+  const download = yield* csv
+  const info = yield* fs.stat(yield* download.path)
+  yield* Effect.log(`${info.size} bytes from ${yield* download.page.url}`)
+  yield* download.delete
+  return info.size
+})
+```

@@ -163,7 +163,8 @@ export interface Download extends Pipeable.Pipeable, Inspectable.Inspectable {
   readonly finished: Effect.Effect<void, DownloadError | Target.TargetGone | Deadline.Timeout>
   /**
    * The file's bytes, as a stream that first waits, under the deadline in force, for the download to complete.
-   * The file is deleted when its context closes, and reading it after that fails with `TargetGone`.
+   * The file in a context's default temporary download directory is removed when the context closes, and reading
+   * it after that fails with `TargetGone`; after `delete`, reading fails with `DownloadDeleted`.
    *
    * **Example** (Reading a downloaded CSV as text)
    *
@@ -179,7 +180,9 @@ export interface Download extends Pipeable.Pipeable, Inspectable.Inspectable {
   readonly stream: Stream.Stream<Uint8Array, DownloadError | Target.TargetGone | Deadline.Timeout>
   /**
    * Copies the file to a path on this machine, waiting under the deadline in force for the download to complete.
-   * The file is deleted when its context closes, and saving it after that fails with `TargetGone`.
+   * The file in a context's default temporary download directory is removed when the context closes, and saving
+   * it after that fails with `TargetGone`; after `delete`, saving fails with `DownloadDeleted`. A `delete` that
+   * runs while it copies waits for the copy.
    *
    * **Example** (Saving under the suggested name)
    *
@@ -194,9 +197,14 @@ export interface Download extends Pipeable.Pipeable, Inspectable.Inspectable {
    */
   saveAs(path: FilePath.Local | string): Effect.Effect<void, DownloadError | Target.TargetGone | Deadline.Timeout>
   /**
-   * The path of the file the browser wrote, waiting under the deadline in force for the download to complete. The
-   * file is deleted when its context closes, or by `delete`: asking after that fails with `TargetGone` or
-   * `DownloadDeleted`. To keep the file, copy it with `saveAs`.
+   * The path of the file the browser wrote, waiting under the deadline in force for the download to complete.
+   *
+   * **Details**
+   *
+   * In a context's default temporary download directory, the file is removed when the context closes, and asking
+   * after that fails with `TargetGone`; to keep it, copy it with `saveAs` first. In a `{ directory }` of yours,
+   * the file stays after the context closes, and `path` still returns it. After `delete`, it fails with
+   * `DownloadDeleted`.
    *
    * **Example** (Checking a download's size on disk)
    *
@@ -213,9 +221,20 @@ export interface Download extends Pipeable.Pipeable, Inspectable.Inspectable {
    */
   readonly path: Effect.Effect<FilePath.Local, DownloadError | Target.TargetGone | Deadline.Timeout>
   /**
-   * Deletes the file, waiting under the deadline in force for the download to end; one that didn't complete has
-   * none, and one whose context closed took it along. Running it again does nothing. After it, `path`, `saveAs`
-   * and `stream` fail with `DownloadDeleted`. A `saveAs` already copying finishes first.
+   * Deletes the file, waiting under the deadline in force for the download to end. Running it again does nothing,
+   * and after it `path`, `saveAs`, and `stream` fail with `DownloadDeleted`.
+   *
+   * **Details**
+   *
+   * A download that didn't complete has no file, and one in a context's default temporary download directory
+   * went with the context once it closed: deleting either succeeds. A file in a `{ directory }` of yours is
+   * removed even after its context closed. A `saveAs` already copying finishes first.
+   *
+   * **Gotchas**
+   *
+   * Removing a file needs the program's `FileSystem`, which a launched browser's layer provides. Without one,
+   * deleting a file that is still there fails with `Unsupported` (`downloads.read`), and the download stays
+   * readable.
    *
    * **Example** (Deleting a large export once it is checked)
    *
@@ -430,6 +449,20 @@ export class DownloadFailed extends Schema.Error<DownloadFailed>("@usestrider/br
 
 /**
  * Reason for reading a download whose file `delete` removed.
+ *
+ * **Example** (Reading a download only while its file is kept)
+ *
+ * ```ts import.meta.vitest
+ * import { Download } from "@usestrider/browser"
+ * import { Effect, Option } from "effect"
+ *
+ * const pathIfKept = Effect.fn("pathIfKept")(function*(download: Download.Download) {
+ *   return yield* download.path.pipe(
+ *     Effect.map(Option.some),
+ *     Effect.catchReason("DownloadError", "DownloadDeleted", () => Effect.succeedNone)
+ *   )
+ * })
+ * ```
  *
  * @stability unstable
  * @category reasons

@@ -11,7 +11,7 @@
       "url": "/docs/api/browser/Download#Download.path"
     }
   ],
-  "notes": "Waits for completion; the file lives in the context's download directory until the context closes or delete removes it.",
+  "notes": "Waits for completion. A context's default temporary directory is removed with the context, after which path fails TargetGone; a caller-owned directory keeps the file until delete.",
   "capabilities": [
     "downloads"
   ],
