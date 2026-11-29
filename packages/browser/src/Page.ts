@@ -271,6 +271,18 @@ export type ScreenshotOptions = ScreenshotFormat & {
  * })
  * ```
  *
+ * **Example** (Capturing the viewport with its animations stopped)
+ *
+ * ```ts import.meta.vitest
+ * import { Page } from "@usestrider/browser"
+ * import { Effect } from "effect"
+ *
+ * const captureStill = Effect.fn("captureStill")(function*(page: Page.Page) {
+ *   const options: Page.ControlScreenshotOptions = { animations: "disabled" }
+ *   return yield* page.screenshot(options)
+ * })
+ * ```
+ *
  * @stability unstable
  * @category models
  * @since 0.1.0
