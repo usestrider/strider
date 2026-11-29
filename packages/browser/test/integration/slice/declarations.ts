@@ -1100,7 +1100,8 @@ export const declarations = (
               ).length
             const read = `return fetch('/cached.js?released').then((r) => r.status)`
             yield* Effect.scoped(Effect.gen(function*() {
-              yield* page.route(`${origin}/cached.js*`, () => Route.continue)
+              yield* page.route(`${origin}/cached.js*`, () =>
+                Route.continue)
               assert.strictEqual(yield* run(page, origin, read), 200)
             }))
             assert.strictEqual(yield* run(page, origin, read), 200)
@@ -1147,7 +1148,9 @@ export const declarations = (
               (server) =>
                 Effect.promise(() =>
                   new Promise<void>((resolve) => {
-                    server.close(() => resolve())
+                    server.close(() =>
+                      resolve()
+                    )
                     server.closeAllConnections()
                   })
                 )
@@ -1241,10 +1244,8 @@ export const declarations = (
                 password: Redacted.make("secret")
               }
             })
-            yield* canceled.context.route("**", () =>
-              Route.fallthrough, { phase: "auth" })
-            const cancel = yield* canceled.route("**", () =>
-              Route.continue, { phase: "auth" })
+            yield* canceled.context.route("**", () => Route.fallthrough, { phase: "auth" })
+            const cancel = yield* canceled.route("**", () => Route.continue, { phase: "auth" })
             yield* canceled.goto(`${origin}/auth`)
             yield* canceled.getByText("who are you?").pipe(Expect.toBeVisible)
             yield* cancel.remove
