@@ -353,6 +353,44 @@ describe("Firefox window reuse", () => {
         timeout
       )
       it.effect(
+        "sets a reused window's page in a context without routes to the cache once its creation answers",
+        () =>
+          Effect.gen(function*() {
+            const world = yield* open
+            const served = yield* site
+            const routed = yield* world.context()
+            const plain = yield* world.context()
+            yield* closed(world, yield* world.adapter.createPage(plain))
+            assert.strictEqual((yield* settledOn(world.blanks, 1)).length, 1)
+            // Another context's route makes the session bypass the cache
+            yield* world.adapter.declare({ _tag: "UserContext", context: routed }, {
+              _tag: "Intercept",
+              patterns: [`${served.origin}/json*`],
+              phases: ["request"]
+            })
+            yield* world.adapter.createPage(plain)
+            const create = world.wire.findIndex(({ message, sent }) =>
+              sent && message.method === "browsingContext.create" && message.params.type === "tab" &&
+              message.params.background === false
+            )
+            assert.notStrictEqual(create, -1, "the page didn't reuse the idle window")
+            const id = world.wire[create]!.message.id
+            const reply = world.wire.findIndex(({ message, sent }) => !sent && message.id === id)
+            assert.strictEqual(world.wire[reply]!.message.type, "success")
+            const page = world.wire[reply]!.message.result.context as string
+            const sets = world.wire.flatMap(({ message, sent }, at) =>
+              sent && message.method === "network.setCacheBehavior" && message.params.cacheBehavior === "default" &&
+                message.params.contexts?.includes(page)
+                ? [at]
+                : []
+            )
+            // Firefox gives a tab the session's setting as its top-level browsing context attaches again during
+            // its creation, so a setting of its own sent before the reply is sent once more after it
+            assert.isTrue(sets.some((at) => at > reply), "no setting of its own after the reply")
+          }),
+        timeout
+      )
+      it.effect(
         "takes back the blank tab a refused close added, leaving the page alone in its window",
         () =>
           Effect.gen(function*() {
