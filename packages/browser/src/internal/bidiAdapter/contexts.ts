@@ -66,7 +66,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         const blank = windows.pages.get(params.context)
         windows.pages.delete(params.context)
         windows.added.delete(params.context)
-        // Its window, kept by its blank tab, is idle; its context keeps at most `Windows.maxIdle`
+        // Its window, kept by its blank tab, is idle; the browser keeps at most `Windows.maxIdle`
         if (blank !== undefined && windows.blanks.has(blank)) {
           const extra = Windows.idle(state, blank)
           if (extra.length > 0) {
@@ -391,42 +391,42 @@ export const removeUserContext = Effect.fnUntraced(function*(state: State, id: U
 })
 
 /**
- * Opens a blank tab in the window of `page`, in its user context, so the window outlives the page and closes with the
- * context. Contexts held back while it was unanswered are folded once it answers, except the blank tab itself.
+ * Opens a blank tab, in the default user context, in the window of `page`, so the window outlives the page and its
+ * user context. Contexts held back while it was unanswered are folded once it answers, except the blank tab itself.
  */
-const openBlank = (state: State, page: BrowsingContext.BrowsingContext, userContext: BrowserBidi.UserContext) =>
+const openBlank = (state: State, page: BrowsingContext.BrowsingContext) =>
   Effect.suspend(() => {
     const windows = Windows.of(state)
-    windows.pending.set(userContext, (windows.pending.get(userContext) ?? 0) + 1)
-    return state.send(BrowsingContext.create({ type: "tab", referenceContext: page, background: true, userContext }))
-      .pipe(
-        Effect.tap((created) => Effect.sync(() => windows.blanks.set(created.context, userContext))),
-        Effect.ensuring(Effect.sync(() => {
-          const left = (windows.pending.get(userContext) ?? 1) - 1
-          if (left > 0) {
-            windows.pending.set(userContext, left)
-            return
-          }
-          windows.pending.delete(userContext)
-          // In the order they came
-          const parked = windows.parked.filter((info) => info.userContext === userContext)
-          windows.parked.splice(0, windows.parked.length, ...windows.parked.filter((info) => !parked.includes(info)))
-          for (const info of parked) {
-            if (windows.blanks.has(info.context)) continue
-            const navigable = addNavigable(state, info, state.adopting)
-            if (navigable !== undefined && navigable.parent === undefined) state.buffer.later(applyCache(state))
-          }
-        }))
-      )
+    windows.pending++
+    return state.send(
+      BrowsingContext.create({
+        type: "tab",
+        referenceContext: page,
+        background: true,
+        // Firefox puts a tab in its reference context's user context unless told otherwise
+        userContext: Windows.blankUserContext as BrowserBidi.UserContext
+      })
+    ).pipe(
+      Effect.tap((created) => Effect.sync(() => windows.blanks.add(created.context))),
+      Effect.ensuring(Effect.sync(() => {
+        windows.pending--
+        if (windows.pending > 0) return
+        for (const info of windows.parked.splice(0)) {
+          if (windows.blanks.has(info.context)) continue
+          const navigable = addNavigable(state, info, state.adopting)
+          if (navigable !== undefined && navigable.parent === undefined) state.buffer.later(applyCache(state))
+        }
+      }))
+    )
   })
 
 export const createPage = Effect.fnUntraced(function*(state: State, id: UserContext.Id) {
   const context = yield* contextOf(state, id)
   // A window of its own, as Chromium's pages are (QUIRKS.md, Q70): a tab behind another renders about once a
   // second, too seldom to act on, and a window keeps rendering whichever page came last (Q71). An idle window,
-  // whose page closed, is reused: the page opens as a tab in front of its blank tab, alone there but for it
+  // whose page closed, in any user context, is reused: the page opens as a tab in front of its blank tab, alone there but for it
   const windows = Windows.of(state)
-  const blank = Windows.take(state, context.bidi)
+  const blank = Windows.take(state)
   const created = yield* Kit.protocol(
     state.send(
       blank === undefined
@@ -466,7 +466,7 @@ export const closePage = Effect.fnUntraced(
     // The reply may wait on a beforeunload prompt, which the context's end reports
     state.buffer.start(
       (keep
-        ? openBlank(state, navigable.bidi, navigable.context.bidi).pipe(
+        ? openBlank(state, navigable.bidi).pipe(
           Effect.tap((created) =>
             Effect.sync(() => {
               windows.pages.set(navigable.bidi, created.context)

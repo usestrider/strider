@@ -43,6 +43,7 @@ import * as Obligations from "./bidiAdapter/obligations.ts"
 import * as State from "./bidiAdapter/state.ts"
 import * as Storage from "./bidiAdapter/storage.ts"
 import * as Tree from "./bidiAdapter/tree.ts"
+import * as Windows from "./bidiAdapter/windows.ts"
 import * as BidiWire from "./bidiWire.ts"
 import * as BrowserClock from "./browserClock.ts"
 import * as Declarations from "./declarations.ts"
@@ -425,6 +426,13 @@ export const connect: (
     if (options.ownership === "launched" && options.exited !== undefined) {
       const exited = options.exited
       yield* Effect.addFinalizer(() => Launch.closeGracefully("Firefox.close", BidiBrowser.close().pipe(on), exited))
+    }
+    // A browser Strider didn't launch outlives the connection: its idle windows, Strider's own, close before the
+    // session ends
+    if (options.ownership !== "launched") {
+      yield* Effect.addFinalizer(() =>
+        Windows.closeIdle(state).pipe(Effect.timeoutOption("1 second"), Effect.ignore, BrowserClock.onLive)
+      )
     }
 
     return {
