@@ -5872,6 +5872,27 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           }))
         }), timeout)
 
+      it.effect(
+        "refuses a drop with Unsupported when the native DragEvent constructor is missing",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<div id="zone" ondragover="event.preventDefault()" style="width:100px;height:100px">Zone</div>`
+            )
+            const page = yield* newPage
+            yield* page.goto(url)
+            const removeConstructor = () => {
+              Object.defineProperty(globalThis, "DragEvent", { value: undefined, configurable: true })
+            }
+            if (yield* supports("isolatedWorlds")) yield* page.evaluate(removeConstructor)
+            else yield* page.evaluateInMainWorld(removeConstructor)
+            const error = yield* page.locator("#zone").drop({ data: { "text/plain": "hello" } }).pipe(Effect.flip)
+            assert.strictEqual(error._tag, "LocatorError")
+            if (error._tag === "LocatorError") assert.strictEqual(error.reason._tag, "Unsupported")
+          })),
+        timeout
+      )
+
       it.effect("drops files and data onto an element, a local file read by the library", () =>
         Effect.gen(function*() {
           const { url } = yield* fixture(() =>
