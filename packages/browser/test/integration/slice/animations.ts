@@ -31,7 +31,7 @@ const infinite = (extra = "") =>
 const opened = Effect.fnUntraced(function*(html: string) {
   const served = yield* site
   const page = yield* newPage
-  yield* page.goto(fixtureUrl(served.origin, html))
+  yield* page.goto(fixtureUrl(served.origin, html), { waitUntil: "load" })
   return page
 })
 

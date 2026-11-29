@@ -22,6 +22,8 @@ const response = new NetworkResponse.NetworkResponse({
   status: 200 as NetworkResponse.StatusCode,
   statusText: "OK",
   httpVersion: Option.none(),
+  serverAddress: Option.none(),
+  securityDetails: Option.none(),
   headers: Headers.empty,
   servedBy: "network",
   at: 0 as NetworkResponse.NetworkResponse["at"]
@@ -45,7 +47,11 @@ const setup = (
   }
   Handles.registerPage(page, {
     grant,
-    entry: { id: "page" as Target.NavigableId, events: { response: channel } } as Model.PageEntry,
+    entry: {
+      id: "page" as Target.NavigableId,
+      events: { response: channel },
+      contextEntry: { state: { getUnsafe: () => ({ settings: { baseURL: undefined } }) } }
+    } as unknown as Model.PageEntry,
     runtime: { backend: "test", model: { adapter } } as unknown as Runtime.Runtime
   })
   const publish = Effect.gen(function*() {

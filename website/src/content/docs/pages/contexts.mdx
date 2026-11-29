@@ -47,7 +47,8 @@ const listed = Effect.fn("listed")(function*() {
 ```
 
 A context someone else made, such as one in a browser you attached to, is listed as an observed context, whose
-`control` gives access for a scope, as the default context's does. A context another client makes after you
+`control` gives access for a scope, as the default context's does, unless the launch
+[configured it](#configuring-the-default-context-at-launch). A context another client makes after you
 connect is listed once a page opens in it. On Chromium, a context another client removes stays listed until you
 disconnect, though its pages close.
 
@@ -125,6 +126,7 @@ It does not measure the window or document layout, and is available with inspect
 | `dialogs`        | what happens to a dialog no [handler](/docs/events/kinds#dialogs-and-file-choosers) decides: `"dismiss"` (the default), `"accept"`, `"leaveOpen"` |
 | [`downloads`](/docs/events/kinds#downloads) | a temporary directory (the default), `"deny"`, or `{ directory }`; on WebKit, which has no downloads, any value fails |
 | [`focus`](/docs/tools/testing#concurrent-pages) | `"emulated"` makes every page behave as if focused, not on Firefox or WebKit; otherwise only one has focus, and `toBeFocused` fails on the rest |
+| [`baseURL`](#a-base-url) | the URL that relative `goto` URLs and URL patterns resolve against |
 | `bypassCSP`      | `true` lets pages run the inline scripts, `eval`, and added scripts their Content Security Policy forbids, in every frame; Chromium only |
 | [`keyboardLayout`](/docs/pages/actions#keys) | the layout typing uses: `us` (the default), `uk`, `de`, `fr`, `es`, `it`           |
 | `eventLog`       | how many past events of each kind [`history`](/docs/events/events#history) keeps, for each page and for the context; 100 unless set |
@@ -191,12 +193,45 @@ Pages in such a context connect to sites over HTTP/1.1, since the proxy doesn't 
 context's service workers don't accept the proxy's certificate, so their own HTTPS requests may fail; the same
 holds for a service worker's requests to an untrusted site under `acceptInsecureCerts`.
 
+## A base URL
+
+`baseURL` is a URL the context resolves what its pages are given relative against, so a suite can name paths and
+leave the server's address in one place. `goto` resolves a URL that isn't absolute as a link on a page at the base
+would, and a route, WebSocket route, or event filter resolves a pattern that doesn't start with `*` or a scheme:
+
+```ts
+import { Browser, NetworkResponse, Route } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const localCart = Effect.fn("localCart")(function*() {
+  const context = yield* Browser.newContext({ baseURL: "http://localhost:3000/" })
+  const page = yield* context.newPage
+  // Matches http://localhost:3000/analytics/ and everything under it
+  yield* page.route("/analytics/**", () => Route.abort())
+  const cart = yield* NetworkResponse.next(page, { url: "/api/cart" })
+  // Opens http://localhost:3000/cart
+  yield* page.goto("/cart")
+  return (yield* cart).status
+}, Effect.scoped)
+```
+
+For `goto`, a path from `/` replaces the base's path, and one without a leading `/` replaces its last segment. A
+pattern is joined to the base the same way: `"//host/…"` takes the base's scheme, `"/…"` its scheme and host,
+`"?…"` and `"#…"` replace its query or fragment, `""` is the base without its fragment, keeping its path and query,
+and any other replaces its last segment, with `.` and `..` segments removed. The pattern's own text is kept as
+written, so its `*`, `**`, and `:name` parts still match as they would in a full URL. A host after `//` is lowercased
+and decoded as a URL's is only when that adds no pattern syntax, such as a `*` from `%2A`; otherwise it is kept as
+written, so `"//%2A.example/a"` matches no other host, as `"http://%2A.example/a"` doesn't. Userinfo before the host, as in `"//user@host/…"`, is kept as written. A WebSocket route's pattern takes `ws:` for the base's `http:` and `wss:` for `https:`. A pattern that
+starts with `*` or a scheme is used as given. The base is set when the context is created,
+by `newContext`, `newPage`, or a launch's [`defaultContext`](#configuring-the-default-context-at-launch). A base that
+isn't an absolute URL fails with `InvalidInput`; without one, a relative `goto` fails with `InvalidInput` too.
+
 ## Settings for a while
 
-`emulate` and `grant` apply settings for a state only some steps should see, such as the network dropping or a
-permission granted after a prompt, and restore what was there when their scope closes. `emulate` works on a
-context, for every page in it, popups included, or on a page, for that page alone; `grant` works only on a context,
-and not on WebKit:
+`emulate`, `grant`, and `deny` apply settings for a state only some steps should see, such as the network dropping
+or a permission granted after a prompt, and restore what was there when their scope closes. `emulate` works on a
+context, for every page in it, popups included, or on a page, for that page alone; `grant` and `deny` work only on a
+context, and not on WebKit:
 
 ```ts
 import { Expect, Page } from "@usestrider/browser"
@@ -216,6 +251,24 @@ const nearestStore = Effect.fn("nearestStore")(function*(page: Page.Page) {
     yield* page.context.emulate({ geolocation: { latitude: 52.52, longitude: 13.405 } })
     yield* page.getByRole("button", { name: "Use my location" }).click()
     yield* page.getByText("Nearest store: Mitte").pipe(Expect.toBeVisible)
+  }))
+})
+```
+
+`deny` refuses the permissions it names for its scope, as a visitor who said no would. For each permission and
+origin, the latest grant or denial that covers it wins, whether it names that origin or every origin, so a denial
+overrides an earlier grant of the same permission until it's removed, and removing the last one leaves the
+permission at `prompt` again:
+
+```ts
+import { Expect, Page } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const locationRefused = Effect.fn("locationRefused")(function*(page: Page.Page) {
+  yield* Effect.scoped(Effect.gen(function*() {
+    yield* page.context.deny(["geolocation"], { origin: "https://shop.example.com" })
+    yield* page.getByRole("button", { name: "Use my location" }).click()
+    yield* page.getByText("Enter your postcode instead").pipe(Expect.toBeVisible)
   }))
 })
 ```
@@ -283,6 +336,41 @@ const profileInbox = Effect.fn("profileInbox")(
   Effect.provide(AdasProfile)
 )
 ```
+
+## Configuring the default context at launch
+
+A launch's `defaultContext` takes the settings `Browser.newContext` takes and applies them to the default context,
+its first tab and every page opened in it later, for as long as the layer lasts. The context is then controlled
+for that time, and closing the layer undoes the settings without removing the context:
+
+```ts
+import { Browser } from "@usestrider/browser"
+import { Chromium } from "@usestrider/browser/chromium"
+import { Effect, Redacted } from "effect"
+
+const IntranetProfile = Chromium.layer({
+  executablePath: "/usr/bin/chromium",
+  userDataDir: "./profiles/ada",
+  defaultContext: {
+    httpCredentials: { username: "ada", password: Redacted.make("secret") },
+    downloads: { directory: "/tmp/intranet-downloads" }
+  }
+})
+
+const intranetHome = Effect.fn("intranetHome")(
+  function*() {
+    const browser = yield* Browser.Browser
+    const context = yield* browser.defaultContext.control
+    const [firstTab] = yield* context.pages.waitFor((pages) => pages.length > 0)
+    yield* firstTab!.goto("https://intranet.example.com")
+  },
+  Effect.scoped,
+  Effect.provide(IntranetProfile)
+)
+```
+
+A proxy, client certificates, request timings and sizes, and storage-state tracking can only be set on a context
+Strider creates, so a launch refuses them before the browser starts.
 
 ## Cookies and storage
 
