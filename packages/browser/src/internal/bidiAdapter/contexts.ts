@@ -454,7 +454,10 @@ export const createPage = Effect.fnUntraced(function*(state: State, id: UserCont
   if (navigable === undefined) {
     return yield* Effect.fail(Kit.gone({ _tag: "Browser" }, new L1Target.Vanished({})))
   }
-  // Its cache setting is in place before the caller's first navigation
+  // Its cache setting is in place before the caller's first navigation. Firefox answers a page's own setting sent
+  // while the create command runs, and then gives a new tab the session's as its top-level browsing context attaches
+  // again before the command answers, so a setting of its own is sent again now
+  state.cache.pages.delete(created.context)
   yield* Kit.protocol(applyCache(state))
   return navigable.id
 })
