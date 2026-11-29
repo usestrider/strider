@@ -83,6 +83,17 @@ const cssRect = (rect: { x: number; y: number; width: number; height: number }) 
   height: Pixels.Css.make(rect.height)
 })
 
+/**
+ * A tall page scrolled 100 pixels down, with a green band along the viewport's bottom edge, red below it and out of
+ * view, and an element above the viewport.
+ */
+const viewportEdge = `<body style="margin:0;height:3000px;background:white">` +
+  `<div id="above" style="position:absolute;top:0;left:0;width:50px;height:50px;background:blue"></div>` +
+  `<div id="band" style="position:absolute;left:0;width:100px;height:30px;background:rgb(30,170,90)"></div>` +
+  `<div id="below" style="position:absolute;left:0;width:100px;height:100px;background:rgb(200,30,30)"></div>` +
+  `<script>const edge = 100 + document.documentElement.clientHeight; band.style.top = (edge - 30) + "px"; ` +
+  `below.style.top = edge + "px"; scrollTo(0, 100)</script></body>`
+
 /** A PNG's size, from its header. */
 const pngSize = (png: Uint8Array) => {
   const view = new DataView(png.buffer, png.byteOffset, png.byteLength)
@@ -3548,6 +3559,93 @@ export const contents = (
           }))
         }), timeout)
 
+      it.effect("cuts a clip to the part the viewport shows when it isn't to go beyond it", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            // Scrolled 100 down: a green band at the viewport's bottom edge, and red below it, out of view
+            yield* page.goto(
+              fixtureUrl(origin, `<!DOCTYPE html>${viewportEdge}`),
+              { waitUntil: "load" }
+            )
+            const { height, ratio, scrolled } = yield* page.evaluateInMainWorld(() => ({
+              height: document.documentElement.clientHeight,
+              ratio: devicePixelRatio,
+              scrolled: scrollY
+            }))
+            assert.strictEqual(scrolled, 100)
+            const png = yield* page.screenshot({
+              area: { clip: cssRect({ x: 0, y: 70 + height, width: 100, height: 130 }) },
+              beyondViewport: false
+            })
+            assert.deepStrictEqual(pngSize(png), { width: 100 * ratio, height: 30 * ratio })
+            const bottom = pngRegion(png, { x: 50 * ratio, y: 28 * ratio, width: 1, height: 1 })
+            assert.deepStrictEqual(bottom[0], [30, 170, 90, 255])
+            // On the viewport it changes nothing
+            const viewport = yield* page.screenshot({ beyondViewport: false })
+            assert.deepStrictEqual(pngSize(viewport), pngSize(yield* page.screenshot()))
+          }))
+        }), timeout)
+
+      it.effect("refuses an area wholly out of view, and a full page, when a capture isn't to go beyond it", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(fixtureUrl(origin, `<!DOCTYPE html>${viewportEdge}`), { waitUntil: "load" })
+            const inputOf = (exit: Exit.Exit<Uint8Array, Page.PageError | unknown>) => {
+              const reason = (reasonOf(exit) as unknown as Page.PageError | undefined)?.reason
+              return reason?._tag === "InvalidInput" ? reason.input : reason?._tag
+            }
+            const outOfView = yield* Effect.exit(
+              page.screenshot({
+                area: { clip: cssRect({ x: 0, y: 2500, width: 50, height: 50 }) },
+                beyondViewport: false
+              })
+            )
+            assert.strictEqual(inputOf(outOfView), "area")
+            const above = yield* Effect.exit(
+              page.screenshot({ area: { element: page.locator("#above") }, beyondViewport: false })
+            )
+            assert.strictEqual(inputOf(above), "area")
+            const fullPage = yield* Effect.exit(page.screenshot({ area: "fullPage", beyondViewport: false }))
+            assert.strictEqual(inputOf(fullPage), "beyondViewport")
+          }))
+        }), timeout)
+
+      it.effect("scales a clip's image where the backend can, and refuses a scale that isn't positive", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(fixtureUrl(origin, `<!DOCTYPE html><p>hi</p>`), { waitUntil: "load" })
+            const ratio = yield* page.evaluateInMainWorld(() =>
+              devicePixelRatio
+            )
+            const doubled = yield* Effect.exit(
+              page.screenshot({ area: { clip: { ...cssRect({ x: 0, y: 0, width: 20, height: 10 }), scale: 2 } } })
+            )
+            if (yield* supports("screenshot.clipScale")) {
+              assert.isTrue(Exit.isSuccess(doubled))
+              if (Exit.isSuccess(doubled)) {
+                assert.deepStrictEqual(pngSize(doubled.value), { width: 40 * ratio, height: 20 * ratio })
+              }
+            } else {
+              assert.deepInclude((reasonOf(doubled) as unknown as Page.PageError).reason, {
+                _tag: "Unsupported",
+                capability: "screenshot.clipScale"
+              })
+            }
+            const zero = reasonOf(
+              yield* Effect.exit(
+                page.screenshot({ area: { clip: { ...cssRect({ x: 0, y: 0, width: 20, height: 10 }), scale: 0 } } })
+              )
+            ) as unknown as Page.PageError
+            assert.deepInclude(zero.reason, { _tag: "InvalidInput", input: "area" })
+          }))
+        }), timeout)
+
       it.effect("removes screenshot masks when interrupted before the drawing reply arrives", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
@@ -3588,7 +3686,9 @@ export const contents = (
             assert.strictEqual(yield* page.locator(Locator.xpath("//strider-mask")).count, 0)
             yield* Fiber.interrupt(pending)
             assert.strictEqual(
-              yield* page.evaluateInMainWorld(() => document.querySelectorAll("strider-mask").length),
+              yield* page.evaluateInMainWorld(() =>
+                document.querySelectorAll("strider-mask").length
+              ),
               0
             )
           }))
@@ -3627,7 +3727,9 @@ export const contents = (
             )
             const pending = yield* page.screenshot({ mask: [target] }).pipe(
               Deadline.within("1 second"),
-              Effect.onExit(() => Deferred.succeed(ended, undefined)),
+              Effect.onExit(() =>
+                Deferred.succeed(ended, undefined)
+              ),
               Effect.forkChild
             )
             yield* Deferred.await(cleaning)
@@ -3799,7 +3901,11 @@ export const contents = (
                 Effect.andThen(original(...args))
               )
             )
-            yield* Effect.addFinalizer(() => Effect.sync(() => hook.mockRestore()))
+            yield* Effect.addFinalizer(() =>
+              Effect.sync(() =>
+                hook.mockRestore()
+              )
+            )
             yield* page.screenshot()
             assert.strictEqual(yield* color, "rgb(255, 0, 0)")
             assert.strictEqual(during, "rgba(0, 0, 0, 0)")
@@ -3834,11 +3940,7 @@ export const contents = (
                 Effect.andThen(original(...args))
               )
             )
-            yield* Effect.addFinalizer(() =>
-              Effect.sync(() =>
-                hook.mockRestore()
-              )
-            )
+            yield* Effect.addFinalizer(() => Effect.sync(() => hook.mockRestore()))
             yield* page.screenshot()
             assert.strictEqual(during, "rgba(0, 0, 0, 0)")
           }))
@@ -3857,7 +3959,9 @@ export const contents = (
               { waitUntil: "load" }
             )
             yield* page.locator("#field").focus()
-            const ratio = yield* page.evaluateInMainWorld(() => devicePixelRatio)
+            const ratio = yield* page.evaluateInMainWorld(() =>
+              devicePixelRatio
+            )
             // Each capture of the field's box, a blink apart, so a caret that shows in any of them is seen
             for (let i = 0; i < 6; i++) {
               const png = yield* page.screenshot()
