@@ -180,7 +180,8 @@ const LocatorTypeId = "~@usestrider/browser/Locator"
  * An HTML drag the page dispatches, run in the isolated world with the element and the
  * target: untrusted events sharing one `DataTransfer`, in the order HTML's drag-and-drop model fires them, with a
  * drop only where the `dragover` was canceled. Its points are the positions given, from each padding box, or the
- * centres; the target's events go to the element at its point when that is in the target. Returns what came of it.
+ * centres; the target's events go to the element at its point when that is in the target. Returns what came of it:
+ * `"unsupported"`, before anything is dispatched, when the document has no native `DataTransfer` or `DragEvent`.
  */
 const syntheticDrag = (
   source: Element,
@@ -188,7 +189,8 @@ const syntheticDrag = (
   from: { readonly x: number; readonly y: number } | null,
   to: { readonly x: number; readonly y: number } | null,
   keys: { readonly altKey: boolean; readonly ctrlKey: boolean; readonly metaKey: boolean; readonly shiftKey: boolean }
-): "dropped" | "refused" | "canceled" => {
+): "dropped" | "refused" | "canceled" | "unsupported" => {
+  if (typeof DataTransfer !== "function" || typeof DragEvent !== "function") return "unsupported"
   const pointIn = (element: Element, position: { readonly x: number; readonly y: number } | null) => {
     const box = element.getBoundingClientRect()
     return position === null
@@ -1241,7 +1243,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           )
           // The element went between the checks and now: check again
           if (found._tag !== "Found") return { retry: { _tag: "NoMatch" } } as const
-          const accepted = yield* FileInputImpl.drop(owner.runtime, found.node, made, {
+          const outcome = yield* FileInputImpl.drop(owner.runtime, found.node, made, {
             data,
             position: options?.position === undefined ? null : { x: options.position.x, y: options.position.y },
             dispatch: record,
@@ -1259,8 +1261,12 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
               )
               : this.error(operation, failure.reason, id)
           ))
-          yield* Effect.annotateCurrentSpan("browser.drop.outcome", accepted ? "dropped" : "refused")
-          if (!accepted) {
+          if (outcome === "unsupported") {
+            record.markNotSent()
+            return yield* Effect.fail(this.unsupportedDrag(operation, id))
+          }
+          yield* Effect.annotateCurrentSpan("browser.drop.outcome", outcome)
+          if (outcome === "refused") {
             return yield* Effect.fail(this.error(
               operation,
               new Locator.DropRefused({
@@ -1273,6 +1279,19 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         })
     ).pipe(
       Effect.annotateSpans({ "browser.drop.files": files.length, "browser.drop.data": data.length })
+    )
+  }
+
+  /** A drag or drop the document can't make: it has no native `DataTransfer` or `DragEvent` constructor. */
+  private unsupportedDrag(operation: string, id: Diagnostics.OperationId) {
+    return this.error(
+      operation,
+      new Reason.Unsupported({
+        capability: "dom.eventConstructor",
+        backend: this.owner.runtime.backend,
+        hint: "The target document does not provide the native DataTransfer and DragEvent constructors"
+      }),
+      id
     )
   }
 
@@ -1359,6 +1378,10 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           )
           : this.error(operation, failure.reason, id)
       ))
+      if (outcome === "unsupported") {
+        record.markNotSent()
+        return yield* Effect.fail(this.unsupportedDrag(operation, id))
+      }
       yield* Effect.annotateCurrentSpan("browser.drag.outcome", String(outcome))
       return "done" as const
     })

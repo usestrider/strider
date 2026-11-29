@@ -5873,11 +5873,11 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
         }), timeout)
 
       it.effect(
-        "refuses a drop with Unsupported when the native DragEvent constructor is missing",
+        "refuses a drop and a synthetic drag with Unsupported when the native DragEvent constructor is missing",
         () =>
           Effect.scoped(Effect.gen(function*() {
             const { url } = yield* fixture(() =>
-              `<div id="zone" ondragover="event.preventDefault()" style="width:100px;height:100px">Zone</div>`
+              `<div id="card" draggable="true" ondragstart="this.textContent = 'started'">Card</div><div id="zone" ondragover="event.preventDefault()" style="width:100px;height:100px">Zone</div>`
             )
             const page = yield* newPage
             yield* page.goto(url)
@@ -5889,6 +5889,12 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             const error = yield* page.locator("#zone").drop({ data: { "text/plain": "hello" } }).pipe(Effect.flip)
             assert.strictEqual(error._tag, "LocatorError")
             if (error._tag === "LocatorError") assert.strictEqual(error.reason._tag, "Unsupported")
+            // A synthetic drag needs the same constructors, and is refused before its dragstart
+            const drag = yield* page.locator("#card").dragTo(page.locator("#zone"), { html: "synthetic" }).pipe(
+              Effect.flip
+            )
+            assert(Locator.isLocatorError(drag) && drag.reason._tag === "Unsupported", String(drag))
+            assert.strictEqual(yield* page.locator("#card").readText, "Card")
           })),
         timeout
       )

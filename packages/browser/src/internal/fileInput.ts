@@ -367,7 +367,8 @@ function beginDrop(): Collector {
  * A drop the page dispatches onto the element: one `DataTransfer` with the collected files, then the data entries,
  * and untrusted `dragenter` and `dragover` at the point, `position` from the padding box or the centre, on the
  * element there when it is inside this one; then `drop` where the `dragover` was canceled, or else `dragleave`.
- * Returns whether the element accepted it.
+ * Returns what came of it: `"unsupported"`, before anything is dispatched, when the document has no native
+ * `DataTransfer` or `DragEvent` constructor.
  */
 function dropCollected(
   collector: Collector | null,
@@ -375,6 +376,7 @@ function dropCollected(
   position: { readonly x: number; readonly y: number } | null,
   entries: ReadonlyArray<readonly [string, string]>
 ) {
+  if (typeof DataTransfer !== "function" || typeof DragEvent !== "function") return "unsupported"
   const box = element.getBoundingClientRect()
   const at = position === null
     ? { x: box.left + box.width / 2, y: box.top + box.height / 2 }
@@ -405,12 +407,12 @@ function dropCollected(
     dataTransfer.dropEffect = "none"
     fire("dragleave")
   }
-  return accepted
+  return accepted ? "dropped" : "refused"
 }
 
 /**
  * Drops files and data onto the element: each file sent in acknowledged chunks to a collector in the isolated world
- * (the page's on stock WebKit), then the drop's events dispatched there. Succeeds with whether the element accepted.
+ * (the page's on stock WebKit), then the drop's events dispatched there. Succeeds with what came of it.
  */
 export const drop = Effect.fnUntraced(
   function*(runtime: Runtime.Runtime, node: Adapter.NodeBinding, files: ReadonlyArray<TransferFile>, options: {
@@ -450,7 +452,8 @@ export const drop = Effect.fnUntraced(
     const rest = yield* Evaluation.toLocal([options.position, options.data], realm, 2)
     const dispatch = (collector: Adapter.LocalValue) =>
       call(dropCollected, [collector, { _tag: "Node", node }, ...rest], "value", options.at, options.dispatch).pipe(
-        Effect.map((result) => result.type === "boolean" && result.value)
+        Effect.flatMap(Evaluation.fromRemote),
+        Effect.map((result) => result as "dropped" | "refused" | "unsupported")
       )
     if (files.length === 0) return yield* dispatch((yield* Evaluation.toLocal([null], realm))[0]!)
     return yield* Effect.scoped(Effect.gen(function*() {
@@ -467,7 +470,14 @@ export const drop = Effect.fnUntraced(
         }
       )
       if (!("handle" in collector) || collector.handle === undefined) {
-        return yield* Effect.die(new Error("The page made no collector for the dropped files"))
+        return yield* Effect.fail({
+          _tag: "Reason" as const,
+          reason: new Reason.BackendFailure({
+            kind: "IncompatibleResponse",
+            method: "Locator.drop",
+            hint: "The page made no collector for the dropped files"
+          })
+        })
       }
       const handle: Adapter.LocalValue = { _tag: "Handle", handle: collector.handle }
       for (const file of files) yield* sendFile(runtime, call, handle, realm, file)
