@@ -2245,6 +2245,27 @@ describe("Chromium empty screenshot errors", () => {
 })
 
 describe("Chromium screenshot viewport containment", () => {
+  it.effect("multiplies a clip scale by the CSS pixel scale", () =>
+    Effect.gen(function*() {
+      const h = yield* sentHeaders()
+      const ready = h.facts.find((fact) => fact._tag === "PageReady")!
+      assert(ready._tag === "PageReady")
+      const pending = yield* Effect.forkScoped(h.connection.screenshot(ready.page, {
+        format: "png",
+        quality: Option.none(),
+        fullPage: false,
+        scale: "css",
+        omitBackground: false,
+        clipScale: 3,
+        clip: Option.some({ x: 10, y: 20, width: 40, height: 30 })
+      }))
+      const capture = yield* Queue.take(h.captures)
+      // The peer reports devicePixelRatio 2: three output pixels per CSS pixel means native scale 1.5.
+      assert.deepStrictEqual(capture.params?.clip, { x: 10, y: 20, width: 40, height: 30, scale: 1.5 })
+      yield* replyCapture(h.browser, capture)
+      yield* Fiber.join(pending)
+    }).pipe(onTestClock))
+
   for (
     const [name, clip, beyond] of [
       ["scrolled viewport edges", { x: 10, y: 20, width: 800, height: 600 }, false],
