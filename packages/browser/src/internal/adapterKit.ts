@@ -116,8 +116,9 @@ export const refuseClose = (ending: Ending): void => {
  * Ends the browser for every client: marks it closing, for `BrowserClosed`, until the browser refuses, sends
  * `close`, and waits for `ended`,
  * a launched browser's exit or else the connection's end. A reply the connection's end cuts off is the close
- * taking effect, not a failure; any other failure of `close` fails. On a connection already ended, it has nothing
- * left to do.
+ * taking effect, not a failure; any other failure of `close` fails. A `close` sent with no reply in time
+ * (`NoReply`) may still take effect, so it keeps the browser marked closing; any other failure is a refusal. On a
+ * connection already ended, it has nothing left to do.
  */
 export const closeBrowser = (
   ending: Ending,
@@ -132,7 +133,9 @@ export const closeBrowser = (
           (error) => error.reason._tag === "SessionEnded" && error.reason.why === "connectionLost",
           () => Effect.void
         ),
-        Effect.tapError(() => Effect.sync(() => refuseClose(ending))),
+        Effect.tapError((error) =>
+          error.reason._tag === "NoReply" ? Effect.void : Effect.sync(() => refuseClose(ending))
+        ),
         Effect.mapError(protocolError)
       ),
       Effect.ignore(ended)
