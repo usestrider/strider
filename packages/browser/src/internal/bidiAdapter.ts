@@ -29,7 +29,7 @@ import * as Browser from "../Browser.ts"
 import * as Protocol from "../protocol/Protocol.ts"
 import type * as Transport from "../protocol/Transport.ts"
 import * as L1Target from "../Target.ts"
-import type * as Adapter from "./adapter.ts"
+import * as Adapter from "./adapter.ts"
 import * as Kit from "./adapterKit.ts"
 import * as Capture from "./bidiAdapter/capture.ts"
 import * as Contexts from "./bidiAdapter/contexts.ts"
@@ -76,6 +76,7 @@ export const capabilities = (info: Browser.Info, ownership: Adapter.ConnectOptio
         "missing native phases remain unavailable; TLS timing is not exposed",
         "successful completion only; redirect end may be an observation bound"
       ]),
+      entry("input.frameBoundaries", "supported"),
       entry("input.topLevelDesignMode", "unsupported", [
         "Firefox cannot focus an input in a top-level design-mode document; native typing reaches the document body"
       ]),
@@ -497,8 +498,10 @@ export const connect: (
         ),
       cookies: (context) => Storage.cookies(state, context),
       setCookies: (context, list) => Storage.setCookies(state, context, list),
+      deleteCookies: (context, list) => Storage.setCookies(state, context, Adapter.expired(list)),
       clearCookies: (context) => Storage.clearCookies(state, context),
-      grantPermissions: (context, origin, permissions) => Storage.grantPermissions(state, context, origin, permissions),
+      grantPermissions: (context, origin, permissions, setting) =>
+        Storage.grantPermissions(state, context, origin, permissions, setting),
       resetPermissions: (context) => Storage.resetPermissions(state, context),
       responseBody: (hop) => Network.responseBody(state, hop),
       captureRequestBody: (request, limit) => Network.captureRequestBody(state, request, limit),

@@ -256,14 +256,16 @@ const makeContext = (
         },
         pattern,
         handler,
-        (options?.phase ?? "request") as P
+        (options?.phase ?? "request") as P,
+        options?.times
       )) as UserContext.UserContext["route"],
     routeWebSocket: (pattern, handler, options) => WebSocketRoutes.register(runtime, entry, handler, pattern, options),
     exposeBinding: (name, schemas, handler) => Bindings.expose(runtime, entry, undefined, name, schemas, handler),
     addInitScript: (script, options) =>
       InitScripts.add({ runtime, scope: declared, operation: "UserContext.addInitScript" }, entry.id, script, options),
     emulate: (settings) => Emulation.emulate({ runtime, scope: declared, operation: "UserContext.emulate" }, settings),
-    grant: (permissions, options) => Grants.grant(runtime, entry, "UserContext.grant", permissions, options),
+    grant: (permissions, options) => Grants.grant(runtime, entry, "UserContext.grant", "granted", permissions, options),
+    deny: (permissions, options) => Grants.grant(runtime, entry, "UserContext.deny", "denied", permissions, options),
     [Equal.symbol](that: unknown) {
       return UserContext.isUserContext(that) && that.id === entry.id
     },
@@ -425,7 +427,8 @@ const makeDeniedContext = (
       ),
     addInitScript: () => declaration("UserContext.addInitScript"),
     emulate: () => declaration("UserContext.emulate"),
-    grant: () => declaration("UserContext.grant")
+    grant: () => declaration("UserContext.grant"),
+    deny: () => declaration("UserContext.deny")
   } as unknown as UserContext.UserContext
   Handles.registerContext(context, { runtime, entry, grant: Option.none() })
   return context
@@ -636,6 +639,18 @@ export const make = Effect.fnUntraced(function*(model: Model.Model) {
             input: "testIdAttribute",
             expected: "an HTML attribute name, such as \"data-qa\"",
             hint: "Use a non-empty name without whitespace, quotes, \">\", \"/\", \"=\", or control characters"
+          }),
+          id
+        ))
+      }
+      const baseURL = options?.baseURL === undefined ? undefined : URL.parse(options.baseURL)?.href
+      if (options?.baseURL !== undefined && baseURL === undefined) {
+        return yield* Effect.fail(contextError(
+          operation,
+          new Reason.InvalidInput({
+            input: "baseURL",
+            expected: "an absolute URL, such as \"http://localhost:3000/\"",
+            hint: `${JSON.stringify(options.baseURL)} doesn't parse as an absolute URL`
           }),
           id
         ))
@@ -871,7 +886,8 @@ export const make = Effect.fnUntraced(function*(model: Model.Model) {
         policy: adopt ? Option.none() : Option.some(options?.dialogs ?? "dismiss"),
         eventLog: options?.eventLog ?? settings.eventLog,
         keyboardLayout: options?.keyboardLayout ?? settings.keyboardLayout,
-        testIdAttribute: options?.testIdAttribute ?? settings.testIdAttribute
+        testIdAttribute: options?.testIdAttribute ?? settings.testIdAttribute,
+        baseURL: baseURL ?? settings.baseURL
       })
       const scope: Adapter.DeclarationScope = { _tag: "UserContext", context: created }
       // Set by the first of this scope's finalizers to run, below the declarations, ahead of their releases: the
@@ -957,7 +973,7 @@ export const make = Effect.fnUntraced(function*(model: Model.Model) {
         })
       )
       if (options?.permissions !== undefined) {
-        yield* Grants.grant(runtime, entry, operation, options.permissions, undefined).pipe(
+        yield* Grants.grant(runtime, entry, operation, "granted", options.permissions, undefined).pipe(
           Effect.mapError((error) =>
             Deadline.isTimeout(error)
               ? error
