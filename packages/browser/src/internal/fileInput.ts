@@ -360,6 +360,8 @@ export const setMade = Effect.fnUntraced(
   }
 )
 
+const dropOutcome = Evaluation.fromRemoteLiteral(["dropped", "refused", "unsupported"], "Locator.drop")
+
 function beginDrop(): Collector {
   return { files: [], parts: [] }
 }
@@ -452,8 +454,7 @@ export const drop = Effect.fnUntraced(
     const rest = yield* Evaluation.toLocal([options.position, options.data], realm, 2)
     const dispatch = (collector: Adapter.LocalValue) =>
       call(dropCollected, [collector, { _tag: "Node", node }, ...rest], "value", options.at, options.dispatch).pipe(
-        Effect.flatMap(Evaluation.fromRemote),
-        Effect.map((result) => result as "dropped" | "refused" | "unsupported")
+        Effect.flatMap(dropOutcome)
       )
     if (files.length === 0) return yield* dispatch((yield* Evaluation.toLocal([null], realm))[0]!)
     return yield* Effect.scoped(Effect.gen(function*() {

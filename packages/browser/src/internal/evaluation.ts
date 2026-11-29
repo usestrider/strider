@@ -17,6 +17,7 @@ import * as Exit from "effect/Exit"
 import * as Inspectable from "effect/Inspectable"
 import * as Option from "effect/Option"
 import { pipeArguments } from "effect/Pipeable"
+import * as Schema from "effect/Schema"
 import * as Scope from "effect/Scope"
 import * as Deadline from "../Deadline.ts"
 import type * as Diagnostics from "../Diagnostics.ts"
@@ -187,6 +188,31 @@ export const fromRemote = (value: Adapter.RemoteValue): Effect.Effect<unknown, F
       return Effect.fail(notSerializable(error))
     }
   })
+
+/**
+ * A library function's answer, decoded as one of the values it can return: any other is a backend's answer the
+ * library can't read, `BackendFailure{kind: "IncompatibleResponse"}` naming the operation.
+ */
+export const fromRemoteLiteral = <const Literals extends ReadonlyArray<string>>(
+  literals: Literals,
+  method: string
+) => {
+  const decode = Schema.decodeUnknownOption(Schema.Literals(literals))
+  return (value: Adapter.RemoteValue): Effect.Effect<Literals[number], Failure> =>
+    Effect.flatMap(fromRemote(value), (decoded) =>
+      Option.match(decode(decoded), {
+        onNone: () =>
+          Effect.fail({
+            _tag: "Reason" as const,
+            reason: new Reason.BackendFailure({
+              kind: "IncompatibleResponse",
+              method,
+              hint: `The page answered ${JSON.stringify(decoded) ?? String(decoded)}, not one of ${literals.join(", ")}`
+            })
+          }),
+        onSome: (literal) => Effect.succeed(literal as Literals[number])
+      }))
+}
 
 export interface Call {
   readonly releaseResult?: boolean | undefined

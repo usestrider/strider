@@ -227,6 +227,11 @@ const syntheticDrag = (
   return accepted ? "dropped" : "refused"
 }
 
+const syntheticDragOutcome = Evaluation.fromRemoteLiteral(
+  ["dropped", "refused", "canceled", "unsupported"],
+  "Locator.dragTo"
+)
+
 /** How a snapshot of this owner's page makes the locator for a ref. */
 export const locatorOn = (owner: Owner): Locate => (steps, label) => new LocatorImpl(owner, steps, label)
 
@@ -1259,7 +1264,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
                   ? Option.some("The page didn't answer before the deadline; the drop's events may have been sent")
                   : Option.none()
               )
-              : this.error(operation, failure.reason, id)
+              : this.error(operation, failure.reason, id, record.dispatch)
           ))
           if (outcome === "unsupported") {
             record.markNotSent()
@@ -1366,7 +1371,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           at: budget.at,
           id
         })
-        return yield* Evaluation.fromRemote(result)
+        return yield* syntheticDragOutcome(result)
       }).pipe(Effect.mapError((failure) =>
         failure._tag === "Gone"
           ? failure.error
@@ -1376,7 +1381,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
               ? Option.some("The page didn't answer before the deadline; the drag's events may have been sent")
               : Option.none()
           )
-          : this.error(operation, failure.reason, id)
+          : this.error(operation, failure.reason, id, record.dispatch)
       ))
       if (outcome === "unsupported") {
         record.markNotSent()
