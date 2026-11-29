@@ -256,9 +256,12 @@ describe("Locator.locator with a locator", () => {
       assert.throws(() => page.locator("input").within(other.locator("div")), /another page/)
       assert.throws(() => frame.locator(other.locator("input")), /another page/)
       assert.throws(() => page.locator("div").locator(frame.locator("input")), /another frame/)
-      assert.throws(() => frame.locator("div").locator(page.frame(page.locator("#b")).locator("input")), /another frame/)
+      assert.throws(
+        () => frame.locator("div").locator(page.frame(page.locator("#b")).locator("input")),
+        /another frame/
+      )
       assert.throws(() => frame.locator(page.frame(page.locator("#b")).locator("input")), /another frame/)
-      assert.throws(() => page.locator("input").within(frame.locator("div")), /another frame/)
+      assert.throws(() => frame.locator("input").within(page.locator("div")), /another frame/)
     }).pipe(Effect.scoped, Effect.provide(Browser.layerTest(""))))
 
   it.effect("names the page it was built from, the same object", () =>

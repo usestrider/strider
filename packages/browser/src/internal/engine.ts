@@ -87,6 +87,11 @@ export type Step =
   | { readonly _tag: "And"; readonly other: ReadonlyArray<Step> }
   | { readonly _tag: "Or"; readonly other: ReadonlyArray<Step> }
   /**
+   * Another locator's steps, run from each element so far, so its `nth`, `first` and `last` count within each one:
+   * every element they find, once, in document order.
+   */
+  | { readonly _tag: "Chain"; readonly steps: ReadonlyArray<Step> }
+  /**
    * A frame boundary: the steps before it find an iframe, and those after it resolve in
    * the iframe's document. L1 splits steps at each one before resolution; validation receives the complete query.
    */
@@ -2496,6 +2501,9 @@ export function engine(render: (root: SnapNode) => string) {
         case "Or":
           validateSteps(step.other)
           break
+        case "Chain":
+          validateSteps(step.steps)
+          break
       }
     }
   }
@@ -2539,6 +2547,12 @@ export function engine(render: (root: SnapNode) => string) {
             ...resolve(step.other)
           ])
           break
+        case "Chain": {
+          const found = new Set<Element>()
+          for (const scope of current) for (const element of resolve(step.steps, [scope])) found.add(element)
+          current = current.length === 1 ? Array.from(found) : treeOrder(found)
+          break
+        }
         case "Ref":
           current = [byRef(step)]
           break

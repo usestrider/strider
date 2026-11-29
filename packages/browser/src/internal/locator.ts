@@ -306,11 +306,23 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       attribute: testIdAttribute(this.owner)
     }])
   }
-  locator(selector: string | Locator.XPath) {
-    return this.with([...this.steps, selectorStep(selector)])
+  locator(selector: string | Locator.XPath | Locator.ReadonlyLocator) {
+    return Locator.isLocator(selector)
+      ? this.with([...this.steps, {
+        _tag: "Chain",
+        steps: relativeTo(this.steps, this.samePageLocator(selector, "locator"), "Locator.locator")
+      }])
+      : this.with([...this.steps, selectorStep(selector)])
+  }
+  get page() {
+    return this.owner.handle()
   }
 
   // Chainers
+  within(other: Locator.ReadonlyLocator) {
+    const outer = this.samePageLocator(other, "within")
+    return this.with([...outer.steps, { _tag: "Chain", steps: relativeTo(outer.steps, this, "Locator.within") }])
+  }
   frame(iframe: Locator.ReadonlyLocator): Locator.FrameLocator {
     const other = this.samePageLocator(iframe, "frame")
     const mine = Runtime.split(this.steps)
@@ -2298,6 +2310,23 @@ const testIdAttribute = (owner: Owner): string => owner.page.contextEntry.state.
 export const pageQueries = (owner: Owner): Locator.Queries<Locator.Locator> =>
   queries([], (steps) => new LocatorImpl(owner, steps), () => testIdAttribute(owner))
 
+/**
+ * The steps of `other` from the document `steps` end in: without the frames it shares with them, and as they are
+ * when it was built from the page. One in another frame, or a snapshot's ref, which names one element wherever it
+ * is, is a mistake in the code, a defect.
+ */
+const relativeTo = (steps: ReadonlyArray<Engine.Step>, other: LocatorImpl, member: string) => {
+  const prefix = steps.slice(0, steps.findLastIndex((step) => step._tag === "Frame" || step._tag === "AnyFrame") + 1)
+  const rest = startsWith(other.steps, prefix) ? other.steps.slice(prefix.length) : other.steps
+  if (rest.some((step) => step._tag === "Frame" || step._tag === "AnyFrame")) {
+    throw new Error(`${member}: the other locator is in another frame`)
+  }
+  if (rest.some((step) => step._tag === "Ref")) {
+    throw new Error(`${member}: the other locator is a snapshot's ref, which can't be found inside another locator`)
+  }
+  return rest
+}
+
 /** Whether `steps` begins with `prefix`. */
 const startsWith = (steps: ReadonlyArray<Engine.Step>, prefix: ReadonlyArray<Engine.Step>) =>
   prefix.length <= steps.length && JSON.stringify(steps.slice(0, prefix.length)) === JSON.stringify(prefix)
@@ -2313,6 +2342,15 @@ export const frameLocator = (owner: Owner, steps: ReadonlyArray<Engine.Step>): L
   const root = () => queries(inside, make, () => testIdAttribute(owner)).locator(":root") as LocatorImpl
   return {
     ...queries(inside, make, () => testIdAttribute(owner)),
+    locator: (selector: string | Locator.XPath | Locator.ReadonlyLocator) => {
+      if (!Locator.isLocator(selector)) {
+        return make([...inside, selectorStep(selector)])
+      }
+      if (!(selector instanceof LocatorImpl) || selector.owner.page.id !== owner.page.id) {
+        throw new Error("FrameLocator.locator: the other locator belongs to another page")
+      }
+      return make([...inside, ...relativeTo(inside, selector, "FrameLocator.locator")])
+    },
     owner: make(steps),
     frame: (iframe) => {
       if (!(iframe instanceof LocatorImpl) || iframe.owner.page.id !== owner.page.id) {

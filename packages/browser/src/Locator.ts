@@ -33,6 +33,7 @@ import * as Steps from "./internal/steps.ts"
 import type * as JSHandle from "./JSHandle.ts"
 import type * as Keyboard from "./Keyboard.ts"
 import type * as Mouse from "./Mouse.ts"
+import type * as Page from "./Page.ts"
 import * as Reason from "./Reason.ts"
 import type * as ScriptTag from "./ScriptTag.ts"
 import type * as Snapshot from "./Snapshot.ts"
@@ -519,7 +520,72 @@ export interface FilterOptions {
 export interface ReadonlyLocator
   extends Queries<ReadonlyLocator>, Pipeable.Pipeable, Equal.Equal, Inspectable.Inspectable
 {
-  readonly [TypeId]: typeof TypeId
+  locator(selector: string | XPath): ReadonlyLocator
+  /**
+   * The elements `other` finds inside each of this locator's matches, each once, in document order. `other`'s
+   * `nth`, `first` and `last` count within each match.
+   *
+   * **Details**
+   *
+   * `other` may be built from the page or from the same frame as this locator: the frames it shares with this
+   * locator are left out, so its query runs from each match.
+   *
+   * **Gotchas**
+   *
+   * A locator from another page or frame, or a snapshot's ref, is a mistake in the program, so it throws at once
+   * instead of failing as an effect.
+   *
+   * **Example** (Reading the price in each product card)
+   *
+   * ```ts import.meta.vitest
+   * import { Page } from "@usestrider/browser"
+   * import { Effect } from "effect"
+   *
+   * const pricedCards = Effect.fn("pricedCards")(function*(page: Page.ReadonlyPage) {
+   *   const price = page.getByTestId("price")
+   *   return yield* page.getByRole("article").locator(price).count
+   * })
+   * ```
+   */
+  locator(other: ReadonlyLocator): ReadonlyLocator
+  /**
+   * This locator's query, run inside each of `other`'s matches: `other.locator(this)`. Its `nth`, `first` and
+   * `last` count within each of `other`'s matches.
+   *
+   * **Gotchas**
+   *
+   * A locator from another page or frame is a mistake in the program, so it throws at once instead of failing as an
+   * effect.
+   *
+   * **Example** (Reading the second cell of every row)
+   *
+   * ```ts import.meta.vitest
+   * import { Page } from "@usestrider/browser"
+   * import { Effect } from "effect"
+   *
+   * const firstTotal = Effect.fn("firstTotal")(function*(page: Page.ReadonlyPage) {
+   *   const rows = page.getByRole("row")
+   *   return yield* page.getByRole("cell").nth(1).within(rows).first.readText
+   * })
+   * ```
+   */
+  within(other: ReadonlyLocator): ReadonlyLocator
+  /**
+   * The page this locator was built from: the same object, at the access it was built with, so a locator from a
+   * read-only page gives that read-only page. A snapshot's ref gives the page the snapshot was taken on.
+   *
+   * **Example** (Reading the URL of the page a locator belongs to)
+   *
+   * ```ts import.meta.vitest
+   * import { Locator } from "@usestrider/browser"
+   * import { Effect } from "effect"
+   *
+   * const whereShown = Effect.fn("whereShown")(function*(banner: Locator.ReadonlyLocator) {
+   *   return yield* banner.page.url
+   * })
+   * ```
+   */
+  readonly page: Page.ReadonlyPage
   /**
    * Enters an iframe inside this locator's matches, found by `iframe`'s query.
    *
@@ -1296,6 +1362,9 @@ export interface Locator extends ReadonlyLocator {
   getByTitle(text: string | RegExp, options?: TextOptions | undefined): Locator
   getByTestId(id: string | RegExp): Locator
   locator(selector: string | XPath): Locator
+  locator(other: ReadonlyLocator): Locator
+  within(other: ReadonlyLocator): Locator
+  readonly page: Page.Page
   frame(iframe: ReadonlyLocator): FrameLocator
   filter(options: FilterOptions): Locator
   and(other: ReadonlyLocator): Locator
@@ -2010,6 +2079,33 @@ export const relative: Queries<RelativeLocator> = Steps.relative
  * @since 0.1.0
  */
 export interface ReadonlyFrameLocator extends Queries<ReadonlyLocator> {
+  locator(selector: string | XPath): ReadonlyLocator
+  /**
+   * The elements `other` finds in the iframe's document.
+   *
+   * **Details**
+   *
+   * `other` may be built from the page or from this frame locator: the frames it shares with this one are left out,
+   * so its query runs in the iframe's document.
+   *
+   * **Gotchas**
+   *
+   * A locator from another page or frame, or a snapshot's ref, is a mistake in the program, so it throws at once
+   * instead of failing as an effect.
+   *
+   * **Example** (Finding the page's search field in an embedded copy of the page)
+   *
+   * ```ts import.meta.vitest
+   * import { Page } from "@usestrider/browser"
+   * import { Effect } from "effect"
+   *
+   * const previewSearch = Effect.fn("previewSearch")(function*(page: Page.Page) {
+   *   const search = page.getByRole("searchbox")
+   *   yield* page.frame(page.locator("iframe#preview")).locator(search).fill("boots")
+   * })
+   * ```
+   */
+  locator(other: ReadonlyLocator): ReadonlyLocator
   /**
    * The iframe element.
    *
@@ -2199,6 +2295,7 @@ export interface FrameLocator extends ReadonlyFrameLocator {
   getByTitle(text: string | RegExp, options?: TextOptions | undefined): Locator
   getByTestId(id: string | RegExp): Locator
   locator(selector: string | XPath): Locator
+  locator(other: ReadonlyLocator): Locator
   frame(iframe: ReadonlyLocator): FrameLocator
   readonly anyFrame: AnyFrameLocator
   readonly resolve: Effect.Effect<Frame.Frame, LocatorError | Target.TargetGone | Deadline.Timeout>

@@ -1053,6 +1053,69 @@ export const contents = (
           assert.strictEqual(yield* inside.count, 1)
         }), timeout)
 
+      it.effect("a locator chained under another counts its nth within each match", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const page = yield* SharedContext.newPage
+          yield* page.goto(
+            fixtureUrl(
+              origin,
+              "<table><tr><td>a1</td><td>a2</td></tr><tr><td>b1</td><td>b2</td></tr><tr><td>c1</td></tr></table>"
+            ),
+            { waitUntil: "load" }
+          )
+          const second = page.getByRole("cell").nth(1).within(page.getByRole("row"))
+          assert.strictEqual(yield* second.count, 2)
+          assert.deepStrictEqual(
+            yield* Effect.forEach(yield* second.all, (cell) =>
+              cell.readText),
+            ["a2", "b2"]
+          )
+          // Each element once, in document order, though nested rows' scopes overlap
+          const firsts = page.locator("table").locator(page.locator("tr").locator(page.locator("td").first))
+          assert.deepStrictEqual(
+            yield* Effect.forEach(yield* firsts.all, (cell) =>
+              cell.readText),
+            ["a1", "b1", "c1"]
+          )
+        }), timeout)
+
+      it.effect("a locator chained in a frame reads the other locator's query in the frame's document", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const page = yield* SharedContext.newPage
+          const child = fixtureUrl(origin, "<div><input value=\"inner\"></div>")
+          yield* page.goto(
+            fixtureUrl(origin, `<div><input value="outer"></div><iframe src="${child}"></iframe>`),
+            { waitUntil: "load" }
+          )
+          const input = page.locator("input")
+          const frame = page.frame(page.locator("iframe"))
+          assert.strictEqual(yield* page.locator("div").locator(input).readValue, "outer")
+          assert.strictEqual(yield* frame.locator(input).readValue, "inner")
+          assert.strictEqual(yield* frame.locator("div").locator(input).readValue, "inner")
+          assert.strictEqual(yield* frame.locator(page.locator("div")).locator("input").readValue, "inner")
+          // Built from the same frame: the frame it shares is left out
+          assert.strictEqual(yield* frame.locator("div").locator(frame.locator("input")).readValue, "inner")
+        }), timeout)
+
+      it.effect("a locator names the page it was built from, at the access it was built with", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const page = yield* SharedContext.newPage
+          yield* page.goto(fixtureUrl(origin, "<button>Save</button>"), { waitUntil: "load" })
+          assert.strictEqual(page.getByRole("button").page, page)
+          const snapshot = yield* page.snapshot()
+          const [ref] = [...snapshot.refs.keys()]
+          assert.strictEqual(snapshot.ref(ref!).page, page)
+          yield* Effect.scoped(Effect.gen(function*() {
+            const reader = yield* page.inspect
+            const button = reader.getByRole("button")
+            assert.strictEqual(button.page, reader)
+            assert.strictEqual(yield* button.page.locator("button").readText, "Save")
+          }))
+        }), timeout)
+
       it.effect("an XPath locator keeps only the elements its expression selects", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
@@ -1899,15 +1962,23 @@ export const contents = (
             const paragraph = yield* body.evaluateHandle((element) =>
               element.querySelector("p")!
             )
-            assert.strictEqual(yield* paragraph.evaluate((element) => element.id), "x")
+            assert.strictEqual(
+              yield* paragraph.evaluate((element) =>
+                element.id
+              ),
+              "x"
+            )
             const data = yield* page.evaluateHandle(() => ({ a: 1, list: [1, 2] }))
             assert.deepStrictEqual(yield* data.read, { a: 1, list: [1, 2] })
             // A handle passed as an argument crosses as itself
             assert.strictEqual(
-              yield* page.evaluate((value: { a: number }) => value.a + 1, data as unknown as { a: number }),
+              yield* page.evaluate((value: { a: number }) =>
+                value.a + 1, data as unknown as { a: number }),
               2
             )
-            const primitive = yield* page.evaluateHandle(() => 7)
+            const primitive = yield* page.evaluateHandle(() =>
+              7
+            )
             assert.strictEqual(yield* primitive.read, 7)
             yield* data.release
             yield* data.release
@@ -2057,7 +2128,8 @@ export const contents = (
             const worlds = yield* supports("isolatedWorlds")
             const crossed = reasonOf(
               yield* Effect.exit(page.evaluate(
-                (value: { answer: number }) => value.answer,
+                (value: { answer: number }) =>
+                  value.answer,
                 secret as unknown as {
                   answer: number
                 }
