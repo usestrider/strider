@@ -354,6 +354,13 @@ describe("failure trace runner lifecycle", () => {
     expect(passing).toHaveLength(1)
     expect(fs.readFileSync(passing[0]!, "utf8")).toContain("Passing.operation")
     expect(fs.readFileSync(passing[0]!, "utf8")).not.toContain("PASS_ONLY")
+    // Page creations leave one compact record each, without their raw traffic
+    const creations = fs.readFileSync(passing[0]!, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line))
+      .filter((entry) => entry.kind === "firefox-page-create").map((entry) => JSON.parse(entry.payload))
+    expect(creations).toEqual([
+      expect.objectContaining({ id: 1, mode: "built", outcome: "created" }),
+      expect.objectContaining({ id: 2, mode: "reused", outcome: "failed" })
+    ])
     for (const file of paths) fs.unlinkSync(file)
   }, 30_000)
 

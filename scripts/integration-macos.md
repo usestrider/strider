@@ -65,7 +65,9 @@ retained traces; do not turn macOS findings into skips.
 For a reviewed timing investigation, dispatch `gh workflow run integration.yml --ref <reviewed-branch> -f retain_diagnostics=true`.
 This selects only the macOS job, running `STRIDER_TRACE_RETAIN_PASSES=1 pnpm test:integration:macos --no-file-parallelism`.
 The uploader runs on success, failure or cancellation and retains the log, commit/OS/Node/browser-pin metadata and
-`.data/integration-failures/` for 14 days. Passing artifacts retain host/engine diagnostics and overflow/attribution markers, rather than raw protocol traffic, with a combined 16 MiB UTF-8 budget per
+`.data/integration-failures/` for 14 days. Passing artifacts retain host/engine diagnostics, overflow/attribution markers, and one `firefox-page-create` record per
+`browsingContext.create` (whether it built a window, reused an idle one or made a blank tab, and its outcome), rather
+than raw protocol traffic, with a combined 16 MiB UTF-8 budget per
 file, in addition to the recorder's existing failed-scope bounds. Empty passing scopes cost nothing; headers,
 entries, ownership metadata and omission markers are charged their actual UTF-8 sizes. Budget exhaustion is marked
 in the last passing artifact and logged; the retained tail
