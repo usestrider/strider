@@ -8,6 +8,7 @@ import type { Entry, Origin } from "./failureTrace.ts"
 import { connection } from "./failureTrace.ts"
 import { install, TraceBuffer } from "./failureTrace.ts"
 import * as FirefoxCrashReports from "./firefoxCrashReports.ts"
+import * as PageCallProbe from "./pageCallProbe.ts"
 import { summarize } from "./pointerRecipients.ts"
 import { installTransfer, TransferScope } from "./traceTransfer.ts"
 
@@ -90,7 +91,9 @@ const save = (file: string, trace: TraceBuffer, scope: string, passing = false):
   }
   if (passing && file !== sharedFile) {
     const needed = new Set(
-      entries.filter((entry) => /^(engine-round-|host-|pointer-|viewport-)/.test(entry.kind)).flatMap(ownershipKeys)
+      entries.filter((entry) =>
+        /^(engine-round-|content-window-|page-call-probe|host-|pointer-|viewport-)/.test(entry.kind)
+      ).flatMap(ownershipKeys)
     )
     const local = new Set(entries.filter((entry) => entry.kind === "connection").map(connectionKey))
     const replay = shared.entries().filter((entry) =>
@@ -103,7 +106,11 @@ const save = (file: string, trace: TraceBuffer, scope: string, passing = false):
     entries.unshift(...replay)
   }
   const diagnostics = passing
-    ? entries.filter((entry) => /^(engine-round-|host-|pointer-|viewport-|overflow$|attribution$)/.test(entry.kind))
+    ? entries.filter((entry) =>
+      /^(engine-round-|content-window-|page-call-probe|host-|pointer-|viewport-|overflow$|attribution$)/.test(
+        entry.kind
+      )
+    )
     : entries
   // Connection creation alone is not evidence and must not consume the passing budget.
   if (passing && diagnostics.length === 0) return undefined
@@ -288,7 +295,7 @@ export default class FailureTraceRunner extends TestRunner {
       active.delete(task.id)
     }
   }
-  override onAfterRunTask(task: RunnerTask) {
+  override async onAfterRunTask(task: RunnerTask) {
     super.onAfterRunTask(task)
     const running = active.get(task.id)
     if (running === undefined) return
@@ -310,6 +317,18 @@ export default class FailureTraceRunner extends TestRunner {
       }
     } catch (error) {
       console.error("Couldn't keep Firefox's crash reports", error)
+    }
+    // On hosted macOS, the runner's processes and load as the case failed. A capture that fails is logged and changes
+    // neither the case's result nor its trace.
+    if (failed) {
+      try {
+        const capture = await PageCallProbe.failed(task.name)
+        if (capture !== undefined) {
+          running.trace.record("page-call-probe", "page-call-probe", JSON.stringify(PageCallProbe.summary(capture)))
+        }
+      } catch (error) {
+        console.error("Couldn't capture the runner's processes", error)
+      }
     }
     const file = failed || retainPasses || diagnosticTest(task)
       ? save(filename(task, "test"), running.trace, task.name, !failed && !diagnosticTest(task))

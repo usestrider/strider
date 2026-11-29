@@ -136,6 +136,17 @@ probe's own commands are not traced as processes. `adapter/StallProbe.test.ts` s
 answers, with the threshold lowered, and names a `python3` child holding an exclusive `flock` on a `settings.dat` in a
 crash database the test creates.
 
+A page-call probe (`test/integration/pageCallProbe.ts`) snapshots the runner while `STRIDER_MACOS_CRASH_DATABASE`
+is set: `ps -axo pid,ppid,stat,%cpu,time,rss,etime,wchan,command` of every process and `uptime`, each with its own
+5 s timeout and at most 128 KiB of output. It takes one when a call into a Firefox page, an engine round or a
+`contentWindow` read that finds an iframe's frame, has gone 50 ms without a reply, in parallel and without
+blocking the call: at most one every 20 s in each test process, and none while another is running. The reply disarms
+it. It also takes one for every case that fails, on any backend, as the case finishes and before its trace is saved,
+whatever the interval. Each is written to `.data/macos-crash-reports/page-call-probe-<node pid>-<n>.json`, at most
+256 files per run, and as a `page-call-probe` entry in the case's failure trace, with each command's first 2 KiB.
+It runs no `sample` and stops no process.
+The page-side timing that goes with it is recorded on every backend and platform (`failureTrace.ts`).
+
 The worker test and deliberate-crash test, plus both files' shared contexts, retain their ordinary bounded
 protocol/process histories on passing runs too. These four scopes are independent of the optional 16 MiB
 passing-diagnostics budget. Match native dump time/PID against these traces and the deliberate-crash marker;
