@@ -18,7 +18,7 @@ import * as https from "node:https"
 import type * as net from "node:net"
 import * as os from "node:os"
 import * as path from "node:path"
-import { supports } from "./capabilities.ts"
+import { status, supports } from "./capabilities.ts"
 
 const timeout = 60_000
 
@@ -43,6 +43,7 @@ class Site extends Context.Service<Site, {
   readonly secure: string
   readonly downloads: string
   readonly sampled: ReadonlyArray<Sampled>
+  readonly proxyServer: string
   /** The URLs the launch's proxy was asked for, in order. */
   readonly proxied: ReadonlyArray<string>
 }>()("slice/launchedDefaultContext/Site") {}
@@ -159,7 +160,14 @@ export const launchedDefaultContext = (
       const proxyPort = yield* proxy(proxied, sampled.includes("userContexts.proxy.credentials"))
       return Layer.merge(
         launch(options(origin, downloads, proxyPort)),
-        Layer.succeed(Site)({ origin, secure: secureOrigin, downloads, sampled, proxied })
+        Layer.succeed(Site)({
+          origin,
+          secure: secureOrigin,
+          downloads,
+          sampled,
+          proxied,
+          proxyServer: `http://127.0.0.1:${proxyPort}`
+        })
       )
     }))
 
@@ -261,6 +269,34 @@ export const launchedDefaultContext = (
           assert.deepStrictEqual(site.proxied.slice(before), [])
           assert.notInclude(site.proxied.join(" "), "bypassed.test")
           assert.notInclude(site.proxied.join(" "), "127.0.0.1")
+        }).pipe(Effect.scoped), timeout)
+
+      it.effect("retains the launch proxy's credential binding for later contexts", () =>
+        Effect.gen(function*() {
+          if ((yield* status("userContexts.proxy.credentials")) !== "partial") {
+            return
+          }
+          const site = yield* Site
+          for (const password of ["different-proxy-password", undefined]) {
+            const error = yield* Browser.newContext({
+              proxy: {
+                server: site.proxyServer,
+                ...(password === undefined ? {} : {
+                  credentials: { username: "proxy", password: Redacted.make(password) }
+                })
+              }
+            }).pipe(Effect.flip)
+            assert(UserContext.isUserContextError(error) && error.reason._tag === "Unsupported")
+            assert.strictEqual(error.reason.capability, "userContexts.proxy.credentials.isolation")
+          }
+          // Matching credentials remain usable after the conflicting creations were refused.
+          const page = yield* Browser.newPage({
+            proxy: {
+              server: site.proxyServer,
+              credentials: { username: "proxy", password: Redacted.make("secret") }
+            }
+          })
+          assert.strictEqual(yield* load(page, "http://proxied.test/"), "proxied")
         }).pipe(Effect.scoped), timeout)
     })
 
