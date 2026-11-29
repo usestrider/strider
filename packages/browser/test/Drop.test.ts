@@ -14,6 +14,7 @@ for (
   const scenario of [
     "missing collector",
     "missing upload collector",
+    "unexpected drop result",
     "unanswered data drop",
     "unanswered file drop"
   ] as const
@@ -32,6 +33,9 @@ for (
         evaluate: (_realm, call) => {
           if (call.functionDeclaration.includes("function dropCollected")) {
             dispatched++
+            if (scenario === "unexpected drop result") {
+              return Effect.succeed({ _tag: "Value", value: { type: "undefined" } })
+            }
             return Effect.never
           }
           return Effect.succeed({
@@ -72,15 +76,36 @@ for (
       const action = scenario === "missing upload collector"
         ? page.locator("#zone").setInputFiles(FileInput.bytes("large.txt", "text/plain", new Uint8Array(65_537)))
         : page.locator("#zone").drop(
-          scenario === "unanswered data drop"
+          scenario === "unanswered data drop" || scenario === "unexpected drop result"
             ? { data: { "text/plain": "hello" } }
             : { files: FileInput.bytes("hello.txt", "text/plain", new TextEncoder().encode("hello")) }
         )
-      const error = yield* action.pipe(Deadline.within("200 millis"), Effect.flip)
+      const result = yield* action.pipe(Deadline.within("200 millis"), Effect.result)
+      assert.strictEqual(result._tag, "Failure", "an unexpected backend reply must not make the drop succeed")
+      if (result._tag !== "Failure") return
+      const error = result.failure
+      if (scenario === "unexpected drop result") {
+        assert.strictEqual(dispatched, 1)
+        assert.strictEqual(error._tag, "LocatorError")
+        if (error._tag === "LocatorError") {
+          assert.strictEqual(error.reason._tag, "BackendFailure")
+          if (error.reason._tag === "BackendFailure") {
+            assert.strictEqual(error.reason.kind, "IncompatibleResponse")
+          }
+        }
+        return
+      }
       if (scenario.startsWith("missing")) {
         assert.strictEqual(error._tag, "LocatorError")
         if (scenario === "missing upload collector" && error._tag === "LocatorError") {
           assert.strictEqual(error.reason._tag, "InvalidInput")
+        }
+        if (scenario === "missing collector" && error._tag === "LocatorError") {
+          assert.strictEqual(error.reason._tag, "BackendFailure")
+          if (error.reason._tag === "BackendFailure") {
+            assert.strictEqual(error.reason.kind, "IncompatibleResponse")
+            assert.strictEqual(error.reason.method, "Locator.drop")
+          }
         }
         assert.strictEqual(dispatched, 0)
       } else {
