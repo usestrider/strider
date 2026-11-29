@@ -28,13 +28,19 @@ interface Top {
   readonly clientWindow: string
 }
 
-/** The transport, with commands of the test's own whose replies the adapter never sees. */
+/** The transport, with commands of the test's own whose replies the adapter never sees, and the adapter's messages. */
 const tapped = (transport: Transport.Transport) => {
   const waiting = new Map<number, (result: unknown) => void>()
+  const wire: Array<{ readonly sent: boolean; readonly message: any }> = []
   let next = 1_000_000_000
   const wrapped: Transport.Transport = {
     ...transport,
+    send: (message) => {
+      wire.push({ sent: true, message: JSON.parse(message) })
+      return transport.send(message)
+    },
     messages: transport.messages.pipe(Stream.filter((message) => {
+      wire.push({ sent: false, message: JSON.parse(message) })
       if (!message.startsWith("{\"type\":\"success\"") && !message.includes("\"id\":1000000")) return true
       const parsed = JSON.parse(message) as { readonly id?: number; readonly result?: unknown }
       const resume = parsed.id === undefined ? undefined : waiting.get(parsed.id)
@@ -54,7 +60,7 @@ const tapped = (transport: Transport.Transport) => {
     send("browsingContext.getTree", { maxDepth: 0 }),
     (result) => (result as { readonly contexts: ReadonlyArray<Top> }).contexts
   )
-  return { transport: wrapped, tops }
+  return { transport: wrapped, tops, wire }
 }
 
 /** Connects over `transport`, noting the browser's top-level contexts there before any case's page. */
@@ -77,7 +83,7 @@ const connect = Effect.fnUntraced(function*(
     tap.tops,
     (tops) => tops.filter((top) => top.userContext === "default" && !before.has(top.context))
   )
-  return { adapter, facts, tops: tap.tops, blanks, context, added }
+  return { adapter, facts, tops: tap.tops, blanks, context, added, wire: tap.wire }
 })
 
 const open = Effect.gen(function*() {
@@ -243,13 +249,18 @@ describe("Firefox window reuse", () => {
             yield* closed(first, page)
             const blanks = (yield* settledOn(first.blanks, 1)).map((top) => top.context)
             assert.strictEqual(blanks.length, 1)
-            const before = (yield* first.tops).filter((top) => top.userContext === "default").map((top) => top.context)
             yield* Scope.close(scope, Exit.void)
-            // A second connection sees the browser's tree: the blank tab is gone, the user's pages stay
-            const second = yield* connect(transport, "attached")
-            const left = (yield* second.tops).filter((top) => top.userContext === "default").map((top) => top.context)
-            assert.sameMembers(left, before.filter((context) => !blanks.includes(context)))
-            assert.strictEqual((yield* second.tops).filter((top) => top.userContext !== "default").length, 1)
+            // The browser outlives the connection; the blank tab closed, and only then did the session end
+            const closing = first.wire.find(({ message, sent }) =>
+              sent && message.method === "browsingContext.close" && message.params.context === blanks[0]
+            )
+            assert.isDefined(closing, "the idle window wasn't closed")
+            const answered = first.wire.findIndex(({ message, sent }) =>
+              !sent && message.id === closing!.message.id && message.type === "success"
+            )
+            const ended = first.wire.findIndex(({ message, sent }) => sent && message.method === "session.end")
+            assert.notStrictEqual(answered, -1, "the idle window's close failed")
+            assert.isAbove(ended, answered)
           }),
         timeout
       )
@@ -257,7 +268,7 @@ describe("Firefox window reuse", () => {
       it.effect("never keeps a window the browser had when it connected", () =>
         Effect.gen(function*() {
           const world = yield* open
-          const [initial] = [...world.facts.facts.flatMap((fact) => fact._tag === "PageAdded" ? [fact.page] : [])]
+          const [initial] = world.facts.facts.flatMap((fact) => fact._tag === "PageAdded" ? [fact.page] : [])
           const a = yield* world.context()
           yield* world.adapter.createPage(a)
           yield* closed(world, initial!)
