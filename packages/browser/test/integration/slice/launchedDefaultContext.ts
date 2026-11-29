@@ -236,33 +236,33 @@ export const launchedDefaultContext = (
             "hello, download"
           )
         }).pipe(Effect.scoped), timeout)
-    })
 
-    it.effect("sends the default context's requests through the launch's proxy, and no other context's", () =>
-      Effect.gen(function*() {
-        const site = yield* Site
-        const context = yield* (yield* Browser.Browser).defaultContext.control
-        const [startup] = yield* context.pages.waitFor((pages) =>
-          pages.length > 0
-        )
-        const opened = yield* context.newPage
-        for (const each of [startup!, opened]) {
+      it.effect("sends the default context's requests through the launch's proxy, and no other context's", () =>
+        Effect.gen(function*() {
+          const site = yield* Site
+          const context = yield* (yield* Browser.Browser).defaultContext.control
+          const [startup] = yield* context.pages.waitFor((pages) =>
+            pages.length > 0
+          )
+          const opened = yield* context.newPage
+          for (const each of [startup!, opened]) {
+            const before = site.proxied.length
+            assert.strictEqual(yield* load(each, "http://proxied.test/"), "proxied")
+            assert.include(site.proxied.slice(before), "http://proxied.test/")
+            // A bypassed host and loopback go direct: the first has no address, and the second is the site
+            assert.isUndefined(yield* load(each, "http://bypassed.test/"))
+            assert.strictEqual(yield* load(each, `${site.origin}/`), "hello")
+          }
+          // A context created without a proxy goes direct, as it would in a browser launched without one
+          const other = yield* Browser.newPage()
           const before = site.proxied.length
-          assert.strictEqual(yield* load(each, "http://proxied.test/"), "proxied")
-          assert.include(site.proxied.slice(before), "http://proxied.test/")
-          // A bypassed host and loopback go direct: the first has no address, and the second is the site
-          assert.isUndefined(yield* load(each, "http://bypassed.test/"))
-          assert.strictEqual(yield* load(each, `${site.origin}/`), "hello")
-        }
-        // A context created without a proxy goes direct, as it would in a browser launched without one
-        const other = yield* Browser.newPage()
-        const before = site.proxied.length
-        assert.isUndefined(yield* load(other, "http://proxied.test/"))
-        assert.strictEqual(yield* load(other, `${site.origin}/`), "hello")
-        assert.deepStrictEqual(site.proxied.slice(before), [])
-        assert.notInclude(site.proxied.join(" "), "bypassed.test")
-        assert.notInclude(site.proxied.join(" "), "127.0.0.1")
-      }).pipe(Effect.scoped), timeout)
+          assert.isUndefined(yield* load(other, "http://proxied.test/"))
+          assert.strictEqual(yield* load(other, `${site.origin}/`), "hello")
+          assert.deepStrictEqual(site.proxied.slice(before), [])
+          assert.notInclude(site.proxied.join(" "), "bypassed.test")
+          assert.notInclude(site.proxied.join(" "), "127.0.0.1")
+        }).pipe(Effect.scoped), timeout)
+    })
 
     it.effect("refuses a creation-only option the backend can't set at launch", () =>
       Effect.gen(function*() {
