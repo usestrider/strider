@@ -6130,6 +6130,34 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           }))
         }), timeout)
 
+      it.effect("keeps a held right-hand modifier when the same key is pressed again", () =>
+        Effect.gen(function*() {
+          const { url } = yield* fixture(() =>
+            `<input id="i"><p id="log"></p><script>for (const type of ['keydown', 'keyup']) addEventListener(type, e => document.getElementById('log').textContent += type + ':' + e.key + ':' + e.code + ':' + e.location + ' ')</script>`
+          )
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            yield* page.locator("#i").focus()
+            const held = yield* page.keyboard.hold("ShiftRight")
+            yield* page.keyboard.press("ShiftRight")
+            yield* page.keyboard.press("KeyA")
+            yield* held.release
+            const events = (yield* page.locator("#log").readText).trim().split(" ")
+            const shifts = events.filter((event) => event.includes(":Shift:"))
+            assert.deepStrictEqual(
+              shifts.filter((event) => event !== `${event.split(":")[0]}:Shift:ShiftRight:2`),
+              [],
+              events.join(" ")
+            )
+            assert.deepStrictEqual(
+              [shifts[0], shifts.at(-1), events.filter((event) => event.includes(":KeyA:"))],
+              ["keydown:Shift:ShiftRight:2", "keyup:Shift:ShiftRight:2", ["keydown:A:KeyA:0", "keyup:A:KeyA:0"]],
+              events.join(" ")
+            )
+          }))
+        }), timeout)
+
       it.effect(
         "checks both modifier sides introduced by one press before sending input",
         () =>
