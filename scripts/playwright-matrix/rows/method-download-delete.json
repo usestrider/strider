@@ -3,10 +3,18 @@
   "upstream": [
     "method:Download.delete"
   ],
-  "status": "missing",
-  "api": [],
-  "notes": "Download exposes bytes, status, completion, saveAs and cancellation. It does not expose this file-path, deletion or originating Page operation.",
-  "capabilities": [],
+  "status": "has",
+  "api": [
+    {
+      "module": "Download",
+      "symbol": "Download.delete",
+      "url": "/docs/api/browser/Download#Download.delete"
+    }
+  ],
+  "notes": "Waits for the download to end; afterwards path, saveAs and stream fail with DownloadDeleted, and context close removes any file left.",
+  "capabilities": [
+    "downloads"
+  ],
   "audit": {
     "sources": [
       "packages/browser/src/Download.ts"
