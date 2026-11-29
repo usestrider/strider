@@ -293,8 +293,9 @@ export type ControlScreenshotOptions = ScreenshotOptions & {
    * frame and open shadow root. `"allow"` leaves them running. `"disabled"` finishes the ones that end, firing
    * their `transitionend` and `animationend` events and waiting one animation frame for the handlers, and cancels
    * the infinite ones, which are captured as they are before they start and play again from the start after the
-   * capture. Animations that start during the capture are stopped the same way. One at a playback rate of 0 is
-   * left as it is.
+   * capture. Animations that start during the capture, or that a handler plays again, are stopped the same way,
+   * an animation frame at a time until a frame finds nothing playing and no new shadow root, within the capture's
+   * deadline. One at a playback rate of 0 is left as it is.
    *
    * **Gotchas**
    *
