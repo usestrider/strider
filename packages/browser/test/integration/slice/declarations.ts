@@ -2657,7 +2657,7 @@ export const declarations = (
           yield* page.evaluateInMainWorld(() => {
             Reflect.set(window, "__fired", false)
             setTimeout(() =>
-              Reflect.set(window, "__fired", true), 120_000)
+              Reflect.set(window, "__fired", true), 90_000)
           })
           const at = Date.now() + 60_000
           yield* page.clock.pauseAt(at)
