@@ -12,5 +12,5 @@ launchedDefaultContext(
     Firefox.layer({ executablePath: firefox.executable, defaultContext }).pipe(
       Layer.provide(Layer.mergeAll(NodeServices.layer, NodeSocket.layerWebSocketConstructor))
     ),
-  ["interception.auth", "downloads", "acceptInsecureCerts"]
+  ["interception.auth", "downloads", "acceptInsecureCerts", "userContexts.proxy.credentials"]
 )
