@@ -24,6 +24,7 @@ import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import * as Headers from "effect/http/Headers"
+import * as HttpBody from "effect/http/HttpBody"
 import * as HttpClientRequest from "effect/http/HttpClientRequest"
 import * as HttpServerResponse from "effect/http/HttpServerResponse"
 import type * as Layer from "effect/Layer"
@@ -657,6 +658,160 @@ export const declarations = (
           }))
         }), timeout)
 
+      it.effect("passes a changed request to the routes below, which continue it as changed", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            const seen: Array<unknown> = []
+            yield* page.route(`${origin}/echo*`, (intercepted) =>
+              Effect.gen(function*() {
+                const body = yield* intercepted.requestBody
+                const { headers, method } = intercepted.request
+                seen.push([
+                  method,
+                  headers["x-added"],
+                  headers["x-removed"],
+                  Option.map(body, (bytes) =>
+                    new TextDecoder().decode(bytes))
+                ])
+                return yield* Route.continue
+              }))
+            yield* page.route(`${origin}/echo*`, () =>
+              Route.fallthroughWith((request) =>
+                request.pipe(
+                  HttpClientRequest.setHeader("x-added", "1"),
+                  HttpClientRequest.removeHeader("x-removed"),
+                  HttpClientRequest.setMethod("PUT"),
+                  HttpClientRequest.bodyText("changed")
+                )
+              ))
+            const result = yield* run(
+              page,
+              origin,
+              `const echo = await fetch('/echo', { method: 'POST', headers: { 'x-removed': '1' }, body: 'hello' }).then((r) => r.json());
+               return [echo.method, echo.headers['x-added'], echo.headers['x-removed'] ?? null, echo.body]`
+            )
+            assert.deepStrictEqual(seen, [["PUT", "1", undefined, Option.some("changed")]])
+            assert.deepStrictEqual(result, ["PUT", "1", null, "changed"])
+          }))
+        }), timeout)
+
+      it.effect("preserves content type for later routes and the server after a header-only change", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            const seen: Array<string | undefined> = []
+            yield* page.route(`${origin}/echo*`, ({ request }) => {
+              seen.push(request.headers["content-type"])
+              return Route.continue
+            })
+            yield* page.route(`${origin}/echo*`, () =>
+              Route.fallthroughWith(HttpClientRequest.setHeader("x-added", "yes")))
+            const result = yield* run(
+              page,
+              origin,
+              `const echo = await fetch('/echo', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' }).then((r) => r.json());
+               return [echo.headers['content-type'] ?? null, echo.body, echo.headers['x-added']]`
+            )
+            assert.deepStrictEqual([seen, result], [["application/json"], ["application/json", "{}", "yes"]])
+          }))
+        }), timeout)
+
+      it.effect("removes a body supplied by an earlier route before continuing", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            const bodies: Array<string> = []
+            yield* page.route(`${origin}/echo*`, (intercepted) =>
+              Effect.gen(function*() {
+                const body = yield* intercepted.requestBody
+                bodies.push(Option.match(body, {
+                  onNone: () =>
+                    "",
+                  onSome: (bytes) =>
+                    new TextDecoder().decode(bytes)
+                }))
+                return yield* Route.continue
+              }))
+            yield* page.route(`${origin}/echo*`, () =>
+              Route.fallthroughWith(HttpClientRequest.setBody(HttpBody.empty)))
+            yield* page.route(`${origin}/echo*`, () =>
+              Route.fallthroughWith(HttpClientRequest.bodyText("replacement")))
+            const result = yield* run(
+              page,
+              origin,
+              `return fetch('/echo', { method: 'POST', body: 'original' }).then((r) => r.json()).then((r) => r.body)`
+            )
+            assert.deepStrictEqual([bodies, result], [[""], ""])
+          }))
+        }), timeout)
+
+      it.effect("matches the routes below a changed request against its new URL", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            const seen: Array<string> = []
+            const below = yield* page.route(`${origin}/echo*`, (intercepted) => {
+              seen.push(intercepted.request.url)
+              return Route.continueWith(HttpClientRequest.setHeader("x-last", "1"))
+            })
+            yield* page.route(`${origin}/json*`, () =>
+              Route.fallthroughWith((request) =>
+                request.pipe(
+                  HttpClientRequest.setUrl(`${origin}/echo?moved`),
+                  HttpClientRequest.setHeader("x-first", "1")
+                )
+              ))
+            const result = (yield* run(page, origin, `return fetch('/json').then((r) => r.json())`)) as {
+              readonly url?: string
+              readonly headers?: Record<string, string>
+            }
+            assert.deepStrictEqual(seen, [`${origin}/echo?moved`])
+            assert.strictEqual(yield* below.hits, 1)
+            // A backend that can't send a request to a new URL refuses the change, and the request continues as it was
+            if (yield* supports("interception.continueUrl")) {
+              assert.deepStrictEqual([result.url, result.headers?.["x-first"], result.headers?.["x-last"]], [
+                "/echo?moved",
+                "1",
+                "1"
+              ])
+            } else {
+              assert.deepStrictEqual(result as unknown, { hello: "world" })
+            }
+          }))
+        }), timeout)
+
+      it.effect("ends a changed request's chain with a fulfill, an abort, a failure, or the default", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.route(`${origin}/echo*`, (intercepted) => {
+              const { headers, url } = intercepted.request
+              return url.endsWith("fulfill")
+                ? Route.fulfill(json({ seen: headers["x-chain"] }))
+                : url.endsWith("abort")
+                ? Route.abort()
+                : url.endsWith("fail")
+                ? Effect.fail("no answer")
+                : Route.fallthrough
+            })
+            yield* page.route(`${origin}/echo*`, () =>
+              Route.fallthroughWith(HttpClientRequest.setHeader("x-chain", "1")))
+            const result = yield* run(
+              page,
+              origin,
+              `const read = (url) => fetch(url).then((r) => r.json(), () => 'blocked');
+               return [await read('/echo?fulfill'), await read('/echo?abort'), (await read('/echo?fail')).headers['x-chain'], (await read('/echo?default')).headers['x-chain']]`
+            )
+            assert.deepStrictEqual(result, [{ seen: "1" }, "blocked", "1", "1"])
+          }))
+        }), timeout)
+
       it.effect(
         "hands requests to the route under one with times once it has run that often, fallthrough included",
         () =>
@@ -945,7 +1100,8 @@ export const declarations = (
               ).length
             const read = `return fetch('/cached.js?released').then((r) => r.status)`
             yield* Effect.scoped(Effect.gen(function*() {
-              yield* page.route(`${origin}/cached.js*`, () => Route.continue)
+              yield* page.route(`${origin}/cached.js*`, () =>
+                Route.continue)
               assert.strictEqual(yield* run(page, origin, read), 200)
             }))
             assert.strictEqual(yield* run(page, origin, read), 200)
@@ -992,19 +1148,28 @@ export const declarations = (
               (server) =>
                 Effect.promise(() =>
                   new Promise<void>((resolve) => {
-                    server.close(() => resolve())
+                    server.close(() =>
+                      resolve()
+                    )
                     server.closeAllConnections()
                   })
                 )
             )
             const origin = `http://127.0.0.1:${(server.address() as net.AddressInfo).port}`
             const navigation = yield* page.goto(`${origin}/held`).pipe(Effect.forkChild)
-            yield* Effect.promise(() => arrival).pipe(Effect.timeout("10 seconds"))
-            const route = yield* page.route(`${origin}/cached.js`, () => Route.continue)
+            yield* Effect.promise(() =>
+              arrival
+            ).pipe(Effect.timeout("10 seconds"))
+            const route = yield* page.route(`${origin}/cached.js`, () =>
+              Route.continue)
             release()
             yield* Fiber.join(navigation)
             const out = page.locator("#out")
-            yield* Expect.that(out.readText, Condition.make("finished", (text: string) => text !== "pending"))
+            yield* Expect.that(
+              out.readText,
+              Condition.make("finished", (text: string) =>
+                text !== "pending")
+            )
             assert.deepStrictEqual(JSON.parse(yield* out.readText), [200, 200])
             assert.deepStrictEqual({ routed: yield* route.hits, served }, { routed: 2, served: 2 })
           }),
@@ -1018,7 +1183,8 @@ export const declarations = (
             const { origin, served } = yield* site
             yield* Effect.scoped(Effect.gen(function*() {
               const routed = yield* Browser.newContext()
-              yield* routed.route(`${origin}/cached.js*`, () => Route.continue)
+              yield* routed.route(`${origin}/cached.js*`, () =>
+                Route.continue)
               const other = yield* Browser.newContext()
               const page = yield* other.newPage
               const result = yield* run(
@@ -1027,7 +1193,9 @@ export const declarations = (
                 `const read = () => fetch('/cached.js?other').then((r) => r.status); return [await read(), await read()]`
               )
               assert.deepStrictEqual(result, [200, 200])
-              const requested = served.filter((request) => request.path === "/cached.js?other")
+              const requested = served.filter((request) =>
+                request.path === "/cached.js?other"
+              )
               assert.strictEqual(requested.length, cachesFetches[name] ? 1 : 2)
             }))
           }),
