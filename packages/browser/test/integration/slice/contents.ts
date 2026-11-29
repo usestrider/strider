@@ -3806,44 +3806,41 @@ export const contents = (
           }))
         }), timeout)
 
-      it.effect("styles a shadow root attached after capture styling and removes its sheet", () =>
+      it.effect("hides the caret by inheritance in a shadow root attached during the capture", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
           yield* Effect.scoped(Effect.gen(function*() {
             const page = yield* SharedContext.newPage
-            yield* page.goto(fixtureUrl(origin, `<body style="margin:0"><div id="host"></div></body>`), {
-              waitUntil: "load"
-            })
+            yield* page.goto(fixtureUrl(origin, `<body><div id="host"></div></body>`), { waitUntil: "load" })
             const host = page.locator("#host")
             assert(host instanceof LocatorImpl)
             const adapter = host.owner.runtime.model.adapter
             const original = adapter.screenshot
+            let during = ""
+            // A component attaches its shadow tree after the capture's stylesheet went in: the stylesheet doesn't
+            // reach the new root, but its elements inherit the host's transparent caret
             const hook = vi.spyOn(adapter, "screenshot").mockImplementation((...args) =>
               page.evaluateInMainWorld(() => {
-                // A component can attach its shadow tree between styling and the native capture.
-                document.querySelector("#host")!.attachShadow({ mode: "open" }).innerHTML =
-                  "<div style=\"width:40px;height:40px;background:red\"></div>"
-              }).pipe(Effect.orDie, Effect.andThen(original(...args)))
+                const root = document.querySelector("#host")!.attachShadow({ mode: "open" })
+                root.innerHTML = "<input>"
+                return getComputedStyle(root.querySelector("input")!).caretColor
+              }).pipe(
+                Effect.orDie,
+                Effect.tap((value) =>
+                  Effect.sync(() => {
+                    during = value
+                  })
+                ),
+                Effect.andThen(original(...args))
+              )
             )
             yield* Effect.addFinalizer(() =>
               Effect.sync(() =>
                 hook.mockRestore()
               )
             )
-            const ratio = yield* page.evaluateInMainWorld(() => devicePixelRatio)
-            const png = yield* page.screenshot({ style: "div { background: rgb(0,255,0) !important }" })
-            assert.strictEqual(
-              yield* page.evaluateInMainWorld(() =>
-                document.querySelector("#host")!.shadowRoot!.adoptedStyleSheets.length
-              ),
-              0
-            )
-            assert.deepStrictEqual(pngRegion(png, { x: 20 * ratio, y: 20 * ratio, width: 1, height: 1 })[0], [
-              0,
-              255,
-              0,
-              255
-            ])
+            yield* page.screenshot()
+            assert.strictEqual(during, "rgba(0, 0, 0, 0)")
           }))
         }), timeout)
 
