@@ -203,8 +203,6 @@ export interface Keyboard {
    * `"Shift"`, `"Control"`, `"Alt"`, and `"Meta"` press the left-hand keys. The numeric keypad types with Num Lock
    * on, so `"Numpad1"` types `1`. A letter's code types what the context's layout puts there.
    *
-   * @default `"Shift"`, `"Control"`, `"Alt"`, and `"Meta"` press the left-hand keys; the keypad types with Num Lock on
-   *
    * **Example** (Closing a menu with Escape)
    *
    * ```ts import.meta.vitest
@@ -216,6 +214,8 @@ export interface Keyboard {
    *   yield* page.keyboard.press("Escape")
    * })
    * ```
+   *
+   * @default `"Shift"`, `"Control"`, `"Alt"`, and `"Meta"` press the left-hand keys; the keypad types with Num Lock on
    */
   press(
     key: Key | string,
