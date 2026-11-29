@@ -70,15 +70,18 @@ const sides: ReadonlyArray<
  * The modifiers held, as Automation's keys: each side of a modifier that is held, so a state names both while both
  * are, and the left where a flag is set with neither key held. A state naming one side only would release the other.
  */
-const heldKeys = (modifiers: Adapter.Modifiers, held: ReadonlySet<string>): Array<Automation.VirtualKey> =>
+const heldKeys = (modifiers: Adapter.Modifiers, held: ReadonlyMap<string, number>): Array<Automation.VirtualKey> =>
   sides.flatMap(([flag, left, right, [leftKey, rightKey]]) => {
     if (!modifiers[flag]) return []
     const both = [...(held.has(left) ? [leftKey] : []), ...(held.has(right) ? [rightKey] : [])]
     return both.length === 0 ? [leftKey] : both
   })
 const modifierCodes = new Set(sides.flatMap(([, left, right]) => [left, right]))
-/** The modifier keys each page holds, by code, across sequences, as `keyboard.hold` leaves them. */
-const modifiersHeld = new WeakMap<object, Set<string>>()
+/**
+ * The modifier keys each page holds, by code, across sequences, as `keyboard.hold` leaves them: how many keydowns
+ * of each code are still down, so a keyup of a key held twice, or pressed while held, keeps its side.
+ */
+const modifiersHeld = new WeakMap<object, Map<string, number>>()
 const capitalized = (button: string) => (button.charAt(0).toUpperCase() + button.slice(1)) as Automation.MouseButton
 const heldButton = (buttons: number): Automation.MouseButton | undefined =>
   buttons & 1
@@ -132,7 +135,7 @@ export const dispatchInputLaunched = Effect.fnUntraced(
     }
     const handle = yield* pageHandleOf(state, page).pipe(Effect.mapError(Adapter.unsent))
     let down = modifiersHeld.get(page)
-    if (down === undefined) modifiersHeld.set(page, down = new Set())
+    if (down === undefined) modifiersHeld.set(page, down = new Map())
     const process = yield* processOfContext(state, page.context).pipe(Effect.mapError(Adapter.unsent))
     let wheel = state.wheelStates.get(process.key)
     if (wheel === undefined) state.wheelStates.set(process.key, wheel = { width: 0, height: 0 })
@@ -186,7 +189,8 @@ export const dispatchInputLaunched = Effect.fnUntraced(
           const named = virtualCodes[event.code] ?? virtualKeys[event.key]
           const pressed = event.type === "down"
           if (modifierCodes.has(event.code)) {
-            if (pressed) down.add(event.code)
+            const count = (down.get(event.code) ?? 0) + (pressed ? 1 : -1)
+            if (count > 0) down.set(event.code, count)
             else down.delete(event.code)
           }
           const held = heldKeys(event.modifiers, down)
