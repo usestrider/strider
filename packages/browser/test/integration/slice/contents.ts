@@ -2273,6 +2273,31 @@ export const contents = (
           }))
         }), timeout)
 
+      it.effect("Checks.mutation ends within its deadline when a dialog blocks the page it watches", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          // Closing the page at the scope's end closes the dialog left open
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* Browser.newPage({ dialogs: "leaveOpen" })
+            yield* page.goto(fixtureUrl(origin, "<p>still</p>"), { waitUntil: "load" })
+            yield* page.evaluateInMainWorld(() => {
+              setTimeout(() =>
+                confirm("Stop?"), 200)
+            })
+            const ready = page.evaluateInMainWorld(() =>
+              (window as { ready?: boolean }).ready === true
+            )
+            const started = Date.now()
+            // The watches it armed can't be released behind the dialog, and the expectation doesn't wait for them
+            yield* Expect.that(ready, Condition.make("ready", (value: boolean) => value)).pipe(
+              Expect.withChecks(Expect.Checks.mutation(page)),
+              Deadline.within("1 second"),
+              Effect.flip
+            )
+            assert.isBelow(Date.now() - started, 2000)
+          }))
+        }), timeout)
+
       it.effect("toSatisfy waits for its match, then for the page function to return true after a change", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
@@ -2533,7 +2558,8 @@ export const contents = (
               const page = yield* SharedContext.newPage
               yield* page.goto(fixtureUrl(origin, `<div id="overlay" hidden>Overlay</div><p id="x">waiting</p>`))
               if (
-                yield* isolatedRefused(Expect.toSatisfy(page.locator("#x"), () => true))
+                yield* isolatedRefused(Expect.toSatisfy(page.locator("#x"), () =>
+                  true))
               ) return
               const answered = yield* Deferred.make<void>()
               let finalized = false
