@@ -941,6 +941,7 @@ export const make = Effect.fnUntraced(function*(model: Model.Model) {
           retiring: () => retiring
         }).pipe(Effect.catch(failed))
         yield* Effect.annotateCurrentSpan("browser.context.downloads", downloads.value)
+        if (asked === "temporary") entry.temporaryDownloads = true
       }
       // The options that are declarations, held for the context's life, before its first page
       if (options?.emulation !== undefined || options?.focus === "emulated" || options?.bypassCSP === true) {

@@ -436,6 +436,8 @@ export interface ContextEntry {
   storageSources?: StorageSourceObserver | undefined
   timings?: Map<NetworkRequest.HopId, NetworkRequest.Timing> | undefined
   sizes?: Map<NetworkRequest.HopId, NetworkRequest.Sizes> | undefined
+  /** Its downloads go into a temporary directory made for it, removed with it; a caller's directory stays. */
+  temporaryDownloads?: boolean | undefined
   readonly id: UserContext.Id
   /** Fixed: the default context exists for the whole connection. */
   readonly isDefault: boolean

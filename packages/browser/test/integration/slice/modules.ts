@@ -236,7 +236,7 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
         }), timeout)
 
       it.effect(
-        "deletes a download in a caller-owned directory after its context closes",
+        "keeps a download in a caller-owned directory after its context closes, until it is deleted",
         () =>
           Effect.gen(function*() {
             if (yield* refused("downloads", (page) => Download.next(page))) return
@@ -254,6 +254,7 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
               return { file, written: yield* file.path }
             }))
             assert.isTrue(fs.existsSync(written))
+            assert.strictEqual(yield* file.path, written)
             yield* file.delete
             assert.isFalse(fs.existsSync(written))
           }),

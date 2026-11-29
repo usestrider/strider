@@ -34,7 +34,7 @@ export const make = (runtime: Runtime.Runtime, entry: Model.DownloadEntry): Down
   const deletedFailure = (operation: string) =>
     failure(operation, new Download.DownloadDeleted({ hint: "Save it before deleting it" }))
 
-  /** Why the download's file is gone: its context ended, taking its directory. */
+  /** Why the download ended without completing, if it did: its context ended. */
   const contextGone = Effect.map(
     entry.context.state.get,
     (state) =>
@@ -45,6 +45,9 @@ export const make = (runtime: Runtime.Runtime, entry: Model.DownloadEntry): Down
           diagnostics: Operation.diagnosticsNow()
         }))
   )
+
+  /** Why the download's file is gone, if it is: its context ended, taking the temporary directory made for it. */
+  const fileGone = entry.context.temporaryDownloads === true ? contextGone : Effect.succeedNone
 
   /** Waits for the download to end, under the deadline in force: where it was written, once completed. */
   const completed = Effect.fnUntraced(function*(operation: string) {
@@ -110,13 +113,13 @@ export const make = (runtime: Runtime.Runtime, entry: Model.DownloadEntry): Down
     return { fs: runtime.fileSystem.value, path: path.value as FilePath.Local }
   })
 
-  /** A file-system failure: the file went with its context, or the read failed. */
+  /** A file-system failure: `delete` removed the file, it went with its context, or the read failed. */
   const unreadable = (
     operation: string,
     message: string
   ): Effect.Effect<never, Download.DownloadError | Target.TargetGone> =>
-    Effect.flatMap(
-      contextGone,
+    deleted ? Effect.fail(deletedFailure(operation)) : Effect.flatMap(
+      fileGone,
       Option.match({
         onSome: (gone): Effect.Effect<never, Download.DownloadError | Target.TargetGone> => Effect.fail(gone),
         onNone: () =>
@@ -159,8 +162,8 @@ export const make = (runtime: Runtime.Runtime, entry: Model.DownloadEntry): Down
     )),
     path: file("Download.path").pipe(
       Effect.flatMap(({ path }) =>
-        // Its context's directory went with the context
-        Effect.flatMap(contextGone, Option.match({ onSome: Effect.fail, onNone: () => Effect.succeed(path) }))
+        // A temporary directory went with its context; a caller's still holds the file
+        Effect.flatMap(fileGone, Option.match({ onSome: Effect.fail, onNone: () => Effect.succeed(path) }))
       ),
       Operation.named("Download.path", { attributes: { "browser.download.id": entry.id } })
     ),
@@ -177,13 +180,14 @@ export const make = (runtime: Runtime.Runtime, entry: Model.DownloadEntry): Down
       ),
     delete: Effect.gen(function*() {
       if (deleted) return
-      // A download that didn't complete left no file, and one whose context closed took it along
+      // A download that didn't complete left no file
       const path = yield* completed("Download.delete").pipe(
         Effect.catchTag("DownloadError", () => Effect.succeed(Option.none<string>()))
       )
       yield* lock.withPermits(1)(Effect.gen(function*() {
         if (deleted) return
-        if (Option.isNone(path) || Option.isSome(yield* contextGone)) {
+        // One whose context closed took a temporary directory's file along
+        if (Option.isNone(path) || Option.isSome(yield* fileGone)) {
           deleted = true
           return
         }
