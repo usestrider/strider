@@ -1327,6 +1327,8 @@ export const Checks: {
  *
  * **Details**
  *
+ * Without `withChecks`, an expectation checks again every 100 ms, as `Checks.interval("100 millis")` does.
+ *
  * An interval that isn't positive and finite fails with `ExpectError` and `InvalidInput` when the effect runs,
  * before anything inside it does.
  *
