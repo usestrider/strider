@@ -194,6 +194,11 @@ export const FrameTree: Schema.Codec<FrameTree, FrameTreeEncoded> = Schema.Struc
  *
  * `quality` exists only for JPEG: `{ format: "jpeg", quality: 80 }`.
  *
+ * Every capture hides the blinking caret of a focused field, so two captures of the same page give the same
+ * image. For its length, it adopts a stylesheet that makes the caret transparent into each frame's document and
+ * open shadow root, and removes it after. Only a page you control can keep the caret, with
+ * `ControlScreenshotOptions`' `caret: "initial"`.
+ *
  * @stability unstable
  * @category models
  * @since 0.1.0
@@ -246,19 +251,23 @@ export type ScreenshotOptions = ScreenshotFormat & {
  * `InvalidInput` before any box is drawn.
  *
  * A capture hides the blinking caret of a focused field unless `caret` is `"initial"`, so two captures of the
- * same page give the same image. `style` is a stylesheet applied to every frame's document and each open shadow
- * root for the capture, before the element's box and the masks are measured: use it to hide what changes from
- * run to run, such as a clock. CSS it can't parse is dropped, as the browser drops it, and `@import` rules are
- * ignored.
+ * same page give the same image. A focused element whose own `!important` caret color the stylesheet can't
+ * override gets a transparent caret in its inline style for the capture, and its style is put back after.
+ * `style` is a stylesheet applied to every frame's document and each open shadow root for the capture, before
+ * the element's box and the masks are measured: use it to hide what changes from run to run, such as a clock.
+ * CSS it can't parse is dropped, as the browser drops it, and `@import` rules are ignored.
  *
  * **Gotchas**
  *
  * The boxes and the stylesheet are put into the page for the capture, so a headed browser shows them for that
  * long, and the page's scripts can see the change: the stylesheet is in `adoptedStyleSheets`. They are removed
  * once it ends, however it ends, from each frame that answers within 5 seconds: a frame that doesn't keeps them,
- * and the capture still returns its image or its error. They don't cover what the browser draws above the page,
- * such as an open `<dialog>` or popover. A `ReadonlyPage`'s capture hides the caret the same way, since it is the
- * same capture, but only a page you control can show it with `caret: "initial"`.
+ * and the capture still returns its image or its error. The boxes don't cover what the browser draws above the
+ * page, such as an open `<dialog>` or popover; the stylesheet applies there as anywhere. The stylesheet reaches
+ * the documents and open shadow roots there are when the capture starts: a shadow root attached during it
+ * doesn't take `style`, though its elements still inherit the hidden caret unless the root sets its own
+ * `caret-color`. A `ReadonlyPage`'s capture hides the caret the same way, since it is the same capture, but only
+ * a page you control can show it with `caret: "initial"`.
  *
  * **Example** (Hiding every avatar in black)
  *
@@ -273,6 +282,21 @@ export type ScreenshotOptions = ScreenshotFormat & {
  *     maskColor: "black"
  *   }
  *   return yield* page.screenshot(options)
+ * })
+ * ```
+ *
+ * **Example** (Hiding a clock and keeping the caret)
+ *
+ * ```ts import.meta.vitest
+ * import { Page } from "@usestrider/browser"
+ * import { Effect } from "effect"
+ *
+ * const captureEditor = Effect.fn("captureEditor")(function*(page: Page.Page) {
+ *   yield* page.getByRole("textbox", { name: "Message" }).focus()
+ *   return yield* page.screenshot({
+ *     style: "#clock { visibility: hidden }",
+ *     caret: "initial"
+ *   })
  * })
  * ```
  *
@@ -301,7 +325,8 @@ export type ControlScreenshotOptions = ScreenshotOptions & {
    */
   readonly caret?: "hide" | "initial" | undefined
   /**
-   * CSS applied to every frame and open shadow root of the page for the length of the capture.
+   * CSS applied to every frame and open shadow root of the page for the length of the capture: those there are
+   * when it starts, not a shadow root attached during it.
    *
    * @default undefined
    */
@@ -768,6 +793,13 @@ export interface ReadonlyPage extends ObservedPage, Locator.Queries<Locator.Read
   ): Effect.Effect<Snapshot.Snapshot<Locator.ReadonlyLocator>, PageError | Target.TargetGone | Deadline.Timeout>
   /**
    * A screenshot; the viewport as PNG unless options say otherwise.
+   *
+   * **Details**
+   *
+   * The capture hides the blinking caret of a focused field: for its length, it adopts a stylesheet into each
+   * frame's document and open shadow root that makes the caret transparent, and removes it once the capture ends,
+   * from each frame that answers within 5 seconds. A headed browser shows the change for that long, and the
+   * page's scripts can see it.
    *
    * **Gotchas**
    *
