@@ -3771,6 +3771,82 @@ export const contents = (
           }))
         }), timeout)
 
+      it.effect("hides an inline important caret color during capture and restores it", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(fixtureUrl(origin, `<input id="field" style="caret-color:rgb(255,0,0) !important">`), {
+              waitUntil: "load"
+            })
+            const field = page.locator("#field")
+            yield* field.focus()
+            assert(field instanceof LocatorImpl)
+            const adapter = field.owner.runtime.model.adapter
+            const original = adapter.screenshot
+            const color = page.evaluateInMainWorld(() =>
+              getComputedStyle(document.querySelector("input")!).caretColor
+            )
+            let during = ""
+            const hook = vi.spyOn(adapter, "screenshot").mockImplementation((...args) =>
+              color.pipe(
+                Effect.orDie,
+                Effect.tap((value) =>
+                  Effect.sync(() => {
+                    during = value
+                  })
+                ),
+                Effect.andThen(original(...args))
+              )
+            )
+            yield* Effect.addFinalizer(() => Effect.sync(() => hook.mockRestore()))
+            yield* page.screenshot()
+            assert.strictEqual(yield* color, "rgb(255, 0, 0)")
+            assert.strictEqual(during, "rgba(0, 0, 0, 0)")
+          }))
+        }), timeout)
+
+      it.effect("styles a shadow root attached after capture styling and removes its sheet", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(fixtureUrl(origin, `<body style="margin:0"><div id="host"></div></body>`), {
+              waitUntil: "load"
+            })
+            const host = page.locator("#host")
+            assert(host instanceof LocatorImpl)
+            const adapter = host.owner.runtime.model.adapter
+            const original = adapter.screenshot
+            const hook = vi.spyOn(adapter, "screenshot").mockImplementation((...args) =>
+              page.evaluateInMainWorld(() => {
+                // A component can attach its shadow tree between styling and the native capture.
+                document.querySelector("#host")!.attachShadow({ mode: "open" }).innerHTML =
+                  "<div style=\"width:40px;height:40px;background:red\"></div>"
+              }).pipe(Effect.orDie, Effect.andThen(original(...args)))
+            )
+            yield* Effect.addFinalizer(() =>
+              Effect.sync(() =>
+                hook.mockRestore()
+              )
+            )
+            const ratio = yield* page.evaluateInMainWorld(() => devicePixelRatio)
+            const png = yield* page.screenshot({ style: "div { background: rgb(0,255,0) !important }" })
+            assert.strictEqual(
+              yield* page.evaluateInMainWorld(() =>
+                document.querySelector("#host")!.shadowRoot!.adoptedStyleSheets.length
+              ),
+              0
+            )
+            assert.deepStrictEqual(pngRegion(png, { x: 20 * ratio, y: 20 * ratio, width: 1, height: 1 })[0], [
+              0,
+              255,
+              0,
+              255
+            ])
+          }))
+        }), timeout)
+
       it.effect("hides a focused field's caret in every capture by default", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
@@ -3784,9 +3860,7 @@ export const contents = (
               { waitUntil: "load" }
             )
             yield* page.locator("#field").focus()
-            const ratio = yield* page.evaluateInMainWorld(() =>
-              devicePixelRatio
-            )
+            const ratio = yield* page.evaluateInMainWorld(() => devicePixelRatio)
             // Each capture of the field's box, a blink apart, so a caret that shows in any of them is seen
             for (let i = 0; i < 6; i++) {
               const png = yield* page.screenshot()
