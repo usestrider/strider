@@ -15,6 +15,8 @@ for (
     "missing collector",
     "missing upload collector",
     "unexpected drop result",
+    "unexpected bigint drop result",
+    "unexpected opaque drop result",
     "unanswered data drop",
     "unanswered file drop"
   ] as const
@@ -33,7 +35,13 @@ for (
         evaluate: (_realm, call) => {
           if (call.functionDeclaration.includes("function dropCollected")) {
             dispatched++
-            if (scenario === "unexpected drop result") {
+            if (scenario === "unexpected bigint drop result") {
+              return Effect.succeed({ _tag: "Value", value: { type: "bigint", value: "1" } })
+            }
+            if (scenario === "unexpected opaque drop result") {
+              return Effect.succeed({ _tag: "Value", value: { type: "object", handle: "opaque" as Adapter.HandleId } })
+            }
+            if (scenario.startsWith("unexpected")) {
               return Effect.succeed({ _tag: "Value", value: { type: "undefined" } })
             }
             return Effect.never
@@ -76,7 +84,7 @@ for (
       const action = scenario === "missing upload collector"
         ? page.locator("#zone").setInputFiles(FileInput.bytes("large.txt", "text/plain", new Uint8Array(65_537)))
         : page.locator("#zone").drop(
-          scenario === "unanswered data drop" || scenario === "unexpected drop result"
+          scenario === "unanswered data drop" || scenario.startsWith("unexpected")
             ? { data: { "text/plain": "hello" } }
             : { files: FileInput.bytes("hello.txt", "text/plain", new TextEncoder().encode("hello")) }
         )
@@ -84,7 +92,7 @@ for (
       assert.strictEqual(result._tag, "Failure", "an unexpected backend reply must not make the drop succeed")
       if (result._tag !== "Failure") return
       const error = result.failure
-      if (scenario === "unexpected drop result") {
+      if (scenario.startsWith("unexpected")) {
         assert.strictEqual(dispatched, 1)
         assert.strictEqual(error._tag, "LocatorError")
         if (error._tag === "LocatorError") {
