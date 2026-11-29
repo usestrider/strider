@@ -250,6 +250,23 @@ const openMessage = Effect.fn("openMessage")(function*(page: Page.Page, index: n
 
 Pick by position last: it breaks when the order changes.
 
+A locator can also run another locator's query inside each of its matches, with `locator(other)`. `within(other)`
+says the same the other way round: `cell.within(row)` is `row.locator(cell)`. A position in the inner locator counts
+within each match, so the second cell of every row is one locator:
+
+```ts
+import { Page } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const amounts = Effect.fn("amounts")(function*(page: Page.ReadonlyPage) {
+  const rows = page.getByRole("row")
+  const amount = page.getByRole("cell").nth(1).within(rows)
+  return yield* amount.count // one for each row with a second cell
+})
+```
+
+A locator's `page` is the page it was built from, for a helper handed only the locator.
+
 ## Labels
 
 `describe` gives a locator a label, which errors and [traces](/docs/tools/recordings#traces) show in place of its
@@ -292,6 +309,8 @@ const payByCard = Effect.fn("payByCard")(function*(page: Page.Page) {
 
 It finds the iframe again on every attempt, so a frame that reloads or arrives late is waited for like any
 element. Cross-site frames work the same, and frames nest: `payment.frame(payment.locator("iframe"))`.
+A frame locator's `locator(other)` runs a page locator, or one built from the same frame locator, in the iframe's
+document, as in `payment.locator(page.getByLabel("Email"))`.
 
 When you don't know which iframe holds an element, `page.anyFrame` searches the page's document and every frame
 under it, and acts in the one frame where the chain matches. A chain that matches in more than one frame fails
