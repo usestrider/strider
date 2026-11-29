@@ -9,8 +9,8 @@ or five minutes passing in one call.
 
 ## Installing a clock
 
-`page.clock.install` replaces `Date` and `performance.now`, and in controlled mode the timers, in every current
-and later document of the page. It's a [declaration](/docs/events/routes#declarations), held until its scope
+`page.clock.install` replaces `Date`, `performance.now`, and the timers in every current and later document of the
+page. It's a [declaration](/docs/events/routes#declarations), held until its scope
 closes:
 
 ```ts
@@ -28,8 +28,8 @@ const sessionExpires = Effect.fn("sessionExpires")(function*(page: Page.Page) {
 
 | Mode         | Wall time                 | Timers and animation frames    |
 | ------------ | ------------------------- | ------------------------------ |
-| `fixed`      | frozen at `at`            | run in real time               |
-| `offset`     | shifted `by` a duration   | run in real time               |
+| `fixed`      | frozen at `at`            | run in real time, until moved  |
+| `offset`     | shifted `by` a duration   | run in real time, until moved  |
 | `controlled` | starts at `at`, moves only when told | run only when time moves |
 
 Use `fixed` for a date the page only shows, `offset` to run in the future or the past at real speed, and
@@ -37,12 +37,13 @@ Use `fixed` for a date the page only shows, `offset` to run in the future or the
 
 ## Moving time
 
-- `adjust` moves a controlled clock forward, firing each timer that comes due, in order. After each timer, the
-  page's queued tasks run, such as the messages it posted. If a timer throws, the page sees the error, the other
-  timers still run, and `adjust` fails with it. Each timer costs that real time, so a day over a 16 ms animation
-  loop can outlast the deadline; `setTime` fires each due timer once.
+- `adjust` moves the clock forward, firing each timer that comes due, in order. An `offset` clock keeps running
+  from there; a `fixed` clock's wall time stays put while its timers fire. After each timer, the page's queued
+  tasks run, such as the messages it posted. If a timer throws, the page sees the error, the other timers still
+  run, and `adjust` fails with it. Each timer costs that real time, so a day over a 16 ms animation loop can
+  outlast the deadline; `setTime` fires each due timer once.
 - `setTime` jumps, firing due timers at most once, as a laptop waking from sleep.
-- `resume` returns to real time from where the clock stands. The timers it held then run as real ones, for a step
+- `resume` returns to real time from where the clock stands. The timers it held then run in real time, for a step
   that needs them, such as a form that validates after a pause:
 
 ```ts
@@ -57,6 +58,23 @@ const signedOutOvernight = Effect.fn("signedOutOvernight")(function*(page: Page.
   yield* page.clock.resume
   yield* page.getByLabel("Email").fill("ada@example")
   yield* page.getByText("Enter a valid email").pipe(Expect.toBeVisible)
+})
+```
+
+`pauseAt` stops any clock at a time no earlier than its own, making it controlled. The timers waiting then keep the
+delay each had left, and fire when you move the clock:
+
+```ts
+import { Expect, Page } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const lastMinute = Effect.fn("lastMinute")(function*(page: Page.Page) {
+  yield* page.clock.install({ mode: "offset", by: 0 })
+  yield* page.goto("https://shop.example.com/sale")
+  yield* page.clock.pauseAt("2026-11-30T23:59:00Z")
+  yield* page.getByText("1 minute left").pipe(Expect.toBeVisible)
+  yield* page.clock.adjust("1 minute")
+  yield* page.getByText("The sale has ended").pipe(Expect.toBeVisible)
 })
 ```
 

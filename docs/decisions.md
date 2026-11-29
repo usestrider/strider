@@ -394,6 +394,13 @@ things.
 stops rendering, which actionability's frame-based checks depend on. The library's isolated world keeps the real
 timers and frames on every backend.
 
+**The page clock's shim owns every timer in every mode.** A fixed or offset clock's timers are the shim's own, due
+on a timeline of real time plus a skew it can move, and one real timer drives the earliest; a running clock's
+animation frames wait on one real frame. That is what lets `adjust` and `setTime` move a running clock, `adjust` step
+a fixed clock's timers, and `pauseAt` take a running clock's timers back into controlled time. Handing those modes'
+timers to the browser was rejected: a real timer can't be moved or taken back, which made `resume` one-way and left
+running clocks unmovable.
+
 **A challenge no route answers gets the server's response, in a context the library creates.** Headless, a
 browser's own answer to an authentication challenge is a prompt nobody sees: Firefox and stock WebKit wait on it, and
 Chromium fails a navigation with `net::ERR_INVALID_AUTH_CREDENTIALS` and leaves a `fetch` waiting. A timeout that

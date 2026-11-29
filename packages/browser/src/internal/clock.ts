@@ -11,8 +11,12 @@
  * - **The engine is untouched**: it runs in its own world, which keeps the real timers and frames, so
  *   actionability and expectations run on native rendering. Where it shares the page's world, as on
  *   stock WebKit, the shim leaves the real ones under a symbol the engine takes them from (QUIRKS.md, Q222).
- * - **What it covers**: `Date`, `performance.now`, and in controlled mode `performance.timeOrigin`, `setTimeout`,
- *   `setInterval`, `requestAnimationFrame` and their clears. Not CSS animations or `document.timeline`.
+ * - **What it covers**: `Date`, `performance.now`, `setTimeout`, `setInterval`, `requestAnimationFrame` and their
+ *   clears, and in controlled mode `performance.timeOrigin`. Not CSS animations or `document.timeline`.
+ * - **It owns every timer in every mode**, so any clock can be moved or paused. A fixed or offset clock's timers
+ *   are due on a running timeline, real time plus a skew that `adjust` and `setTime` move, which
+ *   `performance.now()` reads, and one real timer drives the earliest; its animation frames wait on one real
+ *   frame. `pauseAt` moves them into controlled time, keeping the delay each has left, and `resume` back.
  * - **The timeline's rules** are Playwright's clock's: controlled time moves by whole milliseconds, and
  *   `performance.now()` counts it from 0 where the clock reaches a document, or where a document's clock becomes
  *   controlled. An operation runs one due timer at a time, then lets the page's queued tasks run, so the evaluation
