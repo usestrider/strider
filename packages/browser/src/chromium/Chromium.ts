@@ -92,17 +92,23 @@ export const layer = (
   Browser.BrowserError | UserContext.UserContextError | Deadline.Timeout,
   ChildProcessSpawner.ChildProcessSpawner | FileSystem.FileSystem
 > =>
-  BrowserImpl.layerLaunched("Chromium", LaunchOptions.launchedDefaultContext(options), (sink) =>
-    Effect.flatMap(
-      ChromiumLauncher.launch(LaunchOptions.settings(options)),
-      ({ launched, transport }) =>
-        CdpAdapter.connect(transport, {
-          sink,
-          ownership: "launched",
-          exited: launched.handle.exitCode,
-          acceptInsecureCerts: options.defaultContext?.acceptInsecureCerts
-        })
-    ))
+  BrowserImpl.layerLaunched(
+    "Chromium",
+    LaunchOptions.launchedDefaultContext(options),
+    ChromiumLauncher.refuseProxy,
+    (sink, proxy) =>
+      Effect.flatMap(
+        ChromiumLauncher.launch({ ...LaunchOptions.settings(options), proxy }),
+        ({ launched, transport }) =>
+          CdpAdapter.connect(transport, {
+            sink,
+            ownership: "launched",
+            exited: launched.handle.exitCode,
+            acceptInsecureCerts: options.defaultContext?.acceptInsecureCerts,
+            proxy
+          })
+      )
+  )
 
 /**
  * Launches Chromium, Chrome, or Edge as `layer` does, with options read from configuration, such as the

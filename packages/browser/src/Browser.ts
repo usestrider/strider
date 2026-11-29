@@ -453,10 +453,13 @@ export interface LaunchOptions {
    * **Gotchas**
    *
    * Some options can only be set when a context is created. The launch sets `acceptInsecureCerts` itself, for the
-   * default context alone. `proxy`, `clientCertificates`, `requestTiming`, and `requestSizes` fail with
-   * `Unsupported` before the browser starts, and `storageStateTracking` with `InvalidInput`; set them on a context
-   * of your own instead. An option the backend lacks, such as `bypassCSP` on
-   * Firefox, fails the launch as it fails `newContext`.
+   * default context alone, and `proxy` as the whole browser's proxy, which the default context uses; a context
+   * created later without a proxy of its own connects directly. A proxy the backend's contexts refuse, such as
+   * credentials on stock WebKit, fails the launch with `Unsupported` before the browser starts, and on Firefox a
+   * later context for the same proxy endpoint must use the same credentials. `clientCertificates`,
+   * `requestTiming`, and `requestSizes` fail with `Unsupported` before the browser starts, and
+   * `storageStateTracking` with `InvalidInput`; set them on a context of your own instead. An option the backend
+   * lacks, such as `bypassCSP` on Firefox, fails the launch as it fails `newContext`.
    *
    * **Example** (Launching with credentials and a downloads directory for the default context)
    *

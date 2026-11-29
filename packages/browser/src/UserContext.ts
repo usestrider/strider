@@ -696,6 +696,8 @@ export interface Options {
    * destinations (`localhost`, `127.0.0.1`, and `::1`) remain direct on every backend.
    * Credentials answer proxy challenges once per request; website authentication still uses auth routes.
    * Stock WebKit supports proxies only when launched, and refuses credentials with `Unsupported`.
+   * A launch's `defaultContext` takes a proxy for the browser's default context; a context created without one then
+   * connects directly rather than through it. A context Strider didn't create refuses one.
    * Firefox credentials require a freshly launched browser. Firefox shares its proxy authentication cache:
    * each successfully created context binds its endpoint's credential pair (or no credentials) for the connection's
    * life. Conflicting pending creations are refused. A confirmed creation rejection or unused setup
