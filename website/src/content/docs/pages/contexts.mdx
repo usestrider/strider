@@ -126,6 +126,7 @@ It does not measure the window or document layout, and is available with inspect
 | `dialogs`        | what happens to a dialog no [handler](/docs/events/kinds#dialogs-and-file-choosers) decides: `"dismiss"` (the default), `"accept"`, `"leaveOpen"` |
 | [`downloads`](/docs/events/kinds#downloads) | a temporary directory (the default), `"deny"`, or `{ directory }`; on WebKit, which has no downloads, any value fails |
 | [`focus`](/docs/tools/testing#concurrent-pages) | `"emulated"` makes every page behave as if focused, not on Firefox or WebKit; otherwise only one has focus, and `toBeFocused` fails on the rest |
+| [`baseURL`](#a-base-url) | the URL that relative `goto` URLs and URL patterns resolve against |
 | `bypassCSP`      | `true` lets pages run the inline scripts, `eval`, and added scripts their Content Security Policy forbids, in every frame; Chromium only |
 | [`keyboardLayout`](/docs/pages/actions#keys) | the layout typing uses: `us` (the default), `uk`, `de`, `fr`, `es`, `it`           |
 | `eventLog`       | how many past events of each kind [`history`](/docs/events/events#history) keeps, for each page and for the context; 100 unless set |
@@ -191,6 +192,39 @@ it; stock WebKit, a Firefox Strider connected to, a reclaimable context, and a c
 Pages in such a context connect to sites over HTTP/1.1, since the proxy doesn't offer HTTP/2. On Chromium, the
 context's service workers don't accept the proxy's certificate, so their own HTTPS requests may fail; the same
 holds for a service worker's requests to an untrusted site under `acceptInsecureCerts`.
+
+## A base URL
+
+`baseURL` is a URL the context resolves what its pages are given relative against, so a suite can name paths and
+leave the server's address in one place. `goto` resolves a URL that isn't absolute as a link on a page at the base
+would, and a route, WebSocket route, or event filter resolves a pattern that doesn't start with `*` or a scheme:
+
+```ts
+import { Browser, NetworkResponse, Route } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const localCart = Effect.fn("localCart")(function*() {
+  const context = yield* Browser.newContext({ baseURL: "http://localhost:3000/" })
+  const page = yield* context.newPage
+  // Matches http://localhost:3000/analytics/ and everything under it
+  yield* page.route("/analytics/**", () => Route.abort())
+  const cart = yield* NetworkResponse.next(page, { url: "/api/cart" })
+  // Opens http://localhost:3000/cart
+  yield* page.goto("/cart")
+  return (yield* cart).status
+}, Effect.scoped)
+```
+
+For `goto`, a path from `/` replaces the base's path, and one without a leading `/` replaces its last segment. A
+pattern is joined to the base the same way: `"//host/…"` takes the base's scheme, `"/…"` its scheme and host,
+`"?…"` and `"#…"` replace its query or fragment, `""` is the base without its fragment, keeping its path and query,
+and any other replaces its last segment, with `.` and `..` segments removed. The pattern's own text is kept as
+written, so its `*`, `**`, and `:name` parts still match as they would in a full URL. A host after `//` is lowercased
+and decoded as a URL's is only when that adds no pattern syntax, such as a `*` from `%2A`; otherwise it is kept as
+written, so `"//%2A.example/a"` matches no other host, as `"http://%2A.example/a"` doesn't. Userinfo before the host, as in `"//user@host/…"`, is kept as written. A WebSocket route's pattern takes `ws:` for the base's `http:` and `wss:` for `https:`. A pattern that
+starts with `*` or a scheme is used as given. The base is set when the context is created,
+by `newContext`, `newPage`, or a launch's [`defaultContext`](#configuring-the-default-context-at-launch). A base that
+isn't an absolute URL fails with `InvalidInput`; without one, a relative `goto` fails with `InvalidInput` too.
 
 ## Settings for a while
 

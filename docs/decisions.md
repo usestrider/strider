@@ -37,7 +37,10 @@ principles produces it:
 - Lazy locators: a held element goes stale, a query doesn't.
 - Strictness: ambiguity fails at once instead of picking an element.
 - Actionability checks are named, adjustable per call, and reported in errors.
-- Retrying expectations: a retry has a name and is asked for in code.
+- Retrying expectations: a retry has a name and is asked for in code. When an expectation checks again is set one
+  way, `Expect.withChecks`: on a page's animation frames, on its DOM mutations, or at an interval (100 ms unless
+  set), rather than an interval setting with page strategies beside it, or a second wait that loops a function in
+  the page.
 - Contexts and storage state: isolation per user context is a spec concept, and export is deliberate.
 - Routes: an intercepted request gets exactly one decision.
 - Init scripts: declarations with stated timing.
@@ -1933,6 +1936,29 @@ commits. One mechanism then serves all three browsers, and screenshots show the 
 only a page showing its actions waits before input. Compositing overlays into video frames in `VideoWriter` was
 rejected: Firefox writes its own video file, which no frame passes through, and screenshots would lack them.
 Playwright's deprecated `fontSize` option is not built; `style.title` sets the title's font like any other CSS.
+
+## A context's base URL resolves what its pages are given, in one place
+
+`UserContext.Options.baseURL` is the one base a context's relative input resolves against, with no default. `goto`
+on a page or a frame uses an absolute URL as given and resolves any other as a link at the base would (WHATWG: `/a`
+replaces the path, `a` its last segment). A URL pattern that starts with `*` or a scheme is used as given; any other is
+joined as text to the part of the base it replaces (`//host…` the base's scheme, `/…` its scheme and host, `?…` the
+base without its query, `#…` without its fragment, the empty pattern the base without its fragment, keeping its path
+and query, anything else its path up to the last `/`), its path's `.` and
+`..` segments are removed (RFC 3986, 5.2.4), and it is then read as a glob, a `URLPattern`, or an exact URL as
+before. A host after `//` takes the URL parser's lowercased, decoded form only when that adds no pattern syntax (none
+of `*{}()\`, and no `:` before a letter or `_` the written host didn't have), and is kept as written otherwise, so a
+literal host means what it would in an absolute pattern; userinfo before the host, up to its last `@`, and the rest of the pattern's text is kept as written, as an
+absolute pattern's is. Resolving the pattern with the URL parser, its syntax
+set aside under placeholders, was rejected: the parser can make placeholder text out of a literal host, by
+lowercasing, percent-decoding, or mapping full-width characters, and that text would come back as a wildcard. A WebSocket route's pattern resolves against the base with `http:` made
+`ws:` and `https:` made `wss:`. The rules live in one internal function that `goto`, routes, WebSocket routes, HAR
+recording's `url`, the toolkit, and every event filter call, so no operation resolves differently. This follows
+Playwright's rules except that a pattern with a scheme is never resolved, so an absolute pattern always means what it
+says. A per-page base was rejected: a page's routes, filters, and navigation would disagree with its context's, and
+the option belongs where the context's other settings are. Resolving inside the page, against its document's URL, was
+rejected: what a pattern matches would change as the page navigates, and a pattern given before any document has
+nothing to resolve against.
 
 ## A permission denial names its permissions
 
