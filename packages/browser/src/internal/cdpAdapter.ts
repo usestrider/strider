@@ -223,6 +223,7 @@ export const capabilities = (
       entry("emulation.focus", "supported"),
       entry("bypassCSP", "supported"),
       entry("screenshot.cssScale", "supported"),
+      entry("screenshot.clipScale", "supported"),
       entry("screenshot.omitBackground", "supported"),
       entry("pdf.headerFooter", "supported"),
       entry("pdf.preferCssPageSize", "supported"),

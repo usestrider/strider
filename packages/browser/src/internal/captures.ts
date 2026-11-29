@@ -211,6 +211,31 @@ const removeDrawings = (
     Operation.detached
   )
 
+/** The part of the page's document its viewport shows, in CSS pixels, scrollbars excluded. */
+const viewportBox = (
+  runtime: Runtime.Runtime,
+  page: Model.PageEntry,
+  operation: string,
+  record: Operation.Record
+): Effect.Effect<Box, Page.PageError | Target.TargetGone | Deadline.Timeout> =>
+  Effect.gen(function*() {
+    const state = yield* page.state.get
+    const answer = state.status._tag === "Open"
+      ? yield* Runtime.sendToDocument(runtime, page, state.status.document.id, { op: "viewport" }, record.id).pipe(
+        Effect.mapError(failed(operation, record))
+      )
+      : Option.none()
+    if (Option.isNone(answer)) {
+      return yield* Effect.fail(
+        invalid(operation, record.id, "area", "a page whose document is there", "its document went")
+      )
+    }
+    if (answer.value._tag !== "Viewport") {
+      return yield* Effect.die(new Error(`Page.screenshot: the engine answered ${answer.value._tag} to a viewport`))
+    }
+    return answer.value.rect
+  })
+
 /** Distinguishes each capture's masks and stylesheet from another's in the same document. */
 let capturesDrawn = 0
 
@@ -244,7 +269,30 @@ export const screenshot = (
     }
     const css = [caret === "hide" ? hideCaret : "", options?.style ?? ""].filter((each) => each !== "").join("\n")
     const masks = options?.mask ?? []
-    const areaClip = Effect.gen(function*() {
+    const beyondViewport = options?.beyondViewport ?? true
+    if (beyondViewport !== true && beyondViewport !== false) {
+      return yield* Effect.fail(
+        invalid(operation, id, "beyondViewport", "true or false", `${String(beyondViewport)} isn't one`)
+      )
+    }
+    if (!beyondViewport && area === "fullPage") {
+      return yield* Effect.fail(
+        invalid(
+          operation,
+          id,
+          "beyondViewport",
+          "true for a full-page capture",
+          "a full page extends beyond the viewport, and a capture doesn't resize it"
+        )
+      )
+    }
+    const clipScale = typeof area !== "string" && area.clip !== undefined ? area.clip.scale ?? 1 : 1
+    if (!(typeof clipScale === "number" && clipScale > 0 && Number.isFinite(clipScale))) {
+      return yield* Effect.fail(
+        invalid(operation, id, "area", "a clip scale that is a positive, finite number", `${clipScale} isn't one`)
+      )
+    }
+    const wholeClip = Effect.gen(function*() {
       if (typeof area !== "string" && area.clip !== undefined) {
         const { height, width, x, y } = area.clip
         if (!(width > 0 && height > 0 && Number.isFinite(x) && Number.isFinite(y))) {
@@ -271,6 +319,29 @@ export const screenshot = (
         return box
       }
       return Option.none<Box>()
+    })
+    // Cut to the part of the page the viewport shows, once for every backend, so each adapter takes a clip as ever
+    const areaClip = beyondViewport ? wholeClip : Effect.gen(function*() {
+      const whole = yield* wholeClip
+      if (Option.isNone(whole)) return whole
+      const view = yield* viewportBox(runtime, page, operation, record)
+      const box = whole.value
+      const left = Math.max(box.x, view.x)
+      const top = Math.max(box.y, view.y)
+      const right = Math.min(box.x + box.width, view.x + view.width)
+      const bottom = Math.min(box.y + box.height, view.y + view.height)
+      if (!(right > left && bottom > top)) {
+        return yield* Effect.fail(
+          invalid(
+            operation,
+            id,
+            "area",
+            "an area the viewport shows part of, with beyondViewport false",
+            `${box.width}×${box.height} at (${box.x}, ${box.y}) is wholly outside the viewport's ${view.width}×${view.height} at (${view.x}, ${view.y})`
+          )
+        )
+      }
+      return Option.some<Box>({ x: left, y: top, width: right - left, height: bottom - top })
     })
     const capture = masks.length === 0 && css === ""
       ? Effect.flatMap(areaClip, (clip) => shoot(clip))
@@ -307,6 +378,7 @@ export const screenshot = (
         clip,
         fullPage: area === "fullPage",
         scale: options?.scale ?? "device",
+        clipScale,
         omitBackground: options?.omitBackground ?? false
       }
       record.markSent()

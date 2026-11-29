@@ -2266,6 +2266,7 @@ describe("Chromium screenshot viewport containment", () => {
           fullPage: false,
           scale: "device",
           omitBackground: false,
+          clipScale: 1,
           clip: Option.some(clip)
         }))
         const capture = yield* Queue.take(h.captures)
@@ -2292,6 +2293,7 @@ describe("Chromium screenshot viewport containment", () => {
           fullPage,
           scale,
           omitBackground: false,
+          clipScale: 1,
           clip: Option.none()
         }))
         const capture = yield* Queue.take(h.captures)

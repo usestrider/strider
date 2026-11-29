@@ -471,6 +471,8 @@ export type Request =
   | { readonly op: "rect"; readonly steps: ReadonlyArray<Step> }
   /** The document's doctype and HTML. */
   | { readonly op: "html" }
+  /** The part of the document the viewport shows, in the document's CSS pixels, scrollbars excluded. */
+  | { readonly op: "viewport" }
   /** Draws the page's overlays as they now are, over the document, or removes them all when there are none. */
   | { readonly op: "overlay"; readonly overlays: ReadonlyArray<OverlayItem>; readonly hidden: boolean }
   /**
@@ -641,6 +643,9 @@ export const Response = Schema.Union([
   Schema.TaggedStruct("Rect", {
     rect: Schema.Struct({ x: Schema.Number, y: Schema.Number, width: Schema.Number, height: Schema.Number }),
     scroll: Point
+  }),
+  Schema.TaggedStruct("Viewport", {
+    rect: Schema.Struct({ x: Schema.Number, y: Schema.Number, width: Schema.Number, height: Schema.Number })
   }),
   Schema.TaggedStruct("StaleRef", { why: Stale })
 ])
@@ -4809,6 +4814,21 @@ export function engine(render: (root: SnapNode) => string) {
     }
   }
 
+  const viewport = (): Response => {
+    const visual = globalThis.visualViewport
+    return {
+      _tag: "Viewport",
+      rect: visual
+        ? { x: visual.pageLeft, y: visual.pageTop, width: visual.width, height: visual.height }
+        : {
+          x: scrollX,
+          y: scrollY,
+          width: document.documentElement.clientWidth,
+          height: document.documentElement.clientHeight
+        }
+    }
+  }
+
   const html = (): Response => {
     const type = dom.doctype(document)
     const doctype = type === null ? "" : new XMLSerializer().serializeToString(type)
@@ -5088,6 +5108,8 @@ export function engine(render: (root: SnapNode) => string) {
           return JSON.stringify(rect(request.steps))
         case "html":
           return JSON.stringify(html())
+        case "viewport":
+          return JSON.stringify(viewport())
         case "overlay":
           return JSON.stringify((drawOverlays ??= makeOverlays())(request))
         case "mask":

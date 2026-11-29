@@ -2194,7 +2194,8 @@ describe("Chromium screenshot guard lifecycle", () => {
           clip: Option.none(),
           fullPage: false,
           scale: "device",
-          omitBackground: false
+          omitBackground: false,
+          clipScale: 1
         })
       ))
       yield* Deferred.await(receipt)
