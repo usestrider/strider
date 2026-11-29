@@ -623,7 +623,10 @@ export const recordings = (name: string, backend: Layer.Layer<Browser.Browser, u
                 () => Route.fulfill(HttpServerResponse.text("pattern"))
               )
               const har = yield* Har.record(page, { content: "embed", url: /\/JSON$/i, inFlightAtStop: "wait" })
-              yield* page.goto(yield* fixture("<title>filters</title>"))
+              // The fixture's own origin, which the URLPattern names
+              yield* page.goto(`${served.origin}/fixture?html=${encodeURIComponent("<title>filters</title>")}`, {
+                waitUntil: "load"
+              })
               const texts = yield* page.evaluateInMainWorld(() =>
                 Promise.all(
                   ["/by-regex", "/by-pattern/1", "/json", "/echo"].map((url) => fetch(url).then((r) => r.text()))
