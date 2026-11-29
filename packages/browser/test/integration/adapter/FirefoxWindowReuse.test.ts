@@ -265,6 +265,67 @@ describe("Firefox window reuse", () => {
         timeout
       )
 
+      it.effect(
+        "closes the blank tab behind a live reused page when disconnecting",
+        () =>
+          Effect.gen(function*() {
+            const { transport } = yield* FirefoxLauncher.launch({ executablePath: firefox.executable })
+            const scope = yield* Scope.make()
+            const first = yield* connect(transport, "attached").pipe(Scope.provide(scope))
+            const a = yield* first.context()
+            const page = yield* first.adapter.createPage(a)
+            yield* first.adapter.createPage(a)
+            yield* closed(first, page)
+            const blanks = (yield* settledOn(first.blanks, 1)).map((top) => top.context)
+            assert.strictEqual(blanks.length, 1)
+            yield* first.adapter.createPage(a)
+            yield* Scope.close(scope, Exit.void)
+            // The browser outlives the connection; the blank tab closed, and only then did the session end
+            const closing = first.wire.find(({ message, sent }) =>
+              sent && message.method === "browsingContext.close" && message.params.context === blanks[0]
+            )
+            assert.isDefined(closing, "the adapter's blank tab wasn't closed")
+            const answered = first.wire.findIndex(({ message, sent }) =>
+              !sent && message.id === closing!.message.id && message.type === "success"
+            )
+            const ended = first.wire.findIndex(({ message, sent }) => sent && message.method === "session.end")
+            assert.notStrictEqual(answered, -1, "the idle window's close failed")
+            assert.isAbove(ended, answered)
+          }),
+        timeout
+      )
+
+      it.effect(
+        "closes the blank tab when a reused page close overlaps disconnect",
+        () =>
+          Effect.gen(function*() {
+            const { transport } = yield* FirefoxLauncher.launch({ executablePath: firefox.executable })
+            const scope = yield* Scope.make()
+            const first = yield* connect(transport, "attached").pipe(Scope.provide(scope))
+            const a = yield* first.context()
+            const page = yield* first.adapter.createPage(a)
+            yield* first.adapter.createPage(a)
+            yield* closed(first, page)
+            const blanks = (yield* settledOn(first.blanks, 1)).map((top) => top.context)
+            assert.strictEqual(blanks.length, 1)
+            const reused = yield* first.adapter.createPage(a)
+            yield* first.adapter.closePage(reused, { runBeforeUnload: false })
+            yield* Scope.close(scope, Exit.void)
+            // The browser outlives the connection; the blank tab closed, and only then did the session end
+            const closing = first.wire.find(({ message, sent }) =>
+              sent && message.method === "browsingContext.close" && message.params.context === blanks[0]
+            )
+            assert.isDefined(closing, "the adapter's blank tab wasn't closed")
+            const answered = first.wire.findIndex(({ message, sent }) =>
+              !sent && message.id === closing!.message.id && message.type === "success"
+            )
+            const ended = first.wire.findIndex(({ message, sent }) => sent && message.method === "session.end")
+            assert.notStrictEqual(answered, -1, "the idle window's close failed")
+            assert.isAbove(ended, answered)
+          }),
+        timeout
+      )
+
       it.effect("never keeps a window the browser had when it connected", () =>
         Effect.gen(function*() {
           const world = yield* open
