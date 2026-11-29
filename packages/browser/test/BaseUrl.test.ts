@@ -86,6 +86,26 @@ describe("A relative URL pattern", () => {
     assert.isFalse(UrlPattern.compile(BaseUrl.pattern(input, base))(other))
   })
 
+  it("keeps userinfo when normalising a relative pattern's host", () => {
+    const input = "//user@EXAMPLE.com/a"
+    const other = "http://example.com/a"
+    assert.isFalse(UrlPattern.compile(`http:${input}`)(other))
+    const pattern = BaseUrl.pattern(input, base)
+    assert.isFalse(UrlPattern.compile(pattern)(other))
+    assert.strictEqual(pattern, "http://user@example.com/a")
+    assert.isTrue(UrlPattern.compile(pattern)("http://user@example.com/a"))
+  })
+
+  it("keeps userinfo when normalising a relative WebSocket pattern's host", () => {
+    const input = "//user@EXAMPLE.com/a"
+    const other = "wss://example.com/a"
+    assert.isFalse(UrlPattern.compile(`wss:${input}`)(other))
+    const pattern = BaseUrl.webSocketPattern(input, "https://base.example/")
+    assert.isFalse(UrlPattern.compile(pattern)(other))
+    assert.strictEqual(pattern, "wss://user@example.com/a")
+    assert.isTrue(UrlPattern.compile(pattern)("wss://user@example.com/a"))
+  })
+
   it("keeps parent segments within the path and leaves backslashes as pattern text", () => {
     assert.strictEqual(BaseUrl.pattern("//other.example/../../a/**", base), "http://other.example/a/**")
     assert.strictEqual(BaseUrl.pattern("/a/../../**", base), "http://127.0.0.1:8080/**")
