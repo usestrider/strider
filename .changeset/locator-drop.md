@@ -1,5 +1,5 @@
 ---
-"@usestrider/browser": patch
+"@usestrider/browser": minor
 ---
 
 Add `Locator.drop`, which drops files or data onto an element as a drop from outside the page arrives, on every
