@@ -5881,6 +5881,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             )
             const page = yield* newPage
             yield* page.goto(url)
+            yield* page.locator("#zone").pipe(Expect.toBeVisible)
             const removeConstructor = () => {
               Object.defineProperty(globalThis, "DragEvent", { value: undefined, configurable: true })
             }
