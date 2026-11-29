@@ -156,6 +156,7 @@ const applyStyle = (
   runtime: Runtime.Runtime,
   page: Model.PageEntry,
   css: string,
+  caret: boolean,
   token: string,
   documents: Set<Target.DocumentId>,
   operation: string,
@@ -170,7 +171,13 @@ const applyStyle = (
     yield* Effect.forEach(all, (document) =>
       Effect.gen(function*() {
         documents.add(document)
-        const answer = yield* Runtime.sendToDocument(runtime, page, document, { op: "style", css, token }, record.id)
+        const answer = yield* Runtime.sendToDocument(
+          runtime,
+          page,
+          document,
+          { op: "style", css, caret, token },
+          record.id
+        )
           .pipe(Effect.mapError(failed(operation, record)))
         if (Option.isNone(answer) || answer.value._tag === "Styled") return
         return yield* Effect.die(new Error(`Page.screenshot: the engine answered ${answer.value._tag} to a style`))
@@ -274,7 +281,9 @@ export const screenshot = (
           (documents) =>
             Effect.gen(function*() {
               // The style first, since it can move what the element's box and the masks are measured from
-              if (css !== "") yield* applyStyle(runtime, page, css, token, documents, operation, record)
+              if (css !== "") {
+                yield* applyStyle(runtime, page, css, caret === "hide", token, documents, operation, record)
+              }
               const clip = yield* areaClip
               yield* drawMasks(
                 runtime,

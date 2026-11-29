@@ -482,9 +482,11 @@ export type Request =
   | { readonly op: "unmask"; readonly token: string }
   /**
    * Adopts a stylesheet of `css` into the document and each of its open shadow roots, for a capture: it stays
-   * until `unstyle` with the same token. A token already styled adds nothing.
+   * until `unstyle` with the same token. With `caret`, a focused element whose caret the stylesheet can't hide,
+   * such as one whose own inline declaration is `!important`, gets a transparent caret in its inline style too. A
+   * token already styled adds nothing.
    */
-  | { readonly op: "style"; readonly css: string; readonly token: string }
+  | { readonly op: "style"; readonly css: string; readonly caret: boolean; readonly token: string }
   /** Removes the stylesheet `style` adopted with this token, and no other. */
   | { readonly op: "unstyle"; readonly token: string }
 
@@ -1011,7 +1013,17 @@ export function engine(render: (root: SnapNode) => string) {
    */
   const captureStyles = new Map<
     string,
-    { readonly sheet: CSSStyleSheet; readonly roots: Array<DocumentOrShadowRoot> }
+    {
+      readonly sheet: CSSStyleSheet
+      readonly roots: Array<DocumentOrShadowRoot>
+      /** The focused element whose inline caret color the capture set, and what it was before. */
+      readonly caret: {
+        readonly element: HTMLElement
+        readonly value: string
+        readonly priority: string
+        readonly attribute: boolean
+      } | null
+    }
   >()
   const StyleSheet = CSSStyleSheet
   const styleDom = {
@@ -1020,7 +1032,43 @@ export function engine(render: (root: SnapNode) => string) {
       Object.getOwnPropertyDescriptor(
         root instanceof ShadowRoot ? ShadowRoot.prototype : Document.prototype,
         "adoptedStyleSheets"
-      )!
+      )!,
+    shadowActiveElement: getter(ShadowRoot.prototype, "activeElement"),
+    getPropertyValue: method(CSSStyleDeclaration.prototype, "getPropertyValue"),
+    getPropertyPriority: method(CSSStyleDeclaration.prototype, "getPropertyPriority"),
+    setProperty: method(CSSStyleDeclaration.prototype, "setProperty"),
+    removeProperty: method(CSSStyleDeclaration.prototype, "removeProperty"),
+    removeAttribute: method(Element.prototype, "removeAttribute"),
+    style: getter(HTMLElement.prototype, "style")
+  }
+  /** The focused element, inside the open shadow roots that hold it: the only one that paints a caret. */
+  const deepActiveElement = (): Element | null => {
+    let element = dom.activeElement(document)
+    for (;;) {
+      const shadow = element === null ? null : dom.shadowRoot(element)
+      const inner = shadow === null ? null : styleDom.shadowActiveElement(shadow)
+      if (inner === null || inner === undefined) return element
+      element = inner
+    }
+  }
+  /**
+   * Makes the focused element's caret transparent in its inline style when the stylesheet couldn't, as an inline
+   * `!important` color or a stronger `!important` rule keeps it: what it was, to put back, or `null`.
+   */
+  const hideFocusedCaret = () => {
+    const element = deepActiveElement()
+    if (!(element instanceof HTMLElement)) return null
+    const color = getComputedStyle(element).caretColor
+    if (color === "transparent" || color === "rgba(0, 0, 0, 0)") return null
+    const declaration = styleDom.style(element)
+    const saved = {
+      element,
+      value: styleDom.getPropertyValue(declaration, "caret-color"),
+      priority: styleDom.getPropertyPriority(declaration, "caret-color"),
+      attribute: dom.hasAttribute(element, "style")
+    }
+    styleDom.setProperty(declaration, "caret-color", "transparent", "important")
+    return saved
   }
   const style = (request: Extract<Request, { op: "style" }>): Response => {
     if (captureStyles.has(request.token)) return { _tag: "Styled" }
@@ -1035,7 +1083,7 @@ export function engine(render: (root: SnapNode) => string) {
       const adopted = styleDom.adopted(root)
       call(adopted.set!, root, [[...call(adopted.get!, root, []) as ReadonlyArray<CSSStyleSheet>, sheet]])
     }
-    captureStyles.set(request.token, { sheet, roots })
+    captureStyles.set(request.token, { sheet, roots, caret: request.caret ? hideFocusedCaret() : null })
     return { _tag: "Styled" }
   }
   const unstyle = (token: string): Response => {
@@ -1045,6 +1093,14 @@ export function engine(render: (root: SnapNode) => string) {
       const adopted = styleDom.adopted(root)
       const sheets = call(adopted.get!, root, []) as ReadonlyArray<CSSStyleSheet>
       call(adopted.set!, root, [sheets.filter((sheet) => sheet !== entry!.sheet)])
+    }
+    const caret = entry?.caret ?? null
+    if (caret !== null) {
+      const declaration = styleDom.style(caret.element)
+      if (caret.value === "") styleDom.removeProperty(declaration, "caret-color")
+      else styleDom.setProperty(declaration, "caret-color", caret.value, caret.priority)
+      // An element that had no style attribute is left without one
+      if (!caret.attribute && declaration.length === 0) styleDom.removeAttribute(caret.element, "style")
     }
     return { _tag: "Styled" }
   }
