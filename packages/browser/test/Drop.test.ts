@@ -91,7 +91,9 @@ for (
           assert.strictEqual(error.reason._tag, "BackendFailure")
           if (error.reason._tag === "BackendFailure") {
             assert.strictEqual(error.reason.kind, "IncompatibleResponse")
+            assert.strictEqual(error.reason.method, "Locator.drop")
           }
+          assert.notStrictEqual(error.diagnostics.dispatch._tag, "NotSent")
         }
         return
       }
@@ -119,3 +121,62 @@ for (
     })).pipe(Effect.provide(connection))
   })
 }
+
+it.live("Locator.dragTo: an unexpected synthetic drag result fails typed, keeping its dispatch evidence", () => {
+  let dispatched = 0
+  const document = "drag-document" as Target.DocumentId
+  const routed: Runtime.Routed = { document, hops: [] }
+  const connection = BrowserImpl.layer((sink) =>
+    Fake.connect([], {
+      info: new Browser.Info(Fake.info),
+      capabilities: new Browser.CapabilitySet({ entries: Fake.capabilities })
+    })(sink).pipe(Effect.map((adapter): Adapter.AdapterConnection => ({
+      ...adapter,
+      realm: () => Effect.succeed("drag-realm" as Target.RealmId),
+      evaluate: (_realm, call) => {
+        if (call.functionDeclaration.includes("\"dragstart\"")) dispatched++
+        return Effect.succeed({ _tag: "Value", value: { type: "undefined" } })
+      }
+    })))
+  )
+  return Effect.scoped(Effect.gen(function*() {
+    const ready = vi.spyOn(Execution.ordinary, "action").mockReturnValue(Effect.succeed({
+      routed,
+      response: {
+        _tag: "Ready",
+        element: "card",
+        scrolled: false,
+        point: { x: 10, y: 10 },
+        draggable: true,
+        checked: null,
+        fill: null,
+        selected: null
+      }
+    }))
+    const element = vi.spyOn(Runtime, "element").mockReturnValue(Effect.succeed({
+      _tag: "Found",
+      routed,
+      node: { document, binding: "card" }
+    }))
+    yield* Effect.addFinalizer(() =>
+      Effect.sync(() => {
+        ready.mockRestore()
+        element.mockRestore()
+      })
+    )
+    const page = yield* Browser.newPage()
+    const error = yield* page.locator("#card").dragTo(page.locator("#bin"), { html: "synthetic" }).pipe(
+      Deadline.within("200 millis"),
+      Effect.flip
+    )
+    assert.strictEqual(dispatched, 1)
+    assert.strictEqual(error._tag, "LocatorError")
+    if (error._tag !== "LocatorError") return
+    assert.strictEqual(error.reason._tag, "BackendFailure")
+    if (error.reason._tag === "BackendFailure") {
+      assert.strictEqual(error.reason.kind, "IncompatibleResponse")
+      assert.strictEqual(error.reason.method, "Locator.dragTo")
+    }
+    assert.notStrictEqual(error.diagnostics.dispatch._tag, "NotSent")
+  })).pipe(Effect.provide(connection))
+})
