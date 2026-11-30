@@ -4078,3 +4078,14 @@ describe("CDP popup opener reservations", () => {
       })))
   }
 })
+
+describe("CDP carried header lifetime", () => {
+  it.effect("releases carried chains when their page ends without a loading event", () =>
+    Effect.gen(function*() {
+      const { state, page, target } = yield* withPage()
+      state.carried.set("in-flight", { target, change: { set: { "x-chain": "1" }, removed: [] } })
+      Tree.endPage(state, page, new Target.PageClosed({ by: "command" }), "cdp:Target.detachedFromTarget")
+      yield* state.buffer.flush
+      assert.strictEqual(state.carried.size, 0)
+    }))
+})

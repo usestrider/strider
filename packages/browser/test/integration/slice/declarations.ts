@@ -826,6 +826,32 @@ export const declarations = (
           ["/echo", "1"]
         ), timeout)
 
+      it.effect("carries a later route restoring the original header through the next redirect", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            const seen: Array<string | undefined> = []
+            yield* page.route(`${origin}/redirect-to**`, (intercepted) => {
+              const later = new URL(intercepted.request.url).searchParams.has("later")
+              seen.push(intercepted.request.headers["x-chain"])
+              return Route.continueWith(HttpClientRequest.setHeader("x-chain", later ? "original" : "changed"))
+            })
+            const next = `/redirect-to?later=1&to=/echo`
+            const result = yield* run(
+              page,
+              origin,
+              `return fetch('/redirect-to?to=${encodeURIComponent(next)}', {
+              headers: { 'x-chain': 'original' }
+            }).then((r) => r.json()).then((r) => r.headers['x-chain'])`
+            )
+            if (yield* fullySupports("interception.redirects")) {
+              assert.deepStrictEqual(seen, ["original", "changed"])
+              assert.strictEqual(result, "original")
+            }
+          }))
+        }), timeout)
+
       it.effect("keeps a header a continue removes off the redirect's target", () =>
         redirected(
           HttpClientRequest.removeHeader("x-removed"),
