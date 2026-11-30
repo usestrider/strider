@@ -165,6 +165,33 @@ describe("BidiAdapter state", () => {
       assert.isFalse(state.navigables.has("blank"), "the adapter's blank tab entered the model")
     }))
 
+  it.effect("closes a window's blank tab whose creation is in flight as Strider disconnects", () =>
+    Effect.gen(function*() {
+      const requested = yield* Deferred.make<void>()
+      const answer = yield* Deferred.make<void>()
+      const world = yield* withPage({
+        "browsingContext.create": Deferred.succeed(requested, undefined).pipe(
+          Effect.andThen(Deferred.await(answer)),
+          Effect.as({ context: "blank" })
+        )
+      })
+      const { commands, state } = world
+      Windows.of(state).pages.set("C1", undefined)
+      yield* Contexts.closePage(state, world.page.id, { runBeforeUnload: false })
+      yield* Deferred.await(requested)
+      const closing = yield* Effect.forkChild(Windows.closeAll(state))
+      yield* Effect.yieldNow
+      const closed = () =>
+        commands.flatMap((command) =>
+          command.method === "browsingContext.close" ? [(command.params as { context: string }).context] : []
+        )
+      assert.isUndefined(closing.pollUnsafe(), "the disconnect must wait for the blank tab's creation")
+      assert.notInclude(closed(), "blank")
+      yield* Deferred.succeed(answer, undefined)
+      yield* Fiber.join(closing)
+      assert.include(closed(), "blank", "the blank tab created during the disconnect must close")
+    }))
+
   it.effect("keeps the active document usable after prospective realms are destroyed without commit", () =>
     Effect.gen(function*() {
       const { document, page, realm, state } = yield* withPage({
