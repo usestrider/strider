@@ -238,8 +238,11 @@ export const locatorHandlers = (name: string, backend: Layer.Layer<Browser.Brows
             yield* page.goto(url, { waitUntil: "commit" }).pipe(Effect.forkScoped)
             yield* Deferred.await(requested)
             yield* Expect.toHaveURL(page, url, { waitUntil: "domContentLoaded" })
-            // Created before a handler is registered, it watches the model; the one after checks in the page
-            const watched = yield* Expect.toHaveURL(page, url, { waitUntil: "load" }).pipe(Effect.forkScoped)
+            // Started before a handler is registered, it watches the model; the one after checks in the page. A
+            // fiber chooses its path when it first runs, so it starts at once rather than after registration
+            const watched = yield* Expect.toHaveURL(page, url, { waitUntil: "load" }).pipe(
+              Effect.forkScoped({ startImmediately: true })
+            )
             yield* page.addLocatorHandler(page.locator("#never"), () => Effect.void)
             yield* Expect.toHaveURL(page, url, { waitUntil: "domContentLoaded" })
             const checked = yield* Expect.toHaveURL(page, url, { waitUntil: "load" }).pipe(Effect.forkScoped)
@@ -279,7 +282,10 @@ export const locatorHandlers = (name: string, backend: Layer.Layer<Browser.Brows
             yield* Deferred.await(requested)
             yield* Expect.toHaveURL(page, url, { waitUntil: "domContentLoaded" })
             const expected = /fixture/
-            const watched = yield* Expect.toHaveURL(page, expected, { waitUntil: "load" }).pipe(Effect.forkScoped)
+            // Started at once, so it watches the model: a fiber chooses its path when it first runs
+            const watched = yield* Expect.toHaveURL(page, expected, { waitUntil: "load" }).pipe(
+              Effect.forkScoped({ startImmediately: true })
+            )
             yield* page.addLocatorHandler(page.locator("#never"), () => Effect.void)
             const checked = yield* Expect.toHaveURL(page, expected, { waitUntil: "load" }).pipe(Effect.forkScoped)
             yield* page.goto(url.replace("held.css", "held.css?replacement=1"), { waitUntil: "commit" }).pipe(
