@@ -105,7 +105,10 @@ describe("Chromium adapter, CDP only", () => {
             const adapter = yield* CdpAdapter.connect(transport, { sink: facts.sink, ownership: "launched" })
             assertPinned("Chromium", adapter.info.version, chromium.version)
             const page = yield* adapter.createPage(adapter.defaultContext)
-            const navigation = yield* adapter.navigate(page, `${served.origin}/form`, { referrer: Option.none() })
+            const navigation = yield* adapter.navigate(page, `${served.origin}/form`, {
+              referrer: Option.none(),
+              referrerPolicy: Option.none()
+            })
             const ended = yield* facts.when("NavigationEnded", (fact) => fact.navigation === navigation)
             assert(ended.outcome._tag === "Committed")
             const realm = yield* adapter.realm(ended.outcome.document, { _tag: "Main" })
@@ -402,7 +405,10 @@ describe("Chromium adapter, CDP only", () => {
             const adapter = yield* CdpAdapter.connect(transport, { sink: facts.sink, ownership: "launched" })
             assertPinned("Chromium", adapter.info.version, chromium.version)
             const page = yield* adapter.createPage(adapter.defaultContext)
-            const navigation = yield* adapter.navigate(page, `${served.origin}/hello`, { referrer: Option.none() })
+            const navigation = yield* adapter.navigate(page, `${served.origin}/hello`, {
+              referrer: Option.none(),
+              referrerPolicy: Option.none()
+            })
             const ended = yield* facts.when("NavigationEnded", (fact) => fact.navigation === navigation)
             assert(ended.outcome._tag === "Committed")
             const realm = yield* adapter.realm(ended.outcome.document, { _tag: "Main" })
@@ -1866,7 +1872,10 @@ describe("Chromium adapter, CDP only", () => {
             assert.lengthOf(created, 1)
             const target = created[0]!
             const url = `${served.origin}/crash-me`
-            const navigation = yield* adapter.navigate(page, url, { referrer: Option.none() })
+            const navigation = yield* adapter.navigate(page, url, {
+              referrer: Option.none(),
+              referrerPolicy: Option.none()
+            })
             yield* facts.when("NavigationEnded", (fact) => fact.navigation === navigation)
             assert.isTrue((yield* targets).some((info) => info.targetId === target.targetId))
             const { sessionId } = yield* Target.attachToTarget({ targetId: target.targetId, flatten: true }).pipe(
@@ -1935,7 +1944,10 @@ describe("Chromium adapter, CDP only", () => {
             const capabilities = yield* SubscriptionRef.get(adapter.capabilities)
             assert.isFalse(capabilities.has("pauseOnStart.popups"))
             const page = yield* adapter.createPage(adapter.defaultContext)
-            const navigation = yield* adapter.navigate(page, `${served.origin}/hello`, { referrer: Option.none() })
+            const navigation = yield* adapter.navigate(page, `${served.origin}/hello`, {
+              referrer: Option.none(),
+              referrerPolicy: Option.none()
+            })
             const ended = yield* facts.when("NavigationEnded", (fact) => fact.navigation === navigation)
             assert.strictEqual(ended.outcome._tag, "Committed")
           }),
@@ -1951,7 +1963,10 @@ describe("Chromium adapter, CDP only", () => {
             const { transport } = yield* ChromiumLauncher.launchWithPort({ executablePath: executable })
             const adapter = yield* CdpAdapter.connect(transport, { sink: facts.sink, ownership: "launched" })
             const page = yield* adapter.createPage(adapter.defaultContext)
-            const navigation = yield* adapter.navigate(page, `${served.origin}/hello`, { referrer: Option.none() })
+            const navigation = yield* adapter.navigate(page, `${served.origin}/hello`, {
+              referrer: Option.none(),
+              referrerPolicy: Option.none()
+            })
             const ended = yield* facts.when("NavigationEnded", (fact) => fact.navigation === navigation)
             assert(ended.outcome._tag === "Committed")
             const document = ended.outcome.document

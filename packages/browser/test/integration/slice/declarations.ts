@@ -2203,8 +2203,6 @@ export const declarations = (
               ),
               "2030-05-05T05:05:05.000Z"
             )
-            const wrongMode = yield* Effect.flip(page.clock.adjust("1 second"))
-            assert(PageClock.isPageClockError(wrongMode) && wrongMode.reason._tag === "WrongMode")
             const conflict = yield* Effect.flip(
               page.context.clock.install({ mode: "fixed", at: "2030-01-01T00:00:00Z" })
             )
@@ -2580,5 +2578,271 @@ export const declarations = (
             assert.strictEqual(timeOrigin, 1000)
           }))
         }), timeout)
+
+      it.effect("fires a fixed clock's timers on adjust while its wall time stays put", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const page = yield* SharedContext.newPage
+          yield* page.clock.install({ mode: "fixed", at: 5000 })
+          yield* page.evaluateInMainWorld(() => {
+            const fired: Array<number> = []
+            Reflect.set(window, "__fired", fired)
+            setTimeout(() =>
+              fired.push(Date.now()), 60_000)
+          })
+          yield* page.clock.adjust("1 minute")
+          assert.deepStrictEqual(
+            yield* page.evaluateInMainWorld(() => [Reflect.get(window, "__fired"), Date.now()]),
+            [[5000], 5000]
+          )
+        })), timeout)
+
+      it.effect("moves a running clock by an adjustment, firing its timers, and keeps it running", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const page = yield* SharedContext.newPage
+          yield* page.clock.install({ mode: "offset", by: 0 })
+          const read = page.evaluateInMainWorld(() => [Date.now(), performance.now()])
+          const [wallBefore, perfBefore] = yield* read
+          yield* page.evaluateInMainWorld(() => {
+            Reflect.set(window, "__fired", false)
+            setTimeout(() =>
+              Reflect.set(window, "__fired", true), 60_000)
+          })
+          yield* page.clock.adjust("1 hour")
+          const [wall, perf] = yield* read
+          assert(
+            wall! - wallBefore! >= 3_600_000 && wall! - wallBefore! < 3_660_000,
+            `Date.now() moved ${wall! - wallBefore!}`
+          )
+          assert(
+            perf! - perfBefore! >= 3_600_000 && perf! - perfBefore! < 3_660_000,
+            `performance.now() moved ${perf! - perfBefore!}`
+          )
+          assert.strictEqual(
+            yield* page.evaluateInMainWorld(() =>
+              Reflect.get(window, "__fired")
+            ),
+            true
+          )
+          // Still running: a real timer of the page's fires, and the wall time passes with it
+          const passed = yield* page.evaluateInMainWorld(async () => {
+            const before = Date.now()
+            await new Promise((resolve) =>
+              setTimeout(resolve, 100)
+            )
+            return Date.now() - before
+          })
+          assert(passed >= 50 && passed < 60_000, `passed ${passed}`)
+        })), timeout)
+
+      it.effect("fires a running clock's due timers once when its time is set forward", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const page = yield* SharedContext.newPage
+          yield* page.clock.install({ mode: "offset", by: 0 })
+          yield* page.evaluateInMainWorld(() => {
+            Reflect.set(window, "__count", 0)
+            setInterval(() =>
+              Reflect.set(window, "__count", Reflect.get(window, "__count") + 1), 600_000)
+          })
+          const target = Date.now() + 3_600_000
+          yield* page.clock.setTime(target)
+          const [count, wall] = yield* page.evaluateInMainWorld(() => [Reflect.get(window, "__count"), Date.now()])
+          assert.strictEqual(count, 1)
+          assert(wall >= target && wall < target + 60_000, `Date.now() ${wall - target} ms past the time set`)
+        })), timeout)
+
+      it.effect("keeps timer ids, intervals and nested timers through resume and pause", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const page = yield* SharedContext.newPage
+          yield* page.clock.install({ mode: "controlled", at: 1000 })
+          yield* page.evaluateInMainWorld(() => {
+            const fired: Array<string> = []
+            Reflect.set(window, "__fired", fired)
+            Reflect.set(
+              window,
+              "__interval",
+              setInterval(() => {
+                fired.push("interval")
+                setTimeout(() =>
+                  fired.push("nested"), 0)
+              }, 60_000)
+            )
+            Reflect.set(
+              window,
+              "__timeout",
+              setTimeout(() =>
+                fired.push("canceled"), 120_000)
+            )
+          })
+          yield* page.clock.resume
+          yield* page.evaluateInMainWorld(() =>
+            clearInterval(Reflect.get(window, "__timeout"))
+          )
+          yield* page.clock.pauseAt(121_000)
+          yield* page.evaluateInMainWorld(() =>
+            clearTimeout(Reflect.get(window, "__interval"))
+          )
+          const read = page.evaluateInMainWorld(() =>
+            Reflect.get(window, "__fired")
+          )
+          assert.deepStrictEqual(yield* read, ["interval"])
+          yield* page.clock.adjust(1)
+          assert.deepStrictEqual(yield* read, ["interval", "nested"])
+          yield* page.clock.adjust(120_000)
+          assert.deepStrictEqual(yield* read, ["interval", "nested"])
+        })), timeout)
+
+      for (const mode of ["fixed", "offset"] as const) {
+        it.effect(`finishes an adjustment in ${mode} mode with a short interval created by a timer`, () =>
+          Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            const { origin } = yield* site
+            yield* page.goto(fixtureUrl(origin, "<p>clock</p>"), { waitUntil: "load" })
+            yield* page.evaluateInMainWorld(() => {
+              Reflect.set(window, "__realNow", performance.now.bind(performance))
+            })
+            yield* page.clock.install(mode === "fixed" ? { mode, at: 5000 } : { mode, by: 0 })
+            yield* page.evaluateInMainWorld(() => {
+              setTimeout(() => {
+                let count = 0
+                const id = setInterval(() => {
+                  const realNow = Reflect.get(window, "__realNow") as () => number
+                  const end = realNow() + 2
+                  while (realNow() < end) {
+                    /* synchronous page work */
+                  }
+                  // Bound the faulty implementation's catch-up work so the page can still close.
+                  if (++count === 600) {
+                    clearInterval(id)
+                  }
+                }, 1)
+              }, 60_000)
+            })
+            yield* page.clock.adjust(60_010).pipe(Deadline.within("1 second"))
+          })), timeout)
+      }
+
+      it.effect("keeps wall and performance time aligned after running clock setTime callbacks", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const page = yield* SharedContext.newPage
+          const { origin } = yield* site
+          yield* page.goto(fixtureUrl(origin, "<p>clock</p>"), { waitUntil: "load" })
+          yield* page.evaluateInMainWorld(() => {
+            Reflect.set(window, "__realNow", performance.now.bind(performance))
+            Reflect.set(window, "__realWall", Date.now.bind(Date))
+          })
+          yield* page.clock.install({ mode: "offset", by: 0 })
+          const before = yield* page.evaluateInMainWorld(() => {
+            Reflect.set(window, "__count", 0)
+            setTimeout(() => {
+              const realNow = Reflect.get(window, "__realNow") as () => number
+              const end = realNow() + 50
+              while (realNow() < end) {
+                /* synchronous page work */
+              }
+              Reflect.set(window, "__count", 1)
+            }, 60_000)
+            return Date.now() - performance.now()
+          })
+          yield* page.clock.setTime(Date.now() + 120_000)
+          const after = yield* page.evaluateInMainWorld(() =>
+            Date.now() - performance.now()
+          )
+          assert.strictEqual(
+            yield* page.evaluateInMainWorld(() =>
+              Reflect.get(window, "__count")
+            ),
+            1
+          )
+          assert(Math.abs(after - before) < 5, `wall/performance alignment changed by ${after - before} ms`)
+          const offsets = page.evaluateInMainWorld(async () => {
+            const child = document.createElement("iframe")
+            const loaded = new Promise<void>((resolve) => {
+              child.onload = () =>
+                resolve()
+            })
+            child.src = location.href
+            document.body.appendChild(child)
+            await loaded
+            const realWall = Reflect.get(window, "__realWall") as () => number
+            const childDate = (child.contentWindow as unknown as { Date: DateConstructor }).Date
+            const result = [Date.now() - realWall(), childDate.now() - realWall()]
+            child.remove()
+            return result
+          })
+          const forward = yield* offsets
+          assert(Math.abs(forward[0]! - forward[1]!) < 5, `forward offsets: ${forward}`)
+          const [wallBeforeBack, perfBeforeBack] = yield* page.evaluateInMainWorld(() => {
+            Reflect.set(window, "__pending", false)
+            setTimeout(() =>
+              Reflect.set(window, "__pending", true), 60_000)
+            return [Date.now(), performance.now()]
+          })
+          yield* page.clock.setTime(wallBeforeBack! - 60_000)
+          const [wallAfterBack, perfAfterBack, pending] = yield* page.evaluateInMainWorld(() =>
+            [Date.now(), performance.now(), Reflect.get(window, "__pending")] as const
+          )
+          assert(wallAfterBack < wallBeforeBack! - 50_000, `wall time did not move back: ${wallAfterBack}`)
+          assert(
+            perfAfterBack >= perfBeforeBack! && perfAfterBack - perfBeforeBack! < 10_000,
+            `performance time moved on a backward jump: ${perfAfterBack - perfBeforeBack!}`
+          )
+          assert.strictEqual(pending, false)
+          const backward = yield* offsets
+          assert(Math.abs(backward[0]! - backward[1]!) < 5, `backward offsets: ${backward}`)
+        })), timeout)
+
+      it.effect("pauses a running clock at a time, keeping a timer set before the pause controlled", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const page = yield* SharedContext.newPage
+          yield* page.clock.install({ mode: "offset", by: 0 })
+          yield* page.evaluateInMainWorld(() => {
+            Reflect.set(window, "__fired", false)
+            setTimeout(() =>
+              Reflect.set(window, "__fired", true), 90_000)
+          })
+          const at = Date.now() + 60_000
+          yield* page.clock.pauseAt(at)
+          const read = page.evaluateInMainWorld(() => [Date.now(), Reflect.get(window, "__fired")])
+          assert.deepStrictEqual(yield* read, [at, false])
+          yield* Effect.sleep("200 millis")
+          assert.deepStrictEqual(yield* read, [at, false])
+          yield* page.clock.adjust("1 minute")
+          assert.deepStrictEqual(yield* read, [at + 60_000, true])
+        })), timeout)
+
+      it.effect("runs a paused clock again on resume", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const page = yield* SharedContext.newPage
+          yield* page.clock.install({ mode: "offset", by: 0 })
+          const at = Date.now() + 60_000
+          yield* page.clock.pauseAt(at)
+          yield* page.clock.resume
+          const [before, passed] = yield* page.evaluateInMainWorld(async () => {
+            const before = Date.now()
+            await new Promise((resolve) =>
+              setTimeout(resolve, 100)
+            )
+            return [before, Date.now() - before]
+          })
+          assert(before! >= at && before! < at + 60_000, `resumed at ${before! - at} ms past the pause`)
+          assert(passed! >= 50 && passed! < 60_000, `passed ${passed}`)
+        })), timeout)
+
+      it.effect("pauses a fixed clock at a later time, and refuses a time before the clock's", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const page = yield* SharedContext.newPage
+          yield* page.clock.install({ mode: "fixed", at: 5000 })
+          const error = yield* failure(page.clock.pauseAt(1000), "pauseAt(1000) on a clock at 5000")
+          assert(PageClock.isPageClockError(error), String(error))
+          assert.strictEqual(error.reason._tag, "InvalidInput")
+          yield* page.clock.pauseAt(10_000)
+          yield* page.clock.adjust(500)
+          assert.strictEqual(
+            yield* page.evaluateInMainWorld(() =>
+              Date.now()
+            ),
+            10_500
+          )
+        })), timeout)
     })
   })

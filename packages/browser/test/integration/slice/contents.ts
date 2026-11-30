@@ -3585,6 +3585,18 @@ export const contents = (
                 capability: "screenshot.format"
               })
             }
+            const webp = yield* Effect.exit(page.screenshot({ format: "webp", quality: 50 }))
+            if (yield* fullySupports("screenshot.format")) {
+              assert(Exit.isSuccess(webp), String(webp))
+              // RIFF, a length, then WEBP
+              assert.strictEqual(new TextDecoder().decode(webp.value.subarray(0, 4)), "RIFF")
+              assert.strictEqual(new TextDecoder().decode(webp.value.subarray(8, 12)), "WEBP")
+            } else {
+              assert.deepInclude((reasonOf(webp) as unknown as Page.PageError).reason, {
+                _tag: "Unsupported",
+                capability: "screenshot.format"
+              })
+            }
             const missing = reasonOf(
               yield* Effect.exit(page.screenshot({ area: { element: page.locator("#none") } }))
             )

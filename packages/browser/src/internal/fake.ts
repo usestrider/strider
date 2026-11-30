@@ -94,6 +94,8 @@ interface FakePage {
 
 const noDom = "Browser.layerTest's pages have no DOM"
 
+const noRequests = "the fake's navigations send no requests"
+
 const unsupported = (capability: string, hint = noDom) =>
   Effect.fail(new Adapter.AdapterError({ reason: { _tag: "Unsupported", capability, hint } }))
 
@@ -129,6 +131,8 @@ export const capabilities: ReadonlyArray<Browser.CapabilityEntry> = [
   entry("prompts.kind", "supported"),
   entry("popups.opener", "supported"),
   entry("close.runBeforeUnload", "supported", ["no page has a document to ask"]),
+  entry("navigation.referrer", "unsupported", [noRequests]),
+  entry("navigation.referrerPolicy", "unsupported", [noRequests]),
   entry("engine", "unsupported", [noDom]),
   entry("boundingBox.frameTransforms", "unsupported", [noDom]),
   entry("isolatedWorlds", "unsupported", [noDom]),
@@ -404,7 +408,12 @@ export const connect = (
         Effect.map(pageOf(id), (page) => Declarations.viewportSize(registry, { page: page.id, context: page.context })),
       activatePage: (id) => Effect.asVoid(pageOf(id)),
       collectGarbage: (id) => Effect.asVoid(pageOf(id)),
-      navigate: (id, url) => Effect.flatMap(pageOf(id), (page) => commit(page, url, "crossDocument", true)),
+      navigate: (id, url, options) =>
+        Option.isSome(options.referrer)
+          ? unsupported("navigation.referrer", noRequests)
+          : Option.isSome(options.referrerPolicy)
+          ? unsupported("navigation.referrerPolicy", noRequests)
+          : Effect.flatMap(pageOf(id), (page) => commit(page, url, "crossDocument", true)),
       reload: (id) => Effect.flatMap(pageOf(id), (page) => commit(page, page.url, "reload", true)),
       traverse: (id) => Effect.as(pageOf(id), Option.none<PageNavigation.Id>()),
       realm: () => unsupported("engine"),

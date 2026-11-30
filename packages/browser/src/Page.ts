@@ -192,8 +192,26 @@ export const FrameTree: Schema.Codec<FrameTree, FrameTreeEncoded> = Schema.Struc
  *
  * **Details**
  *
- * `quality` exists only for JPEG: `{ format: "jpeg", quality: 80 }`. Settings that change the page during the
- * capture need control access: `ControlScreenshotOptions`.
+ * `quality` exists only for JPEG and WebP, as an integer from 0 through 100: `{ format: "webp", quality: 80 }`. Any
+ * other quality, or a format other than `"png"`, `"jpeg"`, or `"webp"`, fails the capture with `InvalidInput`.
+ * Stock WebKit captures PNG only, and refuses JPEG and WebP as `Unsupported`. Settings that change the page during
+ * the capture need control access: `ControlScreenshotOptions`.
+ *
+ * **Example** (Capturing the full page as WebP)
+ *
+ * ```ts import.meta.vitest
+ * import { Page } from "@usestrider/browser"
+ * import { Effect } from "effect"
+ *
+ * const captureWebp = Effect.fn("captureWebp")(function*(page: Page.ReadonlyPage) {
+ *   const options: Page.ScreenshotOptions = {
+ *     area: "fullPage",
+ *     format: "webp",
+ *     quality: 80
+ *   }
+ *   return yield* page.screenshot(options)
+ * })
+ * ```
  *
  * @stability unstable
  * @category models
@@ -338,7 +356,24 @@ export type ControlScreenshotOptions = ScreenshotOptions & {
 }
 
 /**
- * A screenshot's image format: PNG, or JPEG with a quality from 0 to 100.
+ * A screenshot's image format: PNG, or JPEG or WebP with a quality, an integer from 0 through 100.
+ *
+ * **Details**
+ *
+ * PNG is lossless and takes no quality. JPEG and WebP are lossy and need one: a higher quality keeps more detail in a
+ * larger image. Stock WebKit captures PNG only, and refuses JPEG and WebP as `Unsupported`.
+ *
+ * **Example** (Capturing the viewport as WebP)
+ *
+ * ```ts import.meta.vitest
+ * import { Page } from "@usestrider/browser"
+ * import { Effect } from "effect"
+ *
+ * const captureWebp = Effect.fn("captureWebp")(function*(page: Page.ReadonlyPage) {
+ *   const format: Page.ScreenshotFormat = { format: "webp", quality: 75 }
+ *   return yield* page.screenshot(format)
+ * })
+ * ```
  *
  * @stability unstable
  * @category models
@@ -355,9 +390,22 @@ export type ScreenshotFormat =
     readonly quality?: undefined
   }
   | {
+    /**
+     * JPEG, lossy, with a quality.
+     */
     readonly format: "jpeg"
     /**
-     * The JPEG quality, from 0 to 100.
+     * The JPEG quality, an integer from 0 through 100.
+     */
+    readonly quality: number
+  }
+  | {
+    /**
+     * WebP, lossy, with a quality.
+     */
+    readonly format: "webp"
+    /**
+     * The WebP quality, an integer from 0 through 100.
      */
     readonly quality: number
   }
@@ -454,6 +502,27 @@ export interface PdfOptions {
 /**
  * Settings for `goto`.
  *
+ * **Gotchas**
+ *
+ * While the page's extra headers (`extraHTTPHeaders`, the page's or its context's) set `Referer`, they own it:
+ * `goto` with `referer` or `referrerPolicy` fails with `InvalidInput` before anything is sent, and a `goto`
+ * without either sends the extra header.
+ *
+ * **Example** (Arriving from a search page)
+ *
+ * ```ts import.meta.vitest
+ * import { Page } from "@usestrider/browser"
+ * import { Effect } from "effect"
+ *
+ * const fromSearch = Effect.fn("fromSearch")(function*(page: Page.Page) {
+ *   yield* page.goto("https://shop.example.com/item/42", {
+ *     referer: "https://search.example.com/?q=lamp",
+ *     waitUntil: "load"
+ *   })
+ *   return yield* page.evaluateInMainWorld(() => document.referrer)
+ * })
+ * ```
+ *
  * @stability unstable
  * @category models
  * @since 0.1.0
@@ -473,7 +542,62 @@ export interface GotoOptions {
    * @default none
    */
   readonly accept?: ReadonlyArray<"download" | "noContent"> | undefined
+  /**
+   * The absolute URL the navigation's request names as its `Referer`, which the new document reads as
+   * `document.referrer`; a URL that isn't absolute fails with `InvalidInput`. It applies whatever the policy of
+   * the page being left, and fails with `InvalidInput` while the page's extra headers set `Referer`.
+   * `Unsupported` over WebDriver BiDi and on stock WebKit (`navigation.referrer`).
+   *
+   * @default none
+   */
+  readonly referer?: Url.Url | string | undefined
+  /**
+   * The referrer policy applied to `referer`, in the `Referrer-Policy` header's spellings: `"no-referrer"` sends
+   * none, and `"origin"` sends its origin only. Fails with `InvalidInput` while the page's extra headers set
+   * `Referer`. `Unsupported` over WebDriver BiDi and on stock WebKit (`navigation.referrerPolicy`).
+   *
+   * @default none
+   */
+  readonly referrerPolicy?: ReferrerPolicy | undefined
 }
+
+/**
+ * A referrer policy, as the `Referrer-Policy` header spells it: how much of a referrer a request sends.
+ *
+ * **When to use**
+ *
+ * Use with `goto`'s `referer`, to send it as a page under that policy would.
+ *
+ * **Example** (Sending only the referer's origin)
+ *
+ * ```ts import.meta.vitest
+ * import { Page } from "@usestrider/browser"
+ * import { Effect } from "effect"
+ *
+ * const policy: Page.ReferrerPolicy = "origin"
+ *
+ * const fromArticle = Effect.fn("fromArticle")(function*(page: Page.Page) {
+ *   // The request's Referer is https://blog.example.com/
+ *   yield* page.goto("https://shop.example.com/", {
+ *     referer: "https://blog.example.com/posts/lamps",
+ *     referrerPolicy: policy
+ *   })
+ * })
+ * ```
+ *
+ * @stability unstable
+ * @category models
+ * @since 0.1.0
+ */
+export type ReferrerPolicy =
+  | "no-referrer"
+  | "no-referrer-when-downgrade"
+  | "origin"
+  | "origin-when-cross-origin"
+  | "same-origin"
+  | "strict-origin"
+  | "strict-origin-when-cross-origin"
+  | "unsafe-url"
 
 /**
  * Settings for `reload`.
@@ -1261,6 +1385,10 @@ export interface Page extends ReadonlyPage {
    * - `options.phase` (`"request"`, `"response"`, or `"auth"`) decides what the handler is given and may decide.
    * - Each request's handler runs in a fiber of the registration's scope, under the `Deadline.DefaultBudget` in
    *   effect where `route` was called.
+   * - `pattern` is a `Url.Filter`: a URL pattern string, a `RegExp`, or a `URLPattern` object. A string pattern
+   *   pauses the requests its intercept covers, which can include some it doesn't match, such as every URL under
+   *   a `URLPattern` string's fixed start, and Strider tests each; a `RegExp` or a `URLPattern` object, which the browser can't read, pauses every request
+   *   of the page while the route is registered.
    *
    * **Gotchas**
    *
@@ -1294,22 +1422,22 @@ export interface Page extends ReadonlyPage {
    * ```
    */
   route<E, R, P extends Route.Phase = "request">(
-    pattern: Url.Pattern | string,
+    pattern: Url.Filter,
     handler: Route.Handler<E, R, NoInfer<P>>,
     options: Route.Options<P> & { readonly phase: P }
   ): Effect.Effect<Route.Registration, Route.RouteError | Target.TargetGone | Deadline.Timeout, Scope.Scope | R>
   route<E, R>(
-    pattern: Url.Pattern | string,
+    pattern: Url.Filter,
     handler: Route.Handler<E, R>,
     options?: Route.Options | undefined
   ): Effect.Effect<Route.Registration, Route.RouteError | Target.TargetGone | Deadline.Timeout, Scope.Scope | R>
   route<E, R, P extends Route.Phase = "request">(
-    pattern: Url.Pattern | string,
+    pattern: Url.Filter,
     handler: Route.Handler<E, R, NoInfer<P> | "request">,
     options?: Route.Options<P> | undefined
   ): Effect.Effect<Route.Registration, Route.RouteError | Target.TargetGone | Deadline.Timeout, Scope.Scope | R>
   route<E, R, P extends Route.Phase = "request", D extends Route.Phase = P | "request">(
-    pattern: Url.Pattern | string,
+    pattern: Url.Filter,
     handler: RoutePhaseDiagnostic.Handler<E, R, NoInfer<P> | "request", D>,
     options?: Route.Options<P> | undefined
   ): Effect.Effect<Route.Registration, Route.RouteError | Target.TargetGone | Deadline.Timeout, Scope.Scope | R>
