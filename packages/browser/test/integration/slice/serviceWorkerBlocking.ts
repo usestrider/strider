@@ -80,50 +80,62 @@ const answers = Effect.fnUntraced(function*(page: Page.Page, origin: string) {
 export const serviceWorkerBlocking = (name: string, backend: Layer.Layer<Browser.Browser, unknown>) =>
   describe(`${name} service worker blocking`, () => {
     layer(backend, { excludeTestServices: true, timeout })((it) => {
-      it.effect("refuses a blocked context's registrations and sends its requests to the network", () =>
-        Effect.gen(function*() {
-          const origin = `http://127.0.0.1:${yield* serve}`
-          const page = yield* Browser.newPage({ emulation: { serviceWorkers: "block" } })
-          yield* page.goto(`${origin}/`, { waitUntil: "load" })
-          assert.strictEqual(yield* register(page), "failed:SecurityError")
-          assert.deepStrictEqual(yield* answers(page, origin), { data: "network", doc: "network" })
-        }), timeout)
-
-      it.effect("refuses a registration from a blocked context's frame of another origin", () =>
-        Effect.gen(function*() {
-          const port = yield* serve
-          const page = yield* Browser.newPage({ emulation: { serviceWorkers: "block" } })
-          yield* page.goto(`http://127.0.0.1:${port}/`, { waitUntil: "load" })
-          const outcome = yield* page.evaluateInMainWorld((src) =>
-            new Promise<string>((resolve) => {
-              addEventListener("message", (event) => resolve(String(event.data)))
-              const iframe = document.createElement("iframe")
-              iframe.src = src
-              document.body.append(iframe)
-            }), `http://localhost:${port}/frame`)
-          assert.strictEqual(outcome, "failed:SecurityError")
-        }), timeout)
-
-      it.effect("sends a page's requests past its worker while declared at run time, or refuses it", () =>
-        Effect.gen(function*() {
-          const origin = `http://127.0.0.1:${yield* serve}`
-          const page = yield* Browser.newPage()
-          yield* page.goto(`${origin}/`, { waitUntil: "load" })
-          assert.strictEqual(yield* register(page), "registered")
-          if (!(yield* supports("emulation.serviceWorkers.existing"))) {
-            const error = yield* Effect.flip(page.emulate({ serviceWorkers: "block" }))
-            if (error._tag !== "DeclarationError") return assert.fail(String(error))
-            assert.strictEqual(error.reason._tag, "Unsupported", String(error))
-            return
-          }
-          yield* Effect.scoped(Effect.gen(function*() {
-            yield* page.emulate({ serviceWorkers: "block" })
-            assert.deepStrictEqual(yield* answers(page, origin), { data: "network", doc: "network" })
-            // The document loaded under the declaration can't register
+      it.effect(
+        "refuses a blocked context's registrations and sends its requests to the network",
+        () =>
+          Effect.gen(function*() {
+            const origin = `http://127.0.0.1:${yield* serve}`
+            const page = yield* Browser.newPage({ emulation: { serviceWorkers: "block" } })
+            yield* page.goto(`${origin}/`, { waitUntil: "load" })
             assert.strictEqual(yield* register(page), "failed:SecurityError")
-          }))
-          yield* page.goto(`${origin}/`, { waitUntil: "load" })
-          assert.deepStrictEqual(yield* answers(page, origin), { data: "worker", doc: "worker" })
-        }), timeout)
+            assert.deepStrictEqual(yield* answers(page, origin), { data: "network", doc: "network" })
+          }),
+        timeout
+      )
+
+      it.effect(
+        "refuses a registration from a blocked context's frame of another origin",
+        () =>
+          Effect.gen(function*() {
+            const port = yield* serve
+            const page = yield* Browser.newPage({ emulation: { serviceWorkers: "block" } })
+            yield* page.goto(`http://127.0.0.1:${port}/`, { waitUntil: "load" })
+            const outcome = yield* page.evaluateInMainWorld((src) =>
+              new Promise<string>((resolve) => {
+                addEventListener("message", (event) => resolve(String(event.data)))
+                const iframe = document.createElement("iframe")
+                iframe.src = src
+                document.body.append(iframe)
+              }), `http://localhost:${port}/frame`)
+            assert.strictEqual(outcome, "failed:SecurityError")
+          }),
+        timeout
+      )
+
+      it.effect(
+        "sends a page's requests past its worker while declared at run time, or refuses it",
+        () =>
+          Effect.gen(function*() {
+            const origin = `http://127.0.0.1:${yield* serve}`
+            const page = yield* Browser.newPage()
+            yield* page.goto(`${origin}/`, { waitUntil: "load" })
+            assert.strictEqual(yield* register(page), "registered")
+            if (!(yield* supports("emulation.serviceWorkers.existing"))) {
+              const error = yield* Effect.flip(page.emulate({ serviceWorkers: "block" }))
+              if (error._tag !== "DeclarationError") return assert.fail(String(error))
+              assert.strictEqual(error.reason._tag, "Unsupported", String(error))
+              return
+            }
+            yield* Effect.scoped(Effect.gen(function*() {
+              yield* page.emulate({ serviceWorkers: "block" })
+              assert.deepStrictEqual(yield* answers(page, origin), { data: "network", doc: "network" })
+              // The document loaded under the declaration can't register
+              assert.strictEqual(yield* register(page), "failed:SecurityError")
+            }))
+            yield* page.goto(`${origin}/`, { waitUntil: "load" })
+            assert.deepStrictEqual(yield* answers(page, origin), { data: "worker", doc: "worker" })
+          }),
+        timeout
+      )
     })
   })

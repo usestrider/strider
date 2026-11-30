@@ -213,7 +213,9 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
         "emulation.javaScript.disabled",
         "emulation.extraHTTPHeaders",
         "emulation.touch",
-        "emulation.focus"
+        "emulation.focus",
+        "emulation.serviceWorkers",
+        "emulation.serviceWorkers.existing"
       ].map((name) => entry(name, "unsupported", [noEmulation])),
       entry("bypassCSP", "unsupported", ["stock WebKit's inspector can't set a page's Content Security Policy aside"]),
       entry("snapshot.clickListeners", "unsupported", ["WebKit can't list event listeners"]),
@@ -267,6 +269,8 @@ export const overrideCapability = (override: Adapter.Override): string | undefin
       return "emulation.focus"
     case "BypassCsp":
       return "bypassCSP"
+    case "ServiceWorkersBypassed":
+      return "emulation.serviceWorkers"
     default:
       return undefined
   }
@@ -337,6 +341,12 @@ export const launchedCapabilities = (info: Browser.Info, video = false) => {
     ]],
     "emulation.media": ["supported", []],
     "emulation.extraHTTPHeaders": ["supported", []],
+    "emulation.serviceWorkers": ["partial", [
+      "only in a new context's options: stock WebKit can't send requests past a worker already registered"
+    ]],
+    "emulation.serviceWorkers.existing": ["unsupported", [
+      "stock WebKit can't send requests past a worker already registered"
+    ]],
     "emulation.focus": ["unsupported", ["each page is a window of its own"]],
     "emulation.timezone": ["unsupported", ["taken at launch, before a context's options reach it"]],
     "emulation.locale": ["unsupported", [

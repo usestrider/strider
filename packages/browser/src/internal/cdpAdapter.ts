@@ -233,6 +233,10 @@ export const capabilities = (
       entry("emulation.javaScript", "supported"),
       entry("emulation.javaScript.disabled", "supported", ["a document already loaded keeps running its scripts"]),
       entry("emulation.extraHTTPHeaders", "supported"),
+      entry("emulation.serviceWorkers", "supported", [
+        "a document already loaded can still register until it navigates"
+      ]),
+      entry("emulation.serviceWorkers.existing", "supported"),
       entry("emulation.touch", "supported", ["touch event handlers appear at the next document"]),
       entry("emulation.focus", "supported"),
       entry("bypassCSP", "supported"),
