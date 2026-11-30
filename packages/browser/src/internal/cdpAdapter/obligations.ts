@@ -371,14 +371,28 @@ const decide = (
           : { headers: Object.entries(headers).map(([name, value]) => ({ name, value })) }),
         ...(overrides?.body === undefined ? {} : { postData: Kit.encodeBase64(overrides.body) })
       }).pipe(on)
+      // A route's change is measured against the headers it saw, the carried change already applied
+      const seen = obligation.carried === undefined
+        ? obligation.headers
+        : Kit.applyHeaderChange(obligation.carried, obligation.headers)
       const change = obligation.phase === "request" && headers !== undefined
-        ? Kit.composeHeaderChanges(obligation.carried, Kit.headerChange(headers, obligation.headers))
+        ? Kit.composeHeaderChanges(obligation.carried, Kit.headerChange(headers, seen))
         : undefined
       if (change === undefined || obligation.networkId === undefined) return send
       // Each later hop of the chain carries the change, so every request pauses until the chain ends, whatever
       // its URL: a pattern can't say which URL a redirect goes to
-      state.carried.set(obligation.networkId, { target: obligation.target, change })
-      return carryIntercepts(state, obligation.target).pipe(Effect.andThen(send))
+      const networkId = obligation.networkId
+      const entry = { target: obligation.target, change }
+      state.carried.set(networkId, entry)
+      // A record whose patterns couldn't be installed is rolled back
+      return carryIntercepts(state, obligation.target).pipe(
+        Effect.onError(() =>
+          Effect.sync(() => {
+            if (state.carried.get(networkId) === entry) state.carried.delete(networkId)
+          })
+        ),
+        Effect.andThen(send)
+      )
     }
     case "ContinueResponse":
       return Fetch.continueResponse({

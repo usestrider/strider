@@ -26,6 +26,7 @@ import * as Kit from "../adapterKit.ts"
 import * as Declarations from "../declarations.ts"
 import type * as ProtocolClient from "../protocolClient.ts"
 import * as Retired from "../retired.ts"
+import * as Carry from "./carry.ts"
 
 // ── Entries ───────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -279,11 +280,12 @@ export interface State extends Kit.Ending {
   readonly downloadsById: Map<Download.Id, DownloadEntry>
   readonly handles: Map<Adapter.HandleId, HandleEntry>
   readonly intercepts: Map<Adapter.RegistrationId, InterceptEntry>
-  /**
-   * The header change a route's continue made to a request, with the intercept that pauses each later hop of its
-   * redirect chain, wherever it goes, so the hop carries the change; until the request finishes or fails.
-   */
-  readonly carried: Map<Network.Request, { change: Kit.HeaderChange; intercept: Network.Intercept | undefined }>
+  /** The header change a route's continue made to a request, which each later hop of its redirects carries. */
+  readonly carried: Map<Network.Request, Carry.Entry>
+  /** The intercept pausing every request of a page with a carried change, by its top-level context (`""`: none). */
+  readonly carryIntercepts: Map<string, Network.Intercept>
+  /** Serializes adding and removing those intercepts. */
+  readonly carryLock: Semaphore.Semaphore
   /** Body collections' data collectors. */
   readonly collectors: Map<Adapter.RegistrationId, Network.Collector>
   /** A request data collector for each intercept with a request phase, so a route can read a body. */
@@ -362,6 +364,8 @@ export const make = (options: {
       if (request === undefined || !Deferred.isDoneUnsafe(request.finished)) return
       requests.delete(key)
       for (let hop = 0; hop <= request.redirects; hop++) hops.delete(options.ids.hop(request.id, hop))
+      // A redirect a fetch doesn't follow completes as a followed one does, so its carried change ends here
+      Carry.drop(state, key)
     }),
     obligations: new Map(),
     downloads: new Map(),
@@ -369,6 +373,8 @@ export const make = (options: {
     handles: new Map(),
     intercepts: new Map(),
     carried: new Map(),
+    carryIntercepts: new Map(),
+    carryLock: Semaphore.makeUnsafe(1),
     collectors: new Map(),
     requestCollectors: new Map(),
     granted: new Map(),

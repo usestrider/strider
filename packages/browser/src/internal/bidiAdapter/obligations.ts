@@ -18,6 +18,7 @@ import * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import * as Declarations from "../declarations.ts"
 import * as Urls from "../urls.ts"
+import * as Carry from "./carry.ts"
 import { bidiHeaders, bytesOf, bytesText, headersOf, originOf, resourceType } from "./mapping.ts"
 import {
   type Event,
@@ -286,42 +287,6 @@ const obligationOf = (state: State, id: Adapter.ObligationId) =>
 const refused = (method: string) =>
   Effect.fail(new Protocol.ProtocolError({ reason: new Protocol.Unsupported({ method }) }))
 
-/**
- * Records the header change a continue made on its request's chain, and, before the hop goes on, intercepts every
- * request of its page: a redirect can go anywhere, and a later hop the routes' intercepts don't pause would go out
- * without the change. The intercept goes once the request finishes or fails (`dropCarried`).
- */
-const carry = Effect.fnUntraced(function*(state: State, request: Network.Request, change: Kit.HeaderChange) {
-  const existing = state.carried.get(request)
-  if (existing !== undefined) {
-    existing.change = change
-    return
-  }
-  const entry: { change: Kit.HeaderChange; intercept: Network.Intercept | undefined } = {
-    change,
-    intercept: undefined
-  }
-  state.carried.set(request, entry)
-  const page = state.requests.get(request)?.navigable?.page
-  const { intercept } = yield* state.send(Network.addIntercept({
-    phases: ["beforeRequestSent"],
-    ...(page === undefined ? {} : { contexts: [page.bidi] })
-  }))
-  // The request may have ended while the intercept was added
-  if (state.carried.get(request) === entry) entry.intercept = intercept
-  else yield* state.send(Network.removeIntercept({ intercept })).pipe(Effect.ignore)
-})
-
-/** A request's chain carries no header change once it ends, so its intercept goes. */
-export const dropCarried = (state: State, request: Network.Request) => {
-  const carried = state.carried.get(request)
-  if (carried === undefined) return
-  state.carried.delete(request)
-  if (carried.intercept !== undefined) {
-    state.buffer.later(state.send(Network.removeIntercept({ intercept: carried.intercept })).pipe(Effect.ignore))
-  }
-}
-
 /** The command a decision on a paused request sends. */
 const decide = (
   state: State,
@@ -366,10 +331,18 @@ const decide = (
         ...(headers === undefined ? {} : { headers }),
         ...(overrides?.body === undefined ? {} : { body: { type: "base64", value: Kit.encodeBase64(overrides.body) } })
       }))
+      // A route's change is measured against the headers it saw, the carried change already applied
+      const seen = obligation.carried === undefined
+        ? headersOf(obligation.headers)
+        : Kit.applyHeaderChange(obligation.carried, headersOf(obligation.headers))
       const change = given === undefined
         ? undefined
-        : Kit.composeHeaderChanges(obligation.carried, Kit.headerChange(given, headersOf(obligation.headers)))
-      return change === undefined ? send : carry(state, request, change).pipe(Effect.andThen(send))
+        : Kit.composeHeaderChanges(obligation.carried, Kit.headerChange(given, seen))
+      return change === undefined
+        ? send
+        : Carry.carry(state, request, change, state.requests.get(request)?.navigable?.page.bidi).pipe(
+          Effect.andThen(send)
+        )
     }
     case "ContinueResponse":
       return state.send(Network.continueResponse({

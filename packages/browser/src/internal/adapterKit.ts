@@ -593,41 +593,49 @@ export interface HeaderChange {
   readonly removed: ReadonlyArray<string>
 }
 
-const lowered = (headers: Readonly<Record<string, string>>) =>
+const own = (headers: Readonly<Record<string, string>>, name: string) => Object.hasOwn(headers, name)
+
+// Object.fromEntries defines each name as the object's own, `__proto__` too
+const lowered = (headers: Readonly<Record<string, string>>): Record<string, string> =>
   Object.fromEntries(Object.entries(headers).map(([name, value]) => [name.toLowerCase(), value]))
+
+// The length belongs to each hop's own body, which the browser sets
+const withoutLength = (headers: Record<string, string>) =>
+  Object.fromEntries(Object.entries(headers).filter(([name]) => name !== "content-length"))
 
 /** The change from `paused` to `sent`, or `undefined` when there is none. */
 export const headerChange = (
   sent: Readonly<Record<string, string>>,
   paused: Readonly<Record<string, string>>
 ): HeaderChange | undefined => {
-  // The length belongs to each hop's own body, which the browser sets
-  const { "content-length": _sentLength, ...after } = lowered(sent)
-  const { "content-length": _pausedLength, ...before } = lowered(paused)
-  const set = Object.fromEntries(Object.entries(after).filter(([name, value]) => before[name] !== value))
-  const removed = Object.keys(before).filter((name) => !(name in after))
+  const after = withoutLength(lowered(sent))
+  const before = withoutLength(lowered(paused))
+  const set = Object.fromEntries(
+    Object.entries(after).filter(([name, value]) => !own(before, name) || before[name] !== value)
+  )
+  const removed = Object.keys(before).filter((name) => !own(after, name))
   return Object.keys(set).length === 0 && removed.length === 0 ? undefined : { set, removed }
 }
 
 /** `first`, then `then` on top of it. */
 export const composeHeaderChanges = (first: HeaderChange | undefined, then: HeaderChange | undefined) =>
   first === undefined || then === undefined ? first ?? then : {
-    set: {
-      ...Object.fromEntries(Object.entries(first.set).filter(([name]) => !then.removed.includes(name))),
-      ...then.set
-    },
-    removed: [...new Set([...first.removed.filter((name) => !(name in then.set)), ...then.removed])]
+    set: Object.fromEntries([
+      ...Object.entries(first.set).filter(([name]) => !then.removed.includes(name) && !own(then.set, name)),
+      ...Object.entries(then.set)
+    ]),
+    removed: [...new Set([...first.removed.filter((name) => !own(then.set, name)), ...then.removed])]
   }
 
 /** `headers` with `change` applied, lower case. */
 export const applyHeaderChange = (
   change: HeaderChange,
   headers: Readonly<Record<string, string>>
-): Record<string, string> => {
-  const result = lowered(headers)
-  for (const name of change.removed) delete result[name]
-  return { ...result, ...change.set }
-}
+): Record<string, string> =>
+  Object.fromEntries([
+    ...Object.entries(lowered(headers)).filter(([name]) => !change.removed.includes(name) && !own(change.set, name)),
+    ...Object.entries(change.set)
+  ])
 
 /** Headers from a protocol's record of them, each value as a string. */
 export const headersOf = (headers: unknown): Headers.Headers => {
