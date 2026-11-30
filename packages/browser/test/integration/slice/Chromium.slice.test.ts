@@ -22,6 +22,7 @@ import { modules } from "./modules.ts"
 import { recordings } from "./recordings.ts"
 import { requestBodies } from "./requestBodies.ts"
 import { requestSizes } from "./requestSizes.ts"
+import { responseStreams } from "./responseStreams.ts"
 import { requestTiming } from "./requestTiming.ts"
 import { responseSecurityCases } from "./responseSecurity.ts"
 import { screenshotBaselines } from "./screenshotBaselines.ts"
@@ -64,6 +65,7 @@ requestTiming("Chromium", backend)
 
 storageReplacement("Chromium", backend)
 requestSizes("Chromium", backend)
+responseStreams("Chromium", backend)
 sharedContextChecks("Chromium", backend)
 
 stalledReadProbes("Chromium", backend)

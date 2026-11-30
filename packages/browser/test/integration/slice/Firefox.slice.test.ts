@@ -24,6 +24,7 @@ import { recordings } from "./recordings.ts"
 import { recycling } from "./recycledBrowser.ts"
 import { requestBodies } from "./requestBodies.ts"
 import { requestSizes } from "./requestSizes.ts"
+import { responseStreams } from "./responseStreams.ts"
 import { requestTiming } from "./requestTiming.ts"
 import { responseSecurityCases } from "./responseSecurity.ts"
 import { screenshotBaselines } from "./screenshotBaselines.ts"
@@ -76,6 +77,7 @@ requestTiming("Firefox", backend)
 
 storageReplacement("Firefox", backend)
 requestSizes("Firefox", backend)
+responseStreams("Firefox", backend)
 sharedContextChecks("Firefox", backend)
 
 stalledReadProbes("Firefox", backend)

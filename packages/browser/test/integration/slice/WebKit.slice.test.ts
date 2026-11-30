@@ -26,6 +26,7 @@ import { modules } from "./modules.ts"
 import { recordings } from "./recordings.ts"
 import { requestBodies } from "./requestBodies.ts"
 import { requestSizes } from "./requestSizes.ts"
+import { responseStreams } from "./responseStreams.ts"
 import { requestTiming } from "./requestTiming.ts"
 import { responseSecurityCases } from "./responseSecurity.ts"
 import { screenshotBaselines } from "./screenshotBaselines.ts"
@@ -70,6 +71,7 @@ requestTiming("WebKit", backend)
 
 storageReplacement("WebKit", backend)
 requestSizes("WebKit", backend)
+responseStreams("WebKit", backend)
 styleTags("WebKit", backend)
 
 bindings("WebKit", backend)
