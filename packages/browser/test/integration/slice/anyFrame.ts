@@ -345,8 +345,11 @@ export const anyFrame = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer
         Effect.scoped(Effect.gen(function*() {
           const { origin } = yield* site
           const page = yield* newPage
+          // While a frame is still loading, stock WebKit renders nothing until the top document has content of its
+          // own: over 200 characters of visible text here, its threshold, so the page draws while it still parses
+          const text = `<p>${"Checkout ".repeat(30)}</p>`
           yield* page.goto(
-            fixtureUrl(origin, `<iframe src="${origin}/pending-page"></iframe>${frame(origin, button("Pay"))}`),
+            fixtureUrl(origin, `${text}<iframe src="${origin}/pending-page"></iframe>${frame(origin, button("Pay"))}`),
             { waitUntil: "commit" }
           )
           const pay = page.anyFrame.getByRole("button", { name: "Pay" })
