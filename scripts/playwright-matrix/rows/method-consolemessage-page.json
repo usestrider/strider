@@ -3,9 +3,18 @@
   "upstream": [
     "method:ConsoleMessage.page"
   ],
-  "status": "missing",
-  "api": [],
-  "notes": "No corresponding public Strider capability for this member.",
-  "capabilities": [],
+  "status": "has",
+  "api": [
+    {
+      "module": "ConsoleMessage",
+      "symbol": "ConsoleMessage",
+      "url": "/docs/api/browser/ConsoleMessage#ConsoleMessage"
+    }
+  ],
+  "notes": "Structured event data: `origin` names the page, and `frame` the frame whose document wrote the message.",
+  "capabilities": [
+    "console",
+    "console.frame"
+  ],
   "requirements": []
 }

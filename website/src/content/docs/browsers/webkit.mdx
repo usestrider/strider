@@ -245,6 +245,10 @@ is `debug`. `countReset` of a counter that doesn't exist comes as a warning, so 
 exists sends nothing; `timeLog` and `timeEnd` of a timer that doesn't exist read as `timeEnd`, at level `warning`. The
 capability `console.method` is `partial` here.
 
+**A message from a frame names the frame of an object it logged.** WebKit names no frame for a console message, so
+one with only primitive arguments, such as `console.log("ready")` in an iframe, has the main frame as its
+[`frame`](/docs/events/console#where-a-message-came-from). The capability `console.frame` is `partial` here.
+
 **No downloads, file choosers, PDFs, or screencasts.** [`setInputFiles`](/docs/pages/actions#files) works. Screenshots are PNG.
 
 ## The raw protocol
