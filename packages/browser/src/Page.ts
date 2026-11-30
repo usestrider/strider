@@ -454,6 +454,27 @@ export interface PdfOptions {
 /**
  * Settings for `goto`.
  *
+ * **Gotchas**
+ *
+ * While the page's extra headers (`extraHTTPHeaders`, the page's or its context's) set `Referer`, they own it:
+ * `goto` with `referer` or `referrerPolicy` fails with `InvalidInput` before anything is sent, and a `goto`
+ * without either sends the extra header.
+ *
+ * **Example** (Arriving from a search page)
+ *
+ * ```ts import.meta.vitest
+ * import { Page } from "@usestrider/browser"
+ * import { Effect } from "effect"
+ *
+ * const fromSearch = Effect.fn("fromSearch")(function*(page: Page.Page) {
+ *   yield* page.goto("https://shop.example.com/item/42", {
+ *     referer: "https://search.example.com/?q=lamp",
+ *     waitUntil: "load"
+ *   })
+ *   return yield* page.evaluateInMainWorld(() => document.referrer)
+ * })
+ * ```
+ *
  * @stability unstable
  * @category models
  * @since 0.1.0
@@ -476,7 +497,7 @@ export interface GotoOptions {
   /**
    * The absolute URL the navigation's request names as its `Referer`, which the new document reads as
    * `document.referrer`; a URL that isn't absolute fails with `InvalidInput`. It applies whatever the policy of
-   * the page being left, and fails with `InvalidInput` while the page's extra headers set `Referer` themselves.
+   * the page being left, and fails with `InvalidInput` while the page's extra headers set `Referer`.
    * `Unsupported` over WebDriver BiDi and on stock WebKit (`navigation.referrer`).
    *
    * @default none
@@ -484,8 +505,8 @@ export interface GotoOptions {
   readonly referer?: Url.Url | string | undefined
   /**
    * The referrer policy applied to `referer`, in the `Referrer-Policy` header's spellings: `"no-referrer"` sends
-   * none, and `"origin"` sends its origin only. `Unsupported` over WebDriver BiDi and on stock WebKit
-   * (`navigation.referrerPolicy`).
+   * none, and `"origin"` sends its origin only. Fails with `InvalidInput` while the page's extra headers set
+   * `Referer`. `Unsupported` over WebDriver BiDi and on stock WebKit (`navigation.referrerPolicy`).
    *
    * @default none
    */
@@ -493,7 +514,28 @@ export interface GotoOptions {
 }
 
 /**
- * A referrer policy, as the `Referrer-Policy` header spells it.
+ * A referrer policy, as the `Referrer-Policy` header spells it: how much of a referrer a request sends.
+ *
+ * **When to use**
+ *
+ * Use with `goto`'s `referer`, to send it as a page under that policy would.
+ *
+ * **Example** (Sending only the referer's origin)
+ *
+ * ```ts import.meta.vitest
+ * import { Page } from "@usestrider/browser"
+ * import { Effect } from "effect"
+ *
+ * const policy: Page.ReferrerPolicy = "origin"
+ *
+ * const fromArticle = Effect.fn("fromArticle")(function*(page: Page.Page) {
+ *   // The request's Referer is https://blog.example.com/
+ *   yield* page.goto("https://shop.example.com/", {
+ *     referer: "https://blog.example.com/posts/lamps",
+ *     referrerPolicy: policy
+ *   })
+ * })
+ * ```
  *
  * @stability unstable
  * @category models
