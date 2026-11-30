@@ -31,6 +31,7 @@ import * as HttpServerResponse from "effect/http/HttpServerResponse"
 import type * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
 import * as Redacted from "effect/Redacted"
+import * as Result from "effect/Result"
 import * as Schema from "effect/Schema"
 import type * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
@@ -4794,7 +4795,9 @@ export const contents = (
             assert.strictEqual(token.path, "/app")
             assert.deepStrictEqual(token.sameSite, Option.some("lax"))
             assert.deepStrictEqual(token.partitionKey, { _tag: "Unpartitioned" })
-            assert.deepStrictEqual(CookieJar.toCookie(token).value, "secret")
+            const converted = CookieJar.toCookie(token)
+            assert(Result.isSuccess(converted))
+            assert.strictEqual(converted.success.value, "secret")
             const plain = all.find((cookie) => cookie.name === "plain")!
             // A cookie that didn't say: WebKit reports Lax, the others nothing (QUIRKS.md)
             assert.deepStrictEqual(plain.sameSite, name === "WebKit" ? Option.some("lax") : Option.none())
