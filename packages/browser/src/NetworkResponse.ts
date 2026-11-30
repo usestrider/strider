@@ -245,6 +245,49 @@ export interface CapturedResponse<B> extends NetworkResponse, HttpIncomingMessag
 }
 
 /**
+ * A response delivered as it arrives, with its body to read as a stream of byte chunks.
+ *
+ * **Details**
+ *
+ * `body` gives the bytes received so far, then each chunk as it arrives, and ends when the response has loaded.
+ * Chromium reports chunks as they arrive, except on a page whose bodies a decoded subscription or a recording also
+ * keeps, where it gives the whole body as one chunk once it has loaded; Firefox and WebKit report none, so their
+ * stream always does (`Browser.capabilities`, `network.bodyChunks`). It fails with `BodyUnavailable`:
+ * `failed` when the load fails, `evicted` when the browser no longer holds the body, `overLimit` over `BodyLimit`,
+ * `redirect` for a redirect hop, and `released` once the subscription's scope has closed or its access is released. No deadline bounds it, so a body that never ends, such as an event stream's,
+ * can be read as it comes. Ending the stream early stops reading it.
+ *
+ * **Gotchas**
+ *
+ * The body is readable while the subscription's scope is open; it isn't kept once that scope closes.
+ *
+ * **Example** (Counting a feed's bytes as they arrive)
+ *
+ * ```ts import.meta.vitest
+ * import { NetworkResponse, Page } from "@usestrider/browser"
+ * import { Effect, Stream } from "effect"
+ *
+ * const feedBytes = Effect.fn("feedBytes")(function*(page: Page.ReadonlyPage) {
+ *   const arrived = yield* NetworkResponse.next(page, {
+ *     url: "https://example.com/feed",
+ *     body: "stream"
+ *   })
+ *   const response = yield* arrived
+ *   return yield* response.body.pipe(
+ *     Stream.runFold(() => 0, (total, chunk) => total + chunk.length)
+ *   )
+ * })
+ * ```
+ *
+ * @stability unstable
+ * @category models
+ * @since 0.1.0
+ */
+export interface StreamedResponse extends NetworkResponse {
+  readonly body: Stream.Stream<Uint8Array, ResponseError>
+}
+
+/**
  * A function that reads a collected body, such as Effect's `HttpIncomingMessage.schemaBodyJson(schema)` or one
  * reading `.text` or `.arrayBuffer`.
  *
@@ -345,7 +388,8 @@ export const withBodyLimit: {
  *
  * **Details**
  *
- * `url` is required. Without `body`, only the status and headers are delivered. With it, body collection is set
+ * `url` is required. Without `body`, only the status and headers are delivered. With `body: "stream"`, the response
+ * is delivered when it arrives, with its body as a stream (`StreamedResponse`). With a decoder, body collection is set
  * up before this returns, which needs inspect access (a `ReadonlyPage` or a `UserContext`), and a response
  * matches once its body has loaded and been decoded, within the deadline in force when `next` is called.
  * Collection also ends when borrowed inspect access is released; an expired grant fails with `TargetGone`.
@@ -410,6 +454,18 @@ export const next: {
     Scope.Scope | DR | PR
   >
   <PE = never, PR = never>(
+    target: Page.ReadonlyPage | UserContext.UserContext,
+    filter: Filter & {
+      readonly url: Url.Pattern | string
+      readonly body: "stream"
+    },
+    where?: Subscription.Where<StreamedResponse, PE, PR> | undefined
+  ): Effect.Effect<
+    Effect.Effect<StreamedResponse, PE | ResponseError | Target.TargetGone | Deadline.Timeout>,
+    Subscription.SubscriptionError | Target.TargetGone | Deadline.Timeout,
+    Scope.Scope | PR
+  >
+  <PE = never, PR = never>(
     target: Page.ObservedPage | UserContext.ObservedUserContext,
     filter: Filter & { readonly url: Url.Pattern | string },
     where?: Subscription.Where<NetworkResponse, PE, PR> | undefined
@@ -425,7 +481,9 @@ export const next: {
  *
  * **Details**
  *
- * Each body has `Deadline.DefaultBudget`, as read when `stream` is called, to finish loading. One that doesn't,
+ * With `body: "stream"`, each response is delivered when it arrives, with its body as a stream
+ * (`StreamedResponse`), which no deadline bounds. With a decoder, each body has `Deadline.DefaultBudget`, as read
+ * when `stream` is called, to finish loading. One that doesn't,
  * such as an event stream's, fails the stream with `BodyUnavailable`, `why: "streaming"`.
  * Collection also ends when borrowed inspect access is released; an expired grant fails with `TargetGone`.
  * Firefox terminal responses with status 301, 302, 303, 307, or 308 without a `Location` header fail body collection
@@ -464,6 +522,15 @@ export const stream: {
     Stream.Stream<CapturedResponse<B>, DE | PE | ResponseError | Subscription.EventOverflow | Target.TargetGone>,
     Subscription.SubscriptionError | Target.TargetGone | Deadline.Timeout,
     Scope.Scope | DR | PR
+  >
+  <PE = never, PR = never>(
+    target: Page.ReadonlyPage | UserContext.UserContext,
+    filter: Filter & { readonly body: "stream" },
+    where?: Subscription.Where<StreamedResponse, PE, PR> | undefined
+  ): Effect.Effect<
+    Stream.Stream<StreamedResponse, PE | Subscription.EventOverflow | Target.TargetGone>,
+    Subscription.SubscriptionError | Target.TargetGone | Deadline.Timeout,
+    Scope.Scope | PR
   >
   <PE = never, PR = never>(
     target: Page.ObservedPage | UserContext.ObservedUserContext,
@@ -525,6 +592,8 @@ export const history = (
  * - `streaming`: the response is a stream, such as server-sent events.
  * - `overLimit`: it exceeded the collection limit, `BodyLimit`.
  * - `failed`: the request failed after its response started.
+ * - `released`: a streamed body's subscription scope closed, or its borrowed access was released, before or while
+ *   it was read.
  *
  * @stability unstable
  * @category reasons
@@ -533,7 +602,7 @@ export const history = (
 export class BodyUnavailable
   extends Schema.Error<BodyUnavailable>("@usestrider/browser/NetworkResponse/BodyUnavailable")({
     _tag: Schema.tag("BodyUnavailable"),
-    why: Schema.Literals(["notCollected", "evicted", "redirect", "streaming", "overLimit", "failed"]),
+    why: Schema.Literals(["notCollected", "evicted", "redirect", "streaming", "overLimit", "failed", "released"]),
     hint: Schema.String
   })
 {

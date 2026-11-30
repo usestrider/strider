@@ -4078,3 +4078,57 @@ describe("CDP popup opener reservations", () => {
       })))
   }
 })
+
+describe("CDP response body chunks", () => {
+  for (const durable of [false, true]) {
+    it.effect(`orders chunks racing the command reply and releases the listener (durable: ${durable})`, () =>
+      Effect.gen(function*() {
+        const called = yield* Deferred.make<void>()
+        const reply = yield* Deferred.make<{ bufferedData: string }>()
+        const wire = {
+          ...session,
+          send: (command: { method: string }) =>
+            command.method === "Network.getResponseBody"
+              ? Effect.succeed({ body: "firstlast", base64Encoded: false })
+              : Deferred.succeed(called, undefined).pipe(Effect.andThen(Deferred.await(reply)))
+        } as unknown as ProtocolClient.Session
+        const { state, target, page } = yield* withPage(wire)
+        state.bodyStreams.add(page)
+        const handlers = Network.register(Kit.handlers<State.Event>())
+        const event = { state, target }
+        handlers.apply("Network.requestWillBeSent", sent(`${origin}/landed`), event)
+        const entry = [...state.requests.values()][0]!
+        handlers.apply("Network.dataReceived", { requestId: "R1", dataLength: 5, encodedDataLength: 5 }, event)
+        const reading = yield* Network.responseBodyChunks(state, entry.hop).pipe(Stream.runCollect, Effect.forkChild)
+        yield* Deferred.await(called)
+        handlers.apply("Network.dataReceived", {
+          requestId: "R1",
+          dataLength: 4,
+          encodedDataLength: 4,
+          data: btoa("last")
+        }, event)
+        yield* Deferred.succeed(reply, { bufferedData: durable ? "" : btoa("first") })
+        yield* Deferred.succeed(entry.finished, undefined)
+        const bytes = yield* Fiber.join(reading)
+        assert.strictEqual(bytes.map((chunk) => new TextDecoder().decode(chunk)).join(""), "firstlast")
+        assert.strictEqual(entry.chunks, undefined)
+        assert.strictEqual(state.streaming.size, 0)
+      }))
+  }
+
+  it.effect("removes its listener when the consumer takes only the first chunk", () =>
+    Effect.gen(function*() {
+      const wire = {
+        ...session,
+        send: () => Effect.succeed({ bufferedData: btoa("first") })
+      } as unknown as ProtocolClient.Session
+      const { state, target, page } = yield* withPage(wire)
+      state.bodyStreams.add(page)
+      const handlers = Network.register(Kit.handlers<State.Event>())
+      handlers.apply("Network.requestWillBeSent", sent(`${origin}/landed`), { state, target })
+      const entry = [...state.requests.values()][0]!
+      yield* Network.responseBodyChunks(state, entry.hop).pipe(Stream.runHead)
+      assert.strictEqual(entry.chunks, undefined)
+      assert.strictEqual(state.streaming.size, 0)
+    }))
+})

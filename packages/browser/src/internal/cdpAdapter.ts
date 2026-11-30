@@ -75,6 +75,9 @@ export const capabilities = (
       entry("network.sizes.responseBody", "unsupported"),
       entry("network.sizes.encoded", "unsupported"),
       entry("network.sizes.decoded", "supported"),
+      entry("network.bodyChunks", "partial", [
+        "a page whose bodies a decoded subscription or a recording also keeps reads its body whole at the end"
+      ]),
       entry("network.timing.redirect", "supported"),
       entry("network.timing", "partial", [
         "context-creation opt-in; bounded original-instance observations with live owners",
@@ -462,6 +465,7 @@ export const connect: (
         Storage.grantPermissions(state, context, origin, permissions, setting),
       resetPermissions: (context) => Storage.resetPermissions(state, context),
       responseBody: (hop) => Network.responseBody(state, hop),
+      responseBodyChunks: (hop) => Network.responseBodyChunks(state, hop),
       captureRequestBody: (request, limit) => Network.captureRequestBody(state, request, limit),
       requestBody: (hop) => Network.requestBody(state, hop),
       downloadPath: (download) => Contexts.downloadPath(state, download),
