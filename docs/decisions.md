@@ -2045,6 +2045,19 @@ the usual default, so `Numpad1` types `1`. A backend that can't send a key refus
 capability table. A `{ location }` option on a key value (`press("Control", { location: "right" })`) was rejected:
 it can't name a letter key by place regardless of layout, and code that drives keys by `code` would need translating.
 
+## A plain HAR's files stay in its directory
+
+A plain HAR names its body files by `_file`, relative to its directory, and `Route.fromHar` reads only files whose
+real path, symbolic links followed, is inside that directory; one outside fails as the handler is made. So the export
+refuses a `resourcesDir`, or an existing body file, that is outside the HAR's directory, the same check on the same
+real paths: every HAR an export writes then replays. Checking only the path's text, as Playwright does, was rejected:
+a link inside the directory would let a HAR name any file the process can read, or let an export write anywhere.
+Allowing an outside `resourcesDir` with `..` or absolute `_file` names was rejected too, since replay would then
+have to read wherever a HAR points. The check is of the files as they are when the handler is made or `exportHar`
+starts, and a directory changed while they are read or written isn't guarded against: Effect's portable
+`FileSystem` can't open a file without following links, or relative to a directory already checked, so guarding at
+the moment of use, which no second check could do, was rejected.
+
 ## Firefox launches expose `TestUtils` so pages can collect garbage
 
 `Page.collectGarbage` runs on all three browsers. Chromium and stock WebKit have a protocol command for it; WebDriver
