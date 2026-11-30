@@ -108,6 +108,7 @@ const logUnhandled = (message: string) =>
 /**
  * A dialog: the handler the fold chose, its applied decision published on the page's `handledDialog`; else, or if
  * it doesn't decide, the context's policy, reported as an `AutoResolution`; else nothing, and operations on the page fail with `PromptBlocking`.
+ * Who decides is recorded before the decision is sent, so the dialog's close (`DialogClose`) names them.
  */
 const decidePrompt = Effect.fnUntraced(function*(
   fold: Fold.Fold,
@@ -117,6 +118,7 @@ const decidePrompt = Effect.fnUntraced(function*(
   if (Option.isSome(handler)) {
     const decision = yield* handler.value.decide(prompt)
     if (Option.isSome(decision)) {
+      yield* fold.deciding(prompt.prompt, { _tag: "Handler" })
       const sent = yield* Effect.exit(adapter.resolve(obligation, decision.value))
       if (Exit.isSuccess(sent)) {
         if (Option.isSome(page)) {
@@ -143,10 +145,13 @@ const decidePrompt = Effect.fnUntraced(function*(
     Option.isNone(context) || Option.isNone(policy) || policy.value === "leaveOpen" ||
     Option.exists((yield* page.value.state.get).owner, Handoff.leavesOpen)
   ) {
+    // Whatever closes it now is outside Strider
+    yield* fold.deciding(prompt.prompt, undefined)
     return yield* fold.undecided(page.value, prompt)
   }
   // `beforeunload` is accepted under "dismiss", so closing never hangs (CONCEPTS.md §5)
   const accept = policy.value === "accept" || prompt.kind === "beforeunload"
+  yield* fold.deciding(prompt.prompt, { _tag: "Policy", policy: policy.value })
   yield* fold.autoResolved({ page, context }, {
     _tag: "Dialog",
     prompt,

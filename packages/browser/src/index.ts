@@ -93,6 +93,12 @@ export * as Dialog from "./Dialog.ts"
  * @stability unstable
  * @since 0.1.0
  */
+export * as DialogClose from "./DialogClose.ts"
+
+/**
+ * @stability unstable
+ * @since 0.1.0
+ */
 export * as Download from "./Download.ts"
 
 /**

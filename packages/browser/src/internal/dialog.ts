@@ -41,7 +41,7 @@ const kinds: Record<Model.PromptEvent["kind"], Dialog.Kind> = {
   unknown: "Unknown"
 }
 
-const toDialog = (prompt: Model.PromptEvent): Dialog.Dialog => {
+export const toDialog = (prompt: Model.PromptEvent): Dialog.Dialog => {
   const id = prompt.prompt
   switch (prompt.kind) {
     case "alert":

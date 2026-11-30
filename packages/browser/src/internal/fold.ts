@@ -129,6 +129,11 @@ export interface Fold {
   /** Publishes a handler's decision for a dialog, which the browser applied, on the page's channel. */
   readonly handledPrompt: (page: Model.PageEntry, event: Model.HandledPromptEvent) => Effect.Effect<void>
   /**
+   * Records who is deciding an open dialog, before the decision is sent, so its close names them; `undefined` when
+   * nothing will, so a close names something outside Strider.
+   */
+  readonly deciding: (prompt: Dialog.PromptId, decider: Model.DialogDecider | undefined) => Effect.Effect<void>
+  /**
    * Ends everything the browser held, with `reason`: when its connection is lost, or once it has closed. Does
    * nothing once something has ended it.
    */
@@ -236,7 +241,10 @@ export const make = Effect.fnUntraced(function*(options: {
   const workers = new Map<Target.RealmId, Model.WorkerEntry>()
   const downloads = new Map<Download.Id, Model.DownloadEntry>()
   const connections = new Map<NetworkConnection.Id, Model.ConnectionEntry>()
-  const prompts = new Map<Dialog.PromptId, Target.NavigableId>()
+  const prompts = new Map<Dialog.PromptId, Model.PromptEvent>()
+  // Who is deciding each open dialog, recorded before the decision is sent, since a browser can report the close
+  // before it answers the command that sent it
+  const deciders = new Map<Dialog.PromptId, Model.DialogDecider>()
   // Popups whose URL is still unknown, until their first navigation starts
   const popupUrls = new Map<
     Target.NavigableId,
@@ -457,6 +465,7 @@ export const make = Effect.fnUntraced(function*(options: {
       closed: yield* Deferred.make<Target.CloseReason>(),
       events: {
         autoResolution: Events.make(target, cap),
+        dialogClose: Events.make(target, cap),
         navigation: Events.make(target, cap),
         lifecycle: Events.make(target, cap),
         request: Events.make(target, cap),
@@ -595,6 +604,7 @@ export const make = Effect.fnUntraced(function*(options: {
               popup: Events.make(target, cap),
               dialog: Events.make(target, cap),
               handledDialog: Events.make(target, cap),
+              dialogClose: Events.make(target, cap),
               fileChooser: Events.make(target, cap),
               autoResolution: Events.make(target, cap),
               navigation: Events.make(target, cap),
@@ -1109,7 +1119,7 @@ export const make = Effect.fnUntraced(function*(options: {
             return
           }
           const prompt = fact.subject
-          prompts.set(prompt.prompt, prompt.page)
+          prompts.set(prompt.prompt, prompt)
           const page = Option.fromNullishOr(pages.get(prompt.page))
           if (Option.isSome(page)) {
             Events.publish(page.value.events.dialog, prompt)
@@ -1136,10 +1146,18 @@ export const make = Effect.fnUntraced(function*(options: {
           return
         }
         case "PromptClosed": {
-          const id = prompts.get(fact.prompt)
+          const prompt = prompts.get(fact.prompt)
+          const decidedBy = deciders.get(fact.prompt) ?? { _tag: "Outside" }
           prompts.delete(fact.prompt)
-          const page = id === undefined ? undefined : pages.get(id)
-          if (page !== undefined) {
+          deciders.delete(fact.prompt)
+          const page = prompt === undefined ? undefined : pages.get(prompt.page)
+          if (prompt !== undefined && page !== undefined) {
+            publish(
+              ownerOfPage(Option.some(page)),
+              { prompt, outcome: fact.outcome, decidedBy, at: Adapter.now() },
+              (events) => events.dialogClose,
+              (events) => events.dialogClose
+            )
             yield* update(page.state, (state) => ({ ...state, dialog: Option.none() }))
             yield* updateOpen(page, (open) => ({ ...open, prompt: Option.none(), undecided: Option.none() }))
           }
@@ -1258,6 +1276,11 @@ export const make = Effect.fnUntraced(function*(options: {
         Effect.sync(() => publish(owner, event, (events) => events.autoResolution, (events) => events.autoResolution))
       ),
     handledPrompt: (page, event) => apply(Effect.sync(() => Events.publish(page.events.handledDialog, event))),
+    deciding: (prompt, decider) =>
+      apply(Effect.sync(() => {
+        if (decider === undefined) deciders.delete(prompt)
+        else if (prompts.has(prompt)) deciders.set(prompt, decider)
+      })),
     loseConnection: (reason) => apply(loseConnection(reason))
   }
   return self
