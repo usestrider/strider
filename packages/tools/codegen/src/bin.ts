@@ -9,6 +9,9 @@
  *                                                  each roll (`--check` fails if any has)
  *   strider-codegen keyboards [--check]            packages/browser/src/internal/keyboardLayouts.ts, from
  *                                                  CLDR's keyboard data in keyboards/source
+ *   strider-codegen devices [--check]              packages/browser/src/internal/deviceDescriptors.ts, from
+ *                                                  Chrome DevTools' device list in devices/source, with the
+ *                                                  pinned Chromium's version in its user agents
  *   strider-codegen trace-contract <checkout>      whether a Playwright checkout's snapshot files are the ones the
  *                                                  trace capture's contract was read from (trace-contract.json;
  *                                                  research/playwright-trace-snapshots.md); run on each roll
@@ -28,6 +31,7 @@ import * as ChildProcess from "effect/process/ChildProcess"
 import * as Schema from "effect/Schema"
 import * as Stream from "effect/Stream"
 import { CodegenError, fromThrown } from "./CodegenError.ts"
+import * as Devices from "./Devices.ts"
 import { emit } from "./Emit.ts"
 import * as Keyboards from "./Keyboards.ts"
 import { auditCorrections, Backend, build, outputs, protocolDirectory, serialize } from "./Pipeline.ts"
@@ -81,6 +85,9 @@ const TraceContract = Schema.Struct({
 })
 
 const backend = Argument.Literals("backend", Backend.literals)
+/** The integration tests' pinned browsers, of which the device user agents read Chromium's version. */
+const PinnedBrowsers = Schema.Struct({ chromium: Schema.Struct({ version: Schema.String }) })
+
 const check = Flag.Boolean("check").pipe(Flag.withDefault(false))
 
 const model = Command.make("model", { backend, check }, ({ backend, check }) =>
@@ -162,6 +169,29 @@ const keyboards = Command.make("keyboards", { check }, ({ check }) =>
     )
   }))
 
+const devices = Command.make("devices", { check }, ({ check }) =>
+  Effect.gen(function*() {
+    const fs = yield* FileSystem.FileSystem
+    const path = yield* Path.Path
+    const root = process.cwd()
+    const browsers = yield* Schema.decodeUnknownEffect(Schema.fromJsonString(PinnedBrowsers))(
+      yield* fs.readFileString(path.join(root, "packages/browser/test/integration/browsers.json"))
+    )
+    const text = yield* fs.readFileString(path.join(root, "packages/tools/codegen/devices/source/EmulatedDevices.ts"))
+    const list = yield* Effect.try({
+      try: () => Devices.descriptors(Devices.parse(text), browsers.chromium.version),
+      catch: fromThrown
+    })
+    const file = path.join(root, "packages/browser/src/internal/deviceDescriptors.ts")
+    const source = Devices.emit(list, { commit: Devices.commit, chrome: browsers.chromium.version })
+    const formatted = yield* format(root, path.relative(root, file), source)
+    const written = yield* writeOrCheck(file, formatted, check, "pnpm codegen:devices")
+    yield* Console.log(
+      `devices: ${list.length} descriptors, Chrome ${Devices.reducedVersion(browsers.chromium.version)}` +
+        (check ? "; up to date" : written ? "; written" : "; unchanged")
+    )
+  }))
+
 const traceContract = Command.make(
   "trace-contract",
   { checkout: Argument.String("checkout") },
@@ -189,7 +219,7 @@ const traceContract = Command.make(
 )
 
 const cli = Command.make("strider-codegen").pipe(
-  Command.withSubcommands([model, generate, auditCommand, keyboards, traceContract])
+  Command.withSubcommands([model, generate, auditCommand, keyboards, devices, traceContract])
 )
 
 Command.run(cli, { version: "0.0.0" }).pipe(
