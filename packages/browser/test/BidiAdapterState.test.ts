@@ -34,6 +34,7 @@ import * as Network from "../src/internal/bidiAdapter/network.ts"
 import * as Obligations from "../src/internal/bidiAdapter/obligations.ts"
 import * as State from "../src/internal/bidiAdapter/state.ts"
 import * as Tree from "../src/internal/bidiAdapter/tree.ts"
+import * as Windows from "../src/internal/bidiAdapter/windows.ts"
 import * as BidiWire from "../src/internal/bidiWire.ts"
 import * as BrowserClock from "../src/internal/browserClock.ts"
 import * as Fold from "../src/internal/fold.ts"
@@ -135,6 +136,35 @@ const errorNavigation = (
 }
 
 describe("BidiAdapter state", () => {
+  it.effect("hides a window's blank tab when a tree rebuild precedes its create reply", () =>
+    Effect.gen(function*() {
+      const closed = yield* Deferred.make<void>()
+      let state!: State.State
+      const info = (context: string) => ({
+        context: context as BrowsingContext.BrowsingContext,
+        userContext: "default" as BrowsingContext.Info["userContext"],
+        originalOpener: null,
+        clientWindow: "window" as BrowsingContext.Info["clientWindow"],
+        url: "about:blank",
+        children: null,
+        parent: null
+      })
+      const world = yield* withPage({
+        "browsingContext.create": Effect.sync(() => {
+          // The browser already has the blank tab, but its creation has not answered yet.
+          Tree.reconcile(state, { contexts: [info("C1"), info("blank")] })
+          return { context: "blank" }
+        }),
+        "browsingContext.close": Deferred.succeed(closed, undefined)
+      })
+      state = world.state
+      Windows.of(state).pages.set("C1", undefined)
+      yield* Contexts.closePage(state, world.page.id, { runBeforeUnload: false })
+      yield* Deferred.await(closed)
+      assert.isTrue(Windows.hidden(state, "blank"))
+      assert.isFalse(state.navigables.has("blank"), "the adapter's blank tab entered the model")
+    }))
+
   it.effect("keeps the active document usable after prospective realms are destroyed without commit", () =>
     Effect.gen(function*() {
       const { document, page, realm, state } = yield* withPage({
