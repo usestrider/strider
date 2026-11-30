@@ -2667,6 +2667,88 @@ export const declarations = (
           }))
         }), timeout)
 
+      it.effect("keeps AbortSignal.timeout argument conversion native under the clock", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const page = yield* SharedContext.newPage
+          const read = page.evaluateInMainWorld(() => {
+            const inputs = [
+              -0.5,
+              1n,
+              {
+                valueOf: () =>
+                  1n
+              },
+              NaN,
+              Infinity,
+              -1,
+              0,
+              "2",
+              Number.MAX_SAFE_INTEGER,
+              2 ** 53
+            ]
+            return inputs.map((value) => {
+              try {
+                AbortSignal.timeout(value as number)
+                return "accepted"
+              } catch (error) {
+                return (error as Error).name
+              }
+            })
+          })
+          const native = yield* read
+          yield* page.clock.install({ mode: "controlled", at: 1000 })
+          assert.deepStrictEqual(yield* read, native)
+        })), timeout)
+
+      it.effect("keeps AbortSignal.timeout's native message when the page limits error stacks", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const page = yield* SharedContext.newPage
+          const native = yield* page.evaluateInMainWorld(() =>
+            new Promise<string>((resolve) => {
+              const signal = AbortSignal.timeout(0)
+              signal.onabort = () =>
+                resolve((signal.reason as DOMException).message)
+              Reflect.set(Error, "stackTraceLimit", 0)
+            })
+          )
+          yield* page.clock.install({ mode: "controlled", at: 1000 })
+          yield* page.evaluateInMainWorld(() => {
+            Reflect.set(window, "__signal", AbortSignal.timeout(1))
+          })
+          yield* page.clock.adjust(1)
+          assert.strictEqual(
+            yield* page.evaluateInMainWorld(() =>
+              ((Reflect.get(window, "__signal") as AbortSignal).reason as DOMException).message
+            ),
+            native
+          )
+        })), timeout)
+
+      it.effect("moves AbortSignal.timeout through clock resume, pauseAt and setTime", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const page = yield* SharedContext.newPage
+          yield* page.clock.install({ mode: "controlled", at: 1000 })
+          yield* page.evaluateInMainWorld(() => {
+            Reflect.set(window, "__signals", [AbortSignal.timeout(60_000), AbortSignal.timeout(180_000)])
+          })
+          const read = page.evaluateInMainWorld(() =>
+            (Reflect.get(window, "__signals") as Array<AbortSignal>).map((signal) =>
+              signal.aborted
+            )
+          )
+          yield* page.clock.resume
+          yield* page.clock.pauseAt(121_000)
+          assert.deepStrictEqual(yield* read, [true, false])
+          // A timeout created while paused has an exact deadline on the controlled timeline.
+          yield* page.evaluateInMainWorld(() => {
+            ;(Reflect.get(window, "__signals") as Array<AbortSignal>).push(AbortSignal.timeout(1000))
+          })
+          yield* page.clock.setTime(121_999)
+          assert.deepStrictEqual(yield* read, [true, false, false])
+          yield* page.clock.setTime(122_000)
+          assert.deepStrictEqual(yield* read, [true, false, true])
+        })), timeout)
+
       it.effect("moves a running clock by an adjustment, firing its timers, and keeps it running", () =>
         Effect.scoped(Effect.gen(function*() {
           const page = yield* SharedContext.newPage
