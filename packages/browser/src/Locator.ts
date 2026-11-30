@@ -1566,7 +1566,11 @@ export interface Locator extends ReadonlyLocator {
    * **Details**
    *
    * - The click is a move to the action point, then a press and a release, carrying the keys and buttons the page
-   *   holds.
+   *   holds. With `steps`, the move is that many moves from the pointer's position; with `clickCount`, it is that
+   *   many presses and releases, the n-th counting n, so 3 is a triple click.
+   * - The `"back"` and `"forward"` buttons reach the page as `MouseEvent.button` 3 and 4. Chromium then goes back or
+   *   forward in the page's history, as with a real mouse, unless a `mouseup` listener cancels the event. On a
+   *   backend without `input.sideButtons`, a click with either fails with `Unsupported` before anything is sent.
    * - The gesture is guarded: the first of its pointer, mouse, touch, and click events must land in the element that
    *   receives the pointer for it: its nearest enclosing `button`, `[role=button]`, `a`, or `[role=link]`, found
    *   through shadow roots and slots, or else the element itself, which an `input`, `textarea`, `select`, or
@@ -1593,6 +1597,17 @@ export interface Locator extends ReadonlyLocator {
    *
    * const addToCart = Effect.fn("addToCart")(function*(page: Page.Page) {
    *   yield* page.getByRole("button", { name: "Add to cart" }).click()
+   * })
+   * ```
+   *
+   * **Example** (Selecting a paragraph with a triple click)
+   *
+   * ```ts import.meta.vitest
+   * import { Page } from "@usestrider/browser"
+   * import { Effect } from "effect"
+   *
+   * const selectIntro = Effect.fn("selectIntro")(function*(page: Page.Page) {
+   *   yield* page.locator("article p").first.click({ clickCount: 3 })
    * })
    * ```
    *

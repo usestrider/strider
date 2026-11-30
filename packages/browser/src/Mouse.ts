@@ -179,7 +179,8 @@ export interface Mouse {
   /**
    * Moves the pointer to a point and clicks there, with no checks first: there is no element to check. With a
    * modifier held or asked for, it fails with `Unsupported` on a backend whose pointer can't carry one
-   * (`input.pointerModifiers`).
+   * (`input.pointerModifiers`), and with the `"back"` or `"forward"` button on one that can't send it
+   * (`input.sideButtons`).
    *
    * **Gotchas**
    *
@@ -209,7 +210,8 @@ export interface Mouse {
   ): Effect.Effect<void, MouseError | Target.TargetGone | Deadline.Timeout>
   /**
    * Presses a button at the pointer and holds it until the returned handle is released or its scope closes, so
-   * moves meanwhile are a drag.
+   * moves meanwhile are a drag. The `"back"` and `"forward"` buttons fail with `Unsupported` on a backend that can't
+   * send them (`input.sideButtons`).
    *
    * **Gotchas**
    *
