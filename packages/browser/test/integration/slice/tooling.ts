@@ -19,6 +19,7 @@ import {
 } from "@usestrider/browser"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
+import * as Fiber from "effect/Fiber"
 import type * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
 import * as Scope from "effect/Scope"
@@ -582,7 +583,9 @@ export const tooling = (name: string, backend: Layer.Layer<Browser.Browser, unkn
                 return
               }
               const staying = yield* Dialog.handle(page, Dialog.dismissAll)
-              const canceled = yield* page.close({ runBeforeUnload: true }).pipe(Effect.flip)
+              const canceled = yield* page.close({ runBeforeUnload: true, reason: "First close refused" }).pipe(
+                Effect.flip
+              )
               assert(canceled._tag === "PageError", String(canceled))
               assert.strictEqual(canceled.reason._tag, "CloseCanceled")
               yield* staying.handled.waitFor((count) => count === 1)
@@ -590,10 +593,11 @@ export const tooling = (name: string, backend: Layer.Layer<Browser.Browser, unkn
               yield* page.getByRole("button", { name: "Edit" }).pipe(Expect.toBeVisible)
               yield* staying.remove
               const leaving = yield* Dialog.handle(page, Dialog.acceptAll)
-              yield* page.close({ runBeforeUnload: true })
+              yield* page.close({ runBeforeUnload: true, reason: "Second close accepted" })
               const closed = yield* page.closed
               assert(closed._tag === "PageClosed", String(closed))
               assert.strictEqual(closed.by, "command")
+              assert.strictEqual(closed.reason, "Second close accepted")
               yield* leaving.handled.waitFor((count) => count === 1)
             }))
           }),
@@ -623,6 +627,40 @@ export const tooling = (name: string, backend: Layer.Layer<Browser.Browser, unkn
               assert(closed._tag === "PageClosed", String(closed))
               assert.strictEqual(closed.by, "command")
             }))
+          }),
+        timeout
+      )
+
+      it.effect(
+        "fails an expectation the close interrupts with the close's reason, with or without beforeunload",
+        () =>
+          Effect.gen(function*() {
+            const url = yield* fixture(
+              `<button>Edit</button><script>window.addEventListener("beforeunload", () => {})</script>`
+            )
+            const closesWith = (runBeforeUnload: boolean) =>
+              Effect.scoped(Effect.gen(function*() {
+                const page = yield* SharedContext.newPage
+                yield* page.goto(url)
+                const reason = `Done with the page (runBeforeUnload: ${runBeforeUnload})`
+                const waiting = yield* page.getByText("Never shown").pipe(
+                  Expect.toBeVisible,
+                  Effect.flip,
+                  Effect.forkChild({ startImmediately: true })
+                )
+                yield* page.close({ runBeforeUnload, reason })
+                const error = yield* Fiber.join(waiting)
+                assert(error._tag === "TargetGone", String(error))
+                assert(error.reason._tag === "PageClosed", String(error.reason))
+                assert.strictEqual(error.reason.by, "command")
+                assert.strictEqual(error.reason.reason, reason)
+                assert.include(error.message, reason)
+                const closed = yield* page.closed
+                assert(closed._tag === "PageClosed", String(closed))
+                assert.strictEqual(closed.reason, reason)
+              }))
+            yield* closesWith(false)
+            if (yield* supports("close.runBeforeUnload")) yield* closesWith(true)
           }),
         timeout
       )

@@ -348,7 +348,19 @@ export class NetworkConnectionFailed
  * **Details**
  *
  * `by` says what closed it: `"command"` when `page.close` did, `"script"` when the page closed itself or the user
- * did, and `"userContextRemoved"` when its context was removed.
+ * did, and `"userContextRemoved"` when its context was removed. `reason` is the text given to `page.close`, if any,
+ * which the message quotes, so an operation that fails with `TargetGone` carrying it, such as an expectation still
+ * waiting as the page closed, says why.
+ *
+ * **Example** (Reading the reason a page was closed with)
+ *
+ * ```ts import.meta.vitest
+ * import { Target } from "@usestrider/browser"
+ *
+ * const closed = new Target.PageClosed({ by: "command", reason: "The checkout finished" })
+ * console.log(closed.message)
+ * // The page closed (by command: "The checkout finished"; Open a new page)
+ * ```
  *
  * @stability unstable
  * @category reasons
@@ -357,10 +369,12 @@ export class NetworkConnectionFailed
 export class PageClosed extends Schema.Error<PageClosed>("@usestrider/browser/Target/PageClosed")({
   _tag: Schema.tag("PageClosed"),
   by: Schema.Literals(["command", "script", "userContextRemoved"]),
+  reason: Schema.optional(Schema.String),
   hint: hinted("Open a new page")
 }) {
   override get message(): string {
-    return `The page closed (by ${this.by}; ${this.hint})`
+    const reason = this.reason === undefined ? "" : `: ${JSON.stringify(this.reason)}`
+    return `The page closed (by ${this.by}${reason}; ${this.hint})`
   }
 }
 
@@ -442,7 +456,8 @@ export class Vanished extends Schema.Error<Vanished>("@usestrider/browser/Target
  *   of the browser's state). A context or page still held when its browser's scope closes ends with
  *   `BrowserClosed`.
  * - Context and access: `UserContextRemoved`, `AccessReleased`.
- * - Pages and frames: `PageClosed` (with what closed it), `PageCrashed`, `FrameDetached`.
+ * - Pages and frames: `PageClosed` (with what closed it, and the reason `page.close` was given), `PageCrashed`,
+ *   `FrameDetached`.
  * - Dialogs, file choosers, paused requests, downloads, and request hops: `ObligationEnded` (a dialog, file chooser,
  *   or paused request), `DownloadEnded`, `HopEnded`.
  * - No cause seen: `Vanished`, for a target Strider knows is gone but not why.

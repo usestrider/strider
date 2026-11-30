@@ -99,7 +99,7 @@ const withPage = Effect.fnUntraced(function*(protocolSession = session, requestT
     ready: Deferred.makeUnsafe(),
     treeRead: Deferred.makeUnsafe(),
     closing: undefined,
-    closeRequested: false,
+    closeRequested: undefined,
     ended: false
   }
   // An initialized page: its initial sync has been applied

@@ -298,7 +298,9 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         if (obligation._tag !== "Prompt" || obligation.target !== target) continue
         state.obligations.delete(id)
         // A refused beforeunload prompt keeps the page open, so a later end isn't the close's
-        if (obligation.beforeUnload && !params.result && target.page !== undefined) target.page.closeRequested = false
+        if (obligation.beforeUnload && !params.result && target.page !== undefined) {
+          target.page.closeRequested = undefined
+        }
         state.buffer.emit({
           _tag: "PromptClosed",
           prompt: obligation.prompt,

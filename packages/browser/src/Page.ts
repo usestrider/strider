@@ -1887,10 +1887,14 @@ export interface Page extends ReadonlyPage {
    */
   close(): Effect.Effect<void, PageError | Target.TargetGone | Deadline.Timeout>
   /**
-   * Closes the page, running its `beforeunload` handlers first when `runBeforeUnload` is `true`.
+   * Closes the page, running its `beforeunload` handlers first when `runBeforeUnload` is `true`, and giving the
+   * close the `reason` it is made for.
    *
    * **Details**
    *
+   * - `reason` goes on the page's `PageClosed`, which `page.closed` reports and whose message quotes it. An
+   *   operation the close interrupts that fails with `TargetGone` carrying `PageClosed`, such as an expectation still
+   *   waiting, says why the page closed.
    * - The prompt is decided as any dialog is: by the page's `Dialog.handle`, or else by its context's `dialogs`
    *   policy. `"dismiss"` and `"accept"` both leave; under `"leaveOpen"` the prompt stays open and the close times
    *   out.
@@ -1913,9 +1917,37 @@ export interface Page extends ReadonlyPage {
    *   )
    * })
    * ```
+   *
+   * **Example** (Saying why a page closed)
+   *
+   * ```ts import.meta.vitest
+   * import { Expect, Page } from "@usestrider/browser"
+   * import { Effect, Fiber } from "effect"
+   *
+   * const closeWhileWaiting = Effect.fn("closeWhileWaiting")(function*(page: Page.Page) {
+   *   const waiting = yield* page.getByText("Order confirmed").pipe(
+   *     Expect.toBeVisible,
+   *     Effect.forkChild
+   *   )
+   *   yield* page.close({ reason: "The order was canceled" })
+   *   // Fails with TargetGone: Page gone: The page closed (by command: "The order was canceled"; Open a new page)
+   *   return yield* Effect.exit(Fiber.join(waiting))
+   * })
+   * ```
    */
   close(options: {
-    readonly runBeforeUnload: boolean
+    /**
+     * Run the page's `beforeunload` handlers first, which can open a prompt.
+     *
+     * @default false
+     */
+    readonly runBeforeUnload?: boolean | undefined
+    /**
+     * Why the page is closed: the text its `PageClosed` carries and its message quotes.
+     *
+     * @default undefined
+     */
+    readonly reason?: string | undefined
   }): Effect.Effect<void, PageError | Target.TargetGone | Deadline.Timeout>
 }
 

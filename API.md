@@ -492,9 +492,14 @@ interface Page extends ReadonlyPage {
     // dom.testing.testutils.enabled gives and Strider's launches set: Unsupported where a frame lacks it, the pref
     // unset or the page's script having removed it
   close(): Effect<void, PageError | TargetGone | Timeout>   // owned teardown: no beforeunload
-  close(options: { readonly runBeforeUnload: boolean }): Effect<void, PageError | TargetGone | Timeout>
+  close(options: {
+    readonly runBeforeUnload?: boolean | undefined   // @default false
+    readonly reason?: string | undefined             // @default undefined
+  }): Effect<void, PageError | TargetGone | Timeout>
     // the prompt is decided as any dialog is; a handler's stay fails with CloseCanceled, the page usable;
-    // browsers prompt only once the user has interacted with the page
+    // browsers prompt only once the user has interacted with the page; reason rides on the page's
+    // PageClosed{by: "command", reason}, whose message quotes it, so an operation failing with TargetGone{PageClosed},
+    // such as a pending expectation, says why
 }
 
 // PageNavigation.LoadState = "commit" | "domContentLoaded" | "load": goto, reload, back and forward resolve at commit unless waitUntil asks for more
@@ -1484,7 +1489,7 @@ class LocatorError extends Schema.TaggedError<LocatorError>(LocatorErrorTypeId)(
 // Target and Deadline: the two that cross every module
 class TargetGone extends Schema.TaggedError<TargetGone>(TargetGoneTypeId)("TargetGone", {
   target: Description, reason: CloseReason, diagnostics: Diagnostics.Diagnostics }) {}
-// CloseReason = Schema.Union of Schema.Error classes in Target (BrowserClosed, PageClosed{by}, FrameDetached, ObligationEnded,
+// CloseReason = Schema.Union of Schema.Error classes in Target (BrowserClosed, PageClosed{by, reason?}, FrameDetached, ObligationEnded,
 // DownloadEnded, HopEnded, Vanished (no cause seen), ...),
 // each with a hint that its message includes, built as `new Target.PageClosed({ by: "command" })`;
 // Effect.catchReason("TargetGone", "PageClosed", (closed) => ...) matches one

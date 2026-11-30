@@ -121,7 +121,7 @@ const attached = (state: State, parent: TargetEntry | undefined, params: Target.
         ready: Deferred.makeUnsafe(),
         treeRead: Deferred.makeUnsafe(),
         closing: undefined,
-        closeRequested: false,
+        closeRequested: undefined,
         ended: false
       }
       const entry = { ...target, page }
