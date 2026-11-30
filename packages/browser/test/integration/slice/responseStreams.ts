@@ -113,6 +113,23 @@ export const responseStreams = (name: string, backend: Layer.Layer<Browser.Brows
       )
 
       it.effect(
+        "streams a body whole where a decoded subscription keeps the page's bodies too",
+        () =>
+          Effect.gen(function*() {
+            const { page, served } = yield* open()
+            yield* Effect.asVoid(NetworkResponse.next(page, { url: "**/whole", body: (message) => message.text }))
+            const next = yield* NetworkResponse.next(page, { url: "**/held", body: "stream" })
+            yield* request(page, "/held")
+            const response = yield* next.pipe(Effect.timeout("5 seconds"))
+            const all = yield* Stream.runCollect(response.body).pipe(Effect.forkScoped)
+            served.release("/held")
+            assert.strictEqual(decode(yield* Fiber.join(all)), "firstlast")
+            assert.strictEqual(yield* read(page), "firstlast")
+          }),
+        timeout
+      )
+
+      it.effect(
         "fails the stream with BodyUnavailable when the load fails mid-body",
         () =>
           Effect.gen(function*() {
