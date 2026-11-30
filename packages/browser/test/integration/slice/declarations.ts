@@ -2691,33 +2691,35 @@ export const declarations = (
           assert.deepStrictEqual(yield* read, ["interval", "nested"])
         })), timeout)
 
-      it.effect("finishes a running clock adjustment with a short interval created by a timer", () =>
-        Effect.scoped(Effect.gen(function*() {
-          const page = yield* SharedContext.newPage
-          const { origin } = yield* site
-          yield* page.goto(fixtureUrl(origin, "<p>clock</p>"), { waitUntil: "load" })
-          yield* page.evaluateInMainWorld(() => {
-            Reflect.set(window, "__realNow", performance.now.bind(performance))
-          })
-          yield* page.clock.install({ mode: "offset", by: 0 })
-          yield* page.evaluateInMainWorld(() => {
-            setTimeout(() => {
-              let count = 0
-              const id = setInterval(() => {
-                const realNow = Reflect.get(window, "__realNow") as () => number
-                const end = realNow() + 2
-                while (realNow() < end) {
-                  /* synchronous page work */
-                }
-                // Bound the faulty implementation's catch-up work so the page can still close.
-                if (++count === 600) {
-                  clearInterval(id)
-                }
-              }, 1)
-            }, 60_000)
-          })
-          yield* page.clock.adjust(60_010).pipe(Deadline.within("1 second"))
-        })), timeout)
+      for (const mode of ["fixed", "offset"] as const) {
+        it.effect(`finishes an adjustment in ${mode} mode with a short interval created by a timer`, () =>
+          Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            const { origin } = yield* site
+            yield* page.goto(fixtureUrl(origin, "<p>clock</p>"), { waitUntil: "load" })
+            yield* page.evaluateInMainWorld(() => {
+              Reflect.set(window, "__realNow", performance.now.bind(performance))
+            })
+            yield* page.clock.install(mode === "fixed" ? { mode, at: 5000 } : { mode, by: 0 })
+            yield* page.evaluateInMainWorld(() => {
+              setTimeout(() => {
+                let count = 0
+                const id = setInterval(() => {
+                  const realNow = Reflect.get(window, "__realNow") as () => number
+                  const end = realNow() + 2
+                  while (realNow() < end) {
+                    /* synchronous page work */
+                  }
+                  // Bound the faulty implementation's catch-up work so the page can still close.
+                  if (++count === 600) {
+                    clearInterval(id)
+                  }
+                }, 1)
+              }, 60_000)
+            })
+            yield* page.clock.adjust(60_010).pipe(Deadline.within("1 second"))
+          })), timeout)
+      }
 
       it.effect("keeps wall and performance time aligned after running clock setTime callbacks", () =>
         Effect.scoped(Effect.gen(function*() {
@@ -2726,6 +2728,7 @@ export const declarations = (
           yield* page.goto(fixtureUrl(origin, "<p>clock</p>"), { waitUntil: "load" })
           yield* page.evaluateInMainWorld(() => {
             Reflect.set(window, "__realNow", performance.now.bind(performance))
+            Reflect.set(window, "__realWall", Date.now.bind(Date))
           })
           yield* page.clock.install({ mode: "offset", by: 0 })
           const before = yield* page.evaluateInMainWorld(() => {
@@ -2751,6 +2754,41 @@ export const declarations = (
             1
           )
           assert(Math.abs(after - before) < 5, `wall/performance alignment changed by ${after - before} ms`)
+          const offsets = page.evaluateInMainWorld(async () => {
+            const child = document.createElement("iframe")
+            const loaded = new Promise<void>((resolve) => {
+              child.onload = () =>
+                resolve()
+            })
+            child.src = location.href
+            document.body.appendChild(child)
+            await loaded
+            const realWall = Reflect.get(window, "__realWall") as () => number
+            const childDate = (child.contentWindow as unknown as { Date: DateConstructor }).Date
+            const result = [Date.now() - realWall(), childDate.now() - realWall()]
+            child.remove()
+            return result
+          })
+          const forward = yield* offsets
+          assert(Math.abs(forward[0]! - forward[1]!) < 5, `forward offsets: ${forward}`)
+          const [wallBeforeBack, perfBeforeBack] = yield* page.evaluateInMainWorld(() => {
+            Reflect.set(window, "__pending", false)
+            setTimeout(() =>
+              Reflect.set(window, "__pending", true), 60_000)
+            return [Date.now(), performance.now()]
+          })
+          yield* page.clock.setTime(wallBeforeBack! - 60_000)
+          const [wallAfterBack, perfAfterBack, pending] = yield* page.evaluateInMainWorld(() =>
+            [Date.now(), performance.now(), Reflect.get(window, "__pending")] as const
+          )
+          assert(wallAfterBack < wallBeforeBack! - 50_000, `wall time did not move back: ${wallAfterBack}`)
+          assert(
+            perfAfterBack >= perfBeforeBack! && perfAfterBack - perfBeforeBack! < 10_000,
+            `performance time moved on a backward jump: ${perfAfterBack - perfBeforeBack!}`
+          )
+          assert.strictEqual(pending, false)
+          const backward = yield* offsets
+          assert(Math.abs(backward[0]! - backward[1]!) < 5, `backward offsets: ${backward}`)
         })), timeout)
 
       it.effect("pauses a running clock at a time, keeping a timer set before the pause controlled", () =>
