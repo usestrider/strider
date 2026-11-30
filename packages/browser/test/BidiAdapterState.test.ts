@@ -201,6 +201,48 @@ describe("BidiAdapter state", () => {
       assert.strictEqual(state.navigables.get("frame")!.parent, state.navigables.get("real"))
     }))
 
+  it.effect("refreshes a held page's frames when a rebuild follows its creation event", () =>
+    Effect.gen(function*() {
+      const closed = yield* Deferred.make<void>()
+      let state!: State.State
+      const info = (context: string) => ({
+        context: context as BrowsingContext.BrowsingContext,
+        userContext: "default" as BrowsingContext.Info["userContext"],
+        originalOpener: null,
+        clientWindow: "window" as BrowsingContext.Info["clientWindow"],
+        url: "about:blank",
+        children: null,
+        parent: null
+      })
+      const world = yield* withPage({
+        "browsingContext.create": Effect.sync(() => {
+          // The browser already has the blank tab, but its creation has not answered yet.
+          Contexts.register(Kit.handlers<State.Event>()).apply(
+            "browsingContext.contextCreated",
+            info("real"),
+            { state }
+          )
+          assert.isFalse(state.navigables.has("real"), "the page must be held before the rebuild")
+          Tree.reconcile(state, {
+            contexts: [
+              info("C1"),
+              info("blank"),
+              { ...info("real"), children: [{ ...info("frame"), parent: "real" as BrowsingContext.BrowsingContext }] }
+            ]
+          })
+          return { context: "blank" }
+        }),
+        "browsingContext.close": Deferred.succeed(closed, undefined)
+      })
+      state = world.state
+      Windows.of(state).pages.set("C1", undefined)
+      yield* Contexts.closePage(state, world.page.id, { runBeforeUnload: false })
+      yield* Deferred.await(closed)
+      assert.isTrue(state.navigables.has("real"), "the genuine page must be adopted")
+      assert.isTrue(state.navigables.has("frame"), "the held page's frame was lost")
+      assert.strictEqual(state.navigables.get("frame")!.parent, state.navigables.get("real"))
+    }))
+
   it.effect("drops a held context destroyed before the blank creation replies", () =>
     Effect.gen(function*() {
       const closed = yield* Deferred.make<void>()
