@@ -3,7 +3,8 @@
  * context is configured at launch. The rule: launch options reach the default context's startup page and the pages
  * opened in it later. Each option is sampled where the capability table says the backend has it; one it lacks is
  * left out of the launch, which would fail, and its absence checked against the table. A creation-only option the
- * backend can't set at launch is refused before the browser starts, so that case costs no launch.
+ * backend can't set at launch is refused before the browser starts, so that case costs no launch. One more launch
+ * shows the options for the browser's process: the environment it starts with, and where its temporary profile is.
  */
 import { assert, describe, it, layer } from "@effect/vitest"
 import { Browser, Download, Expect, type Page, Popup, UserContext } from "@usestrider/browser"
@@ -121,13 +122,19 @@ const load = Effect.fnUntraced(function*(page: Page.Page, url: string) {
   return Exit.isFailure(loaded) ? undefined : yield* title(page)
 })
 
+/** What a launch sets of the browser's process, beside its default context. */
+export interface ProcessOptions {
+  readonly env?: Readonly<Record<string, string | undefined>> | undefined
+  readonly temporaryDirectory?: string | undefined
+}
+
 /**
- * @param launch The backend's launch layer, with these options as its `defaultContext`.
+ * @param launch The backend's launch layer, with these options as its `defaultContext`, and those of its process.
  * @param sampled The options this backend's launch sets; the rest are checked as absent from its capability table.
  */
 export const launchedDefaultContext = (
   name: string,
-  launch: (defaultContext: UserContext.Options) => Layer.Layer<Browser.Browser, unknown>,
+  launch: (defaultContext: UserContext.Options, process?: ProcessOptions) => Layer.Layer<Browser.Browser, unknown>,
   sampled: ReadonlyArray<Sampled>
 ) =>
   describe(`${name} launched default context options`, () => {
@@ -300,6 +307,34 @@ export const launchedDefaultContext = (
             }
           })
           assert.strictEqual(yield* load(page, "http://proxied.test/"), "proxied")
+        }).pipe(Effect.scoped), timeout)
+
+      it.effect("starts the browser with the environment given, and its temporary profile in the directory named", () =>
+        Effect.gen(function*() {
+          const site = yield* Site
+          const temporaryDirectory = yield* Effect.acquireRelease(
+            Effect.sync(() =>
+              fs.mkdtempSync(path.join(os.tmpdir(), "strider-launch-profiles-"))
+            ),
+            (directory) =>
+              Effect.sync(() => fs.rmSync(directory, { recursive: true, force: true }))
+          )
+          // The whole environment, with a time zone the suite's own launches don't have
+          const env = { ...globalThis.process.env, TZ: "Asia/Tokyo" }
+          yield* Effect.scoped(Effect.gen(function*() {
+            const context = yield* Layer.build(launch({}, { env, temporaryDirectory }))
+            const page = yield* Effect.provide(Browser.newPage(), context)
+            yield* page.goto(`${site.origin}/`, { waitUntil: "load" })
+            assert.strictEqual(
+              yield* page.evaluateInMainWorld(() => Intl.DateTimeFormat().resolvedOptions().timeZone),
+              "Asia/Tokyo"
+            )
+            const profiles = fs.readdirSync(temporaryDirectory)
+            assert.isAbove(profiles.length, 0)
+            for (const profile of profiles) assert.match(profile, /^strider-(chromium|firefox|webkit)-/)
+          }))
+          // Deleted once the browser exits
+          assert.deepStrictEqual(fs.readdirSync(temporaryDirectory), [])
         }).pipe(Effect.scoped), timeout)
     })
 

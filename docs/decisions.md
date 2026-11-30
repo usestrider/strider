@@ -1283,6 +1283,8 @@ appears. Returned refs retain their normal stale-ref guarantees if a field is re
 Rejected: inventing an implicit textbox role, which would change ordinary role queries; naming the field
 "Password", which would replace or invent an accessible name; and including its value, even under local capture.
 
+<a id="launch-profile-replaces-ignored-defaults"></a>
+
 ## Configure a launch's default context at launch, borrowed and never owned
 
 A launch takes `defaultContext`, the options `newContext` takes, and applies them to the default context before the
@@ -1293,6 +1295,20 @@ which each backend sets at launch for the default context alone. Options on `def
 control lasts only for the caller's scope, so the startup page would lose them midway, and it comes too late for the
 options a launch must set. A separate `ignoreDefaultArgs` was rejected too: the launch profile already states every
 flag a launch adds, so `LaunchProfile.stock`, or a profile with some arguments filtered out, says the same.
+
+## A launch's environment replaces the launching process's
+
+`env` is the browser process's whole environment, as in Playwright and Puppeteer, not variables merged over the
+launching process's. A replacement says everything the browser sees in one value, so leaving a variable out,
+such as `DISPLAY`, is ordinary object code, `const { DISPLAY, ...env } = process.env`. Merging was rejected: it needs
+a second rule, such as `undefined` meaning remove, to take a variable away, and it leaves what the browser sees
+depending on the launching process as well as on the option. Stock WebKit's launch still sets the few variables it
+needs to run, which the option's documentation names. Off Windows, unless core dumps are on, the browser starts through
+`/bin/sh`,
+which turns them off, so it also gets the variables the shell sets for itself, such as `PWD` and `SHLVL`. Running the
+browser through `env -i` was rejected, since `env` reads an executable whose path holds `=`, as Nix store paths can, as
+a variable; so was starting without the shell when `env` is given, which would report a crash late, after its core is
+written, in exactly those launches.
 
 ## Retain Chromium's startup window by default
 
