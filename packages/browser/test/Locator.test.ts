@@ -247,6 +247,22 @@ describe("Locator.locator with a locator", () => {
       )
     }).pipe(Effect.scoped, Effect.provide(Browser.layerTest(""))))
 
+  it.effect("reads the other locator in a search across frames", () =>
+    Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      const other = yield* Browser.newPage()
+      assert.strictEqual(
+        String(page.anyFrame.locator(page.getByRole("button"))),
+        `Locator(page.anyFrame.getByRole("button"))`
+      )
+      assert.strictEqual(
+        String(page.anyFrame.locator(page.anyFrame.locator("#pay"))),
+        `Locator(page.anyFrame.locator("#pay"))`
+      )
+      assert.throws(() => page.anyFrame.locator(other.locator("input")), /another page/)
+      assert.throws(() => page.anyFrame.locator(page.frame(page.locator("iframe")).locator("x")), /another frame/)
+    }).pipe(Effect.scoped, Effect.provide(Browser.layerTest(""))))
+
   it.effect("refuses a locator from another page or another frame as a defect", () =>
     Effect.gen(function*() {
       const page = yield* Browser.newPage()

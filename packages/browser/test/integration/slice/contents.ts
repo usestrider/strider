@@ -1116,6 +1116,113 @@ export const contents = (
           }))
         }), timeout)
 
+      it.effect("normalize names an element by the first query that finds it alone in its document", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const page = yield* SharedContext.newPage
+          yield* page.goto(
+            fixtureUrl(
+              origin,
+              "<span data-testid=\"box\">Box</span><button>Save</button><div aria-label=\"Notes\"></div>" +
+                "<input placeholder=\"Search\" aria-label=\"Find\"><input aria-label=\"Find\">" +
+                "<img alt=\"Logo\" aria-label=\"Brand\"><img alt=\"Mark\" aria-label=\"Brand\">" +
+                "<span title=\"Tip\">i</span><span>Hello there</span><span id=\"slot\"></span>" +
+                "<input type=\"hidden\" name=\"token\"><b></b><b></b>"
+            ),
+            { waitUntil: "load" }
+          )
+          const named = (locator: Locator.ReadonlyLocator) =>
+            Effect.map(locator.normalize, String)
+          assert.deepStrictEqual(
+            yield* Effect.forEach([
+              page.locator("[data-testid]"),
+              page.locator("button"),
+              page.locator("div[aria-label]"),
+              page.locator("input[placeholder]"),
+              page.locator("img").first,
+              page.locator("[title]"),
+              page.locator("span").nth(2),
+              page.locator("span").nth(3),
+              page.locator("input[type=hidden]"),
+              page.locator("b").last
+            ], named),
+            [
+              `Locator(page.getByTestId("box"))`,
+              `Locator(page.getByRole("button", { name: "Save", exact: true }))`,
+              `Locator(page.getByLabel("Notes", { exact: true }))`,
+              `Locator(page.getByPlaceholder("Search", { exact: true }))`,
+              `Locator(page.getByAltText("Logo", { exact: true }))`,
+              `Locator(page.getByTitle("Tip", { exact: true }))`,
+              `Locator(page.getByText("Hello there", { exact: true }))`,
+              `Locator(page.locator("#slot"))`,
+              `Locator(page.locator("input[name=\\"token\\"]"))`,
+              `Locator(page.locator("b").nth(1))`
+            ]
+          )
+          const reason = (locator: Locator.ReadonlyLocator) =>
+            Effect.map(Effect.flip(locator.normalize), (e) =>
+              Locator.isLocatorError(e) ? e.reason._tag : e._tag)
+          assert.strictEqual(yield* reason(page.locator("table")), "NoMatch")
+          assert.strictEqual(yield* reason(page.locator("b")), "StrictViolation")
+        }), timeout)
+
+      it.effect("normalize names a snapshot's ref in nested frames by each iframe in the document that holds it", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const page = yield* SharedContext.newPage
+          const inner = fixtureUrl(origin, "<button>Go</button>")
+          const outer = fixtureUrl(origin, `<iframe title="Inner" src="${inner}"></iframe>`)
+          yield* page.goto(fixtureUrl(origin, `<iframe name="outer" src="${outer}"></iframe>`), { waitUntil: "load" })
+          yield* page.frame(page.locator("iframe")).frame(page.frame(page.locator("iframe")).locator("iframe"))
+            .getByRole("button").pipe(Expect.toBeVisible)
+          const snapshot = yield* page.snapshot()
+          const [ref] = [...snapshot.refs].find(([, node]) =>
+            node.role.role === "button"
+          )!
+          const go = yield* snapshot.ref(ref).normalize
+          assert.strictEqual(
+            String(go),
+            `Locator(page.frame(page.frame(page.locator("iframe[name=\\"outer\\"]")).getByTitle("Inner", { exact: true })).getByRole("button", { name: "Go", exact: true }))`
+          )
+          assert.strictEqual(yield* go.readText, "Go")
+        }), timeout)
+
+      it.effect("normalize names an element in a frameset's frame", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const page = yield* SharedContext.newPage
+          const child = fixtureUrl(origin, "<button>Go</button>")
+          yield* page.goto(fixtureUrl(origin, `<frameset><frame name="left" src="${child}"></frameset>`), {
+            waitUntil: "load"
+          })
+          const button = page.frame(page.locator("frame")).getByRole("button")
+          yield* button.pipe(Expect.toBeVisible)
+          const go = yield* button.normalize
+          assert.strictEqual(
+            String(go),
+            `Locator(page.frame(page.locator("frame[name=\\"left\\"]")).getByRole("button", { name: "Go", exact: true }))`
+          )
+          assert.strictEqual(yield* go.readText, "Go")
+        }), timeout)
+
+      it.effect("a ref's normalized locator finds the element again after the page renders it anew", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const page = yield* SharedContext.newPage
+          yield* page.goto(fixtureUrl(origin, "<div id=\"app\"><button>Save</button></div>"), { waitUntil: "load" })
+          const snapshot = yield* page.snapshot()
+          const [ref] = [...snapshot.refs].find(([, node]) =>
+            node.role.role === "button"
+          )!
+          const save = yield* snapshot.ref(ref).normalize
+          yield* page.evaluateInMainWorld(() => {
+            document.getElementById("app")!.innerHTML = "<button>Save</button>"
+          })
+          assert.strictEqual(yield* save.readText, "Save")
+          const stale = yield* Effect.flip(snapshot.ref(ref).normalize)
+          assert.strictEqual(Locator.isLocatorError(stale) ? stale.reason._tag : stale._tag, "StaleRef")
+        }), timeout)
+
       it.effect("an XPath locator keeps only the elements its expression selects", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
@@ -1984,7 +2091,11 @@ export const contents = (
             yield* data.release
             // A new document ends the realm, and the handle with it
             yield* page.goto(fixtureUrl(origin, `<p>next</p>`), { waitUntil: "load" })
-            const gone = reasonOf(yield* Effect.exit(body.evaluate((element) => element.tagName)))
+            const gone = reasonOf(
+              yield* Effect.exit(body.evaluate((element) =>
+                element.tagName
+              ))
+            )
             assert.strictEqual(gone?._tag, "TargetGone")
           }))
         }), timeout)
@@ -2008,13 +2119,22 @@ export const contents = (
               yield* isolatedRefused(page.evaluateHandle(() =>
                 document.body
               ))
-            ) return
+            ) {
+              return
+            }
             yield* Effect.scoped(Effect.gen(function*() {
               const paragraphs = yield* Effect.forEach(
                 [0, 1, 2],
-                (index) => page.evaluateHandle((at: number) => document.querySelectorAll("p")[at]!, index)
+                (index) =>
+                  page.evaluateHandle((at: number) =>
+                    document.querySelectorAll("p")[at]!, index)
               )
-              assert.strictEqual(yield* paragraphs[1]!.evaluate((element) => element.textContent), "b")
+              assert.strictEqual(
+                yield* paragraphs[1]!.evaluate((element) =>
+                  element.textContent
+                ),
+                "b"
+              )
               yield* paragraphs[2]!.release
             })).pipe(Effect.provideService(Browser.TraceProtocolCommands, true))
           })).pipe(Effect.withTracer(tracer))
