@@ -410,6 +410,12 @@ export type Request =
     readonly apply: boolean
     /** Capture stability for immediate revalidation, or consume the returned token. Expires at the next frame. */
     readonly stability?: string
+    /**
+     * Where the cycle of scroll alignments for a covered target stands, as an earlier round of the action
+     * answered it (`NotReady.alignment`).
+     * @default 0
+     */
+    readonly alignment?: number
   }
   /** Removes the guard an action armed, and says whether it stopped the gesture. */
   | { readonly op: "disarm" }
@@ -621,6 +627,8 @@ export const Response = Schema.Union([
     /** Each reason seen this round, de-duplicated in order. */
     history: Schema.Array(NotReady),
     scrolled: Schema.Boolean,
+    /** Where the cycle of scroll alignments for a covered target stands, for the action's next round. */
+    alignment: Schema.optionalKey(Schema.Number),
     /**
      * Whether the round recorded reportable evidence in history. An incomplete stability baseline adds none,
      * even with rendered disabled; an observed blocker or established instability does.
@@ -3235,6 +3243,18 @@ export function engine(render: (root: SnapNode) => string) {
     })
   }
 
+  /**
+   * A covered target in view is scrolled with the next of these alignments, both axes, and checked again on the next
+   * rendering update. `nearest` is left out: it doesn't move an element already in view.
+   */
+  const coverAlignments = ["end", "center", "start"] as const
+  // It leaves `scrolled`, which says the target was scrolled into view, and allows that scroll once a round
+  const scrollAside = (element: Element, state: { alignment: number }) => {
+    const alignment = coverAlignments[state.alignment % coverAlignments.length]!
+    dom.scrollIntoView(element, { block: alignment, inline: alignment, behavior: "instant" })
+    state.alignment = (state.alignment + 1) % coverAlignments.length
+  }
+
   /** Keep integer-coordinate backends inside the fragment whenever it contains an integer point. */
   const fragmentCenter = (min: number, max: number): number => {
     const center = (min + max) / 2
@@ -3581,6 +3601,7 @@ export function engine(render: (root: SnapNode) => string) {
       seen: new Set<string>(),
       last: { _tag: "NoMatch" } as NotReady,
       scrolled: false,
+      alignment: request.alignment ?? 0,
       frames: 0,
       sampled: false,
       tracked: null as Element | null,
@@ -3604,6 +3625,7 @@ export function engine(render: (root: SnapNode) => string) {
     reason: state.last,
     history: state.history,
     scrolled: state.scrolled,
+    alignment: state.alignment,
     // Sampling a stability baseline is progress, not failure evidence. Only noteAction records evidence.
     checked: state.history.length > 0
   })
@@ -3721,7 +3743,10 @@ export function engine(render: (root: SnapNode) => string) {
         if (point === null) reason = { _tag: "OutsideViewport" }
         else if (checks.receivesPointer) {
           const hit = hitTarget(point.x, point.y)
-          if (hit === null || !flatContains(pointerRecipient(element), hit)) reason = missed(element, hit)
+          if (hit === null || !flatContains(pointerRecipient(element), hit)) {
+            reason = missed(element, hit)
+            if (reason._tag === "Covered" && checks.inViewport) scrollAside(element, state)
+          }
         }
       }
       if (reason === null && element !== undefined && action._tag === "Select") {

@@ -361,6 +361,7 @@ export type Fact =
     readonly connection: NetworkConnection.Id
     readonly frame: NetworkConnection.Frame
   }
+  | { readonly _tag: "ConnectionFailed"; readonly connection: NetworkConnection.Id; readonly error: string }
   | { readonly _tag: "ConnectionClosed"; readonly connection: NetworkConnection.Id }
   | { readonly _tag: "ObligationOpened"; readonly obligation: ObligationId; readonly subject: ObligationSubject }
   | {

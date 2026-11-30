@@ -724,6 +724,7 @@ export const make = Effect.fnUntraced(function*(model: Model.Model) {
       let previous: UserContext.UserContext | undefined
       // A partition the backend can't set fails the context before it exists: nothing is applied partly
       if (options?.storageState !== undefined) {
+        yield* StorageStates.refuseUnsupportedOpfs(runtime, options.storageState, id, operation)
         const partitions = yield* StorageStates.unsupportedPartitions(runtime, options.storageState)
         if (partitions.length > 0) {
           return yield* Effect.fail(contextError(
