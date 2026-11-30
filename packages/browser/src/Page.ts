@@ -754,6 +754,19 @@ export interface TraverseOptions {
 /**
  * Settings for `readHtml`.
  *
+ * **Example** (Reading the page's HTML with its shadow roots)
+ *
+ * ```ts import.meta.vitest
+ * import { Page } from "@usestrider/browser"
+ * import { Effect } from "effect"
+ *
+ * const options: Page.ReadHtmlOptions = { includeShadow: true }
+ *
+ * const readWithShadow = Effect.fn("readWithShadow")(function*(page: Page.ReadonlyPage) {
+ *   return yield* page.readHtml(options)
+ * })
+ * ```
+ *
  * @stability unstable
  * @category models
  * @since 0.1.0
