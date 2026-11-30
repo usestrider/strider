@@ -1841,6 +1841,14 @@ unreproducible histories, and clears origins before cookies. Running writers and
 pending deletions cannot be cancelled. Always-on history, context replacement, silent merging, and atomic rollback
 were rejected.
 
+## Origin-private files in storage state
+
+Storage state carries each origin's private file system whenever the browser has one, as it carries IndexedDB:
+directories and files as a flat list sorted by path, with files' bytes redacted like other stored values. A file
+the export can't read fails it, and a backend without the file system refuses a state that has files, so nothing is
+dropped silently. Rejected: an opt-in flag, as Playwright's `storageState({ opfs })` has, since an option that
+leaves part of a login behind by default is a hidden default.
+
 ## Read-only event admission on the protocol reader
 
 Optional event scopes may synchronously inspect adapter ownership state on the protocol reader to reject events
