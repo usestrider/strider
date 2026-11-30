@@ -2596,6 +2596,73 @@ export const declarations = (
           )
         })), timeout)
 
+      it.effect("reports a fixed clock's time from Temporal.Now, in the zone given or the page's own", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.clock.install({ mode: "fixed", at: "2030-05-05T05:05:05.123Z" })
+            const read = yield* run(
+              page,
+              origin,
+              `const Now = globalThis.Temporal?.Now
+              if (Now === undefined) return "Temporal" in globalThis ? "present" : null
+              return [
+                Now.instant().epochMilliseconds,
+                Now.zonedDateTimeISO("Asia/Tokyo").toString(),
+                Now.zonedDateTimeISO().epochMilliseconds,
+                Now.zonedDateTimeISO().timeZoneId === Now.timeZoneId(),
+                Now.plainDateTimeISO("UTC").toString(),
+                Now.plainDateISO("Asia/Tokyo").toString(),
+                Now.plainTimeISO("UTC").toString()
+              ]`
+            )
+            // A browser without Temporal keeps it absent
+            if (read === null) return
+            assert.deepStrictEqual(read, [
+              1904187905123,
+              "2030-05-05T14:05:05.123+09:00[Asia/Tokyo]",
+              1904187905123,
+              true,
+              "2030-05-05T05:05:05.123",
+              "2030-05-05",
+              "05:05:05.123"
+            ])
+          }))
+        }), timeout)
+
+      it.effect("aborts AbortSignal.timeout's signal on the clock's timeline, with the browser's TimeoutError", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(fixtureUrl(origin, "<p>clock</p>"), { waitUntil: "load" })
+            // The browser's own message, before the clock replaces it
+            const native = yield* page.evaluateInMainWorld(() =>
+              new Promise<string>((resolve) => {
+                const signal = AbortSignal.timeout(0)
+                signal.onabort = () => resolve((signal.reason as DOMException).message)
+              })
+            )
+            yield* page.clock.install({ mode: "controlled", at: 1000 })
+            yield* page.evaluateInMainWorld(() => {
+              Reflect.set(window, "__signal", AbortSignal.timeout(1000))
+            })
+            const read = page.evaluateInMainWorld(() => {
+              const signal = Reflect.get(window, "__signal") as AbortSignal
+              const reason = signal.reason as DOMException | undefined
+              return [
+                signal.aborted,
+                reason instanceof DOMException ? [reason.name, reason.message, reason.code] : null
+              ] as const
+            })
+            yield* page.clock.adjust(999)
+            assert.deepStrictEqual(yield* read, [false, null])
+            yield* page.clock.adjust(1)
+            assert.deepStrictEqual(yield* read, [true, ["TimeoutError", native, 23]])
+          }))
+        }), timeout)
+
       it.effect("moves a running clock by an adjustment, firing its timers, and keeps it running", () =>
         Effect.scoped(Effect.gen(function*() {
           const page = yield* SharedContext.newPage
