@@ -192,13 +192,18 @@ export const screenshot = (
     const budget = record.budget
     const quality = options?.quality
     const validQuality = quality !== undefined && Number.isInteger(quality) && quality >= 0 && quality <= 100
+    if (format !== "png" && format !== "jpeg" && format !== "webp") {
+      return yield* Effect.fail(
+        invalid(operation, id, "format", "\"png\", \"jpeg\", or \"webp\"", `${String(format)} isn't one`)
+      )
+    }
     if (format !== "png" && !validQuality) {
       return yield* Effect.fail(
         invalid(
           operation,
           id,
           "quality",
-          `a ${format === "jpeg" ? "JPEG" : "WebP"} quality from 0 to 100`,
+          `a ${format === "jpeg" ? "JPEG" : "WebP"} quality, an integer from 0 through 100`,
           `${quality} isn't one`
         )
       )
