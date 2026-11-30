@@ -1160,7 +1160,7 @@ const Dialog = Schema.Union([                         // what events report: dat
   Schema.TaggedStruct("Alert", { id: PromptId, message: Schema.String }),   // id: what Page.Status shows as prompt.id
   Schema.TaggedStruct("Confirm", { id: PromptId, message: Schema.String }),
   Schema.TaggedStruct("Prompt", { id: PromptId, message: Schema.String, defaultValue: Schema.String }),
-  Schema.TaggedStruct("BeforeUnload", { id: PromptId }),
+  Schema.TaggedStruct("BeforeUnload", { id: PromptId, message: Schema.String }),   // the browser's text: empty on Chromium, a fixed text on Firefox
   Schema.TaggedStruct("Unknown", { id: PromptId, message: Schema.String })   // a browser that doesn't say which kind: stock WebKit
 ])
 type Pending =                                         // what a handler decides: each shape offers only the decisions valid for it

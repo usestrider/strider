@@ -51,7 +51,7 @@ const toDialog = (prompt: Model.PromptEvent): Dialog.Dialog => {
     case "prompt":
       return { _tag: "Prompt", id, message: prompt.message, defaultValue: prompt.defaultValue }
     case "beforeunload":
-      return { _tag: "BeforeUnload", id }
+      return { _tag: "BeforeUnload", id, message: prompt.message }
     case "unknown":
       return { _tag: "Unknown", id, message: prompt.message }
   }
