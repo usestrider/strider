@@ -319,6 +319,17 @@ Locator.readText cart badge: Nothing matched (A read never waits; Expect waits f
 A label names that locator only: one built from it, such as `badge.first` or `badge.filter({ visible: true })`, is
 named by its queries again, so call `describe` last.
 
+`description` reads the label back, as an `Option`: `None` on a locator with no label of its own, such as one built
+from a labeled locator.
+
+```ts
+import { Locator } from "@usestrider/browser"
+import { Option } from "effect"
+
+const nameOf = (locator: Locator.ReadonlyLocator) =>
+  Option.getOrElse(locator.description, () => String(locator))
+```
+
 ## Frames
 
 A query searches one document, and an iframe, such as an embedded payment form, holds its own. `page.frame` takes a

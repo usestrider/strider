@@ -56,7 +56,7 @@ const elementBox = (
       return new Page.PageError({
         operation,
         reason: new Locator.NoMatch({
-          hint: `${locator.description}: a capture never waits, and Expect waits for what it expects`
+          hint: `${locator.displayName}: a capture never waits, and Expect waits for what it expects`
         }),
         diagnostics: Operation.diagnostics(id)
       })
@@ -68,7 +68,7 @@ const elementBox = (
           count: response.count,
           candidates: response.candidates,
           suggestions: [],
-          hint: `${response.count} elements match ${locator.description}, and a capture needs exactly one`
+          hint: `${response.count} elements match ${locator.displayName}, and a capture needs exactly one`
         }),
         diagnostics: Operation.diagnostics(id)
       })
@@ -82,7 +82,7 @@ const elementBox = (
         id,
         "area",
         "a locator that matches one element",
-        `${locator.description}: ${why}; a capture never waits, and Expect waits for what it expects`
+        `${locator.displayName}: ${why}; a capture never waits, and Expect waits for what it expects`
       )
     }
     let x = response.rect.x
@@ -234,7 +234,7 @@ const drawMasks = (
           record.id,
           "mask",
           "locators of the page",
-          `${locator.description}: the engine answered ${response._tag}`
+          `${locator.displayName}: the engine answered ${response._tag}`
         )
       )
     }), { discard: true })
