@@ -514,9 +514,10 @@ export interface PdfOptions {
    */
   readonly outline?: boolean | undefined
   /**
-   * Wait, under the deadline in force, until the page's fonts have finished loading (`document.fonts.ready`), so text
-   * isn't printed in a fallback font. `false` prints at once, except on Firefox, whose own print waits for a font
-   * still loading.
+   * Wait, under the deadline in force, until the page's fonts have finished loading (`document.fonts.ready`) before
+   * printing. Loading has finished once each font has loaded or failed, so text whose font failed still prints in a
+   * fallback font. A page without `document.fonts`, or whose `document.fonts` throws, prints without the wait. `false`
+   * skips this wait; the browser's print may still wait on its own, and Firefox's waits for a font still loading.
    *
    * @default true
    */

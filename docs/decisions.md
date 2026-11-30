@@ -2032,3 +2032,13 @@ do, so they aren't two spellings of one thing; where both name the same key, bar
 the usual default, so `Numpad1` types `1`. A backend that can't send a key refuses it as `Unsupported` through its
 capability table. A `{ location }` option on a key value (`press("Control", { location: "right" })`) was rejected:
 it can't name a letter key by place regardless of layout, and code that drives keys by `code` would need translating.
+
+## A PDF waits for the page's fonts by default
+
+`pdf` and `pdfStream` wait, under the operation's deadline, until the page's fonts have finished loading
+(`document.fonts.ready`) before printing, unless `waitForFonts: false`. A print taken while a web font is still
+loading lays its text out in a fallback font, which is rarely what a document meant, and the wait costs nothing on a
+page whose fonts have loaded; a font that never loads surfaces as the operation's `Timeout`, not a silently wrong
+document. The wait is Strider's own and the same on every backend that prints, though a browser's print may wait
+again on its own, as Firefox's does. Rejected: printing at once by default, as Playwright does, which
+leaves the caller to know that fonts load late and to wait for them by hand.
