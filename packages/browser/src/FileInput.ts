@@ -1,9 +1,10 @@
 /**
- * Files to upload, each saying where its bytes come from.
+ * Files to upload or drop, each saying where its bytes come from.
  *
  * `local` reads a file on this machine, `remote` names one on the browser's machine, and `bytes` makes one from
- * data you already have. `setInputFiles` and file choosers take these, never a plain path, because a browser on a
- * remote grid can't read your local paths, and you can't read its.
+ * data you already have. `setInputFiles`, file choosers, and `drop` take these, never a plain path, because a
+ * browser on a remote grid can't read your local paths, and you can't read its. `drop` takes `local` and `bytes`
+ * only, and always builds its files in the page.
  *
  * @stability unstable
  * @since 0.1.0
@@ -83,6 +84,9 @@ export interface FileInput {
  * Native paths and transferred files cannot be combined in one selection. Stock WebKit currently appends native
  * paths to an existing multiple selection instead of replacing it.
  *
+ * `Locator.drop` reads a local file on this machine and transfers it in chunks for launched and attached browsers
+ * alike, so none of the above about native paths applies to a drop, and its files mix freely with `bytes`.
+ *
  * **Example** (Uploading an avatar)
  *
  * ```ts import.meta.vitest
@@ -108,7 +112,8 @@ export const local = (path: FilePath.Local | string): FileInput => FileInputImpl
  * **Details**
  *
  * The browser is given the path as it is, and reads the file on its own machine. The browser supplies its
- * metadata; the MIME type may be empty.
+ * metadata; the MIME type may be empty. `Locator.drop` can't drop one, since its files are built in the page from
+ * bytes the library reads, and fails with `InvalidInput`.
  *
  * **Example** (Uploading a file already on the grid)
  *
@@ -135,14 +140,15 @@ export const remote = (path: FilePath.Remote): FileInput => FileInputImpl.make({
  *
  * **Details**
  *
- * The file is made in the page and set on the input through a `DataTransfer`, with `input` and `change`
- * dispatched as when a user chooses files. It keeps its MIME type and needs no file system shared with the
+ * For an upload, the file is made in the page and set on the input through a `DataTransfer`, with `input` and
+ * `change` dispatched as when a user chooses files; for `Locator.drop`, it is made in the page and added to the
+ * drop's `DataTransfer`. It keeps its MIME type and needs no file system shared with the
  * browser, so it works with a browser on another machine too. Its modification time is when it is made in the page.
  *
  * **Gotchas**
  *
- * One call may combine bytes and local files on attached connections. Mixing bytes with launched local paths
- * or remote paths fails with `InvalidInput`
+ * One upload may combine bytes and local files on attached connections. Mixing bytes with launched local paths
+ * or remote paths in an upload fails with `InvalidInput`
  * before the selection changes. Multiple files for an input without `multiple` fail with `InvalidInput`
  * before changing the selection or dispatching events.
  *
