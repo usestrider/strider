@@ -207,6 +207,23 @@ class Streamed extends Inspectable.Class implements NetworkResponse.StreamedResp
   }
 }
 
+/** Why the adapter couldn't hand a body over. */
+const bodyError = (runtime: Runtime.Runtime, url: Url.Url, error: Adapter.AdapterError | Deadline.Timeout) =>
+  Deadline.isTimeout(error)
+    ? unavailable(url, "streaming", "The browser didn't hand the body over before the deadline")
+    // The browser followed it, whatever its headers say: the backend keeps only the last hop's body
+    : error.reason._tag === "Unsupported" && error.reason.capability === "body.redirect"
+    ? unavailable(url, "redirect", "A redirect hop has no body; its next hop has one")
+    : error.reason._tag === "Unsupported" && error.reason.capability === "body.failed"
+    ? unavailable(url, "failed", `The request failed after its response started: ${error.message}`)
+    : error.reason._tag === "Unsupported" && error.reason.capability === "network.responseBody.terminalRedirect"
+    ? responseError(url, new Reason.Unsupported({ ...error.reason, backend: runtime.backend }))
+    : unavailable(
+      url,
+      "evicted",
+      `The browser no longer has it, as when the page has navigated away from it: ${error.message}`
+    )
+
 /**
  * A hop's body, once the hop ends: its bytes, or why there are none. `wait` bounds the wait for the hop's end, when it
  * is given.
@@ -247,20 +264,7 @@ const bodyBytes = Effect.fnUntraced(function*(
     Effect.fail(unavailable(url, "overLimit", `The body is ${bytes} bytes, over BodyLimit's ${limit}`))
   if (Option.isSome(end.bodyBytes) && end.bodyBytes.value > limit) return yield* overLimit(end.bodyBytes.value)
   const bytes = yield* runtime.model.adapter.responseBody(response.hop).pipe(
-    Effect.mapError((error) =>
-      Deadline.isTimeout(error)
-        ? unavailable(url, "streaming", "The browser didn't hand the body over before the deadline")
-        // The browser followed it, whatever its headers say: the backend keeps only the last hop's body
-        : error.reason._tag === "Unsupported" && error.reason.capability === "body.redirect"
-        ? unavailable(url, "redirect", "A redirect hop has no body; its next hop has one")
-        : error.reason._tag === "Unsupported" && error.reason.capability === "network.responseBody.terminalRedirect"
-        ? responseError(url, new Reason.Unsupported({ ...error.reason, backend: runtime.backend }))
-        : unavailable(
-          url,
-          "evicted",
-          `The browser no longer has it, as when the page has navigated away from it: ${error.message}`
-        )
-    )
+    Effect.mapError((error) => bodyError(runtime, url, error))
   )
   if (Option.isNone(end.bodyBytes) && bytes.length > limit) return yield* overLimit(bytes.length)
   return bytes
@@ -300,8 +304,8 @@ const delivery = <B, DE, DR>(
 })
 
 /**
- * Delivers a response as it arrives, with its body as a stream: the backend's chunks where it reports them
- * (`network.bodyChunks`), otherwise the whole body as one chunk once the hop ends. Reading it waits on nothing but
+ * Delivers a response as it arrives, with its body as a stream: no backend reports chunks yet
+ * (`network.bodyChunks`), so it is the whole body as one chunk once the hop ends. Reading it waits on nothing but
  * the body, so no deadline bounds it.
  */
 const streamedDelivery = (
@@ -312,7 +316,10 @@ const streamedDelivery = (
   deliver: (event) =>
     Effect.as(
       Access.check(grant),
-      new Streamed(event.response, Stream.fromEffect(bodyBytes(runtime, event, limit, Option.none())))
+      new Streamed(
+        event.response,
+        Stream.fromEffect(bodyBytes(runtime, event, limit, Option.none()))
+      )
     ),
   unfinished: ({ response }) => `A response from ${response.url} matched, but wasn't delivered`
 })
