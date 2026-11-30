@@ -36,13 +36,14 @@ export interface Point {
 }
 
 /**
- * A mouse button.
+ * A mouse button. `"back"` and `"forward"` are the side buttons a page sees as `MouseEvent.button` 3 and 4; clicking
+ * them fires the page's mouse events and leaves its history alone.
  *
  * @stability unstable
  * @category models
  * @since 0.1.0
  */
-export type Button = "left" | "right" | "middle"
+export type Button = "left" | "right" | "middle" | "back" | "forward"
 
 /**
  * Settings for moving the pointer.
@@ -80,6 +81,13 @@ export interface ClickOptions {
    * @default 1
    */
   readonly clickCount?: number | undefined
+  /**
+   * How many move events to send on the way from the pointer's position, the last of them at the point, before the
+   * press.
+   *
+   * @default 1
+   */
+  readonly steps?: number | undefined
   /**
    * Modifiers held for the click.
    *

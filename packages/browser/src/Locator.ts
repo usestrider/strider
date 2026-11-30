@@ -1254,19 +1254,43 @@ export interface PointerOptions extends ActionOptions {
 }
 
 /**
- * Settings for `click` and `dblclick`.
+ * Settings for `dblclick`.
  *
  * @stability unstable
  * @category models
  * @since 0.1.0
  */
-export interface ClickOptions extends PointerOptions {
+export interface DblclickOptions extends PointerOptions {
   /**
    * The button to click.
    *
    * @default "left"
    */
   readonly button?: Mouse.Button | undefined
+  /**
+   * How many move events to send on the way from the pointer's position, the last of them at the point, before the
+   * first press.
+   *
+   * @default 1
+   */
+  readonly steps?: number | undefined
+}
+
+/**
+ * Settings for `click`.
+ *
+ * @stability unstable
+ * @category models
+ * @since 0.1.0
+ */
+export interface ClickOptions extends DblclickOptions {
+  /**
+   * Clicks in a row at the same point, the n-th press counting n: 2 is a double click, and 3 a triple click, which
+   * selects a paragraph.
+   *
+   * @default 1
+   */
+  readonly clickCount?: number | undefined
 }
 
 /**
@@ -1592,7 +1616,7 @@ export interface Locator extends ReadonlyLocator {
    *
    * @default checks.rendered: true; wait for a drawn frame
    */
-  dblclick(options?: ClickOptions | undefined): ActionEffect
+  dblclick(options?: DblclickOptions | undefined): ActionEffect
   /**
    * Taps the one match: a touch start and end at the action point, with the same checks and guard as `click`.
    *
