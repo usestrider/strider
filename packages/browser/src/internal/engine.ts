@@ -850,6 +850,7 @@ export function engine(render: (root: SnapNode) => string) {
     doctype: getter(Document.prototype, "doctype"),
     title: getter(Document.prototype, "title"),
     designMode: getter(Document.prototype, "designMode"),
+    readyState: getter(Document.prototype, "readyState"),
     execCommand: method(Document.prototype, "execCommand"),
     createRange: method(Document.prototype, "createRange"),
     getElementById: method(Document.prototype, "getElementById"),
@@ -5545,6 +5546,8 @@ export function engine(render: (root: SnapNode) => string) {
     evaluate,
     sampleViewport,
     matchesValue: rawMatches,
+    /** The document's readiness, from its prototype: a named element such as `<form name="readyState">` can't hide it. */
+    readyState: () => dom.readyState(document),
     clearTreeCaches,
     failureResponse,
     now,
@@ -5975,13 +5978,16 @@ function cooperativeEngine(helpers: ReturnType<ReturnType<typeof engine>["cooper
         const result = expectation._tag === "URL"
           ? expectation.readiness === undefined
             ? { passed: helpers.matchesValue(expectation.expected, location.href), observed: location.href }
-            : {
-              passed: helpers.matchesValue(expectation.expected, location.href) &&
-                (expectation.readiness === "interactive"
-                  ? document.readyState !== "loading"
-                  : document.readyState === "complete"),
-              observed: { url: location.href, readiness: document.readyState }
-            }
+            : (() => {
+              // One sample of the URL and the readiness decides and is reported
+              const url = location.href
+              const readiness = helpers.readyState()
+              return {
+                passed: helpers.matchesValue(expectation.expected, url) &&
+                  (expectation.readiness === "interactive" ? readiness !== "loading" : readiness === "complete"),
+                observed: { url, readiness }
+              }
+            })()
           : helpers.evaluate(session.request.steps, expectation)
         session.observed = result.observed
         if (result.passed || singleSample(session.request)) {
