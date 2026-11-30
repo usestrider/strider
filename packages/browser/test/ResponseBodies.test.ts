@@ -172,3 +172,41 @@ describe("NetworkResponse body subscriptions and borrowed access", () => {
       assert.deepStrictEqual((yield* wait).body, "owned")
     })))
 })
+
+it.live("refuses a streamed body read after its subscription scope closes", () =>
+  Effect.scoped(Effect.gen(function*() {
+    const scope = yield* Scope.make()
+    const world = setup(bytes, Option.none())
+    const wait = yield* NetworkResponse.next(world.page, { url: "**/data", body: "stream" }).pipe(
+      Scope.provide(scope)
+    )
+    yield* world.publish
+    const captured = yield* wait
+    yield* Scope.close(scope, Exit.void)
+    assert.strictEqual(world.released(), 1)
+    const result = yield* Stream.runCollect(captured.body).pipe(Effect.exit)
+    assert.isTrue(Exit.isFailure(result), "a body is readable only while its subscription scope is open")
+  })))
+
+it.live("interrupts a body chunk consumer when borrowed inspect access is released", () =>
+  Effect.scoped(Effect.gen(function*() {
+    const accessScope = yield* Scope.make()
+    const grant = yield* Access.acquire("inspect", { _tag: "Browser" }).pipe(Scope.provide(accessScope))
+    const started = yield* Deferred.make<void>()
+    const cancelled = yield* Deferred.make<void>()
+    const world = setup(
+      Deferred.succeed(started, undefined).pipe(
+        Effect.andThen(Effect.never),
+        Effect.ensuring(Deferred.succeed(cancelled, undefined))
+      ),
+      Option.some(grant)
+    )
+    const wait = yield* NetworkResponse.next(world.page, { url: "**/data", body: "stream" })
+    yield* world.publish
+    const captured = yield* wait
+    yield* Stream.runDrain(captured.body).pipe(Effect.forkScoped)
+    yield* Deferred.await(started)
+    yield* Scope.close(accessScope, Exit.void)
+    assert.strictEqual(world.released(), 1)
+    yield* Deferred.await(cancelled).pipe(Effect.timeout("500 millis"))
+  })))
