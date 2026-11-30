@@ -88,8 +88,8 @@
  * and late cleanup on a pass, independent of the 16 MiB passing quota below; `scripts/integration-macos.md` says when
  * this applies.
  *
- * STRIDER_TRACE_RETAIN_PASSES=1 additionally saves host/engine, `content-window-*` and `page-call-probe*` diagnostic entries (plus overflow/attribution),
- * and one `firefox-page-create` record per `browsingContext.create` (built, reused or blank; created, failed or
+ * STRIDER_TRACE_RETAIN_PASSES=1 additionally saves host/engine, `content-window-*`, and `page-call-probe*` diagnostic entries (plus overflow/attribution),
+ * and one `firefox-page-create` record per `browsingContext.create` (built, reused, or blank; created, failed, or
  * unanswered; its reply time), from passing scopes for an investigation; passing raw protocol traffic is discarded, except for those scopes. Existing per-scope memory,
  * child spool and payload bounds remain in force. Passing artifacts together consume at most 16 MiB UTF-8 per test
  * file, charging the actual serialized UTF-8 bytes of headers, entries and omission markers. Empty and

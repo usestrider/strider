@@ -75,8 +75,7 @@ Firefox's pages are windows too, since a background tab there renders about once
 the heaviest work its main process does while a new page's first commands wait on it. So a closed page's window is
 kept for the next page in any user context, which opens as a tab in front of a blank tab the adapter keeps there, in
 the default user context, and never reports. Idle windows outlive the context whose page closed, because tests and
-scripts make a context per case: a pool per context is empty when the next context's first page comes, and left five
-times the shared pool's slow calls on CI's macOS runner. The browser keeps at most two, which close with the browser,
+scripts make a context per case: a pool per context is empty when the next context's first page comes. The browser keeps at most two, which close with the browser,
 or as Strider disconnects from a browser it didn't launch, so a headed Firefox shows up to two blank windows. Rejected
 on Firefox: a tab per page, which leaves the pages behind it barely rendering; a pool per user context, for the reason
 above; a longer deadline for the calls that wait, which hides the wait.

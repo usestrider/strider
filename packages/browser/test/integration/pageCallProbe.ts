@@ -20,7 +20,7 @@ export interface Capture {
   readonly started: string
   /** Why it was taken: a call into a Firefox page that went unanswered, or a case that failed. */
   readonly reason: "slow call" | "failed case"
-  /** What went unanswered: an engine round (`call` is `run`, `element` or `other`) or a `contentWindow` read. */
+  /** What went unanswered: an engine round (`call` is `run`, `element`, or `other`) or a `contentWindow` read. */
   readonly call?: unknown
   readonly unansweredMs?: number
   /** The failed case's name. */
