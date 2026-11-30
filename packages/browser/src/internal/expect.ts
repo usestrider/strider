@@ -293,7 +293,11 @@ const expectUsing = (
           { readonly error: string; readonly final: boolean } | null,
           Target.TargetGone | Deadline.Timeout | Expect.ExpectationFailed
         > =>
-          failure._tag === "Timeout" || failure._tag === "TargetGone" ?
+          // The expectation's own deadline, reached after a check completed, ends it with what it saw, as
+          // waiting for another locator handler past it does; a shorter deadline inside a step is the step's
+          failure._tag === "Timeout" && record.left() <= 0 && history.length > 0 ?
+            failed()
+            : failure._tag === "Timeout" || failure._tag === "TargetGone" ?
             Effect.fail(failure)
             : failure._tag === "Reason" && failure.reason._tag === "LocatorHandlerFailed" ?
             failed(failure.reason)
