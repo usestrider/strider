@@ -138,6 +138,8 @@ export const groups: ReadonlyArray<{ readonly label: string; readonly names: Rea
       "emulation.cpuSlowdown": "CPU slowdown",
       "emulation.javaScript": "Turning JavaScript on",
       "emulation.javaScript.disabled": "Turning JavaScript off",
+      "emulation.serviceWorkers": "Blocking service workers in a new context",
+      "emulation.serviceWorkers.existing": "Blocking service workers already registered",
       "emulation.touch": "Touch",
       "emulation.focus": "Focus, `focus: \"emulated\"`"
     }
