@@ -16,8 +16,8 @@ interface SessionSpec {                                   // what `strider start
   readonly browser:                                       // exactly one of --chromium, --firefox, --webkit <path> or --attach <endpoint>
     | {
         readonly _tag: "Launch"; readonly backend: "chromium" | "firefox" | "webkit"; readonly executablePath: FilePath.Local
-        readonly args: ReadonlyArray<string>                // --browser-arg=--accept-lang=fr, repeated: Browser.LaunchOptions.args, in order
-        readonly headless: boolean                          // false with --headed; WebKit always shows its window
+        readonly args?: ReadonlyArray<string>               // --browser-arg=--accept-lang=fr, repeated: Browser.LaunchOptions.args, in order; absent without one
+        readonly headless?: false                           // --headed; absent without it, leaving the backend's default: headless, but WebKit always shows its window
       }
     | { readonly _tag: "Attach"; readonly backend: "chromium" | "bidi" | "webkit"; readonly endpoint: Url.Url }
   readonly viewport: Option<{ readonly width: number; readonly height: number }> // --viewport WIDTHxHEIGHT: CSS pixels for new pages
