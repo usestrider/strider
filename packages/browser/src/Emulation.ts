@@ -75,7 +75,7 @@ export type Locale = typeof Locale.Type
  *
  * **Details**
  *
- * It decodes a name from the IANA time zone database, release 2026c, matched without regard to case, links such
+ * It decodes a name from the IANA time zone database, release 2026c, matched without regard to ASCII case, links such
  * as `Asia/Calcutta` and `US/Pacific` included; or a UTC offset, written `+HH:MM`, `+HHMM`, `+HH`, or
  * `GMT+HH:MM`, or with a minus sign, up to 23:59 either way. It keeps the zone as written, and every runtime
  * accepts the same zones. `"Asia/Tokyo"`, `"UTC"`, `"-05:30"`, and `"GMT+10:00"` pass; `"Mars/Olympus"` and

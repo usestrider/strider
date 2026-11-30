@@ -30,5 +30,9 @@ own).
 `strider-codegen timezones` reads the `Zone` and `Link` lines and `zone.tab`, and writes
 `packages/browser/src/internal/timeZones.ts`: the primary names and each other name's primary, as ECMAScript's
 `Intl` resolves them. A zone's name is primary, and so is a link's that `zone.tab` lists for a country of its own,
-such as `Europe/Copenhagen`; `Etc/UTC`, `Etc/GMT` and their links resolve to `UTC`; any other link resolves to its
-target. The rules, offsets, and abbreviations aren't read.
+such as `Europe/Copenhagen`; `Etc/UTC`, `Etc/GMT`, and their links resolve to `UTC`; and any other link resolves to
+the primary name of its own country: the name its `#=` comment in `backward` gives, where tzdata links it to
+another country's zone only because a link may not point at a link (`Link Africa/Abidjan Iceland
+#= Atlantic/Reykjavik`), and otherwise its target. Five links have no such comment, since only `backzone`, which
+isn't vendored, places them; `TimeZones.ts` names their countries' zones (`elsewhere`). The fixture of what the
+pinned Firefox resolves each link to checks every one. The rules, offsets, and abbreviations aren't read.

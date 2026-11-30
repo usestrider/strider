@@ -161,17 +161,17 @@ const applyScripts = Effect.fnUntraced(function*(state: State) {
   yield* lock.withPermits(1)(reconcileScripts(state))
 })
 
-/**
- * Updates viewport defaults for future pages, then resolves existing pages through the registry. BiDi's user
- * context command overwrites existing page settings, and clearing a page restores the browser default rather
- * than a surrounding declaration.
- */
 /** A time zone as written, which the declaration checked, in the form Firefox takes. */
 const zoneForBidi = (timeZone: string) => {
   const zone = TimeZone.parse(timeZone)
   return zone === undefined ? timeZone : TimeZone.bidi(zone)
 }
 
+/**
+ * Updates viewport defaults for future pages, then resolves existing pages through the registry. BiDi's user
+ * context command overwrites existing page settings, and clearing a page restores the browser default rather
+ * than a surrounding declaration.
+ */
 const applyViewport = Effect.fnUntraced(function*<E>(
   state: State,
   scope: Adapter.DeclarationScope,
