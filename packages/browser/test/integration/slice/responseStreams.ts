@@ -15,10 +15,14 @@ import * as SharedContext from "./sharedContext.ts"
 const timeout = 60_000
 const site = Effect.gen(function*() {
   const releases = new Map<string, () => void>()
+  const writes = new Map<string, (text: string) => void>()
   const server = http.createServer((request, response) => {
     if (request.url === "/held" || request.url === "/broken") {
       response.writeHead(200, { "content-type": "text/plain", "cache-control": "no-store" })
       response.write("first")
+      writes.set(request.url, (text) => {
+        response.write(text)
+      })
       releases.set(request.url, request.url === "/broken" ? () => response.destroy() : () => response.end("last"))
     } else if (request.url === "/whole") {
       response.writeHead(200, { "content-type": "text/plain", "cache-control": "no-store" })
@@ -39,6 +43,11 @@ const site = Effect.gen(function*() {
   assert(address !== null && typeof address !== "string")
   return {
     origin: `http://127.0.0.1:${address.port}`,
+    write: (path: string, text: string) => {
+      const write = writes.get(path)
+      assert(write !== undefined)
+      write(text)
+    },
     release: (path: string) => {
       const release = releases.get(path)
       assert(release !== undefined, `${path} was requested`)
@@ -183,6 +192,38 @@ export const responseStreams = (name: string, backend: Layer.Layer<Browser.Brows
             served.release("/held")
             assert.strictEqual(decode(yield* Fiber.join(a).pipe(Effect.timeout("5 seconds"))), "firstlast")
             assert.strictEqual(decode(yield* Fiber.join(b).pipe(Effect.timeout("5 seconds"))), "firstlast")
+          }),
+        timeout
+      )
+
+      it.effect(
+        "keeps the prefix for a later reader and lets it end independently",
+        () =>
+          Effect.gen(function*() {
+            if (!(yield* supports("network.bodyChunks"))) return
+            const { page, served } = yield* open()
+            const one = yield* NetworkResponse.next(page, { url: "**/held", body: "stream" })
+            const two = yield* NetworkResponse.next(page, { url: "**/held", body: "stream" })
+            yield* request(page, "/held")
+            const first = yield* Deferred.make<void>()
+            const middle = yield* Deferred.make<void>()
+            let received = ""
+            const a = yield* (yield* one).body.pipe(
+              Stream.tap((chunk) => {
+                received += decode([chunk])
+                return Deferred.succeed(received === "first" ? first : middle, undefined)
+              }),
+              Stream.runCollect,
+              Effect.forkScoped
+            )
+            yield* Deferred.await(first).pipe(Effect.timeout("5 seconds"))
+            served.write("/held", "middle")
+            yield* Deferred.await(middle).pipe(Effect.timeout("5 seconds"))
+            const prefix = yield* (yield* two).body.pipe(Stream.runHead, Effect.timeout("5 seconds"))
+            assert.strictEqual(decode(Option.toArray(prefix)), "firstmiddle")
+            served.release("/held")
+            assert.strictEqual(decode(yield* Fiber.join(a).pipe(Effect.timeout("5 seconds"))), "firstmiddlelast")
+            assert.strictEqual(yield* read(page), "firstmiddlelast")
           }),
         timeout
       )
