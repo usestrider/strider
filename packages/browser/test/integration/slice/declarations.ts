@@ -38,7 +38,14 @@ import type * as net from "node:net"
 import * as os from "node:os"
 import * as path from "node:path"
 import { site, tlsSite } from "../adapter/harness.ts"
-import { cachesFetches, responseRouteInFlight, status, supports, workerFetchesBypassCache } from "./capabilities.ts"
+import {
+  cachesFetches,
+  fullySupports,
+  responseRouteInFlight,
+  status,
+  supports,
+  workerFetchesBypassCache
+} from "./capabilities.ts"
 import * as SharedContext from "./sharedContext.ts"
 
 const timeout = 60_000
@@ -783,6 +790,68 @@ export const declarations = (
               assert.deepStrictEqual(result as unknown, { hello: "world" })
             }
           }))
+        }), timeout)
+
+      /**
+       * Runs `code` in a page whose route on `/redirect-to` continues with `change`, and reads what the redirect's
+       * target, the site's echo, saw. Where only a redirect's first hop pauses, the change can't reach a later hop,
+       * so the case checks only that the request arrived.
+       */
+      const redirected = Effect.fnUntraced(function*(
+        change: (request: HttpClientRequest.HttpClientRequest) => HttpClientRequest.HttpClientRequest,
+        code: string,
+        expected: ReadonlyArray<unknown>
+      ) {
+        const { origin } = yield* site
+        yield* Effect.scoped(Effect.gen(function*() {
+          const page = yield* SharedContext.newPage
+          const routed = yield* page.route(`${origin}/redirect-to**`, () =>
+            Route.continueWith(change))
+          const result = (yield* run(page, origin, code)) as ReadonlyArray<unknown>
+          assert.strictEqual(yield* routed.hits, 1)
+          if (yield* fullySupports("interception.redirects")) {
+            assert.deepStrictEqual(result, expected)
+          } else {
+            assert.strictEqual(result[0], expected[0])
+          }
+        }))
+      })
+
+      it.effect("carries a header a continue sets to the redirect's target", () =>
+        redirected(
+          HttpClientRequest.setHeader("x-set", "1"),
+          `const echo = await fetch('/redirect-to?to=/echo').then((r) => r.json());
+           return [echo.url, echo.headers['x-set'] ?? null]`,
+          ["/echo", "1"]
+        ), timeout)
+
+      it.effect("keeps a header a continue removes off the redirect's target", () =>
+        redirected(
+          HttpClientRequest.removeHeader("x-removed"),
+          `const echo = await fetch('/redirect-to?to=/echo', { headers: { 'x-removed': '1' } }).then((r) => r.json());
+           return [echo.url, echo.headers['x-removed'] ?? null]`,
+          ["/echo", null]
+        ), timeout)
+
+      it.effect("carries a set header, but not the body's headers, when a redirect turns a POST into a GET", () =>
+        redirected(
+          HttpClientRequest.setHeader("x-set", "1"),
+          `const echo = await fetch('/redirect-to?status=303&to=/echo', { method: 'POST', headers: { 'content-type': 'text/plain' }, body: 'hello' }).then((r) => r.json());
+           return [echo.url, echo.method, echo.headers['x-set'] ?? null, echo.headers['content-type'] ?? null, echo.body]`,
+          ["/echo", "GET", "1", null, ""]
+        ), timeout)
+
+      it.effect("carries a header a continue sets to a cross-origin redirect's target", () =>
+        Effect.gen(function*() {
+          const { crossSite } = yield* site
+          yield* redirected(
+            HttpClientRequest.setHeader("x-set", "1"),
+            `const echo = await fetch('/redirect-to?to=${
+              encodeURIComponent(`${crossSite}/echo`)
+            }').then((r) => r.json());
+             return [echo.url, echo.headers.host, echo.headers['x-set'] ?? null]`,
+            ["/echo", new URL(crossSite).host, "1"]
+          )
         }), timeout)
 
       it.effect("ends a changed request's chain with a fulfill, an abort, a failure, or the default", () =>

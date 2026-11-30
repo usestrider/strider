@@ -221,6 +221,18 @@ const routes: Record<string, Route> = {
       response.end()
     })
   },
+  // A redirect to the `to` parameter, with the `status` parameter's redirect status (302 by default)
+  "/redirect-to": (request, response) => {
+    const params = new URL(request.url ?? "/", "http://site").searchParams
+    request.resume()
+    request.on("end", () => {
+      response.writeHead(Number(params.get("status") ?? 302), {
+        location: params.get("to") ?? "/echo",
+        "access-control-allow-origin": "*"
+      })
+      response.end()
+    })
+  },
   // Basic authentication: "strider" and "secret"
   "/auth": (request, response) => {
     const expected = `Basic ${Buffer.from("strider:secret").toString("base64")}`
