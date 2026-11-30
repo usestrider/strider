@@ -160,7 +160,7 @@ export const roleDiagnostic = async (options: {
           const observed = await handle.evaluate(async (engines, { variant, iterations, role }) => {
             const request = JSON.stringify({
               op: "count",
-              steps: [{ _tag: "Role", role, name: null, includeHidden: true }]
+              steps: [{ _tag: "Role", role, name: null, description: null, includeHidden: true }]
             })
             let count = -1
             const started = performance.now()

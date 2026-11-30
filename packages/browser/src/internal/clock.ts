@@ -12,7 +12,8 @@
  *   actionability and expectations run on native rendering. Where it shares the page's world, as on
  *   stock WebKit, the shim leaves the real ones under a symbol the engine takes them from (QUIRKS.md, Q222).
  * - **What it covers**: `Date`, `performance.now`, `setTimeout`, `setInterval`, `requestAnimationFrame` and their
- *   clears, and in controlled mode `performance.timeOrigin`. Not CSS animations or `document.timeline`.
+ *   clears, `Temporal.Now`'s readings of the time, `AbortSignal.timeout`, and in controlled mode
+ *   `performance.timeOrigin`. Not CSS animations or `document.timeline`.
  * - **It owns every timer in every mode**, so any clock can be moved or paused. A fixed or offset clock's timers
  *   are due on a running timeline, real time plus a skew that `adjust`, and `setTime` on an offset clock, move, which
  *   `performance.now()` reads, and one real timer drives the earliest; its animation frames wait on one real
@@ -56,10 +57,19 @@ export type State =
   | { readonly mode: "controlled"; readonly wall: number }
 
 /**
- * The shim: installed once per document under a symbol, it keeps the newest state it is given. It must be
- * self-contained, since it is sent as its source.
+ * The message of the `TimeoutError` a browser's own `AbortSignal.timeout` aborts with: Chromium's, over CDP or
+ * WebDriver BiDi, says "signal timed out", where Firefox's and WebKit's say "The operation timed out.". The host
+ * chooses it from what the backend reported, since nothing a page can read tells the engines apart reliably.
  */
-const shim = (key: string, initial: State, version: number): string => {
+export const timeoutMessage = (info: { readonly product: string; readonly protocol: string }): string =>
+  info.protocol === "cdp" || /chrom|edge/i.test(info.product) ? "signal timed out" : "The operation timed out."
+
+/**
+ * The shim: installed once per document under a symbol, it keeps the newest state it is given. It must be
+ * self-contained, since it is sent as its source. `timedOut` is the message of the `TimeoutError` an
+ * `AbortSignal.timeout` signal aborts with, the browser's own.
+ */
+const shim = (key: string, initial: State, version: number, timedOut: string): string => {
   const global = globalThis as any
   const symbol = Symbol.for(key)
   const existing = global[symbol]
@@ -410,6 +420,60 @@ const shim = (key: string, initial: State, version: number): string => {
       else realCancelFrame(id)
     }
   }
+  /** A method's descriptor, as the platform's own are: writable, configurable, and not enumerable. */
+  const method = (value: (...args: Array<any>) => unknown) => ({ value, writable: true, configurable: true })
+  // `Temporal.Now` reads the clock's wall time, in the page's own time zone unless given one; the rest of
+  // `Temporal` stays the browser's
+  const RealTemporal = global.Temporal
+  if (typeof RealTemporal === "object" && RealTemporal !== null && typeof RealTemporal.Now === "object") {
+    const RealNow = RealTemporal.Now
+    const at = () => RealTemporal.Instant.fromEpochMilliseconds(Math.trunc(wall()))
+    const zoned = (zone: unknown) => at().toZonedDateTimeISO(zone === undefined ? RealNow.timeZoneId() : zone)
+    const Now = Object.create(Object.getPrototypeOf(RealNow), Object.getOwnPropertyDescriptors(RealNow))
+    Object.defineProperties(Now, {
+      instant: method(function instant() {
+        return at()
+      }),
+      zonedDateTimeISO: method(function zonedDateTimeISO(zone?: unknown) {
+        return zoned(zone)
+      }),
+      plainDateTimeISO: method(function plainDateTimeISO(zone?: unknown) {
+        return zoned(zone).toPlainDateTime()
+      }),
+      plainDateISO: method(function plainDateISO(zone?: unknown) {
+        return zoned(zone).toPlainDate()
+      }),
+      plainTimeISO: method(function plainTimeISO(zone?: unknown) {
+        return zoned(zone).toPlainTime()
+      })
+    })
+    const FakeTemporal = Object.create(
+      Object.getPrototypeOf(RealTemporal),
+      Object.getOwnPropertyDescriptors(RealTemporal)
+    )
+    Object.defineProperty(FakeTemporal, "Now", { value: Now, writable: true, configurable: true })
+    global.Temporal = FakeTemporal
+  }
+  // `AbortSignal.timeout` sets its timer on the clock's timeline, and aborts with the browser's own `TimeoutError`
+  const RealAbortSignal = global.AbortSignal
+  if (typeof RealAbortSignal === "function" && typeof RealAbortSignal.timeout === "function") {
+    Object.defineProperty(
+      RealAbortSignal,
+      "timeout",
+      method(function timeout(ms: unknown) {
+        // As Web IDL converts an `[EnforceRange] unsigned long long`: a BigInt throws, as does what isn't finite,
+        // and the range is checked after truncation, so -0.5 is 0
+        const delay = Math.trunc(+(ms as number))
+        if (!Number.isFinite(delay) || delay < 0 || delay > Number.MAX_SAFE_INTEGER) {
+          throw new TypeError("AbortSignal.timeout: the delay is outside the range of an unsigned long long")
+        }
+        const controller = new global.AbortController()
+        // Aborting reports what an abort listener throws to the page itself, so the timer never throws
+        schedule(() => controller.abort(new global.DOMException(timedOut, "TimeoutError")), delay, [], false, false)
+        return controller.signal
+      })
+    )
+  }
   // A running clock's timers wait on the real timer that drives them
   if (initial.mode !== "controlled") arm()
 
@@ -539,8 +603,8 @@ const shim = (key: string, initial: State, version: number): string => {
 }
 
 /** The script that installs the shim with a state: for a document's start, and for evaluation in one now. */
-const installer = (key: string, state: State, version: number) =>
-  `(${shim.toString()})(${JSON.stringify(key)}, ${JSON.stringify(state)}, ${version})`
+const installer = (key: string, state: State, version: number, timedOut: string) =>
+  `(${shim.toString()})(${JSON.stringify(key)}, ${JSON.stringify(state)}, ${version}, ${JSON.stringify(timedOut)})`
 
 /**
  * Runs an operation in a document that has the shim: a function declaration for `evaluate`, whose promise
@@ -647,6 +711,7 @@ export const make = (owner: Owner, key: object): PageClock.PageClock => {
    */
   let latest = 0
   const adapter = owner.runtime.model.adapter
+  const timedOut = timeoutMessage(adapter.info)
   // One operation at a time reads the timeline and replaces its init script, so each closes the one it replaced
   const permit = Semaphore.makeUnsafe(1)
   /**
@@ -729,7 +794,7 @@ export const make = (owner: Owner, key: object): PageClock.PageClock => {
     const script = yield* Scope.fork(installed.scope)
     yield* adapter.declare(owner.scope, {
       _tag: "InitScript",
-      source: installer(token, installed.state, installed.version),
+      source: installer(token, installed.state, installed.version, timedOut),
       world: { _tag: "Main" },
       phase: "environment",
       workers: installed.workers,
@@ -852,7 +917,11 @@ export const make = (owner: Owner, key: object): PageClock.PageClock => {
           Effect.onError(() => Scope.close(scope, Exit.void))
         )
         // The documents loaded already get it now; what their scripts captured before keeps real time
-        yield* broadcast(`function() { return ${installer(token, state, installed.version)} }`, workers, false).pipe(
+        yield* broadcast(
+          `function() { return ${installer(token, state, installed.version, timedOut)} }`,
+          workers,
+          false
+        ).pipe(
           Effect.mapError((hint) => Deadline.isTimeout(hint) ? hint : fail(backendFailure("evaluate", hint))),
           Effect.onError(() => Scope.close(scope, Exit.void))
         )
