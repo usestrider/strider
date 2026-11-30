@@ -1974,7 +1974,9 @@ Playwright's deprecated `fontSize` option is not built; `style.title` sets the t
 a `Stream` of byte chunks that reads what the subscription's body collection keeps, while its scope is open. Like a
 decoded body, it is collected only for a subscription that asks ([Pay for what you use](#pay-for-what-you-use)), and
 it fails with `BodyUnavailable` rather than hanging, so a body the browser dropped reads as an error. Unlike one, no
-deadline bounds it, since a body that never ends is what it is for. Rejected: a late
+deadline bounds it, since a body that never ends is what it is for. On Chromium, chunks come from a buffer in the
+renderer that keeping bodies past a navigation turns off, so a streamed collection doesn't keep them past one, and a
+page where another collection does reads its streamed bodies whole at their end. Rejected: a late
 `NetworkResponse.body(target, response)` read of any delivered response, which would need every body kept without a
 subscription asking for it.
 
