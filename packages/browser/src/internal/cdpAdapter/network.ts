@@ -29,11 +29,11 @@ import {
   frameOf,
   placementOf,
   type RequestEntry,
+  requestInitiator,
   requestKey,
   type State,
   streamOwner,
-  type TargetEntry,
-  workerInitiator
+  type TargetEntry
 } from "./state.ts"
 import { endNavigation } from "./tree.ts"
 
@@ -279,15 +279,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           url: Urls.reported(params.request.url),
           headers: Kit.headersOf(params.request.headers),
           resourceType: resourceTypes[params.type ?? "Other"] ?? "other",
-          initiator: request.frame !== undefined
-            ? {
-              _tag: "Document",
-              navigable: request.frame.id,
-              navigation: Option.fromUndefinedOr(request.navigation?.id)
-            }
-            : target.realm !== undefined
-            ? workerInitiator(state, target, target.realm)
-            : { _tag: "Unattributed" },
+          initiator: requestInitiator(state, target, request, undefined),
           cause: request.cause,
           at: Adapter.now()
         })

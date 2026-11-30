@@ -602,12 +602,56 @@ export const pageCredentialsScope = (page: PageEntry) => `page|${page.id}`
 export const frameOf = (state: State, frameId: string | undefined) =>
   frameId === undefined ? undefined : state.frames.get(frameId)
 
-/** A worker's request's initiator: its realm, and the frame that started it, for a dedicated worker. */
-export const workerInitiator = (state: State, worker: TargetEntry, realm: RealmEntry): NetworkRequest.Initiator => ({
-  _tag: "Worker",
-  realm: realm.id,
-  navigable: Option.fromUndefinedOr(frameOf(state, worker.ownerFrameId)?.id)
-})
+/**
+ * What started a request, for its sent event and its paused snapshots alike: the document of the frame it names;
+ * else its target's worker realm, with the frame that started a dedicated worker; else `fallback`, the frame a
+ * pause names before the request's own event has; else nothing.
+ */
+export const requestInitiator = (
+  state: State,
+  target: TargetEntry,
+  request: { readonly frame: FrameEntry | undefined; readonly navigation: NavigationEntry | undefined } | undefined,
+  fallback: { readonly id: L1Target.NavigableId } | undefined
+): NetworkRequest.Initiator =>
+  request?.frame !== undefined
+    ? { _tag: "Document", navigable: request.frame.id, navigation: Option.fromUndefinedOr(request.navigation?.id) }
+    : target.realm !== undefined
+    ? {
+      _tag: "Worker",
+      realm: target.realm.id,
+      navigable: Option.fromUndefinedOr(frameOf(state, target.ownerFrameId)?.id)
+    }
+    : fallback !== undefined
+    ? { _tag: "Document", navigable: fallback.id, navigation: Option.none() }
+    : { _tag: "Unattributed" }
+
+/** Whether a pause on `target` can be of `request`: its own, or its page's dedicated workers'. */
+const pausable = (target: TargetEntry, request: RequestEntry) =>
+  request.target === target ||
+  (request.target.kind === "worker" && target.page !== undefined && request.target.page === target.page)
+
+/**
+ * The request a pause on `target` names by its `Network` id. Chromium pauses a dedicated worker's request on its
+ * page's session, under the worker's `Network` id, which is unique within the page and its dedicated workers.
+ */
+export const requestOfPause = (state: State, target: TargetEntry, networkId: string): RequestEntry | undefined => {
+  const own = state.requests.get(requestKey(target, networkId))
+  if (own !== undefined || target.page === undefined) return own
+  for (const worker of state.targets.values()) {
+    if (worker.kind !== "worker" || worker.page !== target.page) continue
+    const request = state.requests.get(requestKey(worker, networkId))
+    if (request !== undefined) return request
+  }
+  return undefined
+}
+
+/** The request whose current hop a pause with `Fetch` id `fetchId` on `target` was of. */
+export const requestPausedAs = (state: State, target: TargetEntry, fetchId: string): RequestEntry | undefined => {
+  for (const request of state.requests.values()) {
+    if (request.attribution.fetchId === fetchId && pausable(target, request)) return request
+  }
+  return undefined
+}
 
 /** Where a page sits, for the declarations registry. */
 export const placement = (page: PageEntry): Declarations.Placement => ({ page: page.id, context: page.context.id })

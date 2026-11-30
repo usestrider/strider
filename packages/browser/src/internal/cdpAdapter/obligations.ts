@@ -27,10 +27,12 @@ import {
   type ObligationEntry,
   placementOf,
   type RequestEntry,
+  requestInitiator,
   requestKey,
+  requestOfPause,
+  requestPausedAs,
   type State,
-  type TargetEntry,
-  workerInitiator
+  type TargetEntry
 } from "./state.ts"
 
 const pausedRequest = (
@@ -38,6 +40,7 @@ const pausedRequest = (
   hop: NetworkRequest.HopId,
   request: Network.Request,
   resourceType: string,
+  frameId: string | undefined,
   entry: RequestEntry | undefined,
   target: TargetEntry,
   carried?: Kit.HeaderChange
@@ -50,13 +53,8 @@ const pausedRequest = (
       carried === undefined ? request.headers : Kit.applyHeaderChange(carried, Kit.headersOf(request.headers))
     ),
     resourceType: entry?.resourceType ?? resourceTypes[resourceType] ?? "other",
-    initiator: entry?.frame !== undefined
-      ? { _tag: "Document", navigable: entry.frame.id, navigation: Option.fromUndefinedOr(entry.navigation?.id) }
-      : target.page !== undefined
-      ? { _tag: "Document", navigable: target.page.id, navigation: Option.none() }
-      : target.realm !== undefined
-      ? workerInitiator(state, target, target.realm)
-      : { _tag: "Unattributed" },
+    // A pause can come before the Network event that names the frame: the frame the pause names, else its page's
+    initiator: requestInitiator(state, target, entry, frameOf(state, frameId) ?? target.page),
     // `Fetch.requestPaused` carries no initiator: a hop paused before its `Network.requestWillBeSent` has none yet
     cause: entry?.cause ?? Option.none(),
     at: Adapter.now()
@@ -89,9 +87,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           target.proxyAuth.set(params.requestId, { networkId: params.networkId, attempted: false })
         }
       }
-      const known = params.networkId === undefined
-        ? undefined
-        : state.requests.get(requestKey(target, params.networkId))
+      const known = params.networkId === undefined ? undefined : requestOfPause(state, target, params.networkId)
       // Fetch ids identify requests, while a Network id spans a redirect chain. A matching Fetch id
       // survives a URL override and both pause phases. Otherwise a different observed id or URL belongs
       // to a later hop, whose Network event can still be waiting. An initial Network hop
@@ -164,7 +160,16 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         obligation,
         subject: {
           _tag: "PausedRequest",
-          request: pausedRequest(state, hop, params.request, params.resourceType, request, target, carried),
+          request: pausedRequest(
+            state,
+            hop,
+            params.request,
+            params.resourceType,
+            params.frameId,
+            request,
+            target,
+            carried
+          ),
           phase,
           response: params.responseStatusCode === undefined
             ? Option.none()
@@ -248,13 +253,15 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         headers: Kit.headersOf(params.request.headers),
         carried: undefined
       })
-      const hop = state.ids.hop(state.ids.request(), 0)
+      // The challenge names the Fetch id an earlier pause of the same hop had, which its request kept
+      const request = requestPausedAs(state, target, params.requestId)
+      const hop = request?.hop ?? state.ids.hop(state.ids.request(), 0)
       state.buffer.emit({
         _tag: "ObligationOpened",
         obligation,
         subject: {
           _tag: "PausedRequest",
-          request: pausedRequest(state, hop, params.request, params.resourceType, undefined, target),
+          request: pausedRequest(state, hop, params.request, params.resourceType, params.frameId, request, target),
           phase: "auth",
           response: Option.none(),
           authSource: params.authChallenge.source === "Server" ? "server" : "proxy",
