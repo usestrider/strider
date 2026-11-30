@@ -13,6 +13,7 @@ import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import * as FiberSet from "effect/FiberSet"
+import * as HttpBody from "effect/http/HttpBody"
 import * as HttpClientRequest from "effect/http/HttpClientRequest"
 import * as HttpServerResponse from "effect/http/HttpServerResponse"
 import * as Option from "effect/Option"
@@ -26,6 +27,7 @@ import * as Route from "../Route.ts"
 import type * as Target from "../Target.ts"
 import type * as Url from "../Url.ts"
 import type * as Adapter from "./adapter.ts"
+import * as BaseUrl from "./baseUrl.ts"
 import * as BrowserClock from "./browserClock.ts"
 import * as Handlers from "./handlers.ts"
 import type * as Model from "./model.ts"
@@ -48,12 +50,15 @@ export interface Owner {
 }
 
 /**
- * The L0 intercept that covers a pattern. A glob is passed as it is, since L0's `*` matches more than ours (`/`
+ * The L0 intercept that covers a filter. A `RegExp` or a `URLPattern` object, which L0 can't read, is every
+ * request (`*`), and the route decides which match. A glob is passed as it is, since L0's `*` matches more than ours (`/`
  * included); a URL as the browser writes it, which is what L0 compares it with; a `URLPattern`, which L0 can't read,
  * as its fixed prefix (Q106).
  */
-export const covering = (pattern: string): string =>
-  pattern.includes("*") || !/:[a-zA-Z_]/.test(pattern.replace(/^[a-z][a-z0-9+.-]*:/i, ""))
+export const covering = (pattern: Url.Filter): string =>
+  typeof pattern !== "string" ?
+    "*" :
+    pattern.includes("*") || !/:[a-zA-Z_]/.test(pattern.replace(/^[a-z][a-z0-9+.-]*:/i, ""))
     ? UrlPattern.normalize(pattern)
     : `${fixedPrefix(pattern)}*`
 
@@ -93,54 +98,113 @@ const bytesOf = (body: { arrayBuffer(): Promise<ArrayBuffer> }) =>
 /** Why a route's decision can't be sent: a handler failure, so the default applies. */
 class Undecidable extends Data.TaggedError("Undecidable")<{ readonly message: string }> {}
 
+/** Two sets of headers alike, as the browser would be sent them. */
+const sameHeaders = (a: Readonly<Record<string, unknown>>, b: Readonly<Record<string, unknown>>): boolean => {
+  const entries = (headers: Readonly<Record<string, unknown>>) =>
+    JSON.stringify(Object.entries(plain(headers)).sort(([x], [y]) => x < y ? -1 : x > y ? 1 : 0))
+  return entries(a) === entries(b)
+}
+
 /**
- * The adapter's decision for a route's. `continueWith` sends only what its change changed, so a header added
- * doesn't resend the body.
+ * The paused request as a change is given it. Its body is an empty one of its own, not `HttpBody.empty`, so a
+ * change that clears the body with `HttpBody.empty` is told from one that leaves it alone. It is set without
+ * `setBody`, which would drop the request's `Content-Type` and `Content-Length` for an empty body: the headers
+ * stay as the browser paused them.
+ */
+const unchanged = (paused: Model.PausedRequestEvent): HttpClientRequest.HttpClientRequest => {
+  const request = NetworkRequest.toHttpClientRequest(paused.request)
+  return HttpClientRequest.makeWith(
+    request.method,
+    request.url,
+    request.urlParams,
+    request.hash,
+    request.headers,
+    new HttpBody.Empty()
+  )
+}
+
+/**
+ * A paused request, changed by `change` on top of the changes before it: what the routes below see, and what
+ * continuing it sends, which is only what differs from the request the browser paused, so a header added doesn't
+ * resend the body. A body a change set, an empty one included, is read once, and reused while later changes keep it.
+ */
+const changedTo = (
+  paused: Model.PausedRequestEvent,
+  change: (request: HttpClientRequest.HttpClientRequest) => HttpClientRequest.HttpClientRequest,
+  previous: Model.ChangedRequest | undefined
+): Effect.Effect<Model.ChangedRequest, Undecidable> =>
+  Effect.gen(function*() {
+    const original = unchanged(paused)
+    const base = previous?.request ?? original
+    const request = change(base)
+    const url = (request: HttpClientRequest.HttpClientRequest) =>
+      Effect.map(HttpClientRequest.toWeb(request), (web) => web.url).pipe(
+        Effect.mapError((error) => new Undecidable({ message: `its URL doesn't parse: ${error.message}` }))
+      )
+    const before = yield* url(original)
+    const after = yield* url(request)
+    const headers = sameHeaders(request.headers, original.headers) ? undefined : plain(request.headers)
+    let body: Uint8Array | undefined
+    if (request.body !== base.body) {
+      if (request.body._tag === "Empty") {
+        body = new Uint8Array(0)
+      } else {
+        const web = yield* HttpClientRequest.toWeb(request).pipe(
+          Effect.mapError((error) => new Undecidable({ message: `its body can't be sent: ${error.message}` }))
+        )
+        body = yield* bytesOf(web)
+      }
+    } else if (previous !== undefined && Option.isSome(previous.body)) {
+      body = previous.body.value
+    }
+    // A new body says what it is, unless the change set the header itself
+    const contentType = "contentType" in request.body ? request.body.contentType : undefined
+    const typed = body !== undefined && contentType !== undefined &&
+        !Object.keys(request.headers).some((name) => name.toLowerCase() === "content-type")
+      ? { ...(headers ?? plain(original.headers)), "content-type": contentType }
+      : headers
+    // The browser says a body's length: Chromium refuses the header from a client
+    const withType = typed === undefined
+      ? typed
+      : Object.fromEntries(Object.entries(typed).filter(([name]) => name.toLowerCase() !== "content-length"))
+    return {
+      request,
+      seen: new NetworkRequest.NetworkRequest({
+        ...paused.request,
+        method: request.method as typeof paused.request.method,
+        url: after as Url.Url,
+        headers: request.headers
+      }),
+      body: Option.fromUndefinedOr(body),
+      decision: {
+        _tag: "Continue",
+        overrides: Option.some({
+          ...(after === before ? {} : { url: after }),
+          ...(request.method === original.method ? {} : { method: request.method }),
+          ...(withType === undefined ? {} : { headers: withType }),
+          ...(body === undefined ? {} : { body })
+        })
+      }
+    }
+  })
+
+/**
+ * The adapter's decision for a route's, about the request as the routes before it changed it. `continue` sends
+ * their changes, and `continueWith` its own on top of them.
  */
 const toAdapter = (
-  data: Exclude<RouteDecision.Data, { readonly _tag: "Fallthrough" }>,
-  paused: Model.PausedRequestEvent
+  data: Exclude<RouteDecision.Data, { readonly _tag: "Fallthrough" | "FallthroughWith" }>,
+  paused: Model.PausedRequestEvent,
+  changed: Model.ChangedRequest | undefined
 ): Effect.Effect<Adapter.Decision, Undecidable> =>
   Effect.gen(function*() {
     switch (data._tag) {
       case "Continue":
-        return paused.phase === "auth" ? { _tag: "CancelAuth" } : { _tag: "Continue", overrides: Option.none() }
+        return paused.phase === "auth"
+          ? { _tag: "CancelAuth" }
+          : changed?.decision ?? { _tag: "Continue", overrides: Option.none() }
       case "ContinueWith": {
-        const original = NetworkRequest.toHttpClientRequest(paused.request)
-        const changed = data.change(original)
-        const url = (request: HttpClientRequest.HttpClientRequest) =>
-          Effect.map(HttpClientRequest.toWeb(request), (web) => web.url).pipe(
-            Effect.mapError((error) => new Undecidable({ message: `its URL doesn't parse: ${error.message}` }))
-          )
-        const before = yield* url(original)
-        const after = yield* url(changed)
-        const headers = changed.headers === original.headers ? undefined : plain(changed.headers)
-        let body: Uint8Array | undefined
-        if (changed.body !== original.body) {
-          const web = yield* HttpClientRequest.toWeb(changed).pipe(
-            Effect.mapError((error) => new Undecidable({ message: `its body can't be sent: ${error.message}` }))
-          )
-          body = yield* bytesOf(web)
-        }
-        // A new body says what it is, unless the change set the header itself
-        const contentType = "contentType" in changed.body ? changed.body.contentType : undefined
-        const typed = body !== undefined && contentType !== undefined &&
-            !Object.keys(changed.headers).some((name) => name.toLowerCase() === "content-type")
-          ? { ...(headers ?? plain(original.headers)), "content-type": contentType }
-          : headers
-        // The browser says a body's length: Chromium refuses the header from a client
-        const withType = typed === undefined
-          ? typed
-          : Object.fromEntries(Object.entries(typed).filter(([name]) => name.toLowerCase() !== "content-length"))
-        return {
-          _tag: "Continue",
-          overrides: Option.some({
-            ...(after === before ? {} : { url: after }),
-            ...(changed.method === original.method ? {} : { method: changed.method }),
-            ...(withType === undefined ? {} : { headers: withType }),
-            ...(body === undefined ? {} : { body })
-          })
-        }
+        return (yield* changedTo(paused, data.change, changed)).decision
       }
       case "ContinueResponse": {
         let headers: Record<string, string> | undefined
@@ -200,13 +264,17 @@ const intercepted = (
   owner: Owner,
   pattern: string,
   obligation: Adapter.ObligationId,
-  paused: Model.PausedRequestEvent
+  paused: Model.PausedRequestEvent,
+  changed: Model.ChangedRequest | undefined
 ): Route.Intercepted => {
   const adapter = owner.runtime.model.adapter
   const failed = bodyError(owner, pattern)
   const base = {
-    request: paused.request,
-    requestBody: adapter.pausedRequestBody(obligation).pipe(Effect.mapError(failed))
+    request: changed?.seen ?? paused.request,
+    // A body a change cleared is none, as a request without one has
+    requestBody: changed !== undefined && Option.isSome(changed.body)
+      ? Effect.succeed(Option.filter(changed.body, (bytes) => bytes.length > 0))
+      : adapter.pausedRequestBody(obligation).pipe(Effect.mapError(failed))
   }
   switch (paused.phase) {
     case "request":
@@ -237,7 +305,7 @@ const intercepted = (
  */
 export const register = <E, R, P extends Route.Phase>(
   owner: Owner,
-  pattern: Url.Pattern | string,
+  given: Url.Filter,
   handler: Route.Handler<E, R, P>,
   phase: P,
   times: number | undefined
@@ -246,15 +314,23 @@ export const register = <E, R, P extends Route.Phase>(
     const { id } = yield* Operation.record
     const adapter = owner.runtime.model.adapter
     const fail = (reason: Route.RouteErrorReason) =>
-      new Route.RouteError({ pattern: pattern as Url.Pattern, reason, diagnostics: Operation.diagnostics(id) })
+      new Route.RouteError({
+        pattern: UrlPattern.describe(given) as Url.Pattern,
+        reason,
+        diagnostics: Operation.diagnostics(id)
+      })
+    // A relative pattern resolves against the context's base URL, or the page's context's; a RegExp or a URLPattern
+    // object is used as given
+    const filter = typeof given === "string" ? BaseUrl.pattern(given, BaseUrl.of(owner.routes)) : given
+    const pattern = UrlPattern.describe(filter)
     const matches = yield* Effect.try({
-      try: () => UrlPattern.compile(pattern),
+      try: () => UrlPattern.compile(filter),
       catch: (error) =>
         fail(
           new Reason.InvalidInput({
             input: "pattern",
-            expected: "a glob such as https://*.example.com/api/**, a URLPattern, or a URL",
-            hint: `${JSON.stringify(pattern)} doesn't compile: ${
+            expected: "a glob such as https://*.example.com/api/**, a URLPattern, a URL, or a RegExp",
+            hint: `${typeof filter === "string" ? JSON.stringify(pattern) : pattern} doesn't compile: ${
               error instanceof Error ? error.message : String(error)
             }`
           })
@@ -286,29 +362,33 @@ export const register = <E, R, P extends Route.Phase>(
     const route: Model.RouteEntry = {
       phase,
       matches,
-      ask: (obligation, paused) =>
+      ask: (obligation, paused, changed) =>
         Effect.suspend((): Effect.Effect<Model.RouteAnswer> => {
           if (left === 0) return Effect.succeed({ _tag: "Fallthrough" } as const)
           left--
           deciding++
-          return times === undefined ? decide(obligation, paused) : decide(obligation, paused).pipe(
+          return times === undefined ? decide(obligation, paused, changed) : decide(obligation, paused, changed).pipe(
             Effect.map((answer): Model.RouteAnswer => ({ ...answer, settled })),
             Effect.onInterrupt(() => settled)
           )
         })
     }
     const decide = Effect.fnUntraced(
-      function*(obligation: Adapter.ObligationId, paused: Model.PausedRequestEvent) {
+      function*(
+        obligation: Adapter.ObligationId,
+        paused: Model.PausedRequestEvent,
+        changed: Model.ChangedRequest | undefined
+      ) {
         yield* SubscriptionRef.update(hits, (count) => count + 1)
-        const given = intercepted(owner, pattern, obligation, paused) as Route.Intercepted<P>
+        const given = intercepted(owner, pattern, obligation, paused, changed) as Route.Intercepted<P>
+        const request = changed?.seen ?? paused.request
         // Each decision has the route's budget from when it starts, not the deadline in force at `route`
         const fiber = yield* FiberSet.run(
           fibers,
           Effect.provideContext(handler(given).pipe(Operation.apart(owner.operation, budget)), context)
         )
         const exit = yield* Fiber.await(fiber).pipe(BrowserClock.timeoutOn(clock, Duration.toMillis(budget)))
-        const described =
-          `${owner.operation}: the route ${pattern} didn't decide ${paused.request.method} ${paused.request.url}`
+        const described = `${owner.operation}: the route ${pattern} didn't decide ${request.method} ${request.url}`
         const failed = (why: string, cause: Cause.Cause<unknown> = Cause.empty) =>
           Effect.as(Handlers.report(`${described}: ${why}, so it continues`, cause), { _tag: "Failed" } as const)
         if (Option.isNone(exit)) {
@@ -322,14 +402,19 @@ export const register = <E, R, P extends Route.Phase>(
         if (!RouteDecision.phases[data._tag].includes(paused.phase)) {
           return yield* failed(`its decision, ${data._tag}, isn't one for the ${paused.phase} phase`)
         }
-        const decision = yield* toAdapter(data, paused).pipe(Effect.provideContext(context), Effect.exit)
+        if (data._tag === "FallthroughWith") {
+          const next = yield* changedTo(paused, data.change, changed).pipe(Effect.exit)
+          if (Exit.isFailure(next)) return yield* failed("its change couldn't be made", next.cause)
+          return { _tag: "Fallthrough", changed: next.value } as const
+        }
+        const decision = yield* toAdapter(data, paused, changed).pipe(Effect.provideContext(context), Effect.exit)
         if (Exit.isFailure(decision)) return yield* failed("its decision couldn't be made", decision.cause)
         return { _tag: "Decided", decision: decision.value } as const
       }
     )
     // Added before its intercept is declared, so no request the intercept pauses misses it
     yield* owner.runtime.model.route(owner.routes, route).pipe(Scope.provide(scope))
-    yield* adapter.declare(owner.scope, { _tag: "Intercept", patterns: [covering(pattern)], phases: [phase] }).pipe(
+    yield* adapter.declare(owner.scope, { _tag: "Intercept", patterns: [covering(filter)], phases: [phase] }).pipe(
       Scope.provide(scope),
       Effect.mapError((error) => {
         const mapped = Operation.fromAdapter(error, id, owner.runtime.backend)
@@ -353,7 +438,7 @@ export const register = <E, R, P extends Route.Phase>(
     Operation.named(owner.operation, {
       attributes: {
         ...Spans.scopeAttributes(owner.scope),
-        "browser.route.pattern": pattern,
+        "browser.route.pattern": UrlPattern.describe(given),
         "browser.route.phase": phase
       }
     })

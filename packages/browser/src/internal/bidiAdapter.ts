@@ -24,12 +24,13 @@ import type * as Scope from "effect/Scope"
 import * as SubscriptionRef from "effect/SubscriptionRef"
 import * as BidiBrowser from "../bidi-protocol/Browser.ts"
 import * as BrowsingContext from "../bidi-protocol/BrowsingContext.ts"
+import * as BidiNetwork from "../bidi-protocol/Network.ts"
 import * as Session from "../bidi-protocol/Session.ts"
 import * as Browser from "../Browser.ts"
 import * as Protocol from "../protocol/Protocol.ts"
 import type * as Transport from "../protocol/Transport.ts"
 import * as L1Target from "../Target.ts"
-import type * as Adapter from "./adapter.ts"
+import * as Adapter from "./adapter.ts"
 import * as Kit from "./adapterKit.ts"
 import * as Capture from "./bidiAdapter/capture.ts"
 import * as Contexts from "./bidiAdapter/contexts.ts"
@@ -49,6 +50,7 @@ import * as BrowserClock from "./browserClock.ts"
 import * as Declarations from "./declarations.ts"
 import * as Launch from "./launch.ts"
 import * as ProtocolClient from "./protocolClient.ts"
+import * as Proxy from "./proxy.ts"
 
 // ── Capabilities ──────────────────────────────────────────────────────────────────────────────────────────
 
@@ -66,6 +68,7 @@ export const capabilities = (info: Browser.Info, ownership: Adapter.ConnectOptio
         "context opt-in; native counts only; ambiguous cache and redirect evidence unavailable"
       ]),
       entry("network.sizes.request", "unsupported", ["no proven native sent-byte counts"]),
+      entry("browser.close", "supported"),
       entry("network.sizes.responseHeaders", "supported"),
       entry("network.sizes.responseBody", "partial"),
       entry("network.sizes.encoded", "supported"),
@@ -139,6 +142,8 @@ export const capabilities = (info: Browser.Info, ownership: Adapter.ConnectOptio
       entry("prompts.kind", "supported"),
       entry("navigation.sameDocument", "supported"),
       entry("frames.readiness", "supported"),
+      entry("navigation.referrer", "unsupported", ["WebDriver BiDi's navigate takes no referrer"]),
+      entry("navigation.referrerPolicy", "unsupported", ["WebDriver BiDi's navigate takes no referrer policy"]),
       entry("navigation.traverse", "supported"),
       entry("frames.contentFrame", "supported"),
       entry("screenshot.format", "supported"),
@@ -194,6 +199,10 @@ export const capabilities = (info: Browser.Info, ownership: Adapter.ConnectOptio
       ]),
       entry("input.keyboardLayout", "partial", [
         "WebDriver BiDi sends a key as its value: the code is Firefox's for that key on a US keyboard, and there is no AltGr or dead key"
+      ]),
+      entry("input.mediaKeys", "unsupported", ["WebDriver has no keys for the audio and media keys"]),
+      entry("input.modifierSides", "unsupported", [
+        "Firefox tracks a held key by its value, so a modifier's two sides are one key, released at the first release"
       ]),
       entry("input.dragAndDrop", "unsupported", [
         "Firefox starts an HTML drag from WebDriver actions, and never drops it"
@@ -380,6 +389,8 @@ export const connect: (
           alwaysMatch: {
             // The session's setting is its default context's; a context it creates states its own
             ...(options.acceptInsecureCerts === true ? { acceptInsecureCerts: true } : {}),
+            // The session's proxy is the whole browser's, which a launch gives its default context
+            ...(options.proxy === undefined ? {} : { proxy: Contexts.bidiProxy(options.proxy) }),
             // A session's prompt settings are the whole browser's: an attached one leaves the user's file choosers
             // alone
             unhandledPromptBehavior: {
@@ -405,6 +416,24 @@ export const connect: (
       on,
       Effect.catch(failConnect)
     )
+    if (options.proxy !== undefined) {
+      const entry = state.contexts.get(state.defaultContext)!
+      entry.proxy = options.proxy
+      // Firefox caches a proxy's credentials for the browser, so a context created for the same endpoint keeps them
+      state.proxyBindings.set(Proxy.endpoint(options.proxy), {
+        credentials: options.proxy.credentials,
+        pending: 0,
+        retained: true
+      })
+      if (options.proxy.credentials !== undefined) {
+        const { intercept } = yield* BidiNetwork.addIntercept({ phases: ["authRequired"] }).pipe(
+          on,
+          Effect.catch(failConnect)
+        )
+        entry.proxyIntercept = intercept
+        entry.proxyAttempts = new Set()
+      }
+    }
     // An attached browser's contexts, empty ones too, are asked for alongside its tree: no event announces them, and
     // a launched browser's fresh profile has none
     const [{ tree }, userContexts] = yield* Effect.all([
@@ -441,6 +470,12 @@ export const connect: (
       capabilities: capabilitySet,
       pauseScope: "context",
       closing: Kit.closing(state),
+      closeBrowser: () =>
+        Kit.closeBrowser(
+          state,
+          BidiBrowser.close().pipe(on),
+          options.ownership === "launched" && options.exited !== undefined ? options.exited : client.closed
+        ),
       // Its `historyUpdated` is also what a `history.pushState` to the same URL sends
       reportsDocumentOpen: false,
       defaultContext: state.defaultContext,
@@ -499,6 +534,7 @@ export const connect: (
         ),
       cookies: (context) => Storage.cookies(state, context),
       setCookies: (context, list) => Storage.setCookies(state, context, list),
+      deleteCookies: (context, list) => Storage.setCookies(state, context, Adapter.expired(list)),
       clearCookies: (context) => Storage.clearCookies(state, context),
       grantPermissions: (context, origin, permissions, setting) =>
         Storage.grantPermissions(state, context, origin, permissions, setting),

@@ -24,6 +24,7 @@ import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import * as Headers from "effect/http/Headers"
+import * as HttpBody from "effect/http/HttpBody"
 import * as HttpClientRequest from "effect/http/HttpClientRequest"
 import * as HttpServerResponse from "effect/http/HttpServerResponse"
 import type * as Layer from "effect/Layer"
@@ -657,6 +658,160 @@ export const declarations = (
           }))
         }), timeout)
 
+      it.effect("passes a changed request to the routes below, which continue it as changed", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            const seen: Array<unknown> = []
+            yield* page.route(`${origin}/echo*`, (intercepted) =>
+              Effect.gen(function*() {
+                const body = yield* intercepted.requestBody
+                const { headers, method } = intercepted.request
+                seen.push([
+                  method,
+                  headers["x-added"],
+                  headers["x-removed"],
+                  Option.map(body, (bytes) =>
+                    new TextDecoder().decode(bytes))
+                ])
+                return yield* Route.continue
+              }))
+            yield* page.route(`${origin}/echo*`, () =>
+              Route.fallthroughWith((request) =>
+                request.pipe(
+                  HttpClientRequest.setHeader("x-added", "1"),
+                  HttpClientRequest.removeHeader("x-removed"),
+                  HttpClientRequest.setMethod("PUT"),
+                  HttpClientRequest.bodyText("changed")
+                )
+              ))
+            const result = yield* run(
+              page,
+              origin,
+              `const echo = await fetch('/echo', { method: 'POST', headers: { 'x-removed': '1' }, body: 'hello' }).then((r) => r.json());
+               return [echo.method, echo.headers['x-added'], echo.headers['x-removed'] ?? null, echo.body]`
+            )
+            assert.deepStrictEqual(seen, [["PUT", "1", undefined, Option.some("changed")]])
+            assert.deepStrictEqual(result, ["PUT", "1", null, "changed"])
+          }))
+        }), timeout)
+
+      it.effect("preserves content type for later routes and the server after a header-only change", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            const seen: Array<string | undefined> = []
+            yield* page.route(`${origin}/echo*`, ({ request }) => {
+              seen.push(request.headers["content-type"])
+              return Route.continue
+            })
+            yield* page.route(`${origin}/echo*`, () =>
+              Route.fallthroughWith(HttpClientRequest.setHeader("x-added", "yes")))
+            const result = yield* run(
+              page,
+              origin,
+              `const echo = await fetch('/echo', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' }).then((r) => r.json());
+               return [echo.headers['content-type'] ?? null, echo.body, echo.headers['x-added']]`
+            )
+            assert.deepStrictEqual([seen, result], [["application/json"], ["application/json", "{}", "yes"]])
+          }))
+        }), timeout)
+
+      it.effect("removes a body supplied by an earlier route before continuing", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            const bodies: Array<string> = []
+            yield* page.route(`${origin}/echo*`, (intercepted) =>
+              Effect.gen(function*() {
+                const body = yield* intercepted.requestBody
+                bodies.push(Option.match(body, {
+                  onNone: () =>
+                    "",
+                  onSome: (bytes) =>
+                    new TextDecoder().decode(bytes)
+                }))
+                return yield* Route.continue
+              }))
+            yield* page.route(`${origin}/echo*`, () =>
+              Route.fallthroughWith(HttpClientRequest.setBody(HttpBody.empty)))
+            yield* page.route(`${origin}/echo*`, () =>
+              Route.fallthroughWith(HttpClientRequest.bodyText("replacement")))
+            const result = yield* run(
+              page,
+              origin,
+              `return fetch('/echo', { method: 'POST', body: 'original' }).then((r) => r.json()).then((r) => r.body)`
+            )
+            assert.deepStrictEqual([bodies, result], [[""], ""])
+          }))
+        }), timeout)
+
+      it.effect("matches the routes below a changed request against its new URL", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            const seen: Array<string> = []
+            const below = yield* page.route(`${origin}/echo*`, (intercepted) => {
+              seen.push(intercepted.request.url)
+              return Route.continueWith(HttpClientRequest.setHeader("x-last", "1"))
+            })
+            yield* page.route(`${origin}/json*`, () =>
+              Route.fallthroughWith((request) =>
+                request.pipe(
+                  HttpClientRequest.setUrl(`${origin}/echo?moved`),
+                  HttpClientRequest.setHeader("x-first", "1")
+                )
+              ))
+            const result = (yield* run(page, origin, `return fetch('/json').then((r) => r.json())`)) as {
+              readonly url?: string
+              readonly headers?: Record<string, string>
+            }
+            assert.deepStrictEqual(seen, [`${origin}/echo?moved`])
+            assert.strictEqual(yield* below.hits, 1)
+            // A backend that can't send a request to a new URL refuses the change, and the request continues as it was
+            if (yield* supports("interception.continueUrl")) {
+              assert.deepStrictEqual([result.url, result.headers?.["x-first"], result.headers?.["x-last"]], [
+                "/echo?moved",
+                "1",
+                "1"
+              ])
+            } else {
+              assert.deepStrictEqual(result as unknown, { hello: "world" })
+            }
+          }))
+        }), timeout)
+
+      it.effect("ends a changed request's chain with a fulfill, an abort, a failure, or the default", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.route(`${origin}/echo*`, (intercepted) => {
+              const { headers, url } = intercepted.request
+              return url.endsWith("fulfill")
+                ? Route.fulfill(json({ seen: headers["x-chain"] }))
+                : url.endsWith("abort")
+                ? Route.abort()
+                : url.endsWith("fail")
+                ? Effect.fail("no answer")
+                : Route.fallthrough
+            })
+            yield* page.route(`${origin}/echo*`, () =>
+              Route.fallthroughWith(HttpClientRequest.setHeader("x-chain", "1")))
+            const result = yield* run(
+              page,
+              origin,
+              `const read = (url) => fetch(url).then((r) => r.json(), () => 'blocked');
+               return [await read('/echo?fulfill'), await read('/echo?abort'), (await read('/echo?fail')).headers['x-chain'], (await read('/echo?default')).headers['x-chain']]`
+            )
+            assert.deepStrictEqual(result, [{ seen: "1" }, "blocked", "1", "1"])
+          }))
+        }), timeout)
+
       it.effect(
         "hands requests to the route under one with times once it has run that often, fallthrough included",
         () =>
@@ -945,7 +1100,8 @@ export const declarations = (
               ).length
             const read = `return fetch('/cached.js?released').then((r) => r.status)`
             yield* Effect.scoped(Effect.gen(function*() {
-              yield* page.route(`${origin}/cached.js*`, () => Route.continue)
+              yield* page.route(`${origin}/cached.js*`, () =>
+                Route.continue)
               assert.strictEqual(yield* run(page, origin, read), 200)
             }))
             assert.strictEqual(yield* run(page, origin, read), 200)
@@ -992,19 +1148,28 @@ export const declarations = (
               (server) =>
                 Effect.promise(() =>
                   new Promise<void>((resolve) => {
-                    server.close(() => resolve())
+                    server.close(() =>
+                      resolve()
+                    )
                     server.closeAllConnections()
                   })
                 )
             )
             const origin = `http://127.0.0.1:${(server.address() as net.AddressInfo).port}`
             const navigation = yield* page.goto(`${origin}/held`).pipe(Effect.forkChild)
-            yield* Effect.promise(() => arrival).pipe(Effect.timeout("10 seconds"))
-            const route = yield* page.route(`${origin}/cached.js`, () => Route.continue)
+            yield* Effect.promise(() =>
+              arrival
+            ).pipe(Effect.timeout("10 seconds"))
+            const route = yield* page.route(`${origin}/cached.js`, () =>
+              Route.continue)
             release()
             yield* Fiber.join(navigation)
             const out = page.locator("#out")
-            yield* Expect.that(out.readText, Condition.make("finished", (text: string) => text !== "pending"))
+            yield* Expect.that(
+              out.readText,
+              Condition.make("finished", (text: string) =>
+                text !== "pending")
+            )
             assert.deepStrictEqual(JSON.parse(yield* out.readText), [200, 200])
             assert.deepStrictEqual({ routed: yield* route.hits, served }, { routed: 2, served: 2 })
           }),
@@ -1018,7 +1183,8 @@ export const declarations = (
             const { origin, served } = yield* site
             yield* Effect.scoped(Effect.gen(function*() {
               const routed = yield* Browser.newContext()
-              yield* routed.route(`${origin}/cached.js*`, () => Route.continue)
+              yield* routed.route(`${origin}/cached.js*`, () =>
+                Route.continue)
               const other = yield* Browser.newContext()
               const page = yield* other.newPage
               const result = yield* run(
@@ -1027,7 +1193,9 @@ export const declarations = (
                 `const read = () => fetch('/cached.js?other').then((r) => r.status); return [await read(), await read()]`
               )
               assert.deepStrictEqual(result, [200, 200])
-              const requested = served.filter((request) => request.path === "/cached.js?other")
+              const requested = served.filter((request) =>
+                request.path === "/cached.js?other"
+              )
               assert.strictEqual(requested.length, cachesFetches[name] ? 1 : 2)
             }))
           }),
@@ -2035,8 +2203,6 @@ export const declarations = (
               ),
               "2030-05-05T05:05:05.000Z"
             )
-            const wrongMode = yield* Effect.flip(page.clock.adjust("1 second"))
-            assert(PageClock.isPageClockError(wrongMode) && wrongMode.reason._tag === "WrongMode")
             const conflict = yield* Effect.flip(
               page.context.clock.install({ mode: "fixed", at: "2030-01-01T00:00:00Z" })
             )
@@ -2412,5 +2578,271 @@ export const declarations = (
             assert.strictEqual(timeOrigin, 1000)
           }))
         }), timeout)
+
+      it.effect("fires a fixed clock's timers on adjust while its wall time stays put", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const page = yield* SharedContext.newPage
+          yield* page.clock.install({ mode: "fixed", at: 5000 })
+          yield* page.evaluateInMainWorld(() => {
+            const fired: Array<number> = []
+            Reflect.set(window, "__fired", fired)
+            setTimeout(() =>
+              fired.push(Date.now()), 60_000)
+          })
+          yield* page.clock.adjust("1 minute")
+          assert.deepStrictEqual(
+            yield* page.evaluateInMainWorld(() => [Reflect.get(window, "__fired"), Date.now()]),
+            [[5000], 5000]
+          )
+        })), timeout)
+
+      it.effect("moves a running clock by an adjustment, firing its timers, and keeps it running", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const page = yield* SharedContext.newPage
+          yield* page.clock.install({ mode: "offset", by: 0 })
+          const read = page.evaluateInMainWorld(() => [Date.now(), performance.now()])
+          const [wallBefore, perfBefore] = yield* read
+          yield* page.evaluateInMainWorld(() => {
+            Reflect.set(window, "__fired", false)
+            setTimeout(() =>
+              Reflect.set(window, "__fired", true), 60_000)
+          })
+          yield* page.clock.adjust("1 hour")
+          const [wall, perf] = yield* read
+          assert(
+            wall! - wallBefore! >= 3_600_000 && wall! - wallBefore! < 3_660_000,
+            `Date.now() moved ${wall! - wallBefore!}`
+          )
+          assert(
+            perf! - perfBefore! >= 3_600_000 && perf! - perfBefore! < 3_660_000,
+            `performance.now() moved ${perf! - perfBefore!}`
+          )
+          assert.strictEqual(
+            yield* page.evaluateInMainWorld(() =>
+              Reflect.get(window, "__fired")
+            ),
+            true
+          )
+          // Still running: a real timer of the page's fires, and the wall time passes with it
+          const passed = yield* page.evaluateInMainWorld(async () => {
+            const before = Date.now()
+            await new Promise((resolve) =>
+              setTimeout(resolve, 100)
+            )
+            return Date.now() - before
+          })
+          assert(passed >= 50 && passed < 60_000, `passed ${passed}`)
+        })), timeout)
+
+      it.effect("fires a running clock's due timers once when its time is set forward", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const page = yield* SharedContext.newPage
+          yield* page.clock.install({ mode: "offset", by: 0 })
+          yield* page.evaluateInMainWorld(() => {
+            Reflect.set(window, "__count", 0)
+            setInterval(() =>
+              Reflect.set(window, "__count", Reflect.get(window, "__count") + 1), 600_000)
+          })
+          const target = Date.now() + 3_600_000
+          yield* page.clock.setTime(target)
+          const [count, wall] = yield* page.evaluateInMainWorld(() => [Reflect.get(window, "__count"), Date.now()])
+          assert.strictEqual(count, 1)
+          assert(wall >= target && wall < target + 60_000, `Date.now() ${wall - target} ms past the time set`)
+        })), timeout)
+
+      it.effect("keeps timer ids, intervals and nested timers through resume and pause", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const page = yield* SharedContext.newPage
+          yield* page.clock.install({ mode: "controlled", at: 1000 })
+          yield* page.evaluateInMainWorld(() => {
+            const fired: Array<string> = []
+            Reflect.set(window, "__fired", fired)
+            Reflect.set(
+              window,
+              "__interval",
+              setInterval(() => {
+                fired.push("interval")
+                setTimeout(() =>
+                  fired.push("nested"), 0)
+              }, 60_000)
+            )
+            Reflect.set(
+              window,
+              "__timeout",
+              setTimeout(() =>
+                fired.push("canceled"), 120_000)
+            )
+          })
+          yield* page.clock.resume
+          yield* page.evaluateInMainWorld(() =>
+            clearInterval(Reflect.get(window, "__timeout"))
+          )
+          yield* page.clock.pauseAt(121_000)
+          yield* page.evaluateInMainWorld(() =>
+            clearTimeout(Reflect.get(window, "__interval"))
+          )
+          const read = page.evaluateInMainWorld(() =>
+            Reflect.get(window, "__fired")
+          )
+          assert.deepStrictEqual(yield* read, ["interval"])
+          yield* page.clock.adjust(1)
+          assert.deepStrictEqual(yield* read, ["interval", "nested"])
+          yield* page.clock.adjust(120_000)
+          assert.deepStrictEqual(yield* read, ["interval", "nested"])
+        })), timeout)
+
+      for (const mode of ["fixed", "offset"] as const) {
+        it.effect(`finishes an adjustment in ${mode} mode with a short interval created by a timer`, () =>
+          Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            const { origin } = yield* site
+            yield* page.goto(fixtureUrl(origin, "<p>clock</p>"), { waitUntil: "load" })
+            yield* page.evaluateInMainWorld(() => {
+              Reflect.set(window, "__realNow", performance.now.bind(performance))
+            })
+            yield* page.clock.install(mode === "fixed" ? { mode, at: 5000 } : { mode, by: 0 })
+            yield* page.evaluateInMainWorld(() => {
+              setTimeout(() => {
+                let count = 0
+                const id = setInterval(() => {
+                  const realNow = Reflect.get(window, "__realNow") as () => number
+                  const end = realNow() + 2
+                  while (realNow() < end) {
+                    /* synchronous page work */
+                  }
+                  // Bound the faulty implementation's catch-up work so the page can still close.
+                  if (++count === 600) {
+                    clearInterval(id)
+                  }
+                }, 1)
+              }, 60_000)
+            })
+            yield* page.clock.adjust(60_010).pipe(Deadline.within("1 second"))
+          })), timeout)
+      }
+
+      it.effect("keeps wall and performance time aligned after running clock setTime callbacks", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const page = yield* SharedContext.newPage
+          const { origin } = yield* site
+          yield* page.goto(fixtureUrl(origin, "<p>clock</p>"), { waitUntil: "load" })
+          yield* page.evaluateInMainWorld(() => {
+            Reflect.set(window, "__realNow", performance.now.bind(performance))
+            Reflect.set(window, "__realWall", Date.now.bind(Date))
+          })
+          yield* page.clock.install({ mode: "offset", by: 0 })
+          const before = yield* page.evaluateInMainWorld(() => {
+            Reflect.set(window, "__count", 0)
+            setTimeout(() => {
+              const realNow = Reflect.get(window, "__realNow") as () => number
+              const end = realNow() + 50
+              while (realNow() < end) {
+                /* synchronous page work */
+              }
+              Reflect.set(window, "__count", 1)
+            }, 60_000)
+            return Date.now() - performance.now()
+          })
+          yield* page.clock.setTime(Date.now() + 120_000)
+          const after = yield* page.evaluateInMainWorld(() =>
+            Date.now() - performance.now()
+          )
+          assert.strictEqual(
+            yield* page.evaluateInMainWorld(() =>
+              Reflect.get(window, "__count")
+            ),
+            1
+          )
+          assert(Math.abs(after - before) < 5, `wall/performance alignment changed by ${after - before} ms`)
+          const offsets = page.evaluateInMainWorld(async () => {
+            const child = document.createElement("iframe")
+            const loaded = new Promise<void>((resolve) => {
+              child.onload = () =>
+                resolve()
+            })
+            child.src = location.href
+            document.body.appendChild(child)
+            await loaded
+            const realWall = Reflect.get(window, "__realWall") as () => number
+            const childDate = (child.contentWindow as unknown as { Date: DateConstructor }).Date
+            const result = [Date.now() - realWall(), childDate.now() - realWall()]
+            child.remove()
+            return result
+          })
+          const forward = yield* offsets
+          assert(Math.abs(forward[0]! - forward[1]!) < 5, `forward offsets: ${forward}`)
+          const [wallBeforeBack, perfBeforeBack] = yield* page.evaluateInMainWorld(() => {
+            Reflect.set(window, "__pending", false)
+            setTimeout(() =>
+              Reflect.set(window, "__pending", true), 60_000)
+            return [Date.now(), performance.now()]
+          })
+          yield* page.clock.setTime(wallBeforeBack! - 60_000)
+          const [wallAfterBack, perfAfterBack, pending] = yield* page.evaluateInMainWorld(() =>
+            [Date.now(), performance.now(), Reflect.get(window, "__pending")] as const
+          )
+          assert(wallAfterBack < wallBeforeBack! - 50_000, `wall time did not move back: ${wallAfterBack}`)
+          assert(
+            perfAfterBack >= perfBeforeBack! && perfAfterBack - perfBeforeBack! < 10_000,
+            `performance time moved on a backward jump: ${perfAfterBack - perfBeforeBack!}`
+          )
+          assert.strictEqual(pending, false)
+          const backward = yield* offsets
+          assert(Math.abs(backward[0]! - backward[1]!) < 5, `backward offsets: ${backward}`)
+        })), timeout)
+
+      it.effect("pauses a running clock at a time, keeping a timer set before the pause controlled", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const page = yield* SharedContext.newPage
+          yield* page.clock.install({ mode: "offset", by: 0 })
+          yield* page.evaluateInMainWorld(() => {
+            Reflect.set(window, "__fired", false)
+            setTimeout(() =>
+              Reflect.set(window, "__fired", true), 90_000)
+          })
+          const at = Date.now() + 60_000
+          yield* page.clock.pauseAt(at)
+          const read = page.evaluateInMainWorld(() => [Date.now(), Reflect.get(window, "__fired")])
+          assert.deepStrictEqual(yield* read, [at, false])
+          yield* Effect.sleep("200 millis")
+          assert.deepStrictEqual(yield* read, [at, false])
+          yield* page.clock.adjust("1 minute")
+          assert.deepStrictEqual(yield* read, [at + 60_000, true])
+        })), timeout)
+
+      it.effect("runs a paused clock again on resume", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const page = yield* SharedContext.newPage
+          yield* page.clock.install({ mode: "offset", by: 0 })
+          const at = Date.now() + 60_000
+          yield* page.clock.pauseAt(at)
+          yield* page.clock.resume
+          const [before, passed] = yield* page.evaluateInMainWorld(async () => {
+            const before = Date.now()
+            await new Promise((resolve) =>
+              setTimeout(resolve, 100)
+            )
+            return [before, Date.now() - before]
+          })
+          assert(before! >= at && before! < at + 60_000, `resumed at ${before! - at} ms past the pause`)
+          assert(passed! >= 50 && passed! < 60_000, `passed ${passed}`)
+        })), timeout)
+
+      it.effect("pauses a fixed clock at a later time, and refuses a time before the clock's", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const page = yield* SharedContext.newPage
+          yield* page.clock.install({ mode: "fixed", at: 5000 })
+          const error = yield* failure(page.clock.pauseAt(1000), "pauseAt(1000) on a clock at 5000")
+          assert(PageClock.isPageClockError(error), String(error))
+          assert.strictEqual(error.reason._tag, "InvalidInput")
+          yield* page.clock.pauseAt(10_000)
+          yield* page.clock.adjust(500)
+          assert.strictEqual(
+            yield* page.evaluateInMainWorld(() =>
+              Date.now()
+            ),
+            10_500
+          )
+        })), timeout)
     })
   })

@@ -17,8 +17,8 @@
 import * as Data from "effect/Data"
 import type * as Effect from "effect/Effect"
 import type * as Headers from "effect/http/Headers"
-import type * as Option from "effect/Option"
-import type * as Redacted from "effect/Redacted"
+import * as Option from "effect/Option"
+import * as Redacted from "effect/Redacted"
 import type * as Scope from "effect/Scope"
 import type * as Stream from "effect/Stream"
 import type * as SubscriptionRef from "effect/SubscriptionRef"
@@ -674,6 +674,15 @@ export type Declaration =
     readonly decodedRequestBytes?: true | undefined
   }
 
+/**
+ * A navigation's referrer and the policy applied to it. A referrer while the navigable's extra headers set
+ * `Referer` fails with `InvalidInput`, before anything is sent.
+ */
+export interface NavigateOptions {
+  readonly referrer: Option.Option<string>
+  readonly referrerPolicy: Option.Option<Page.ReferrerPolicy>
+}
+
 /** A decision for an obligation. */
 export type Decision =
   | {
@@ -927,6 +936,7 @@ export type TargetDescription = Target.Description
 /** Why an adapter operation failed, beyond the protocol's own errors. */
 export type AdapterErrorReason =
   | Reason.BackendFailure
+  | Reason.InvalidInput
   | Page.CaptureInvalidated
   | {
     readonly _tag: "ViewportMismatch"
@@ -951,6 +961,7 @@ export class AdapterError extends Data.TaggedError("AdapterError")<{
     const reason = this.reason
     switch (reason._tag) {
       case "BackendFailure":
+      case "InvalidInput":
         return reason.message
       case "CaptureInvalidated":
         return reason.message
@@ -1004,6 +1015,11 @@ export interface ConnectOptions {
   readonly ownership: "launched" | "attached"
   /** Whether the default context accepts insecure certificates, as a launch sets for the connection's life. */
   readonly acceptInsecureCerts?: boolean | undefined
+  /**
+   * The default context's proxy, which a launch set for the whole browser. Its credentials answer the proxy's
+   * challenges in the default context, and a context created without a proxy of its own goes direct.
+   */
+  readonly proxy?: ProxyOptions | undefined
 }
 
 /** One connected backend: what L1 asks of it. */
@@ -1057,6 +1073,13 @@ export interface AdapterConnection {
    * page closed by command or by its context's removal, or a replaced document, keeps precedence.
    */
   readonly closing: (reason: Target.CloseReason) => Effect.Effect<void>
+  /**
+   * Ends the browser for every client, not only this connection: Chromium's `Browser.close`, BiDi's
+   * `browser.close`. It waits for a launched browser's exit, or else for the connection's end, and afterwards a
+   * page or the connection that ends with no more particular cause ends with `BrowserClosed`. A backend with no
+   * command that ends its browser fails with `Unsupported` (`browser.close`).
+   */
+  readonly closeBrowser: () => Effect.Effect<void, AdapterError>
 
   // Contexts and pages
   readonly createUserContext: (
@@ -1086,7 +1109,7 @@ export interface AdapterConnection {
   readonly navigate: (
     navigable: Target.NavigableId,
     url: string,
-    options: { readonly referrer: Option.Option<string> }
+    options: NavigateOptions
   ) => Effect.Effect<PageNavigation.Id, AdapterError>
   readonly reload: (
     page: Target.NavigableId,
@@ -1199,6 +1222,11 @@ export interface AdapterConnection {
   readonly updateAuthenticator: (ref: Authenticator, update: AuthenticatorUpdate) => Effect.Effect<void, AdapterError>
   readonly cookies: (context: UserContext.Id) => Effect.Effect<ReadonlyArray<Cookie>, AdapterError>
   readonly setCookies: (context: UserContext.Id, cookies: ReadonlyArray<Cookie>) => Effect.Effect<void, AdapterError>
+  /** Deletes these cookies, each the one of its name, domain, path, and partition. */
+  readonly deleteCookies: (
+    context: UserContext.Id,
+    cookies: ReadonlyArray<Cookie>
+  ) => Effect.Effect<void, AdapterError>
   readonly clearCookies: (
     context: UserContext.Id,
     options?: { readonly page: Target.NavigableId }
@@ -1271,3 +1299,10 @@ export interface VideoOptions {
   /** Where the file goes in place of the context's downloads directory, or the backend's own. */
   readonly directory: Option.Option<string>
 }
+
+/**
+ * Cookies as a browser deletes them: each set again, in its own partition, with an empty value and an expiry at the
+ * epoch's first second, which is in the past on a browser's wall clock.
+ */
+export const expired = (cookies: ReadonlyArray<Cookie>): ReadonlyArray<Cookie> =>
+  cookies.map((cookie) => ({ ...cookie, value: Redacted.make(""), expires: Option.some(1) }))

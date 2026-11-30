@@ -28,6 +28,7 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
     entries: [
       entry("network.sizes", "unsupported", ["size collection requires a newly created context"]),
       entry("network.sizes.request", "unsupported"),
+      entry("browser.close", "unsupported", ["stock WebKit has no command that ends the browser"]),
       entry("network.sizes.responseHeaders", "unsupported"),
       entry("network.sizes.responseBody", "unsupported"),
       entry("network.sizes.encoded", "unsupported"),
@@ -67,6 +68,8 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
       entry("initScripts.workers", "supported", ["dedicated workers started after the script was declared"]),
       entry("input.native", "unsupported", [noInput]),
       entry("input.keyboardLayout", "unsupported", [noInput]),
+      entry("input.mediaKeys", "unsupported", [noInput]),
+      entry("input.modifierSides", "unsupported", [noInput]),
       entry("input.insertText", "unsupported", [noInput]),
       entry("input.pointerModifiers", "unsupported", [noInput]),
       entry("input.fractionalPointer", "unsupported", [noInput]),
@@ -114,6 +117,9 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
       entry("close.runBeforeUnload", "unsupported", ["stock WebKit's inspector closes no pages"]),
       entry("navigation.referrer", "unsupported", [
         "stock WebKit navigates by script, with the document's own referrer"
+      ]),
+      entry("navigation.referrerPolicy", "unsupported", [
+        "stock WebKit navigates by script, under the document's own policy"
       ]),
       entry("navigation.traverse", "unsupported", [
         "stock WebKit's inspector reports going back or forward under the old document's URL"
@@ -291,6 +297,10 @@ export const launchedCapabilities = (info: Browser.Info, video = false) => {
     "input.keyboardLayout": ["unsupported", [
       "Automation types characters and named keys, not a layout's physical keys"
     ]],
+    "input.mediaKeys": ["unsupported", ["Automation has no keys for the audio and media keys"]],
+    "input.modifierSides": ["unsupported", [
+      "WebKit sends the page no event for a modifier's second side while its first is held"
+    ]],
     "input.pointerModifiers": ["supported", []],
     "input.fractionalPointer": ["partial", [
       "Strider sends the exact point, but WebKit delivers pointer events at whole pixels, truncating the fraction"
@@ -302,6 +312,10 @@ export const launchedCapabilities = (info: Browser.Info, video = false) => {
       "every dialog is Unknown: stock WebKit's Automation says one is open, not which kind"
     ]],
     "close.runBeforeUnload": ["unsupported", ["stock WebKit's Automation closes a page without asking it"]],
+    "navigation.referrer": ["unsupported", ["stock WebKit's Automation navigates with no referrer of the caller's"]],
+    "navigation.referrerPolicy": ["unsupported", [
+      "stock WebKit's Automation navigates with no policy of the caller's"
+    ]],
     fileChooser: ["unsupported", [
       "a chooser a click opens is cancelled by the browser, unreported; a file input's files are set (setInputFiles)"
     ]],

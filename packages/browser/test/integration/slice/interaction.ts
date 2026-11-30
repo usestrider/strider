@@ -11,6 +11,7 @@ import {
   Dialog,
   Expect,
   FileInput,
+  FilePath,
   Keyboard,
   Locator,
   Mouse,
@@ -5872,6 +5873,83 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
         }), timeout)
 
       it.effect(
+        "refuses a drop and a synthetic drag with Unsupported when the native DragEvent constructor is missing",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<div id="card" draggable="true" ondragstart="this.textContent = 'started'">Card</div><div id="zone" ondragover="event.preventDefault()" style="width:100px;height:100px">Zone</div>`
+            )
+            const page = yield* newPage
+            yield* page.goto(url)
+            yield* page.locator("#zone").pipe(Expect.toBeVisible)
+            const removeConstructor = () => {
+              Object.defineProperty(globalThis, "DragEvent", { value: undefined, configurable: true })
+            }
+            if (yield* supports("isolatedWorlds")) yield* page.evaluate(removeConstructor)
+            else yield* page.evaluateInMainWorld(removeConstructor)
+            const error = yield* page.locator("#zone").drop({ data: { "text/plain": "hello" } }).pipe(Effect.flip)
+            assert.strictEqual(error._tag, "LocatorError")
+            if (error._tag === "LocatorError") assert.strictEqual(error.reason._tag, "Unsupported")
+            // A synthetic drag needs the same constructors, and is refused before its dragstart
+            const drag = yield* page.locator("#card").dragTo(page.locator("#zone"), { html: "synthetic" }).pipe(
+              Effect.flip
+            )
+            assert(Locator.isLocatorError(drag) && drag.reason._tag === "Unsupported", String(drag))
+            assert.strictEqual(yield* page.locator("#card").readText, "Card")
+          })),
+        timeout
+      )
+
+      it.effect("drops files and data onto an element, a local file read by the library", () =>
+        Effect.gen(function*() {
+          const { url } = yield* fixture(() =>
+            `<div id="zone" ondragenter="this.dataset.entered = 'yes'" ondragover="event.preventDefault()" ondrop="event.preventDefault(); const t = event.dataTransfer; const files = [...t.files]; Promise.all(files.map((f) => f.text())).then((texts) => document.getElementById('dropped').textContent = [this.dataset.entered, event.isTrusted, ...files.map((f, i) => f.name + ':' + f.type + ':' + (texts[i].includes('every request ends without an HTTP response') ? 'local' : texts[i])), t.getData('text/plain'), t.getData('text/uri-list')].join(' '))" style="width:100px;height:100px;background:gray"><span>Z</span></div><p id="dropped">nothing yet</p>`
+          )
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* newPage
+            yield* page.goto(url)
+            yield* page.locator("#zone").drop({
+              files: [
+                FileInput.bytes("notes.txt", "text/plain", new TextEncoder().encode("hello")),
+                FileInput.local(`${import.meta.dirname}/navigationFailure.ts`)
+              ],
+              data: { "text/plain": "card-7", "text/uri-list": "https://example.com/" }
+            })
+            yield* page.locator("#dropped").pipe(
+              Expect.toHaveText(
+                "yes false notes.txt:text/plain:hello navigationFailure.ts:video/mp2t:local card-7 https://example.com/"
+              )
+            )
+          }))
+        }), timeout)
+
+      it.effect(
+        "fails a drop the element refuses, after dragleave, and refuses input it can't drop",
+        () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<div id="wall" ondragenter="document.getElementById('log').textContent += 'enter '" ondragleave="document.getElementById('log').textContent += 'leave '" ondrop="document.getElementById('log').textContent += 'drop '" style="width:100px;height:100px;background:black"></div><p id="log"></p>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url)
+              const wall = page.locator("#wall")
+              // Neither is sent: the page sees no events
+              const empty = yield* wall.drop({}).pipe(Effect.flip)
+              assert(Locator.isLocatorError(empty) && empty.reason._tag === "InvalidInput", String(empty))
+              const remote = yield* wall.drop({ files: FileInput.remote(FilePath.Remote.make("/srv/upload.txt")) })
+                .pipe(Effect.flip)
+              assert(Locator.isLocatorError(remote) && remote.reason._tag === "InvalidInput", String(remote))
+              assert.strictEqual(yield* page.locator("#log").readText, "")
+              const refused = yield* wall.drop({ data: { "text/plain": "x" } }).pipe(Effect.flip)
+              assert(Locator.isLocatorError(refused) && refused.reason._tag === "DropRefused", String(refused))
+              yield* page.locator("#log").pipe(Expect.toHaveText("enter leave"))
+            }))
+          }),
+        timeout
+      )
+
+      it.effect(
         "stops a click whose element was covered when the input arrived, and clicks again",
         () =>
           Effect.gen(function*() {
@@ -5951,6 +6029,248 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                 WebKit: "Shift:1 Control:1 Alt:1 Unidentified:0"
               }[name]
               assert.strictEqual((yield* page.locator("#log").readText).trim(), expected)
+            }))
+          }),
+        timeout
+      )
+
+      it.effect(
+        "presses a key by its code: a right-hand modifier, the keypad with Num Lock on, and media keys where sent",
+        () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<input id="i"><p id="log"></p><script>const log = document.getElementById('log'); addEventListener('keydown', (e) => log.textContent += e.key + ':' + e.code + ':' + e.location + (e.shiftKey ? '+S' : '') + ' ')</script>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              const field = page.locator("#i")
+              yield* field.focus()
+              yield* page.keyboard.press("ControlRight")
+              yield* page.keyboard.press("a")
+              yield* Effect.scoped(Effect.gen(function*() {
+                // A right-hand modifier held is Shift to the keys pressed under it
+                yield* page.keyboard.hold("ShiftRight")
+                yield* page.keyboard.press("b")
+              }))
+              for (const key of ["Numpad1", "NumpadAdd"]) yield* page.keyboard.press(key)
+              const numpadEnter = page.keyboard.press("NumpadEnter")
+              if (!(yield* supports("input.keyboardLayout"))) {
+                // Stock WebKit's Automation has one Enter key, the main one
+                const error = yield* Effect.flip(numpadEnter)
+                assert(Keyboard.isKeyboardError(error) && error.reason._tag === "Unsupported", String(error))
+                assert.strictEqual(error.reason.capability, "input.keyboardLayout")
+              } else {
+                yield* numpadEnter
+              }
+              yield* page.keyboard.press("Enter")
+              yield* field.pipe(Expect.toHaveValue("aB1+"))
+              const mute = page.keyboard.press("AudioVolumeMute")
+              if (!(yield* supports("input.mediaKeys"))) {
+                const error = yield* Effect.flip(mute)
+                assert(Keyboard.isKeyboardError(error) && error.reason._tag === "Unsupported", String(error))
+                assert.strictEqual(error.reason.capability, "input.mediaKeys")
+              } else {
+                yield* mute
+              }
+              const expected = {
+                Chromium:
+                  "Control:ControlRight:2 a:KeyA:0 Shift:ShiftRight:2+S B:KeyB:0+S 1:Numpad1:3 +:NumpadAdd:3 Enter:NumpadEnter:3 Enter:Enter:0 AudioVolumeMute:AudioVolumeMute:0",
+                // WebDriver's own key table places its Enter, the keypad's, at the left (location 1)
+                Firefox:
+                  "Control:ControlRight:2 a:KeyA:0 Shift:ShiftRight:2+S B:KeyB:0+S 1:Numpad1:3 +:NumpadAdd:3 Enter:NumpadEnter:1 Enter:Enter:0",
+                WebKit:
+                  "Control:ControlRight:2 a:KeyA:0 Shift:ShiftRight:2+S B:KeyB:0+S 1:Numpad1:3 +:NumpadAdd:3 Enter:Enter:0"
+              }[name]
+              assert.strictEqual((yield* page.locator("#log").readText).trim(), expected)
+            }))
+          }),
+        timeout
+      )
+
+      it.effect(
+        "presses a letter's code on its context's layout as the key the layout puts there",
+        () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<input id="i"><p id="log"></p><script>const log = document.getElementById('log'); addEventListener('keydown', (e) => log.textContent += e.key + ':' + e.code + ' ')</script>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const context = yield* Browser.newContext({ keyboardLayout: "fr" })
+              const page = yield* context.newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              yield* page.locator("#i").focus()
+              const pressed = page.keyboard.press("KeyW", { modifiers: ["Shift"] })
+              if (!(yield* fullySupports("input.keyboardLayout"))) {
+                // A backend that sends characters, not places, has no way to put Z on the French layout's KeyW
+                const error = yield* Effect.flip(pressed)
+                assert(Keyboard.isKeyboardError(error) && error.reason._tag === "Unsupported", String(error))
+                assert.strictEqual(error.reason.capability, "input.keyboardLayout")
+                // A code where a US keyboard types the same key is sent
+                yield* page.keyboard.press("KeyE")
+                yield* page.locator("#i").pipe(Expect.toHaveValue("e"))
+                return
+              }
+              yield* pressed
+              yield* page.locator("#i").pipe(Expect.toHaveValue("Z"))
+              assert.strictEqual((yield* page.locator("#log").readText).trim(), "Shift:ShiftLeft Z:KeyW")
+            }))
+          }),
+        timeout
+      )
+
+      it.effect("keeps a shifted physical code at its place or refuses it before input", () =>
+        Effect.gen(function*() {
+          const { url } = yield* fixture(() =>
+            `<input id="i"><p id="log"></p><script>addEventListener('keydown', e => document.getElementById('log').textContent += e.key + ':' + e.code + ' ')</script>`
+          )
+          yield* Effect.scoped(Effect.gen(function*() {
+            const context = yield* Browser.newContext({ keyboardLayout: "de" })
+            const page = yield* context.newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            const field = page.locator("#i")
+            yield* field.focus()
+            const press = page.keyboard.press("Digit2", { modifiers: ["Shift"] })
+            const located = field.press("Digit2", { modifiers: ["Shift"] })
+            if (yield* fullySupports("input.keyboardLayout")) {
+              yield* press
+              yield* located
+              assert.strictEqual(
+                (yield* page.locator("#log").readText).trim(),
+                "Shift:ShiftLeft \":Digit2 Shift:ShiftLeft \":Digit2"
+              )
+            } else {
+              const results = [yield* Effect.result(press), yield* Effect.result(located)]
+              const held = yield* Effect.scoped(Effect.gen(function*() {
+                yield* page.keyboard.hold("ShiftRight")
+                return yield* Effect.result(page.keyboard.hold("Digit2"))
+              }))
+              assert.deepStrictEqual(
+                [...results, held].map((result) =>
+                  result._tag === "Failure" &&
+                  (Keyboard.isKeyboardError(result.failure) || Locator.isLocatorError(result.failure)) &&
+                  result.failure.reason._tag === "Unsupported"
+                ),
+                [true, true, true],
+                "press, Locator.press, and hold must refuse the shifted code"
+              )
+            }
+          }))
+        }), timeout)
+
+      it.effect("holds a physical code with the same shifted key as press", () =>
+        Effect.gen(function*() {
+          const { url } = yield* fixture(() =>
+            `<input id="i"><p id="log"></p><script>for (const type of ['keydown', 'keyup']) addEventListener(type, e => { if(e.code === 'KeyA') document.getElementById('log').textContent += type + ':' + e.key + ':' + e.code + ' ' })</script>`
+          )
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            yield* page.locator("#i").focus()
+            yield* page.keyboard.hold("ShiftRight")
+            yield* page.keyboard.press("KeyA")
+            const held = yield* page.keyboard.hold("KeyA")
+            yield* held.release
+            assert.strictEqual(
+              (yield* page.locator("#log").readText).trim(),
+              "keydown:A:KeyA keyup:A:KeyA keydown:A:KeyA keyup:A:KeyA"
+            )
+          }))
+        }), timeout)
+
+      it.effect("keeps both modifier sides held until each side releases", () =>
+        Effect.gen(function*() {
+          const { url } = yield* fixture(() =>
+            `<input id="i"><p id="log"></p><script>for (const type of ['keydown', 'keyup']) addEventListener(type, e => { if(e.key === 'Shift') document.getElementById('log').textContent += type + ':' + e.code + ' ' })</script>`
+          )
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            yield* page.locator("#i").focus()
+            const left = yield* page.keyboard.hold("ShiftLeft")
+            if (!(yield* supports("input.modifierSides"))) {
+              // A backend that tracks a held key by its value refuses the other side before sending it
+              const error = yield* Effect.flip(page.keyboard.hold("ShiftRight"))
+              assert(Keyboard.isKeyboardError(error) && error.reason._tag === "Unsupported", String(error))
+              assert.strictEqual(error.reason.capability, "input.modifierSides")
+              yield* left.release
+              assert.strictEqual((yield* page.locator("#log").readText).trim(), "keydown:ShiftLeft keyup:ShiftLeft")
+              return
+            }
+            const right = yield* page.keyboard.hold("ShiftRight")
+            yield* page.keyboard.press("KeyA")
+            yield* right.release
+            yield* left.release
+            assert.strictEqual(
+              (yield* page.locator("#log").readText).trim(),
+              "keydown:ShiftLeft keydown:ShiftRight keyup:ShiftRight keyup:ShiftLeft"
+            )
+          }))
+        }), timeout)
+
+      it.effect("keeps a held right-hand modifier when the same key is pressed again", () =>
+        Effect.gen(function*() {
+          const { url } = yield* fixture(() =>
+            `<input id="i"><p id="log"></p><script>for (const type of ['keydown', 'keyup']) addEventListener(type, e => document.getElementById('log').textContent += type + ':' + e.key + ':' + e.code + ':' + e.location + ' ')</script>`
+          )
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            yield* page.locator("#i").focus()
+            const held = yield* page.keyboard.hold("ShiftRight")
+            yield* page.keyboard.press("ShiftRight")
+            yield* page.keyboard.press("KeyA")
+            yield* held.release
+            const events = (yield* page.locator("#log").readText).trim().split(" ")
+            const shifts = events.filter((event) => event.includes(":Shift:"))
+            assert.deepStrictEqual(
+              shifts.filter((event) => event !== `${event.split(":")[0]}:Shift:ShiftRight:2`),
+              [],
+              events.join(" ")
+            )
+            assert.deepStrictEqual(
+              [shifts[0], shifts.at(-1), events.filter((event) => event.includes(":KeyA:"))],
+              ["keydown:Shift:ShiftRight:2", "keyup:Shift:ShiftRight:2", ["keydown:A:KeyA:0", "keyup:A:KeyA:0"]],
+              events.join(" ")
+            )
+          }))
+        }), timeout)
+
+      it.effect(
+        "checks both modifier sides introduced by one press before sending input",
+        () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<input id="i"><p id="log"></p><script>for (const type of ['keydown', 'keyup']) addEventListener(type, e => document.getElementById('log').textContent += type + ':' + e.code + ' ')</script>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              const field = page.locator("#i")
+              yield* field.focus()
+              const keyboard = yield* Effect.result(page.keyboard.press("ShiftRight", { modifiers: ["Shift"] }))
+              const locator = yield* Effect.result(field.press("ShiftRight", { modifiers: ["Shift"] }))
+              if (yield* supports("input.modifierSides")) {
+                assert.strictEqual(keyboard._tag, "Success")
+                assert.strictEqual(locator._tag, "Success")
+                assert.strictEqual(
+                  (yield* page.locator("#log").readText).trim(),
+                  "keydown:ShiftLeft keydown:ShiftRight keyup:ShiftRight keyup:ShiftLeft " +
+                    "keydown:ShiftLeft keydown:ShiftRight keyup:ShiftRight keyup:ShiftLeft"
+                )
+              } else {
+                assert.deepStrictEqual(
+                  [keyboard, locator].map((result) =>
+                    result._tag === "Failure" &&
+                    (Keyboard.isKeyboardError(result.failure) || Locator.isLocatorError(result.failure)) &&
+                    result.failure.reason._tag === "Unsupported" &&
+                    result.failure.reason.capability === "input.modifierSides"
+                  ),
+                  [true, true],
+                  "both press APIs must refuse the sides introduced by modifiers"
+                )
+                assert.strictEqual(yield* page.locator("#log").readText, "")
+              }
             }))
           }),
         timeout
@@ -6660,6 +6980,44 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
               yield* target.pipe(
                 Expect.toHaveJSProperty("keyed", new Map([[{ id: 1 }, "ready"]])),
                 Deadline.within("1 second")
+              )
+            }))
+          }),
+        timeout
+      )
+
+      it.effect(
+        "Checks.mutation observes a DOM change made inside a JavaScript property getter",
+        () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture(() => `<div id="js">JS</div>`)
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              yield* page.evaluateInMainWorld(() => {
+                const element = document.getElementById("js")!
+                let reads = 0
+                Object.defineProperty(element, "ready", {
+                  get() {
+                    if (++reads === 1) {
+                      element.setAttribute("data-ready", "true")
+                      return false
+                    }
+                    return true
+                  }
+                })
+                Object.defineProperty(element, "reads", { get: () => reads })
+              })
+              yield* page.locator("#js").pipe(
+                Expect.toHaveJSProperty("ready", true),
+                Expect.withChecks(Expect.Checks.mutation(page)),
+                Deadline.within("5 seconds")
+              )
+              assert.strictEqual(
+                yield* page.evaluateInMainWorld(() =>
+                  (document.getElementById("js") as unknown as { reads: number }).reads
+                ),
+                2
               )
             }))
           }),
