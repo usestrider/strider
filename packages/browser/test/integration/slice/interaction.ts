@@ -6865,7 +6865,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             )
             yield* Effect.scoped(Effect.gen(function*() {
               const page = yield* newPage
-              yield* page.goto(url)
+              yield* page.goto(url, { waitUntil: "load" })
               const counts = yield* Effect.all([
                 page.getByRole("button", { name: "Tooltip", description: "Tooltip", includeHidden: true }).count,
                 page.getByRole("table", { name: "Caption", description: "Caption", includeHidden: true }).count
@@ -6883,7 +6883,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             const { url } = yield* fixture(() => `<button title="Tooltip"><span hidden>Hidden name</span></button>`)
             yield* Effect.scoped(Effect.gen(function*() {
               const page = yield* newPage
-              yield* page.goto(url)
+              yield* page.goto(url, { waitUntil: "load" })
               const visibleName = page.getByRole("button", { name: "Tooltip", exact: true })
               const hiddenDescription = page.getByRole("button", {
                 name: "Hidden name",
