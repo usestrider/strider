@@ -1746,15 +1746,21 @@ would add tracking without supplying the missing native request identity or term
 ## Carried header changes
 
 A header change a route's continue makes is carried to each later hop of the request's redirect chain as a change,
-the names set and the names removed, measured from the paused hop's headers, and applied to the headers the browser
-gives each later hop. The browser's own redirect rules then still hold: a POST a 303 turns into a GET drops its
-body's headers, and the change doesn't bring them back. A redirect can go anywhere, so while a chain carries a change
-its page pauses every request at the request stage, and goes back to its routes' patterns once each such request has
-finished or failed, following [Pay for what you use](#pay-for-what-you-use): a page pays only while a request it
-changed is in flight. A later hop a route matches is shown with the change, and the route decides on top of it.
+the names set and the names removed, measured from the headers the route saw, and applied to the headers the browser
+gives each later hop. The headers the route didn't change follow the browser's own redirect rules: a POST a 303
+turns into a GET drops its body's headers, unless the route set one itself. A later hop a route matches is shown
+with the change, and the route's own change, measured from what it saw, goes on top. A redirect can go anywhere, so
+while a page has a request carrying a change, the page pauses every request at the request stage (on Firefox, one
+intercept per page, shared by its records), following [Pay for what you use](#pay-for-what-you-use): a page pays
+only while it has such a request. A record ends at the first of its request's terminal evidence, the page's end, or
+the bounded request history retiring the request, and one whose pause can't be installed is rolled back. On
+Firefox, a 3xx a fetch completes without following looks like one it follows, which
+[Bounded redirect evidence](#bounded-redirect-evidence) leaves unsettled, so its record lasts until the page ends or
+the history retires the request: the page pays a pause per request until then, and nothing grows without bound.
 Pausing every request whenever a page has a route, as Playwright does, was rejected: it charges each request of a
 page with one narrow route a round trip. Re-applying the whole header map was rejected because it restores the
-headers a redirect drops. Stock WebKit pauses only a redirect's first hop, so there the change reaches only that hop.
+headers a redirect drops. Ending a record after a timeout was rejected because it could drop the change before a
+late successor. Stock WebKit pauses only a redirect's first hop, so there the change reaches only that hop.
 
 ## Context HTTP credentials
 
