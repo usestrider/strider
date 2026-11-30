@@ -259,7 +259,7 @@ export const resolve = Effect.fnUntraced(function*(
         return yield* Effect.fail(Kit.unsupported(decision._tag, "A dialog is accepted or dismissed"))
       }
       // A dialog answered already, or closed, is over
-      if (obligation.page.dialog !== id || obligation.answer !== undefined) {
+      if (obligation.page.dialog !== id || obligation.answer !== undefined || obligation.closedElsewhere === true) {
         return yield* Effect.fail(Kit.ended({ _tag: "Obligation", id }))
       }
       const handle = yield* pageHandleOf(state, obligation.page)
@@ -277,13 +277,25 @@ export const resolve = Effect.fnUntraced(function*(
           Effect.mapError(() => Kit.unsupported("prompt.respond", "the dialog wasn't a prompt, so it takes no text"))
         )
       }
-      obligation.answer = { accepted: decision._tag === "Accept", userText: Option.fromUndefinedOr(promptText) }
-      yield* automationOf(
-        process,
-        decision._tag === "Accept"
-          ? Automation.acceptCurrentJavaScriptDialog({ browsingContextHandle: handle })
-          : Automation.dismissCurrentJavaScriptDialog({ browsingContextHandle: handle })
-      )
+      // Saved as it is sent, so a close the dialog poll sees before the reply reports it; one Automation rejects,
+      // as when the dialog closed some other way first, isn't the answer, and a later decision is still sent
+      const answer = { accepted: decision._tag === "Accept", userText: Option.fromUndefinedOr(promptText) }
+      obligation.answer = answer
+      yield* (decision._tag === "Accept"
+        ? Automation.acceptCurrentJavaScriptDialog({ browsingContextHandle: handle })
+        : Automation.dismissCurrentJavaScriptDialog({ browsingContextHandle: handle })).pipe(
+          Protocol.on(process.automation),
+          Effect.tapError((error) =>
+            Effect.sync(() => {
+              if (obligation.answer === answer) obligation.answer = undefined
+              // No dialog is showing: it closed some other way, and the dialog poll reports that close
+              if (error.reason._tag === "Rejected" && error.reason.description === "NoJavaScriptDialog") {
+                obligation.closedElsewhere = true
+              }
+            })
+          ),
+          Kit.protocol
+        )
       yield* state.buffer.run(() =>
         promptClosed(state, obligation.page, "webkit:Automation.acceptCurrentJavaScriptDialog")
       )
