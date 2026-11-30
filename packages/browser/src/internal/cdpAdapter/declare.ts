@@ -38,6 +38,7 @@ import {
   placement,
   placementOf,
   type State,
+  streamOwner,
   type TargetEntry
 } from "./state.ts"
 import { installHostBridgeGates } from "./targets.ts"
@@ -533,7 +534,12 @@ const keepBodies = (
   where: Declarations.Placement,
   on: Send = (command) => command.pipe(Protocol.on(target.session), Effect.asVoid)
 ) => {
-  const limit = state.registry.bodyLimit(where, "response")
+  const owner = streamOwner(state, target)
+  if (owner !== undefined) {
+    if (state.registry.bodyStreams(where)) state.bodyStreams.add(owner)
+    else state.bodyStreams.delete(owner)
+  }
+  const limit = state.registry.heldBodyLimit(where)
   return Option.isNone(limit)
     ? Effect.void
     : Network.configureDurableMessages({

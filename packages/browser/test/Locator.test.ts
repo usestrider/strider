@@ -211,6 +211,56 @@ describe("Locator.toString", () => {
     }).pipe(Effect.scoped, Effect.provide(Browser.layerTest(""))))
 })
 
+describe("Locator.description", () => {
+  it.effect("is None without a label, and the label describe gave", () =>
+    Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      const button = page.getByRole("button")
+      assert.isTrue(Option.isNone(button.description))
+      assert.deepStrictEqual(button.describe("the save button").description, Option.some("the save button"))
+    }).pipe(Effect.scoped, Effect.provide(Browser.layerTest(""))))
+
+  it.effect("holds the last label when describe is called twice", () =>
+    Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      const button = page.locator("#save").describe("first").describe("second")
+      assert.deepStrictEqual(button.description, Option.some("second"))
+    }).pipe(Effect.scoped, Effect.provide(Browser.layerTest(""))))
+
+  it.effect("is None on a locator derived from a described one", () =>
+    Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      const list = page.locator("ul").describe("the list")
+      const derived = [
+        list.nth(1),
+        list.first,
+        list.last,
+        list.filter({ hasText: "x" }),
+        list.locator("li"),
+        list.getByRole("listitem"),
+        list.and(page.locator("ol")),
+        list.or(page.locator("ol"))
+      ]
+      for (const each of derived) assert.isTrue(Option.isNone(each.description), String(each))
+    }).pipe(Effect.scoped, Effect.provide(Browser.layerTest(""))))
+
+  it.effect("reads the same on a readonly locator", () =>
+    Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      const readonly: Locator.ReadonlyLocator = page.locator("#total")
+      assert.isTrue(Option.isNone(readonly.description))
+      const described = readonly.describe("the total")
+      assert.deepStrictEqual(described.description, Option.some("the total"))
+      assert.isTrue(Option.isNone(described.first.description))
+    }).pipe(Effect.scoped, Effect.provide(Browser.layerTest(""))))
+
+  it.effect("prints the label in String(locator)", () =>
+    Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      assert.strictEqual(String(page.locator("#x").describe("the x")), "Locator(the x)")
+    }).pipe(Effect.scoped, Effect.provide(Browser.layerTest(""))))
+})
+
 describe("Locator.locator with a locator", () => {
   it.effect("prints the other locator as the chain that runs inside each match", () =>
     Effect.gen(function*() {

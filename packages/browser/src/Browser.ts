@@ -502,6 +502,68 @@ export interface LaunchOptions {
    */
   readonly userDataDir?: FilePath.Local | string | undefined
   /**
+   * The directory the temporary profile is made in, as an absolute path. The profile is still deleted after the
+   * browser exits. On WebKit, it holds the temporary profile of every process the launch starts.
+   *
+   * **Gotchas**
+   *
+   * A relative path fails with `InvalidInput` before the browser starts, and so does a launch that sets
+   * `userDataDir` too, since that profile is never temporary. Downloads go to their own directory, which the
+   * default context's `downloads` option sets.
+   *
+   * **Example** (Making the temporary profile on a larger disk)
+   *
+   * ```ts import.meta.vitest
+   * import { NodeServices } from "@effect/platform-node"
+   * import { Chromium } from "@usestrider/browser/chromium"
+   * import { Layer } from "effect"
+   *
+   * const ChromiumLive = Chromium.layer({
+   *   executablePath: "/usr/bin/chromium",
+   *   temporaryDirectory: "/mnt/scratch"
+   * }).pipe(Layer.provide(NodeServices.layer))
+   * ```
+   *
+   * @default the system's temporary directory
+   */
+  readonly temporaryDirectory?: FilePath.Local | string | undefined
+  /**
+   * The browser process's whole environment. It replaces the launching process's environment rather than adding
+   * to it, so to leave a variable out, pass the environment without it. A variable whose value is `undefined` is
+   * left out.
+   *
+   * **Details**
+   *
+   * WebKit's launch still sets what it needs over it: `WEBKIT_INSPECTOR_SERVER`, the address it connects on;
+   * `XDG_DATA_HOME`, `XDG_CACHE_HOME`, and `XDG_CONFIG_HOME`, inside the profile; and, with a proxy, `http_proxy`,
+   * `https_proxy`, `all_proxy`, `no_proxy`, and their upper-case names.
+   *
+   * **Gotchas**
+   *
+   * Off Windows, unless `coreDumps` is `true`, the browser starts through `/bin/sh`, which turns core dumps off, so
+   * it also gets the variables the shell sets for itself, such as `PWD` and `SHLVL`. Nothing else of the launching
+   * process's environment reaches it. With `coreDumps: true`, and on Windows, no shell variables are added: Chromium
+   * and Firefox get exactly this environment, and WebKit gets it with the variables listed above set over it.
+   *
+   * **Example** (Launching without a display, in another time zone)
+   *
+   * ```ts import.meta.vitest
+   * import { NodeServices } from "@effect/platform-node"
+   * import { Chromium } from "@usestrider/browser/chromium"
+   * import { Layer } from "effect"
+   *
+   * const { DISPLAY, ...env } = process.env
+   *
+   * const ChromiumLive = Chromium.layer({
+   *   executablePath: "/usr/bin/chromium",
+   *   env: { ...env, TZ: "Asia/Tokyo" }
+   * }).pipe(Layer.provide(NodeServices.layer))
+   * ```
+   *
+   * @default the launching process's environment
+   */
+  readonly env?: Readonly<Record<string, string | undefined>> | undefined
+  /**
    * Let the browser write a core dump when it crashes. A crashed page is reported once its process has exited, and
    * on a host that writes core dumps, a process doesn't exit until its core is written, which can take half a
    * minute or more. So the browser starts with the limit on core dumps at 0, through `sh`, which then becomes the

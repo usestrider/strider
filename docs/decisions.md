@@ -1283,6 +1283,8 @@ appears. Returned refs retain their normal stale-ref guarantees if a field is re
 Rejected: inventing an implicit textbox role, which would change ordinary role queries; naming the field
 "Password", which would replace or invent an accessible name; and including its value, even under local capture.
 
+<a id="launch-profile-replaces-ignored-defaults"></a>
+
 ## Configure a launch's default context at launch, borrowed and never owned
 
 A launch takes `defaultContext`, the options `newContext` takes, and applies them to the default context before the
@@ -1293,6 +1295,20 @@ which each backend sets at launch for the default context alone. Options on `def
 control lasts only for the caller's scope, so the startup page would lose them midway, and it comes too late for the
 options a launch must set. A separate `ignoreDefaultArgs` was rejected too: the launch profile already states every
 flag a launch adds, so `LaunchProfile.stock`, or a profile with some arguments filtered out, says the same.
+
+## A launch's environment replaces the launching process's
+
+`env` is the browser process's whole environment, as in Playwright and Puppeteer, not variables merged over the
+launching process's. A replacement says everything the browser sees in one value, so leaving a variable out,
+such as `DISPLAY`, is ordinary object code, `const { DISPLAY, ...env } = process.env`. Merging was rejected: it needs
+a second rule, such as `undefined` meaning remove, to take a variable away, and it leaves what the browser sees
+depending on the launching process as well as on the option. Stock WebKit's launch still sets the few variables it
+needs to run, which the option's documentation names. Off Windows, unless core dumps are on, the browser starts through
+`/bin/sh`,
+which turns them off, so it also gets the variables the shell sets for itself, such as `PWD` and `SHLVL`. Running the
+browser through `env -i` was rejected, since `env` reads an executable whose path holds `=`, as Nix store paths can, as
+a variable; so was starting without the shell when `env` is given, which would report a crash late, after its core is
+written, in exactly those launches.
 
 ## Retain Chromium's startup window by default
 
@@ -1994,6 +2010,18 @@ commits. One mechanism then serves all three browsers, and screenshots show the 
 only a page showing its actions waits before input. Compositing overlays into video frames in `VideoWriter` was
 rejected: Firefox writes its own video file, which no frame passes through, and screenshots would lack them.
 Playwright's deprecated `fontSize` option is not built; `style.title` sets the title's font like any other CSS.
+
+## A streamed body is delivered on arrival, scoped to its subscription
+
+`NetworkResponse.next` and `stream` with `body: "stream"` deliver a response when its headers arrive, with its body as
+a `Stream` of byte chunks that reads what the subscription's body collection keeps, while its scope is open. Like a
+decoded body, it is collected only for a subscription that asks ([Pay for what you use](#pay-for-what-you-use)), and
+it fails with `BodyUnavailable` rather than hanging, so a body the browser dropped reads as an error. Unlike one, no
+deadline bounds it, since a body that never ends is what it is for. On Chromium, chunks come from a buffer in the
+renderer that keeping bodies past a navigation turns off, so a streamed collection doesn't keep them past one, and a
+page where another collection does reads its streamed bodies whole at their end. Rejected: a late
+`NetworkResponse.body(target, response)` read of any delivered response, which would need every body kept without a
+subscription asking for it.
 
 ## A context's base URL resolves what its pages are given, in one place
 
