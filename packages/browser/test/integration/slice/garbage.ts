@@ -52,6 +52,22 @@ export const garbage = <R>(
     }))
 
   if (name === "Firefox") {
+    it.effect("collectGarbage reports a live frame's throwing TestUtils as BackendFailure", () =>
+      Effect.gen(function*() {
+        const { origin, crossSite } = yield* site
+        const page = yield* newPage
+        const child = fixtureUrl(
+          crossSite,
+          "<script>globalThis.TestUtils = { gc() { throw new Error('collection failed in child') } }</script>"
+        )
+        yield* page.goto(fixtureUrl(origin, `<iframe src="${child}"></iframe>`), { waitUntil: "load" })
+        const error = yield* Effect.flip(page.collectGarbage)
+        assert(error._tag === "PageError" && error.reason._tag === "BackendFailure")
+        assert.strictEqual(error.reason.kind, "Rejected")
+        assert.strictEqual(error.reason.method, "TestUtils.gc")
+        assert.include(error.reason.hint, "collection failed in child")
+      }))
+
     it.effect("collectGarbage is refused where a live cross-origin frame has no TestUtils", () =>
       Effect.gen(function*() {
         const { origin, crossSite } = yield* site
