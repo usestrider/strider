@@ -2036,3 +2036,14 @@ do, so they aren't two spellings of one thing; where both name the same key, bar
 the usual default, so `Numpad1` types `1`. A backend that can't send a key refuses it as `Unsupported` through its
 capability table. A `{ location }` option on a key value (`press("Control", { location: "right" })`) was rejected:
 it can't name a letter key by place regardless of layout, and code that drives keys by `code` would need translating.
+
+## Firefox launches expose `TestUtils` so pages can collect garbage
+
+`Page.collectGarbage` runs on all three browsers. Chromium and stock WebKit have a protocol command for it; WebDriver
+BiDi has none, and Firefox's one way for a page to ask for a full collection is `TestUtils.gc()`, a global it gives its
+windows only with the pref `dom.testing.testutils.enabled`. Every Firefox Strider launches sets the pref, whatever the
+launch profile, as it sets the loopback proxy pref, so the page's own scripts can see `TestUtils` there. A Firefox
+Strider attaches to without the pref refuses the call as `Unsupported`, never as a call that does nothing. Leaving
+Firefox without garbage collection was rejected: a test that checks what a page leaves reachable would then run on two
+browsers of three. Setting the pref only in the `automation` profile was rejected too: a `stock` launch would lose
+the operation for a global it doesn't otherwise notice.

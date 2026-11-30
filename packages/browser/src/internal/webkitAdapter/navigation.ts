@@ -11,6 +11,7 @@ import * as Effect from "effect/Effect"
 import * as Option from "effect/Option"
 import * as Protocol from "../../protocol/Protocol.ts"
 import * as L1Target from "../../Target.ts"
+import * as Heap from "../../webkit-stock-protocol/Heap.ts"
 import * as Page from "../../webkit-stock-protocol/Page.ts"
 import * as Runtime from "../../webkit-stock-protocol/Runtime.ts"
 import type * as Adapter from "../adapter.ts"
@@ -94,6 +95,12 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     })
 
 // ── Operations ────────────────────────────────────────────────────────────────────────────────────────────
+
+/** Collects garbage in the page's web process, which holds every frame of the page. */
+export const collectGarbage = Effect.fnUntraced(function*(state: State, id: L1Target.NavigableId) {
+  const target = yield* targetOf(yield* pageOf(state, id))
+  yield* Kit.protocol(Heap.gc().pipe(Protocol.on(target.session)))
+})
 
 export const reload = Effect.fnUntraced(function*(
   state: State,
