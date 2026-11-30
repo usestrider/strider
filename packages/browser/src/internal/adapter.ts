@@ -679,6 +679,15 @@ export type Declaration =
     readonly streamed?: true | undefined
   }
 
+/**
+ * A navigation's referrer and the policy applied to it. A referrer while the navigable's extra headers set
+ * `Referer` fails with `InvalidInput`, before anything is sent.
+ */
+export interface NavigateOptions {
+  readonly referrer: Option.Option<string>
+  readonly referrerPolicy: Option.Option<Page.ReferrerPolicy>
+}
+
 /** A decision for an obligation. */
 export type Decision =
   | {
@@ -823,6 +832,12 @@ export interface PdfOptions {
   readonly footer: Option.Option<string>
   /** The page's CSS `@page` size over `paperWidth` and `paperHeight` (`pdf.preferCssPageSize`). */
   readonly preferCssPageSize: boolean
+  /** A tagged, accessible PDF (`pdf.tagged`). */
+  readonly tagged: boolean
+  /** An outline of the document's headings (`pdf.outline`). */
+  readonly outline: boolean
+  /** Printed once `document.fonts.ready` has settled. */
+  readonly waitForFonts: boolean
 }
 
 /** A cookie, as every backend can read and write it. */
@@ -932,6 +947,7 @@ export type TargetDescription = Target.Description
 /** Why an adapter operation failed, beyond the protocol's own errors. */
 export type AdapterErrorReason =
   | Reason.BackendFailure
+  | Reason.InvalidInput
   | Page.CaptureInvalidated
   | {
     readonly _tag: "ViewportMismatch"
@@ -956,6 +972,7 @@ export class AdapterError extends Data.TaggedError("AdapterError")<{
     const reason = this.reason
     switch (reason._tag) {
       case "BackendFailure":
+      case "InvalidInput":
         return reason.message
       case "CaptureInvalidated":
         return reason.message
@@ -1097,13 +1114,15 @@ export interface AdapterConnection {
   /** Reads the viewport declaration in force, without measuring the browser window. */
   readonly viewportSize: (page: Target.NavigableId) => Effect.Effect<Option.Option<Page.ViewportSize>, AdapterError>
   readonly activatePage: (page: Target.NavigableId) => Effect.Effect<void, AdapterError>
+  /** Runs a full garbage collection of every heap that holds a frame of the page, returning once it has. */
+  readonly collectGarbage: (page: Target.NavigableId) => Effect.Effect<void, AdapterError>
 
   // Navigation
   /** Starts a navigation and returns its id, minted before the command is sent. */
   readonly navigate: (
     navigable: Target.NavigableId,
     url: string,
-    options: { readonly referrer: Option.Option<string> }
+    options: NavigateOptions
   ) => Effect.Effect<PageNavigation.Id, AdapterError>
   readonly reload: (
     page: Target.NavigableId,
@@ -1185,6 +1204,14 @@ export interface AdapterConnection {
     options: ScreenshotOptions
   ) => Effect.Effect<Uint8Array, AdapterError>
   readonly pdf: (page: Target.NavigableId, options: PdfOptions) => Effect.Effect<Uint8Array, AdapterError>
+  /**
+   * A page printed as PDF, its bytes read in chunks as the stream is pulled; what the browser holds of it is
+   * released when the scope closes.
+   */
+  readonly pdfStream: (
+    page: Target.NavigableId,
+    options: PdfOptions
+  ) => Effect.Effect<Stream.Stream<Uint8Array, AdapterError>, AdapterError, Scope.Scope>
 
   // Capabilities: what only some backends have; the others fail with `Unsupported`
   /**

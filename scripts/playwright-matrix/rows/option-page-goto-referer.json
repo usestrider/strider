@@ -4,9 +4,17 @@
     "method:Page.goto"
   ],
   "option": "referer",
-  "status": "missing",
-  "api": [],
-  "notes": "No public per-navigation referer option.",
-  "capabilities": [],
+  "status": "has",
+  "api": [
+    {
+      "module": "Page",
+      "symbol": "GotoOptions",
+      "url": "/docs/api/browser/Page#GotoOptions"
+    }
+  ],
+  "notes": "referer, with referrerPolicy beside it; a referer while the page's extra headers set Referer fails with InvalidInput. Unsupported over WebDriver BiDi and on stock WebKit.",
+  "capabilities": [
+    "navigation.referrer"
+  ],
   "requirements": []
 }

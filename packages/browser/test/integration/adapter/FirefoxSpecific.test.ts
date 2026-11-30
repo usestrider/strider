@@ -40,7 +40,10 @@ describe("Firefox adapter, BiDi only", () => {
             const adapter = yield* BidiAdapter.connect(transport, { sink: facts.sink, ownership: "launched" })
             assertPinned("Firefox", adapter.info.version, firefox.version)
             const page = yield* adapter.createPage(adapter.defaultContext)
-            const navigation = yield* adapter.navigate(page, `${served.origin}/hello`, { referrer: Option.none() })
+            const navigation = yield* adapter.navigate(page, `${served.origin}/hello`, {
+              referrer: Option.none(),
+              referrerPolicy: Option.none()
+            })
             const ended = yield* facts.when("NavigationEnded", (fact) => fact.navigation === navigation)
             assert(ended.outcome._tag === "Committed")
             const document = ended.outcome.document

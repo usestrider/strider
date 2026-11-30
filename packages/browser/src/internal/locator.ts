@@ -180,7 +180,8 @@ const LocatorTypeId = "~@usestrider/browser/Locator"
  * An HTML drag the page dispatches, run in the isolated world with the element and the
  * target: untrusted events sharing one `DataTransfer`, in the order HTML's drag-and-drop model fires them, with a
  * drop only where the `dragover` was canceled. Its points are the positions given, from each padding box, or the
- * centres; the target's events go to the element at its point when that is in the target. Returns what came of it.
+ * centres; the target's events go to the element at its point when that is in the target. Returns what came of it:
+ * `"unsupported"`, before anything is dispatched, when the document has no native `DataTransfer` or `DragEvent`.
  */
 const syntheticDrag = (
   source: Element,
@@ -188,7 +189,8 @@ const syntheticDrag = (
   from: { readonly x: number; readonly y: number } | null,
   to: { readonly x: number; readonly y: number } | null,
   keys: { readonly altKey: boolean; readonly ctrlKey: boolean; readonly metaKey: boolean; readonly shiftKey: boolean }
-): "dropped" | "refused" | "canceled" => {
+): "dropped" | "refused" | "canceled" | "unsupported" => {
+  if (typeof DataTransfer !== "function" || typeof DragEvent !== "function") return "unsupported"
   const pointIn = (element: Element, position: { readonly x: number; readonly y: number } | null) => {
     const box = element.getBoundingClientRect()
     return position === null
@@ -224,6 +226,11 @@ const syntheticDrag = (
   fire(source, "dragend", end)
   return accepted ? "dropped" : "refused"
 }
+
+const syntheticDragOutcome = Evaluation.fromRemoteLiteral(
+  ["dropped", "refused", "canceled", "unsupported"],
+  "Locator.dragTo"
+)
 
 /** How a snapshot of this owner's page makes the locator for a ref. */
 export const locatorOn = (owner: Owner): Locate => (steps, label) => new LocatorImpl(owner, steps, label)
@@ -306,11 +313,23 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       attribute: testIdAttribute(this.owner)
     }])
   }
-  locator(selector: string | Locator.XPath) {
-    return this.with([...this.steps, selectorStep(selector)])
+  locator(selector: string | Locator.XPath | Locator.ReadonlyLocator) {
+    return Locator.isLocator(selector)
+      ? this.with([...this.steps, {
+        _tag: "Chain",
+        steps: relativeTo(this.steps, this.samePageLocator(selector, "locator"), "Locator.locator")
+      }])
+      : this.with([...this.steps, selectorStep(selector)])
+  }
+  get page() {
+    return this.owner.handle()
   }
 
   // Chainers
+  within(other: Locator.ReadonlyLocator) {
+    const outer = this.samePageLocator(other, "within")
+    return this.with([...outer.steps, { _tag: "Chain", steps: relativeTo(outer.steps, this, "Locator.within") }])
+  }
   frame(iframe: Locator.ReadonlyLocator): Locator.FrameLocator {
     const other = this.samePageLocator(iframe, "frame")
     const mine = Runtime.split(this.steps)
@@ -503,6 +522,50 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
     return Effect.map(this.count, (count) => Array.from({ length: count }, (_, index) => this.nth(index)))
   }
 
+  get normalize() {
+    const operation = "Locator.normalize"
+    return Effect.gen({ self: this }, function*() {
+      yield* Access.check(this.owner.grant)
+      const record = yield* Operation.record
+      const { id } = record
+      const { runtime, page } = this.owner
+      const failed = (failure: Runtime.SendFailure) =>
+        failure._tag === "Deadline"
+          ? record.timeout(Option.fromUndefinedOr(failure.hint))
+          : this.sendFailure(operation, failure, record)
+      const request = (steps: ReadonlyArray<Engine.Step>): Engine.Request => ({
+        op: "normalize",
+        steps,
+        testIdAttribute: testIdAttribute(this.owner)
+      })
+      const named = (response: Engine.Response) =>
+        response._tag === "Normalized"
+          ? Effect.succeed<ReadonlyArray<Engine.Step>>(response.steps)
+          : response._tag === "NoMatch"
+          ? Effect.fail(this.error(
+            operation,
+            new Locator.NoMatch({ hint: "normalize never waits; Expect waits for what it expects" }),
+            id
+          ))
+          : this.unmatched(operation, response, id)
+      const answer = yield* Runtime.sendRouted(runtime, page, request(this.steps), id, record.budget.at).pipe(
+        Effect.mapError(failed)
+      )
+      let steps = yield* named(answer.response)
+      // Each iframe on the way, named in the document it is in, innermost first: each document is asked in its own
+      // realm, so a cross-origin frame's iframe is named by its parent
+      for (const hop of [...answer.routed.hops].reverse()) {
+        const response = yield* Runtime.sendToDocument(runtime, page, hop.document, request(hop.steps), id).pipe(
+          Effect.mapError(failed)
+        )
+        const iframe = yield* named(Option.getOrElse(response, (): Engine.Response => ({ _tag: "NoMatch" })))
+        steps = [...iframe, { _tag: "Frame" }, ...steps]
+      }
+      return new LocatorImpl(this.owner, steps)
+    }).pipe(Operation.named(operation, {
+      attributes: { "browser.page.id": this.owner.page.id, "browser.locator": this.description }
+    }))
+  }
   get readText() {
     return this.readOne("Locator.readText", { _tag: "Text" }, (value) => value as string)
   }
@@ -1206,6 +1269,97 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
     )
   }
 
+  drop(payload: Locator.DropPayload, options?: Locator.DropOptions) {
+    const operation = "Locator.drop"
+    const files = payload.files === undefined
+      ? []
+      : Array.isArray(payload.files)
+      ? payload.files as ReadonlyArray<FileInput.FileInput>
+      : [payload.files as FileInput.FileInput]
+    const data = Object.entries(payload.data ?? {})
+    const owner = this.owner
+    return this.act(
+      operation,
+      options,
+      { ...pointerChecks, rendered: false, stable: false, receivesPointer: false },
+      { _tag: "Point", position: options?.position ?? null, guard: false },
+      (_ready, _io, record) =>
+        Effect.gen({ self: this }, function*() {
+          const id = record.id
+          const invalid = (expected: string, hint: string) =>
+            Effect.fail(this.error(operation, new Reason.InvalidInput({ input: "payload", expected, hint }), id))
+          if (files.length === 0 && data.length === 0) {
+            return yield* invalid("files or data to drop", "The payload has neither")
+          }
+          const sources = files.map(FileInputImpl.source)
+          if (sources.some((from) => from._tag === "Remote")) {
+            return yield* invalid(
+              "FileInput.bytes or FileInput.local files",
+              "A dropped file is read on this machine and built in the page, so a path on the browser's machine can't be dropped"
+            )
+          }
+          const made = yield* Effect.forEach(
+            sources,
+            (from) => FileInputImpl.transferred(owner.runtime, from as Exclude<typeof from, { _tag: "Remote" }>)
+          ).pipe(Effect.mapError((reason) => this.error(operation, reason, id)))
+          const budget = record.budget
+          const found = yield* Runtime.element(owner.runtime, owner.page, this.steps, id, budget.at).pipe(
+            Effect.mapError((failure) => this.sendFailure(operation, failure, record))
+          )
+          // The element went between the checks and now: check again
+          if (found._tag !== "Found") return { retry: { _tag: "NoMatch" } } as const
+          const outcome = yield* FileInputImpl.drop(owner.runtime, found.node, made, {
+            data,
+            position: options?.position === undefined ? null : { x: options.position.x, y: options.position.y },
+            dispatch: record,
+            page: Option.some(owner.page),
+            at: budget.at,
+            id
+          }).pipe(Effect.mapError((failure) =>
+            failure._tag === "Gone"
+              ? failure.error
+              : failure._tag === "Deadline"
+              ? record.timeout(
+                record.dispatch._tag === "MayHaveBeenSent"
+                  ? Option.some("The page didn't answer before the deadline; the drop's events may have been sent")
+                  : Option.none()
+              )
+              : this.error(operation, failure.reason, id, record.dispatch)
+          ))
+          if (outcome === "unsupported") {
+            record.markNotSent()
+            return yield* Effect.fail(this.unsupportedDrag(operation, id))
+          }
+          yield* Effect.annotateCurrentSpan("browser.drop.outcome", outcome)
+          if (outcome === "refused") {
+            return yield* Effect.fail(this.error(
+              operation,
+              new Locator.DropRefused({
+                hint: "No dragover handler called preventDefault, so the element got dragleave and no drop"
+              }),
+              id
+            ))
+          }
+          return "done" as const
+        })
+    ).pipe(
+      Effect.annotateSpans({ "browser.drop.files": files.length, "browser.drop.data": data.length })
+    )
+  }
+
+  /** A drag or drop the document can't make: it has no native `DataTransfer` or `DragEvent` constructor. */
+  private unsupportedDrag(operation: string, id: Diagnostics.OperationId) {
+    return this.error(
+      operation,
+      new Reason.Unsupported({
+        capability: "dom.eventConstructor",
+        backend: this.owner.runtime.backend,
+        hint: "The target document does not provide the native DataTransfer and DragEvent constructors"
+      }),
+      id
+    )
+  }
+
   /**
    * An HTML drag the page dispatches: the element and the target resolved now, in one
    * document, and the drag's events sent there from the isolated world, sharing one `DataTransfer`.
@@ -1277,7 +1431,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           at: budget.at,
           id
         })
-        return yield* Evaluation.fromRemote(result)
+        return yield* syntheticDragOutcome(result)
       }).pipe(Effect.mapError((failure) =>
         failure._tag === "Gone"
           ? failure.error
@@ -1287,8 +1441,12 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
               ? Option.some("The page didn't answer before the deadline; the drag's events may have been sent")
               : Option.none()
           )
-          : this.error(operation, failure.reason, id)
+          : this.error(operation, failure.reason, id, record.dispatch)
       ))
+      if (outcome === "unsupported") {
+        record.markNotSent()
+        return yield* Effect.fail(this.unsupportedDrag(operation, id))
+      }
       yield* Effect.annotateCurrentSpan("browser.drag.outcome", String(outcome))
       return "done" as const
     })
@@ -2302,6 +2460,23 @@ const testIdAttribute = (owner: Owner): string => owner.page.contextEntry.state.
 export const pageQueries = (owner: Owner): Locator.Queries<Locator.Locator> =>
   queries([], (steps) => new LocatorImpl(owner, steps), () => testIdAttribute(owner))
 
+/**
+ * The steps of `other` from the document `steps` end in: without the frames it shares with them, and as they are
+ * when it was built from the page. One in another frame, or a snapshot's ref, which names one element wherever it
+ * is, is a mistake in the code, a defect.
+ */
+const relativeTo = (steps: ReadonlyArray<Engine.Step>, other: LocatorImpl, member: string) => {
+  const prefix = steps.slice(0, steps.findLastIndex((step) => step._tag === "Frame" || step._tag === "AnyFrame") + 1)
+  const rest = startsWith(other.steps, prefix) ? other.steps.slice(prefix.length) : other.steps
+  if (rest.some((step) => step._tag === "Frame" || step._tag === "AnyFrame")) {
+    throw new Error(`${member}: the other locator is in another frame`)
+  }
+  if (rest.some((step) => step._tag === "Ref")) {
+    throw new Error(`${member}: the other locator is a snapshot's ref, which can't be found inside another locator`)
+  }
+  return rest
+}
+
 /** Whether `steps` begins with `prefix`. */
 const startsWith = (steps: ReadonlyArray<Engine.Step>, prefix: ReadonlyArray<Engine.Step>) =>
   prefix.length <= steps.length && JSON.stringify(steps.slice(0, prefix.length)) === JSON.stringify(prefix)
@@ -2317,6 +2492,15 @@ export const frameLocator = (owner: Owner, steps: ReadonlyArray<Engine.Step>): L
   const root = () => queries(inside, make, () => testIdAttribute(owner)).locator(":root") as LocatorImpl
   return {
     ...queries(inside, make, () => testIdAttribute(owner)),
+    locator: (selector: string | Locator.XPath | Locator.ReadonlyLocator) => {
+      if (!Locator.isLocator(selector)) {
+        return make([...inside, selectorStep(selector)])
+      }
+      if (!(selector instanceof LocatorImpl) || selector.owner.page.id !== owner.page.id) {
+        throw new Error("FrameLocator.locator: the other locator belongs to another page")
+      }
+      return make([...inside, ...relativeTo(inside, selector, "FrameLocator.locator")])
+    },
     owner: make(steps),
     frame: (iframe) => {
       if (!(iframe instanceof LocatorImpl) || iframe.owner.page.id !== owner.page.id) {
@@ -2361,6 +2545,13 @@ export const anyFrameLocator = (owner: Owner, within: ReadonlyArray<Engine.Step>
   const make = (each: ReadonlyArray<Engine.Step>) => new LocatorImpl(owner, each)
   return {
     ...queries(inside, make, () => testIdAttribute(owner)),
+    locator: (selector: string | Locator.XPath | Locator.ReadonlyLocator) => {
+      if (!Locator.isLocator(selector)) return make([...inside, selectorStep(selector)])
+      if (!(selector instanceof LocatorImpl) || selector.owner.page.id !== owner.page.id) {
+        throw new Error("AnyFrameLocator.locator: the other locator belongs to another page")
+      }
+      return make([...inside, ...relativeTo(inside, selector, "AnyFrameLocator.locator")])
+    },
     frame: (iframe) => {
       if (!(iframe instanceof LocatorImpl) || iframe.owner.page.id !== owner.page.id) {
         throw new Error("AnyFrameLocator.frame: the iframe's locator belongs to another page")

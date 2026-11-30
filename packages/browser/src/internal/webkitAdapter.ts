@@ -191,6 +191,7 @@ export const connect: (
       activatePage: refuse("emulation.focus", "stock WebKit's inspector has no Emulation domain"),
       navigate: (id, url, options) => Navigation.navigateByScript(state, id, url, options),
       reload: (id, options) => Navigation.reload(state, id, options),
+      collectGarbage: (id) => Navigation.collectGarbage(state, id),
       traverse: refuse(
         "navigation.traverse",
         "stock WebKit's inspector reports a traversal under the old document's URL, with no realm (QUIRKS.md, Q215)"
@@ -205,6 +206,7 @@ export const connect: (
       declare: (scope, declaration) => Declare.declare(state, scope, declaration),
       screenshot: (page, options) => Capture.screenshot(state, page, options),
       pdf: refuse("pdf", "WebKit has no print-to-PDF"),
+      pdfStream: refuse("pdf", "WebKit has no print-to-PDF"),
       accessibilityTree: refuse("capability.axTree", "WebKit reads accessibility one node at a time"),
       screencast: refuse("capability.screencast", "stock WebKit's inspector has no Screencast domain"),
       video: (id, output) => Capture.video(state, id, options.video, writer, output),

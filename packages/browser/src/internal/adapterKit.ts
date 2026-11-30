@@ -598,6 +598,41 @@ const methods = new Set(NetworkRequest.Method.literals as ReadonlyArray<string>)
 export const methodOf = (method: string): NetworkRequest.NetworkRequest["method"] =>
   (methods.has(method) ? method : "GET") as NetworkRequest.NetworkRequest["method"]
 
+/** A stack frame as every wire sends one; only Firefox's has no script id. */
+export interface WireFrame {
+  readonly functionName: string
+  readonly url: string
+  readonly scriptId?: string | undefined
+  readonly lineNumber: number
+  readonly columnNumber: number
+}
+
+/**
+ * A wire's stack frames, innermost first, with 1-based lines and columns: CDP's and BiDi's are 0-based (`base` 0),
+ * WebKit's 1-based. A script with no URL, or one named by a string that isn't a URL, has none.
+ */
+export const stackFrames = (
+  frames: ReadonlyArray<WireFrame> | undefined,
+  base: 0 | 1
+): Array<ConsoleMessage.StackFrame> =>
+  (frames ?? []).map((frame) => ({
+    functionName: frame.functionName,
+    url: Urls.reportedOption(frame.url),
+    line: frame.lineNumber + 1 - base,
+    column: frame.columnNumber + 1 - base,
+    scriptId: frame.scriptId === undefined || frame.scriptId === "" ? Option.none() : Option.some(frame.scriptId)
+  }))
+
+/** Where a stack's top frame is, if it has one and its script has a URL. */
+export const topLocation = (
+  frames: ReadonlyArray<ConsoleMessage.StackFrame>
+): Option.Option<ConsoleMessage.SourceLocation> => {
+  const top = frames[0]
+  return top === undefined
+    ? Option.none()
+    : Option.map(top.url, (url) => ({ url, line: top.line, column: top.column, scriptId: top.scriptId }))
+}
+
 /** A console message's level from the console method or type the page used (`warn`, or CDP's `warning`). */
 export const consoleLevel = (type: string): ConsoleMessage.Level =>
   type === "error" || type === "assert"
@@ -729,3 +764,10 @@ export const argument = <A>(
       }
     }
   })
+
+/**
+ * What a page evaluates to wait, before a print, until its fonts have settled: `document.fonts.ready`, which resolves
+ * once loading has finished, a font that failed included. A document without `document.fonts` doesn't wait.
+ */
+export const fontsSettled =
+  "typeof document.fonts === \"object\" && document.fonts !== null ? document.fonts.ready.then(() => {}) : undefined"

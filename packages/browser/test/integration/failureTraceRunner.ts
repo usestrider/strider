@@ -8,6 +8,7 @@ import type { Entry, Origin } from "./failureTrace.ts"
 import { connection } from "./failureTrace.ts"
 import { install, TraceBuffer } from "./failureTrace.ts"
 import * as FirefoxCrashReports from "./firefoxCrashReports.ts"
+import * as PageCallProbe from "./pageCallProbe.ts"
 import { summarize } from "./pointerRecipients.ts"
 import { installTransfer, TransferScope } from "./traceTransfer.ts"
 
@@ -76,6 +77,46 @@ const exhausted = () => {
   }
   console.error("Passing diagnostic retention budget exhausted for this file")
 }
+/**
+ * One compact record per WebDriver BiDi `browsingContext.create`, kept for passing scopes too, whose raw traffic is
+ * dropped: whether it built a window, reused an idle one (a foreground tab beside its blank tab) or made a blank tab,
+ * and whether it succeeded, so a retained run gives Firefox's reuse counts.
+ */
+const pageCreations = (entries: ReadonlyArray<Entry>): Array<Entry> => {
+  const parse = (entry: Entry): any => {
+    try {
+      return JSON.parse(String(entry.payload))
+    } catch {
+      return undefined
+    }
+  }
+  const replies = new Map<string, { readonly ok: boolean; readonly at: string }>()
+  for (const entry of entries) {
+    if (entry.kind !== "receive") continue
+    const message = parse(entry)
+    if (typeof message?.id !== "number" || (message.type !== "success" && message.type !== "error")) continue
+    replies.set(`${entry.connection}:${message.id}`, { ok: message.type === "success", at: entry.timestamp })
+  }
+  return entries.flatMap((entry) => {
+    if (entry.kind !== "send") return []
+    const message = parse(entry)
+    if (message?.method !== "browsingContext.create") return []
+    const params = message.params ?? {}
+    const mode = params.type === "window" ? "built" : params.background === true ? "blank" : "reused"
+    const reply = replies.get(`${entry.connection}:${message.id}`)
+    return [{
+      ...entry,
+      kind: "firefox-page-create",
+      payload: JSON.stringify({
+        id: message.id,
+        mode,
+        outcome: reply === undefined ? "unanswered" : reply.ok ? "created" : "failed",
+        ms: reply === undefined ? null : Date.parse(reply.at) - Date.parse(entry.timestamp)
+      })
+    }]
+  })
+}
+
 const save = (file: string, trace: TraceBuffer, scope: string, passing = false): string | undefined => {
   const entries = trace.entries()
   const presses = summarize(entries)
@@ -88,9 +129,19 @@ const save = (file: string, trace: TraceBuffer, scope: string, passing = false):
       payload: JSON.stringify(presses)
     })
   }
+  // Each creation's record follows its command, in the order written
+  if (passing) {
+    const records = new Map(pageCreations(entries).map((record) => [record.sequence, record]))
+    for (let at = entries.length - 1; at >= 0; at--) {
+      const record = entries[at]!.kind === "send" ? records.get(entries[at]!.sequence) : undefined
+      if (record !== undefined) entries.splice(at + 1, 0, record)
+    }
+  }
   if (passing && file !== sharedFile) {
     const needed = new Set(
-      entries.filter((entry) => /^(engine-round-|host-|pointer-|viewport-)/.test(entry.kind)).flatMap(ownershipKeys)
+      entries.filter((entry) =>
+        /^(engine-round-|content-window-|page-call-probe|host-|pointer-|viewport-)/.test(entry.kind)
+      ).flatMap(ownershipKeys)
     )
     const local = new Set(entries.filter((entry) => entry.kind === "connection").map(connectionKey))
     const replay = shared.entries().filter((entry) =>
@@ -103,7 +154,14 @@ const save = (file: string, trace: TraceBuffer, scope: string, passing = false):
     entries.unshift(...replay)
   }
   const diagnostics = passing
-    ? entries.filter((entry) => /^(engine-round-|host-|pointer-|viewport-|overflow$|attribution$)/.test(entry.kind))
+    ? [
+      ...entries.filter((entry) =>
+        /^(engine-round-|content-window-|page-call-probe|host-|pointer-|viewport-|overflow$|attribution$)/.test(
+          entry.kind
+        )
+      ),
+      ...entries.filter((entry) => entry.kind === "firefox-page-create")
+    ].sort((a, b) => a.sequence - b.sequence)
     : entries
   // Connection creation alone is not evidence and must not consume the passing budget.
   if (passing && diagnostics.length === 0) return undefined
@@ -288,7 +346,7 @@ export default class FailureTraceRunner extends TestRunner {
       active.delete(task.id)
     }
   }
-  override onAfterRunTask(task: RunnerTask) {
+  override async onAfterRunTask(task: RunnerTask) {
     super.onAfterRunTask(task)
     const running = active.get(task.id)
     if (running === undefined) return
@@ -310,6 +368,18 @@ export default class FailureTraceRunner extends TestRunner {
       }
     } catch (error) {
       console.error("Couldn't keep Firefox's crash reports", error)
+    }
+    // On hosted macOS, the runner's processes and load as the case failed. A capture that fails is logged and changes
+    // neither the case's result nor its trace.
+    if (failed) {
+      try {
+        const capture = await PageCallProbe.failed(task.name)
+        if (capture !== undefined) {
+          running.trace.record("page-call-probe", "page-call-probe", JSON.stringify(PageCallProbe.summary(capture)))
+        }
+      } catch (error) {
+        console.error("Couldn't capture the runner's processes", error)
+      }
     }
     const file = failed || retainPasses || diagnosticTest(task)
       ? save(filename(task, "test"), running.trace, task.name, !failed && !diagnosticTest(task))

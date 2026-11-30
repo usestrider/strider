@@ -132,6 +132,8 @@ export const capabilities = (
       entry("console", "supported"),
       entry("console.arguments", "supported"),
       entry("console.source", "supported"),
+      entry("console.scriptIds", "supported"),
+      entry("console.frame", "supported"),
       entry("console.method", "partial", [
         "`console.timeLog` reads as `log`, since Chromium sends it as a plain message",
         "`console.countReset`, `timeLog`, and `timeEnd` of a counter or timer that doesn't exist read as `warn`, since " +
@@ -142,6 +144,8 @@ export const capabilities = (
       entry("prompts.kind", "supported"),
       entry("navigation.sameDocument", "supported"),
       entry("frames.readiness", "supported"),
+      entry("navigation.referrer", "supported"),
+      entry("navigation.referrerPolicy", "supported"),
       entry("navigation.traverse", "supported"),
       entry("frames.contentFrame", "supported"),
       entry("screenshot.format", "supported"),
@@ -199,6 +203,7 @@ export const capabilities = (
       entry("workers.service", "supported"),
       entry("workers.evaluate", "supported"),
       entry("exceptions.kind", "supported"),
+      entry("exceptions.location", "supported"),
       entry("network.servedBy", "supported", [
         "a script or stylesheet reused from the memory cache within one document produces no request"
       ]),
@@ -232,6 +237,8 @@ export const capabilities = (
       entry("screenshot.omitBackground", "supported"),
       entry("pdf.headerFooter", "supported"),
       entry("pdf.preferCssPageSize", "supported"),
+      entry("pdf.tagged", "supported"),
+      entry("pdf.outline", "supported"),
       entry("cookies.partitioned", "supported"),
       entry("snapshot.clickListeners", "unsupported", [
         "Strider doesn't read them yet: it would take a command per element"
@@ -421,6 +428,7 @@ export const connect: (
       viewportSize: (id) =>
         Effect.map(State.pageOf(state, id), (page) => Declarations.viewportSize(state.registry, State.placement(page))),
       activatePage: (id) => Contexts.activatePage(state, id),
+      collectGarbage: (id) => Contexts.collectGarbage(state, id),
       navigate: (id, url, options) => Navigation.navigate(state, id, url, options),
       reload: (id, options) => Navigation.reload(state, id, options),
       traverse: (id, delta) => Navigation.traverse(state, id, delta),
@@ -441,6 +449,7 @@ export const connect: (
       captureGuard: { run: (page, effect) => Capture.guard(state, page, effect) },
       screenshot: (page, options) => Capture.screenshot(state, page, options),
       pdf: (page, options) => Capture.pdf(state, page, options),
+      pdfStream: (page, options) => Capture.pdfStream(state, page, options),
       accessibilityTree: (page) => Capture.accessibilityTree(state, page),
       screencast: (page) => Capture.screencast(state, page),
       video: (page, options) => Capture.video(state, page, options, writer),

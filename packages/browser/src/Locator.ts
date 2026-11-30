@@ -33,6 +33,7 @@ import * as Steps from "./internal/steps.ts"
 import type * as JSHandle from "./JSHandle.ts"
 import type * as Keyboard from "./Keyboard.ts"
 import type * as Mouse from "./Mouse.ts"
+import type * as Page from "./Page.ts"
 import * as Reason from "./Reason.ts"
 import type * as ScriptTag from "./ScriptTag.ts"
 import type * as Snapshot from "./Snapshot.ts"
@@ -519,7 +520,107 @@ export interface FilterOptions {
 export interface ReadonlyLocator
   extends Queries<ReadonlyLocator>, Pipeable.Pipeable, Equal.Equal, Inspectable.Inspectable
 {
-  readonly [TypeId]: typeof TypeId
+  locator(selector: string | XPath): ReadonlyLocator
+  /**
+   * The elements `other` finds inside each of this locator's matches, each once, in document order. `other`'s
+   * `nth`, `first` and `last` count within each match.
+   *
+   * **Details**
+   *
+   * `other` may be built from the page or from the same frame as this locator: the frames it shares with this
+   * locator are left out, so its query runs from each match.
+   *
+   * **Gotchas**
+   *
+   * A locator from another page or frame, or a snapshot's ref, is a mistake in the program, so it throws at once
+   * instead of failing as an effect.
+   *
+   * **Example** (Reading the price in each product card)
+   *
+   * ```ts import.meta.vitest
+   * import { Page } from "@usestrider/browser"
+   * import { Effect } from "effect"
+   *
+   * const pricedCards = Effect.fn("pricedCards")(function*(page: Page.ReadonlyPage) {
+   *   const price = page.getByTestId("price")
+   *   return yield* page.getByRole("article").locator(price).count
+   * })
+   * ```
+   */
+  locator(other: ReadonlyLocator): ReadonlyLocator
+  /**
+   * This locator's query, run inside each of `other`'s matches: `other.locator(this)`. Its `nth`, `first` and
+   * `last` count within each of `other`'s matches.
+   *
+   * **Gotchas**
+   *
+   * A locator from another page or frame is a mistake in the program, so it throws at once instead of failing as an
+   * effect.
+   *
+   * **Example** (Reading the second cell of every row)
+   *
+   * ```ts import.meta.vitest
+   * import { Page } from "@usestrider/browser"
+   * import { Effect } from "effect"
+   *
+   * const firstTotal = Effect.fn("firstTotal")(function*(page: Page.ReadonlyPage) {
+   *   const rows = page.getByRole("row")
+   *   return yield* page.getByRole("cell").nth(1).within(rows).first.readText
+   * })
+   * ```
+   */
+  within(other: ReadonlyLocator): ReadonlyLocator
+  /**
+   * The page this locator was built from: the same object, at the access it was built with, so a locator from a
+   * read-only page gives that read-only page. A snapshot's ref gives the page the snapshot was taken on.
+   *
+   * **Example** (Reading the URL of the page a locator belongs to)
+   *
+   * ```ts import.meta.vitest
+   * import { Locator } from "@usestrider/browser"
+   * import { Effect } from "effect"
+   *
+   * const whereShown = Effect.fn("whereShown")(function*(banner: Locator.ReadonlyLocator) {
+   *   return yield* banner.page.url
+   * })
+   * ```
+   */
+  readonly page: Page.ReadonlyPage
+  /**
+   * An ordinary locator for the one element this locator matches now, built from the queries a person would
+   * write, so a snapshot's ref, or a long chain, becomes a locator that can find the element again after the page
+   * renders it anew, unless it had to fall back to a position.
+   *
+   * **Details**
+   *
+   * The locator is generated in the element's document and checked there to match that element alone. It uses
+   * the first of these that does: `getByTestId`, `getByRole` with the accessible name, `getByLabel`,
+   * `getByPlaceholder`, `getByAltText`, `getByTitle`, `getByText` for text of up to 80 characters, each matching
+   * exactly, then CSS from the element's id or `name` attribute, then its tag and `nth`. An element in a frame gets
+   * each iframe's locator, in the document that holds it, joined by `frame`, so cross-origin frames work the same.
+   * An element none of these finds alone, as one CSS can't select, fails with `WrongElement`.
+   *
+   * **Gotchas**
+   *
+   * It resolves the element now and never waits: no match fails with `NoMatch`, several with `StrictViolation`,
+   * and a ref the page no longer holds with `StaleRef`. The locator names the element as the page is now; one
+   * that falls back to a position finds whatever element is in that place later.
+   *
+   * **Example** (Turning a snapshot's ref into a locator)
+   *
+   * ```ts import.meta.vitest
+   * import { Page, Snapshot } from "@usestrider/browser"
+   * import { Effect } from "effect"
+   *
+   * const lasting = Effect.fn("lasting")(
+   *   function*(page: Page.ReadonlyPage, ref: Snapshot.RefId) {
+   *     const snapshot = yield* page.snapshot()
+   *     return yield* snapshot.ref(ref).normalize
+   *   }
+   * )
+   * ```
+   */
+  readonly normalize: Effect.Effect<ReadonlyLocator, LocatorError | Target.TargetGone | Deadline.Timeout>
   /**
    * Enters an iframe inside this locator's matches, found by `iframe`'s query.
    *
@@ -1179,6 +1280,72 @@ export interface DragOptions extends PointerOptions {
 }
 
 /**
+ * What `drop` drops onto an element: files, data entries by MIME type, or both, in one `DataTransfer`.
+ *
+ * **Example** (Dropping a file with a link)
+ *
+ * ```ts import.meta.vitest
+ * import { FileInput, Locator } from "@usestrider/browser"
+ *
+ * const payload: Locator.DropPayload = {
+ *   files: FileInput.bytes(
+ *     "notes.txt",
+ *     "text/plain",
+ *     new TextEncoder().encode("Ship on Friday")
+ *   ),
+ *   data: { "text/uri-list": "https://example.com/notes" }
+ * }
+ * ```
+ *
+ * @stability unstable
+ * @category models
+ * @since 0.1.0
+ */
+export interface DropPayload {
+  /**
+   * The files dropped, in order: `FileInput.bytes` as given, and `FileInput.local` read on this machine.
+   *
+   * @default no files
+   */
+  readonly files?: FileInput.FileInput | ReadonlyArray<FileInput.FileInput> | undefined
+  /**
+   * Data entries by MIME type, such as `"text/plain"` or `"text/uri-list"`, which the page reads with `getData`.
+   *
+   * @default no data
+   */
+  readonly data?: Readonly<Record<string, string>> | undefined
+}
+
+/**
+ * Settings for `drop`.
+ *
+ * **Example** (Dropping onto a corner of an editor)
+ *
+ * ```ts import.meta.vitest
+ * import { Locator, Page } from "@usestrider/browser"
+ * import { Effect } from "effect"
+ *
+ * const dropQuote = Effect.fn("dropQuote")(function*(page: Page.Page) {
+ *   const options: Locator.DropOptions = { position: { x: 10, y: 10 } }
+ *   yield* page.getByRole("textbox").drop({ data: { "text/plain": "A quote" } }, options)
+ * })
+ * ```
+ *
+ * @stability unstable
+ * @category models
+ * @since 0.1.0
+ */
+export interface DropOptions extends ActionOptions {
+  /**
+   * Where to drop, from the top left of the element's padding box. The drop's events go to the element at that
+   * point when it is inside the target, and to the target otherwise.
+   *
+   * @default the centre of the element's bounding box
+   */
+  readonly position?: Mouse.Point | undefined
+}
+
+/**
  * Settings for `press`.
  *
  * @stability unstable
@@ -1296,6 +1463,10 @@ export interface Locator extends ReadonlyLocator {
   getByTitle(text: string | RegExp, options?: TextOptions | undefined): Locator
   getByTestId(id: string | RegExp): Locator
   locator(selector: string | XPath): Locator
+  locator(other: ReadonlyLocator): Locator
+  within(other: ReadonlyLocator): Locator
+  readonly page: Page.Page
+  readonly normalize: Effect.Effect<Locator, LocatorError | Target.TargetGone | Deadline.Timeout>
   frame(iframe: ReadonlyLocator): FrameLocator
   filter(options: FilterOptions): Locator
   and(other: ReadonlyLocator): Locator
@@ -1845,7 +2016,8 @@ export interface Locator extends ReadonlyLocator {
    *   `dragover` on each move after, and `dragover` then `drop` at the release.
    * - With `html: "synthetic"`, the page dispatches the drag's events itself, on every backend: `dragstart` and
    *   `drag` on the element, `dragenter` and `dragover` where the target's point is, then `drop` there if a
-   *   `dragover` handler accepted it, or `dragleave`, and `dragend` on the element.
+   *   `dragover` handler accepted it, or `dragleave`, and `dragend` on the element. A document without the native
+   *   `DataTransfer` and `DragEvent` constructors fails with `Unsupported` before any event is sent.
    * - The element and the target must be in one document.
    *
    * **Gotchas**
@@ -1870,6 +2042,39 @@ export interface Locator extends ReadonlyLocator {
    * @default checks.rendered: true; wait for a drawn frame
    */
   dragTo(target: ReadonlyLocator, options?: DragOptions | undefined): ActionEffect
+  /**
+   * Drops files or data onto the one match, as a drop from outside the page would arrive, with no element dragged.
+   * Checks: visible, enabled, notInert, and inViewport.
+   *
+   * **Details**
+   *
+   * - The page dispatches the drop's events, untrusted, sharing one `DataTransfer` that holds the files, then the
+   *   data entries: `dragenter` and `dragover` at the point, then `drop` there if a `dragover` handler canceled it.
+   * - If no `dragover` handler cancels, the element refused the drop: it gets `dragleave`, and the drop fails with
+   *   `DropRefused`.
+   * - `FileInput.local` files are read on this machine, through the captured `FileSystem` and `Path`, and built in
+   *   the page, for launched and attached browsers alike; a read failure is `FileUnreadable`. Files are sent in
+   *   chunks, so a large one doesn't make one large message.
+   * - A payload with no files and no data, or a `FileInput.remote` file, which the library can't read, fails with
+   *   `InvalidInput` before any event is sent, and so does a document without the native `DataTransfer` and
+   *   `DragEvent` constructors, with `Unsupported`.
+   *
+   * **Example** (Dropping a receipt onto an upload zone)
+   *
+   * ```ts import.meta.vitest
+   * import { FileInput, Page } from "@usestrider/browser"
+   * import { Effect } from "effect"
+   *
+   * const dropReceipt = Effect.fn("dropReceipt")(function*(page: Page.Page) {
+   *   yield* page.getByText("Drop files here").drop({
+   *     files: FileInput.local("./receipt.pdf")
+   *   })
+   * })
+   * ```
+   *
+   * @default checks.rendered: false; check current layout immediately
+   */
+  drop(payload: DropPayload, options?: DropOptions | undefined): ActionEffect
 }
 
 /**
@@ -2010,6 +2215,33 @@ export const relative: Queries<RelativeLocator> = Steps.relative
  * @since 0.1.0
  */
 export interface ReadonlyFrameLocator extends Queries<ReadonlyLocator> {
+  locator(selector: string | XPath): ReadonlyLocator
+  /**
+   * The elements `other` finds in the iframe's document.
+   *
+   * **Details**
+   *
+   * `other` may be built from the page or from this frame locator: the frames it shares with this one are left out,
+   * so its query runs in the iframe's document.
+   *
+   * **Gotchas**
+   *
+   * A locator from another page or frame, or a snapshot's ref, is a mistake in the program, so it throws at once
+   * instead of failing as an effect.
+   *
+   * **Example** (Finding the page's search field in an embedded copy of the page)
+   *
+   * ```ts import.meta.vitest
+   * import { Page } from "@usestrider/browser"
+   * import { Effect } from "effect"
+   *
+   * const previewSearch = Effect.fn("previewSearch")(function*(page: Page.Page) {
+   *   const search = page.getByRole("searchbox")
+   *   yield* page.frame(page.locator("iframe#preview")).locator(search).fill("boots")
+   * })
+   * ```
+   */
+  locator(other: ReadonlyLocator): ReadonlyLocator
   /**
    * The iframe element.
    *
@@ -2121,6 +2353,33 @@ export interface ReadonlyFrameLocator extends Queries<ReadonlyLocator> {
  * @since 0.1.0
  */
 export interface ReadonlyAnyFrameLocator extends Queries<ReadonlyLocator> {
+  locator(selector: string | XPath): ReadonlyLocator
+  /**
+   * The elements `other` finds in the one document of the search its query matches in.
+   *
+   * **Details**
+   *
+   * `other` may be built from the page or from this search: the frames and the search it shares with this one are
+   * left out.
+   *
+   * **Gotchas**
+   *
+   * A locator from another page or frame, or a snapshot's ref, is a mistake in the program, so it throws at once
+   * instead of failing as an effect.
+   *
+   * **Example** (Finding the page's pay button in whichever frame has it)
+   *
+   * ```ts import.meta.vitest
+   * import { Page } from "@usestrider/browser"
+   * import { Effect } from "effect"
+   *
+   * const pay = Effect.fn("pay")(function*(page: Page.Page) {
+   *   const button = page.getByRole("button", { name: "Pay" })
+   *   yield* page.anyFrame.locator(button).click()
+   * })
+   * ```
+   */
+  locator(other: ReadonlyLocator): ReadonlyLocator
   /**
    * Enters the frame an iframe this search found holds. The entered frame's own subframes aren't searched; use
    * its `anyFrame` for that.
@@ -2159,6 +2418,7 @@ export interface ReadonlyAnyFrameLocator extends Queries<ReadonlyLocator> {
  * @since 0.1.0
  */
 export interface AnyFrameLocator extends ReadonlyAnyFrameLocator {
+  locator(other: ReadonlyLocator): Locator
   getByRole(role: AriaRole.AriaRole, options?: RoleOptions | undefined): Locator
   getByText(text: string | RegExp, options?: TextOptions | undefined): Locator
   getByLabel(text: string | RegExp, options?: TextOptions | undefined): Locator
@@ -2199,6 +2459,7 @@ export interface FrameLocator extends ReadonlyFrameLocator {
   getByTitle(text: string | RegExp, options?: TextOptions | undefined): Locator
   getByTestId(id: string | RegExp): Locator
   locator(selector: string | XPath): Locator
+  locator(other: ReadonlyLocator): Locator
   frame(iframe: ReadonlyLocator): FrameLocator
   readonly anyFrame: AnyFrameLocator
   readonly resolve: Effect.Effect<Frame.Frame, LocatorError | Target.TargetGone | Deadline.Timeout>
@@ -2418,6 +2679,42 @@ export class FileUnreadable extends Schema.Error<FileUnreadable>("@usestrider/br
 }
 
 /**
+ * Reason for a drop the element refused: no `dragover` handler canceled it, so it got `dragleave` and no `drop`.
+ *
+ * **Example** (Telling a refused drop apart)
+ *
+ * ```ts import.meta.vitest
+ * import { FileInput, Page } from "@usestrider/browser"
+ * import { Effect } from "effect"
+ *
+ * const tryDrop = Effect.fn("tryDrop")(function*(page: Page.Page) {
+ *   return yield* page.getByText("Drop files here").drop({
+ *     files: FileInput.local("./photo.png")
+ *   }).pipe(
+ *     Effect.as(true),
+ *     Effect.catchTag(
+ *       "LocatorError",
+ *       (error) =>
+ *         error.reason._tag === "DropRefused" ? Effect.succeed(false) : Effect.fail(error)
+ *     )
+ *   )
+ * })
+ * ```
+ *
+ * @stability unstable
+ * @category reasons
+ * @since 0.1.0
+ */
+export class DropRefused extends Schema.Error<DropRefused>("@usestrider/browser/Locator/DropRefused")({
+  _tag: Schema.tag("DropRefused"),
+  hint: Schema.String
+}) {
+  override get message(): string {
+    return `The element refused the drop (${this.hint})`
+  }
+}
+
+/**
  * Schema for the reasons a locator operation can fail.
  *
  * @stability unstable
@@ -2432,6 +2729,7 @@ export const LocatorErrorReason = Schema.Union([
   StateUnchanged,
   NotEditable,
   FileUnreadable,
+  DropRefused,
   Reason.InvalidInput,
   Reason.EvaluationThrown,
   Reason.NotSerializable,

@@ -24,6 +24,7 @@ import type * as Pipeable from "effect/Pipeable"
 import * as Predicate from "effect/Predicate"
 import * as Schema from "effect/Schema"
 import type * as Scope from "effect/Scope"
+import type * as Stream from "effect/Stream"
 import type * as AriaRole from "./AriaRole.ts"
 import type * as Binding from "./Binding.ts"
 import type * as BrowserWorker from "./BrowserWorker.ts"
@@ -497,10 +498,55 @@ export interface PdfOptions {
    * @default none
    */
   readonly footer?: string | undefined
+  /**
+   * Print a tagged PDF, whose structure (headings, paragraphs, lists, tables, and images' text alternatives) screen
+   * readers and other assistive technology can read. `Unsupported` over WebDriver BiDi (`pdf.tagged`).
+   *
+   * @default false
+   */
+  readonly tagged?: boolean | undefined
+  /**
+   * Print an outline of the document's headings, which a PDF reader shows as bookmarks. The outline is built from
+   * the PDF's tags, so it needs `tagged: true`; without it, `outline: true` fails with `InvalidInput`. `Unsupported`
+   * over WebDriver BiDi (`pdf.outline`).
+   *
+   * @default false
+   */
+  readonly outline?: boolean | undefined
+  /**
+   * Wait, under the deadline in force, until the page's fonts have finished loading (`document.fonts.ready`) before
+   * printing. Loading has finished once each font has loaded or failed, so text whose font failed still prints in a
+   * fallback font. A page without `document.fonts`, or whose `document.fonts` throws, prints without the wait. `false`
+   * skips this wait; the browser's print may still wait on its own, and Firefox's waits for a font still loading.
+   *
+   * @default true
+   */
+  readonly waitForFonts?: boolean | undefined
 }
 
 /**
  * Settings for `goto`.
+ *
+ * **Gotchas**
+ *
+ * While the page's extra headers (`extraHTTPHeaders`, the page's or its context's) set `Referer`, they own it:
+ * `goto` with `referer` or `referrerPolicy` fails with `InvalidInput` before anything is sent, and a `goto`
+ * without either sends the extra header.
+ *
+ * **Example** (Arriving from a search page)
+ *
+ * ```ts import.meta.vitest
+ * import { Page } from "@usestrider/browser"
+ * import { Effect } from "effect"
+ *
+ * const fromSearch = Effect.fn("fromSearch")(function*(page: Page.Page) {
+ *   yield* page.goto("https://shop.example.com/item/42", {
+ *     referer: "https://search.example.com/?q=lamp",
+ *     waitUntil: "load"
+ *   })
+ *   return yield* page.evaluateInMainWorld(() => document.referrer)
+ * })
+ * ```
  *
  * @stability unstable
  * @category models
@@ -521,7 +567,62 @@ export interface GotoOptions {
    * @default none
    */
   readonly accept?: ReadonlyArray<"download" | "noContent"> | undefined
+  /**
+   * The absolute URL the navigation's request names as its `Referer`, which the new document reads as
+   * `document.referrer`; a URL that isn't absolute fails with `InvalidInput`. It applies whatever the policy of
+   * the page being left, and fails with `InvalidInput` while the page's extra headers set `Referer`.
+   * `Unsupported` over WebDriver BiDi and on stock WebKit (`navigation.referrer`).
+   *
+   * @default none
+   */
+  readonly referer?: Url.Url | string | undefined
+  /**
+   * The referrer policy applied to `referer`, in the `Referrer-Policy` header's spellings: `"no-referrer"` sends
+   * none, and `"origin"` sends its origin only. Fails with `InvalidInput` while the page's extra headers set
+   * `Referer`. `Unsupported` over WebDriver BiDi and on stock WebKit (`navigation.referrerPolicy`).
+   *
+   * @default none
+   */
+  readonly referrerPolicy?: ReferrerPolicy | undefined
 }
+
+/**
+ * A referrer policy, as the `Referrer-Policy` header spells it: how much of a referrer a request sends.
+ *
+ * **When to use**
+ *
+ * Use with `goto`'s `referer`, to send it as a page under that policy would.
+ *
+ * **Example** (Sending only the referer's origin)
+ *
+ * ```ts import.meta.vitest
+ * import { Page } from "@usestrider/browser"
+ * import { Effect } from "effect"
+ *
+ * const policy: Page.ReferrerPolicy = "origin"
+ *
+ * const fromArticle = Effect.fn("fromArticle")(function*(page: Page.Page) {
+ *   // The request's Referer is https://blog.example.com/
+ *   yield* page.goto("https://shop.example.com/", {
+ *     referer: "https://blog.example.com/posts/lamps",
+ *     referrerPolicy: policy
+ *   })
+ * })
+ * ```
+ *
+ * @stability unstable
+ * @category models
+ * @since 0.1.0
+ */
+export type ReferrerPolicy =
+  | "no-referrer"
+  | "no-referrer-when-downgrade"
+  | "origin"
+  | "origin-when-cross-origin"
+  | "same-origin"
+  | "strict-origin"
+  | "strict-origin-when-cross-origin"
+  | "unsafe-url"
 
 /**
  * Settings for `reload`.
@@ -900,6 +1001,33 @@ export interface ReadonlyPage extends ObservedPage, Locator.Queries<Locator.Read
    * ```
    */
   pdf(options?: PdfOptions | undefined): Effect.Effect<Uint8Array, PageError | Target.TargetGone | Deadline.Timeout>
+  /**
+   * The page printed as PDF, as a stream of its bytes, for a document too large to hold in memory at once. It takes
+   * `pdf`'s options. The print runs under the deadline in force; the chunks are read as the stream is pulled, and
+   * what the browser holds of the document is released when the stream ends, fails, or is interrupted.
+   * `Unsupported` on WebKit, which has no print-to-PDF (`pdf`).
+   *
+   * **Gotchas**
+   *
+   * WebDriver BiDi has no streamed print: on Firefox the stream emits the whole document as one chunk.
+   *
+   * **Example** (Writing a report to a file as it prints)
+   *
+   * ```ts import.meta.vitest
+   * import { Page } from "@usestrider/browser"
+   * import { Effect, FileSystem, Stream } from "effect"
+   *
+   * const saveReport = Effect.fn("saveReport")(function*(page: Page.ReadonlyPage) {
+   *   const fs = yield* FileSystem.FileSystem
+   *   yield* page.pdfStream({ paper: "a4", tagged: true }).pipe(
+   *     Stream.run(fs.sink("./report.pdf"))
+   *   )
+   * })
+   * ```
+   */
+  pdfStream(
+    options?: PdfOptions | undefined
+  ): Stream.Stream<Uint8Array, PageError | Target.TargetGone | Deadline.Timeout>
   /**
    * The current origin's `localStorage`, readable.
    */
@@ -1593,6 +1721,50 @@ export interface Page extends ReadonlyPage {
    * ```
    */
   readonly activate: Effect.Effect<void, PageError | Target.TargetGone | Deadline.Timeout>
+  /**
+   * Runs a full garbage collection in every frame of the page, returning once it has.
+   *
+   * **When to use**
+   *
+   * Use to check that something the page dropped, such as a removed element, is no longer reachable: hold it through
+   * a `WeakRef`, drop it, collect, and read the reference again.
+   *
+   * **Details**
+   *
+   * Chromium collects in the page's process and in each process that holds one of its frames; stock WebKit collects
+   * in the page's process, which holds every frame. Firefox has no protocol command for it, so the page calls
+   * `TestUtils.gc()` in each frame, a global that Firefox gives its windows only with the pref
+   * `dom.testing.testutils.enabled`. Every Firefox Strider launches sets it, so the page's own scripts can see
+   * `TestUtils` there.
+   *
+   * **Gotchas**
+   *
+   * On Firefox, fails with `Unsupported` (`page.collectGarbage`) when a frame of the page has no `TestUtils`
+   * global: the browser was started without that pref, as one Strider attached to may be, or the page's own script
+   * removed it. A `WeakRef` keeps its target until the script that read it last has finished, so drop the
+   * object and read the reference in separate evaluations.
+   *
+   * **Example** (Checking that a closed dialog leaves nothing behind)
+   *
+   * ```ts import.meta.vitest
+   * import { Page } from "@usestrider/browser"
+   * import { Effect } from "effect"
+   *
+   * const dialogIsReleased = Effect.fn("dialogIsReleased")(function*(page: Page.Page) {
+   *   yield* page.evaluateInMainWorld(() => {
+   *     const dialog = document.querySelector("dialog")
+   *     if (dialog) Object.assign(globalThis, { released: new WeakRef(dialog) })
+   *   })
+   *   yield* page.getByRole("button", { name: "Close" }).click()
+   *   yield* page.collectGarbage
+   *   return yield* page.evaluateInMainWorld(() => {
+   *     const released = Reflect.get(globalThis, "released") as WeakRef<object> | undefined
+   *     return released?.deref() === undefined
+   *   })
+   * })
+   * ```
+   */
+  readonly collectGarbage: Effect.Effect<void, PageError | Target.TargetGone | Deadline.Timeout>
   /**
    * Closes the page without running `beforeunload`, so no prompt opens.
    *

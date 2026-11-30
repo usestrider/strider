@@ -605,6 +605,54 @@ export const toHaveClass: DualMatcher<
 )
 
 /**
+ * Expects the one match's class list to hold every class name in `expected`, or, given a list, as many matches as the
+ * list has entries, each holding its entry's class names in order.
+ *
+ * **When to use**
+ *
+ * Use to check the classes that matter while ignoring the rest; `toHaveClass` compares the whole class string.
+ *
+ * **Details**
+ *
+ * `expected` is split on ASCII whitespace (space, tab, line feed, form feed, and carriage return) into class names, as
+ * the `class` attribute is, and each must be one of the element's classes, whole and with its case; the order of the
+ * names and any other classes don't matter, so `"b a"` passes for `class="a b c"` and `"a"` doesn't pass for
+ * `class="ab"`. An empty string passes for any one match. Scalars retry zero or multiple matches; an empty array
+ * passes when nothing matches. Failures include the observed class strings or match count.
+ *
+ * **Gotchas**
+ *
+ * Other whitespace, such as a nonbreaking space, is part of a class name, as it is in the `class` attribute, so
+ * `"foo\u00a0bar"` names one class, not two.
+ *
+ * **Example** (Waiting for a tab to be selected)
+ *
+ * ```ts import.meta.vitest
+ * import { Expect, Page } from "@usestrider/browser"
+ * import { Effect } from "effect"
+ *
+ * const selectedTab = Effect.fn("selectedTab")(function*(page: Page.ReadonlyPage) {
+ *   yield* page.getByRole("tab", { name: "Settings" }).pipe(
+ *     Expect.toContainClass("selected")
+ *   )
+ *   yield* page.getByRole("tab").pipe(Expect.toContainClass(["", "selected", ""]))
+ * })
+ * ```
+ *
+ * @stability unstable
+ * @category matchers
+ * @since 0.1.0
+ */
+export const toContainClass: DualMatcher<
+  Locator.ReadonlyLocator,
+  [expected: string | ReadonlyArray<string>]
+> = dual(
+  2,
+  (locator: Locator.ReadonlyLocator, expected: string | ReadonlyArray<string>) =>
+    ExpectImpl.toContainClass(locator, expected)
+)
+
+/**
  * Expects the text of the one match to contain `expected`, or, given a list, the entries to be contained in
  * matches in the same order, each entry in a later match than the one before.
  *

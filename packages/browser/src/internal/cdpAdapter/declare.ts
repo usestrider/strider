@@ -343,8 +343,7 @@ const applyCache = (state: State, target: TargetEntry) => {
             // A connection already tearing down sets nothing more
             if (state.cleanupScope.state._tag === "Closed") return
             const reply = yield* target.session.start(command, state.cleanupScope).pipe(
-              Operation.detached,
-              Effect.provideService(ProtocolClient.CommandDeadline, Option.none())
+              Operation.detached
             )
             const entry: { readonly disabled: boolean; fiber: Fiber.Fiber<void, Protocol.ProtocolError> } = {
               disabled: wanted,
@@ -399,8 +398,7 @@ const scriptLock = (target: TargetEntry) => target.scriptLock ??= Semaphore.make
 
 const applyScripts = Effect.fnUntraced(function*(state: State, target: TargetEntry, page: PageEntry) {
   const write = scriptLock(target).withPermits(1)(writeScripts(state, target, page)).pipe(
-    Operation.detached,
-    Effect.provideService(ProtocolClient.CommandDeadline, Option.none())
+    Operation.detached
   )
   // A connection already tearing down cannot own a new fiber; its commands end with its transport.
   if (state.cleanupScope.state._tag === "Closed") return yield* write
@@ -923,7 +921,6 @@ export const declare = Effect.fnUntraced(function*(
         : release
       const work = boundedRelease.pipe(
         Operation.detached,
-        Effect.provideService(ProtocolClient.CommandDeadline, Option.none()),
         Effect.provideContext(registrationContext),
         Effect.provideService(Cleanup.Unconfirmed, unconfirmed),
         Effect.interruptible

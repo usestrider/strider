@@ -102,7 +102,10 @@ const evaluate = Effect.fnUntraced(function*(
 
 /** Navigates and waits for the navigation's outcome. */
 const goto = Effect.fnUntraced(function*(world: World, navigable: Target.NavigableId, url: string) {
-  const navigation = yield* world.adapter.navigate(navigable, url, { referrer: Option.none() })
+  const navigation = yield* world.adapter.navigate(navigable, url, {
+    referrer: Option.none(),
+    referrerPolicy: Option.none()
+  })
   const ended = yield* world.facts.when("NavigationEnded", (fact) => fact.navigation === navigation)
   return { navigation, outcome: ended.outcome }
 })
@@ -1566,7 +1569,10 @@ export const conformance = (backend: Backend) =>
                 patterns: [`${origin}/auth*`],
                 phases: ["auth"]
               })
-              const navigating = yield* world.adapter.navigate(page, `${origin}/auth`, { referrer: Option.none() })
+              const navigating = yield* world.adapter.navigate(page, `${origin}/auth`, {
+                referrer: Option.none(),
+                referrerPolicy: Option.none()
+              })
                 .pipe(
                   Effect.forkChild
                 )
@@ -1601,7 +1607,10 @@ export const conformance = (backend: Backend) =>
                 patterns: [`${origin}/blocked*`],
                 phases: ["request"]
               })
-              const navigating = yield* world.adapter.navigate(page, `${origin}/blocked`, { referrer: Option.none() })
+              const navigating = yield* world.adapter.navigate(page, `${origin}/blocked`, {
+                referrer: Option.none(),
+                referrerPolicy: Option.none()
+              })
                 .pipe(
                   Effect.forkChild
                 )
@@ -2065,7 +2074,10 @@ export const conformance = (backend: Backend) =>
               pageRanges: Option.none(),
               header: Option.none(),
               footer: Option.none(),
-              preferCssPageSize: false
+              preferCssPageSize: false,
+              tagged: false,
+              outline: false,
+              waitForFonts: true
             })
             assert.strictEqual(new TextDecoder().decode(pdf.subarray(0, 5)), "%PDF-")
           }), timeout)
@@ -2228,7 +2240,10 @@ export const conformance = (backend: Backend) =>
             }
             yield* declared
             yield* goto(world, page, `${world.site.origin}/hello`)
-            yield* world.adapter.navigate(page, `${world.site.origin}/slow-download`, { referrer: Option.none() })
+            yield* world.adapter.navigate(page, `${world.site.origin}/slow-download`, {
+              referrer: Option.none(),
+              referrerPolicy: Option.none()
+            })
             const started = yield* world.facts.when("DownloadStarted")
             const canceled = world.adapter.cancelDownload(started.download)
             const capabilities = yield* SubscriptionRef.get(world.adapter.capabilities)
