@@ -1032,6 +1032,7 @@ export const make = Effect.fnUntraced(function*(options: {
             context,
             url: fact.url,
             suggestedFilename: fact.suggestedFilename,
+            directory: context.downloads,
             state: yield* cell<Model.DownloadState>({
               status: { _tag: "InProgress", received: 0, total: Option.none() },
               path: Option.none()

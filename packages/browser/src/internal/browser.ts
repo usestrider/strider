@@ -941,8 +941,11 @@ export const make = Effect.fnUntraced(function*(model: Model.Model) {
           retiring: () => retiring
         }).pipe(Effect.catch(failed))
         yield* Effect.annotateCurrentSpan("browser.context.downloads", downloads.value)
-        if (asked === "temporary") entry.temporaryDownloads = true
       }
+      // This setup's directory replaces an earlier setup's, as a reclaim's does; its downloads keep their own
+      entry.downloads = asked !== "deny" && Option.isSome(downloads)
+        ? { path: downloads.value, temporary: asked === "temporary" }
+        : undefined
       // The options that are declarations, held for the context's life, before its first page
       if (options?.emulation !== undefined || options?.focus === "emulated" || options?.bypassCSP === true) {
         const fields = Emulation.fields(options.emulation ?? {})

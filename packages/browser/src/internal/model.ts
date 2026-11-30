@@ -252,6 +252,12 @@ export interface DownloadState {
   readonly path: Option.Option<string>
 }
 
+/** A directory downloads go into: a temporary one made for a context's setup, removed with it, or a caller's. */
+export interface DownloadDirectory {
+  readonly path: string
+  readonly temporary: boolean
+}
+
 export interface DownloadEntry {
   readonly id: Download.Id
   /** Fixed: the page that started it, and its context. */
@@ -259,6 +265,8 @@ export interface DownloadEntry {
   readonly context: ContextEntry
   readonly url: Url.Url
   readonly suggestedFilename: string
+  /** Fixed when it begins: the directory its context sent it to then, if it set one. */
+  readonly directory?: DownloadDirectory | undefined
   readonly state: Readable<DownloadState>
 }
 
@@ -436,8 +444,8 @@ export interface ContextEntry {
   storageSources?: StorageSourceObserver | undefined
   timings?: Map<NetworkRequest.HopId, NetworkRequest.Timing> | undefined
   sizes?: Map<NetworkRequest.HopId, NetworkRequest.Sizes> | undefined
-  /** Its downloads go into a temporary directory made for it, removed with it; a caller's directory stays. */
-  temporaryDownloads?: boolean | undefined
+  /** Where its downloads go now, set on each setup, a reclaim's included; none where it sets no directory. */
+  downloads?: DownloadDirectory | undefined
   readonly id: UserContext.Id
   /** Fixed: the default context exists for the whole connection. */
   readonly isDefault: boolean

@@ -46,8 +46,12 @@ export const make = (runtime: Runtime.Runtime, entry: Model.DownloadEntry): Down
         }))
   )
 
-  /** Why the download's file is gone, if it is: its context ended, taking the temporary directory made for it. */
-  const fileGone = entry.context.temporaryDownloads === true ? contextGone : Effect.succeedNone
+  /**
+   * Why the download's file is gone, if it is: its context ended, taking the temporary directory the download
+   * went into. A temporary directory goes with the setup that made it, which removes the context or, handed off,
+   * ends the connection, so the context's end covers it; a caller's directory stays.
+   */
+  const fileGone = entry.directory?.temporary === true ? contextGone : Effect.succeedNone
 
   /** Waits for the download to end, under the deadline in force: where it was written, once completed. */
   const completed = Effect.fnUntraced(function*(operation: string) {
