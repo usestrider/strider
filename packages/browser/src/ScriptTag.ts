@@ -6,7 +6,9 @@
  *   document's main world, so it runs among the page's own scripts and the page's Content Security Policy applies
  *   to it. A document `goto` has returned into before its parser made a root element, while the page's HTML is
  *   still arriving, has neither: the call waits for the parser to add the root and appends the element there. If
- *   the operation's deadline comes first, it fails with `Timeout`, and the script is never added or run.
+ *   the operation's deadline comes first, it fails with `Timeout` and cancels the wait: a wait still pending when
+ *   the cancellation reaches the page ends without adding the script, but one the root has already ended has added
+ *   it, and it stays and may run.
  * - **What the call waits for.** A script from a URL: its `load` event. A classic inline script runs inside the
  *   call. An inline module: until the browser has accepted it, not until it has run, since its top-level `await`
  *   can hold it; wait on something it sets. A `type` that isn't JavaScript or a module, such as `importmap` or a

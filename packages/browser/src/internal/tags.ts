@@ -30,8 +30,10 @@
  *   has neither: the element waits, in the page, for the parser to add the root, since an element appended to the
  *   Document node would become its root and leave the parser no `<html>` or `<body>` to build.
  * - **An insertion the call abandons**, at its deadline or on an interruption, is ended in the page under a key the
- *   call names: a root wait disconnects without appending, and a settling element's listeners are removed. The
- *   pending insertions live on the document under a registered symbol only while there are any.
+ *   call names, by a later command: a root wait still pending when it arrives disconnects without appending, and a
+ *   settling element's listeners are removed. An element the page had already appended stays, and may still load or
+ *   run. The pending insertions live on the document under a registered symbol only while there are any, and an
+ *   insertion registers only once nothing before its append can throw.
  * - **The outcome** is the element, or a string naming a failure: a primitive, so it leaves no remote object.
  * - **Report-only policies** dispatch violations too, with the disposition `report`; they refuse nothing.
  */
@@ -162,8 +164,6 @@ export const style = Effect.fnUntraced(function*(runtime: Runtime.Runtime, sourc
  */
 function insertElement(spec: Spec, key: string): Promise<Element | string> {
   return new Promise((resolve) => {
-    const pending: Map<string, () => void> = Reflect.get(document, Symbol.for("@usestrider/browser/tags")) ?? new Map()
-    Reflect.set(document, Symbol.for("@usestrider/browser/tags"), pending)
     const element = document.createElement(spec.tag)
     for (const [name, value] of spec.attributes) element.setAttribute(name, value)
     const href = spec.url === null ? null : new URL(spec.url, document.baseURI).href
@@ -178,6 +178,10 @@ function insertElement(spec: Spec, key: string): Promise<Element | string> {
     }
     const removals: Array<() => void> = []
     let refusal: string | null = null
+    // Published once what can throw, such as a malformed URL, has run, so a failure leaves no registry behind; from
+    // here on, the host's cancellation reaches it
+    const pending: Map<string, () => void> = Reflect.get(document, Symbol.for("@usestrider/browser/tags")) ?? new Map()
+    Reflect.set(document, Symbol.for("@usestrider/browser/tags"), pending)
     const settle = (outcome: Element | string) => {
       pending.delete(key)
       if (pending.size === 0) Reflect.deleteProperty(document, Symbol.for("@usestrider/browser/tags"))
