@@ -163,10 +163,23 @@ const selected = page.getByRole("tab", { selected: true })
 const enabled = page.getByRole("button", { name: "Save", disabled: false })
 ```
 
+Native controls use their native states; ARIA controls use the corresponding ARIA attributes. Disabled state is
+inherited, including disabled fieldsets. Options inherit native disabled state from optgroups and fieldsets,
+but not selects. For options and optgroups, these filters can differ from enabled reads and action checks,
+which retain the browser's native behavior. Mixed checked or pressed states match neither boolean. Missing expanded
+state also matches neither boolean; present expanded values other than case-insensitive `"true"` match false.
+Missing pressed or selected state matches false. Unsupported role/filter combinations fail when used, even
+with an empty scope or a missing frame: locator operations return `LocatorError` with an `InvalidInput` reason, and expectations
+return `ExpectationFailed`. See
+[`RoleOptions`](/docs/api/browser/Locator#roleoptions) for the supported roles and state-reading details.
+
 ## Role descriptions
 
-An element's accessible description is the extra text assistive technology reads after its name: the text of the
-elements `aria-describedby` names, else `aria-description`, else a `title` that isn't the name. `description`
+An element's accessible description is the extra text assistive technology reads after its name. It comes from
+the first of these that applies: the elements `aria-describedby` names; `aria-description`; a table's caption or a
+button input's `value`, when that didn't give the name; a `summary`'s content, when `aria-label` or
+`aria-labelledby` gave the name; and a `title` that isn't the name. It's the description
+[`Expect.toHaveAccessibleDescription`](/docs/api/browser/Expect#toHaveAccessibleDescription) reads. `description`
 narrows a role query by it, matching as a name does; `exact` applies to both:
 
 ```ts
@@ -182,16 +195,6 @@ const exactly = page.getByRole("button", {
 })
 const pattern = page.getByRole("button", { description: /^Removes/ })
 ```
-
-Native controls use their native states; ARIA controls use the corresponding ARIA attributes. Disabled state is
-inherited, including disabled fieldsets. Options inherit native disabled state from optgroups and fieldsets,
-but not selects. For options and optgroups, these filters can differ from enabled reads and action checks,
-which retain the browser's native behavior. Mixed checked or pressed states match neither boolean. Missing expanded
-state also matches neither boolean; present expanded values other than case-insensitive `"true"` match false.
-Missing pressed or selected state matches false. Unsupported role/filter combinations fail when used, even
-with an empty scope or a missing frame: locator operations return `LocatorError` with an `InvalidInput` reason, and expectations
-return `ExpectationFailed`. See
-[`RoleOptions`](/docs/api/browser/Locator#roleoptions) for the supported roles and state-reading details.
 
 ## Narrowing
 

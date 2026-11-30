@@ -226,10 +226,12 @@ export interface RoleOptions {
    */
   readonly name?: string | RegExp | undefined
   /**
-   * The accessible description: the text of the elements `aria-describedby` names, else `aria-description`, else
-   * the `title` when it isn't the name. A string matches as a case-insensitive substring unless `exact` is set; a
-   * `RegExp` is used as given. Both sides have their whitespace collapsed first. With `includeHidden`, a hidden
-   * element's description is computed too, hidden content included.
+   * The accessible description, from the first of these that applies: the elements `aria-describedby` names;
+   * `aria-description`; a table's caption or a button, submit, or reset input's `value`, when that didn't give the
+   * name; a `summary` element's content, when `aria-label` or `aria-labelledby` gave the name; and the `title`, when
+   * it isn't the name. It's the description `Expect.toHaveAccessibleDescription` reads. A string matches as a
+   * case-insensitive substring unless `exact` is set; a `RegExp` is used as given. Both sides have their whitespace
+   * collapsed first. With `includeHidden`, a hidden element's description is computed too, hidden content included.
    *
    * **Example** (Filter by description)
    *
