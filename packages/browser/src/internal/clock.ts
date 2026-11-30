@@ -312,22 +312,24 @@ const shim = (key: string, initial: State, version: number): string => {
     return id
   }
   /**
-   * Advances the timeline by `by`: each due timer runs in order, an interval as often as it falls due. A running
-   * clock's time passes between them too, and the ones that fall due with it run in the same order.
+   * Advances the timeline by `by`: each timer due by where the timeline was plus `by` runs in order, an interval as
+   * often as it falls due by then. On a running clock, the real time its timers take passes on the timeline too, and
+   * a timer that falls due only through that time is left to the real timer that drives the clock.
    */
   const advance = async (by: number) => {
-    let left = by
-    for (let timer = due(perf() + left); timer !== undefined; timer = due(perf() + left)) {
+    const end = perf() + by
+    let moved = 0
+    for (let timer = due(end); timer !== undefined; timer = due(end)) {
       const gap = Math.max(0, timer.at - perf())
-      left -= gap
+      moved += gap
       if (state.mode === "controlled") ticks += gap
       else skip(gap)
       if (timer.every === undefined) timers.delete(timer.id)
       else timer.at += timer.every
       await step(timer)
     }
-    if (state.mode === "controlled") ticks += left
-    else skip(left)
+    if (state.mode === "controlled") ticks = Math.max(ticks, end)
+    else skip(Math.max(0, by - moved))
   }
   /** Jumps the timeline forward by `by`: each due timer runs once, as on waking from sleep. */
   const jump = async (by: number) => {
@@ -467,13 +469,21 @@ const shim = (key: string, initial: State, version: number): string => {
     chain = next.catch(() => undefined)
     return next
   }
-  /** Moves the clock forward to the wall time `to`, each due timer firing once; back, it moves only the wall time. */
-  const jumpTo = async (to: number) => {
+  /**
+   * Moves the clock forward to the wall time `to`, each due timer firing once; back, it moves only the wall time. An
+   * offset clock moves to the offset `by` the host declared, its wall time and `performance.now()` by the same jump,
+   * so the time its timers take passes on both.
+   */
+  const jumpTo = async (to: number, by: number | null) => {
+    if (state.mode === "offset" && by !== null) {
+      if (by > state.by) await jump(by - state.by)
+      else state = { mode: "offset", by }
+      return
+    }
     const delta = to - wall()
     if (delta > 0 && state.mode !== "fixed") await jump(delta)
     if (state.mode === "controlled") state = { mode: "controlled", wall: to - ticks }
-    else if (state.mode === "offset") state = { mode: "offset", by: to - realNow() }
-    else state = { mode: "fixed", wall: to }
+    else if (state.mode === "fixed") state = { mode: "fixed", wall: to }
   }
 
   const controls = {
@@ -499,10 +509,10 @@ const shim = (key: string, initial: State, version: number): string => {
         current = Math.max(current, at)
         await advance(by)
       }, budget),
-    setTime: (to: number, at: number, budget: number) =>
+    setTime: (to: number, by: number | null, at: number, budget: number) =>
       queue(async () => {
         current = Math.max(current, at)
-        await jumpTo(to)
+        await jumpTo(to, by)
       }, budget),
     pauseAt: (to: number, at: number, budget: number) =>
       queue(async () => {
@@ -514,7 +524,7 @@ const shim = (key: string, initial: State, version: number): string => {
           origin = now - ticks
           state = { mode: "controlled", wall: now - ticks }
         }
-        await jumpTo(to)
+        await jumpTo(to, null)
       }, budget),
     resume: (at: number) =>
       queue(() => {
@@ -539,14 +549,14 @@ const installer = (key: string, state: State, version: number) =>
 const operationSource = (
   key: string,
   name: "adjust" | "setTime" | "pauseAt" | "resume",
-  argument: number | undefined,
+  args: ReadonlyArray<number | null>,
   version: number
 ) =>
 (budget: number) =>
   `function() {
   const clock = globalThis[Symbol.for(${JSON.stringify(key)})];
   if (clock === undefined) return "missing";
-  return clock.${name}(${argument === undefined ? "" : `${argument}, `}${version}, ${budget});
+  return clock.${name}(${[...args, version, budget].map(String).join(", ")});
 }`
 
 /** A timer's error in one document, from the JSON the shim resolved to. */
@@ -885,7 +895,7 @@ export const make = (owner: Owner, key: object): PageClock.PageClock => {
           : installed.state.mode === "fixed"
           ? installed.state
           : { mode: "controlled", wall: installed.state.wall + ms },
-        run: operationSource(token, "adjust", ms, installed.version + 1)
+        run: operationSource(token, "adjust", [ms], installed.version + 1)
       }))
     }),
     setTime: Effect.fnUntraced(function*(at: DateTime.DateTime.Input) {
@@ -897,12 +907,16 @@ export const make = (owner: Owner, key: object): PageClock.PageClock => {
           new Reason.InvalidInput({ input: "at", expected: "a time", hint: `${String(at)} isn't one` })
         ))
       }
-      yield* apply(operation, ["fixed", "offset", "controlled"], (installed) => ({
-        next: installed.state.mode === "offset"
-          ? { mode: "offset", by: wall.value - Date.now() }
-          : { mode: installed.state.mode, wall: wall.value },
-        run: operationSource(token, "setTime", wall.value, installed.version + 1)
-      }))
+      yield* apply(operation, ["fixed", "offset", "controlled"], (installed) => {
+        // An offset clock's documents take the offset declared for later ones
+        const by = installed.state.mode === "offset" ? wall.value - Date.now() : null
+        return {
+          next: by !== null
+            ? { mode: "offset", by }
+            : { mode: installed.state.mode as "fixed" | "controlled", wall: wall.value },
+          run: operationSource(token, "setTime", [wall.value, by], installed.version + 1)
+        }
+      })
     }),
     pauseAt: Effect.fnUntraced(function*(at: DateTime.DateTime.Input) {
       const operation = `${owner.name}.pauseAt`
@@ -924,7 +938,7 @@ export const make = (owner: Owner, key: object): PageClock.PageClock => {
         }
         return {
           next: { mode: "controlled", wall: wall.value },
-          run: operationSource(token, "pauseAt", wall.value, installed.version + 1)
+          run: operationSource(token, "pauseAt", [wall.value], installed.version + 1)
         }
       })
     }),
@@ -933,7 +947,7 @@ export const make = (owner: Owner, key: object): PageClock.PageClock => {
       const wall = installed.state.mode === "offset" ? now + installed.state.by : installed.state.wall
       return {
         next: { mode: "offset", by: wall - now },
-        run: operationSource(token, "resume", undefined, installed.version + 1)
+        run: operationSource(token, "resume", [], installed.version + 1)
       }
     })
   }
