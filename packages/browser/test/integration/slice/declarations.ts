@@ -800,9 +800,10 @@ export const declarations = (
       const redirected = Effect.fnUntraced(function*(
         change: (request: HttpClientRequest.HttpClientRequest) => HttpClientRequest.HttpClientRequest,
         code: string,
-        expected: ReadonlyArray<unknown>
+        expected: ReadonlyArray<unknown>,
+        from?: string
       ) {
-        const { origin } = yield* site
+        const origin = from ?? (yield* site).origin
         yield* Effect.scoped(Effect.gen(function*() {
           const page = yield* SharedContext.newPage
           const routed = yield* page.route(`${origin}/redirect-to**`, () =>
@@ -843,14 +844,21 @@ export const declarations = (
 
       it.effect("carries a header a continue sets to a cross-origin redirect's target", () =>
         Effect.gen(function*() {
-          const { crossSite } = yield* site
+          const { crossSite, origin } = yield* site
+          const code = `const echo = await fetch('/redirect-to?to=${
+            encodeURIComponent(`${crossSite}/echo`)
+          }').then((r) => r.json());
+             return [echo.url, echo.headers.host, echo.headers['x-set'] ?? null, echo.headers.origin ?? null]`
+          // The hop keeps the Origin the browser sends it without a route
+          const unrouted = (yield* Effect.scoped(
+            Effect.flatMap(SharedContext.newPage, (page) =>
+              run(page, origin, code))
+          )) as ReadonlyArray<unknown>
           yield* redirected(
             HttpClientRequest.setHeader("x-set", "1"),
-            `const echo = await fetch('/redirect-to?to=${
-              encodeURIComponent(`${crossSite}/echo`)
-            }').then((r) => r.json());
-             return [echo.url, echo.headers.host, echo.headers['x-set'] ?? null]`,
-            ["/echo", new URL(crossSite).host, "1"]
+            code,
+            ["/echo", new URL(crossSite).host, "1", unrouted[3]],
+            origin
           )
         }), timeout)
 
@@ -1313,7 +1321,8 @@ export const declarations = (
                 password: Redacted.make("secret")
               }
             })
-            yield* canceled.context.route("**", () => Route.fallthrough, { phase: "auth" })
+            yield* canceled.context.route("**", () =>
+              Route.fallthrough, { phase: "auth" })
             const cancel = yield* canceled.route("**", () => Route.continue, { phase: "auth" })
             yield* canceled.goto(`${origin}/auth`)
             yield* canceled.getByText("who are you?").pipe(Expect.toBeVisible)
