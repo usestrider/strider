@@ -13,6 +13,7 @@ export const install = () => {
       token: string
       match: (url: string) => boolean
       transport: string
+      rank: number
       binding?: ((payload: string) => void) | undefined
       failed?: boolean
     }
@@ -27,7 +28,7 @@ export const install = () => {
     if (route.transport === "console") debug({ __striderWebSocket: route.token, payload: stringify(envelope) })
     else route.binding?.(stringify(envelope))
   }
-  const add = (name: string, token: string, pattern: string, transport: string) => {
+  const add = (name: string, token: string, pattern: string, transport: string, rank: number) => {
     if (routes.some((route) => route.token === token)) return
     let match: (url: string) => boolean
     if (pattern.includes("*")) {
@@ -40,7 +41,7 @@ export const install = () => {
       const compiled = new global.URLPattern(pattern)
       match = (url) => compiled.test(url)
     } else match = (url) => url === pattern
-    const route = { name, token, match, transport, binding: transport === "binding" ? global[name] : undefined }
+    const route = { name, token, match, transport, rank, binding: transport === "binding" ? global[name] : undefined }
     // The page must not see the binding once the shim holds it.
     if (route.binding !== undefined && Object.getOwnPropertyDescriptor(global, name)?.configurable) delete global[name]
     routes.push(route)
@@ -150,7 +151,11 @@ export const install = () => {
       if (!["ws:", "wss:"].includes(url.protocol) || url.hash) {
         throw new global.DOMException("Invalid WebSocket URL", "SyntaxError")
       }
-      const route = [...routes].reverse().find((route) => route.match(url.href))
+      // The newest matching route of the highest rank: a page's routes come before its context's.
+      let route: typeof routes[number] | undefined
+      for (const each of routes) {
+        if (each.match(url.href) && (route === undefined || each.rank >= route.rank)) route = each
+      }
       if (route === undefined) return new Native(input, protocols)
       if (url.href.length > 8192) throw new global.DOMException("Routing URL exceeds 8192 characters", "SyntaxError")
       const offered: Array<string> = []
@@ -418,7 +423,7 @@ export const install = () => {
     }
   }
   const holder = {
-    add: (...args: [string, string, string, string]) => {
+    add: (...args: [string, string, string, string, number]) => {
       if (!active) {
         active = true
         global.WebSocket = Mock
@@ -443,7 +448,17 @@ export const install = () => {
 /** A bundle-local reference, never a property of the page global. */
 export const holder = "__strider_webSocketRouting__"
 
-export const source = (name: string, token: string, pattern: string, transport: "binding" | "console", bidi = false) =>
+/** A context's routes rank 0 and a page's 1: a socket goes to the newest matching route of the highest rank. */
+export type Rank = 0 | 1
+
+export const source = (
+  name: string,
+  token: string,
+  pattern: string,
+  transport: "binding" | "console",
+  rank: Rank,
+  bidi = false
+) =>
   `${holder} ??= (${install.toString()})();
   ${
     bidi ?
@@ -452,7 +467,7 @@ export const source = (name: string, token: string, pattern: string, transport: 
   }
   ${holder}.add(${JSON.stringify(name)},${JSON.stringify(token)},${JSON.stringify(pattern)},${
     JSON.stringify(transport)
-  });`
+  },${rank});`
 
 export const command = (token: string, value: unknown) =>
   `(holder) => holder.dispatch(${JSON.stringify(token)},${JSON.stringify(value)})`

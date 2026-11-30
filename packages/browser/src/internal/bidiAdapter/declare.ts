@@ -71,6 +71,77 @@ const removePreloads = Effect.fnUntraced(function*(state: State, scripts: State[
 })
 
 /**
+ * Registers WebSocket routing's preload scripts, one for each scope, with the routes of that scope. A document
+ * shares one routing holder among them, so the host reaches every route through it: where a page has routes of
+ * its own and its context has routes too, the page's script runs first and leaves its holder under a name only
+ * these two scripts know, and the context's script takes it and deletes the name before any script of the
+ * document runs.
+ */
+const addRoutingScripts = Effect.fnUntraced(function*(
+  state: State,
+  entries: ReadonlyArray<
+    Declarations.Registered & { declaration: Extract<Adapter.Declaration, { _tag: "InitScript" }> }
+  >,
+  next: Array<State["preloads"][number]>
+) {
+  const groups = new Map<string, Array<(typeof entries)[number]>>()
+  for (const entry of entries) {
+    if (entry.declaration.hostBridge === undefined) continue
+    const key = JSON.stringify(entry.scope)
+    groups.set(key, [...groups.get(key) ?? [], entry])
+  }
+  const contextOf = (scope: Adapter.DeclarationScope) => {
+    if (scope._tag !== "Page") return scope._tag === "UserContext" ? scope.context : undefined
+    const page = state.navigablesById.get(scope.page)
+    return page === undefined ? undefined : placement(page).context
+  }
+  const routedContexts = new Set(
+    [...groups.values()].flatMap(([first]) => first!.scope._tag === "UserContext" ? [first!.scope.context] : [])
+  )
+  const handoffs = new Map<string, string>()
+  const handoff = (context: string) => {
+    let name = handoffs.get(context)
+    if (name === undefined) {
+      name = `__strider_ws_holder_${crypto.randomUUID().replaceAll("-", "")}`
+      handoffs.set(context, name)
+    }
+    return name
+  }
+  const pageHandoffs = new Set<string>()
+  for (const [, routes] of groups) {
+    const scope = routes[0]!.scope
+    const context = contextOf(scope)
+    if (scope._tag === "Page" && context !== undefined && routedContexts.has(context)) pageHandoffs.add(context)
+  }
+  // Pages first: a document runs preload scripts in the order they were added
+  const ordered = [...groups.values()].sort((a, b) =>
+    (a[0]!.scope._tag === "Page" ? 0 : 1) - (b[0]!.scope._tag === "Page" ? 0 : 1)
+  )
+  for (const routes of ordered) {
+    const scope = routes[0]!.scope
+    const context = contextOf(scope)
+    const shared = context !== undefined && pageHandoffs.has(context) ? JSON.stringify(handoff(context)) : undefined
+    const bridges = routes.map((route) => route.declaration.hostBridge!)
+    const bindings = bridges.map((bridge, index) => `globalThis[${JSON.stringify(bridge.name)}] = sends[${index}];`)
+      .join("\n")
+    const body = routes.map((route) => route.declaration.source).join("\n")
+    const prologue = shared !== undefined && scope._tag !== "Page"
+      ? `let __strider_webSocketRouting__ = Object.getOwnPropertyDescriptor(globalThis, ${shared})?.value; ` +
+        `delete globalThis[${shared}];`
+      : "let __strider_webSocketRouting__;"
+    const epilogue = shared !== undefined && scope._tag === "Page"
+      ? `Object.defineProperty(globalThis, ${shared}, { value: __strider_webSocketRouting__, configurable: true });`
+      : ""
+    const { script } = yield* state.send(Script.addPreloadScript({
+      functionDeclaration: `(...sends) => { ${prologue} ${bindings} ${body} ${epilogue} }`,
+      arguments: bridges.map(HostBridge.channel),
+      ...scopeParams(state, scope)
+    }))
+    next.push({ script, declaration: routes[0]!.id, owners: routes.map((route) => route.id) })
+  }
+})
+
+/**
  * Registers the preload scripts for the scopes in order, environment phase first and broader scopes first. Any
  * change registers them all again, which only affects documents created after it.
  */
@@ -97,25 +168,12 @@ const reconcileScripts = Effect.fnUntraced(function*(state: State) {
   const previous = state.preloads
   const next: Array<State["preloads"][number]> = []
   const installed = yield* Effect.gen(function*() {
-    const routingScopes = new Set<string>()
+    let routed = false
     for (const entry of entries) {
       if (entry.declaration.hostBridge !== undefined) {
-        const key = JSON.stringify(entry.scope)
-        if (routingScopes.has(key)) continue
-        routingScopes.add(key)
-        const routes = entries.filter((candidate) =>
-          candidate.declaration.hostBridge !== undefined && JSON.stringify(candidate.scope) === key
-        )
-        const bridges = routes.map((route) => route.declaration.hostBridge!)
-        const bindings = bridges.map((bridge, index) => `globalThis[${JSON.stringify(bridge.name)}] = sends[${index}];`)
-          .join("\n")
-        const body = routes.map((route) => route.declaration.source).join("\n")
-        const { script } = yield* state.send(Script.addPreloadScript({
-          functionDeclaration: `(...sends) => { let __strider_webSocketRouting__; ${bindings} ${body} }`,
-          arguments: bridges.map(HostBridge.channel),
-          ...scopeParams(state, entry.scope)
-        }))
-        next.push({ script, declaration: entry.id, owners: routes.map((route) => route.id) })
+        if (routed) continue
+        routed = true
+        yield* addRoutingScripts(state, entries, next)
         continue
       }
       // Each script is a preload of its own, so what ran is kept where the next can look: a script runs only

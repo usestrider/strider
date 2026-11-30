@@ -39,7 +39,7 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
       entry("input.topLevelDesignMode", "unsupported", [noInput]),
       entry("input.frameBoundaries", "unsupported", [noInput]),
       entry("webSocketRouting", "partial", [
-        "explicit script consent and bestEffort timing; admission ceilings; main-world WebSocket only"
+        "explicit script consent, and bestEffort timing for a context's routes; admission ceilings; main-world WebSocket only"
       ]),
       entry("userContexts", "unsupported", [
         "stock WebKit's inspector makes no contexts or pages: the browser's own are observed"

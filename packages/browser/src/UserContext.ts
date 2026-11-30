@@ -374,8 +374,9 @@ export interface UserContext extends ObservedUserContext {
    * **Details**
    *
    * Requires explicit script consent. The shim also reaches loaded documents, but cannot capture existing sockets
-   * or constructors saved before installation. Newest matching registration wins. WebKit and attached Chromium
-   * require explicit bestEffort timing; Firefox refuses workers. Only dedicated workers started later are covered.
+   * or constructors saved before installation. A page's own routes (`Page.routeWebSocket`) come first; among the
+   * context's, the newest matching registration wins. WebKit and attached Chromium require explicit bestEffort timing,
+   * since they can't arm a new popup before its first script; Firefox refuses workers. Only dedicated workers started later are covered.
    *
    * A pattern that doesn't start with `*` or a scheme resolves against the context's `baseURL`, with the base's
    * `http:` made `ws:` and its `https:` made `wss:`: with a base of `http://localhost:3000/`, `"/socket"` routes

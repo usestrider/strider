@@ -41,7 +41,7 @@ const setup = (BlobConstructor = Blob) => {
     }
   })
   const holder = vm.runInContext(`(${install.toString()})()`, context)
-  holder.add("bridge", "token", "ws://example.com/socket", "console")
+  holder.add("bridge", "token", "ws://example.com/socket", "console", 0)
   vm.runInContext(`globalThis.ws = new WebSocket("ws://example.com/socket")`, context)
   const dispatch = (command: object): Promise<void> => holder.dispatch("token", { id: "1", ...command })
   const waitFor = (count: number) =>
@@ -74,6 +74,33 @@ describe("WebSocket shim admission and conversion", () => {
     )
   })
 
+  it("routes a socket to the newest matching route of the highest rank", () => {
+    const created: Array<string> = []
+    const context = vm.createContext({
+      URL,
+      EventTarget,
+      Event,
+      WebSocket: class Native {},
+      Blob,
+      location: { href: "http://example.com/" },
+      console: {
+        debug: (object: { payload: string }) => {
+          const envelope = JSON.parse(object.payload)
+          if (envelope.type === "create") created.push(envelope.token)
+        }
+      },
+      queueMicrotask
+    })
+    const holder = vm.runInContext(`(${install.toString()})()`, context)
+    holder.add("bridge", "page", "ws://example.com/**", "console", 1)
+    holder.add("bridge", "context", "ws://example.com/**", "console", 0)
+    holder.add("bridge", "other", "ws://other.com/**", "console", 0)
+    vm.runInContext(`new WebSocket("ws://example.com/socket"); new WebSocket("ws://other.com/socket")`, context)
+    holder.add("bridge", "newer page", "ws://example.com/**", "console", 1)
+    vm.runInContext(`new WebSocket("ws://example.com/socket")`, context)
+    assert.deepStrictEqual(created, ["page", "other", "newer page"])
+  })
+
   it("does not publish the captured holder on the page global", async () => {
     const { context, dispatch } = setup()
     vm.runInContext(
@@ -99,7 +126,7 @@ describe("WebSocket shim admission and conversion", () => {
     })
     vm.runInContext(`globalThis.sealed = globalThis.__binding`, context)
     vm.runInContext(
-      `(${install.toString()})().add("__binding", "token", "ws://example.com/socket", "binding")`,
+      `(${install.toString()})().add("__binding", "token", "ws://example.com/socket", "binding", 0)`,
       context
     )
     assert.strictEqual(vm.runInContext(`typeof globalThis.__binding`, context), "undefined")

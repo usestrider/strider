@@ -664,9 +664,14 @@ for (const [name, backend] of backends) {
             yield* first.goto(fixture)
             const second = yield* first.context.newPage
             yield* second.goto(fixture)
-            const routed = { page: yield* ask(first), other: yield* ask(second) }
+            // The page sees none of the names the routes' scripts use
+            const leaked = yield* first.evaluateInMainWorld(() =>
+              Object.getOwnPropertyNames(globalThis).filter((name) => name.startsWith("__strider"))
+            )
+            const routed = { leaked, page: yield* ask(first), other: yield* ask(second) }
             yield* route.remove
             assert.deepStrictEqual({ ...routed, removed: yield* ask(first) }, {
+              leaked: [],
               page: "page",
               other: "context after",
               removed: "context after"

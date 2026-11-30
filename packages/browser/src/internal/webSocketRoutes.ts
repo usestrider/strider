@@ -1,4 +1,4 @@
-/** Context-owned WebSocket declarations, detached handlers and conservative cross-realm credit leases. */
+/** Context- and page-owned WebSocket declarations, detached handlers and conservative cross-realm credit leases. */
 import * as Cause from "effect/Cause"
 import * as Deferred from "effect/Deferred"
 import * as Duration from "effect/Duration"
@@ -86,6 +86,8 @@ interface Connection {
 export const register = <E, R>(
   runtime: Runtime.Runtime,
   entry: Model.ContextEntry,
+  /** The page the routes are for, or none for the whole context. */
+  page: Model.PageEntry | undefined,
   handler: (connection: WebSocketRoute.Connection) => Effect.Effect<void, E, R>,
   given: Url.Pattern | string,
   options: WebSocketRoute.Options
@@ -112,7 +114,9 @@ export const register = <E, R>(
         )
       )
     }
+    // A page's route reaches no popup, and its page's later documents are armed before their scripts
     if (
+      page === undefined &&
       (adapter.info.protocol === "webkit" || (adapter.info.protocol === "cdp" && adapter.ownership === "attached")) &&
       options.timing !== "bestEffort"
     ) {
@@ -144,7 +148,8 @@ export const register = <E, R>(
     const transport = adapter.info.protocol === "webkit" ? "console" : "binding"
     // The shim compares an exact URL as it is, so it gets the URL as the browser writes it.
     const shimPattern = UrlPattern.normalize(pattern)
-    const source = Shim.source(name, token, shimPattern, transport, adapter.info.protocol === "bidi")
+    const rank: Shim.Rank = page === undefined ? 0 : 1
+    const source = Shim.source(name, token, shimPattern, transport, rank, adapter.info.protocol === "bidi")
     const allocation = Allocation.make()
     const accounting = allocation.budget
     const connections = new Map<string, Connection>()
@@ -844,7 +849,10 @@ export const register = <E, R>(
     )
     yield* Effect.addFinalizer(() => remove)
     yield* Effect.gen(function*() {
-      yield* adapter.declare({ _tag: "UserContext", context: entry.id }, {
+      const scope: Adapter.DeclarationScope = page === undefined
+        ? { _tag: "UserContext", context: entry.id }
+        : { _tag: "Page", page: page.id }
+      yield* adapter.declare(scope, {
         _tag: "InitScript",
         source,
         world: { _tag: "Main" },
@@ -856,8 +864,9 @@ export const register = <E, R>(
       }).pipe(Scope.provide(bridgeScope), Effect.mapError(mapped))
       // Install into already loaded documents as well as future ones. Existing sockets remain native.
       const current = yield* entry.state.get
-      for (const page of current.pages) {
-        const state = yield* page.state.get
+      for (const each of current.pages) {
+        if (page !== undefined && each.id !== page.id) continue
+        const state = yield* each.state.get
         const documents = [
           ...(state.status._tag === "Open" ? [state.status.document.id] : []),
           ...state.frames.flatMap((frame) => Option.toArray(frame.document))
@@ -873,7 +882,7 @@ export const register = <E, R>(
                   const holder = old ?? (${Shim.install.toString()})();
                   holder.add(${JSON.stringify(name)}, ${JSON.stringify(token)}, ${JSON.stringify(shimPattern)}, ${
                     JSON.stringify(transport)
-                  });
+                  }, ${rank});
                   return holder;
                 }`,
                   arguments: old === undefined ? [] : [{ _tag: "Handle", handle: old.handle }],
@@ -905,4 +914,8 @@ export const register = <E, R>(
       }
     }).pipe(Effect.onError(() => remove))
     return { remove }
-  }).pipe(Operation.named("UserContext.routeWebSocket", { attributes: { "browser.context.id": entry.id } }))
+  }).pipe(
+    page === undefined
+      ? Operation.named("UserContext.routeWebSocket", { attributes: { "browser.context.id": entry.id } })
+      : Operation.named("Page.routeWebSocket", { attributes: { "browser.page.id": page.id } })
+  )
