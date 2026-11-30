@@ -38,7 +38,7 @@ Use `fixed` for a date the page only shows, `offset` to run in the future or the
 
 `Temporal.Now` reads the clock's time too, in the page's own time zone unless given one, and a signal from
 `AbortSignal.timeout` aborts when the clock reaches its time, as a timer fires. Here the page shows today's date
-and gives up on its report after 30 seconds:
+and gives up waiting after 30 seconds:
 
 ```ts
 import { Expect, Page } from "@usestrider/browser"
@@ -49,9 +49,9 @@ const reportTimesOut = Effect.fn("reportTimesOut")(function*(page: Page.Page) {
   yield* page.setContent(`
     <p id="date"></p><p id="report">Loading</p>
     <script>
-      document.getElementById("date").textContent = "Report for " + Temporal.Now.plainDateISO("UTC")
-      fetch("https://app.example.com/report", { signal: AbortSignal.timeout(30_000) }).catch((error) => {
-        if (error.name === "TimeoutError") document.getElementById("report").textContent = "The report took too long"
+      document.getElementById("date").textContent = "Report for " + Temporal.Now.plainDateISO("UTC").toString()
+      AbortSignal.timeout(30_000).addEventListener("abort", () => {
+        document.getElementById("report").textContent = "The report took too long"
       })
     </script>`)
   yield* page.getByText("Report for 2026-01-01").pipe(Expect.toBeVisible)
