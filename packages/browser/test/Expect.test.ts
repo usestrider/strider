@@ -4,6 +4,7 @@ import { Browser, Condition, Deadline, Expect, type Locator, Target } from "@use
 import * as Clock from "effect/Clock"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
+import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import * as Option from "effect/Option"
 import { TestClock } from "effect/testing"
@@ -667,4 +668,14 @@ describe("Expect.withChecks watch ownership", () => {
         assert.strictEqual(active.size, 0)
       })).pipe(Effect.provide(layer))
     }))
+})
+
+describe("Expect.toBeChecked options", () => {
+  it.effect("dies when indeterminate is combined with checked", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      const options = { checked: true, indeterminate: true } as unknown as Expect.CheckedOptions
+      const exit = yield* page.locator("input").pipe(Expect.toBeChecked(options), Effect.exit)
+      assert(Exit.hasDies(exit), String(exit))
+    })).pipe(Effect.provide(Browser.layerTest(""))))
 })
