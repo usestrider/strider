@@ -9,6 +9,8 @@
  *                                                  each roll (`--check` fails if any has)
  *   strider-codegen keyboards [--check]            packages/browser/src/internal/keyboardLayouts.ts, from
  *                                                  CLDR's keyboard data in keyboards/source
+ *   strider-codegen timezones [--check]            packages/browser/src/internal/timeZones.ts, from the IANA time
+ *                                                  zone database in timezones/source
  *   strider-codegen trace-contract <checkout>      whether a Playwright checkout's snapshot files are the ones the
  *                                                  trace capture's contract was read from (trace-contract.json;
  *                                                  research/playwright-trace-snapshots.md); run on each roll
@@ -31,6 +33,7 @@ import { CodegenError, fromThrown } from "./CodegenError.ts"
 import { emit } from "./Emit.ts"
 import * as Keyboards from "./Keyboards.ts"
 import { auditCorrections, Backend, build, outputs, protocolDirectory, serialize } from "./Pipeline.ts"
+import * as TimeZones from "./TimeZones.ts"
 
 const sources: Record<Backend, string> = {
   cdp: "the Chrome DevTools Protocol, devtools-protocol 0.0.1696802 (Chrome 155)",
@@ -162,6 +165,29 @@ const keyboards = Command.make("keyboards", { check }, ({ check }) =>
     )
   }))
 
+const timezones = Command.make("timezones", { check }, ({ check }) =>
+  Effect.gen(function*() {
+    const fs = yield* FileSystem.FileSystem
+    const path = yield* Path.Path
+    const root = process.cwd()
+    const directory = path.join(root, "packages/tools/codegen/timezones/source")
+    const files: Array<string> = []
+    for (const name of TimeZones.sources) files.push(yield* fs.readFileString(path.join(directory, name)))
+    const zoneTab = yield* fs.readFileString(path.join(directory, "zone.tab"))
+    const release = (yield* fs.readFileString(path.join(directory, "version"))).trim()
+    const names = yield* Effect.try({
+      try: () => TimeZones.names(files, zoneTab),
+      catch: fromThrown
+    })
+    const file = path.join(root, "packages/browser/src/internal/timeZones.ts")
+    const formatted = yield* format(root, path.relative(root, file), TimeZones.emit(release, names))
+    const written = yield* writeOrCheck(file, formatted, check, "pnpm codegen:timezones")
+    yield* Console.log(
+      `timezones ${release}: ${names.primary.length} primary, ${names.links.size} links` +
+        (check ? "; up to date" : written ? "; written" : "; unchanged")
+    )
+  }))
+
 const traceContract = Command.make(
   "trace-contract",
   { checkout: Argument.String("checkout") },
@@ -189,7 +215,7 @@ const traceContract = Command.make(
 )
 
 const cli = Command.make("strider-codegen").pipe(
-  Command.withSubcommands([model, generate, auditCommand, keyboards, traceContract])
+  Command.withSubcommands([model, generate, auditCommand, keyboards, timezones, traceContract])
 )
 
 Command.run(cli, { version: "0.0.0" }).pipe(
