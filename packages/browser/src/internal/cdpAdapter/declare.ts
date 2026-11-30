@@ -241,6 +241,8 @@ const applyOverride = (
         return Emulation.setFocusEmulationEnabled({ enabled: target.page?.context.focusEmulated === true }).pipe(on)
       case "CacheDisabled":
         return sendCache(target, cacheDisabled(state, target, effective), on)
+      case "ServiceWorkersBypassed":
+        return Network.setBypassServiceWorker({ bypass: false }).pipe(on)
     }
   }
   switch (override._tag) {
@@ -285,6 +287,8 @@ const applyOverride = (
       }).pipe(on)
     case "CacheDisabled":
       return sendCache(target, cacheDisabled(state, target, effective), on)
+    case "ServiceWorkersBypassed":
+      return Network.setBypassServiceWorker({ bypass: override.bypassed }).pipe(on)
   }
 }
 

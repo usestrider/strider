@@ -586,6 +586,8 @@ export type Override =
   | { readonly _tag: "Touch"; readonly enabled: boolean; readonly maxTouchPoints: number }
   | { readonly _tag: "FocusEmulation"; readonly enabled: boolean }
   | { readonly _tag: "CacheDisabled"; readonly disabled: boolean }
+  /** Whether the scope's requests go past any service worker to the network. */
+  | { readonly _tag: "ServiceWorkersBypassed"; readonly bypassed: boolean }
 
 /** A host transport that belongs to one declaration: a WebSocket routing or a binding. */
 export interface HostBridge {
