@@ -14,10 +14,13 @@ export type Zone =
   /** A UTC offset, as `±HH:MM`. */
   | { readonly _tag: "Offset"; readonly offset: string }
 
-/** Each name, by its lowercase form, with its spelling and its primary name. */
+/** A name with its ASCII letters in lowercase: ECMAScript matches names without regard to ASCII case alone. */
+const fold = (name: string) => name.replace(/[A-Z]/g, (letter) => letter.toLowerCase())
+
+/** Each name, by its folded form, with its spelling and its primary name. */
 const names = new Map<string, readonly [name: string, primary: string]>([
-  ...TimeZones.primary.map((name) => [name.toLowerCase(), [name, name]] as const),
-  ...Object.entries(TimeZones.links).map(([name, primary]) => [name.toLowerCase(), [name, primary]] as const)
+  ...TimeZones.primary.map((name) => [fold(name), [name, name]] as const),
+  ...Object.entries(TimeZones.links).map(([name, primary]) => [fold(name), [name, primary]] as const)
 ])
 
 const ecmaScriptOffset = /^([+-])([01]\d|2[0-3])(?::?([0-5]\d))?$/
@@ -25,7 +28,7 @@ const icuOffset = /^GMT([+-])([01]\d|2[0-3]):([0-5]\d)$/
 
 /** The zone `input` names, or `undefined` if Strider doesn't accept it. */
 export const parse = (input: string): Zone | undefined => {
-  const named = names.get(input.toLowerCase())
+  const named = names.get(fold(input))
   if (named !== undefined) return { _tag: "Named", name: named[0], primary: named[1] }
   const offset = ecmaScriptOffset.exec(input) ?? icuOffset.exec(input)
   if (offset === null) return undefined
