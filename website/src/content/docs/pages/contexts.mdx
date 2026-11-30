@@ -229,7 +229,9 @@ isn't an absolute URL fails with `InvalidInput`; without one, a relative `goto` 
 ## Settings for a while
 
 `emulate`, `grant`, and `deny` apply settings for a state only some steps should see, such as the network dropping
-or a permission granted after a prompt, and restore what was there when their scope closes. `emulate` works on a
+or a permission granted after a prompt, and restore what was there when their scope closes, except that a page
+blocked from service workers keeps refusing registration until it navigates
+([Blocking service workers](#blocking-service-workers)). `emulate` works on a
 context, for every page in it, popups included, or on a page, for that page alone; `grant` and `deny` work only on a
 context, and not on WebKit:
 
@@ -306,6 +308,9 @@ const pricesFromServer = Effect.fn("pricesFromServer")(function*(page: Page.Page
   }))
 })
 ```
+
+When its scope closes, requests reach the worker again at once, but the document loaded under the block keeps
+refusing registration until it navigates.
 
 Firefox can't send requests past a worker already registered, so it accepts the block only in a new context's
 options, where none can exist yet, and `emulate` fails with `Unsupported`. WebKit refuses it everywhere, a new
