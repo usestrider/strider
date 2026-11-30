@@ -112,6 +112,13 @@ const sending = <E>(
     )
   }).pipe(Operation.named(operation, { attributes: { "browser.page.id": owner.page.id } }))
 
+/** Fails with `Unsupported`, before anything is sent, for a side button the backend can't deliver. */
+const sideButton = Effect.fnUntraced(function*(owner: Owner, operation: string, button: Mouse.Button | undefined) {
+  if (button !== "back" && button !== "forward") return
+  const missing = yield* unsupported(owner, "input.sideButtons")
+  if (Option.isSome(missing)) return yield* Effect.fail(mouseError(operation)(missing.value, Operation.idNow()))
+})
+
 /** Whether the backend reports a capability as unsupported, with its limitations. */
 const unsupported = (owner: Owner, capability: string) =>
   Effect.map(SubscriptionRef.get(owner.runtime.model.adapter.capabilities), (capabilities) => {
@@ -328,18 +335,27 @@ export const mouse = (owner: Owner): Mouse.Mouse => ({
         return yield* Effect.fail(mouseError("Mouse.click")(missing.value, Operation.idNow()))
       }
     }
+    yield* sideButton(owner, "Mouse.click", options?.button)
     yield* sending(
       owner,
       "Mouse.click",
       mouseError("Mouse.click"),
       (state) =>
-        Input.click(state, { x: at.x, y: at.y }, options?.button ?? "left", options?.clickCount ?? 1, modifiers),
+        Input.click(
+          state,
+          { x: at.x, y: at.y },
+          options?.button ?? "left",
+          options?.clickCount ?? 1,
+          modifiers,
+          options?.steps ?? 1
+        ),
       (state) => {
         state.position = { x: at.x, y: at.y }
       }
     )
   }),
   hold: Effect.fnUntraced(function*(button: Mouse.Button) {
+    yield* sideButton(owner, "Mouse.hold", button)
     yield* sending(
       owner,
       "Mouse.hold",

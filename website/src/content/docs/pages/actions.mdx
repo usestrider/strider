@@ -26,7 +26,16 @@ const openRowMenu = Effect.fn("openRowMenu")(function*(page: Page.Page, name: st
   const row = page.getByRole("row").filter({ hasText: name })
   yield* row.click({ button: "right" })
 })
+
+const selectIntro = Effect.fn("selectIntro")(function*(page: Page.Page) {
+  yield* page.locator("article p").first.click({ clickCount: 3, steps: 5 })
+})
 ```
+
+A click's `clickCount` presses that many times, so 3 selects a paragraph, and its `steps` moves the pointer there in
+that many moves first. The `"back"` and `"forward"` buttons reach the page as `MouseEvent.button` 3 and 4; Chromium
+then goes back or forward in the page's history unless a `mouseup` listener cancels it, and WebKit can't send them,
+so a click with either fails with `Unsupported` there.
 
 | Action                        | Does                                                                      |
 | ----------------------------- | ------------------------------------------------------------------------- |

@@ -200,6 +200,7 @@ export const capabilities = (info: Browser.Info, ownership: Adapter.ConnectOptio
         "WebDriver BiDi has no command for it, so Strider inserts the text with the page's editing command, which sends no key events, and dispatches the beforeinput before it itself, untrusted (isTrusted is false), since WebDriver BiDi sends none"
       ]),
       entry("input.pointerModifiers", "supported", ["modifiers are held as keys; a mouse event's flags are ignored"]),
+      entry("input.sideButtons", "supported"),
       entry("input.fractionalPointer", "partial", [
         "Strider sends the exact point, but Firefox delivers pointer events at whole pixels, up to half a pixel away"
       ]),

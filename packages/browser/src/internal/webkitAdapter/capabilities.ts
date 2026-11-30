@@ -75,6 +75,7 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
       entry("input.insertText", "unsupported", [noInput]),
       entry("input.pointerModifiers", "unsupported", [noInput]),
       entry("input.fractionalPointer", "unsupported", [noInput]),
+      entry("input.sideButtons", "unsupported", [noInput]),
       entry("input.dragAndDrop", "unsupported", [noInput]),
       entry("input.touch", "unsupported", [noInput]),
       // An intercept never sees the requests of a page a service worker controls, even those the worker passes to
@@ -316,6 +317,9 @@ export const launchedCapabilities = (info: Browser.Info, video = false) => {
     "input.pointerModifiers": ["supported", []],
     "input.fractionalPointer": ["partial", [
       "Strider sends the exact point, but WebKit delivers pointer events at whole pixels, truncating the fraction"
+    ]],
+    "input.sideButtons": ["unsupported", [
+      "WebKitGTK's Automation delivers the back and forward buttons as the middle button"
     ]],
     "input.dragAndDrop": ["unsupported", ["untested with Automation's pointer"]],
     "input.touch": ["unsupported", ["WebKitGTK builds its Automation without touch"]],
