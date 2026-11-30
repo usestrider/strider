@@ -1295,7 +1295,11 @@ launching process's. A replacement says everything the browser sees in one value
 such as `DISPLAY`, is ordinary object code, `const { DISPLAY, ...env } = process.env`. Merging was rejected: it needs
 a second rule, such as `undefined` meaning remove, to take a variable away, and it leaves what the browser sees
 depending on the launching process as well as on the option. Stock WebKit's launch still sets the few variables it
-needs to run, which the option's documentation names.
+needs to run, which the option's documentation names. Unless core dumps are on, the browser starts through `/bin/sh`,
+which turns them off, so it also gets the variables the shell sets for itself, such as `PWD` and `SHLVL`. Running the
+browser through `env -i` was rejected, since `env` reads an executable whose path holds `=`, as Nix store paths can, as
+a variable; so was starting without the shell when `env` is given, which would report a crash late, after its core is
+written, in exactly those launches.
 
 ## Retain Chromium's startup window by default
 

@@ -536,7 +536,13 @@ export interface LaunchOptions {
    *
    * WebKit's launch still sets what it needs over it: `WEBKIT_INSPECTOR_SERVER`, the address it connects on;
    * `XDG_DATA_HOME`, `XDG_CACHE_HOME`, and `XDG_CONFIG_HOME`, inside the profile; and, with a proxy, `http_proxy`,
-   * `https_proxy`, `all_proxy`, `no_proxy`, and their upper-case names. Chromium and Firefox get exactly this environment.
+   * `https_proxy`, `all_proxy`, `no_proxy`, and their upper-case names.
+   *
+   * **Gotchas**
+   *
+   * Unless `coreDumps` is `true`, the browser starts through `/bin/sh`, which turns core dumps off, so it also gets
+   * the variables the shell sets for itself, such as `PWD` and `SHLVL`. Nothing else of the launching process's
+   * environment reaches it. With `coreDumps: true`, and on Windows, the browser gets exactly this environment.
    *
    * **Example** (Launching without a display, in another time zone)
    *
