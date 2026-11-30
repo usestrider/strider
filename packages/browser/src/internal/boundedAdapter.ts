@@ -85,6 +85,7 @@ const methods: { readonly [K in Method]: K extends Release ? typeof release : Ki
   declare: write("the declaration"),
   screenshot: read("the screenshot"),
   pdf: read("the PDF"),
+  pdfStream: read("the PDF"),
   accessibilityTree: read("the accessibility tree"),
   screencast: write("starting the screencast"),
   video: write("starting the video"),

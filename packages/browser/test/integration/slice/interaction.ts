@@ -4027,6 +4027,53 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           }), timeout)
       }
 
+      it.effect(
+        "expects an indeterminate checkbox, native or aria-checked mixed, and an unchecked one",
+        () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<input id="native" type="checkbox"><div id="aria" role="checkbox" aria-checked="mixed">Mixed</div><input id="checked" type="checkbox" checked><input id="unchecked" type="checkbox"><script>document.querySelector("#native").indeterminate = true</script>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              yield* page.locator("#native").pipe(
+                Expect.toBeChecked({ indeterminate: true }),
+                Deadline.within("1 second")
+              )
+              yield* page.locator("#aria").pipe(
+                Expect.toBeChecked({ indeterminate: true }),
+                Deadline.within("1 second")
+              )
+              yield* page.locator("#unchecked").pipe(
+                Expect.toBeChecked({ checked: false }),
+                Deadline.within("1 second")
+              )
+              const error = yield* page.locator("#checked").pipe(
+                Expect.toBeChecked({ indeterminate: true }),
+                Deadline.within("300 millis"),
+                Effect.flip
+              )
+              assert(Expect.isExpectationFailed(error), String(error))
+              assert.strictEqual(error.condition, "to be indeterminate")
+              assert.deepStrictEqual(Option.map(error.last, (entry) => entry.value), Option.some("checked"))
+            }))
+          }),
+        timeout
+      )
+
+      it.effect("waits for a checkbox to become indeterminate", () =>
+        Effect.gen(function*() {
+          const { url } = yield* fixture(() =>
+            `<input id="box" type="checkbox"><script>setTimeout(() => { document.querySelector("#box").indeterminate = true }, 200)</script>`
+          )
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            yield* page.locator("#box").pipe(Expect.toBeChecked({ indeterminate: true }), Deadline.within("1 second"))
+          }))
+        }), timeout)
+
       for (
         const role of [
           "checkbox",
@@ -7159,6 +7206,54 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                 setTimeout(() => document.querySelector("#raw")!.setAttribute("class", "ready"), 100)
               })
               yield* page.locator("#raw").pipe(Expect.toHaveClass(/^ready$/g))
+            }))
+          }),
+        timeout
+      )
+
+      it.effect(
+        "expects contained classes in any order, ordered class lists and added classes with failure evidence",
+        () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<div id="raw" class=" foo  bar baz "></div><div id="missing"></div><div id="nbsp" class="foo\u00a0bar"></div><div id="ascii" class="foo bar"></div><svg class="icon active"></svg><ul><li class="first item"></li><li class="second item"></li></ul>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url)
+              yield* page.locator("#raw").pipe(Expect.toContainClass("  baz\tfoo "))
+              yield* Expect.toContainClass(page.locator("#missing"), "")
+              yield* page.locator("svg").pipe(Expect.toContainClass("active icon"))
+              // Class names split on ASCII whitespace only, as the class attribute does
+              yield* page.locator("#nbsp").pipe(Expect.toContainClass("foo\u00a0bar"))
+              yield* page.locator("li").pipe(Expect.toContainClass(["first", "item second"]))
+              yield* page.locator(".absent").pipe(Expect.toContainClass([]))
+              for (
+                const [selector, expected, observed] of [
+                  ["#raw", "foo ba", " foo  bar baz "],
+                  ["#nbsp", "foo", "foo\u00a0bar"],
+                  ["#ascii", "foo\u00a0bar", "foo bar"],
+                  ["li", "item", { matches: 2 }],
+                  ["li", ["second", "first"], ["first item", "second item"]],
+                  ["li", ["item"], ["first item", "second item"]]
+                ] as const
+              ) {
+                const error = yield* page.locator(selector).pipe(
+                  Expect.toContainClass(expected),
+                  Deadline.within("500 millis"),
+                  Effect.flip
+                )
+                assert(Expect.isExpectationFailed(error), String(error))
+                for (const entry of error.history) {
+                  assert.deepStrictEqual(entry.value, observed)
+                }
+                assert.deepStrictEqual(error.last, Option.fromNullishOr(error.history.at(-1)))
+                assert(error.condition.startsWith("to contain the class "))
+              }
+              yield* page.evaluateInMainWorld(() => {
+                setTimeout(() => document.querySelector("#raw")!.classList.add("ready"), 100)
+              })
+              yield* page.locator("#raw").pipe(Expect.toContainClass("ready foo"))
             }))
           }),
         timeout

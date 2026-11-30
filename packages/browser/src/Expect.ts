@@ -247,7 +247,21 @@ export const toBeEnabled: Matcher<Locator.ReadonlyLocator> = (locator) => Expect
 export const toBeDisabled: Matcher<Locator.ReadonlyLocator> = (locator) => ExpectImpl.toBeDisabled(locator)
 
 /**
- * Expects the one match to be checked.
+ * Expects the one match to be checked, unchecked, or indeterminate.
+ *
+ * **Details**
+ *
+ * With no options it waits for a checked element, and with `checked: false` for an unchecked one; both read what
+ * `isChecked` reads. With `indeterminate: true` it waits for the mixed state instead: a checkbox input whose
+ * `indeterminate` property is set, or `aria-checked="mixed"` on a `checkbox`, `menuitemcheckbox`, `option`, or
+ * `treeitem`. A `radio`, `menuitemradio`, or `switch` has no mixed state, so `aria-checked="mixed"` reads as
+ * unchecked on them. An element that isn't checkable never passes, and a failure reports what it found as
+ * `"checked"`, `"unchecked"`, `"indeterminate"`, or `"not checkable"`.
+ *
+ * **Gotchas**
+ *
+ * - `indeterminate: true` can't be combined with `checked`: the types reject it, and a call that gets past them
+ *   dies.
  *
  * **Example** (Checking the default shipping option)
  *
@@ -264,11 +278,68 @@ export const toBeDisabled: Matcher<Locator.ReadonlyLocator> = (locator) => Expec
  * )
  * ```
  *
+ * **Example** (Waiting for a partly selected list)
+ *
+ * ```ts import.meta.vitest
+ * import { Expect, Page } from "@usestrider/browser"
+ * import { Effect } from "effect"
+ *
+ * const someSelected = Effect.fn("someSelected")(
+ *   function*(page: Page.Page) {
+ *     yield* page.getByRole("checkbox", { name: "Apples" }).check()
+ *     yield* page.getByRole("checkbox", { name: "Select all" }).pipe(
+ *       Expect.toBeChecked({ indeterminate: true })
+ *     )
+ *     yield* page.getByRole("checkbox", { name: "Pears" }).pipe(
+ *       Expect.toBeChecked({ checked: false })
+ *     )
+ *   }
+ * )
+ * ```
+ *
  * @stability unstable
  * @category matchers
  * @since 0.1.0
  */
-export const toBeChecked: Matcher<Locator.ReadonlyLocator> = (locator) => ExpectImpl.toBeChecked(locator)
+export const toBeChecked: DualMatcher<Locator.ReadonlyLocator, [options?: CheckedOptions | undefined]> = dual(
+  (args) => Locator.isLocator(args[0]),
+  (locator: Locator.ReadonlyLocator, options?: CheckedOptions | undefined) => ExpectImpl.toBeChecked(locator, options)
+)
+
+/**
+ * The options of `toBeChecked`: the state to wait for, checked or unchecked, or indeterminate, never both.
+ *
+ * **Example** (Waiting for an unchecked box)
+ *
+ * ```ts import.meta.vitest
+ * import { Expect, Page } from "@usestrider/browser"
+ * import { Effect } from "effect"
+ *
+ * const unchecked: Expect.CheckedOptions = { checked: false }
+ *
+ * const optedOut = Effect.fn("optedOut")(function*(page: Page.ReadonlyPage) {
+ *   yield* page.getByRole("checkbox", { name: "Newsletter" }).pipe(
+ *     Expect.toBeChecked(unchecked)
+ *   )
+ * })
+ * ```
+ *
+ * @stability unstable
+ * @category models
+ * @since 0.1.0
+ */
+export type CheckedOptions =
+  | {
+    /** Whether to wait for a checked element or an unchecked one. @default true */
+    readonly checked?: boolean | undefined
+    /** Waits for the mixed state when `true`, and can't be combined with `checked` then. @default false */
+    readonly indeterminate?: false | undefined
+  }
+  | {
+    readonly checked?: undefined
+    /** Waits for the mixed state instead of checked or unchecked. */
+    readonly indeterminate: true
+  }
 
 /**
  * Expects the one match to have focus.
@@ -602,6 +673,54 @@ export const toHaveClass: DualMatcher<
   2,
   (locator: Locator.ReadonlyLocator, expected: string | RegExp | ReadonlyArray<string | RegExp>) =>
     ExpectImpl.toHaveClass(locator, expected)
+)
+
+/**
+ * Expects the one match's class list to hold every class name in `expected`, or, given a list, as many matches as the
+ * list has entries, each holding its entry's class names in order.
+ *
+ * **When to use**
+ *
+ * Use to check the classes that matter while ignoring the rest; `toHaveClass` compares the whole class string.
+ *
+ * **Details**
+ *
+ * `expected` is split on ASCII whitespace (space, tab, line feed, form feed, and carriage return) into class names, as
+ * the `class` attribute is, and each must be one of the element's classes, whole and with its case; the order of the
+ * names and any other classes don't matter, so `"b a"` passes for `class="a b c"` and `"a"` doesn't pass for
+ * `class="ab"`. An empty string passes for any one match. Scalars retry zero or multiple matches; an empty array
+ * passes when nothing matches. Failures include the observed class strings or match count.
+ *
+ * **Gotchas**
+ *
+ * Other whitespace, such as a nonbreaking space, is part of a class name, as it is in the `class` attribute, so
+ * `"foo\u00a0bar"` names one class, not two.
+ *
+ * **Example** (Waiting for a tab to be selected)
+ *
+ * ```ts import.meta.vitest
+ * import { Expect, Page } from "@usestrider/browser"
+ * import { Effect } from "effect"
+ *
+ * const selectedTab = Effect.fn("selectedTab")(function*(page: Page.ReadonlyPage) {
+ *   yield* page.getByRole("tab", { name: "Settings" }).pipe(
+ *     Expect.toContainClass("selected")
+ *   )
+ *   yield* page.getByRole("tab").pipe(Expect.toContainClass(["", "selected", ""]))
+ * })
+ * ```
+ *
+ * @stability unstable
+ * @category matchers
+ * @since 0.1.0
+ */
+export const toContainClass: DualMatcher<
+  Locator.ReadonlyLocator,
+  [expected: string | ReadonlyArray<string>]
+> = dual(
+  2,
+  (locator: Locator.ReadonlyLocator, expected: string | ReadonlyArray<string>) =>
+    ExpectImpl.toContainClass(locator, expected)
 )
 
 /**

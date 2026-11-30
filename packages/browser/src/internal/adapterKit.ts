@@ -818,3 +818,10 @@ export const argument = <A>(
       }
     }
   })
+
+/**
+ * What a page evaluates to wait, before a print, until its fonts have settled: `document.fonts.ready`, which resolves
+ * once loading has finished, a font that failed included. A document without `document.fonts` doesn't wait.
+ */
+export const fontsSettled =
+  "typeof document.fonts === \"object\" && document.fonts !== null ? document.fonts.ready.then(() => {}) : undefined"

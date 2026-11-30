@@ -672,6 +672,11 @@ export type Declaration =
     readonly maxBytes: number
     /** Reserve native encoding overhead for decoded request-byte subscriptions; legacy collectors keep their encoded limit. */
     readonly decodedRequestBytes?: true | undefined
+    /**
+     * The response bodies are read as they arrive (`responseBodyChunks`), so the backend keeps them where chunks can
+     * be read from, rather than where they last longest.
+     */
+    readonly streamed?: true | undefined
   }
 
 /**
@@ -827,6 +832,12 @@ export interface PdfOptions {
   readonly footer: Option.Option<string>
   /** The page's CSS `@page` size over `paperWidth` and `paperHeight` (`pdf.preferCssPageSize`). */
   readonly preferCssPageSize: boolean
+  /** A tagged, accessible PDF (`pdf.tagged`). */
+  readonly tagged: boolean
+  /** An outline of the document's headings (`pdf.outline`). */
+  readonly outline: boolean
+  /** Printed once `document.fonts.ready` has settled. */
+  readonly waitForFonts: boolean
 }
 
 /** A cookie, as every backend can read and write it. */
@@ -1193,6 +1204,14 @@ export interface AdapterConnection {
     options: ScreenshotOptions
   ) => Effect.Effect<Uint8Array, AdapterError>
   readonly pdf: (page: Target.NavigableId, options: PdfOptions) => Effect.Effect<Uint8Array, AdapterError>
+  /**
+   * A page printed as PDF, its bytes read in chunks as the stream is pulled; what the browser holds of it is
+   * released when the scope closes.
+   */
+  readonly pdfStream: (
+    page: Target.NavigableId,
+    options: PdfOptions
+  ) => Effect.Effect<Stream.Stream<Uint8Array, AdapterError>, AdapterError, Scope.Scope>
 
   // Capabilities: what only some backends have; the others fail with `Unsupported`
   /**
@@ -1242,6 +1261,12 @@ export interface AdapterConnection {
   ) => Effect.Effect<void, AdapterError>
   readonly resetPermissions: (context: UserContext.Id) => Effect.Effect<void, AdapterError>
   readonly responseBody: (hop: NetworkRequest.HopId) => Effect.Effect<Uint8Array, AdapterError>
+  /**
+   * A hop's body as the browser receives it: the bytes so far, then each chunk, ending when the hop has loaded. Only
+   * a backend that reports chunks has it (`network.bodyChunks`). It isn't bounded by an operation, since a body may
+   * never end.
+   */
+  readonly responseBodyChunks?: ((hop: NetworkRequest.HopId) => Stream.Stream<Uint8Array, AdapterError>) | undefined
   /**
    * The body a hop's request sent; `None` without one (Q164). Kept only where `BodyCollection` was
    * declared before the request started; `Unsupported` (`body.notCollected`, `body.redirect`) where it wasn't kept.

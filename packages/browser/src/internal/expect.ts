@@ -206,7 +206,7 @@ export const expectLocator = (
 ) =>
   Effect.suspend(() => {
     if (!Locator.isLocator(subject)) return Effect.die(new Error("Expect: not a locator of this library"))
-    const { description, owner, steps } = subject as LocatorImpl
+    const { displayName: description, owner, steps } = subject as LocatorImpl
     return expectIn(
       { runtime: owner.runtime, page: owner.page, grant: owner.grant, steps, description },
       expectation,
@@ -688,7 +688,6 @@ const stateOf = (
     | "Hidden"
     | "Enabled"
     | "Disabled"
-    | "Checked"
     | "Focused"
     | "Editable"
     | "Empty"
@@ -702,7 +701,19 @@ export const toBeVisible = stateOf("Visible")("toBeVisible", "to be visible")
 export const toBeHidden = stateOf("Hidden")("toBeHidden", "to be hidden")
 export const toBeEnabled = stateOf("Enabled")("toBeEnabled", "to be enabled")
 export const toBeDisabled = stateOf("Disabled")("toBeDisabled", "to be disabled")
-export const toBeChecked = stateOf("Checked")("toBeChecked", "to be checked")
+/** The types exclude `checked` beside `indeterminate: true`; a call that gets past them dies. */
+export const toBeChecked = (locator: Locator.ReadonlyLocator, options?: Expect.CheckedOptions | undefined) =>
+  Effect.suspend(() => {
+    if (options?.indeterminate === true && options.checked !== undefined) {
+      return Effect.die(new Error("Expect.toBeChecked: indeterminate can't be combined with checked"))
+    }
+    const expected = options?.indeterminate === true
+      ? "indeterminate"
+      : options?.checked === false
+      ? "unchecked"
+      : "checked"
+    return expectLocator(locator, { _tag: "Checked", expected }, "toBeChecked", `to be ${expected}`)
+  })
 export const toBeFocused = stateOf("Focused")("toBeFocused", "to have focus")
 export const toBeEmpty = stateOf("Empty")("toBeEmpty", "to be empty")
 export const toBeEditable = stateOf("Editable")("toBeEditable", "to be editable")
@@ -746,6 +757,21 @@ export const toHaveClass = (
     { _tag: "Class", expected: all.map((each) => matcher(each, true)), list },
     "toHaveClass",
     `to have the class ${list ? `[${all.map(show).join(", ")}]` : show(all[0]!)}`
+  )
+}
+
+/** A class string's names, split on ASCII whitespace as the `class` attribute is. */
+const classNames = (classes: string): ReadonlyArray<string> =>
+  classes.split(/[\t\n\f\r ]+/).filter((name) => name !== "")
+
+export const toContainClass = (locator: Locator.ReadonlyLocator, expected: string | ReadonlyArray<string>) => {
+  const list = Array.isArray(expected)
+  const all = (list ? expected : [expected]) as ReadonlyArray<string>
+  return expectLocator(
+    locator,
+    { _tag: "ContainsClass", expected: all.map(classNames), list },
+    "toContainClass",
+    `to contain the class ${list ? `[${all.map(show).join(", ")}]` : show(all[0]!)}`
   )
 }
 
@@ -928,7 +954,7 @@ export const toSatisfy = (locator: Locator.ReadonlyLocator, fn: Function, args: 
   Effect.suspend(() => {
     if (!Locator.isLocator(locator)) return Effect.die(new Error("Expect: not a locator of this library"))
     const impl = locator as LocatorImpl
-    const { description, owner, steps } = impl
+    const { displayName: description, owner, steps } = impl
     const subject: InPage = { runtime: owner.runtime, page: owner.page, grant: owner.grant, steps, description }
     const operation = "Expect.toSatisfy"
     const condition = "to satisfy the page function"
@@ -1157,7 +1183,7 @@ export const toHaveJSProperty = (
       const failed = (handlerFailure?: Reason.LocatorHandlerFailed) =>
         failure(
           id,
-          subject.description,
+          subject.displayName,
           condition,
           started,
           history,
@@ -1236,7 +1262,7 @@ export const toHaveJSProperty = (
     }).pipe(Operation.named("Expect.toHaveJSProperty", {
       attributes: {
         "browser.page.id": subject.owner.page.id,
-        "browser.subject": subject.description,
+        "browser.subject": subject.displayName,
         "browser.property": path
       }
     }))

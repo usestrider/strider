@@ -1283,6 +1283,8 @@ appears. Returned refs retain their normal stale-ref guarantees if a field is re
 Rejected: inventing an implicit textbox role, which would change ordinary role queries; naming the field
 "Password", which would replace or invent an accessible name; and including its value, even under local capture.
 
+<a id="launch-profile-replaces-ignored-defaults"></a>
+
 ## Configure a launch's default context at launch, borrowed and never owned
 
 A launch takes `defaultContext`, the options `newContext` takes, and applies them to the default context before the
@@ -1293,6 +1295,20 @@ which each backend sets at launch for the default context alone. Options on `def
 control lasts only for the caller's scope, so the startup page would lose them midway, and it comes too late for the
 options a launch must set. A separate `ignoreDefaultArgs` was rejected too: the launch profile already states every
 flag a launch adds, so `LaunchProfile.stock`, or a profile with some arguments filtered out, says the same.
+
+## A launch's environment replaces the launching process's
+
+`env` is the browser process's whole environment, as in Playwright and Puppeteer, not variables merged over the
+launching process's. A replacement says everything the browser sees in one value, so leaving a variable out,
+such as `DISPLAY`, is ordinary object code, `const { DISPLAY, ...env } = process.env`. Merging was rejected: it needs
+a second rule, such as `undefined` meaning remove, to take a variable away, and it leaves what the browser sees
+depending on the launching process as well as on the option. Stock WebKit's launch still sets the few variables it
+needs to run, which the option's documentation names. Off Windows, unless core dumps are on, the browser starts through
+`/bin/sh`,
+which turns them off, so it also gets the variables the shell sets for itself, such as `PWD` and `SHLVL`. Running the
+browser through `env -i` was rejected, since `env` reads an executable whose path holds `=`, as Nix store paths can, as
+a variable; so was starting without the shell when `env` is given, which would report a crash late, after its core is
+written, in exactly those launches.
 
 ## Retain Chromium's startup window by default
 
@@ -2016,6 +2032,18 @@ only a page showing its actions waits before input. Compositing overlays into vi
 rejected: Firefox writes its own video file, which no frame passes through, and screenshots would lack them.
 Playwright's deprecated `fontSize` option is not built; `style.title` sets the title's font like any other CSS.
 
+## A streamed body is delivered on arrival, scoped to its subscription
+
+`NetworkResponse.next` and `stream` with `body: "stream"` deliver a response when its headers arrive, with its body as
+a `Stream` of byte chunks that reads what the subscription's body collection keeps, while its scope is open. Like a
+decoded body, it is collected only for a subscription that asks ([Pay for what you use](#pay-for-what-you-use)), and
+it fails with `BodyUnavailable` rather than hanging, so a body the browser dropped reads as an error. Unlike one, no
+deadline bounds it, since a body that never ends is what it is for. On Chromium, chunks come from a buffer in the
+renderer that keeping bodies past a navigation turns off, so a streamed collection doesn't keep them past one, and a
+page where another collection does reads its streamed bodies whole at their end. Rejected: a late
+`NetworkResponse.body(target, response)` read of any delivered response, which would need every body kept without a
+subscription asking for it.
+
 ## A context's base URL resolves what its pages are given, in one place
 
 `UserContext.Options.baseURL` is the one base a context's relative input resolves against, with no default. `goto`
@@ -2066,6 +2094,19 @@ the usual default, so `Numpad1` types `1`. A backend that can't send a key refus
 capability table. A `{ location }` option on a key value (`press("Control", { location: "right" })`) was rejected:
 it can't name a letter key by place regardless of layout, and code that drives keys by `code` would need translating.
 
+## A plain HAR's files stay in its directory
+
+A plain HAR names its body files by `_file`, relative to its directory, and `Route.fromHar` reads only files whose
+real path, symbolic links followed, is inside that directory; one outside fails as the handler is made. So the export
+refuses a `resourcesDir`, or an existing body file, that is outside the HAR's directory, the same check on the same
+real paths: every HAR an export writes then replays. Checking only the path's text, as Playwright does, was rejected:
+a link inside the directory would let a HAR name any file the process can read, or let an export write anywhere.
+Allowing an outside `resourcesDir` with `..` or absolute `_file` names was rejected too, since replay would then
+have to read wherever a HAR points. The check is of the files as they are when the handler is made or `exportHar`
+starts, and a directory changed while they are read or written isn't guarded against: Effect's portable
+`FileSystem` can't open a file without following links, or relative to a directory already checked, so guarding at
+the moment of use, which no second check could do, was rejected.
+
 ## Firefox launches expose `TestUtils` so pages can collect garbage
 
 `Page.collectGarbage` runs on all three browsers. Chromium and stock WebKit have a protocol command for it; WebDriver
@@ -2076,3 +2117,13 @@ Strider attaches to without the pref refuses the call as `Unsupported`, never as
 Firefox without garbage collection was rejected: a test that checks what a page leaves reachable would then run on two
 browsers of three. Setting the pref only in the `automation` profile was rejected too: a `stock` launch would lose
 the operation for a global it doesn't otherwise notice.
+
+## A PDF waits for the page's fonts by default
+
+`pdf` and `pdfStream` wait, under the operation's deadline, until the page's fonts have finished loading
+(`document.fonts.ready`) before printing, unless `waitForFonts: false`. A print taken while a web font is still
+loading lays its text out in a fallback font, which is rarely what a document meant, and the wait costs nothing on a
+page whose fonts have loaded; a font that never loads surfaces as the operation's `Timeout`, not a silently wrong
+document. The wait is Strider's own and the same on every backend that prints, though a browser's print may wait
+again on its own, as Firefox's does. Rejected: printing at once by default, as Playwright does, which
+leaves the caller to know that fonts load late and to wait for them by hand.

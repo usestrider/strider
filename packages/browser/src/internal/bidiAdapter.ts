@@ -73,6 +73,7 @@ export const capabilities = (info: Browser.Info, ownership: Adapter.ConnectOptio
       entry("network.sizes.responseBody", "partial"),
       entry("network.sizes.encoded", "supported"),
       entry("network.sizes.decoded", "unsupported"),
+      entry("network.bodyChunks", "unsupported", ["a streamed body is read whole once it has loaded"]),
       entry("network.timing.redirect", "supported"),
       entry("network.timing", "partial", [
         "context-creation opt-in; bounded original-instance observations with live owners",
@@ -264,6 +265,8 @@ export const capabilities = (info: Browser.Info, ownership: Adapter.ConnectOptio
       entry("screenshot.omitBackground", "unsupported", ["WebDriver BiDi has no background override"]),
       entry("pdf.headerFooter", "unsupported", ["WebDriver BiDi prints no header or footer"]),
       entry("pdf.preferCssPageSize", "unsupported", ["WebDriver BiDi prints at the size it is given"]),
+      entry("pdf.tagged", "unsupported", ["WebDriver BiDi prints no tagged PDF"]),
+      entry("pdf.outline", "unsupported", ["WebDriver BiDi prints no document outline"]),
       entry("cookies.partitioned", "unsupported", ["Firefox doesn't say which partition a cookie is in"]),
       entry("snapshot.clickListeners", "unsupported", ["WebDriver BiDi can't list event listeners"]),
       entry("capability.virtualAuthenticator", "unsupported", [
@@ -521,6 +524,7 @@ export const connect: (
       declare: (scope, declaration) => Declare.declare(state, scope, declaration),
       screenshot: (page, options) => Capture.screenshot(state, page, options),
       pdf: (page, options) => Capture.pdf(state, page, options),
+      pdfStream: (page, options) => Capture.pdfStream(state, page, options),
       accessibilityTree: () =>
         Effect.fail(Kit.unsupported("capability.axTree", "WebDriver BiDi has no accessibility tree")),
       screencast: () =>
