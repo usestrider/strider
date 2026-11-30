@@ -211,6 +211,109 @@ describe("Locator.toString", () => {
     }).pipe(Effect.scoped, Effect.provide(Browser.layerTest(""))))
 })
 
+describe("Locator.locator with a locator", () => {
+  it.effect("prints the other locator as the chain that runs inside each match", () =>
+    Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      assert.strictEqual(
+        String(page.locator("div").locator(page.locator("input"))),
+        `Locator(page.locator("div").locator(page.locator("input")))`
+      )
+      assert.strictEqual(
+        String(page.getByRole("cell").nth(1).within(page.getByRole("row"))),
+        `Locator(page.getByRole("row").locator(page.getByRole("cell").nth(1)))`
+      )
+    }).pipe(Effect.scoped, Effect.provide(Browser.layerTest(""))))
+
+  it.effect("drops the frame the other locator shares with this one, and reads a page locator inside the frame", () =>
+    Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      const frame = page.frame(page.locator("iframe"))
+      assert.strictEqual(
+        String(frame.locator("div").locator(frame.locator("input"))),
+        `Locator(page.frame(page.locator("iframe")).locator("div").locator(page.locator("input")))`
+      )
+      assert.strictEqual(
+        String(frame.locator(frame.locator("input"))),
+        `Locator(page.frame(page.locator("iframe")).locator("input"))`
+      )
+      assert.strictEqual(
+        String(frame.locator(page.locator("div")).locator("input")),
+        `Locator(page.frame(page.locator("iframe")).locator("div").locator("input"))`
+      )
+      assert.strictEqual(
+        String(frame.getByRole("cell").within(frame.getByRole("row"))),
+        `Locator(page.frame(page.locator("iframe")).getByRole("row").locator(page.getByRole("cell")))`
+      )
+    }).pipe(Effect.scoped, Effect.provide(Browser.layerTest(""))))
+
+  it.effect("reads the other locator in a search across frames", () =>
+    Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      const other = yield* Browser.newPage()
+      assert.strictEqual(
+        String(page.anyFrame.locator(page.getByRole("button"))),
+        `Locator(page.anyFrame.getByRole("button"))`
+      )
+      assert.strictEqual(
+        String(page.anyFrame.locator(page.anyFrame.locator("#pay"))),
+        `Locator(page.anyFrame.locator("#pay"))`
+      )
+      assert.throws(() => page.anyFrame.locator(other.locator("input")), /another page/)
+      assert.throws(() => page.anyFrame.locator(page.frame(page.locator("iframe")).locator("x")), /another frame/)
+    }).pipe(Effect.scoped, Effect.provide(Browser.layerTest(""))))
+
+  it.effect("refuses a locator from another page or another frame as a defect", () =>
+    Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      const other = yield* Browser.newPage()
+      const frame = page.frame(page.locator("iframe"))
+      assert.throws(() => page.locator("div").locator(other.locator("input")), /another page/)
+      assert.throws(() => page.locator("input").within(other.locator("div")), /another page/)
+      assert.throws(() => frame.locator(other.locator("input")), /another page/)
+      assert.throws(() => page.locator("div").locator(frame.locator("input")), /another frame/)
+      assert.throws(
+        () => frame.locator("div").locator(page.frame(page.locator("#b")).locator("input")),
+        /another frame/
+      )
+      assert.throws(() => frame.locator(page.frame(page.locator("#b")).locator("input")), /another frame/)
+      assert.throws(() => frame.locator("input").within(page.locator("div")), /another frame/)
+    }).pipe(Effect.scoped, Effect.provide(Browser.layerTest(""))))
+
+  it.effect("names the page it was built from, the same object", () =>
+    Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      assert.strictEqual(page.locator("div").page, page)
+      assert.strictEqual(page.getByRole("button").first.page, page)
+      assert.strictEqual(page.frame(page.locator("iframe")).locator("input").page, page)
+      assert.strictEqual(page.anyFrame.locator("input").page, page)
+      assert.strictEqual(page.locator("input").within(page.locator("div")).page, page)
+    }).pipe(Effect.scoped, Effect.provide(Browser.layerTest(""))))
+})
+
+it.effect("normalize exposes an unnameable element as LocatorError with WrongElement", () =>
+  Effect.gen(function*() {
+    const page = yield* Browser.newPage()
+    const { entry, runtime } = Handles.page(page)
+    const document = Option.getOrThrow(yield* runtime.model.documentOf(entry.id))
+    const sent = vi.spyOn(Runtime, "sendRouted").mockReturnValue(Effect.succeed({
+      routed: { document, hops: [] },
+      response: {
+        _tag: "Final",
+        final: { _tag: "WrongElement", expected: "an element a query can find", element: "div" }
+      }
+    }))
+    yield* Effect.addFinalizer(() => Effect.sync(() => sent.mockRestore()))
+    const error = yield* Effect.flip(page.locator("div").normalize)
+    assert(Locator.isLocatorError(error))
+    assert.strictEqual(error.operation, "Locator.normalize")
+    assert.strictEqual(error.reason._tag, "WrongElement")
+    if (error.reason._tag === "WrongElement") {
+      assert.strictEqual(error.reason.expected, "an element a query can find")
+      assert.strictEqual(error.reason.element, "div")
+    }
+  }).pipe(Effect.scoped, Effect.provide(Browser.layerTest(""))))
+
 describe("Locator.selectText", () => {
   it.effect("uses the owned action path and reports the backend's typed refusal", () =>
     Effect.gen(function*() {
