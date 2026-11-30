@@ -3924,6 +3924,8 @@ export function engine(render: (root: SnapNode) => string) {
       let provisional = false
       let changed = false
       let samples = 0
+      // Each frame ends the round once its cap has passed: frames come on time where the cap timer may fire late
+      const end = now() + Math.max(0, request.cap)
       const finish = (error?: unknown) => {
         if (done) return
         done = true
@@ -3941,6 +3943,7 @@ export function engine(render: (root: SnapNode) => string) {
       }
       const sample = () => {
         if (done) return
+        if (samples > 0 && now() >= end) return finish()
         changed = samples++ > 0
         cancelObservation = sampleViewport(request.steps, expectation, (result, pending) => {
           // Keep the previous complete observation while a new native observation is pending.
@@ -3979,6 +3982,8 @@ export function engine(render: (root: SnapNode) => string) {
     return new Promise((resume) => {
       let done = false
       let last = first
+      // Each frame ends the round once its cap has passed: frames come on time where the cap timer may fire late
+      const end = now() + request.cap
       const finish = (changed: boolean) => {
         if (done) return
         done = true
@@ -4003,7 +4008,8 @@ export function engine(render: (root: SnapNode) => string) {
       const tick = () => {
         if (done) return
         recheck()
-        onFrame(tick)
+        if (now() >= end) finish(true)
+        else onFrame(tick)
       }
       onFrame(tick)
       const timer = setTimer(() => finish(true), request.cap)
