@@ -556,6 +556,37 @@ describe("Chromium launcher", () => {
         assert.include(error.reason.stderrTail, "broken profile")
       }))
 
+    it.effect("empties an exited browser's process group before the process release runs", () =>
+      Effect.gen(function*() {
+        const real = yield* ChildProcessSpawner.ChildProcessSpawner
+        let leader: number | undefined
+        let leftAtRelease: boolean | undefined
+        // The dependency's release is registered as the handle is made, so a finalizer added just after it runs
+        // just before it.
+        const spawner = ChildProcessSpawner.make((command) =>
+          Effect.tap(real.spawn(command), (handle) => {
+            leader = Number(handle.pid)
+            return Effect.addFinalizer(() =>
+              Effect.sync(() => {
+                try {
+                  process.kill(-leader!, 0)
+                  leftAtRelease = true
+                } catch {
+                  leftAtRelease = false
+                }
+              })
+            )
+          })
+        )
+        yield* Effect.gen(function*() {
+          // The leader exits cleanly and leaves a process in its group, as a browser's zygotes outlive it briefly.
+          const launched = yield* Launch.spawn("/bin/sh", ["-c", "sleep 30 >/dev/null 2>&1 & exit 0"], "/tmp", {})
+          yield* launched.handle.exitCode
+        }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner), Effect.scoped)
+        assert.isFalse(leftAtRelease, "the process group still had a member when the release started")
+        assert.throws(() => process.kill(-leader!, 0))
+      }))
+
     it.effect("reports stderr drained after process exit, including the final unterminated chunk", () =>
       Effect.gen(function*() {
         const exitObserved = yield* Deferred.make<void>()
