@@ -16,8 +16,9 @@ import * as Protocol from "../../protocol/Protocol.ts"
 import * as Reason from "../../Reason.ts"
 import * as L1Target from "../../Target.ts"
 import type * as UserContext from "../../UserContext.ts"
-import type * as Adapter from "../adapter.ts"
+import * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
+import * as FirefoxLauncher from "../firefoxLauncher.ts"
 import * as Proxy from "../proxy.ts"
 import * as Urls from "../urls.ts"
 import * as Cleanup from "./cleanup.ts"
@@ -426,6 +427,53 @@ export const activatePage = (state: State, id: L1Target.NavigableId) =>
   navigableById(state, id).pipe(
     Effect.flatMap((navigable) => Kit.protocol(state.send(BrowsingContext.activate({ context: navigable.bidi }))))
   )
+
+/**
+ * Collects garbage through `TestUtils.gc()` in every frame of the page, since a frame of another origin runs in a
+ * process, and a heap, of its own: WebDriver BiDi has no command for it. A frame without `TestUtils`, in a Firefox
+ * started without the pref or where the page's script removed it, fails the call, unless it ended meanwhile.
+ */
+export const collectGarbage = Effect.fnUntraced(function*(state: State, id: L1Target.NavigableId) {
+  const page = yield* navigableById(state, id)
+  const frames: Array<NavigableEntry> = []
+  const visit = (navigable: NavigableEntry) => {
+    if (navigable.removed) return
+    frames.push(navigable)
+    navigable.children.forEach(visit)
+  }
+  visit(page)
+  for (const frame of frames) {
+    const reply = yield* Kit.protocol(state.send(Script.evaluate({
+      expression: "typeof TestUtils === 'object' && TestUtils !== null ? TestUtils.gc().then(() => true) : false",
+      target: { context: frame.bidi },
+      awaitPromise: true,
+      resultOwnership: "none"
+    }))).pipe(
+      Effect.catch((error) => frame === page || !frame.removed ? Effect.fail(error) : Effect.succeed(undefined))
+    )
+    // A frame that ended meanwhile has no heap left to collect; every other frame's answer counts
+    if (reply === undefined || (frame !== page && frame.removed)) continue
+    if (reply.type === "exception") {
+      return yield* Effect.fail(
+        new Adapter.AdapterError({
+          reason: new Reason.BackendFailure({
+            kind: "Rejected",
+            method: "TestUtils.gc",
+            hint: `a frame's TestUtils.gc() threw: ${reply.exceptionDetails.text}`
+          })
+        })
+      )
+    }
+    if (reply.result.type !== "boolean" || !reply.result.value) {
+      return yield* Effect.fail(Kit.unsupported(
+        "page.collectGarbage",
+        `a frame of the page has no TestUtils global to collect garbage with: Firefox gives it to windows only with the pref ${
+          Object.keys(FirefoxLauncher.testUtilsPrefs)[0]
+        }, which Strider's launches set, and a page's script can remove it`
+      ))
+    }
+  }
+})
 
 const downloadOf = (state: State, id: Download.Id) =>
   Kit.lookup(state.ids, state.downloadsById, id, () => Kit.ended({ _tag: "Download", id }))

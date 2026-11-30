@@ -141,6 +141,8 @@ export const capabilities = (
       entry("prompts.kind", "supported"),
       entry("navigation.sameDocument", "supported"),
       entry("frames.readiness", "supported"),
+      entry("navigation.referrer", "supported"),
+      entry("navigation.referrerPolicy", "supported"),
       entry("navigation.traverse", "supported"),
       entry("frames.contentFrame", "supported"),
       entry("screenshot.format", "supported"),
@@ -421,6 +423,7 @@ export const connect: (
       viewportSize: (id) =>
         Effect.map(State.pageOf(state, id), (page) => Declarations.viewportSize(state.registry, State.placement(page))),
       activatePage: (id) => Contexts.activatePage(state, id),
+      collectGarbage: (id) => Contexts.collectGarbage(state, id),
       navigate: (id, url, options) => Navigation.navigate(state, id, url, options),
       reload: (id, options) => Navigation.reload(state, id, options),
       traverse: (id, delta) => Navigation.traverse(state, id, delta),

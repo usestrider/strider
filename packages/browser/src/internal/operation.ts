@@ -145,6 +145,8 @@ export const fromAdapter = (
   switch (reason._tag) {
     case "BackendFailure":
       return { _tag: "Reason", reason }
+    case "InvalidInput":
+      throw new Error("InvalidInput must be mapped by the operation whose input it names")
     case "CaptureInvalidated":
       throw new Error("CaptureInvalidated must be mapped by the capture operation")
     case "ViewportMismatch":

@@ -148,6 +148,8 @@ export const capabilities = (info: Browser.Info, ownership: Adapter.ConnectOptio
       entry("prompts.kind", "supported"),
       entry("navigation.sameDocument", "supported"),
       entry("frames.readiness", "supported"),
+      entry("navigation.referrer", "unsupported", ["WebDriver BiDi's navigate takes no referrer"]),
+      entry("navigation.referrerPolicy", "unsupported", ["WebDriver BiDi's navigate takes no referrer policy"]),
       entry("navigation.traverse", "supported"),
       entry("frames.contentFrame", "supported"),
       entry("screenshot.format", "supported"),
@@ -491,6 +493,7 @@ export const connect: (
           (page) => Declarations.viewportSize(state.registry, State.placement(page))
         ),
       activatePage: (id) => Contexts.activatePage(state, id),
+      collectGarbage: (id) => Contexts.collectGarbage(state, id),
       navigate: (id, url, options) => Navigation.navigate(state, id, url, options),
       reload: (id, options) => Navigation.reload(state, id, options),
       traverse: (id, delta) => Navigation.traverse(state, id, delta),

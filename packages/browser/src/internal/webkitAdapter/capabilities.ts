@@ -123,6 +123,9 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
       entry("navigation.referrer", "unsupported", [
         "stock WebKit navigates by script, with the document's own referrer"
       ]),
+      entry("navigation.referrerPolicy", "unsupported", [
+        "stock WebKit navigates by script, under the document's own policy"
+      ]),
       entry("navigation.traverse", "unsupported", [
         "stock WebKit's inspector reports going back or forward under the old document's URL"
       ]),
@@ -315,6 +318,10 @@ export const launchedCapabilities = (info: Browser.Info, video = false) => {
       "every dialog is Unknown: stock WebKit's Automation says one is open, not which kind"
     ]],
     "close.runBeforeUnload": ["unsupported", ["stock WebKit's Automation closes a page without asking it"]],
+    "navigation.referrer": ["unsupported", ["stock WebKit's Automation navigates with no referrer of the caller's"]],
+    "navigation.referrerPolicy": ["unsupported", [
+      "stock WebKit's Automation navigates with no policy of the caller's"
+    ]],
     fileChooser: ["unsupported", [
       "a chooser a click opens is cancelled by the browser, unreported; a file input's files are set (setInputFiles)"
     ]],
