@@ -28,12 +28,13 @@ const sessionExpires = Effect.fn("sessionExpires")(function*(page: Page.Page) {
 
 | Mode         | Wall time                 | Timers and animation frames    |
 | ------------ | ------------------------- | ------------------------------ |
-| `fixed`      | frozen at `at`            | run in real time, until moved  |
-| `offset`     | shifted `by` a duration   | run in real time, until moved  |
+| `fixed`      | frozen at `at`            | run in real time               |
+| `offset`     | shifted `by` a duration   | run in real time               |
 | `controlled` | starts at `at`, moves only when told | run only when time moves |
 
 Use `fixed` for a date the page only shows, `offset` to run in the future or the past at real speed, and
-`controlled` to make time pass in one call.
+`controlled` to make time pass in one call. On a `fixed` or `offset` clock, `adjust` still moves the timers on, as
+`setTime` does on an `offset` clock, but animation frames keep following the page's rendering.
 
 ## Moving time
 
@@ -62,7 +63,8 @@ const signedOutOvernight = Effect.fn("signedOutOvernight")(function*(page: Page.
 ```
 
 `pauseAt` stops any clock at a time no earlier than its own, making it controlled. The timers waiting then keep the
-delay each had left, and fire when you move the clock:
+delay each had left, and fire when you move the clock. The time is checked against the clock's when the call starts,
+so a running clock that passes it before the pause lands stops a few milliseconds back, at the time you gave:
 
 ```ts
 import { Expect, Page } from "@usestrider/browser"
