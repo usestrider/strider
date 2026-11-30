@@ -406,6 +406,12 @@ export const make = Effect.fnUntraced(function*(options: {
     }
     yield* update(pageList, (list) => list.filter((each) => each !== page))
     popupUrls.delete(page.id)
+    // A dialog open as its page ends reports no close, so its records go with the page
+    for (const [id, prompt] of prompts) {
+      if (prompt.page !== page.id) continue
+      prompts.delete(id)
+      deciders.delete(id)
+    }
     const closing = new Set<Target.NavigableId>([page.id])
     for (const [frame, owner] of frames) {
       if (owner !== page) continue

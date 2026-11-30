@@ -135,6 +135,8 @@ const decidePrompt = Effect.fnUntraced(function*(
       }
       const why = refused(sent)
       if (Option.isNone(why)) return
+      // Not applied, so not its decision: what decides next records itself
+      yield* fold.deciding(prompt.prompt, undefined)
       yield* logUnhandled(
         `Dialog.handle: the handler's decision for the ${prompt.kind} couldn't be applied, so the context's policy decides: ${why.value}`
       )
@@ -159,7 +161,11 @@ const decidePrompt = Effect.fnUntraced(function*(
     policy: policy.value,
     at: Adapter.now()
   })
-  yield* resolve(adapter, obligation, accept ? { _tag: "Accept", promptText: Option.none() } : { _tag: "Dismiss" })
+  const sent = yield* Effect.exit(
+    adapter.resolve(obligation, accept ? { _tag: "Accept", promptText: Option.none() } : { _tag: "Dismiss" })
+  )
+  // A decision the browser refused isn't the policy's: whatever closes the dialog later is outside Strider
+  if (Option.isSome(refused(sent))) yield* fold.deciding(prompt.prompt, undefined)
 })
 
 /**
