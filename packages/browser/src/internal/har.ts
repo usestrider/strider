@@ -16,6 +16,9 @@
  *   body and -1 where its body wasn't read. A `Set-Cookie`'s `Max-Age` gives its `expires`, ahead of `Expires`,
  *   and a cookie with no `=` has the name `""`. A response's `bodySize` and `_transferSize` are the hop's end's
  *   counts, by `requestSizes.ts`'s rules, and -1 where the backend has none; `compression` follows from the body's. The creator's version is the package's, generated into `version.ts`.
+ * - **Files.** With `content: "attach"`, a body that isn't embedded, and a WebSocket's frames, one message a line
+ *   of a `.jsonl` file, are files an entry names by `_file`: in the zip beside `har.har`, or in `resourcesDir`,
+ *   named relative to the HAR's directory, `/`-separated.
  * - **The format** is `harLog.ts`'s schema, which replay reads with: HAR 1.2, Playwright's extensions, which its
  *   trace viewer reads, and ours.
  */
@@ -416,7 +419,6 @@ const postDataOf = (
   return { postData: { mimeType, text: Encoding.encode(body), _encoding: "base64" }, file: Option.none() }
 }
 
-/** A HAR entry for one recorded hop, and the body files it names. */
 /** HAR's `_securityDetails`, leaving out what the browser didn't report. */
 const securityDetailsOf = (details: NetworkResponse.SecurityDetails): typeof HarLog.SecurityDetails.Type => {
   const known: Types.Mutable<typeof HarLog.SecurityDetails.Type> = {}
@@ -428,6 +430,7 @@ const securityDetailsOf = (details: NetworkResponse.SecurityDetails): typeof Har
   return known
 }
 
+/** A HAR entry for one recorded hop, and the body files it names. */
 export const entryOf = (
   recorded: Recorded,
   clock: Recordings.Clock,
@@ -520,6 +523,20 @@ export const entryOf = (
     ? Option.some(postDataOf(request, requestBody.value, requestHeaders, writing))
     : Option.none()
   const status = Option.match(response, { onNone: () => -1, onSome: (response) => response.status })
+  const messages = recorded.frames.map((frame) => ({
+    type: frame.direction === "sent" ? "send" as const : "receive" as const,
+    time: (clock.wall + (frame.at - clock.monotonic) / 1e6) / 1e3,
+    opcode: frame.payload._tag === "Text" ? 1 : 2,
+    data: frame.payload._tag === "Text" ? frame.payload.text : Encoding.encode(frame.payload.bytes)
+  }))
+  // Where bodies are files, a WebSocket's frames are too: one message a line, named by its handshake's `_file`
+  if (messages.length > 0 && writing.bodies._tag === "File") {
+    content._file = `${writing.bodies.prefix}${request.hop}.jsonl`
+    file = Option.some({
+      path: content._file,
+      content: new TextEncoder().encode(messages.map((message) => `${JSON.stringify(message)}\n`).join(""))
+    })
+  }
   const entry: HarLog.Entry = {
     ...(request.initiator._tag === "Document" ? { pageref: request.initiator.navigable } : {}),
     startedDateTime: Recordings.wallTime(clock, request.at),
@@ -572,14 +589,7 @@ export const entryOf = (
     ...(request.initiator._tag === "Document" ? { _frameref: request.initiator.navigable } : {}),
     ...(Option.isSome(response) ? { _servedBy: response.value.servedBy } : {}),
     ...(Option.isNone(end) ? { _incomplete: true } : {}),
-    ...(recorded.frames.length === 0 ? {} : {
-      _webSocketMessages: recorded.frames.map((frame) => ({
-        type: frame.direction === "sent" ? "send" as const : "receive" as const,
-        time: (clock.wall + (frame.at - clock.monotonic) / 1e6) / 1e3,
-        opcode: frame.payload._tag === "Text" ? 1 : 2,
-        data: frame.payload._tag === "Text" ? frame.payload.text : Encoding.encode(frame.payload.bytes)
-      }))
-    })
+    ...(messages.length === 0 || writing.bodies._tag === "File" ? {} : { _webSocketMessages: messages })
   }
   return {
     entry,

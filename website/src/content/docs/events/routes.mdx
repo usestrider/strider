@@ -280,7 +280,9 @@ challenges only from credentials set in advance.
 
 `Route.fromHar` makes a handler that answers requests from a HAR file, recorded by
 [`Har.record`](/docs/tools/recordings) or another tool, so the page gets the same answers every run, with no server
-running. Each request is answered from the entry matching its method, URL, and body. Reading the file needs Effect's `FileSystem`, so build the backend's layer
+running. Each request is answered from the entry matching its method, URL, and body; where several do, the one that
+shares the most request headers with it, and of those the latest. The bodies a plain HAR names by `_file` are read
+from beside it, relative to its directory. Reading the file needs Effect's `FileSystem`, so build the backend's layer
 with `Layer.provideMerge(NodeServices.layer)` instead of `Layer.provide`, and the program gets it too:
 
 ```ts
