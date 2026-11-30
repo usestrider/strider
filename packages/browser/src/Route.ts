@@ -596,8 +596,9 @@ export interface FromHarOptions {
  * - `path` names a HAR, or the zip `Har.record` writes with `content: "attach"`, told apart by its contents, not
  *   its extension.
  * - A plain HAR's bodies in files, which its entries name by `_file`, are read relative to its directory as the
- *   handler is made. One outside that directory fails with `InvalidInput`, and one that can't be read with
- *   `ReadFailed`, naming the file.
+ *   handler is made. One outside that directory, by its name or a symbolic link, fails with `InvalidInput`, and
+ *   one that can't be read with `ReadFailed`, naming the file. They are checked as they are then, not guarded
+ *   against a change to the directory while they are read.
  * - An entry matches a request by method and URL, and by body where both have one. Among those, the one whose
  *   recorded request headers the request sent most of wins, names compared in any case and values exactly, and
  *   of those the latest.

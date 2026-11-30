@@ -63,8 +63,9 @@ export interface Options {
   readonly content: "embed" | "attach" | "omit"
   /**
    * With `content: "attach"`, the directory the bodies are written into, beside a plain HAR, rather than one zip.
-   * A relative one is resolved as the export's path is, and it must be the HAR's directory or inside it, so
-   * `Route.fromHar` can read the HAR back. Refused with any other `content`.
+   * A relative one is resolved as the export's path is, and it must be the HAR's directory or inside it, symbolic
+   * links followed, so `Route.fromHar` can read the HAR back. That is checked as the files are when `exportHar`
+   * starts, not guarded against a change to the directory while it writes. Refused with any other `content`.
    *
    * **Example** (Writing a HAR and its bodies into a fixtures directory)
    *

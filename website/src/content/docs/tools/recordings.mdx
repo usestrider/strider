@@ -166,7 +166,8 @@ request bodies, so a fixture for it includes them.
 - With `content: "attach"`, a WebSocket's frames, where `webSocketFrames` records them, are a `.jsonl` file, one
   message a line, which the handshake's `_file` names.
 - `resourcesDir` names its body files relative to the HAR's directory, so it has to be that directory or one
-  inside it, links followed; any other `content` refuses it. A relative one resolves as the export's path does:
+  inside it, links followed, as the files are when `exportHar` starts (a directory changed while it writes isn't
+  guarded against); any other `content` refuses it. A relative one resolves as the export's path does:
 
 ```ts
 import { Har, Page } from "@usestrider/browser"

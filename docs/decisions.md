@@ -2041,4 +2041,7 @@ refuses a `resourcesDir`, or an existing body file, that is outside the HAR's di
 real paths: every HAR an export writes then replays. Checking only the path's text, as Playwright does, was rejected:
 a link inside the directory would let a HAR name any file the process can read, or let an export write anywhere.
 Allowing an outside `resourcesDir` with `..` or absolute `_file` names was rejected too, since replay would then
-have to read wherever a HAR points.
+have to read wherever a HAR points. The check is of the files as they are when the handler is made or `exportHar`
+starts, and a directory changed while they are read or written isn't guarded against: Effect's portable
+`FileSystem` can't open a file without following links, or relative to a directory already checked, so guarding at
+the moment of use, which no second check could do, was rejected.

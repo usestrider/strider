@@ -73,7 +73,9 @@ const read = Effect.fnUntraced(function*(path: string) {
   )
   if (har === bytes) {
     // A plain HAR's files are beside it, named relative to its directory, and never outside it: neither by
-    // their names nor by a symbolic link on the way, so containment is checked on the real paths
+    // their names nor by a symbolic link on the way, so containment is checked on the real paths. It holds for
+    // the directory as it is now: `FileSystem` can't open a file without following links, so a link swapped in
+    // between the check and the read is followed
     const readFailed = (name: string) => (error: { readonly message: string }) =>
       new Har.ReadFailed({ path, hint: `${name}: ${error.message}`, cause: error })
     const directory = yield* fs.realPath(Paths.dirname(path)).pipe(Effect.mapError(readFailed(Paths.dirname(path))))
