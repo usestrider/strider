@@ -61,6 +61,20 @@ const emulatedDevices = [
 describe("Devices", () => {
   const list = Devices.descriptors(Devices.parse(source), "155.0.8059.79")
 
+  it("keeps the vendored source and license at the hashes recorded in SOURCE.md", async () => {
+    const { createHash } = await import("node:crypto")
+    const { readFile } = await import("node:fs/promises")
+    const directory = new URL("../devices/source/", import.meta.url)
+    const provenance = await readFile(new URL("SOURCE.md", directory), "utf8")
+    for (const file of ["EmulatedDevices.ts", "LICENSE"]) {
+      const entry = provenance.split("\n").find((line) => line.includes(`\`${file}\`:`))
+      const expected = entry?.match(/`([a-f0-9]{64})`/)?.[1]
+      assert.isDefined(expected, `${file} has a recorded SHA-256`)
+      const bytes = await readFile(new URL(file, directory))
+      assert.strictEqual(createHash("sha256").update(bytes).digest("hex"), expected, file)
+    }
+  })
+
   it("names each orientation, the first by the title and landscape after it, and skips spanned modes", () => {
     assert.deepStrictEqual(list.map((descriptor) => descriptor.name), [
       "Phone",
