@@ -14,12 +14,12 @@
  * - **What it covers**: `Date`, `performance.now`, `setTimeout`, `setInterval`, `requestAnimationFrame` and their
  *   clears, and in controlled mode `performance.timeOrigin`. Not CSS animations or `document.timeline`.
  * - **It owns every timer in every mode**, so any clock can be moved or paused. A fixed or offset clock's timers
- *   are due on a running timeline, real time plus a skew that `adjust` and `setTime` move, which
+ *   are due on a running timeline, real time plus a skew that `adjust`, and `setTime` on an offset clock, move, which
  *   `performance.now()` reads, and one real timer drives the earliest; its animation frames wait on one real
  *   frame. `pauseAt` moves them into controlled time, keeping the delay each has left, and `resume` back.
  * - **The timeline's rules** are Playwright's clock's: controlled time moves by whole milliseconds, and
- *   `performance.now()` counts it from 0 where the clock reaches a document, or where a document's clock becomes
- *   controlled. An operation runs one due timer at a time, then lets the page's queued tasks run, so the evaluation
+ *   `performance.now()` counts it from 0 where the clock reaches a document, or where a later install makes a
+ *   document's clock controlled; after `pauseAt` it carries on from where it was. An operation runs one due timer at a time, then lets the page's queued tasks run, so the evaluation
  *   that drives it awaits a promise: it waits on its own port while the document keeps posting messages, not for other documents' work, counted by
  *   wrapping `postMessage`, until the host's deadline, then for one real timer. A timer set during that turn with
  *   no delay waits 1 ms. After `resume`, animation frames carry times on the timeline `performance.now()` reads. A timer that throws is reported to the page and the rest still run;
@@ -745,7 +745,7 @@ export const make = (owner: Owner, key: object): PageClock.PageClock => {
   const backendFailure = (method: string, hint: string) => new Reason.BackendFailure({ kind: "Rejected", method, hint })
 
   /** The installed timeline, or why an operation can't run on it. */
-  const require = (operation: string, modes: ReadonlyArray<State["mode"]>) =>
+  const require = (operation: string) =>
     Effect.suspend(() => {
       if (Option.isNone(timeline.installed)) {
         return Effect.fail(clockError(
@@ -754,15 +754,6 @@ export const make = (owner: Owner, key: object): PageClock.PageClock => {
         ))
       }
       const installed = timeline.installed.value
-      if (!modes.includes(installed.state.mode)) {
-        return Effect.fail(clockError(
-          operation,
-          new PageClock.WrongMode({
-            mode: installed.state.mode,
-            hint: `${operation} needs a clock that is ${modes.join(" or ")}`
-          })
-        ))
-      }
       return Effect.succeed(installed)
     })
 
@@ -773,13 +764,12 @@ export const make = (owner: Owner, key: object): PageClock.PageClock => {
    */
   const apply = (
     operation: string,
-    modes: ReadonlyArray<State["mode"]>,
     step: (
       installed: Installed
     ) => { readonly next: State; readonly run: (budget: number) => string } | PageClock.PageClockErrorReason
   ) =>
     exclusive(Effect.gen(function*() {
-      const installed = yield* require(operation, modes)
+      const installed = yield* require(operation)
       const stepped = step(installed)
       if (!("next" in stepped)) return yield* Effect.fail(clockError(operation, stepped))
       const { next, run } = stepped
@@ -888,7 +878,7 @@ export const make = (owner: Owner, key: object): PageClock.PageClock => {
       }
       // Up to a whole millisecond, as timers and `Date.now()` count
       const ms = Math.ceil(by.value)
-      yield* apply(operation, ["fixed", "offset", "controlled"], (installed) => ({
+      yield* apply(operation, (installed) => ({
         // A fixed clock's timers move, and its wall time stays put
         next: installed.state.mode === "offset"
           ? { mode: "offset", by: installed.state.by + ms }
@@ -907,7 +897,7 @@ export const make = (owner: Owner, key: object): PageClock.PageClock => {
           new Reason.InvalidInput({ input: "at", expected: "a time", hint: `${String(at)} isn't one` })
         ))
       }
-      yield* apply(operation, ["fixed", "offset", "controlled"], (installed) => {
+      yield* apply(operation, (installed) => {
         // An offset clock's documents take the offset declared for later ones
         const by = installed.state.mode === "offset" ? wall.value - Date.now() : null
         return {
@@ -927,7 +917,7 @@ export const make = (owner: Owner, key: object): PageClock.PageClock => {
           new Reason.InvalidInput({ input: "at", expected: "a time", hint: `${String(at)} isn't one` })
         ))
       }
-      yield* apply(operation, ["fixed", "offset", "controlled"], (installed) => {
+      yield* apply(operation, (installed) => {
         const now = installed.state.mode === "offset" ? Date.now() + installed.state.by : installed.state.wall
         if (wall.value < now) {
           return new Reason.InvalidInput({
@@ -942,7 +932,7 @@ export const make = (owner: Owner, key: object): PageClock.PageClock => {
         }
       })
     }),
-    resume: apply(`${owner.name}.resume`, ["fixed", "offset", "controlled"], (installed) => {
+    resume: apply(`${owner.name}.resume`, (installed) => {
       const now = Date.now()
       const wall = installed.state.mode === "offset" ? now + installed.state.by : installed.state.wall
       return {

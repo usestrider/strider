@@ -13,11 +13,14 @@
  * `performance.now`, the timers, and animation frames, and in controlled mode `performance.timeOrigin`. Its
  * controls are on a symbol, which a page that lists the window's symbols can find.
  *
- * On a controlled clock, `performance.now()` is the controlled time that has passed in a document, from 0 where
- * the clock reached it, and `performance.timeOrigin` is the clock's time then, which never moves. After `resume`,
- * `performance.now()` carries on in real time from where it was. Controlled time moves by whole milliseconds. On a
- * fixed or offset clock, `performance.now()` runs in real time, and moves forward with the timers when `adjust` or
- * `setTime` moves the clock.
+ * On a clock installed as controlled, `performance.now()` is the controlled time that has passed in a document,
+ * from 0 where the clock reached it, and `performance.timeOrigin` is the clock's time then, which stays put while
+ * the clock does. After `pauseAt`, `performance.now()` carries on from where it was instead of starting from 0,
+ * and `performance.timeOrigin` becomes the time it counts from. After `resume`, `performance.now()` carries on in
+ * real time from where it was. Controlled time moves by whole milliseconds. On a fixed or offset clock,
+ * `performance.now()` runs in real time, and moves forward with the timers when `adjust` moves the clock, or when
+ * `setTime` moves an offset clock forward. Animation frames on a fixed or offset clock follow the browser's
+ * rendering: moving the clock doesn't run them sooner.
  *
  * Calls on one clock that run at the same time take turns, in the order they start: each applies to the time the
  * one before it left.
@@ -224,7 +227,9 @@ export interface PageClock {
    *
    * The clock jumps to `at` as `setTime` does, so the timers due on the way fire at most once. A timer set before
    * the pause keeps the delay it had left, in controlled time, and `performance.now()` carries on from where it
-   * was. A time earlier than the clock's own fails with `InvalidInput`.
+   * was. A time earlier than the clock's own fails with `InvalidInput`, checked against the clock's time when the
+   * call starts: on an offset clock, real time can pass `at` before the pause reaches a document, which then stops
+   * at `at` a few milliseconds back.
    *
    * **Example** (Pausing a running clock before a deadline)
    *
@@ -279,24 +284,6 @@ export class NotInstalled extends Schema.Error<NotInstalled>("@usestrider/browse
 }
 
 /**
- * Reason for a clock operation the installed mode doesn't allow. Every operation accepts every mode, so none fails
- * with it now.
- *
- * @stability unstable
- * @category reasons
- * @since 0.1.0
- */
-export class WrongMode extends Schema.Error<WrongMode>("@usestrider/browser/PageClock/WrongMode")({
-  _tag: Schema.tag("WrongMode"),
-  mode: Schema.Literals(["fixed", "offset", "controlled"]),
-  hint: Schema.String
-}) {
-  override get message(): string {
-    return `Not allowed on a ${this.mode} clock (${this.hint})`
-  }
-}
-
-/**
  * Schema for the reasons a clock operation can fail.
  *
  * **Example** (Reading the error a page's timer threw)
@@ -322,7 +309,6 @@ export class WrongMode extends Schema.Error<WrongMode>("@usestrider/browser/Page
  */
 export const PageClockErrorReason = Schema.Union([
   NotInstalled,
-  WrongMode,
   Reason.InvalidInput,
   Reason.EvaluationThrown,
   Reason.BackendFailure
