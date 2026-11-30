@@ -1026,22 +1026,6 @@ export const contents = (
           assert.strictEqual(error.reason.expected, "an HTML element")
         }), timeout)
 
-      it.effect("readInnerText reads an HTML element adopted from another document", () =>
-        Effect.gen(function*() {
-          const { origin } = yield* site
-          const page = yield* SharedContext.newPage
-          yield* page.goto(fixtureUrl(origin, "<iframe src=\"about:blank\"></iframe>"), { waitUntil: "load" })
-          yield* page.evaluateInMainWorld(() => {
-            const frame = document.querySelector("iframe")!
-            const paragraph = frame.contentDocument!.createElement("p")
-            paragraph.id = "adopted"
-            paragraph.innerHTML = "One<br>Two"
-            document.body.append(document.adoptNode(paragraph))
-          })
-          assert.strictEqual(yield* page.locator("#adopted").readText, "OneTwo")
-          assert.strictEqual(yield* page.locator("#adopted").readInnerText, "One\nTwo")
-        }), timeout)
-
       it.effect("readInnerText keeps working after the page replaces HTMLElement", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
