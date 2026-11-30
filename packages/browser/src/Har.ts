@@ -1,8 +1,8 @@
 /**
  * HAR recordings: a page's or context's network traffic, exported as an HTTP Archive.
  *
- * Exports are redacted unless `include` names a class of secret. `Route.fromHar` answers requests from a recorded
- * HAR.
+ * Exports are redacted unless `include` names a class of secret. Bodies can be embedded, left out, or attached as
+ * files, in one zip or a directory beside a plain HAR. `Route.fromHar` answers requests from a recorded HAR.
  *
  * @stability experimental
  * @since 0.1.0
@@ -57,8 +57,8 @@ export type SecretClass = "credentials" | "cookies" | "authorizationHeaders" | "
  */
 export interface Options {
   /**
-   * Where bodies go: embedded in the HAR, attached beside it in a zip, or left out. Required: never inferred from a
-   * file extension.
+   * Where bodies go: embedded in the HAR, attached as files beside it, in one zip or in `resourcesDir`, or left
+   * out. Required: never inferred from a file extension.
    */
   readonly content: "embed" | "attach" | "omit"
   /**

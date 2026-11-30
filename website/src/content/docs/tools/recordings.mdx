@@ -157,12 +157,16 @@ const apiFixture = Effect.fn("apiFixture")(function*(page: Page.Page) {
 | `content`  | Bodies                                                                 |
 | ---------- | ---------------------------------------------------------------------- |
 | `"embed"`  | in the `.har` itself                                                   |
-| `"attach"` | the export is one zip of `har.har` and the bodies it names, which `Route.fromHar` reads |
+| `"attach"` | the export is one zip of `har.har` and the bodies it names, which `Route.fromHar` reads; with `resourcesDir`, a plain `.har` and each body a file in that directory |
 | `"omit"`   | left out                                                               |
 
 `include` keeps a [class of secret](#redaction) the export would otherwise redact; `Route.fromHar` matches on
 request bodies, so a fixture for it includes them.
 
+- With `content: "attach"`, a WebSocket's frames, where `webSocketFrames` records them, are a `.jsonl` file, one
+  message a line, which the handshake's `_file` names.
+- `resourcesDir` names its body files relative to the HAR's directory, so it has to be that directory or one
+  inside it; any other `content` refuses it.
 - Timings are Strider's own measurements, not the [page clock](/docs/events/page-clock)'s, so they
   compare across browsers.
 - `entries`, a watchable number, counts what the recording has. Wait for the response a fixture is for, as above,
