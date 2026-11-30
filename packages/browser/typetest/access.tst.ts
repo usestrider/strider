@@ -39,6 +39,16 @@ declare const observedContext: UserContext.ObservedUserContext
 declare const context: UserContext.UserContext
 
 describe("access is typed", () => {
+  it("locator pages, normalized locators and composed locators preserve access", () => {
+    expect(reader.locator("button").page).type.toBe<Page.ReadonlyPage>()
+    expect(page.locator("button").page).type.toBe<Page.Page>()
+    expect(reader.locator("button").within(page.locator("div")).page).type.toBe<Page.ReadonlyPage>()
+    expect<Effect.Success<ReturnType<typeof reader.locator>["normalize"]>>().type.toBe<Locator.ReadonlyLocator>()
+    expect((null! as Snapshot.Snapshot<Locator.ReadonlyLocator>).ref(ref).page).type.toBe<Page.ReadonlyPage>()
+    expect((null! as Snapshot.Snapshot<Locator.Locator>).ref(ref).page).type.toBe<Page.Page>()
+    expect(reader.locator("button").page.locator("button").click()).type.toRaiseError()
+  })
+
   it("console calls give handles that evaluate in the main world, so they need control", () => {
     expect(ConsoleMessage.nextCall(page)).type.not.toRaiseError()
     expect(ConsoleMessage.streamCalls(context)).type.not.toRaiseError()

@@ -291,6 +291,29 @@ describe("Locator.locator with a locator", () => {
     }).pipe(Effect.scoped, Effect.provide(Browser.layerTest(""))))
 })
 
+it.effect("normalize exposes an unnameable element as LocatorError with WrongElement", () =>
+  Effect.gen(function*() {
+    const page = yield* Browser.newPage()
+    const { entry, runtime } = Handles.page(page)
+    const document = Option.getOrThrow(yield* runtime.model.documentOf(entry.id))
+    const sent = vi.spyOn(Runtime, "sendRouted").mockReturnValue(Effect.succeed({
+      routed: { document, hops: [] },
+      response: {
+        _tag: "Final",
+        final: { _tag: "WrongElement", expected: "an element a query can find", element: "div" }
+      }
+    }))
+    yield* Effect.addFinalizer(() => Effect.sync(() => sent.mockRestore()))
+    const error = yield* Effect.flip(page.locator("div").normalize)
+    assert(Locator.isLocatorError(error))
+    assert.strictEqual(error.operation, "Locator.normalize")
+    assert.strictEqual(error.reason._tag, "WrongElement")
+    if (error.reason._tag === "WrongElement") {
+      assert.strictEqual(error.reason.expected, "an element a query can find")
+      assert.strictEqual(error.reason.element, "div")
+    }
+  }).pipe(Effect.scoped, Effect.provide(Browser.layerTest(""))))
+
 describe("Locator.selectText", () => {
   it.effect("uses the owned action path and reports the backend's typed refusal", () =>
     Effect.gen(function*() {

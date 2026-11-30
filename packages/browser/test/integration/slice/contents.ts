@@ -1112,6 +1112,10 @@ export const contents = (
             const reader = yield* page.inspect
             const button = reader.getByRole("button")
             assert.strictEqual(button.page, reader)
+            const readSnapshot = yield* reader.snapshot()
+            const [readRef] = [...readSnapshot.refs.keys()]
+            assert.strictEqual(readSnapshot.ref(readRef!).page, reader)
+            assert.strictEqual((yield* readSnapshot.ref(readRef!).normalize).page, reader)
             assert.strictEqual(yield* button.page.locator("button").readText, "Save")
           }))
         }), timeout)
@@ -1185,6 +1189,69 @@ export const contents = (
             `Locator(page.frame(page.frame(page.locator("iframe[name=\\"outer\\"]")).getByTitle("Inner", { exact: true })).getByRole("button", { name: "Go", exact: true }))`
           )
           assert.strictEqual(yield* go.readText, "Go")
+        }), timeout)
+
+      it.effect("normalize checks candidates in each document across a cross-site frame", () =>
+        Effect.gen(function*() {
+          const { origin, crossSite } = yield* site
+          const page = yield* SharedContext.newPage
+          const child = fixtureUrl(
+            crossSite,
+            "<div><button data-testid=\"duplicate\">Save</button></div><button data-testid=\"duplicate\">Other</button>"
+          )
+          yield* page.goto(fixtureUrl(origin, `<button>Save</button><iframe title="Editor" src="${child}"></iframe>`), {
+            waitUntil: "load"
+          })
+          const inside = page.frame(page.getByTitle("Editor"))
+          yield* inside.getByRole("button", { name: "Save" }).pipe(Expect.toBeVisible)
+          const normalized = yield* inside.locator("div").locator("button").normalize
+          assert.strictEqual(
+            String(normalized),
+            "Locator(page.frame(page.getByTitle(\"Editor\", { exact: true })).getByRole(\"button\", { name: \"Save\", exact: true }))"
+          )
+          assert.strictEqual(yield* normalized.readText, "Save")
+          const snapshot = yield* page.snapshot()
+          const [ref] = [...snapshot.refs].find(([, node]) =>
+            node.name._tag === "Accessible" && node.name.value === "Other"
+          )!
+          const other = yield* snapshot.ref(ref).normalize
+          assert.strictEqual(yield* other.readText, "Other")
+          assert.strictEqual(other.page, page)
+        }), timeout)
+
+      it.effect("chained locators deduplicate overlapping scopes and restore document order", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const page = yield* SharedContext.newPage
+          yield* page.goto(fixtureUrl(origin, "<section><div><b>A</b></div><b>B</b></section>"), { waitUntil: "load" })
+          const scopes = page.locator("section, div")
+          const all = scopes.locator(page.locator("b"))
+          assert.deepStrictEqual(
+            yield* Effect.forEach(yield* all.all, (item) =>
+              item.readText),
+            ["A", "B"]
+          )
+          const lasts = scopes.locator(page.locator("b").last)
+          assert.deepStrictEqual(
+            yield* Effect.forEach(yield* lasts.all, (item) =>
+              item.readText),
+            ["A", "B"]
+          )
+        }), timeout)
+
+      it.effect("a chained union keeps both operands inside the outer scope", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const page = yield* SharedContext.newPage
+          yield* page.goto(fixtureUrl(origin, "<div><button>Inside</button><a>Link</a></div><a>Outside</a>"), {
+            waitUntil: "load"
+          })
+          const matches = page.locator("div").locator(page.locator("button").or(page.locator("a")))
+          assert.deepStrictEqual(
+            yield* Effect.forEach(yield* matches.all, (item) =>
+              item.readText),
+            ["Inside", "Link"]
+          )
         }), timeout)
 
       it.effect("normalize names an element in a frameset's frame", () =>
@@ -2143,7 +2210,9 @@ export const contents = (
             return typeof method === "string" && /^Runtime\.release|^script\.disown/.test(method) ? [method] : []
           })
           // The one released alone, then the other two together as the scope closed
-          if (!worlds) return
+          if (!worlds) {
+            return
+          }
           assert.deepStrictEqual(
             released,
             name === "Firefox"
@@ -2199,7 +2268,9 @@ export const contents = (
             // A promise is held as itself, never waited for, and a thenable's `then` never runs
             for (const key of ["resolved", "pending"]) {
               assert.strictEqual(
-                yield* properties.get(key)!.evaluate((value) => value instanceof Promise),
+                yield* properties.get(key)!.evaluate((value) =>
+                  value instanceof Promise
+                ),
                 true
               )
             }
@@ -2248,8 +2319,7 @@ export const contents = (
             const worlds = yield* supports("isolatedWorlds")
             const crossed = reasonOf(
               yield* Effect.exit(page.evaluate(
-                (value: { answer: number }) =>
-                  value.answer,
+                (value: { answer: number }) => value.answer,
                 secret as unknown as {
                   answer: number
                 }
