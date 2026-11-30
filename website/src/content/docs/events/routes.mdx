@@ -53,7 +53,7 @@ const asTestAccount = Effect.fn("asTestAccount")(function*(page: Page.Page) {
 | `Route.fallthrough`         | asks the next route that matches, or lets the request continue           |
 | [`Route.fallthroughWith(change)`](/docs/api/browser/Route#fallthroughWith) | asks the next route that matches its changed URL, with the request changed, or lets it continue changed |
 
-- A pattern is a glob, a URL, or a `URLPattern`.
+- A pattern is a glob, a URL, or a `URLPattern` string, or a `RegExp` or `URLPattern` object ([patterns](#patterns)).
 - A `data:` or `blob:` URL can't be routed: the browser answers it without the network, so no route sees it.
 - A handler runs in the request phase, before the request is sent, unless given a `phase`.
 - On Chromium, a request already underway without response interception may miss a later response route, even
@@ -117,6 +117,32 @@ const failFirstOrder = Effect.fn("failFirstOrder")(function*(page: Page.Page) {
   yield* page.getByText("Order placed").pipe(Expect.toBeVisible)
 })
 ```
+
+## Patterns
+
+A route's pattern is a [`Url.Filter`](/docs/api/browser/Url#Filter). Besides a string, it can be a `RegExp`,
+tested against the whole URL, or a `URLPattern` object, which can ignore case:
+
+```ts
+import { Page, Route } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const blockMedia = Effect.fn("blockMedia")(function*(page: Page.Page) {
+  yield* page.route(/\.(png|jpe?g|mp4)$/, () => Route.abort())
+  yield* page.route(
+    new URLPattern({ pathname: "/Ads/*" }, { ignoreCase: true }),
+    () => Route.abort()
+  )
+  yield* page.goto("https://shop.example.com")
+})
+```
+
+- The browser can't read a `RegExp` or a `URLPattern` object, so while such a route is registered every request
+  pauses, and Strider tests it against the pattern. Each request waits for that round trip, matched or not. A
+  string pattern pauses fewer, though it can still pause some it doesn't match, such as the URLs under a
+  `URLPattern` string's fixed start.
+- A `RegExp`'s `g` and `y` flags are dropped, so each URL is tested from its start.
+- Neither is joined to the context's [`baseURL`](/docs/pages/contexts#a-base-url), as a relative string pattern is.
 
 ## Routes and the cache
 

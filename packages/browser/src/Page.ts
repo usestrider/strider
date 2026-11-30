@@ -1192,8 +1192,9 @@ export interface Page extends ReadonlyPage {
    * - Each request's handler runs in a fiber of the registration's scope, under the `Deadline.DefaultBudget` in
    *   effect where `route` was called.
    * - `pattern` is a `Url.Filter`: a URL pattern string, a `RegExp`, or a `URLPattern` object. A string pattern
-   *   pauses only the requests it can match; a `RegExp` or a `URLPattern` object, which the browser can't read,
-   *   pauses every request of the page while the route is registered, and each waits while Strider tests it.
+   *   pauses the requests its intercept covers, which can include some it doesn't match, such as every URL under
+   *   a `URLPattern` string's fixed start, and Strider tests each; a `RegExp` or a `URLPattern` object, which the browser can't read, pauses every request
+   *   of the page while the route is registered.
    *
    * **Gotchas**
    *
