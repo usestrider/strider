@@ -4,6 +4,7 @@
  * viewport precedence for existing pages is resolved by the declaration registry.
  */
 import * as Cause from "effect/Cause"
+import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Option from "effect/Option"
 import * as Redacted from "effect/Redacted"
@@ -34,13 +35,17 @@ import {
   navigableOf,
   type State
 } from "./state.ts"
-import { addNavigable, endNavigation, removeNavigable } from "./tree.ts"
+import { addNavigable, addTree, endNavigation, removeNavigable } from "./tree.ts"
+import * as Windows from "./windows.ts"
 
 // ── Events ────────────────────────────────────────────────────────────────────────────────────────────────
 
 export const register = (handlers: Kit.Handlers<Event>) =>
   handlers
     .on(BrowsingContext.contextCreated, (params, { state }) => {
+      if (Windows.hidden(state, params.context)) return
+      // It may be a blank tab whose creation hasn't answered: held until it does
+      if (Windows.hold(state, params, state.adopting)) return
       const known = state.navigables.has(params.context)
       const navigable = addNavigable(state, params, state.adopting)
       // A page the session's cache setting doesn't suit, as one in a context without routes while another
@@ -50,8 +55,28 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       }
     })
     .on(BrowsingContext.contextDestroyed, (params, { state }) => {
+      const windows = Windows.of(state)
+      if (windows.blanks.has(params.context)) {
+        Windows.ended(state, params.context)
+        return
+      }
       const navigable = state.navigables.get(params.context)
-      if (navigable === undefined) return
+      if (navigable === undefined) {
+        Windows.unpark(state, params.context)
+        return
+      }
+      if (windows.pages.has(params.context)) {
+        const blank = windows.pages.get(params.context)
+        windows.pages.delete(params.context)
+        windows.added.delete(params.context)
+        // Its window, kept by its blank tab, is idle; the browser keeps at most `Windows.maxIdle`
+        if (blank !== undefined && windows.blanks.has(blank)) {
+          const extra = Windows.idle(state, blank)
+          if (extra.length > 0) {
+            state.buffer.later(Effect.forEach(extra, (tab) => Windows.close(state, tab), { discard: true }))
+          }
+        }
+      }
       removeNavigable(
         state,
         navigable,
@@ -382,20 +407,76 @@ export const removeUserContext = Effect.fnUntraced(function*(state: State, id: U
   ))
 })
 
+/**
+ * Opens a blank tab, in the default user context, in the window of `page`, so the window outlives the page and its
+ * user context. Contexts held back while it was unanswered are folded once it answers, except the blank tab itself.
+ */
+const openBlank = (state: State, page: BrowsingContext.BrowsingContext) =>
+  Effect.suspend(() => {
+    const windows = Windows.of(state)
+    windows.pending++
+    const answered = Deferred.makeUnsafe<void>()
+    windows.creating.add(answered)
+    return state.send(
+      BrowsingContext.create({
+        type: "tab",
+        referenceContext: page,
+        background: true,
+        // Firefox puts a tab in its reference context's user context unless told otherwise
+        userContext: Windows.blankUserContext as BrowserBidi.UserContext
+      })
+    ).pipe(
+      Effect.tap((created) => Effect.sync(() => windows.blanks.add(created.context))),
+      Effect.ensuring(Effect.sync(() => {
+        windows.creating.delete(answered)
+        Deferred.doneUnsafe(answered, Effect.void)
+        windows.pending--
+        if (windows.pending > 0) return
+        for (const { adopted, info } of windows.parked.splice(0)) {
+          if (windows.blanks.has(info.context)) continue
+          const navigable = addTree(state, info, adopted)
+          if (navigable !== undefined && navigable.parent === undefined) state.buffer.later(applyCache(state))
+        }
+      }))
+    )
+  })
+
 export const createPage = Effect.fnUntraced(function*(state: State, id: UserContext.Id) {
   const context = yield* contextOf(state, id)
   // A window of its own, as Chromium's pages are (QUIRKS.md, Q70): a tab behind another renders about once a
-  // second, too seldom to act on, and a window keeps rendering whichever page came last (Q71)
+  // second, too seldom to act on, and a window keeps rendering whichever page came last (Q71). An idle window,
+  // whose page closed, in any user context, is reused: the page opens as a tab in front of its blank tab, alone there but for it
+  const windows = Windows.of(state)
+  const blank = Windows.take(state)
   const created = yield* Kit.protocol(
-    state.send(BrowsingContext.create({ type: "window", userContext: context.bidi }))
+    state.send(
+      blank === undefined
+        ? BrowsingContext.create({ type: "window", userContext: context.bidi })
+        : BrowsingContext.create({
+          type: "tab",
+          userContext: context.bidi,
+          referenceContext: blank as BrowsingContext.BrowsingContext,
+          background: false
+        })
+    )
   )
+  windows.pages.set(created.context, blank)
   // The context was announced before the reply; it is folded once this returns
   yield* state.root().drainObserved
+  // Held back as a possible blank tab of a close under way, it is the page's: the reply says so
+  const at = windows.parked.findIndex((parked) => parked.info.context === created.context)
+  if (at !== -1) {
+    const { adopted, info } = windows.parked.splice(at, 1)[0]!
+    addTree(state, info, adopted)
+  }
   const navigable = state.navigables.get(created.context)
   if (navigable === undefined) {
     return yield* Effect.fail(Kit.gone({ _tag: "Browser" }, new L1Target.Vanished({})))
   }
-  // Its cache setting is in place before the caller's first navigation
+  // Its cache setting is in place before the caller's first navigation. Firefox answers a page's own setting sent
+  // while the create command runs, and then gives a new tab the session's as its top-level browsing context attaches
+  // again before the command answers, so a setting of its own is sent again now
+  state.cache.pages.delete(created.context)
   yield* Kit.protocol(applyCache(state))
   return navigable.id
 })
@@ -406,19 +487,36 @@ export const closePage = Effect.fnUntraced(
     const closing = options.runBeforeUnload ? undefined : new L1Target.PageClosed({ by: "command" })
     if (closing !== undefined) navigable.closing = closing
     else navigable.closeRequested = true
+    const windows = Windows.of(state)
+    // A page alone in a window Strider opened leaves the window idle for the next page, kept by a blank tab, unless
+    // Strider is disconnecting
+    const keep = !windows.ending && windows.pages.has(navigable.bidi) && windows.pages.get(navigable.bidi) === undefined
     // The reply may wait on a beforeunload prompt, which the context's end reports
     state.buffer.start(
-      state.send(BrowsingContext.close({ context: navigable.bidi, promptUnload: options.runBeforeUnload })).pipe(
-        Effect.onError((cause) =>
-          Effect.gen(function*() {
-            if (closing === undefined) navigable.closeRequested = false
-            if (navigable.closing !== closing) return
-            navigable.closing = undefined
-            if (Option.exists(Cause.findErrorOption(cause), Cleanup.sessionEnded)) return
-            if (!navigable.removed) yield* recoverViewport(state, { _tag: "Page", page: navigable.id })
-          })
+      (keep
+        ? openBlank(state, navigable.bidi).pipe(
+          Effect.tap((created) =>
+            Effect.sync(() => {
+              windows.pages.set(navigable.bidi, created.context)
+              windows.added.add(navigable.bidi)
+            })
+          ),
+          Effect.ignore
         )
-      )
+        : Effect.void).pipe(
+          Effect.andThen(
+            state.send(BrowsingContext.close({ context: navigable.bidi, promptUnload: options.runBeforeUnload }))
+          ),
+          Effect.onError((cause) =>
+            Effect.gen(function*() {
+              if (closing === undefined) navigable.closeRequested = false
+              if (navigable.closing !== closing) return
+              navigable.closing = undefined
+              if (Option.exists(Cause.findErrorOption(cause), Cleanup.sessionEnded)) return
+              if (!navigable.removed) yield* recoverViewport(state, { _tag: "Page", page: navigable.id })
+            })
+          )
+        )
     )
   }
 )

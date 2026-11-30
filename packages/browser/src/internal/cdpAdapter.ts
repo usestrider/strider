@@ -129,6 +129,8 @@ export const capabilities = (
       entry("console", "supported"),
       entry("console.arguments", "supported"),
       entry("console.source", "supported"),
+      entry("console.scriptIds", "supported"),
+      entry("console.frame", "supported"),
       entry("console.method", "partial", [
         "`console.timeLog` reads as `log`, since Chromium sends it as a plain message",
         "`console.countReset`, `timeLog`, and `timeEnd` of a counter or timer that doesn't exist read as `warn`, since " +
@@ -198,6 +200,7 @@ export const capabilities = (
       entry("workers.service", "supported"),
       entry("workers.evaluate", "supported"),
       entry("exceptions.kind", "supported"),
+      entry("exceptions.location", "supported"),
       entry("network.servedBy", "supported", [
         "a script or stylesheet reused from the memory cache within one document produces no request"
       ]),

@@ -60,7 +60,9 @@ const AdasFirefox = Firefox.layer({
 ## Pages as windows
 
 Firefox renders a background tab about once a second, too seldom for an action to wait on. So each page Strider
-opens is its own window, and the default profile opens popups as windows too.
+opens is its own window, and the default profile opens popups as windows too. When a page closes, Strider keeps its
+window for the next page you create, in any context, since building a window costs Firefox far more than a tab. A
+headed Firefox can show up to two of these kept windows, blank, until the browser closes.
 
 A tab of an attached Firefox, or a popup under `LaunchProfile.stock`, is still a tab: call `yield* page.activate`
 before acting on it, as [Attaching](#attaching) shows. [`focus: "emulated"`](/docs/tools/testing#concurrent-pages) isn't available on Firefox, and nor is `bypassCSP`, since Firefox doesn't implement it.
@@ -152,6 +154,17 @@ counts it as ready. A real click is still stopped, since its first event lands o
 `hitTest.shadowHostBoxes` is `partial` here.
 
 **An unhandled rejection is reported as a throw,** so [`UncaughtException`](/docs/events/events#history)'s `kind` is `"unknown"`.
+
+**A syntax error has no location.** Firefox sends a script that doesn't parse with no stack and names no script, so
+its [`UncaughtException`](/docs/events/console#where-a-message-came-from)'s `location` is `none`. The capability
+`exceptions.location` is `partial` here.
+
+**A frame with a worker running names no frame on its messages.** Firefox sends a dedicated worker's console
+messages as its owner frame's, so while a frame has one running, a message from either has
+[`frame`](/docs/events/console#where-a-message-came-from) `none`. The capability `console.frame` is `partial` here.
+
+**Stack frames have no script id,** since Firefox sends none, so a console message's or an exception's frames and
+location have `scriptId` `none`. The capability `console.scriptIds` is `unsupported` here.
 
 **[`servedBy`](/docs/events/network#response-sources) is `"cacheOrServiceWorker"`** for both: Firefox can't tell them apart. A script reused from the memory
 cache shows up as a request.

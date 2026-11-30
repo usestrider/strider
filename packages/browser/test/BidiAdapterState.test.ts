@@ -34,6 +34,7 @@ import * as Network from "../src/internal/bidiAdapter/network.ts"
 import * as Obligations from "../src/internal/bidiAdapter/obligations.ts"
 import * as State from "../src/internal/bidiAdapter/state.ts"
 import * as Tree from "../src/internal/bidiAdapter/tree.ts"
+import * as Windows from "../src/internal/bidiAdapter/windows.ts"
 import * as BidiWire from "../src/internal/bidiWire.ts"
 import * as BrowserClock from "../src/internal/browserClock.ts"
 import * as Fold from "../src/internal/fold.ts"
@@ -135,6 +136,176 @@ const errorNavigation = (
 }
 
 describe("BidiAdapter state", () => {
+  it.effect("hides a window's blank tab when a tree rebuild precedes its create reply", () =>
+    Effect.gen(function*() {
+      const closed = yield* Deferred.make<void>()
+      let state!: State.State
+      const info = (context: string) => ({
+        context: context as BrowsingContext.BrowsingContext,
+        userContext: "default" as BrowsingContext.Info["userContext"],
+        originalOpener: null,
+        clientWindow: "window" as BrowsingContext.Info["clientWindow"],
+        url: "about:blank",
+        children: null,
+        parent: null
+      })
+      const world = yield* withPage({
+        "browsingContext.create": Effect.sync(() => {
+          // The browser already has the blank tab, but its creation has not answered yet.
+          Tree.reconcile(state, { contexts: [info("C1"), info("blank")] })
+          return { context: "blank" }
+        }),
+        "browsingContext.close": Deferred.succeed(closed, undefined)
+      })
+      state = world.state
+      Windows.of(state).pages.set("C1", undefined)
+      yield* Contexts.closePage(state, world.page.id, { runBeforeUnload: false })
+      yield* Deferred.await(closed)
+      assert.isTrue(Windows.hidden(state, "blank"))
+      assert.isFalse(state.navigables.has("blank"), "the adapter's blank tab entered the model")
+    }))
+
+  it.effect("preserves a genuine page's frames when held by a rebuild during blank creation", () =>
+    Effect.gen(function*() {
+      const closed = yield* Deferred.make<void>()
+      let state!: State.State
+      const info = (context: string) => ({
+        context: context as BrowsingContext.BrowsingContext,
+        userContext: "default" as BrowsingContext.Info["userContext"],
+        originalOpener: null,
+        clientWindow: "window" as BrowsingContext.Info["clientWindow"],
+        url: "about:blank",
+        children: null,
+        parent: null
+      })
+      const world = yield* withPage({
+        "browsingContext.create": Effect.sync(() => {
+          // The browser already has the blank tab, but its creation has not answered yet.
+          Tree.reconcile(state, {
+            contexts: [
+              info("C1"),
+              info("blank"),
+              { ...info("real"), children: [{ ...info("frame"), parent: "real" as BrowsingContext.BrowsingContext }] }
+            ]
+          })
+          return { context: "blank" }
+        }),
+        "browsingContext.close": Deferred.succeed(closed, undefined)
+      })
+      state = world.state
+      Windows.of(state).pages.set("C1", undefined)
+      yield* Contexts.closePage(state, world.page.id, { runBeforeUnload: false })
+      yield* Deferred.await(closed)
+      assert.isTrue(state.navigables.has("real"), "the genuine page must be adopted")
+      assert.isTrue(state.navigables.has("frame"), "the held page's frame was lost")
+      assert.strictEqual(state.navigables.get("frame")!.parent, state.navigables.get("real"))
+    }))
+
+  it.effect("refreshes a held page's frames when a rebuild follows its creation event", () =>
+    Effect.gen(function*() {
+      const closed = yield* Deferred.make<void>()
+      let state!: State.State
+      const info = (context: string) => ({
+        context: context as BrowsingContext.BrowsingContext,
+        userContext: "default" as BrowsingContext.Info["userContext"],
+        originalOpener: null,
+        clientWindow: "window" as BrowsingContext.Info["clientWindow"],
+        url: "about:blank",
+        children: null,
+        parent: null
+      })
+      const world = yield* withPage({
+        "browsingContext.create": Effect.sync(() => {
+          // The browser already has the blank tab, but its creation has not answered yet.
+          Contexts.register(Kit.handlers<State.Event>()).apply(
+            "browsingContext.contextCreated",
+            info("real"),
+            { state }
+          )
+          assert.isFalse(state.navigables.has("real"), "the page must be held before the rebuild")
+          Tree.reconcile(state, {
+            contexts: [
+              info("C1"),
+              info("blank"),
+              { ...info("real"), children: [{ ...info("frame"), parent: "real" as BrowsingContext.BrowsingContext }] }
+            ]
+          })
+          return { context: "blank" }
+        }),
+        "browsingContext.close": Deferred.succeed(closed, undefined)
+      })
+      state = world.state
+      Windows.of(state).pages.set("C1", undefined)
+      yield* Contexts.closePage(state, world.page.id, { runBeforeUnload: false })
+      yield* Deferred.await(closed)
+      assert.isTrue(state.navigables.has("real"), "the genuine page must be adopted")
+      assert.isTrue(state.navigables.has("frame"), "the held page's frame was lost")
+      assert.strictEqual(state.navigables.get("frame")!.parent, state.navigables.get("real"))
+    }))
+
+  it.effect("drops a held context destroyed before the blank creation replies", () =>
+    Effect.gen(function*() {
+      const closed = yield* Deferred.make<void>()
+      let state!: State.State
+      const info = (context: string) => ({
+        context: context as BrowsingContext.BrowsingContext,
+        userContext: "default" as BrowsingContext.Info["userContext"],
+        originalOpener: null,
+        clientWindow: "window" as BrowsingContext.Info["clientWindow"],
+        url: "about:blank",
+        children: null,
+        parent: null
+      })
+      const world = yield* withPage({
+        "browsingContext.create": Effect.sync(() => {
+          // The browser already has the blank tab, but its creation has not answered yet.
+          Tree.reconcile(state, { contexts: [info("C1"), info("blank"), info("gone")] })
+          assert.isFalse(state.navigables.has("gone"), "the context must be held before destruction")
+          Contexts.register(Kit.handlers<State.Event>()).apply(
+            "browsingContext.contextDestroyed",
+            info("gone"),
+            { state }
+          )
+          return { context: "blank" }
+        }),
+        "browsingContext.close": Deferred.succeed(closed, undefined)
+      })
+      state = world.state
+      Windows.of(state).pages.set("C1", undefined)
+      yield* Contexts.closePage(state, world.page.id, { runBeforeUnload: false })
+      yield* Deferred.await(closed)
+      assert.isFalse(state.navigables.has("gone"), "the destroyed held context must not be revived")
+      assert.isTrue(Windows.hidden(state, "blank"))
+      assert.isFalse(state.navigables.has("blank"), "the adapter's blank tab entered the model")
+    }))
+
+  it.effect("closes a window's blank tab whose creation is in flight as Strider disconnects", () =>
+    Effect.gen(function*() {
+      const requested = yield* Deferred.make<void>()
+      const answer = yield* Deferred.make<void>()
+      const world = yield* withPage({
+        "browsingContext.create": Deferred.succeed(requested, undefined).pipe(
+          Effect.andThen(Deferred.await(answer)),
+          Effect.as({ context: "blank" })
+        )
+      })
+      const { commands, state } = world
+      Windows.of(state).pages.set("C1", undefined)
+      yield* Contexts.closePage(state, world.page.id, { runBeforeUnload: false })
+      yield* Deferred.await(requested)
+      const closing = yield* Effect.forkChild(Windows.closeAll(state))
+      yield* Effect.yieldNow
+      const closed = () =>
+        commands.flatMap((command) =>
+          command.method === "browsingContext.close" ? [(command.params as { context: string }).context] : []
+        )
+      assert.isUndefined(closing.pollUnsafe(), "the disconnect must wait for the blank tab's creation")
+      assert.notInclude(closed(), "blank")
+      yield* Deferred.succeed(answer, undefined)
+      yield* Fiber.join(closing)
+      assert.include(closed(), "blank", "the blank tab created during the disconnect must close")
+    }))
+
   it.effect("keeps the active document usable after prospective realms are destroyed without commit", () =>
     Effect.gen(function*() {
       const { document, page, realm, state } = yield* withPage({

@@ -142,8 +142,25 @@ export type Method = typeof Method.Type
  *
  * **Details**
  *
- * `line` and `column` are 1-based, as stack traces print them. The column is where the browser places the
- * call, which differs between engines by a few characters.
+ * `line` and `column` are 1-based, as stack traces print them, and `0` where the browser doesn't know them, as
+ * for the column of a syntax error on stock WebKit. The column is where the browser places the call, which differs
+ * between engines by a few characters. `scriptId` is the browser's id for the script, which tells apart two scripts
+ * at one URL; it is `none` on Firefox, which reports none.
+ *
+ * **Example** (Where a message was logged, with its script)
+ *
+ * ```ts import.meta.vitest
+ * import { ConsoleMessage, Page } from "@usestrider/browser"
+ * import { Effect, Option } from "effect"
+ *
+ * const loggedAt = Effect.fn("loggedAt")(function*(page: Page.ObservedPage) {
+ *   const message = yield* yield* ConsoleMessage.next(page, { level: "error" })
+ *   return Option.map(message.location, ({ url, line, column, scriptId }) => ({
+ *     at: `${url}:${line}:${column}`,
+ *     script: Option.getOrElse(scriptId, () => "unknown")
+ *   }))
+ * })
+ * ```
  *
  * @stability unstable
  * @category schemas
@@ -152,7 +169,8 @@ export type Method = typeof Method.Type
 export const SourceLocation = Schema.Struct({
   url: Url.Url,
   line: Schema.Int,
-  column: Schema.Int
+  column: Schema.Int,
+  scriptId: Schema.Option(Schema.String)
 })
 
 /**
@@ -163,6 +181,50 @@ export const SourceLocation = Schema.Struct({
  * @since 0.1.0
  */
 export type SourceLocation = typeof SourceLocation.Type
+
+/**
+ * Schema for one frame of a stack trace: a function that was running, and where in its script.
+ *
+ * **Details**
+ *
+ * `functionName` is `""` for code outside any named function, such as a script's top level or an anonymous
+ * function. `url` is `none` for a script with no URL, such as code run by `eval` that names no source URL. `line`
+ * and `column` are 1-based, as in a `SourceLocation`, and `0` where the browser doesn't know them, as for the
+ * native `eval` frame stock WebKit reports. `scriptId` is the browser's id for the script, which tells apart two scripts at one URL,
+ * or two evaluated ones; it is `none` on Firefox, which reports none.
+ *
+ * **Example** (The functions a message was written from)
+ *
+ * ```ts import.meta.vitest
+ * import { ConsoleMessage, Page } from "@usestrider/browser"
+ * import { Effect } from "effect"
+ *
+ * const callers = Effect.fn("callers")(function*(page: Page.ObservedPage) {
+ *   const message = yield* yield* ConsoleMessage.next(page, { level: "error" })
+ *   return message.stackTrace.map((frame) => frame.functionName || "<anonymous>")
+ * })
+ * ```
+ *
+ * @stability unstable
+ * @category schemas
+ * @since 0.1.0
+ */
+export const StackFrame = Schema.Struct({
+  functionName: Schema.String,
+  url: Schema.Option(Url.Url),
+  line: Schema.Int,
+  column: Schema.Int,
+  scriptId: Schema.Option(Schema.String)
+})
+
+/**
+ * One frame of a stack trace: a function that was running, and where in its script.
+ *
+ * @stability unstable
+ * @category models
+ * @since 0.1.0
+ */
+export type StackFrame = typeof StackFrame.Type
 
 /**
  * Schema for what a message the browser wrote to the console is about.
@@ -303,6 +365,14 @@ export type Source = typeof Source.Type
  * browser to another. `source` says whether the
  * page or the browser wrote it, and for the page, which `console` method it called.
  *
+ * `stackTrace` is the stack the message was written from, the innermost frame first, and empty where the browser
+ * sent none, as for most of what the browser writes itself. `location` is its top frame's, or for a message with no
+ * stack, the line of the document the browser names; it is `none` where that script has no URL. `frame` is the id
+ * of the frame whose document wrote the message, which compares with `Frame.id` and is the page's own id for its
+ * main frame, and `none` for a worker's message. It is always `none` on stock WebKit, which names no frame for a
+ * console message, and `none` on Firefox for a frame's messages while it has a dedicated worker running, since
+ * Firefox sends the worker's messages as the frame's.
+ *
  * `timestamp` is when the browser logged the message, by the browser's wall clock, to the millisecond: the time a
  * message logged again was logged again, on every browser. It is the clock of the machine the browser runs on, so it
  * compares with the test's own `Date.now()` only when that is the same machine, and a page's `Date`, which a page
@@ -321,6 +391,25 @@ export type Source = typeof Source.Type
  *   yield* page.goto("https://app.example.com")
  *   const message = yield* error
  *   return DateTime.distance(started, message.timestamp)
+ * })
+ * ```
+ *
+ * **Example** (Where an error was logged, and from which frame)
+ *
+ * ```ts import.meta.vitest
+ * import { ConsoleMessage, Page } from "@usestrider/browser"
+ * import { Effect, Option } from "effect"
+ *
+ * const whereLogged = Effect.fn("whereLogged")(function*(page: Page.ObservedPage) {
+ *   const message = yield* yield* ConsoleMessage.next(page, { level: "error" })
+ *   const mainFrame = yield* page.frames
+ *   return {
+ *     at: Option.map(
+ *       message.location,
+ *       ({ url, line, column }) => `${url}:${line}:${column}`
+ *     ),
+ *     fromMainFrame: Option.contains(message.frame, mainFrame.id)
+ *   }
  * })
  * ```
  *
@@ -348,7 +437,9 @@ export class ConsoleMessage extends Schema.Class<ConsoleMessage>("@usestrider/br
   level: Level,
   text: Schema.String,
   location: Schema.Option(SourceLocation),
+  stackTrace: Schema.Array(StackFrame),
   origin: Target.EventOrigin,
+  frame: Schema.Option(Target.NavigableId),
   source: Source,
   timestamp: Schema.DateTimeUtc,
   at: MonotonicInstant.MonotonicInstant

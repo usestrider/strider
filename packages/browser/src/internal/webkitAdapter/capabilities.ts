@@ -93,9 +93,14 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
       entry("interception.redirects", "partial", ["only a redirect's first hop pauses"]),
       entry("bodies", "supported"),
       entry("console", "supported", [
-        "a message with only primitive arguments is attributed to the main frame"
+        "a message names no frame (`console.frame`); one with only primitive arguments is attributed to the main " +
+        "frame's realm"
       ]),
       entry("console.arguments", "supported"),
+      entry("console.scriptIds", "supported"),
+      entry("console.frame", "unsupported", [
+        "a message's frame is always none, since WebKit names no frame or execution context for a console message"
+      ]),
       entry("console.source", "partial", [
         "the browser's \"Fetch API cannot load … due to access control checks\" arrives as an uncaught exception, " +
         "with no source: WebKit sends it on its `javascript` channel at level `error`, which Strider reads as an " +
@@ -174,6 +179,7 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
       entry("workers.service", "unsupported", ["WebKit doesn't report service workers"]),
       entry("workers.evaluate", "supported"),
       entry("exceptions.kind", "supported"),
+      entry("exceptions.location", "supported"),
       entry("cookies", "partial", [
         "a context's list is the cookies its pages' documents and resources are sent"
       ]),

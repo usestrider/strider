@@ -1,0 +1,206 @@
+/**
+ * Windows kept for reuse. A page Strider opened has a window of its own; when it closes, the window is kept with a
+ * blank tab in the default user context, and the next page, in any user context, opens as a tab in front of it.
+ * Building a window costs Firefox's main process far more than a tab, and BiDi's commands wait on that process. The
+ * blank tabs are the adapter's own: they never reach the model, its events, or a rebuild from the tree. In the default
+ * user context, they outlive the context whose page closed, so its idle window serves the next context's pages.
+ */
+import * as Deferred from "effect/Deferred"
+import * as Effect from "effect/Effect"
+import * as BrowsingContext from "../../bidi-protocol/BrowsingContext.ts"
+import type { State } from "./state.ts"
+
+/** The idle windows the browser keeps at most; a window beyond them is closed. */
+export const maxIdle = 2
+
+/** The user context the blank tabs open in, which no page's removal closes. */
+export const blankUserContext = "default"
+
+/** A context held back as a possible blank tab, with the frames found in it, which are folded with it. */
+export interface Parked {
+  readonly info: Held
+  readonly adopted: boolean
+}
+
+/** A held context and its frames, which grow as frames are created in it and shrink as they end. */
+export interface Held extends BrowsingContext.Info {
+  readonly children: Array<Held>
+}
+
+const own = (info: BrowsingContext.Info): Held => ({ ...info, children: (info.children ?? []).map(own) })
+
+/** The held context or frame of that id, if any. */
+const find = (contexts: ReadonlyArray<Held>, context: string): Held | undefined => {
+  for (const info of contexts) {
+    if (info.context === context) return info
+    const found = find(info.children, context)
+    if (found !== undefined) return found
+  }
+  return undefined
+}
+
+/**
+ * Refreshes a held context from a later view of it, as a rebuild from the tree: its fields are the view's, a frame the
+ * view adds is held, and a frame held since that the view doesn't list stays, for its end event removes it.
+ */
+const refresh = (held: Held, info: BrowsingContext.Info) => {
+  const { children, ...fields } = info
+  Object.assign(held, fields)
+  for (const child of children ?? []) {
+    const known = held.children.find((frame) => frame.context === child.context)
+    if (known === undefined) held.children.push(own(child))
+    else refresh(known, child)
+  }
+}
+
+/** Removes the held context or frame of that id, with its frames. */
+const remove = (contexts: Array<Held>, context: string): boolean => {
+  const at = contexts.findIndex((info) => info.context === context)
+  if (at !== -1) {
+    contexts.splice(at, 1)
+    return true
+  }
+  return contexts.some((info) => remove(info.children, context))
+}
+
+export interface Windows {
+  /** Blank tab creations not yet answered: a default-context blank top-level context seen meanwhile is held back. */
+  pending: number
+  /**
+   * Contexts held back while a blank tab's creation was unanswered, folded once it answers if they aren't it, with
+   * whether a rebuild from the tree found them.
+   */
+  readonly parked: Array<Parked>
+  /** The blank tabs, by BiDi context. */
+  readonly blanks: Set<string>
+  /** Idle windows, by their blank tab, oldest first. */
+  readonly idle: Array<string>
+  /** Each page alone in a window Strider opened, by BiDi context, with the window's blank tab once it has one. */
+  readonly pages: Map<string, string | undefined>
+  /** The pages whose close is adding their window's blank tab, which a refused close takes away again. */
+  readonly added: Set<string>
+  /** Each blank tab creation not yet answered, done once it is. */
+  readonly creating: Set<Deferred.Deferred<void>>
+  /** Set as Strider disconnects from a browser it didn't launch: no blank tab is created or reused after. */
+  ending: boolean
+}
+
+const all = new WeakMap<State, Windows>()
+
+export const of = (state: State): Windows => {
+  let windows = all.get(state)
+  if (windows === undefined) {
+    windows = {
+      pending: 0,
+      parked: [],
+      blanks: new Set(),
+      idle: [],
+      pages: new Map(),
+      added: new Set(),
+      creating: new Set(),
+      ending: false
+    }
+    all.set(state, windows)
+  }
+  return windows
+}
+
+/** Whether a context is one of the adapter's blank tabs, which the model never holds. */
+export const hidden = (state: State, context: string): boolean => all.get(state)?.blanks.has(context) ?? false
+
+/** Whether a new context could be a blank tab still being created: top-level, blank, unopened, in the default context. */
+const mayBeBlank = (state: State, info: BrowsingContext.Info): boolean =>
+  of(state).pending > 0 && (info.parent === null || info.parent === undefined) && info.originalOpener === null &&
+  info.userContext === blankUserContext && info.url === "about:blank"
+
+/**
+ * Holds back a context the adapter learns of, by its creation event or a rebuild from the tree, when it could be a
+ * blank tab whose creation hasn't answered, and says whether it did. It is held with the frames it was found with,
+ * and a frame created in a held context is held in it. A context seen again while held, as by a rebuild after its
+ * creation event, is refreshed from the newer view, keeping the frames held since. The creation's reply settles it:
+ * the blank tab is dropped, and any other context is folded then, with its frames.
+ */
+export const hold = (state: State, info: BrowsingContext.Info, adopted: boolean): boolean => {
+  if (state.navigables.has(info.context)) return false
+  const windows = of(state)
+  const held = windows.parked.map((parked) => parked.info)
+  const known = find(held, info.context)
+  if (known !== undefined) {
+    refresh(known, info)
+    return true
+  }
+  const parent = info.parent === null || info.parent === undefined ? undefined : find(held, info.parent)
+  if (parent !== undefined) {
+    parent.children.push(own(info))
+    return true
+  }
+  if (!mayBeBlank(state, info)) return false
+  windows.parked.push({ info: own(info), adopted })
+  return true
+}
+
+/** Drops a held-back context or frame that ended before a blank tab's creation answered, with its frames. */
+export const unpark = (state: State, context: string) => {
+  const windows = of(state)
+  const at = windows.parked.findIndex((parked) => parked.info.context === context)
+  if (at !== -1) windows.parked.splice(at, 1)
+  else windows.parked.some((parked) => remove(parked.info.children, context))
+}
+
+/** Closes a blank tab, and with it its window, when nothing else is in it. A failure leaves it for the browser's end. */
+export const close = (state: State, blank: string) =>
+  Effect.ignore(state.send(BrowsingContext.close({ context: blank as BrowsingContext.BrowsingContext })))
+
+/**
+ * Closes every blank tab the adapter made, as Strider disconnects from a browser it didn't launch: idle windows close,
+ * and a window whose page is open or closing keeps only that page. Blank tab creations in flight are waited for first,
+ * so the tabs they make close too, and none is created or reused after.
+ */
+export const closeAll = (state: State) =>
+  Effect.suspend(() => {
+    const windows = of(state)
+    windows.ending = true
+    windows.idle.splice(0)
+    return Effect.forEach([...windows.creating], Deferred.await, { discard: true }).pipe(
+      Effect.andThen(Effect.suspend(() =>
+        Effect.forEach([...windows.blanks], (blank) => close(state, blank), {
+          concurrency: "unbounded",
+          discard: true
+        })
+      ))
+    )
+  })
+
+/** Forgets a blank tab that ended, idle or not. */
+export const ended = (state: State, blank: string) => {
+  const windows = of(state)
+  windows.blanks.delete(blank)
+  const at = windows.idle.indexOf(blank)
+  if (at !== -1) windows.idle.splice(at, 1)
+}
+
+/** Puts a window on the idle list, by its blank tab: the windows beyond `maxIdle`, oldest first, to close. */
+export const idle = (state: State, blank: string): ReadonlyArray<string> => {
+  const windows = of(state)
+  if (!windows.blanks.has(blank)) return []
+  windows.idle.push(blank)
+  return windows.idle.splice(0, Math.max(0, windows.idle.length - maxIdle))
+}
+
+/** Takes the newest idle window, by its blank tab. */
+export const take = (state: State): string | undefined => {
+  const windows = of(state)
+  return windows.ending ? undefined : windows.idle.pop()
+}
+
+/**
+ * The blank tab a page's close added, when a beforeunload prompt refused the close: the page stays, alone in its
+ * window again once the tab closes. A reused window's blank tab, there before the close, stays.
+ */
+export const refused = (state: State, page: string): string | undefined => {
+  const windows = of(state)
+  if (!windows.added.delete(page)) return undefined
+  const blank = windows.pages.get(page)
+  windows.pages.set(page, undefined)
+  return blank !== undefined && windows.blanks.has(blank) ? blank : undefined
+}
