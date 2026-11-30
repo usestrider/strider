@@ -1005,8 +1005,12 @@ export const declare = Effect.fnUntraced(function*(
   scope: Adapter.DeclarationScope,
   declaration: Adapter.Declaration
 ) {
-  if (declaration._tag === "InitScript" && declaration.hostBridge !== undefined && scope._tag === "UserContext") {
-    const context = state.contexts.get(scope.context)
+  // A page's bridge is gated through its context's gates, which prepare for each target only the bridges that
+  // cover it; each registration holds the gates until its scope closes, whichever scope it was declared at
+  if (declaration._tag === "InitScript" && declaration.hostBridge !== undefined && scope._tag !== "Browser") {
+    const context = scope._tag === "UserContext"
+      ? state.contexts.get(scope.context)
+      : state.pages.get(scope.page)?.context
     if (context !== undefined) yield* installHostBridgeGates(context, yield* Effect.scope, declaration.workers)
   }
   const id = state.ids.registration()

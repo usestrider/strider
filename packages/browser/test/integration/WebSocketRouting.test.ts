@@ -695,22 +695,36 @@ for (const [name, backend] of backends) {
             workers: true
           })
           yield* page.goto(`${served.origin}/empty`, { waitUntil: "load" })
-          const result = yield* page.evaluateInMainWorld(() =>
-            new Promise<string>((resolve) => {
-              const code = `const ws = new WebSocket('ws://example.invalid/socket');
-                ws.onopen = () => ws.send('worker reply');
-                ws.onmessage = e => { postMessage(e.data); ws.close(); };
-                ws.onerror = () => postMessage('socket error');`
-              const url = URL.createObjectURL(new Blob([code], { type: "text/javascript" }))
-              const worker = new Worker(url)
-              worker.onmessage = (event) => {
-                resolve(String(event.data))
-                worker.terminate()
-                URL.revokeObjectURL(url)
-              }
-            })
-          )
-          assert.strictEqual(result, "worker reply")
+          const ask = () =>
+            page.evaluateInMainWorld(() =>
+              new Promise<string>((resolve) => {
+                const code = `const ws = new WebSocket('ws://example.invalid/socket');
+                  ws.onopen = () => ws.send('worker reply');
+                  ws.onmessage = e => { postMessage(e.data); ws.close(); };
+                  ws.onerror = () => postMessage('socket error');`
+                const url = URL.createObjectURL(new Blob([code], { type: "text/javascript" }))
+                const worker = new Worker(url)
+                worker.onmessage = (event) => {
+                  resolve(String(event.data))
+                  worker.terminate()
+                  URL.revokeObjectURL(url)
+                }
+              })
+            )
+          const alone = yield* ask()
+          // A context route's registration and removal leave the page route's worker setup in place
+          const context = yield* page.context.routeWebSocket("**/socket", (connection) =>
+            connection.open({
+              fromPage: (_, endpoint) =>
+                endpoint.send({ _tag: "Text", data: "context" })
+            }), {
+            implementation: "script",
+            timing: name === "WebKit" ? "bestEffort" : "beforeAuthorScript",
+            workers: true
+          })
+          yield* context.remove
+          const result = { alone, afterContext: yield* ask() }
+          assert.deepStrictEqual(result, { alone: "worker reply", afterContext: "worker reply" })
         }), 60_000)
 
       it.effect("routes first-script sockets with only a page registration", () =>
