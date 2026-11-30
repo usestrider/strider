@@ -2125,6 +2125,11 @@ describe("Core dumps", () => {
       "/bin/sh",
       ["-c", "ulimit -c 0; exec \"$@\"", "sh", "/opt/browser", "--a", "; rm -rf /"]
     ])
+    // With an environment, the shell hands it to env -i, which becomes the browser with only those variables
+    assert.deepStrictEqual(Launch.command("/opt/browser", ["--a"], false, "linux", { TZ: "UTC", A: "x y" }), [
+      "/bin/sh",
+      ["-c", "ulimit -c 0; exec /usr/bin/env -i -- \"$@\"", "sh", "TZ=UTC", "A=x y", "/opt/browser", "--a"]
+    ])
     // Windows has no limit to lower and no sh
     assert.deepStrictEqual(Launch.command("C:\\chrome.exe", ["--a"], false, "win32"), ["C:\\chrome.exe", ["--a"]])
   })
