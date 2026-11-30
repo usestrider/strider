@@ -1527,9 +1527,8 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
               )
               if (mode === "viewport disabled" || mode === "overlay") {
                 assert(Deadline.isTimeout(error), String(error))
-                // A covered target is scrolled to other alignments only while the inViewport check is on
-                if (mode === "overlay") assert.notDeepEqual(yield* scrolls(), before)
-                else assert.deepStrictEqual(yield* scrolls(), before)
+                // The overlay's target is at the top of both scrollers, where no alignment moves them
+                assert.deepStrictEqual(yield* scrolls(), before)
                 assert.strictEqual(yield* page.locator("#out").readText, "")
               } else {
                 assert.strictEqual(error, undefined, String(error))
