@@ -1349,7 +1349,8 @@ export const declarations = (
             })
             yield* canceled.context.route("**", () =>
               Route.fallthrough, { phase: "auth" })
-            const cancel = yield* canceled.route("**", () => Route.continue, { phase: "auth" })
+            const cancel = yield* canceled.route("**", () =>
+              Route.continue, { phase: "auth" })
             yield* canceled.goto(`${origin}/auth`)
             yield* canceled.getByText("who are you?").pipe(Expect.toBeVisible)
             yield* cancel.remove
@@ -1454,13 +1455,16 @@ export const declarations = (
                   }
                 })
                 server.once("error", reject)
-                server.listen(0, "127.0.0.1", () => resolve(server))
+                server.listen(0, "127.0.0.1", () =>
+                  resolve(server))
               })
             ),
             (server) =>
               Effect.promise(() =>
                 new Promise<void>((resolve) => {
-                  server.close(() => resolve())
+                  server.close(() =>
+                    resolve()
+                  )
                   server.closeAllConnections()
                 })
               )
