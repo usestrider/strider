@@ -410,6 +410,61 @@ const shim = (key: string, initial: State, version: number): string => {
       else realCancelFrame(id)
     }
   }
+  /** A method's descriptor, as the platform's own are: writable, configurable, and not enumerable. */
+  const method = (value: (...args: Array<any>) => unknown) => ({ value, writable: true, configurable: true })
+  // `Temporal.Now` reads the clock's wall time, in the page's own time zone unless given one; the rest of
+  // `Temporal` stays the browser's
+  const RealTemporal = global.Temporal
+  if (typeof RealTemporal === "object" && RealTemporal !== null && typeof RealTemporal.Now === "object") {
+    const RealNow = RealTemporal.Now
+    const at = () => RealTemporal.Instant.fromEpochMilliseconds(Math.trunc(wall()))
+    const zoned = (zone: unknown) => at().toZonedDateTimeISO(zone === undefined ? RealNow.timeZoneId() : zone)
+    const Now = Object.create(Object.getPrototypeOf(RealNow), Object.getOwnPropertyDescriptors(RealNow))
+    Object.defineProperties(Now, {
+      instant: method(function instant() {
+        return at()
+      }),
+      zonedDateTimeISO: method(function zonedDateTimeISO(zone?: unknown) {
+        return zoned(zone)
+      }),
+      plainDateTimeISO: method(function plainDateTimeISO(zone?: unknown) {
+        return zoned(zone).toPlainDateTime()
+      }),
+      plainDateISO: method(function plainDateISO(zone?: unknown) {
+        return zoned(zone).toPlainDate()
+      }),
+      plainTimeISO: method(function plainTimeISO(zone?: unknown) {
+        return zoned(zone).toPlainTime()
+      })
+    })
+    const FakeTemporal = Object.create(
+      Object.getPrototypeOf(RealTemporal),
+      Object.getOwnPropertyDescriptors(RealTemporal)
+    )
+    Object.defineProperty(FakeTemporal, "Now", { value: Now, writable: true, configurable: true })
+    global.Temporal = FakeTemporal
+  }
+  // `AbortSignal.timeout` sets its timer on the clock's timeline, and aborts with the browser's own `TimeoutError`:
+  // V8's says "signal timed out", where Firefox's and WebKit's say "The operation timed out."
+  const RealAbortSignal = global.AbortSignal
+  if (typeof RealAbortSignal === "function" && typeof RealAbortSignal.timeout === "function") {
+    // Only V8 starts a stack with the error's name and message
+    const timedOut = String(new Error().stack).startsWith("Error\n") ? "signal timed out" : "The operation timed out."
+    Object.defineProperty(
+      RealAbortSignal,
+      "timeout",
+      method(function timeout(ms: unknown) {
+        const delay = Number(ms)
+        if (!(delay >= 0 && delay <= Number.MAX_SAFE_INTEGER)) {
+          throw new TypeError(`AbortSignal.timeout: ${String(ms)} is outside the range of an unsigned long long`)
+        }
+        const controller = new global.AbortController()
+        // Aborting reports what an abort listener throws to the page itself, so the timer never throws
+        schedule(() => controller.abort(new global.DOMException(timedOut, "TimeoutError")), delay, [], false, false)
+        return controller.signal
+      })
+    )
+  }
   // A running clock's timers wait on the real timer that drives them
   if (initial.mode !== "controlled") arm()
 

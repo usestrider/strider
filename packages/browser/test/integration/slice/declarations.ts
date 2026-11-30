@@ -2125,17 +2125,18 @@ export const declarations = (
             const first = yield* run(
               page,
               origin,
-              `const worker = new Worker(URL.createObjectURL(new Blob(["onmessage = () => postMessage([self.__marked ?? 'none', Date.now()])"], { type: "text/javascript" })))
+              `const worker = new Worker(URL.createObjectURL(new Blob(["const signal = AbortSignal.timeout(1000); onmessage = () => postMessage([self.__marked ?? 'none', Date.now(), self.Temporal?.Now.instant().epochMilliseconds ?? null, signal.aborted])"], { type: "text/javascript" })))
               window.ask = () => new Promise((resolve) => { worker.onmessage = (event) => resolve(event.data); worker.postMessage(0) })
               return await window.ask()`
             )
-            assert.deepStrictEqual(first, ["yes", start])
+            // `Temporal.Now` and `AbortSignal.timeout` follow the clock there too
+            assert.deepStrictEqual(first, ["yes", start, start, false])
             // An operation reaches the worker as it reaches the page's documents
             yield* page.clock.adjust("1 hour")
             const later = yield* page.evaluateInMainWorld(() =>
-              (window as unknown as { ask: () => Promise<[string, number]> }).ask()
+              (window as unknown as { ask: () => Promise<[string, number, number, boolean]> }).ask()
             )
-            assert.deepStrictEqual(later, ["yes", start + 3_600_000])
+            assert.deepStrictEqual(later, ["yes", start + 3_600_000, start + 3_600_000, true])
             // A script in workers comes after only scripts that run there too
             const documentsOnly = yield* page.addInitScript({ source: "self.__other = 1" })
             const refused = yield* Effect.flip(
@@ -2618,7 +2619,9 @@ export const declarations = (
               ]`
             )
             // A browser without Temporal keeps it absent
-            if (read === null) return
+            if (read === null) {
+              return
+            }
             assert.deepStrictEqual(read, [
               1904187905123,
               "2030-05-05T14:05:05.123+09:00[Asia/Tokyo]",
@@ -2641,7 +2644,8 @@ export const declarations = (
             const native = yield* page.evaluateInMainWorld(() =>
               new Promise<string>((resolve) => {
                 const signal = AbortSignal.timeout(0)
-                signal.onabort = () => resolve((signal.reason as DOMException).message)
+                signal.onabort = () =>
+                  resolve((signal.reason as DOMException).message)
               })
             )
             yield* page.clock.install({ mode: "controlled", at: 1000 })
