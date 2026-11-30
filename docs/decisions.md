@@ -74,6 +74,14 @@ focus by default as Playwright does, changes what every page sees of focus and v
 `focus: "emulated"` opens the pages the library creates as tabs on Chromium, so a suite that doesn't depend on focus
 takes the fast path by asking for it; the context holds focus emulation for its whole life, which is what keeps a tab
 behind another rendering, and a page-level setting can't turn it off there. Popups follow Chromium's own placement.
+Firefox's pages are windows too, since a background tab there renders about once a second, and building a window is
+the heaviest work its main process does while a new page's first commands wait on it. So a closed page's window is
+kept for the next page in any user context, which opens as a tab in front of a blank tab the adapter keeps there, in
+the default user context, and never reports. Idle windows outlive the context whose page closed, because tests and
+scripts make a context per case: a pool per context is empty when the next context's first page comes. The browser keeps at most two, which close with the browser,
+or as Strider disconnects from a browser it didn't launch, so a headed Firefox shows up to two blank windows. Rejected
+on Firefox: a tab per page, which leaves the pages behind it barely rendering; a pool per user context, for the reason
+above; a longer deadline for the calls that wait, which hides the wait.
 Rejected: tabs and emulated focus by default; choosing tabs from a focus declaration that can be released later;
 closing a context's pages concurrently, which saved nothing.
 
@@ -393,6 +401,13 @@ things.
 **The page clock is a main-world shim, not Chromium's virtual time.** Virtual time exists only on Chromium, and it
 stops rendering, which actionability's frame-based checks depend on. The library's isolated world keeps the real
 timers and frames on every backend.
+
+**The page clock's shim owns every timer in every mode.** A fixed or offset clock's timers are the shim's own, due
+on a timeline of real time plus a skew it can move, and one real timer drives the earliest; a running clock's
+animation frames wait on one real frame. That is what lets `adjust` and `setTime` move a running clock, `adjust` step
+a fixed clock's timers, and `pauseAt` take a running clock's timers back into controlled time. Handing those modes'
+timers to the browser was rejected: a real timer can't be moved or taken back, which made `resume` one-way and left
+running clocks unmovable.
 
 **A challenge no route answers gets the server's response, in a context the library creates.** Headless, a
 browser's own answer to an authentication challenge is a prompt nobody sees: Firefox and stock WebKit wait on it, and
@@ -784,6 +799,12 @@ Bind Chromium `page.screenshot` to the current main document before L1 geometry 
 The policy applies to `page.screenshot`; trace screenshot collection is outside this contract. This policy cannot cancel Chromium's pending command or prove temporary capture settings were restored. The pinned Chromium 155.0.8059.79 regression explicitly captures again immediately after invalidation and observes replacement pixels at 1100×1000, without waiting for load, repair, or retry. That successful observation is no general repair or completion guarantee. Keep other backends unchanged; a subframe-only change or a hang without a committed main-document replacement remains bounded by the existing deadline.
 
 Rejected: retaining a 30-second wait for this observed race; retrying or returning replacement-document pixels; waiting for destination load; increasing deadlines; silently restoring viewport or browser state without evidence that this repairs the pending native work; reusing `NavigationSuperseded`, which describes a navigation operation; and generalizing the workaround to browsers not covered by the Chromium evidence. The upstream report remains independent of the workaround and is not posted externally.
+
+## Screenshot animations restore on a best-effort bound
+
+`page.screenshot({ animations: "disabled" })` stops animations through the engine in every document of the page, and its release asks each of those documents to resume them on every exit, success, failure, timeout, or interruption, apart from the operation's deadline. Before the capture, the engine walks each document an animation frame at a time, finishing or cancelling what is playing, until a walk finds nothing playing and no new shadow root, within the operation's deadline, so what an end event's handler starts or plays again is stopped too. Each resumption is bounded at 5 seconds on the browser's clock, all at once, so cleanup adds at most 5 seconds to the capture, and a failure or an unanswered resumption is ignored, leaving that document's animations stopped. Before the capture, each stopped document counts the child frames it needs stopped, a cross-origin one or a same-origin one with animations, and the capture waits within its deadline for the browser to report a document for that many, so a frame an end event's handler adds is stopped too. A document keeps one record of the captures holding its animations stopped, so overlapping captures share it and the last to finish plays them again.
+
+Rejected: an unbounded resumption, which lets a page that stops answering after the capture hold its release, and an interruption, forever; failing the capture when the resumption fails, which would discard a capture the page already gave for cleanup it can't guarantee; keeping each capture's cancelled animations apart, which let the first of two overlapping captures play what the second was still capturing; serializing captures of a page, which would make one capture wait on another for no reason the browser imposes; and counting every child frame (`window.length`), which made a frame still loading, which has no document on Chromium and WebKit until it commits, hold every capture to its deadline.
 
 ## Chromium screenshot and screencast renderer synchronization
 
@@ -1544,7 +1565,12 @@ redirect hops was rejected because attribution must remain correct.
 ## Context proxy routing and authentication
 
 Route a context through an HTTP proxy at its creation, leaving omitted proxy settings unchanged and keeping
-loopback destinations direct. Use native per-context proxy settings on CDP/BiDi and isolated process environment
+loopback destinations direct. A launch's default context takes its proxy as the whole browser's (Chromium's command
+line, the Firefox session's capability, stock WebKit's first process), because the default context exists before any
+context option could reach it; Chromium and Firefox would give that proxy to every later context, so a context
+created without one is set explicitly to go direct rather than inherit a setting it never asked for. Rejected: a
+separate browser-wide launch proxy that later contexts inherit, which would route them through a proxy nothing in
+their own options names. Use native per-context proxy settings on CDP/BiDi and isolated process environment
 overrides for launched stock WebKit, whose command-line proxy setting does not apply in automation mode. Keep
 proxy credentials separate from endpoint URLs and Redacted through protocol encoding. Answer only positively
 identified proxy challenges, once per request, retaining website auth routes. Reject WebKit credentials and
@@ -1570,6 +1596,10 @@ Virtual authenticators use native Chromium WebAuthn and belong to one page's sco
 ## Shared snapshot and role-filter states
 
 Snapshots and role filters use the same pressed, expanded, and selected readers, with positive snapshot markers only for exactly true, and `pressed=mixed` for a mixed pressed state. Preserve the documented query defaults and ASCII case-insensitive keywords without trimming, rather than introducing browser-dependent accessibility error handling or new malformed-token defaults. Native option selection and details open state take precedence over ARIA; open ordinary details is a native exception to snapshot role gating, without admitting group expanded filters or adding summary semantics. Reject independent attribute-only snapshot parsing because it contradicts query results, and reject copying browser accessibility trees because their native/ARIA conflict resolution can differ from Strider's existing native-property query contract.
+
+## A ref names a locator by generating one in its page
+
+`normalize` turns a locator, a snapshot's ref included, into an ordinary locator: the engine in the element's document generates the first of the queries a person would write (test id, role and name, label, placeholder, alt text, title, text, then CSS from an id or `name`, then tag and `nth`) that matches that element alone there, and each iframe on the way is named the same way in the document that holds it, through the runtime's frame tree, so cross-origin frames work. Nothing is stored in a snapshot for it: the ref table is already in the page, and a locator generated at the time it is asked for describes the page as it is then, not as the snapshot saw it. Recording a locator for every node when the snapshot is taken was rejected because it would cost every snapshot the generation for refs that are never normalized, and those locators could already be ambiguous by the time they were used. Returning the chain that reached the element was rejected because a ref, or a positional chain, isn't what a person would write and doesn't survive a re-render.
 
 ## Route declaration boundary
 
@@ -1649,6 +1679,16 @@ those hide browser differences and make the library define DOM behavior. Missing
 
 Dispatch follows [Pay for what you use](#pay-for-what-you-use): its event function is sent only when invoked.
 
+## Dropping onto an element
+
+`Locator.drop` has the page dispatch the drop's events with a `DataTransfer` made there, and fails with
+`DropRefused` when no `dragover` handler accepts, after `dragleave`: a test that drops expects the drop to land,
+as Playwright's does. A synthetic `dragTo` to a refusing target still succeeds, since a drag that isn't dropped is
+an ordinary gesture. Dropped files are read by the library and built in the page from their bytes, over the
+upload's chunked transfer, on launched and attached browsers alike. Rejected: dropping native paths, which a
+page-made `DataTransfer` can't hold and only Chromium's own drag input takes, so a drop would differ by
+backend; `FileInput.remote` paths therefore can't be dropped.
+
 ## Shared DOM roles
 
 Role assertions, role locators, and snapshots use one DOM role computation, retaining HTML-AAM `generic` roles for plain elements such as `div`. This keeps existing locator and snapshot meaning consistent even where Playwright omits generic roles. Presentation conflicts and required-child inheritance are resolved in that shared computation, including inherited-role exceptions on the child and cancellation on its parent. Tabindex focusability uses HTML integer parsing: skip ASCII whitespace, accept an optional sign and leading ASCII digits, and ignore trailing text. This agrees with native focus behavior for `0.5` and `2abc`; copying Playwright’s JavaScript number conversion would reject `2abc` and accept non-ASCII leading whitespace. Rejected: a matcher-specific role model that changes the meaning of the same element between querying, asserting, and inspecting it, and copying upstream inheritance where it conflicts with ARIA's focusability or global-property exceptions.
@@ -1671,7 +1711,12 @@ winning when names match. Removal restores the preceding map within the scope, a
 context headers. This matches BiDi's native header merging and Playwright's contract. Rejected: replacing the
 whole inherited map, which BiDi cannot implement natively; interception solely to remove inherited headers,
 which adds unnecessary request handling. Unset configuration adds no header commands or request state,
-following [Pay for what you use](#pay-for-what-you-use).
+following [Pay for what you use](#pay-for-what-you-use). Extra headers that set `Referer` own it: while the
+page's effective extra headers name `Referer`, in any case, `goto` with a `referer` or a `referrerPolicy` fails
+with `InvalidInput` before anything is sent, as Playwright refuses a `referer`, and a `goto` without them sends
+the extra header. Rejected: letting one silently win, which sends a referrer the caller didn't ask for; and
+applying the policy to the extra header, which Chromium sends untrimmed against the policy, cancelling the
+navigation.
 
 ## Scoped overlay dispatch
 
@@ -2010,3 +2055,14 @@ capture is the same operation, since a subtype never changes what an inherited m
 too, though only control can opt out. Rejected: showing the caret by default, as Puppeteer does, which leaves every
 capture of a focused field to chance on Chromium; and a `<style>` element per document, which `readHtml` and queries
 would see, where an adopted stylesheet adds no node.
+
+## Firefox launches expose `TestUtils` so pages can collect garbage
+
+`Page.collectGarbage` runs on all three browsers. Chromium and stock WebKit have a protocol command for it; WebDriver
+BiDi has none, and Firefox's one way for a page to ask for a full collection is `TestUtils.gc()`, a global it gives its
+windows only with the pref `dom.testing.testutils.enabled`. Every Firefox Strider launches sets the pref, whatever the
+launch profile, as it sets the loopback proxy pref, so the page's own scripts can see `TestUtils` there. A Firefox
+Strider attaches to without the pref refuses the call as `Unsupported`, never as a call that does nothing. Leaving
+Firefox without garbage collection was rejected: a test that checks what a page leaves reachable would then run on two
+browsers of three. Setting the pref only in the `automation` profile was rejected too: a `stock` launch would lose
+the operation for a global it doesn't otherwise notice.

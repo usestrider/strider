@@ -674,6 +674,15 @@ export type Declaration =
     readonly decodedRequestBytes?: true | undefined
   }
 
+/**
+ * A navigation's referrer and the policy applied to it. A referrer while the navigable's extra headers set
+ * `Referer` fails with `InvalidInput`, before anything is sent.
+ */
+export interface NavigateOptions {
+  readonly referrer: Option.Option<string>
+  readonly referrerPolicy: Option.Option<Page.ReferrerPolicy>
+}
+
 /** A decision for an obligation. */
 export type Decision =
   | {
@@ -929,6 +938,7 @@ export type TargetDescription = Target.Description
 /** Why an adapter operation failed, beyond the protocol's own errors. */
 export type AdapterErrorReason =
   | Reason.BackendFailure
+  | Reason.InvalidInput
   | Page.CaptureInvalidated
   | {
     readonly _tag: "ViewportMismatch"
@@ -953,6 +963,7 @@ export class AdapterError extends Data.TaggedError("AdapterError")<{
     const reason = this.reason
     switch (reason._tag) {
       case "BackendFailure":
+      case "InvalidInput":
         return reason.message
       case "CaptureInvalidated":
         return reason.message
@@ -1006,6 +1017,11 @@ export interface ConnectOptions {
   readonly ownership: "launched" | "attached"
   /** Whether the default context accepts insecure certificates, as a launch sets for the connection's life. */
   readonly acceptInsecureCerts?: boolean | undefined
+  /**
+   * The default context's proxy, which a launch set for the whole browser. Its credentials answer the proxy's
+   * challenges in the default context, and a context created without a proxy of its own goes direct.
+   */
+  readonly proxy?: ProxyOptions | undefined
 }
 
 /** One connected backend: what L1 asks of it. */
@@ -1089,13 +1105,15 @@ export interface AdapterConnection {
   /** Reads the viewport declaration in force, without measuring the browser window. */
   readonly viewportSize: (page: Target.NavigableId) => Effect.Effect<Option.Option<Page.ViewportSize>, AdapterError>
   readonly activatePage: (page: Target.NavigableId) => Effect.Effect<void, AdapterError>
+  /** Runs a full garbage collection of every heap that holds a frame of the page, returning once it has. */
+  readonly collectGarbage: (page: Target.NavigableId) => Effect.Effect<void, AdapterError>
 
   // Navigation
   /** Starts a navigation and returns its id, minted before the command is sent. */
   readonly navigate: (
     navigable: Target.NavigableId,
     url: string,
-    options: { readonly referrer: Option.Option<string> }
+    options: NavigateOptions
   ) => Effect.Effect<PageNavigation.Id, AdapterError>
   readonly reload: (
     page: Target.NavigableId,

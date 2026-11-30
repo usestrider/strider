@@ -6,6 +6,7 @@
  */
 import * as Effect from "effect/Effect"
 import * as Option from "effect/Option"
+import * as Stream from "effect/Stream"
 import type * as Deadline from "../Deadline.ts"
 import type * as Diagnostics from "../Diagnostics.ts"
 import * as Locator from "../Locator.ts"
@@ -101,6 +102,97 @@ const elementBox = (
     }
     return Option.some({ x: x + scroll.x, y: y + scroll.y, width: response.rect.width, height: response.rect.height })
   })
+
+/** The page's current documents, its frames' included, each with the frame it is the document of. */
+const documentsOf = (
+  state: Model.PageState,
+  page: Model.PageEntry
+): ReadonlyArray<{ readonly frame: Target.NavigableId; readonly document: Target.DocumentId }> => {
+  const documents: Array<{ readonly frame: Target.NavigableId; readonly document: Target.DocumentId }> = []
+  if (state.status._tag === "Open") documents.push({ frame: page.id, document: state.status.document.id })
+  for (const frame of state.frames) {
+    if (Option.isSome(frame.document)) documents.push({ frame: frame.id, document: frame.document.value })
+  }
+  return documents
+}
+
+/**
+ * Runs `self` with the animations of every document of the page stopped (the engine's `animationsStop`), and
+ * resumes them however it exits. Stopping them can add frames, as one an end event's handler attaches, and the
+ * page reports them before the browser's events about them arrive, so each stopped document answers with the
+ * count of its child frames with animations to stop (a frame still loading has none), and preparation waits, within the operation's deadline, until the page's state holds that
+ * many frames with a document under each stopped document's frame, stopping each document new to it, before
+ * `self` runs. A document that has gone has nothing to resume, and a resumption that fails, or that the page
+ * doesn't answer within 5 seconds, leaves the capture's own result as it is.
+ */
+const animationsStopped = <A, E>(
+  runtime: Runtime.Runtime,
+  page: Model.PageEntry,
+  operation: string,
+  record: Operation.Record,
+  self: Effect.Effect<A, E>
+): Effect.Effect<A, E | Page.PageError | Target.TargetGone | Deadline.Timeout> => {
+  const token = record.id
+  return Effect.acquireUseRelease(
+    // Each stopped document, with the child frame count it answered; it is here from before its stop is sent, so
+    // a stop cut short is undone on release too
+    Effect.sync(() => new Map<Target.DocumentId, number>()),
+    (stopped) => {
+      const stop = (document: Target.DocumentId) =>
+        Runtime.sendToDocument(runtime, page, document, { op: "animationsStop", token }, record.id).pipe(
+          Effect.mapError(failed(operation, record)),
+          (stopping) =>
+            record.bound(stopping, () => Option.some("The page didn't stop its animations before the deadline")),
+          Effect.map((answer) => {
+            // A document that has gone has no frames to wait for
+            stopped.set(document, Option.isSome(answer) && answer.value._tag === "Animations" ? answer.value.frames : 0)
+          })
+        )
+      const fresh = (state: Model.PageState) =>
+        documentsOf(state, page).filter(({ document }) => !stopped.has(document))
+      /** Whether the state holds, under each stopped document's frame, as many frames with a document as it has. */
+      const known = (state: Model.PageState) =>
+        documentsOf(state, page).every(({ document, frame }) => {
+          const frames = stopped.get(document)
+          return frames === undefined ||
+            state.frames.filter((each) => each.parent === frame && Option.isSome(each.document)).length >= frames
+        })
+      return Effect.gen(function*() {
+        while (true) {
+          const state = yield* page.state.get
+          const next = fresh(state)
+          if (next.length > 0) {
+            for (const { document } of next) stopped.set(document, 0)
+            yield* Effect.forEach(next, ({ document }) => stop(document), { concurrency: "unbounded", discard: true })
+            continue
+          }
+          if (known(state)) break
+          const changed = yield* page.state.changes.pipe(
+            Stream.filter((state) => fresh(state).length > 0 || known(state)),
+            Stream.runHead,
+            BrowserClock.until(record.budget.at)
+          )
+          if (Option.isNone(changed)) {
+            return yield* Effect.fail(
+              record.timeout(Option.some("The browser didn't report the page's frames before the deadline"))
+            )
+          }
+        }
+        return yield* self
+      })
+    },
+    (stopped) =>
+      Effect.forEach(
+        stopped.keys(),
+        (document) =>
+          Runtime.sendToDocument(runtime, page, document, { op: "animationsResume", token }, record.id).pipe(
+            BrowserClock.timeoutOption(5000),
+            Effect.ignore
+          ),
+        { concurrency: "unbounded", discard: true }
+      ).pipe(Operation.detached)
+  )
+}
 
 /**
  * Covers what each locator matches with a box of `color`, in its frame's document, adding each document drawn in
@@ -252,15 +344,27 @@ export const screenshot = (
   const area = options?.area ?? "viewport"
   const areaName = typeof area === "string" ? area : area.element !== undefined ? "element" : "clip"
   const format = options?.format ?? "png"
+  const animations = options?.animations ?? "allow"
   return Effect.gen(function*() {
     const record = yield* Operation.record
     const id = record.id
     const budget = record.budget
     const quality = options?.quality
     const validQuality = quality !== undefined && Number.isInteger(quality) && quality >= 0 && quality <= 100
-    if (format === "jpeg" && !validQuality) {
+    if (format !== "png" && format !== "jpeg" && format !== "webp") {
       return yield* Effect.fail(
-        invalid(operation, id, "quality", "a JPEG quality from 0 to 100", `${quality} isn't one`)
+        invalid(operation, id, "format", "\"png\", \"jpeg\", or \"webp\"", `${String(format)} isn't one`)
+      )
+    }
+    if (format !== "png" && !validQuality) {
+      return yield* Effect.fail(
+        invalid(
+          operation,
+          id,
+          "quality",
+          `a ${format === "jpeg" ? "JPEG" : "WebP"} quality, an integer from 0 through 100`,
+          `${quality} isn't one`
+        )
       )
     }
     const caret = options?.caret ?? "hide"
@@ -343,8 +447,12 @@ export const screenshot = (
       }
       return Option.some<Box>({ x: left, y: top, width: right - left, height: bottom - top })
     })
+    // After the style, which can start transitions, and before the element is measured and the masks are drawn,
+    // so its box and theirs are where the capture shows them
+    const still = <A, E>(self: Effect.Effect<A, E>) =>
+      animations === "disabled" ? animationsStopped(runtime, page, operation, record, self) : self
     const capture = masks.length === 0 && css === ""
-      ? Effect.flatMap(areaClip, (clip) => shoot(clip))
+      ? still(Effect.flatMap(areaClip, (clip) => shoot(clip)))
       : Effect.suspend(() => {
         const token = `${id}:${++capturesDrawn}`
         return Effect.acquireUseRelease(
@@ -355,18 +463,20 @@ export const screenshot = (
               if (css !== "") {
                 yield* applyStyle(runtime, page, css, caret === "hide", token, documents, operation, record)
               }
-              const clip = yield* areaClip
-              yield* drawMasks(
-                runtime,
-                page,
-                masks,
-                options?.maskColor ?? "#FF00FF",
-                token,
-                documents,
-                operation,
-                record
-              )
-              return yield* shoot(clip)
+              return yield* still(Effect.gen(function*() {
+                const clip = yield* areaClip
+                yield* drawMasks(
+                  runtime,
+                  page,
+                  masks,
+                  options?.maskColor ?? "#FF00FF",
+                  token,
+                  documents,
+                  operation,
+                  record
+                )
+                return yield* shoot(clip)
+              }))
             }),
           (documents) => removeDrawings(runtime, page, token, documents, id)
         )
@@ -374,7 +484,7 @@ export const screenshot = (
     const shoot = Effect.fnUntraced(function*(clip: Option.Option<Box>) {
       const captureOptions: Adapter.ScreenshotOptions = {
         format,
-        quality: format === "jpeg" && quality !== undefined ? Option.some(quality) : Option.none(),
+        quality: format !== "png" && quality !== undefined ? Option.some(quality) : Option.none(),
         clip,
         fullPage: area === "fullPage",
         scale: options?.scale ?? "device",
@@ -408,6 +518,7 @@ export const screenshot = (
       attributes: {
         "browser.page.id": page.id,
         "browser.screenshot.area": areaName,
+        "browser.screenshot.animations": animations,
         "browser.screenshot.format": format,
         "browser.screenshot.scale": options?.scale ?? "device"
       }

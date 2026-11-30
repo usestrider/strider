@@ -11,7 +11,7 @@
       "url": "/docs/api/browser/UserContext#UserContext.route"
     }
   ],
-  "notes": "HAR replay uses Route.fromHar. A route applies to requests starting after its declaration returns. On Chromium, requests already underway without response interception may miss a later response route; existing response pauses select current handlers by precedence.",
+  "notes": "HAR replay uses Route.fromHar. A route applies to requests starting after its declaration returns. On Chromium, requests already underway without response interception may miss a later response route; existing response pauses select current handlers by precedence. The pattern is a glob, URLPattern or URL string, a RegExp tested against the whole URL, or a URLPattern object (Url.Filter); a RegExp or URLPattern object pauses every request while the route is registered, and a predicate is not accepted.",
   "capabilities": [
     "interception.request"
   ],

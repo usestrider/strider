@@ -39,6 +39,23 @@ declare const observedContext: UserContext.ObservedUserContext
 declare const context: UserContext.UserContext
 
 describe("access is typed", () => {
+  it("locator pages, normalized locators and composed locators preserve access", () => {
+    expect(reader.locator("button").page).type.toBe<Page.ReadonlyPage>()
+    expect(page.locator("button").page).type.toBe<Page.Page>()
+    expect(reader.locator("button").within(page.locator("div")).page).type.toBe<Page.ReadonlyPage>()
+    expect<Effect.Success<ReturnType<typeof reader.locator>["normalize"]>>().type.toBe<Locator.ReadonlyLocator>()
+    expect((null! as Snapshot.Snapshot<Locator.ReadonlyLocator>).ref(ref).page).type.toBe<Page.ReadonlyPage>()
+    expect((null! as Snapshot.Snapshot<Locator.Locator>).ref(ref).page).type.toBe<Page.Page>()
+    expect(reader.locator("button").page.locator("button").click()).type.toRaiseError()
+  })
+
+  it("screenshot settings that change the page need control", () => {
+    expect(page.screenshot({ animations: "disabled" })).type.not.toRaiseError()
+    expect(page.screenshot({ area: { element: page.locator("main") }, animations: "allow" })).type.not.toRaiseError()
+    expect(reader.screenshot({ animations: "disabled" })).type.toRaiseError()
+    expect(reader.screenshot({ area: "fullPage" })).type.not.toRaiseError()
+  })
+
   it("console calls give handles that evaluate in the main world, so they need control", () => {
     expect(ConsoleMessage.nextCall(page)).type.not.toRaiseError()
     expect(ConsoleMessage.streamCalls(context)).type.not.toRaiseError()

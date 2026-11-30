@@ -93,9 +93,14 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
       entry("interception.redirects", "partial", ["only a redirect's first hop pauses"]),
       entry("bodies", "supported"),
       entry("console", "supported", [
-        "a message with only primitive arguments is attributed to the main frame"
+        "a message names no frame (`console.frame`); one with only primitive arguments is attributed to the main " +
+        "frame's realm"
       ]),
       entry("console.arguments", "supported"),
+      entry("console.scriptIds", "supported"),
+      entry("console.frame", "unsupported", [
+        "a message's frame is always none, since WebKit names no frame or execution context for a console message"
+      ]),
       entry("console.source", "partial", [
         "the browser's \"Fetch API cannot load … due to access control checks\" arrives as an uncaught exception, " +
         "with no source: WebKit sends it on its `javascript` channel at level `error`, which Strider reads as an " +
@@ -117,6 +122,9 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
       entry("close.runBeforeUnload", "unsupported", ["stock WebKit's inspector closes no pages"]),
       entry("navigation.referrer", "unsupported", [
         "stock WebKit navigates by script, with the document's own referrer"
+      ]),
+      entry("navigation.referrerPolicy", "unsupported", [
+        "stock WebKit navigates by script, under the document's own policy"
       ]),
       entry("navigation.traverse", "unsupported", [
         "stock WebKit's inspector reports going back or forward under the old document's URL"
@@ -170,6 +178,7 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
       entry("workers.service", "unsupported", ["WebKit doesn't report service workers"]),
       entry("workers.evaluate", "supported"),
       entry("exceptions.kind", "supported"),
+      entry("exceptions.location", "supported"),
       entry("cookies", "partial", [
         "a context's list is the cookies its pages' documents and resources are sent"
       ]),
@@ -310,6 +319,10 @@ export const launchedCapabilities = (info: Browser.Info, video = false) => {
       "every dialog is Unknown: stock WebKit's Automation says one is open, not which kind"
     ]],
     "close.runBeforeUnload": ["unsupported", ["stock WebKit's Automation closes a page without asking it"]],
+    "navigation.referrer": ["unsupported", ["stock WebKit's Automation navigates with no referrer of the caller's"]],
+    "navigation.referrerPolicy": ["unsupported", [
+      "stock WebKit's Automation navigates with no policy of the caller's"
+    ]],
     fileChooser: ["unsupported", [
       "a chooser a click opens is cancelled by the browser, unreported; a file input's files are set (setInputFiles)"
     ]],

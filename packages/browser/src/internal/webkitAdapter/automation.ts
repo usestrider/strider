@@ -16,7 +16,7 @@ import * as Runtime from "../../webkit-stock-protocol/Runtime.ts"
 import * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import * as BrowserClock from "../browserClock.ts"
-import type * as WebKitAutomation from "../webkitAutomation.ts"
+import * as WebKitAutomation from "../webkitAutomation.ts"
 import { navigateByScript } from "./navigation.ts"
 import { beforeNavigation } from "./network.ts"
 import { promptClosed, promptOpened } from "./obligations.ts"
@@ -248,24 +248,8 @@ export const createUserContextLaunched = Effect.fnUntraced(
     if (options.certificateProxy !== undefined && Option.isSome(options.certificateProxy)) {
       return yield* Effect.fail(Kit.unsupported("clientCertificates", "Stock WebKit takes a proxy only at launch"))
     }
-    if (Option.isSome(options.proxy) && options.proxy.value.credentials !== undefined) {
-      return yield* Effect.fail(
-        Kit.unsupported("userContexts.proxy.credentials", "Stock WebKit does not support proxy credentials")
-      )
-    }
-    if (Option.isSome(options.proxy) && options.proxy.value.scheme === "https") {
-      return yield* Effect.fail(
-        Kit.unsupported("userContexts.proxy.https", "Stock WebKit's TLS connection to a proxy can't be verified")
-      )
-    }
-    if (Option.isSome(options.proxy) && options.proxy.value.bypass.some((host) => host.startsWith("."))) {
-      return yield* Effect.fail(
-        Kit.unsupported(
-          "userContexts.proxy.bypassSuffix",
-          "Stock WebKit's proxy resolver matches a domain with its subdomains, never its subdomains alone"
-        )
-      )
-    }
+    const refused = Option.isSome(options.proxy) ? WebKitAutomation.refuseProxy(options.proxy.value) : undefined
+    if (refused !== undefined) return yield* Effect.fail(Kit.unsupported(refused.capability, refused.hint))
     const process = yield* state.automation!.launch({
       acceptInsecureCerts: options.acceptInsecureCerts,
       proxy: Option.getOrUndefined(options.proxy)
@@ -454,13 +438,18 @@ export const navigateLaunched = Effect.fnUntraced(function*(
   state: State,
   navigable: L1Target.NavigableId,
   url: string,
-  options: { readonly referrer: Option.Option<string> }
+  options: Adapter.NavigateOptions
 ) {
   const frame = yield* frameById(state, navigable)
   if (frame.parent !== undefined) return yield* navigateByScript(state, navigable, url, options)
   if (Option.isSome(options.referrer)) {
     return yield* Effect.fail(
       Kit.unsupported("navigation.referrer", "stock WebKit's Automation navigates with no referrer of the caller's")
+    )
+  }
+  if (Option.isSome(options.referrerPolicy)) {
+    return yield* Effect.fail(
+      Kit.unsupported("navigation.referrerPolicy", "stock WebKit's Automation navigates with no policy of the caller's")
     )
   }
   yield* Deferred.await(frame.page.ready)

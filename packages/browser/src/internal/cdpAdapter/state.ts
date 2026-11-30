@@ -458,6 +458,8 @@ export interface State extends Kit.Ending {
   /** Targets attached now existed before the connection: they are adopted. */
   attachedAtConnect: boolean
   defaultUserAgent: string
+  /** Whether a launch gave the whole browser a proxy, which a context created without one must not take. */
+  launchProxy: boolean
 }
 
 /** A connection's empty state, with the release that retiring a request needs (`responses.ts`). */
@@ -531,7 +533,8 @@ export const make = (options: {
     escapeCanceled: new Set(),
     workerContexts: new Map(),
     attachedAtConnect: true,
-    defaultUserAgent: ""
+    defaultUserAgent: "",
+    launchProxy: false
   }
   return state
 }

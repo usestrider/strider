@@ -17,6 +17,7 @@ import {
   Expect,
   FileChooser,
   FileInput,
+  Frame,
   NetworkConnection,
   NetworkRequest,
   NetworkResponse,
@@ -27,6 +28,7 @@ import {
   Subscription,
   Target,
   UncaughtException,
+  Url,
   Watchable
 } from "@usestrider/browser"
 import * as Cause from "effect/Cause"
@@ -47,7 +49,7 @@ import * as os from "node:os"
 import * as path from "node:path"
 import * as Handles from "../../../src/internal/handles.ts"
 import { site } from "../adapter/harness.ts"
-import { supports } from "./capabilities.ts"
+import { fullySupports, supports } from "./capabilities.ts"
 import { navigationFailure } from "./navigationFailure.ts"
 import * as SharedContext from "./sharedContext.ts"
 
@@ -91,6 +93,14 @@ const refused = Effect.fnUntraced(function*(
   }))
   return true
 })
+
+/** The reason a page operation failed with; any other outcome fails the test. */
+const refusal = (exit: Exit.Exit<unknown, unknown>) => {
+  assert(Exit.isFailure(exit), "the call is refused")
+  const error = Cause.squash(exit.cause)
+  assert(Page.isPageError(error), String(error))
+  return error.reason
+}
 
 /**
  * A site of its own whose `/file` is a download: the whole body at once (`hold: false`), or its headers and a first
@@ -375,7 +385,7 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
         "reports console messages to their page and context, from the page and its worker",
         () =>
           Effect.gen(function*() {
-            const { url } = yield* fixture(() =>
+            const { origin, url } = yield* fixture(() =>
               `<script>function log() { console.error("bad thing") }</script>${button("Log", "log()")}${
                 button("Work", "window.worker = new Worker('/worker.js')")
               }`
@@ -392,10 +402,33 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
               const location = Option.getOrThrow(message.location)
               assert.strictEqual(location.line, 1, "1-based, on the page's one line")
               assert.isAbove(location.column, 1)
+              // The stack starts at the call, in the function that made it, and the location is its top frame's
+              const [top, caller] = message.stackTrace
+              assert.isDefined(caller, "the click handler that called log()")
+              assert.deepInclude(top, { functionName: "log", url: Option.some(yield* page.url), line: 1 })
+              assert.deepStrictEqual(
+                Option.some({ ...location }),
+                Option.map(top!.url, (url) => ({
+                  url,
+                  line: top!.line,
+                  column: top!.column,
+                  scriptId: top!.scriptId
+                }))
+              )
+              assert.strictEqual(Option.isSome(location.scriptId), yield* fullySupports("console.scriptIds"))
+              assert.deepStrictEqual(
+                message.frame,
+                (yield* supports("console.frame")) ? Option.some((yield* page.frames).id) : Option.none()
+              )
               yield* page.getByText("Work").click()
               const worker = yield* fromWorker
               // Firefox attributes a dedicated worker's console to its page (its `console` capability)
               assert.strictEqual(worker.origin._tag, name === "Firefox" ? "Page" : "Worker")
+              assert.deepInclude(worker.stackTrace[0], {
+                url: Option.some(Url.Url.make(`${origin}/worker.js`)),
+                line: 1
+              })
+              assert.isTrue(Option.isNone(worker.frame), "a worker is no frame, even when its origin names its page")
               const history = yield* ConsoleMessage.history(page.context)
               const encoded = Schema.encodeUnknownSync(Subscription.History(ConsoleMessage.ConsoleMessage))(history)
               assert.deepStrictEqual(
@@ -406,6 +439,54 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
           }),
         timeout
       )
+
+      it.effect(
+        "gives an evaluated script's frames no URL, and their script ids where the backend has them",
+        () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture(() => "<p>evaluated</p>")
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              yield* page.goto(url)
+              const logged = yield* ConsoleMessage.next(page, { text: "evaluated" })
+              yield* page.evaluateInMainWorld(() => globalThis.eval("console.log('evaluated')"))
+              const message = yield* logged
+              const top = message.stackTrace[0]
+              assert.isDefined(top)
+              assert.isTrue(Option.isNone(top.url), "an evaluated script has no URL")
+              assert.isTrue(Option.isNone(message.location), "nor a location")
+              assert.strictEqual(Option.isSome(top.scriptId), yield* fullySupports("console.scriptIds"))
+            }))
+          }),
+        timeout
+      )
+
+      it.effect("names the frame whose document wrote a message", () =>
+        Effect.gen(function*() {
+          const { origin, url } = yield* fixture(() => "<p>parent</p>")
+          const child = fixtureUrl(origin, `<script>console.log("from the frame")</script>`)
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url)
+            const logged = yield* ConsoleMessage.next(page, { text: "from the frame" })
+            yield* page.evaluateInMainWorld((src: string) =>
+              new Promise<void>((resolve) => {
+                const iframe = document.createElement("iframe")
+                iframe.onload = () => resolve()
+                iframe.src = src
+                document.body.append(iframe)
+              }), child)
+            const tree = yield* page.frames
+            const iframe = tree.children[0]
+            assert.isDefined(iframe)
+            const message = yield* logged
+            assert.deepStrictEqual(message.origin, { _tag: "Page", page: page.id })
+            // A backend that cannot identify the writer may omit it, but must never name a different frame.
+            if ((yield* fullySupports("console.frame")) || Option.isSome(message.frame)) {
+              assert.deepStrictEqual(message.frame, Option.some(iframe.id))
+            }
+          }))
+        }), timeout)
 
       it.effect(
         "keeps ready console subscriptions across document replacement and releases their scope",
@@ -479,7 +560,8 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
         () =>
           Effect.gen(function*() {
             const { url } = yield* fixture(() =>
-              button("Throw", "setTimeout(() => { throw new TypeError('thrown here') })") +
+              `<script>function fail() { throw new TypeError("thrown here") }</script>` +
+              button("Throw", "setTimeout(fail)") +
               button("Reject", "Promise.reject(new Error('rejected here'))") +
               button("Raw", "setTimeout(() => { throw 'a string' })")
             )
@@ -494,6 +576,9 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
               yield* page.getByText("Raw").click()
               const error = yield* thrown
               assert.strictEqual(error.name, "TypeError")
+              // Where it was thrown: in fail(), on the page's one line
+              assert.deepInclude(error.stackTrace[0], { functionName: "fail", line: 1 })
+              assert.deepInclude(Option.getOrThrow(error.location), { url: yield* page.url, line: 1 })
               assert.strictEqual(error.kind, name === "Firefox" ? "unknown" : "thrown")
               const rejection = yield* rejected
               assert.strictEqual(rejection.kind, name === "Firefox" ? "unknown" : "unhandledRejection")
@@ -506,6 +591,23 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
           }),
         timeout
       )
+
+      it.effect("locates a syntax error at its script's line", () =>
+        Effect.gen(function*() {
+          const { url } = yield* fixture(() => "<p>broken</p>\n<script>\nlet = ;\n</script>")
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            const failed = yield* UncaughtException.next(page)
+            yield* page.goto(url)
+            const error = yield* failed
+            assert.strictEqual(error.name, "SyntaxError")
+            // Chromium sends it with no stack, and stock WebKit with one frame where it failed
+            assert.isAtMost(error.stackTrace.length, 1)
+            if (yield* fullySupports("exceptions.location")) {
+              assert.deepInclude(Option.getOrThrow(error.location), { url: yield* page.url, line: 3 })
+            } else assert.isTrue(Option.isNone(error.location), "Firefox names no script for a syntax error")
+          }))
+        }), timeout)
 
       // ── PageNavigation ──
 
@@ -656,6 +758,147 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
             assert.strictEqual(error.operation, "PageNavigation.next")
           }))
         })), timeout)
+
+      // ── Referer ──
+
+      it.effect(
+        "sends goto's referer with the document, whatever the page it leaves allows",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const served = yield* site
+            const referer = `${served.origin}/from?page=1`
+            const page = yield* SharedContext.newPage
+            yield* page.goto(`${served.origin}/no-referrer?html=leaving`, { waitUntil: "load" })
+            const sent = yield* Effect.exit(page.goto(`${served.origin}/fixture?html=referred`, { referer }))
+            if (!(yield* supports("navigation.referrer"))) {
+              return assert.deepInclude(refusal(sent), { _tag: "Unsupported", capability: "navigation.referrer" })
+            }
+            assert(Exit.isSuccess(sent), String(sent))
+            const request = served.served.find((each) => each.path === "/fixture?html=referred")
+            assert.strictEqual(request?.headers.referer, referer)
+            assert.strictEqual(yield* page.evaluateInMainWorld(() => document.referrer), referer)
+          })),
+        timeout
+      )
+
+      it.effect("applies goto's referrer policy to its referer", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const served = yield* site
+          const page = yield* SharedContext.newPage
+          const sent = yield* Effect.exit(
+            page.goto(`${served.origin}/fixture?html=unreferred`, {
+              referer: `${served.crossSite}/from`,
+              referrerPolicy: "no-referrer"
+            })
+          )
+          if (!(yield* supports("navigation.referrerPolicy"))) {
+            return assert.deepInclude(refusal(sent), { _tag: "Unsupported" })
+          }
+          assert(Exit.isSuccess(sent), String(sent))
+          const request = served.served.find((each) => each.path === "/fixture?html=unreferred")
+          assert.isDefined(request)
+          assert.isUndefined(request.headers.referer)
+          assert.strictEqual(yield* page.evaluateInMainWorld(() => document.referrer), "")
+        })), timeout)
+
+      it.effect(
+        "refuses a referer that isn't an absolute URL, or that the page's extra headers set",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const served = yield* site
+            const page = yield* SharedContext.newPage
+            const target = `${served.origin}/fixture?html=never`
+            const relative = refusal(yield* Effect.exit(page.goto(target, { referer: "/from" })))
+            assert.deepInclude(relative, { _tag: "InvalidInput", input: "referer" })
+            if (yield* supports("emulation.extraHTTPHeaders")) {
+              yield* page.emulate({ extraHTTPHeaders: { REFERER: `${served.origin}/header` } })
+              const owned = refusal(yield* Effect.exit(page.goto(target, { referer: `${served.origin}/option` })))
+              assert.deepInclude(
+                owned,
+                (yield* supports("navigation.referrer"))
+                  ? { _tag: "InvalidInput", input: "referer" }
+                  : { _tag: "Unsupported", capability: "navigation.referrer" }
+              )
+            }
+            assert.isFalse(served.served.some((each) => each.path === "/fixture?html=never"))
+          })),
+        timeout
+      )
+
+      it.effect(
+        "refuses either referrer option while inherited extra headers set Referer",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            if (!(yield* supports("emulation.extraHTTPHeaders"))) return
+            const served = yield* site
+            const context = yield* Browser.newContext({
+              emulation: { extraHTTPHeaders: { rEfErEr: `${served.origin}/header` } }
+            })
+            const page = yield* context.newPage
+            const target = `${served.origin}/fixture?html=inherited-referer`
+            const conflict = refusal(yield* Effect.exit(page.goto(target, { referer: `${served.origin}/option` })))
+            assert.deepInclude(
+              conflict,
+              (yield* supports("navigation.referrer"))
+                ? { _tag: "InvalidInput", input: "referer" }
+                : { _tag: "Unsupported", capability: "navigation.referrer" }
+            )
+            assert.isFalse(served.served.some((each) => each.path === "/fixture?html=inherited-referer"))
+            yield* page.goto(`${served.origin}/fixture?html=header-with-default-policy`)
+            assert.strictEqual(
+              served.served.find((each) => each.path === "/fixture?html=header-with-default-policy")?.headers.referer,
+              `${served.origin}/header`
+            )
+            const policy = yield* Effect.exit(page.goto(target, { referrerPolicy: "origin" }))
+            if (!(yield* supports("navigation.referrerPolicy"))) {
+              return assert.deepInclude(refusal(policy), {
+                _tag: "Unsupported",
+                capability: "navigation.referrerPolicy"
+              })
+            }
+            assert.deepInclude(refusal(policy), { _tag: "InvalidInput", input: "referrerPolicy" })
+            assert.isFalse(served.served.some((each) => each.path === "/fixture?html=inherited-referer"))
+          })),
+        timeout
+      )
+
+      it.effect(
+        "applies a child frame's goto referer and maps its refusals",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const served = yield* site
+            const page = yield* SharedContext.newPage
+            yield* page.goto(fixtureUrl(served.origin, "<iframe src=\"/child\"></iframe>"), { waitUntil: "load" })
+            const frames = yield* page.frames
+            const child = frames.children[0]!
+            assert.isDefined(child)
+            const frame = yield* page.frameById(child.id)
+            const referer = `${served.origin}/frame-source?full=1`
+            const target = `${served.origin}/fixture?html=frame-referer`
+            const sent = yield* Effect.exit(frame.goto(target, { referer, referrerPolicy: "origin" }))
+            if (!(yield* supports("navigation.referrer"))) {
+              assert(Exit.isFailure(sent))
+              const error = Cause.squash(sent.cause)
+              assert(Frame.isFrameError(error), String(error))
+              assert.deepInclude(error.reason, { _tag: "Unsupported", capability: "navigation.referrer" })
+              return
+            }
+            assert(Exit.isSuccess(sent), String(sent))
+            assert.strictEqual(
+              served.served.find((each) => each.path === "/fixture?html=frame-referer")?.headers.referer,
+              `${served.origin}/`
+            )
+            assert.strictEqual(yield* frame.evaluateInMainWorld(() => document.referrer), `${served.origin}/`)
+            yield* page.emulate({ extraHTTPHeaders: { Referer: referer } })
+            const conflict = yield* Effect.exit(frame.goto(`${target}-conflict`, { referer }))
+            assert(Exit.isFailure(conflict))
+            const error = Cause.squash(conflict.cause)
+            assert(Frame.isFrameError(error), String(error))
+            assert.deepInclude(error.reason, { _tag: "InvalidInput", input: "referer" })
+            assert.isFalse(served.served.some((each) => each.path === "/fixture?html=frame-referer-conflict"))
+          })),
+        timeout
+      )
 
       it.effect("reports a frame's own navigations when asked, each naming its frame", () =>
         Effect.gen(function*() {

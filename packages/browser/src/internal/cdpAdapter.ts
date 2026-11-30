@@ -129,6 +129,8 @@ export const capabilities = (
       entry("console", "supported"),
       entry("console.arguments", "supported"),
       entry("console.source", "supported"),
+      entry("console.scriptIds", "supported"),
+      entry("console.frame", "supported"),
       entry("console.method", "partial", [
         "`console.timeLog` reads as `log`, since Chromium sends it as a plain message",
         "`console.countReset`, `timeLog`, and `timeEnd` of a counter or timer that doesn't exist read as `warn`, since " +
@@ -139,6 +141,8 @@ export const capabilities = (
       entry("prompts.kind", "supported"),
       entry("navigation.sameDocument", "supported"),
       entry("frames.readiness", "supported"),
+      entry("navigation.referrer", "supported"),
+      entry("navigation.referrerPolicy", "supported"),
       entry("navigation.traverse", "supported"),
       entry("frames.contentFrame", "supported"),
       entry("screenshot.format", "supported"),
@@ -196,6 +200,7 @@ export const capabilities = (
       entry("workers.service", "supported"),
       entry("workers.evaluate", "supported"),
       entry("exceptions.kind", "supported"),
+      entry("exceptions.location", "supported"),
       entry("network.servedBy", "supported", [
         "a script or stylesheet reused from the memory cache within one document produces no request"
       ]),
@@ -356,6 +361,9 @@ export const connect: (
     )
     // Each of its pages gets the certificate override, which ends with the connection, as a launched browser does
     if (options.acceptInsecureCerts === true) defaultEntry.ignoreCertificateErrors = true
+    // The launch's proxy is the browser's, whose challenges the default context's pages answer
+    defaultEntry.proxy = options.proxy
+    state.launchProxy = options.proxy !== undefined
     state.contexts.set(state.defaultContext, defaultEntry)
     if (defaultEntry.browserContextId !== undefined) {
       state.contextsByCdp.set(defaultEntry.browserContextId, defaultEntry)
@@ -416,6 +424,7 @@ export const connect: (
       viewportSize: (id) =>
         Effect.map(State.pageOf(state, id), (page) => Declarations.viewportSize(state.registry, State.placement(page))),
       activatePage: (id) => Contexts.activatePage(state, id),
+      collectGarbage: (id) => Contexts.collectGarbage(state, id),
       navigate: (id, url, options) => Navigation.navigate(state, id, url, options),
       reload: (id, options) => Navigation.reload(state, id, options),
       traverse: (id, delta) => Navigation.traverse(state, id, delta),

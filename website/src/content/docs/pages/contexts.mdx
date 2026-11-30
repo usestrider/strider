@@ -369,8 +369,9 @@ const intranetHome = Effect.fn("intranetHome")(
 )
 ```
 
-A proxy, client certificates, request timings and sizes, and storage-state tracking can only be set on a context
-Strider creates, so a launch refuses them before the browser starts.
+Client certificates, request timings and sizes, and storage-state tracking can only be set on a context Strider
+creates, so a launch refuses them before the browser starts. A launch takes a proxy for its default context, as
+[Proxies](/docs/pages/proxies#the-default-contexts-proxy) shows.
 
 ## Cookies and storage
 

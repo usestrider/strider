@@ -1,8 +1,21 @@
 {
-  "status": "missing",
-  "api": [],
-  "notes": "No corresponding public option for this contract.",
-  "capabilities": [],
+  "status": "has",
+  "api": [
+    {
+      "module": "UserContext",
+      "symbol": "UserContext.route",
+      "url": "/docs/api/browser/UserContext#UserContext.route"
+    },
+    {
+      "module": "Route",
+      "symbol": "fromHar",
+      "url": "/docs/api/browser/Route#fromHar"
+    }
+  ],
+  "notes": "The route's pattern selects the requests the HAR answers: route(pattern, yield* Route.fromHar(path)), with the pattern a glob, URLPattern or URL string, a RegExp, or a URLPattern object; other requests go on to the network.",
+  "capabilities": [
+    "interception.request"
+  ],
   "id": "option-browsercontext-routefromhar-url",
   "upstream": [
     "method:BrowserContext.routeFromHAR"

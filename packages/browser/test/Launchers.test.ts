@@ -26,6 +26,7 @@ import { readFile } from "node:fs/promises"
 import { inspect } from "node:util"
 import { vi } from "vitest"
 import * as Adapter from "../src/internal/adapter.ts"
+import * as BidiContexts from "../src/internal/bidiAdapter/contexts.ts"
 import * as BoundedAdapter from "../src/internal/boundedAdapter.ts"
 import * as BrowserClock from "../src/internal/browserClock.ts"
 import * as ChromiumLauncher from "../src/internal/chromiumLauncher.ts"
@@ -851,10 +852,15 @@ describe("Firefox launcher", () => {
             assert.strictEqual(prefs["ui.primaryPointerCapabilities"], 6, profile)
             assert.strictEqual(prefs["ui.allPointerCapabilities"], 6, profile)
             assert.strictEqual(prefs["network.proxy.allow_hijacking_localhost"], true, profile)
+            assert.strictEqual(prefs["dom.testing.testutils.enabled"], true, profile)
           }
           assert.deepStrictEqual(
             FirefoxLauncher.prefsFor({ headless: false }),
-            { ...FirefoxLauncher.profilePrefs.automation, ...FirefoxLauncher.loopbackProxyPrefs }
+            {
+              ...FirefoxLauncher.profilePrefs.automation,
+              ...FirefoxLauncher.loopbackProxyPrefs,
+              ...FirefoxLauncher.testUtilsPrefs
+            }
           )
           const own = FirefoxLauncher.prefsFor({ profilePrefs: { "ui.primaryPointerCapabilities": 2 } })
           assert.strictEqual(own["ui.primaryPointerCapabilities"], 2)
@@ -2172,4 +2178,60 @@ describe("Core dumps", () => {
         })
     )
   })
+})
+
+describe("Launch proxies", () => {
+  const http: Adapter.ProxyOptions = { scheme: "http", server: "proxy.test:8080", bypass: ["skip.test", ".internal"] }
+
+  it.effect("gives Chromium the proxy and its bypass list before the caller's arguments, and nothing without one", () =>
+    Effect.sync(() => {
+      assert.deepStrictEqual(ChromiumLauncher.proxyArgs(http), [
+        "--proxy-server=http://proxy.test:8080",
+        "--proxy-bypass-list=skip.test;.internal"
+      ])
+      assert.deepStrictEqual(ChromiumLauncher.proxyArgs({ ...http, bypass: [] }), [
+        "--proxy-server=http://proxy.test:8080"
+      ])
+      const args = ChromiumLauncher.argsFor({ proxy: http, args: ["--proxy-server=direct://"] }, "/p", "pipe")
+      // The caller's own switch comes later, so it wins
+      assert.isBelow(args.indexOf("--proxy-server=http://proxy.test:8080"), args.indexOf("--proxy-server=direct://"))
+      assert.isFalse(ChromiumLauncher.argsFor({}, "/p", "pipe").some((arg) => arg.startsWith("--proxy-")))
+    }))
+
+  it.effect("gives Firefox's session the proxy with loopback and the bypass list left direct", () =>
+    Effect.sync(() => {
+      assert.deepStrictEqual(BidiContexts.bidiProxy(http), {
+        proxyType: "manual",
+        httpProxy: "proxy.test:8080",
+        sslProxy: "proxy.test:8080",
+        noProxy: ["localhost", "127.0.0.1", "::1", "skip.test", ".internal"]
+      })
+      assert.deepInclude(BidiContexts.bidiProxy({ ...http, scheme: "socks4", bypass: [] }), {
+        socksProxy: "proxy.test:8080",
+        socksVersion: 4
+      })
+    }))
+
+  it.effect("refuses at launch the proxies each backend's contexts refuse", () =>
+    Effect.sync(() => {
+      const credentials = { username: "u", password: Redacted.make("p") }
+      assert.isUndefined(ChromiumLauncher.refuseProxy({ ...http, scheme: "https", credentials }))
+      assert.strictEqual(
+        ChromiumLauncher.refuseProxy({ ...http, scheme: "socks4" })?.capability,
+        "userContexts.proxy.socks4"
+      )
+      assert.isUndefined(BidiContexts.refuseProxy({ ...http, credentials }))
+      assert.strictEqual(BidiContexts.refuseProxy({ ...http, scheme: "https" })?.capability, "userContexts.proxy.https")
+      const plain = { ...http, bypass: ["skip.test"] }
+      assert.isUndefined(WebKitAutomation.refuseProxy(plain))
+      assert.strictEqual(
+        WebKitAutomation.refuseProxy({ ...plain, credentials })?.capability,
+        "userContexts.proxy.credentials"
+      )
+      assert.strictEqual(
+        WebKitAutomation.refuseProxy({ ...plain, scheme: "https" })?.capability,
+        "userContexts.proxy.https"
+      )
+      assert.strictEqual(WebKitAutomation.refuseProxy(http)?.capability, "userContexts.proxy.bypassSuffix")
+    }))
 })

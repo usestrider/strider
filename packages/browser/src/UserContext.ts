@@ -304,6 +304,10 @@ export interface UserContext extends ObservedUserContext {
    * dedicated workers bypass the browser's HTTP cache, so a request the route continues reaches the server. The
    * cache is used again once the last such route is removed; an `"auth"` route leaves it alone.
    *
+   * A `RegExp` or a `URLPattern` object, which the browser can't read, pauses every request of the context while
+   * the route is registered, and Strider tests each. A string pattern can pause fewer, though it can still pause some
+   * it doesn't match, such as every URL under a `URLPattern` string's fixed start.
+   *
    * **Gotchas**
    *
    * On Chromium, the cache setting is confirmed before this returns, except on a page a navigation is under way
@@ -330,22 +334,22 @@ export interface UserContext extends ObservedUserContext {
    * ```
    */
   route<E, R, P extends Route.Phase = "request">(
-    pattern: Url.Pattern | string,
+    pattern: Url.Filter,
     handler: Route.Handler<E, R, NoInfer<P>>,
     options: Route.Options<P> & { readonly phase: P }
   ): Effect.Effect<Route.Registration, Route.RouteError | Target.TargetGone | Deadline.Timeout, Scope.Scope | R>
   route<E, R>(
-    pattern: Url.Pattern | string,
+    pattern: Url.Filter,
     handler: Route.Handler<E, R>,
     options?: Route.Options | undefined
   ): Effect.Effect<Route.Registration, Route.RouteError | Target.TargetGone | Deadline.Timeout, Scope.Scope | R>
   route<E, R, P extends Route.Phase = "request">(
-    pattern: Url.Pattern | string,
+    pattern: Url.Filter,
     handler: Route.Handler<E, R, NoInfer<P> | "request">,
     options?: Route.Options<P> | undefined
   ): Effect.Effect<Route.Registration, Route.RouteError | Target.TargetGone | Deadline.Timeout, Scope.Scope | R>
   route<E, R, P extends Route.Phase = "request", D extends Route.Phase = P | "request">(
-    pattern: Url.Pattern | string,
+    pattern: Url.Filter,
     handler: RoutePhaseDiagnostic.Handler<E, R, NoInfer<P> | "request", D>,
     options?: Route.Options<P> | undefined
   ): Effect.Effect<Route.Registration, Route.RouteError | Target.TargetGone | Deadline.Timeout, Scope.Scope | R>
@@ -700,6 +704,8 @@ export interface Options {
    * destinations (`localhost`, `127.0.0.1`, and `::1`) remain direct on every backend.
    * Credentials answer proxy challenges once per request; website authentication still uses auth routes.
    * Stock WebKit supports proxies only when launched, and refuses credentials with `Unsupported`.
+   * A launch's `defaultContext` takes a proxy for the browser's default context; a context created without one then
+   * connects directly rather than through it. A context Strider didn't create refuses one.
    * Firefox credentials require a freshly launched browser. Firefox shares its proxy authentication cache:
    * each successfully created context binds its endpoint's credential pair (or no credentials) for the connection's
    * life. Conflicting pending creations are refused. A confirmed creation rejection or unused setup
@@ -727,7 +733,8 @@ export interface Options {
    * })
    * ```
    *
-   * @default existing browser proxy settings; bypass defaults to [], credentials to none
+   * @default existing browser proxy settings, or direct after a launch whose `defaultContext` set a proxy; bypass
+   * defaults to [], credentials to none
    */
   readonly proxy?: {
     readonly server: string

@@ -87,6 +87,11 @@ export type Step =
   | { readonly _tag: "And"; readonly other: ReadonlyArray<Step> }
   | { readonly _tag: "Or"; readonly other: ReadonlyArray<Step> }
   /**
+   * Another locator's steps, run from each element so far, so its `nth`, `first` and `last` count within each one:
+   * every element they find, once, in document order.
+   */
+  | { readonly _tag: "Chain"; readonly steps: ReadonlyArray<Step> }
+  /**
    * A frame boundary: the steps before it find an iframe, and those after it resolve in
    * the iframe's document. L1 splits steps at each one before resolution; validation receives the complete query.
    */
@@ -411,6 +416,12 @@ export type Request =
    */
   | { readonly op: "insert"; readonly text: string; readonly beforeInput: boolean }
   | { readonly op: "read"; readonly steps: ReadonlyArray<Step>; readonly read: Read }
+  /**
+   * The one match, named by the first of the queries a person would write that finds only it in this document:
+   * its test id by `testIdAttribute`, role and name, label, placeholder, alt text, title, text, then CSS from its id
+   * or `name`, then its tag and position.
+   */
+  | { readonly op: "normalize"; readonly steps: ReadonlyArray<Step>; readonly testIdAttribute: string }
   | {
     readonly op: "expect"
     readonly steps: ReadonlyArray<Step>
@@ -478,6 +489,20 @@ export type Request =
   | { readonly op: "explain"; readonly steps: ReadonlyArray<Step> }
   /** The one match's box in its viewport, and its document's scroll offset. */
   | { readonly op: "rect"; readonly steps: ReadonlyArray<Step> }
+  /**
+   * Stops the document's animations for a capture, its open shadow roots' included, until every token that stopped
+   * them has resumed (`animationsResume`): a finite one is finished, firing its end events, and an infinite one
+   * cancelled; those that start meanwhile, in roots there then too, are stopped as they start. Answers with the
+   * document's child frame count once a frame's walk finds nothing playing and no new shadow root: after the page's
+   * next animation frame, once the end events' handlers have run, and after each further frame while those
+   * handlers start animations, play them again or attach shadow roots.
+   */
+  | { readonly op: "animationsStop"; readonly token: string }
+  /**
+   * Ends `animationsStop`'s token. When it is the last stop of the document still active, the infinite animations
+   * cancelled play again, and those that start are no longer stopped.
+   */
+  | { readonly op: "animationsResume"; readonly token: string }
   /** The document's doctype and HTML. */
   | { readonly op: "html" }
   /** The part of the document the viewport shows, in the document's CSS pixels, scrollbars excluded. */
@@ -536,6 +561,27 @@ const Point = Schema.Struct({ x: Schema.Number, y: Schema.Number })
  * What the engine answers, decoded from the JSON it returns: where the engine shares the page's world, as on stock
  * WebKit, a page's script can answer in its place, so nothing it says is taken on trust.
  */
+/** A matcher `normalize` generates: always the exact string. */
+const ExactMatcher = Schema.TaggedStruct("String", { value: Schema.String, exact: Schema.Literal(true) })
+
+/** The steps `normalize` generates: one query, or CSS and a position. */
+type NormalizedStep = typeof NormalizedStep.Type
+const NormalizedStep = Schema.Union([
+  Schema.TaggedStruct("TestId", { matcher: ExactMatcher, attribute: Schema.String }),
+  Schema.TaggedStruct("Role", {
+    role: Schema.String,
+    name: Schema.NullOr(ExactMatcher),
+    includeHidden: Schema.Boolean
+  }),
+  Schema.TaggedStruct("Label", { matcher: ExactMatcher }),
+  Schema.TaggedStruct("Placeholder", { matcher: ExactMatcher }),
+  Schema.TaggedStruct("AltText", { matcher: ExactMatcher }),
+  Schema.TaggedStruct("Title", { matcher: ExactMatcher }),
+  Schema.TaggedStruct("Text", { matcher: ExactMatcher }),
+  Schema.TaggedStruct("Css", { selector: Schema.String }),
+  Schema.TaggedStruct("Nth", { index: Schema.Number })
+])
+
 export const Response = Schema.Union([
   Schema.TaggedStruct("Validation", { lines: Schema.Array(Schema.String) }),
   Schema.TaggedStruct("Count", { count: Schema.Number }),
@@ -572,6 +618,11 @@ export const Response = Schema.Union([
   Schema.TaggedStruct("Final", { final: Final }),
   Schema.TaggedStruct("Guarded", { blocked: Schema.NullOr(Schema.String) }),
   Schema.TaggedStruct("Overlaid", {}),
+  /**
+   * The document's child frames whose documents have animations to stop, as it answers `animationsStop`: each
+   * frame it can't read, and each it can read with animations in it or a frame under it.
+   */
+  Schema.TaggedStruct("Animations", { frames: Schema.Number }),
   /** How many elements a `mask` covered, or 0 for `unmask`. */
   Schema.TaggedStruct("Masked", { count: Schema.Number }),
   /** A `mask` whose color isn't a CSS color: nothing was drawn. */
@@ -589,6 +640,8 @@ export const Response = Schema.Union([
     held: Schema.optionalKey(Schema.Boolean)
   }),
   Schema.TaggedStruct("Read", { value: Schema.NullOr(Schema.Union([Schema.String, Schema.Boolean])) }),
+  /** The steps that find the one match, and only it, in its document: `normalize`'s answer. */
+  Schema.TaggedStruct("Normalized", { steps: Schema.Array(NormalizedStep) }),
   Schema.TaggedStruct("NoMatch", {}),
   Schema.TaggedStruct("Expected", {
     passed: Schema.Boolean,
@@ -2648,6 +2701,9 @@ export function engine(render: (root: SnapNode) => string) {
         case "Or":
           validateSteps(step.other)
           break
+        case "Chain":
+          validateSteps(step.steps)
+          break
       }
     }
   }
@@ -2680,17 +2736,24 @@ export function engine(render: (root: SnapNode) => string) {
           })
           break
         }
+        // Both operands start where this chain started: the document, or the match a `Chain` runs from
         case "And": {
-          const other = new Set(resolve(step.other))
+          const other = new Set(resolve(step.other, from))
           current = current.filter((element) => element instanceof Element && other.has(element))
           break
         }
         case "Or":
           current = treeOrder([
             ...current.filter((scope): scope is Element => scope instanceof Element),
-            ...resolve(step.other)
+            ...resolve(step.other, from)
           ])
           break
+        case "Chain": {
+          const found = new Set<Element>()
+          for (const scope of current) for (const element of resolve(step.steps, [scope])) found.add(element)
+          current = current.length === 1 ? Array.from(found) : treeOrder(found)
+          break
+        }
         case "Ref":
           current = [byRef(step)]
           break
@@ -4920,6 +4983,56 @@ export function engine(render: (root: SnapNode) => string) {
     return { _tag: "Read", value: doctype + (copy as Element).outerHTML }
   }
 
+  /** The queries a person would write for `target`, in order of preference, the first that finds only it. */
+  const normalize = (request: Extract<Request, { op: "normalize" }>): Response => {
+    const found = resolve(request.steps)
+    if (found.length > 1) return strict(found)
+    const target = found[0]
+    if (target === undefined) return { _tag: "NoMatch" }
+    const exact = (value: string) => ({ _tag: "String", value, exact: true }) as const
+    const only = (steps: ReadonlyArray<Step>) => {
+      const matched = resolve(steps)
+      return matched.length === 1 && matched[0] === target
+    }
+    const tag = dom.localName(target)
+    const attribute = (name: string) => {
+      const value = dom.getAttribute(target, name)
+      return value === null || collapse(value) === "" ? null : value
+    }
+    const candidates = function*(): Generator<ReadonlyArray<NormalizedStep>> {
+      const testId = dom.getAttribute(target, request.testIdAttribute)
+      if (testId !== null && testId !== "") {
+        yield [{ _tag: "TestId", matcher: exact(testId), attribute: request.testIdAttribute }]
+      }
+      const role = roleOf(target)
+      if (role !== null && role !== "generic" && role !== "none" && role !== "presentation") {
+        const name = collapse(accessibleName(target, false))
+        yield [{ _tag: "Role", role, name: name === "" ? null : exact(name), includeHidden: false }]
+      }
+      const label = labelTexts(target).find((text) => text !== "")
+      if (label !== undefined) yield [{ _tag: "Label", matcher: exact(label) }]
+      for (const [name, _tag] of [["placeholder", "Placeholder"], ["alt", "AltText"], ["title", "Title"]] as const) {
+        const value = attribute(name)
+        if (value !== null) yield [{ _tag, matcher: exact(collapse(value)) }]
+      }
+      const text = textOf(target)
+      if (text !== "" && text.length <= 80) yield [{ _tag: "Text", matcher: exact(text) }]
+      const id = dom.id(target)
+      if (id !== "") {
+        yield [{ _tag: "Css", selector: /^[A-Za-z_][\w-]*$/.test(id) ? `#${id}` : `[id=${JSON.stringify(id)}]` }]
+      }
+      const name = attribute("name")
+      if (name !== null) yield [{ _tag: "Css", selector: `${tag}[name=${JSON.stringify(name)}]` }]
+      const index = resolve([{ _tag: "Css", selector: tag }]).indexOf(target)
+      if (index >= 0) yield [{ _tag: "Css", selector: tag }, { _tag: "Nth", index }]
+    }
+    for (const steps of candidates()) if (only(steps)) return { _tag: "Normalized", steps }
+    return {
+      _tag: "Final",
+      final: { _tag: "WrongElement", expected: "an element a query can find", element: describe(target) }
+    }
+  }
+
   // Every match's count and how many are visible, and the first ten described
   const strict = (found: ReadonlyArray<Element>): Response => ({
     _tag: "Strict",
@@ -5066,6 +5179,136 @@ export function engine(render: (root: SnapNode) => string) {
   // Invalid events do not bubble or cross shadow boundaries. Listen on each existing open root,
   // without probing validity or changing page behavior. Each call owns its listeners and deduplication.
   const validationObservers = new Map<string, () => Array<string>>()
+  /**
+   * The document's stopped animations, shared by every capture that stopped them: the captures' tokens, the
+   * animations finished or cancelled, the infinite ones cancelled, and the roots listened to for animations that
+   * start. The cancelled play again, and the listeners go, when the last token resumes.
+   */
+  let animationsStopped:
+    | {
+      readonly tokens: Set<string>
+      readonly cancelled: Set<Animation>
+      readonly roots: Map<Document | ShadowRoot, () => void>
+    }
+    | undefined
+  /** Finishes or cancels the root's animations: whether it stopped any that was playing. */
+  const stopRootAnimations = (root: Document | ShadowRoot, cancelled: Set<Animation>): boolean => {
+    let stopped = false
+    for (const animation of root.getAnimations()) {
+      const playing = animation.playState !== "finished" && animation.playState !== "idle"
+      try {
+        // An animation with no effect or at a playback rate of 0 has no end to reach, and `finish` refuses one
+        // at rate 0, which stays as it is
+        if (
+          animation.effect === null || animation.playbackRate === 0 ||
+          animation.effect.getComputedTiming().endTime !== Infinity
+        ) {
+          animation.finish()
+        } else if (animation.playState !== "idle") {
+          animation.cancel()
+          cancelled.add(animation)
+        }
+        if (playing) stopped = true
+      } catch {
+        // An animation the browser won't finish is left as it is
+      }
+    }
+    return stopped
+  }
+  /**
+   * Stops the animations of the document and of every open shadow root now in it, listening to roots new to it:
+   * whether there was a new root or an animation playing.
+   */
+  const stopAllAnimations = (): boolean => {
+    const stopped = animationsStopped
+    if (stopped === undefined) return false
+    let found = false
+    const visit = (root: Document | ShadowRoot) => {
+      if (!stopped.roots.has(root)) {
+        found = true
+        const listener = () => stopAllAnimations()
+        root.addEventListener("transitionrun", listener)
+        root.addEventListener("animationstart", listener)
+        stopped.roots.set(root, () => {
+          root.removeEventListener("transitionrun", listener)
+          root.removeEventListener("animationstart", listener)
+        })
+      }
+      if (stopRootAnimations(root, stopped.cancelled)) found = true
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT)
+      for (let node = walker.nextNode(); node !== null; node = walker.nextNode()) {
+        const shadow = (node as Element).shadowRoot
+        if (shadow !== null) visit(shadow)
+      }
+    }
+    visit(document)
+    return found
+  }
+  /** Whether the root, or an open shadow root under it, has animations. */
+  const rootAnimated = (root: Document | ShadowRoot): boolean => {
+    if (root.getAnimations().length > 0) return true
+    const walker = (root.ownerDocument ?? root as Document).createTreeWalker(root, NodeFilter.SHOW_ELEMENT)
+    for (let node = walker.nextNode(); node !== null; node = walker.nextNode()) {
+      const shadow = (node as Element).shadowRoot
+      if (shadow !== null && rootAnimated(shadow)) return true
+    }
+    return false
+  }
+  /**
+   * Whether a frame's document has animations to stop: a document the frame can't read, as a cross-origin one,
+   * which has committed; or one it can read with animations, in it or in a frame under it. A frame still loading
+   * shows its initial `about:blank`, which it can read and which has none, so it isn't waited for.
+   */
+  const frameToStop = (frame: Window): boolean => {
+    let child: Document
+    try {
+      child = frame.document
+    } catch {
+      return true
+    }
+    if (rootAnimated(child)) return true
+    for (let index = 0; index < frame.length; index++) {
+      if (frameToStop(frame[index]!)) return true
+    }
+    return false
+  }
+  /** The document's child frames whose documents have animations to stop. */
+  const framesToStop = (): number => {
+    let count = 0
+    for (let index = 0; index < window.length; index++) {
+      if (frameToStop(window[index]!)) count++
+    }
+    return count
+  }
+  const stopAnimations = async (token: string): Promise<Response> => {
+    animationsStopped ??= { tokens: new Set(), cancelled: new Set(), roots: new Map() }
+    animationsStopped.tokens.add(token)
+    stopAllAnimations()
+    // The end events are dispatched as the next frame's animations update, before its animation frame callbacks.
+    // What their handlers started or played again is stopped too, a frame at a time until a walk finds nothing
+    // playing and no new shadow root: a root attached since has no listener yet, and its animations' start events
+    // stop at it, and a Web Animation a handler starts or plays again dispatches no start event at all. A handler
+    // that plays one again each time it finishes keeps it walking until the operation's deadline
+    do await new Promise((resolve) => requestAnimationFrame(resolve))
+    while (stopAllAnimations())
+    return { _tag: "Animations", frames: framesToStop() }
+  }
+  const resumeAnimations = (token: string): Response => {
+    const stopped = animationsStopped
+    if (stopped === undefined || !stopped.tokens.delete(token) || stopped.tokens.size > 0) {
+      return { _tag: "Animations", frames: window.length }
+    }
+    animationsStopped = undefined
+    for (const remove of stopped.roots.values()) remove()
+    for (const animation of stopped.cancelled) {
+      try {
+        animation.play()
+      } catch {
+        // An animation removed from the document has nothing to play
+      }
+    }
+    return { _tag: "Animations", frames: window.length }
+  }
   const observeValidation = (token: string, full: boolean) => {
     validationObservers.get(token)?.()
     const roots: Array<Document | ShadowRoot> = [document]
@@ -5147,6 +5390,8 @@ export function engine(render: (root: SnapNode) => string) {
           return JSON.stringify({ _tag: "Guarded", blocked: disarm() } satisfies Response)
         case "read":
           return JSON.stringify(read(request))
+        case "normalize":
+          return JSON.stringify(normalize(request))
         case "expectStop":
           viewportRounds?.get(request.token)?.()
           return JSON.stringify({ _tag: "Expected", passed: false, observed: null, changed: false } satisfies Response)
@@ -5166,6 +5411,10 @@ export function engine(render: (root: SnapNode) => string) {
           return JSON.stringify(explain(request.steps))
         case "rect":
           return JSON.stringify(rect(request.steps))
+        case "animationsStop":
+          return JSON.stringify(await stopAnimations(request.token))
+        case "animationsResume":
+          return JSON.stringify(resumeAnimations(request.token))
         case "html":
           return JSON.stringify(html())
         case "viewport":

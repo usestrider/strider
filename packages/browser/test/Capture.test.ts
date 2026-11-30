@@ -1,4 +1,6 @@
 import { assert, describe, it } from "@effect/vitest"
+import { Browser, type Page } from "@usestrider/browser"
+import * as Effect from "effect/Effect"
 import * as Option from "effect/Option"
 import * as Schema from "effect/Schema"
 import * as CapturePolicy from "../src/ai/CapturePolicy.ts"
@@ -8,6 +10,19 @@ import * as MonotonicInstant from "../src/MonotonicInstant.ts"
 import * as Snapshot from "../src/Snapshot.ts"
 import * as Target from "../src/Target.ts"
 import * as UncaughtException from "../src/UncaughtException.ts"
+
+it.effect("rejects an unknown screenshot format before asking for WebP quality", () =>
+  Effect.scoped(Effect.gen(function*() {
+    const page = yield* Browser.newPage()
+    const error = yield* page.screenshot({ format: "gif" } as unknown as Page.ScreenshotOptions).pipe(Effect.flip)
+    assert.strictEqual(error._tag, "PageError")
+    if (error._tag === "PageError") {
+      assert.strictEqual(error.reason._tag, "InvalidInput")
+      if (error.reason._tag === "InvalidInput") {
+        assert.strictEqual(error.reason.input, "format")
+      }
+    }
+  })).pipe(Effect.provide(Browser.layerTest(""))))
 
 const node = (options: Partial<Snapshot.Node> = {}): Snapshot.Node => ({
   ref: Option.some(Snapshot.RefId.make("e1")),
@@ -78,6 +93,8 @@ describe("capture tree", () => {
       name: "private-name",
       message: "private-message",
       stack: Option.some("private-stack"),
+      stackTrace: [],
+      location: Option.none(),
       origin: { _tag: "Page", page: Target.NavigableId.make("private-origin") },
       at: MonotonicInstant.MonotonicInstant.make(123456789)
     })

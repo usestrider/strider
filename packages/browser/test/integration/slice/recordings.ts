@@ -27,6 +27,7 @@ import * as Effect from "effect/Effect"
 import * as Zip from "effect/encoding/Zip"
 import * as Fiber from "effect/Fiber"
 import * as HttpClientRequest from "effect/http/HttpClientRequest"
+import * as HttpServerResponse from "effect/http/HttpServerResponse"
 import type * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
 import * as Redacted from "effect/Redacted"
@@ -604,6 +605,39 @@ export const recordings = (name: string, backend: Layer.Layer<Browser.Browser, u
             const file = entry!.response.content._file!
             assert.isString(file)
             assert.strictEqual(text(files.get(file)), `{"hello":"world"}`)
+          }),
+        timeout
+      )
+
+      it.effect(
+        "routes by a RegExp and a case-insensitive URLPattern, and records only the URLs a RegExp matches",
+        () =>
+          Effect.gen(function*() {
+            const served = yield* site
+            const out = path.join(directory(), "filtered.har")
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              yield* page.route(/\/by-regex$/, () => Route.fulfill(HttpServerResponse.text("regex")))
+              yield* page.route(
+                new URLPattern(`${served.origin}/BY-PATTERN/:id`, { ignoreCase: true }),
+                () => Route.fulfill(HttpServerResponse.text("pattern"))
+              )
+              const har = yield* Har.record(page, { content: "embed", url: /\/JSON$/i, inFlightAtStop: "wait" })
+              // The fixture's own origin, which the URLPattern names
+              yield* page.goto(`${served.origin}/fixture?html=${encodeURIComponent("<title>filters</title>")}`, {
+                waitUntil: "load"
+              })
+              const texts = yield* page.evaluateInMainWorld(() =>
+                Promise.all(
+                  ["/by-regex", "/by-pattern/1", "/json", "/echo"].map((url) => fetch(url).then((r) => r.text()))
+                )
+              )
+              assert.deepStrictEqual(texts.slice(0, 3), ["regex", "pattern", `{"hello":"world"}`])
+              yield* har.entries.waitFor((count) => count === 1)
+              yield* har.exportHar(out)
+            }))
+            const entries: ReadonlyArray<HarEntry> = JSON.parse(fs.readFileSync(out, "utf8")).log.entries
+            assert.deepStrictEqual(entries.map((entry) => entry.request.url), [`${served.origin}/json`])
           }),
         timeout
       )

@@ -43,7 +43,7 @@ const open = Effect.fnUntraced(function*(
   const navigation = yield* adapter.navigate(
     page,
     `${served.origin}/fixture?html=${encodeURIComponent(html)}`,
-    { referrer: Option.none() }
+    { referrer: Option.none(), referrerPolicy: Option.none() }
   )
   const ended = yield* facts.when("NavigationEnded", (fact) => fact.navigation === navigation)
   assert(ended.outcome._tag === "Committed")
@@ -277,6 +277,86 @@ export const engine = (backend: Backend) =>
     ).pipe(Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeSocket.layerWebSocketConstructor)))
     layer(fixture, { excludeTestServices: true })(
       (it) => {
+        it.effect("stops Web Animations started by chained finish handlers during a capture", () =>
+          Effect.gen(function*() {
+            const { call, send } = yield* open(backend, "<div id=\"box\"></div>")
+            yield* call(
+              `function() {
+                const box = document.querySelector('#box')
+                const frames = [{ opacity: 0 }, { opacity: 1 }]
+                const first = box.animate(frames, { duration: 1000000 })
+                first.onfinish = () => {
+                  const second = box.animate(frames, { duration: 1000000 })
+                  second.onfinish = () => {
+                    globalThis.captureAnimation = box.animate(frames, { duration: 1000, iterations: Infinity })
+                  }
+                }
+              }`,
+              []
+            )
+            yield* send({ op: "animationsStop", token: "capture" })
+            // Let the finish events queued by preparation run while the capture still holds its token.
+            const during = yield* call(
+              `async function() {
+                await new Promise(resolve => requestAnimationFrame(resolve))
+                return globalThis.captureAnimation?.playState
+              }`,
+              []
+            )
+            yield* send({ op: "animationsResume", token: "capture" })
+            assert.deepStrictEqual(during, { _tag: "Value", value: { type: "string", value: "idle" } })
+          }))
+
+        it.effect("stops animations started after a finish handler replays the same animation", () =>
+          Effect.gen(function*() {
+            const { call, send } = yield* open(backend, "<div id=\"box\"></div>")
+            yield* call(
+              `function() {
+                const box = document.querySelector('#box')
+                const frames = [{ opacity: 0 }, { opacity: 1 }]
+                const first = box.animate(frames, { duration: 1000000 })
+                first.onfinish = () => {
+                  first.play()
+                  first.onfinish = () => {
+                    globalThis.captureAnimation = box.animate(frames, { duration: 1000, iterations: Infinity })
+                  }
+                }
+              }`,
+              []
+            )
+            yield* send({ op: "animationsStop", token: "capture" })
+            // Let the finish events queued by preparation run while the capture still holds its token.
+            const during = yield* call(
+              `async function() {
+                await new Promise(resolve => requestAnimationFrame(resolve))
+                return globalThis.captureAnimation?.playState
+              }`,
+              []
+            )
+            yield* send({ op: "animationsResume", token: "capture" })
+            assert.deepStrictEqual(during, { _tag: "Value", value: { type: "string", value: "idle" } })
+          }))
+
+        it.effect("keeps animations stopped until the last overlapping capture resumes", () =>
+          Effect.gen(function*() {
+            const { call, send } = yield* open(backend, "<div id=\"box\"></div>")
+            yield* call(
+              `function() {
+              globalThis.captureAnimation = document.querySelector('#box').animate(
+                [{ opacity: 0 }, { opacity: 1 }], { duration: 1000, iterations: Infinity }
+              )
+            }`,
+              []
+            )
+            yield* send({ op: "animationsStop", token: "first" })
+            yield* send({ op: "animationsStop", token: "second" })
+            yield* send({ op: "animationsResume", token: "first" })
+            const during = yield* call("function() { return globalThis.captureAnimation.playState }", [])
+            yield* send({ op: "animationsResume", token: "second" })
+            assert.deepStrictEqual(during, { _tag: "Value", value: { type: "string", value: "idle" } })
+            const after = yield* call("function() { return globalThis.captureAnimation.playState }", [])
+            assert.deepStrictEqual(after, { _tag: "Value", value: { type: "string", value: "running" } })
+          }))
         it.effect("change watch remembers a mutation before its wait without a rendering frame", () =>
           Effect.gen(function*() {
             const { call } = yield* open(backend, "<p>before</p>", controlledCooperativeClock)
@@ -3379,6 +3459,37 @@ document.getElementById("list").attachShadow({ mode: "open" }).innerHTML = '<ul>
             ])
           }), timeout)
 
+        it.effect("boolean operands in a has filter start at each candidate", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              "<b>Outside</b><section><a>A</a><b>B</b></section><section><b>C</b><b>D</b></section><section></section>"
+            )
+            const css = (selector: string): Engine.Step => ({ _tag: "Css", selector })
+            const matching = (has: ReadonlyArray<Engine.Step>) =>
+              send({
+                op: "count",
+                steps: [css("section"), {
+                  _tag: "Filter",
+                  has,
+                  hasNot: null,
+                  hasText: null,
+                  hasNotText: null,
+                  visible: null
+                }]
+              })
+            assert.strictEqual(count(yield* matching([css("a"), { _tag: "Or", other: [css("b")] }])), 2)
+            assert.strictEqual(
+              count(
+                yield* matching([css("b"), {
+                  _tag: "And",
+                  other: [css("b"), { _tag: "First" }]
+                }])
+              ),
+              2
+            )
+          }), timeout)
+
         it.effect("searches open shadow roots, and chains, filters and picks", () =>
           Effect.gen(function*() {
             const { send } = yield* open(
@@ -3571,7 +3682,8 @@ document.getElementById("outer").attachShadow({ mode: "open" }).innerHTML =
               const opened = yield* open(backend, "<p>first</p>", undefined, origin)
               const second = yield* opened.adapter.createPage(opened.context)
               const navigation = yield* opened.adapter.navigate(second, `${crossSite}/fixture`, {
-                referrer: Option.none()
+                referrer: Option.none(),
+                referrerPolicy: Option.none()
               })
               const ended = yield* opened.facts.when("NavigationEnded", (fact) =>
                 fact.navigation === navigation)
@@ -3648,7 +3760,8 @@ document.getElementById("outer").attachShadow({ mode: "open" }).innerHTML =
                 )
                 if (source === "previous document") {
                   const navigation = yield* opened.adapter.navigate(opened.page, `${crossSite}/fixture`, {
-                    referrer: Option.none()
+                    referrer: Option.none(),
+                    referrerPolicy: Option.none()
                   })
                   const ended = yield* opened.facts.when("NavigationEnded", (fact) =>
                     fact.navigation === navigation)

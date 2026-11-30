@@ -9,7 +9,7 @@ choose, in place of the browser's launch or system settings.
 
 ## Routing a context
 
-Set `proxy` when creating the context or its first page. Omit it to keep the browser's existing settings:
+Set `proxy` when creating the context or its first page. Omit it to keep the browser's system settings:
 
 ```ts
 import { Browser } from "@usestrider/browser"
@@ -117,3 +117,29 @@ or a confirmed unused setup rollback releases that creation's reservation. A tim
 because the context may exist or have used the cache. Closing a successfully created context keeps its binding. Use separate
 proxy endpoints or browser launches when credentials differ. Attaching to Firefox refuses configured proxy
 credentials because its existing cache is outside the program's ownership.
+
+## The default context's proxy
+
+A launch takes a proxy in its `defaultContext` options, for the startup page and every page opened in the
+browser's default context:
+
+```ts
+import { NodeServices } from "@effect/platform-node"
+import { Browser } from "@usestrider/browser"
+import { Chromium } from "@usestrider/browser/chromium"
+import { Effect, Layer } from "effect"
+
+const ChromiumLive = Chromium.layer({
+  executablePath: "/usr/bin/chromium",
+  defaultContext: { proxy: { server: "http://proxy.example.com:8080" } }
+}).pipe(Layer.provide(NodeServices.layer))
+
+const program = Effect.scoped(Effect.gen(function*() {
+  const context = yield* (yield* Browser.Browser).defaultContext.control
+  const [page] = yield* context.pages.waitFor((pages) => pages.length > 0)
+  yield* page!.goto("https://shop.example.com")
+})).pipe(Effect.provide(ChromiumLive))
+```
+
+The launch refuses a proxy the backend's contexts refuse, with the same `Unsupported`. A context created later
+without a proxy of its own connects directly, not through the launch's.
