@@ -416,7 +416,7 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
                 url: Option.some(Url.Url.make(`${origin}/worker.js`)),
                 line: 1
               })
-              if (worker.origin._tag === "Worker") assert.isTrue(Option.isNone(worker.frame), "a worker is no frame")
+              assert.isTrue(Option.isNone(worker.frame), "a worker is no frame, even when its origin names its page")
               const history = yield* ConsoleMessage.history(page.context)
               const encoded = Schema.encodeUnknownSync(Subscription.History(ConsoleMessage.ConsoleMessage))(history)
               assert.deepStrictEqual(
@@ -469,11 +469,10 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
             assert.isDefined(iframe)
             const message = yield* logged
             assert.deepStrictEqual(message.origin, { _tag: "Page", page: page.id })
-            // Stock WebKit names a message with only primitive arguments its main frame's (its `console.frame`)
-            assert.deepStrictEqual(
-              message.frame,
-              Option.some((yield* fullySupports("console.frame")) ? iframe.id : tree.id)
-            )
+            // A backend that cannot identify the writer may omit it, but must never name a different frame.
+            if ((yield* fullySupports("console.frame")) || Option.isSome(message.frame)) {
+              assert.deepStrictEqual(message.frame, Option.some(iframe.id))
+            }
           }))
         }), timeout)
 
