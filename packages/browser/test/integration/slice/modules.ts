@@ -733,7 +733,7 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
       )
 
       it.effect(
-        "checks inherited referer headers but permits a referrer policy alone",
+        "refuses either referrer option while inherited extra headers set Referer",
         () =>
           Effect.scoped(Effect.gen(function*() {
             if (!(yield* supports("emulation.extraHTTPHeaders"))) return
@@ -763,8 +763,8 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
                 capability: "navigation.referrerPolicy"
               })
             }
-            assert(Exit.isSuccess(policy), String(policy))
-            assert.isTrue(served.served.some((each) => each.path === "/fixture?html=inherited-referer"))
+            assert.deepInclude(refusal(policy), { _tag: "InvalidInput", input: "referrerPolicy" })
+            assert.isFalse(served.served.some((each) => each.path === "/fixture?html=inherited-referer"))
           })),
         timeout
       )
