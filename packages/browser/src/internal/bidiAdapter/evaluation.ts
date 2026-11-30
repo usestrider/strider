@@ -169,6 +169,9 @@ const textOf = (entry: {
 // How Firefox's text begins for a thrown value that isn't an object
 const uncaughtValue = "uncaught exception: "
 
+/** The suffix Firefox gives the URL of code run by `eval`, `Function`, or the like. */
+const introduced = / line \d+ > \w+$/
+
 export const register = (handlers: Kit.Handlers<Event>) =>
   handlers
     .on(Script.realmCreated, (params, { state }) => {
@@ -258,14 +261,13 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     .on(Log.entryAdded, (params, { state }) => {
       const realm = state.realms.get(params.source.realm)
       const navigable = navigableOf(state, params.source.context)
-      const top = params.stackTrace?.callFrames[0]
-      // BiDi's lines and columns are 0-based; a location is 1-based, as stack traces print it. A script with no URL, or
-      // one named by a string that isn't a URL, has no location
-      const location = top === undefined ? Option.none() : Option.map(Urls.reportedOption(top.url), (url) => ({
-        url,
-        line: top.lineNumber + 1,
-        column: top.columnNumber + 1
-      }))
+      // BiDi's frames name no script. Firefox names code run by `eval` or `Function` by the script that ran it
+      // (`https://example.com/ line 1 > eval`), which is not the code's own URL
+      const stackTrace = Kit.stackFrames(
+        params.stackTrace?.callFrames.map((frame) => introduced.test(frame.url) ? { ...frame, url: "" } : frame),
+        0
+      )
+      const location = Kit.topLocation(stackTrace)
       const origin: L1Target.EventOrigin = navigable !== undefined
         ? { _tag: "Page", page: navigable.page.id }
         : realm !== undefined
@@ -290,7 +292,9 @@ export const register = (handlers: Kit.Handlers<Event>) =>
             level: Kit.consoleLevel("method" in params ? params.method : "log"),
             text: textOf(params),
             location,
+            stackTrace,
             origin,
+            frame: Option.fromUndefinedOr(navigable?.id),
             // The browser's own messages come as `javascript` entries, which read as uncaught exceptions
             source: { _tag: "Page", method: Kit.consoleMethod("method" in params ? params.method : undefined) },
             timestamp: EpochTime.fromMillis(params.timestamp),
@@ -325,6 +329,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
                 )
               ].join("\n")
             ),
+            stackTrace,
+            location,
             origin,
             at: Adapter.now()
           })

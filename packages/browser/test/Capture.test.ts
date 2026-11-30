@@ -93,6 +93,8 @@ describe("capture tree", () => {
       name: "private-name",
       message: "private-message",
       stack: Option.some("private-stack"),
+      stackTrace: [],
+      location: Option.none(),
       origin: { _tag: "Page", page: Target.NavigableId.make("private-origin") },
       at: MonotonicInstant.MonotonicInstant.make(123456789)
     })

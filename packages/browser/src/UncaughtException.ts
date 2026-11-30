@@ -16,6 +16,7 @@ import * as Effect from "effect/Effect"
 import * as Schema from "effect/Schema"
 import type * as Scope from "effect/Scope"
 import type * as Stream from "effect/Stream"
+import * as ConsoleMessage from "./ConsoleMessage.ts"
 import type * as Deadline from "./Deadline.ts"
 import * as UncaughtExceptionImpl from "./internal/uncaughtException.ts"
 import * as MonotonicInstant from "./MonotonicInstant.ts"
@@ -33,6 +34,24 @@ import type * as UserContext from "./UserContext.ts"
  *   Firefox does (`exceptions.kind`).
  * - A thrown value that isn't an `Error`, such as a string, reads as an `Error` whose `message` is the value.
  * - `stack` is the browser's, where it gives one.
+ * - `stackTrace` is the stack it was thrown from, the innermost frame first, and empty where the browser sent none.
+ * - `location` is where it was thrown: the top frame's, or where there are no frames, as for a script that doesn't
+ *   parse, the script's URL, line, and column as the browser reports them. It is `none` where the browser names no
+ *   script with a URL.
+ *
+ * **Example** (Where a page's script failed to parse)
+ *
+ * ```ts import.meta.vitest
+ * import { Page, UncaughtException } from "@usestrider/browser"
+ * import { Effect, Option } from "effect"
+ *
+ * const syntaxErrors = Effect.fn("syntaxErrors")(function*(page: Page.ObservedPage) {
+ *   const exceptions = yield* UncaughtException.history(page)
+ *   return exceptions.entries
+ *     .filter((exception) => exception.name === "SyntaxError")
+ *     .map((exception) => Option.map(exception.location, ({ url, line }) => `${url}:${line}`))
+ * })
+ * ```
  *
  * @stability unstable
  * @category models
@@ -43,6 +62,8 @@ export class UncaughtException extends Schema.Class<UncaughtException>("@usestri
   name: Schema.String,
   message: Schema.String,
   stack: Schema.Option(Schema.String),
+  stackTrace: Schema.Array(ConsoleMessage.StackFrame),
+  location: Schema.Option(ConsoleMessage.SourceLocation),
   origin: Target.EventOrigin,
   at: MonotonicInstant.MonotonicInstant
 }) {}
