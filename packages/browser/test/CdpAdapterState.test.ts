@@ -2194,7 +2194,8 @@ describe("Chromium screenshot guard lifecycle", () => {
           clip: Option.none(),
           fullPage: false,
           scale: "device",
-          omitBackground: false
+          omitBackground: false,
+          clipScale: 1
         })
       ))
       yield* Deferred.await(receipt)
@@ -4077,6 +4078,17 @@ describe("CDP popup opener reservations", () => {
         assert.strictEqual(state.reservedIds.size, 0)
       })))
   }
+})
+
+describe("CDP carried header lifetime", () => {
+  it.effect("releases carried chains when their page ends without a loading event", () =>
+    Effect.gen(function*() {
+      const { state, page, target } = yield* withPage()
+      state.carried.set("in-flight", { target, change: { set: { "x-chain": "1" }, removed: [] } })
+      Tree.endPage(state, page, new Target.PageClosed({ by: "command" }), "cdp:Target.detachedFromTarget")
+      yield* state.buffer.flush
+      assert.strictEqual(state.carried.size, 0)
+    }))
 })
 
 describe("CDP response body chunks", () => {

@@ -1,5 +1,11 @@
 # @usestrider/vitest
 
+## 0.2.10
+
+### Patch Changes
+
+- Uses `@usestrider/browser` 0.15.0.
+
 ## 0.2.9
 
 ### Added

@@ -200,6 +200,7 @@ export const capabilities = (info: Browser.Info, ownership: Adapter.ConnectOptio
         "WebDriver BiDi has no command for it, so Strider inserts the text with the page's editing command, which sends no key events, and dispatches the beforeinput before it itself, untrusted (isTrusted is false), since WebDriver BiDi sends none"
       ]),
       entry("input.pointerModifiers", "supported", ["modifiers are held as keys; a mouse event's flags are ignored"]),
+      entry("input.sideButtons", "supported"),
       entry("input.fractionalPointer", "partial", [
         "Strider sends the exact point, but Firefox delivers pointer events at whole pixels, up to half a pixel away"
       ]),
@@ -269,6 +270,7 @@ export const capabilities = (info: Browser.Info, ownership: Adapter.ConnectOptio
       entry("emulation.focus", "unsupported", ["WebDriver BiDi has no focus emulation"]),
       entry("bypassCSP", "unsupported", ["Firefox doesn't implement browsingContext.setBypassCSP"]),
       entry("screenshot.cssScale", "unsupported", ["WebDriver BiDi captures device pixels only"]),
+      entry("screenshot.clipScale", "unsupported", ["WebDriver BiDi captures a clip at its size"]),
       entry("screenshot.omitBackground", "unsupported", ["WebDriver BiDi has no background override"]),
       entry("pdf.headerFooter", "unsupported", ["WebDriver BiDi prints no header or footer"]),
       entry("pdf.preferCssPageSize", "unsupported", ["WebDriver BiDi prints at the size it is given"]),

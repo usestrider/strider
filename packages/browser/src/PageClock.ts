@@ -10,8 +10,10 @@
  * **Details**
  *
  * The clock is a script Strider runs in each document's main world before the page's own. It replaces `Date`,
- * `performance.now`, the timers, and animation frames, and in controlled mode `performance.timeOrigin`. Its
- * controls are on a symbol, which a page that lists the window's symbols can find.
+ * `performance.now`, the timers, animation frames, `AbortSignal.timeout`, and the functions of `Temporal.Now` that
+ * read the time, and in controlled mode `performance.timeOrigin`. A signal from `AbortSignal.timeout` aborts when
+ * the clock reaches its time, as a timer fires. Its controls are on a symbol, which a page that lists the window's
+ * symbols can find.
  *
  * On a clock installed as controlled, `performance.now()` is the controlled time that has passed in a document,
  * from 0 where the clock reached it, and `performance.timeOrigin` is the clock's time then, which stays put while

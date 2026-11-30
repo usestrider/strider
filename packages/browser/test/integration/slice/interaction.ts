@@ -5791,6 +5791,70 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           }))
         }), timeout)
 
+      it.effect("selects a paragraph with a triple click", () =>
+        Effect.gen(function*() {
+          const { url } = yield* fixture(() =>
+            `<p id="p">First sentence here. Second sentence there.</p><p>Another paragraph.</p>`
+          )
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* newPage
+            yield* page.goto(url)
+            yield* page.locator("#p").click({ clickCount: 3 })
+            const selected = yield* page.evaluateInMainWorld(() => String(getSelection()).trim())
+            assert.strictEqual(selected, "First sentence here. Second sentence there.")
+          }))
+        }), timeout)
+
+      it.effect("clicks with the back and forward buttons where the backend can", () =>
+        Effect.gen(function*() {
+          // The page cancels mouseup, which keeps Chromium from going back or forward in its history
+          const { url } = yield* fixture(() =>
+            `<button id="b" style="width:100px;height:40px">Buttons</button><script>window.events = [];for (const type of ['mousedown', 'mouseup']) document.getElementById('b').addEventListener(type, (event) => { events.push(type + ' ' + event.button + ' ' + event.buttons); event.preventDefault() })</script>`
+          )
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* newPage
+            yield* page.goto(url)
+            const back = page.locator("#b").click({ button: "back" })
+            if (!(yield* supports("input.sideButtons"))) {
+              const error = yield* Effect.flip(back)
+              assert(Locator.isLocatorError(error) && error.reason._tag === "Unsupported", String(error))
+              assert.strictEqual(error.reason.capability, "input.sideButtons")
+              const held = yield* Effect.flip(Effect.scoped(page.mouse.hold("forward")))
+              assert(Mouse.isMouseError(held) && held.reason._tag === "Unsupported", String(held))
+              return
+            }
+            yield* back
+            yield* page.mouse.click({ x: 50, y: 20 }, { button: "forward" })
+            const events = yield* page.evaluateInMainWorld(() =>
+              (globalThis as unknown as { events: Array<string> }).events
+            )
+            assert.deepStrictEqual(events, ["mousedown 3 8", "mouseup 3 0", "mousedown 4 16", "mouseup 4 0"])
+          }))
+        }), timeout)
+
+      it.effect("moves in steps before a click's press", () =>
+        Effect.gen(function*() {
+          const { url } = yield* fixture(() =>
+            `<div id="b" style="position:absolute;left:100px;top:100px;width:40px;height:40px">Steps</div><script>window.events = [];addEventListener('mousemove', (event) => events.push('move ' + event.clientX + ' ' + event.clientY));addEventListener('mousedown', (event) => events.push('down ' + event.clientX + ' ' + event.clientY))</script>`
+          )
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* newPage
+            yield* page.goto(url)
+            yield* page.mouse.move({ x: 0, y: 0 })
+            yield* page.locator("#b").click({ position: { x: 20, y: 20 }, steps: 4 })
+            const events = yield* page.evaluateInMainWorld(() =>
+              (globalThis as unknown as { events: Array<string> }).events
+            )
+            assert.deepStrictEqual(events.slice(-5), [
+              "move 30 30",
+              "move 60 60",
+              "move 90 90",
+              "move 120 120",
+              "down 120 120"
+            ])
+          }))
+        }), timeout)
+
       it.effect("drags with pointer events, and with HTML drag where the backend can", () =>
         Effect.gen(function*() {
           const { url } = yield* fixture(() =>
@@ -6817,6 +6881,86 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                   error.history.length === 0 ? [] : [observed]
                 )
               }
+            }))
+          }),
+        timeout
+      )
+
+      it.effect(
+        "matches roles by accessible description, with exact covering name and description",
+        () =>
+          Effect.gen(function*() {
+            // aria-describedby (whitespace collapsed), aria-description, the title fallback, and a hidden element.
+            const { url } = yield* fixture(() =>
+              `<span id="hint">Removes   the\n draft</span><button aria-describedby="hint">Delete</button><button aria-description="Removes the file">Delete file</button><button title="Archives the draft">Archive</button><button hidden aria-description="Secret">Hidden</button><button>Plain</button>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url)
+              const button = (options: Locator.RoleOptions) => page.getByRole("button", options)
+              yield* button({ description: "the DRAFT" }).pipe(Expect.toHaveText(["Delete", "Archive"]))
+              yield* button({ description: "removes  the draft" }).pipe(Expect.toHaveText(["Delete"]))
+              yield* button({ description: "Removes the draft", exact: true }).pipe(Expect.toHaveText(["Delete"]))
+              yield* button({ description: "removes the draft", exact: true }).pipe(Expect.toHaveCount(0))
+              // exact covers the description even when the name is a RegExp, and the name when both are strings.
+              yield* button({ name: /Delete/, description: "Removes", exact: true }).pipe(Expect.toHaveCount(0))
+              yield* button({ name: "delete", description: "Removes the file", exact: true }).pipe(
+                Expect.toHaveCount(0)
+              )
+              yield* button({ description: /^Removes the (draft|file)$/ }).pipe(
+                Expect.toHaveText(["Delete", "Delete file"])
+              )
+              yield* button({ description: /removes/ }).pipe(Expect.toHaveCount(0))
+              yield* button({ name: "Delete", description: "file" }).pipe(Expect.toHaveText(["Delete file"]))
+              yield* button({ name: "Archive", description: "file" }).pipe(Expect.toHaveCount(0))
+              yield* button({ description: "Secret" }).pipe(Expect.toHaveCount(0))
+              yield* button({ description: "Secret", includeHidden: true }).pipe(Expect.toHaveText(["Hidden"]))
+            }))
+          }),
+        timeout
+      )
+
+      it.effect(
+        "keeps hidden accessible description fallbacks separate from the name",
+        () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<button hidden title="Tooltip"></button><table hidden><caption>Caption</caption></table>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              const counts = yield* Effect.all([
+                page.getByRole("button", { name: "Tooltip", description: "Tooltip", includeHidden: true }).count,
+                page.getByRole("table", { name: "Caption", description: "Caption", includeHidden: true }).count
+              ], { concurrency: 1 })
+              assert.deepStrictEqual(counts, [0, 0])
+            }))
+          }),
+        timeout
+      )
+
+      it.effect(
+        "keeps accessible description name sources separate across includeHidden modes",
+        () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture(() => `<button title="Tooltip"><span hidden>Hidden name</span></button>`)
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              const visibleName = page.getByRole("button", { name: "Tooltip", exact: true })
+              const hiddenDescription = page.getByRole("button", {
+                name: "Hidden name",
+                description: "Tooltip",
+                exact: true,
+                includeHidden: true
+              })
+              const counts = yield* Effect.all([
+                hiddenDescription.count,
+                visibleName.and(hiddenDescription).count,
+                hiddenDescription.and(visibleName).count
+              ], { concurrency: 1 })
+              assert.deepStrictEqual(counts, [1, 1, 1])
             }))
           }),
         timeout

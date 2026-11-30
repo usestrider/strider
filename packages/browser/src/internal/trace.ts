@@ -271,7 +271,8 @@ const png: Adapter.ScreenshotOptions = {
   clip: Option.none(),
   fullPage: false,
   scale: "device",
-  omitBackground: false
+  omitBackground: false,
+  clipScale: 1
 }
 
 /** A line of `trace.network`: one HAR entry, which the trace viewer reads as a resource. */

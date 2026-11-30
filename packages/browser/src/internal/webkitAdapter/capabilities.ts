@@ -75,6 +75,7 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
       entry("input.insertText", "unsupported", [noInput]),
       entry("input.pointerModifiers", "unsupported", [noInput]),
       entry("input.fractionalPointer", "unsupported", [noInput]),
+      entry("input.sideButtons", "unsupported", [noInput]),
       entry("input.dragAndDrop", "unsupported", [noInput]),
       entry("input.touch", "unsupported", [noInput]),
       // An intercept never sees the requests of a page a service worker controls, even those the worker passes to
@@ -92,7 +93,9 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
       ]),
       entry("interception.continueUrl", "supported"),
       entry("interception.abortReason", "unsupported", ["WebKit reports every reason as \"Blocked by Web Inspector\""]),
-      entry("interception.redirects", "partial", ["only a redirect's first hop pauses"]),
+      entry("interception.redirects", "partial", [
+        "only a redirect's first hop pauses, so a continue's header change reaches only that hop"
+      ]),
       entry("bodies", "supported"),
       entry("console", "supported", [
         "a message names no frame (`console.frame`); one with only primitive arguments is attributed to the main " +
@@ -145,6 +148,7 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
       entry("screenshot", "supported"),
       entry("screenshot.format", "partial", ["PNG only: stock WebKit's snapshotRect writes nothing else"]),
       entry("screenshot.cssScale", "unsupported", ["stock WebKit's snapshotRect captures device pixels, as PNG"]),
+      entry("screenshot.clipScale", "unsupported", ["stock WebKit's snapshotRect captures a clip at its size"]),
       entry("screenshot.omitBackground", "unsupported", ["stock WebKit's inspector has no background override"]),
       entry("pdf", "unsupported", [noPdf]),
       entry("pdf.headerFooter", "unsupported", [noPdf]),
@@ -318,6 +322,9 @@ export const launchedCapabilities = (info: Browser.Info, video = false) => {
     "input.pointerModifiers": ["supported", []],
     "input.fractionalPointer": ["partial", [
       "Strider sends the exact point, but WebKit delivers pointer events at whole pixels, truncating the fraction"
+    ]],
+    "input.sideButtons": ["unsupported", [
+      "WebKitGTK's Automation delivers the back and forward buttons as the middle button"
     ]],
     "input.dragAndDrop": ["unsupported", ["untested with Automation's pointer"]],
     "input.touch": ["unsupported", ["WebKitGTK builds its Automation without touch"]],

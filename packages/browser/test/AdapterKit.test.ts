@@ -466,3 +466,20 @@ describe("browser close without a reply", () => {
       assert.strictEqual(Kit.closed(ending)._tag, "BrowserClosed")
     }))
 })
+
+describe("carried header changes", () => {
+  it("records removals of header names that also name Object prototype members", () => {
+    const before = Object.fromEntries([["constructor", "old"], ["__proto__", "old"]])
+    assert.deepStrictEqual(Kit.headerChange({}, before), { set: {}, removed: ["constructor", "__proto__"] })
+  })
+
+  it("compares header names without case and preserves the complete Cookie value", () => {
+    assert.deepStrictEqual(
+      Kit.headerChange(
+        { Cookie: "a=1; b=2", "X-KEEP": "same", "Content-Length": "20" },
+        { cookie: "a=0", "x-keep": "same", "content-length": "10" }
+      ),
+      { set: { cookie: "a=1; b=2" }, removed: [] }
+    )
+  })
+})

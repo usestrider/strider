@@ -107,7 +107,7 @@ export const screenshot = Effect.fnUntraced(
     const page = yield* pageOf(state, id)
     const on = Protocol.on(page.target.session)
     let clip = Option.getOrUndefined(options.clip)
-    let scale = 1
+    let scale = options.clipScale
     const guard = yield* CurrentGuard
     const metrics = yield* layoutMetrics(page.target.session).pipe(
       Effect.catch((error) => {
@@ -136,7 +136,7 @@ export const screenshot = Effect.fnUntraced(
         const ratio = yield* Kit.protocol(
           Runtime.evaluate({ expression: "window.devicePixelRatio", returnByValue: true }).pipe(on)
         )
-        scale = 1 / (typeof ratio.result.value === "number" && ratio.result.value > 0 ? ratio.result.value : 1)
+        scale *= 1 / (typeof ratio.result.value === "number" && ratio.result.value > 0 ? ratio.result.value : 1)
         clip ??= {
           x: metrics.cssVisualViewport.pageX,
           y: metrics.cssVisualViewport.pageY,
