@@ -340,26 +340,25 @@ for (const [name, backend] of backends) {
             }
             // A cross-site frame's files are its top-level site's partition
             const frameOrigin = name === "Chromium" ? origin.replace("127.0.0.1", "localhost") : undefined
-            const framed = (page: Page.Page, script: string) =>
-              Effect.gen(function*() {
-                yield* page.route(
-                  `${frameOrigin}/opfs-frame`,
-                  () =>
-                    Route.fulfill(
-                      HttpServerResponse.text(`<!DOCTYPE html><script>${script}</script>`, { contentType: "text/html" })
-                    )
-                )
-                return yield* page.evaluateInMainWorld(
-                  (src) =>
-                    new Promise<string>((resolve) => {
-                      addEventListener("message", (event) => resolve(String(event.data)), { once: true })
-                      const frame = document.createElement("iframe")
-                      frame.src = src
-                      document.body.append(frame)
-                    }),
-                  `${frameOrigin}/opfs-frame`
-                )
-              })
+            const framed = Effect.fnUntraced(function*(page: Page.Page, script: string) {
+              yield* page.route(
+                `${frameOrigin}/opfs-frame`,
+                () =>
+                  Route.fulfill(
+                    HttpServerResponse.text(`<!DOCTYPE html><script>${script}</script>`, { contentType: "text/html" })
+                  )
+              )
+              return yield* page.evaluateInMainWorld(
+                (src) =>
+                  new Promise<string>((resolve) => {
+                    addEventListener("message", (event) => resolve(String(event.data)), { once: true })
+                    const frame = document.createElement("iframe")
+                    frame.src = src
+                    document.body.append(frame)
+                  }),
+                `${frameOrigin}/opfs-frame`
+              )
+            })
             const context = yield* Browser.newContext(options)
             const page = yield* context.newPage
             yield* page.goto(served.origin, { waitUntil: "load" })
@@ -422,8 +421,12 @@ for (const [name, backend] of backends) {
                       found.push(`${prefix}${key}/`)
                       await walk(handle, `${prefix}${key}/`)
                     } else {
-                      const bytes = new Uint8Array(await (await (await directory.getFileHandle(key)).getFile()).arrayBuffer())
-                      found.push(`${prefix}${key}=${Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("")}`)
+                      const bytes = new Uint8Array(
+                        await (await (await directory.getFileHandle(key)).getFile()).arrayBuffer()
+                      )
+                      found.push(
+                        `${prefix}${key}=${Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("")}`
+                      )
                     }
                   }
                 }
@@ -447,12 +450,13 @@ for (const [name, backend] of backends) {
             })
             yield* replaced.setStorageState(saved)
             assert.deepEqual(yield* readBack(replacedPage), expected)
-            // A file a worker holds a sync access handle to can't be read: the export fails, naming it
+            // A file a worker holds a sync access handle to is read as it stands
             assert.equal(
               yield* page.evaluateInMainWorld(() =>
                 new Promise<string>((resolve) => {
                   const source = `navigator.storage.getDirectory().then((root) => root.getFileHandle("bin"))` +
-                    `.then((file) => file.createSyncAccessHandle()).then((handle) => { self.held = handle; postMessage("held") },` +
+                    `.then((file) => file.createSyncAccessHandle()).then((handle) => { self.held = handle;` +
+                    ` handle.write(new Uint8Array([9]), { at: 0 }); handle.flush(); postMessage("held") },` +
                     ` (error) => postMessage(String(error)))`
                   const worker = new Worker(URL.createObjectURL(new Blob([source], { type: "text/javascript" })))
                   ;(globalThis as any).holder = worker
@@ -461,10 +465,10 @@ for (const [name, backend] of backends) {
               ),
               "held"
             )
-            const locked = yield* context.exportStorageState.pipe(Effect.flip)
-            assert(locked._tag === "UserContextError" && locked.reason._tag === "Unreadable")
-            assert.equal(locked.reason.origin, origin)
-            assert.equal(locked.reason.path, "bin")
+            const held = (yield* context.exportStorageState).origins.find((each) =>
+              each.origin === origin && each.partition._tag === "Unpartitioned"
+            )
+            assert.deepEqual(listed(held?.opfs)?.at(-1), ["bin", "090102ff"])
           })),
         60000
       )
