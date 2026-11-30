@@ -1061,35 +1061,52 @@ export function engine(render: (root: SnapNode) => string) {
     removeAttribute: method(Element.prototype, "removeAttribute"),
     style: getter(HTMLElement.prototype, "style")
   }
-  /** The focused element, inside the open shadow roots that hold it: the only one that paints a caret. */
-  const deepActiveElement = (): Element | null => {
+  /**
+   * The focused element, inside the open shadow roots that hold it: the only one that paints a caret. Each open
+   * shadow root on the way is passed to `visit`.
+   */
+  const deepActiveElement = (visit?: (shadow: ShadowRoot) => void): Element | null => {
     let element = dom.activeElement(document)
     for (;;) {
       const shadow = element === null ? null : dom.shadowRoot(element)
       const inner = shadow === null ? null : styleDom.shadowActiveElement(shadow)
       if (inner === null || inner === undefined) return element
+      visit?.(shadow!)
       element = inner
     }
   }
   /**
    * Makes the focused element's caret transparent in its inline style when the stylesheet couldn't, as an inline
-   * `!important` color or a stronger `!important` rule keeps it, recording what it was the first time.
+   * `!important` color or a stronger `!important` rule keeps it, recording what it was the first time. It is
+   * applied again on every focus, as the page may have changed the inline color since.
    */
   const hideFocusedCaret = () => {
-    const element = deepActiveElement()
-    if (!(element instanceof HTMLElement) || caretSaved.has(element)) return
+    const element = deepActiveElement(followFocusIn)
+    if (!(element instanceof HTMLElement)) return
     const color = getComputedStyle(element).caretColor
     if (color === "transparent" || color === "rgba(0, 0, 0, 0)") return
     const declaration = styleDom.style(element)
-    caretSaved.set(element, {
-      value: styleDom.getPropertyValue(declaration, "caret-color"),
-      priority: styleDom.getPropertyPriority(declaration, "caret-color"),
-      attribute: dom.hasAttribute(element, "style")
-    })
+    if (!caretSaved.has(element)) {
+      caretSaved.set(element, {
+        value: styleDom.getPropertyValue(declaration, "caret-color"),
+        priority: styleDom.getPropertyPriority(declaration, "caret-color"),
+        attribute: dom.hasAttribute(element, "style")
+      })
+    }
     styleDom.setProperty(declaration, "caret-color", "transparent", "important")
   }
-  // Focus moving inside a shadow root reaches the document too, as `focusin` is composed
+  /**
+   * The open shadow roots listened to while the caret is held, besides the document. Focus moving between two
+   * elements of one shadow root never leaves it, as `focusin`'s target and related target both retarget to the
+   * host, so each root focus is in or enters gets a listener of its own.
+   */
+  const caretRoots = new Set<ShadowRoot>()
   const onFocusIn = () => hideFocusedCaret()
+  const followFocusIn = (shadow: ShadowRoot) => {
+    if (caretRoots.has(shadow)) return
+    caretRoots.add(shadow)
+    dom.addEventListener(shadow, "focusin", onFocusIn, true)
+  }
   const holdCaret = (token: string) => {
     if (caretTokens.size === 0) dom.addEventListener(document, "focusin", onFocusIn, true)
     caretTokens.add(token)
@@ -1098,6 +1115,8 @@ export function engine(render: (root: SnapNode) => string) {
   const releaseCaret = (token: string) => {
     if (!caretTokens.delete(token) || caretTokens.size > 0) return
     dom.removeEventListener(document, "focusin", onFocusIn, true)
+    for (const shadow of caretRoots) dom.removeEventListener(shadow, "focusin", onFocusIn, true)
+    caretRoots.clear()
     // An element that left the document is put back too, so nothing of the capture's stays on it
     for (const [element, saved] of caretSaved) {
       const declaration = styleDom.style(element)
