@@ -1,7 +1,7 @@
 # Third-party notices
 
 `@usestrider/browser` is under the MIT license (`LICENSE`). Some of its modules are generated from the work of
-others: the protocol modules from each protocol's definition, and the keyboard layouts from Unicode CLDR. Their
+others: the protocol modules from each protocol's definition, the keyboard layouts from Unicode CLDR, and the time zone names from the IANA time zone database. Their
 notices follow; each covers the modules named and their compiled output in `dist/`.
 
 ## The Chrome DevTools Protocol
@@ -194,4 +194,16 @@ Except as contained in this notice, the name of a copyright holder
 shall not be used in advertising or otherwise to promote the sale,
 use or other dealings in these Data Files or Software without prior
 written authorization of the copyright holder.
+```
+
+## The IANA time zone database
+
+`src/internal/timeZones.ts` is generated from the names in the IANA time zone database, release 2026c.
+
+```
+Unless specified below, all files in the tz code and data (including
+this LICENSE file) are in the public domain.
+
+If the files date.c, newstrftime.3, and strftime.c are present, they
+contain material derived from BSD and use the BSD 3-clause license.
 ```

@@ -4,13 +4,13 @@ The data files of the IANA time zone database (tzdata), unchanged, in the public
 own).
 
 - **Release:** `2026c` (`version`). Its names are the ones Firefox 158.0's `Intl.supportedValuesOf("timeZone")`
-  lists as primary, name for name. Release 2026d made `EST5EDT`, `CST6CDT`, `MST7MDT` and `PST8PDT` zones again,
+  lists as primary, name for name. Release 2026d made `EST5EDT`, `CST6CDT`, `MST7MDT`, and `PST8PDT` zones again,
   where 2026c has them as links and the browsers' ICU still resolves them to `America/New_York` and its neighbors,
   so a roll checks the names against the pinned Firefox's list first
   (`packages/browser/test/fixtures/firefoxTimeZones.ts`, `packages/browser/test/TimeZone.test.ts`).
 - **Fetched:** 2026-11-30, from `https://data.iana.org/time-zones/releases/tzdata2026c.tar.gz`
   (SHA-256 `e4a178a4477f3d0ea77cc31828ff72aa38feff8d61aa13e7e99e142e9d902be4`).
-- **Files:** the region files `africa`, `antarctica`, `asia`, `australasia`, `europe`, `northamerica` and
+- **Files:** the region files `africa`, `antarctica`, `asia`, `australasia`, `europe`, `northamerica`, and
   `southamerica`; `etcetera`; `backward`, the links kept for old names; `zone.tab`, a zone for each country; and
   `version`.
 - **SHA-256:**
@@ -31,4 +31,4 @@ own).
 `packages/browser/src/internal/timeZones.ts`: the primary names and each other name's primary, as ECMAScript's
 `Intl` resolves them. A zone's name is primary, and so is a link's that `zone.tab` lists for a country of its own,
 such as `Europe/Copenhagen`; `Etc/UTC`, `Etc/GMT` and their links resolve to `UTC`; any other link resolves to its
-target. The rules, offsets and abbreviations aren't read.
+target. The rules, offsets, and abbreviations aren't read.

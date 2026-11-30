@@ -44,7 +44,7 @@ Realms are siblings of documents, not children. The one exception that forces th
 | `CookieName`, `CookieDomain` (`CookieJar.Name`, `CookieJar.Domain`) | cookie attributes | RFC 6265 grammar |
 | `LocalPath`, `RemotePath` (`FilePath.Local`, `FilePath.Remote`) | a path on the driver's machine vs. on the browser's host | non-empty; never interchangeable |
 | `CssPixels`, `DevicePixels` (`Pixels.Css`, `Pixels.Device`) | layout units vs. device pixels (differ by device pixel ratio) | finite number |
-| `Locale`, `TimeZoneId` (`Emulation.Locale`, `Emulation.TimeZoneId`) | BCP 47 tag; IANA zone | `Intl` validation |
+| `Locale`, `TimeZoneId` (`Emulation.Locale`, `Emulation.TimeZoneId`) | BCP 47 tag; IANA zone or UTC offset | `Intl` validation; the vendored tzdata names or `±HH:MM`, `GMT±HH:MM` |
 | `RefId` (`Snapshot.RefId`) | an agent snapshot ref (`e12`) | `^e\d+$` |
 | `SecretName` (`BrowserToolkit.SecretName`) | an agent secret placeholder | identifier grammar |
 
