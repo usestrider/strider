@@ -293,7 +293,8 @@ export type ScreenshotOptions = ScreenshotFormat & {
  *
  * A capture hides the blinking caret of a focused field unless `caret` is `"initial"`, so two captures of the
  * same page give the same image. A focused element whose own `!important` caret color the stylesheet can't
- * override gets a transparent caret in its inline style for the capture, and its style is put back after.
+ * override, or one focused during the capture, gets a transparent caret in its inline style, and its style is put
+ * back once no capture of the page is hiding the caret.
  * `style` is a stylesheet applied to every frame's document and each open shadow root for the capture, before
  * the element's box and the masks are measured: use it to hide what changes from run to run, such as a clock.
  * CSS it can't parse is dropped, as the browser drops it, and `@import` rules are ignored.
