@@ -6,6 +6,8 @@ import { type Browser, Deadline, Expect, Locator } from "@usestrider/browser"
 import * as Effect from "effect/Effect"
 import * as Fiber from "effect/Fiber"
 import type * as Layer from "effect/Layer"
+import * as http from "node:http"
+import type * as net from "node:net"
 import { vi } from "vitest"
 import * as Handles from "../../../src/internal/handles.ts"
 import { site } from "../adapter/harness.ts"
@@ -358,6 +360,49 @@ export const anyFrame = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer
           yield* pay.click()
           assert.strictEqual(yield* page.anyFrame.locator("#out").readText, "clicked")
         })), timeout)
+
+      it.effect(
+        "renders the pending-sibling fixture after a layout of a streamed text prefix",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { origin } = yield* site
+            let response: http.ServerResponse | undefined
+            const server = yield* Effect.acquireRelease(
+              Effect.callback<http.Server>((resume) => {
+                const server = http.createServer((_request, incoming) => {
+                  response = incoming
+                  incoming.writeHead(200, { "content-type": "text/html; charset=utf-8" })
+                  // Enough bytes to let WebKit commit and parse this first chunk without ending the response.
+                  incoming.write(`<!doctype html><!--${" ".repeat(1024)}--><p>Checkout `)
+                })
+                server.listen(0, "127.0.0.1", () => resume(Effect.succeed(server)))
+              }),
+              (server) =>
+                Effect.callback<void>((resume) => {
+                  server.closeAllConnections()
+                  server.close(() => resume(Effect.void))
+                })
+            )
+            const page = yield* newPage
+            const { port } = server.address() as net.AddressInfo
+            yield* page.goto(`http://127.0.0.1:${port}`, { waitUntil: "commit" })
+            yield* page.locator("p").pipe(Expect.toHaveText("Checkout"), Deadline.within("1 second"))
+            // A layout can run between network chunks, before all the paragraph's text arrives.
+            yield* page.evaluateInMainWorld(() => document.body.getBoundingClientRect().width)
+            assert(response)
+            response.end(
+              `${"Checkout ".repeat(29)}</p><iframe src="${origin}/pending-page"></iframe>${
+                frame(origin, button("Pay"))
+              }` +
+                "<script>document.body.getBoundingClientRect()</script>"
+            )
+            const pay = page.anyFrame.getByRole("button", { name: "Pay" })
+            yield* pay.pipe(Expect.toHaveText("Pay"), Deadline.within("1 second"))
+            yield* pay.click().pipe(Deadline.within("5 seconds"))
+            assert.strictEqual(yield* page.anyFrame.locator("#out").readText, "clicked")
+          })),
+        timeout
+      )
 
       it.effect("acts in a cross-site frame", () =>
         Effect.scoped(Effect.gen(function*() {
