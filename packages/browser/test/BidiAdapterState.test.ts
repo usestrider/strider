@@ -1984,9 +1984,9 @@ describe("BidiAdapter state", () => {
         }
         if (sequence === "restarted") {
           event("browsingContext.navigationStarted", info("A", 10))
+          event("network.beforeRequestSent", request)
           event("browsingContext.load", info("A", 8, prior))
           event("browsingContext.navigationStarted", info("B", 12))
-          event("network.beforeRequestSent", request)
           event("network.fetchError", { ...request, timestamp: 13, errorText: "NS_ERROR_UNKNOWN_HOST" })
           event("browsingContext.navigationCommitted", info("B", 14, errorUrl))
           event("browsingContext.domContentLoaded", info("B", 15, errorUrl))
@@ -2010,8 +2010,10 @@ describe("BidiAdapter state", () => {
           fact.navigation === reserved
         )
         assert.lengthOf(ends, 1)
-        assert.include(["Failed", "Superseded"], ends[0]!.outcome._tag)
+        assert.strictEqual(ends[0]!.outcome._tag, "Failed")
         assert.strictEqual(page.document!.url, errorUrl)
+        const errorDocument = facts.filter((fact) => fact._tag === "DocumentCommitted").at(-1)!
+        assert.strictEqual(errorNavigation(facts, errorDocument), reserved)
         assert.isEmpty(page.expected.list)
         assert.isEmpty(page.navigationCommands)
         assert.isEmpty(page.pendingTerminals)
