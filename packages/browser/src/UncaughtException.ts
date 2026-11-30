@@ -203,6 +203,19 @@ export const history = (
 /**
  * Settings for reading the uncaught exceptions in the event log.
  *
+ * **Example** (Counting only the current document's)
+ *
+ * ```ts import.meta.vitest
+ * import { Page, UncaughtException } from "@usestrider/browser"
+ * import { Effect } from "effect"
+ *
+ * const freshErrors = Effect.fn("freshErrors")(function*(page: Page.ObservedPage) {
+ *   const options: UncaughtException.HistoryOptions = { sinceNavigation: true }
+ *   const errors = yield* UncaughtException.history(page, undefined, options)
+ *   return errors.entries.length
+ * })
+ * ```
+ *
  * @stability unstable
  * @category models
  * @since 0.1.0

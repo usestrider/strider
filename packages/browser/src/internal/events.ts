@@ -100,10 +100,13 @@ export interface Channel<A> {
   /** Every entry the cap discarded. */
   dropped: number
   /**
-   * The newest entry the cap discarded, and the page mark every discarded entry shares: `"mixed"` when they don't
-   * share one, so whether all of them came before their navigation is unknown.
+   * What the cap discarded of each page's entries, by the page's mark: how many, and the newest one's `order`, so
+   * `history` can tell they all came before the page's navigation. A page's drops that already came before its
+   * navigation are replaced by its next drop, since they can never count again.
    */
-  lastDropped: { readonly order: number; readonly navigated: Navigated | undefined | "mixed" } | undefined
+  readonly droppedByPage: Map<Navigated, { count: number; newest: number }>
+  /** What the cap discarded of entries that belong to no page, which always count. */
+  droppedWithoutPage: number
   /** The sequence number of the next entry. */
   published: number
   readonly subscribers: Set<Subscriber<A>>
@@ -115,7 +118,8 @@ export const make = <A>(target: Target.Description, cap: () => number): Channel<
   cap,
   entries: [],
   dropped: 0,
-  lastDropped: undefined,
+  droppedByPage: new Map(),
+  droppedWithoutPage: 0,
   published: 0,
   subscribers: new Set(),
   end: Option.none()
@@ -157,10 +161,17 @@ export const collect = <A>(
 
 const drop = <A>(channel: Channel<A>, entry: Entry<A>): void => {
   channel.dropped++
-  const shared = channel.lastDropped === undefined || channel.lastDropped.navigated === entry.navigated
-    ? entry.navigated
-    : "mixed"
-  channel.lastDropped = { order: entry.order, navigated: shared }
+  const mark = entry.navigated
+  if (mark === undefined) {
+    channel.droppedWithoutPage++
+    return
+  }
+  const page = channel.droppedByPage.get(mark)
+  if (page === undefined || page.newest < mark.at) channel.droppedByPage.set(mark, { count: 1, newest: entry.order })
+  else {
+    page.count++
+    page.newest = entry.order
+  }
 }
 
 /**
@@ -185,7 +196,8 @@ export const publish = <A>(channel: Channel<A>, value: A, navigated?: Navigated 
 export const clear = <A>(channel: Channel<A>): void => {
   channel.entries.length = 0
   channel.dropped = 0
-  channel.lastDropped = undefined
+  channel.droppedByPage.clear()
+  channel.droppedWithoutPage = 0
 }
 
 /** Offers an entry again, after what filters read about it changed, to the subscriptions it now matches. */
@@ -473,14 +485,15 @@ export const history = <A, B>(
         dropped: channel.dropped
       }
     }
-    const last = channel.lastDropped
-    // Every dropped entry came before the newest, so they all came before a navigation it came before
-    const before = last !== undefined && last.navigated !== "mixed" && last.navigated !== undefined &&
-      last.order < last.navigated.at
+    // A page's entries are dropped oldest first, so all of them came before a navigation its newest came before
+    let dropped = channel.droppedWithoutPage
+    for (const [mark, page] of channel.droppedByPage) {
+      if (page.newest >= mark.at) dropped += page.count
+    }
     return {
       entries: channel.entries.filter((entry) => sinceNavigation(entry) && accepts(entry)).map((entry) =>
         kind.deliver(entry.value)
       ),
-      dropped: before ? 0 : channel.dropped
+      dropped
     }
   })

@@ -583,6 +583,19 @@ export const history = (
 /**
  * Settings for reading the console messages in the event log.
  *
+ * **Example** (Counting only the current document's)
+ *
+ * ```ts import.meta.vitest
+ * import { ConsoleMessage, Page } from "@usestrider/browser"
+ * import { Effect } from "effect"
+ *
+ * const freshWarnings = Effect.fn("freshWarnings")(function*(page: Page.ObservedPage) {
+ *   const options: ConsoleMessage.HistoryOptions = { sinceNavigation: true }
+ *   const warnings = yield* ConsoleMessage.history(page, { level: "warning" }, options)
+ *   return warnings.entries.length
+ * })
+ * ```
+ *
  * @stability unstable
  * @category models
  * @since 0.1.0
