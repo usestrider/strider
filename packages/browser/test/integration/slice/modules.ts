@@ -701,6 +701,67 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
           }))
         }), timeout)
 
+      it.effect(
+        "forgets context drops from earlier documents of multiple pages",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() => "<p>quiet document</p>")
+            const context = yield* Browser.newContext({ eventLog: 1 })
+            const first = yield* context.newPage
+            const second = yield* context.newPage
+            for (const page of [first, second, second]) {
+              const thrown = yield* UncaughtException.next(page, { message: "old document" })
+              yield* page.evaluateInMainWorld(() => {
+                console.log("old document")
+                setTimeout(() => {
+                  throw new Error("old document")
+                })
+              })
+              yield* thrown
+            }
+            assert.strictEqual((yield* ConsoleMessage.history(context)).dropped, 2)
+            assert.strictEqual((yield* UncaughtException.history(context)).dropped, 2)
+            yield* first.goto(url)
+            yield* second.goto(url)
+            const messages = yield* ConsoleMessage.history(context, undefined, { sinceNavigation: true })
+            const errors = yield* UncaughtException.history(context, undefined, { sinceNavigation: true })
+            assert.deepStrictEqual([messages.entries, errors.entries], [[], []])
+            assert.deepStrictEqual([messages.dropped, errors.dropped], [0, 0])
+          })),
+        timeout
+      )
+
+      it.effect(
+        "cuts console history on reload and cross-document back and forward",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const first = yield* fixture(() => "<p>first document</p>")
+            const second = yield* fixture(() => "<p>second document</p>")
+            const page = yield* SharedContext.newPage
+            yield* page.goto(first.url)
+            const check = Effect.fnUntraced(function*(label: string, navigate: Effect.Effect<unknown, unknown>) {
+              yield* page.evaluateInMainWorld((text) => console.log(text), label)
+              yield* navigate
+              const history = yield* ConsoleMessage.history(page, { text: label }, {
+                sinceNavigation: true
+              })
+              assert.deepStrictEqual(history.entries, [])
+            })
+            yield* check("before reload", page.reload())
+            yield* page.goto(second.url)
+            if (!(yield* supports("navigation.traverse"))) {
+              assert.deepInclude(refusal(yield* Effect.exit(page.back())), {
+                _tag: "Unsupported",
+                capability: "navigation.traverse"
+              })
+              return
+            }
+            yield* check("before back", page.back())
+            yield* check("before forward", page.forward())
+          })),
+        timeout
+      )
+
       // ── PageNavigation ──
 
       it.effect("preserves the fragment in page.url after cross-document navigation", () =>
