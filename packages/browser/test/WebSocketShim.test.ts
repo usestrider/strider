@@ -135,6 +135,40 @@ describe("WebSocket shim admission and conversion", () => {
     )
   })
 
+  it("keeps the captured holder usable when routing preload revisions overlap", async () => {
+    const context = vm.createContext({
+      URL,
+      EventTarget,
+      Event,
+      DOMException,
+      WebSocket: class Native {},
+      Blob,
+      location: { href: "http://example.com/" },
+      console: { debug() {} },
+      queueMicrotask
+    })
+    const run = (prologue: string, token: string, rank: number) =>
+      vm.runInContext(
+        `(() => {
+        ${prologue}
+        __strider_webSocketRouting__.add("bridge", ${
+          JSON.stringify(token)
+        }, "ws://example.com/socket", "console", ${rank});
+        return __strider_webSocketRouting__;
+      })()`,
+        context
+      )
+    // Reconciliation adds the replacement preloads before removing the previous ones. A document created
+    // in that interval executes both revisions in registration order. The host retains its first capture.
+    const captured = run(offer("strider-handoff:old"), "page", 1)
+    run(accept("strider-handoff:old"), "context", 0)
+    run(offer("strider-handoff:new"), "page", 1)
+    run(accept("strider-handoff:new"), "context", 0)
+    vm.runInContext("globalThis.ws = new WebSocket(\"ws://example.com/socket\")", context)
+    await captured.dispatch("page", { id: "1", type: "open" })
+    assert.strictEqual(vm.runInContext("ws.readyState", context), 1)
+  })
+
   it("does not publish the captured holder on the page global", async () => {
     const { context, dispatch } = setup()
     vm.runInContext(
