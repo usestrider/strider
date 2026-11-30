@@ -56,9 +56,14 @@ export const promptOpened = (
   })
 }
 
-export const promptClosed = (state: State, page: PageEntry, evidence: string) => {
+export const promptClosed = (
+  state: State,
+  page: PageEntry,
+  evidence: string,
+  only?: Adapter.ObligationId | undefined
+) => {
   const id = page.dialog
-  if (id === undefined) return
+  if (id === undefined || (only !== undefined && id !== only)) return
   page.dialog = undefined
   const obligation = state.obligations.get(id)
   if (obligation?._tag !== "Prompt") return
@@ -71,7 +76,9 @@ export const promptClosed = (state: State, page: PageEntry, evidence: string) =>
       ? { _tag: "Unknown" }
       : obligation.answer.accepted
       ? { _tag: "Accepted", text: obligation.answer.userText }
-      : { _tag: "Dismissed" }
+      : { _tag: "Dismissed" },
+    // With no answer of Strider's outstanding, as after Automation rejected one, it closed some other way
+    outside: obligation.answer === undefined
   })
   state.buffer.emit({ _tag: "ObligationEnded", obligation: id, reason: "resolved", evidence })
 }
@@ -300,8 +307,9 @@ export const resolve = Effect.fnUntraced(function*(
           ),
           Kit.protocol
         )
+      // Only this dialog: if a poll saw it close before the reply, the page may show another by now
       yield* state.buffer.run(() =>
-        promptClosed(state, obligation.page, "webkit:Automation.acceptCurrentJavaScriptDialog")
+        promptClosed(state, obligation.page, "webkit:Automation.acceptCurrentJavaScriptDialog", id)
       )
       return
     }

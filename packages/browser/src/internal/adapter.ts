@@ -382,6 +382,12 @@ export type Fact =
     readonly _tag: "PromptClosed"
     readonly prompt: Dialog.PromptId
     readonly outcome: PromptOutcome
+    /**
+     * The adapter knows Strider's answer didn't close the dialog, as when the browser found no dialog to answer, so
+     * the close is attributed to `Outside` whatever decision was recorded. Absent where the browser's close event
+     * can't tell.
+     */
+    readonly outside?: boolean | undefined
   }
   | {
     readonly _tag: "DownloadStarted"

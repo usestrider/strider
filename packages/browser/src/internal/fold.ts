@@ -1153,7 +1153,9 @@ export const make = Effect.fnUntraced(function*(options: {
         }
         case "PromptClosed": {
           const prompt = prompts.get(fact.prompt)
-          const decidedBy = deciders.get(fact.prompt) ?? { _tag: "Outside" }
+          const decidedBy = fact.outside === true
+            ? { _tag: "Outside" as const }
+            : deciders.get(fact.prompt) ?? { _tag: "Outside" }
           prompts.delete(fact.prompt)
           deciders.delete(fact.prompt)
           const page = prompt === undefined ? undefined : pages.get(prompt.page)
