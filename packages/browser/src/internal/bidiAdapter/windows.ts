@@ -39,6 +39,20 @@ const find = (contexts: ReadonlyArray<Held>, context: string): Held | undefined 
   return undefined
 }
 
+/**
+ * Refreshes a held context from a later view of it, as a rebuild from the tree: its fields are the view's, a frame the
+ * view adds is held, and a frame held since that the view doesn't list stays, for its end event removes it.
+ */
+const refresh = (held: Held, info: BrowsingContext.Info) => {
+  const { children, ...fields } = info
+  Object.assign(held, fields)
+  for (const child of children ?? []) {
+    const known = held.children.find((frame) => frame.context === child.context)
+    if (known === undefined) held.children.push(own(child))
+    else refresh(known, child)
+  }
+}
+
 /** Removes the held context or frame of that id, with its frames. */
 const remove = (contexts: Array<Held>, context: string): boolean => {
   const at = contexts.findIndex((info) => info.context === context)
@@ -102,14 +116,19 @@ const mayBeBlank = (state: State, info: BrowsingContext.Info): boolean =>
 /**
  * Holds back a context the adapter learns of, by its creation event or a rebuild from the tree, when it could be a
  * blank tab whose creation hasn't answered, and says whether it did. It is held with the frames it was found with,
- * and a frame created in a held context is held in it. The creation's reply settles it: the blank tab is dropped, and
+ * and a frame created in a held context is held in it. A context seen again while held, as by a rebuild after its
+ * creation event, is refreshed from the newer view, keeping the frames held since. The creation's reply settles it: the blank tab is dropped, and
  * any other context is folded then, with its frames.
  */
 export const hold = (state: State, info: BrowsingContext.Info, adopted: boolean): boolean => {
   if (state.navigables.has(info.context)) return false
   const windows = of(state)
   const held = windows.parked.map((parked) => parked.info)
-  if (find(held, info.context) !== undefined) return true
+  const known = find(held, info.context)
+  if (known !== undefined) {
+    refresh(known, info)
+    return true
+  }
   const parent = info.parent === null || info.parent === undefined ? undefined : find(held, info.parent)
   if (parent !== undefined) {
     parent.children.push(own(info))
