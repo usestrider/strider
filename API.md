@@ -609,6 +609,7 @@ interface ReadonlyLocator extends Queries<ReadonlyLocator>, Pipeable, Equal.Equa
   readonly first: ReadonlyLocator                        // pure derivations are plain properties
   readonly last: ReadonlyLocator
   describe(label: string): ReadonlyLocator               // used in errors and traces
+  readonly description: Option<string>                   // describe's label on this locator; derived ones have none
   // one-shot reads: no waiting, no retry; strict, so exactly one match (count and all excepted)
   readonly count: Effect<number, LocatorError>
   readonly readText: Effect<string, LocatorError>        // the engine's text, which getByText matches; not innerText
