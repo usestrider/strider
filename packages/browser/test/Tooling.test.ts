@@ -258,6 +258,19 @@ describe("Browser.layerTest", () => {
       assert.deepStrictEqual(yield* page.closed, new Target.PageCrashed({}))
     })).pipe(Effect.provide(Browser.layerTest("-dialog(confirm)-popup-crash"))))
 
+  it.effect("reports a beforeunload dialog with its message", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      const handler = yield* Dialog.handle(page, Dialog.acceptAll)
+      yield* TestClock.adjust("10 millis")
+      assert.strictEqual(yield* handler.handled, 1)
+      const [dialog] = (yield* Dialog.history(page)).entries
+      assert.deepStrictEqual(dialog && { _tag: dialog._tag, message: dialog.message }, {
+        _tag: "BeforeUnload",
+        message: ""
+      })
+    })).pipe(Effect.provide(Browser.layerTest("-dialog(beforeunload)"))))
+
   it.effect("has no DOM: the engine is unsupported", () =>
     Effect.scoped(Effect.gen(function*() {
       const page = yield* Browser.newPage()

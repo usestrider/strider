@@ -30,7 +30,7 @@ import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
 import { site } from "../adapter/harness.ts"
-import { nativeFileModificationTime, supports } from "./capabilities.ts"
+import { beforeUnloadMessage, nativeFileModificationTime, supports } from "./capabilities.ts"
 import * as SharedContext from "./sharedContext.ts"
 
 const timeout = 60_000
@@ -599,6 +599,40 @@ export const tooling = (name: string, backend: Layer.Layer<Browser.Browser, unkn
               assert.strictEqual(closed.by, "command")
               assert.strictEqual(closed.reason, "Second close accepted")
               yield* leaving.handled.waitFor((count) => count === 1)
+            }))
+          }),
+        timeout
+      )
+
+      it.effect(
+        "reports a beforeunload dialog with the browser's message when goto leaves the page",
+        () =>
+          Effect.gen(function*() {
+            const url = yield* fixture(
+              `<button>Edit</button><script>window.addEventListener("beforeunload", (e) => { e.preventDefault(); e.returnValue = "Unsaved changes" })</script>`
+            )
+            const next = yield* fixture("<p>Left</p>")
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              // A page prompts before unloading only after the user has interacted with it
+              yield* page.getByRole("button", { name: "Edit" }).click()
+              const seen: Array<Dialog.Dialog> = []
+              const leaving = yield* Dialog.handle(page, (dialog) =>
+                Effect.suspend(() => {
+                  seen.push(dialog)
+                  return Dialog.acceptAll(dialog)
+                }))
+              yield* page.goto(next)
+              yield* page.getByText("Left").pipe(Expect.toBeVisible)
+              const message = beforeUnloadMessage[name]
+              assert.isDefined(message, `${name} has an expected beforeunload message`)
+              if (message === null) {
+                assert.deepStrictEqual(seen, [])
+                return
+              }
+              yield* leaving.handled.waitFor((count) => count === 1)
+              assert.deepStrictEqual(seen.map((dialog) => [dialog._tag, dialog.message]), [["BeforeUnload", message]])
             }))
           }),
         timeout
