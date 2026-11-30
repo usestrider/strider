@@ -52,6 +52,22 @@ export const garbage = <R>(
     }))
 
   if (name === "Firefox") {
+    it.effect("collectGarbage is refused where a live cross-origin frame has no TestUtils", () =>
+      Effect.gen(function*() {
+        const { origin, crossSite } = yield* site
+        const page = yield* newPage
+        const child = fixtureUrl(crossSite, "<script>delete globalThis.TestUtils</script>")
+        yield* page.goto(fixtureUrl(origin, `<iframe src="${child}"></iframe>`), { waitUntil: "load" })
+        const error = yield* page.collectGarbage.pipe(Effect.match({
+          onFailure: (error) => error,
+          onSuccess: () => undefined
+        }))
+        assert(error !== undefined, "a live frame without TestUtils must not report successful collection")
+        assert.strictEqual(error._tag, "PageError")
+        assert(error._tag === "PageError" && error.reason._tag === "Unsupported")
+        assert.strictEqual(error.reason.capability, "page.collectGarbage")
+      }))
+
     // A Firefox Strider didn't launch, without the pref, gives its windows no `TestUtils`
     it.effect("collectGarbage is refused where the page has no TestUtils", () =>
       Effect.gen(function*() {
