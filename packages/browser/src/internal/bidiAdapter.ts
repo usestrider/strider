@@ -261,6 +261,12 @@ export const capabilities = (info: Browser.Info, ownership: Adapter.ConnectOptio
         "Firefox doesn't implement emulation.setScriptingEnabled"
       ]),
       entry("emulation.extraHTTPHeaders", "supported"),
+      entry("emulation.serviceWorkers", "partial", [
+        "only in a new context's options: Firefox can't send requests past a worker already registered"
+      ]),
+      entry("emulation.serviceWorkers.existing", "unsupported", [
+        "Firefox can't send requests past a worker already registered"
+      ]),
       entry("emulation.touch", "unsupported", ["Firefox doesn't implement emulation.setTouchOverride"]),
       entry("emulation.focus", "unsupported", ["WebDriver BiDi has no focus emulation"]),
       entry("bypassCSP", "unsupported", ["Firefox doesn't implement browsingContext.setBypassCSP"]),
