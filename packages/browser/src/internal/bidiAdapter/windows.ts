@@ -16,10 +16,37 @@ export const maxIdle = 2
 /** The user context the blank tabs open in, which no page's removal closes. */
 export const blankUserContext = "default"
 
-/** A context held back as a possible blank tab. */
+/** A context held back as a possible blank tab, with the frames found in it, which are folded with it. */
 export interface Parked {
-  readonly info: BrowsingContext.Info
+  readonly info: Held
   readonly adopted: boolean
+}
+
+/** A held context and its frames, which grow as frames are created in it and shrink as they end. */
+export interface Held extends BrowsingContext.Info {
+  readonly children: Array<Held>
+}
+
+const own = (info: BrowsingContext.Info): Held => ({ ...info, children: (info.children ?? []).map(own) })
+
+/** The held context or frame of that id, if any. */
+const find = (contexts: ReadonlyArray<Held>, context: string): Held | undefined => {
+  for (const info of contexts) {
+    if (info.context === context) return info
+    const found = find(info.children, context)
+    if (found !== undefined) return found
+  }
+  return undefined
+}
+
+/** Removes the held context or frame of that id, with its frames. */
+const remove = (contexts: Array<Held>, context: string): boolean => {
+  const at = contexts.findIndex((info) => info.context === context)
+  if (at !== -1) {
+    contexts.splice(at, 1)
+    return true
+  }
+  return contexts.some((info) => remove(info.children, context))
 }
 
 export interface Windows {
@@ -74,23 +101,31 @@ const mayBeBlank = (state: State, info: BrowsingContext.Info): boolean =>
 
 /**
  * Holds back a context the adapter learns of, by its creation event or a rebuild from the tree, when it could be a
- * blank tab whose creation hasn't answered, and says whether it did. The creation's reply settles it: the blank tab
- * is dropped, and any other context is folded then.
+ * blank tab whose creation hasn't answered, and says whether it did. It is held with the frames it was found with,
+ * and a frame created in a held context is held in it. The creation's reply settles it: the blank tab is dropped, and
+ * any other context is folded then, with its frames.
  */
 export const hold = (state: State, info: BrowsingContext.Info, adopted: boolean): boolean => {
   if (state.navigables.has(info.context)) return false
   const windows = of(state)
-  if (windows.parked.some((parked) => parked.info.context === info.context)) return true
+  const held = windows.parked.map((parked) => parked.info)
+  if (find(held, info.context) !== undefined) return true
+  const parent = info.parent === null || info.parent === undefined ? undefined : find(held, info.parent)
+  if (parent !== undefined) {
+    parent.children.push(own(info))
+    return true
+  }
   if (!mayBeBlank(state, info)) return false
-  windows.parked.push({ info, adopted })
+  windows.parked.push({ info: own(info), adopted })
   return true
 }
 
-/** Drops a held-back context that ended before a blank tab's creation answered. */
+/** Drops a held-back context or frame that ended before a blank tab's creation answered, with its frames. */
 export const unpark = (state: State, context: string) => {
   const windows = of(state)
   const at = windows.parked.findIndex((parked) => parked.info.context === context)
   if (at !== -1) windows.parked.splice(at, 1)
+  else windows.parked.some((parked) => remove(parked.info.children, context))
 }
 
 /** Closes a blank tab, and with it its window, when nothing else is in it. A failure leaves it for the browser's end. */

@@ -381,12 +381,19 @@ export const addNavigable = (state: State, info: {
   return navigable
 }
 
+/** Adds a context and the frames in it, as a rebuild from the tree finds them, returning the context's navigable. */
+export const addTree = (state: State, info: BrowsingContext.Info, adopted: boolean): NavigableEntry | undefined => {
+  const navigable = addNavigable(state, info, adopted)
+  for (const child of info.children ?? []) addTree(state, child, adopted)
+  return navigable
+}
+
 /** Rebuilds from a fresh tree: contexts that are gone end, new ones are adopted. */
 export const reconcile = (state: State, tree: BrowsingContext.GetTreeResult) => {
   const seen = new Set<string>()
   const visit = (info: BrowsingContext.Info) => {
     seen.add(info.context)
-    // A possible blank tab whose creation hasn't answered is held back as its creation event would be
+    // A possible blank tab whose creation hasn't answered is held back, with its frames, as its creation event would be
     if (Windows.hold(state, info, true)) return
     addNavigable(state, info, true)
     for (const child of info.children ?? []) visit(child)

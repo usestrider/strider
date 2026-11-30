@@ -33,7 +33,7 @@ import {
   navigableOf,
   type State
 } from "./state.ts"
-import { addNavigable, endNavigation, removeNavigable } from "./tree.ts"
+import { addNavigable, addTree, endNavigation, removeNavigable } from "./tree.ts"
 import * as Windows from "./windows.ts"
 
 // ── Events ────────────────────────────────────────────────────────────────────────────────────────────────
@@ -418,7 +418,7 @@ const openBlank = (state: State, page: BrowsingContext.BrowsingContext) =>
         if (windows.pending > 0) return
         for (const { adopted, info } of windows.parked.splice(0)) {
           if (windows.blanks.has(info.context)) continue
-          const navigable = addNavigable(state, info, adopted)
+          const navigable = addTree(state, info, adopted)
           if (navigable !== undefined && navigable.parent === undefined) state.buffer.later(applyCache(state))
         }
       }))
@@ -451,7 +451,7 @@ export const createPage = Effect.fnUntraced(function*(state: State, id: UserCont
   const at = windows.parked.findIndex((parked) => parked.info.context === created.context)
   if (at !== -1) {
     const { adopted, info } = windows.parked.splice(at, 1)[0]!
-    addNavigable(state, info, adopted)
+    addTree(state, info, adopted)
   }
   const navigable = state.navigables.get(created.context)
   if (navigable === undefined) {
