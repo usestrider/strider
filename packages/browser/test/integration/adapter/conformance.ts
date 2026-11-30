@@ -2074,7 +2074,10 @@ export const conformance = (backend: Backend) =>
               pageRanges: Option.none(),
               header: Option.none(),
               footer: Option.none(),
-              preferCssPageSize: false
+              preferCssPageSize: false,
+              tagged: false,
+              outline: false,
+              waitForFonts: true
             })
             assert.strictEqual(new TextDecoder().decode(pdf.subarray(0, 5)), "%PDF-")
           }), timeout)

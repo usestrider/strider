@@ -36,6 +36,7 @@ Each matcher takes a locator, except `toHaveURL` and `toHaveTitle`, which take t
 | `toBeInViewport(options?)` | one element intersects the viewport at the requested ratio |
 | `toHaveText(expected, options?)`               | its text is `expected`, or for a list, each match's in order      |
 | `toHaveClass(expected)` | its full class string matches, or for a list, each element’s in order |
+| `toContainClass(expected)` | its classes include each named class, in any order, or for a list, each element’s in order |
 | `toContainText(expected, options?)`            | its text contains `expected`, or a list's entries are in matches, in order |
 | `toBeEmpty` | the field value is empty, or other element text is only whitespace |
 | `toHaveAccessibleName(expected, options?)` | its accessible name matches; `ignoreCase` overrides regex flags |
@@ -102,7 +103,7 @@ const cardInView = Effect.fn("cardInView")(function*(page: Page.ReadonlyPage) {
 
 The default ratio is zero, which requires some positive intersection. A requested ratio includes equality with a small floating-point tolerance. Ancestor clipping counts; opacity and overlapping elements do not. `inViewport` defaults to `true`; set it to `false` to wait for the inverse, including a missing element. Multiple matches retry until the locator narrows to one (or disappears for the inverse). Failures include the observed ratio or match count. The observer is released when the expectation ends.
 
-Class strings preserve spacing and class order. Missing class attributes count as empty strings; an array also checks the number of matches. Scalar checks retry until exactly one element matches.
+`toHaveClass` compares the whole class string, preserving spacing and class order. `toContainClass` splits its string on ASCII whitespace, as the `class` attribute is, and checks that each name is one of the element's classes, whatever the others and their order. Missing class attributes count as empty strings; an array also checks the number of matches. Scalar checks retry until exactly one element matches.
 
 ```ts
 import { Expect, Page } from "@usestrider/browser"
@@ -111,6 +112,7 @@ import { Effect } from "effect"
 const checkClasses = Effect.fn("checkClasses")(function*(page: Page.ReadonlyPage) {
   yield* page.getByTestId("status").pipe(Expect.toHaveClass("status ready"))
   yield* page.getByRole("listitem").pipe(Expect.toHaveClass(["selected", /^pending/]))
+  yield* page.getByTestId("status").pipe(Expect.toContainClass("ready"))
 })
 ```
 

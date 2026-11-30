@@ -313,11 +313,23 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       attribute: testIdAttribute(this.owner)
     }])
   }
-  locator(selector: string | Locator.XPath) {
-    return this.with([...this.steps, selectorStep(selector)])
+  locator(selector: string | Locator.XPath | Locator.ReadonlyLocator) {
+    return Locator.isLocator(selector)
+      ? this.with([...this.steps, {
+        _tag: "Chain",
+        steps: relativeTo(this.steps, this.samePageLocator(selector, "locator"), "Locator.locator")
+      }])
+      : this.with([...this.steps, selectorStep(selector)])
+  }
+  get page() {
+    return this.owner.handle()
   }
 
   // Chainers
+  within(other: Locator.ReadonlyLocator) {
+    const outer = this.samePageLocator(other, "within")
+    return this.with([...outer.steps, { _tag: "Chain", steps: relativeTo(outer.steps, this, "Locator.within") }])
+  }
   frame(iframe: Locator.ReadonlyLocator): Locator.FrameLocator {
     const other = this.samePageLocator(iframe, "frame")
     const mine = Runtime.split(this.steps)
@@ -510,6 +522,50 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
     return Effect.map(this.count, (count) => Array.from({ length: count }, (_, index) => this.nth(index)))
   }
 
+  get normalize() {
+    const operation = "Locator.normalize"
+    return Effect.gen({ self: this }, function*() {
+      yield* Access.check(this.owner.grant)
+      const record = yield* Operation.record
+      const { id } = record
+      const { runtime, page } = this.owner
+      const failed = (failure: Runtime.SendFailure) =>
+        failure._tag === "Deadline"
+          ? record.timeout(Option.fromUndefinedOr(failure.hint))
+          : this.sendFailure(operation, failure, record)
+      const request = (steps: ReadonlyArray<Engine.Step>): Engine.Request => ({
+        op: "normalize",
+        steps,
+        testIdAttribute: testIdAttribute(this.owner)
+      })
+      const named = (response: Engine.Response) =>
+        response._tag === "Normalized"
+          ? Effect.succeed<ReadonlyArray<Engine.Step>>(response.steps)
+          : response._tag === "NoMatch"
+          ? Effect.fail(this.error(
+            operation,
+            new Locator.NoMatch({ hint: "normalize never waits; Expect waits for what it expects" }),
+            id
+          ))
+          : this.unmatched(operation, response, id)
+      const answer = yield* Runtime.sendRouted(runtime, page, request(this.steps), id, record.budget.at).pipe(
+        Effect.mapError(failed)
+      )
+      let steps = yield* named(answer.response)
+      // Each iframe on the way, named in the document it is in, innermost first: each document is asked in its own
+      // realm, so a cross-origin frame's iframe is named by its parent
+      for (const hop of [...answer.routed.hops].reverse()) {
+        const response = yield* Runtime.sendToDocument(runtime, page, hop.document, request(hop.steps), id).pipe(
+          Effect.mapError(failed)
+        )
+        const iframe = yield* named(Option.getOrElse(response, (): Engine.Response => ({ _tag: "NoMatch" })))
+        steps = [...iframe, { _tag: "Frame" }, ...steps]
+      }
+      return new LocatorImpl(this.owner, steps)
+    }).pipe(Operation.named(operation, {
+      attributes: { "browser.page.id": this.owner.page.id, "browser.locator": this.description }
+    }))
+  }
   get readText() {
     return this.readOne("Locator.readText", { _tag: "Text" }, (value) => value as string)
   }
@@ -2404,6 +2460,23 @@ const testIdAttribute = (owner: Owner): string => owner.page.contextEntry.state.
 export const pageQueries = (owner: Owner): Locator.Queries<Locator.Locator> =>
   queries([], (steps) => new LocatorImpl(owner, steps), () => testIdAttribute(owner))
 
+/**
+ * The steps of `other` from the document `steps` end in: without the frames it shares with them, and as they are
+ * when it was built from the page. One in another frame, or a snapshot's ref, which names one element wherever it
+ * is, is a mistake in the code, a defect.
+ */
+const relativeTo = (steps: ReadonlyArray<Engine.Step>, other: LocatorImpl, member: string) => {
+  const prefix = steps.slice(0, steps.findLastIndex((step) => step._tag === "Frame" || step._tag === "AnyFrame") + 1)
+  const rest = startsWith(other.steps, prefix) ? other.steps.slice(prefix.length) : other.steps
+  if (rest.some((step) => step._tag === "Frame" || step._tag === "AnyFrame")) {
+    throw new Error(`${member}: the other locator is in another frame`)
+  }
+  if (rest.some((step) => step._tag === "Ref")) {
+    throw new Error(`${member}: the other locator is a snapshot's ref, which can't be found inside another locator`)
+  }
+  return rest
+}
+
 /** Whether `steps` begins with `prefix`. */
 const startsWith = (steps: ReadonlyArray<Engine.Step>, prefix: ReadonlyArray<Engine.Step>) =>
   prefix.length <= steps.length && JSON.stringify(steps.slice(0, prefix.length)) === JSON.stringify(prefix)
@@ -2419,6 +2492,15 @@ export const frameLocator = (owner: Owner, steps: ReadonlyArray<Engine.Step>): L
   const root = () => queries(inside, make, () => testIdAttribute(owner)).locator(":root") as LocatorImpl
   return {
     ...queries(inside, make, () => testIdAttribute(owner)),
+    locator: (selector: string | Locator.XPath | Locator.ReadonlyLocator) => {
+      if (!Locator.isLocator(selector)) {
+        return make([...inside, selectorStep(selector)])
+      }
+      if (!(selector instanceof LocatorImpl) || selector.owner.page.id !== owner.page.id) {
+        throw new Error("FrameLocator.locator: the other locator belongs to another page")
+      }
+      return make([...inside, ...relativeTo(inside, selector, "FrameLocator.locator")])
+    },
     owner: make(steps),
     frame: (iframe) => {
       if (!(iframe instanceof LocatorImpl) || iframe.owner.page.id !== owner.page.id) {
@@ -2463,6 +2545,13 @@ export const anyFrameLocator = (owner: Owner, within: ReadonlyArray<Engine.Step>
   const make = (each: ReadonlyArray<Engine.Step>) => new LocatorImpl(owner, each)
   return {
     ...queries(inside, make, () => testIdAttribute(owner)),
+    locator: (selector: string | Locator.XPath | Locator.ReadonlyLocator) => {
+      if (!Locator.isLocator(selector)) return make([...inside, selectorStep(selector)])
+      if (!(selector instanceof LocatorImpl) || selector.owner.page.id !== owner.page.id) {
+        throw new Error("AnyFrameLocator.locator: the other locator belongs to another page")
+      }
+      return make([...inside, ...relativeTo(inside, selector, "AnyFrameLocator.locator")])
+    },
     frame: (iframe) => {
       if (!(iframe instanceof LocatorImpl) || iframe.owner.page.id !== owner.page.id) {
         throw new Error("AnyFrameLocator.frame: the iframe's locator belongs to another page")

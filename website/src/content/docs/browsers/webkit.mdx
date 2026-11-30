@@ -245,6 +245,10 @@ is `debug`. `countReset` of a counter that doesn't exist comes as a warning, so 
 exists sends nothing; `timeLog` and `timeEnd` of a timer that doesn't exist read as `timeEnd`, at level `warning`. The
 capability `console.method` is `partial` here.
 
+**Console messages have no frame.** WebKit names no frame or execution context for a console message, so a message's
+[`frame`](/docs/events/console#where-a-message-came-from) is always `none`, from the main frame or an iframe alike.
+The capability `console.frame` is `unsupported` here.
+
 **No downloads, file choosers, PDFs, or screencasts.** [`setInputFiles`](/docs/pages/actions#files) works. Screenshots are PNG.
 
 ## The raw protocol

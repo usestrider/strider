@@ -146,6 +146,8 @@ export const capabilities: ReadonlyArray<Browser.CapabilityEntry> = [
   entry("console.arguments", "unsupported", ["the timeline has no console messages"]),
   entry("console.source", "unsupported", ["the timeline has no console messages"]),
   entry("console.method", "unsupported", ["the timeline has no console messages"]),
+  entry("console.scriptIds", "unsupported", ["the timeline has no console messages"]),
+  entry("console.frame", "unsupported", ["the timeline has no console messages"]),
   entry("fileChooser", "unsupported", [noDom]),
   entry("downloads", "unsupported", ["the timeline has no downloads"]),
   entry("screenshot", "unsupported", ["nothing is painted"]),
@@ -407,6 +409,7 @@ export const connect = (
       viewportSize: (id) =>
         Effect.map(pageOf(id), (page) => Declarations.viewportSize(registry, { page: page.id, context: page.context })),
       activatePage: (id) => Effect.asVoid(pageOf(id)),
+      collectGarbage: (id) => Effect.asVoid(pageOf(id)),
       navigate: (id, url, options) =>
         Option.isSome(options.referrer)
           ? unsupported("navigation.referrer", noRequests)
@@ -451,6 +454,7 @@ export const connect = (
       }),
       screenshot: () => unsupported("screenshot", "nothing is painted"),
       pdf: () => unsupported("pdf", "nothing is painted"),
+      pdfStream: () => unsupported("pdf", "nothing is painted"),
       accessibilityTree: () => unsupported("capability.axTree"),
       screencast: () => unsupported("capability.screencast", "nothing is painted"),
       video: () => unsupported("capability.video", "nothing is painted"),
