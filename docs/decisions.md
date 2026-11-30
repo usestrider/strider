@@ -1754,9 +1754,11 @@ while a page has a request carrying a change, the page pauses every request at t
 intercept per page, shared by its records), following [Pay for what you use](#pay-for-what-you-use): a page pays
 only while it has such a request. A record ends at the first of its request's terminal evidence, the page's end, or
 the bounded request history retiring the request, and one whose pause can't be installed is rolled back. On
-Firefox, a 3xx a fetch completes without following looks like one it follows, which
+Firefox, a redirect another hop may follow (a 301, 302, 303, 307 or 308 with a `Location`) that a fetch completes
+without following looks like one it follows, which
 [Bounded redirect evidence](#bounded-redirect-evidence) leaves unsettled, so its record lasts until the page ends or
-the history retires the request: the page pays a pause per request until then, and nothing grows without bound.
+the history retires the request, a retention bound rather than evidence that it ended: the page pays a pause per
+request until then, and nothing grows without bound.
 Pausing every request whenever a page has a route, as Playwright does, was rejected: it charges each request of a
 page with one narrow route a round trip. Re-applying the whole header map was rejected because it restores the
 headers a redirect drops. Ending a record after a timeout was rejected because it could drop the change before a

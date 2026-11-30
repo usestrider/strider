@@ -349,12 +349,12 @@ export interface ResponseChange {
  *
  * **Gotchas**
  *
- * A change the backend can't apply fails the decision with `Unsupported`, and the default applies: Firefox
- * can't send a request to a new URL (`interception.continueUrl`), and WebKit can't change a response it paused
- * (`interception.responseHeaders`). WebKit pauses only a redirect's first hop, so a header change reaches only that
- * hop (`interception.redirects`). On Firefox, a redirect that a `redirect: "manual"` fetch doesn't follow looks like
- * one it follows, so after a header change on such a request the page keeps pausing every request until it closes
- * or the request history lets the request go.
+ * A change the backend can't apply fails the decision with `Unsupported`, and the default applies: Firefox can't send a
+ * request to a new URL (`interception.continueUrl`), and WebKit can't change a response it paused
+ * (`interception.responseHeaders`). WebKit pauses only a redirect's first hop, so a header change reaches only that hop
+ * (`interception.redirects`). On Firefox, a 301, 302, 303, 307 or 308 with a `Location` that a `redirect: "manual"`
+ * fetch doesn't follow looks like one it follows, so after a header change on such a request the page keeps pausing
+ * every request until it closes or the request history lets the request go.
  *
  * **Example** (Adding a header to API calls)
  *
