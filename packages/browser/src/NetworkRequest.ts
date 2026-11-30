@@ -31,6 +31,7 @@ import type * as Deadline from "./Deadline.ts"
 import * as Diagnostics from "./Diagnostics.ts"
 import * as NetworkRequestImpl from "./internal/networkRequest.ts"
 import * as Redaction from "./internal/redaction.ts"
+import * as StackFrames from "./internal/stackFrame.ts"
 import * as MonotonicInstant from "./MonotonicInstant.ts"
 import type * as NetworkResponse from "./NetworkResponse.ts"
 import type * as Page from "./Page.ts"
@@ -152,6 +153,62 @@ export const Initiator = Schema.Union([
 export type Initiator = typeof Initiator.Type
 
 /**
+ * Schema for how a request started, as the browser reports it.
+ *
+ * **Details**
+ *
+ * - `Parser`: the document's markup named the resource, such as an `<img>`'s `src`. `url` is the document's, and
+ *   `line` and `column` are where in it, 1-based; each is `None` where the browser doesn't say. Stock WebKit gives
+ *   no column, and Firefox reports no request as `Parser`.
+ * - `Script`: a script started it, such as with `fetch`. `stackTrace` is the stack it was started from, innermost
+ *   first, with lines and columns 1-based as `ConsoleMessage.StackFrame` has them. It's empty where the browser
+ *   gives no stack. On stock WebKit, the innermost frame is the native function the script called, such as
+ *   `fetch`, with no URL.
+ * - `Preflight`: the browser sent it as a CORS preflight for another request.
+ * - `Other`: anything else, such as a navigation or a request the browser made of its own accord, and every
+ *   request on Firefox, which reports the cause of none.
+ *
+ * @stability unstable
+ * @category schemas
+ * @since 0.1.0
+ */
+export const Cause = Schema.Union([
+  Schema.TaggedStruct("Parser", {
+    url: Schema.Option(Url.Url),
+    line: Schema.Option(Schema.Int),
+    column: Schema.Option(Schema.Int)
+  }),
+  Schema.TaggedStruct("Script", { stackTrace: Schema.Array(StackFrames.StackFrame) }),
+  Schema.TaggedStruct("Preflight", {}),
+  Schema.TaggedStruct("Other", {})
+])
+
+/**
+ * How a request started: the document's markup, a script, a CORS preflight, or anything else.
+ *
+ * **Example** (The function that fetched)
+ *
+ * ```ts import.meta.vitest
+ * import { NetworkRequest } from "@usestrider/browser"
+ * import { Option } from "effect"
+ *
+ * const caller = (request: NetworkRequest.NetworkRequest) =>
+ *   Option.flatMap(
+ *     request.cause,
+ *     (cause) =>
+ *       cause._tag === "Script" && cause.stackTrace.length > 0
+ *         ? Option.some(cause.stackTrace[0]!.functionName)
+ *         : Option.none()
+ *   )
+ * ```
+ *
+ * @stability unstable
+ * @category models
+ * @since 0.1.0
+ */
+export type Cause = typeof Cause.Type
+
+/**
  * Schema for the HTTP methods Effect's `HttpMethod` names.
  *
  * @stability unstable
@@ -175,6 +232,11 @@ export const Method = Schema.Literals(
 /**
  * One redirect hop of a request.
  *
+ * **Details**
+ *
+ * `initiator` is what made the request, and `cause` how it started, `None` where the browser reported nothing: a
+ * request a route paused on Chromium before Chromium reported it has none.
+ *
  * @stability unstable
  * @category models
  * @since 0.1.0
@@ -186,6 +248,7 @@ export class NetworkRequest extends Schema.Class<NetworkRequest>("@usestrider/br
   headers: Schema.Headers,
   resourceType: ResourceType,
   initiator: Initiator,
+  cause: Schema.Option(Cause),
   at: MonotonicInstant.MonotonicInstant
 }) {
   [Redactable.symbolRedactable](context: Context.Context<never>): unknown {

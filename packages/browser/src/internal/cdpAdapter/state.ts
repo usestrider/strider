@@ -257,6 +257,8 @@ export interface RequestEntry {
   url: string
   readonly frame: FrameEntry | undefined
   readonly navigation: NavigationEntry | undefined
+  /** How its latest hop started, from its `Network.requestWillBeSent`, which a paused hop's snapshot reads. */
+  cause?: Option.Option<NetworkRequest.Cause> | undefined
   /** Completes when the last hop finishes loading, or fails with the browser's error text. */
   readonly finished: Deferred.Deferred<void, string>
   /**

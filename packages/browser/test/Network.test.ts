@@ -67,6 +67,7 @@ const request = (method: NetworkRequest.NetworkRequest["method"], url: string, h
     url: url as NetworkRequest.NetworkRequest["url"],
     headers: Headers.fromInput(headers),
     resourceType: "fetch",
+    cause: Option.none(),
     initiator: { _tag: "Unattributed" },
     at: 0 as NetworkRequest.NetworkRequest["at"]
   })

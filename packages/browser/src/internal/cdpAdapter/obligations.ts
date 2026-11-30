@@ -57,6 +57,8 @@ const pausedRequest = (
       : target.realm !== undefined
       ? workerInitiator(state, target, target.realm)
       : { _tag: "Unattributed" },
+    // `Fetch.requestPaused` carries no initiator: a hop paused before its `Network.requestWillBeSent` has none yet
+    cause: entry?.cause ?? Option.none(),
     at: Adapter.now()
   })
 

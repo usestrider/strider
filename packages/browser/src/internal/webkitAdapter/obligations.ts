@@ -33,6 +33,7 @@ const pausedRequest = (
     initiator: entry?.frame !== undefined
       ? { _tag: "Document", navigable: entry.frame.id, navigation: Option.fromUndefinedOr(entry.navigation?.id) }
       : { _tag: "Document", navigable: target.page.id, navigation: Option.none() },
+    cause: entry?.cause ?? Option.none(),
     at: Adapter.now()
   })
 

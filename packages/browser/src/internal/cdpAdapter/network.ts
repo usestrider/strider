@@ -270,6 +270,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       if (request.navigation !== undefined && (params.requestId as string) === (params.loaderId as string)) {
         request.navigation.documentHop = request.hop
       }
+      request.cause = Kit.requestCause(params.initiator, params.initiator.stack?.callFrames, 0)
       state.buffer.emit({
         _tag: "RequestSent",
         request: new NetworkRequest.NetworkRequest({
@@ -287,6 +288,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
             : target.realm !== undefined
             ? workerInitiator(state, target, target.realm)
             : { _tag: "Unattributed" },
+          cause: request.cause,
           at: Adapter.now()
         })
       })

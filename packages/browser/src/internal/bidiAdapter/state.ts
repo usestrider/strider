@@ -8,6 +8,7 @@
  */
 import * as Deferred from "effect/Deferred"
 import type * as Effect from "effect/Effect"
+import type * as Option from "effect/Option"
 import type * as Scope from "effect/Scope"
 import * as Semaphore from "effect/Semaphore"
 import type * as BrowserBidi from "../../bidi-protocol/Browser.ts"
@@ -160,6 +161,8 @@ export interface RequestEntry {
   hop: NetworkRequest.HopId
   readonly navigable: NavigableEntry | undefined
   readonly navigation: NavigationEntry | undefined
+  /** How the current hop started, from its `network.beforeRequestSent`, which its later phases' snapshots read. */
+  cause: Option.Option<NetworkRequest.Cause>
   /** The current hop's completion; a successor gets a fresh latch. */
   finished: Deferred.Deferred<void, string>
   /** A route fulfilled it, which Firefox reports as an ordinary response. */

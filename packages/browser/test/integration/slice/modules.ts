@@ -1210,6 +1210,40 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
           }))
         }), timeout)
 
+      it.effect(
+        "says what started a request: the page's markup, or a script, with its stack",
+        () =>
+          Effect.gen(function*() {
+            const { origin, url } = yield* fixture(() =>
+              `<p>causes</p>\n<img src="/json?cause=markup">\n<script>\nfunction go() {\n  return fetch("/json?cause=script")\n}\ngo()\n</script>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              const markup = yield* NetworkRequest.next(page, { url: `${origin}/json?cause=markup` })
+              const script = yield* NetworkRequest.next(page, { url: `${origin}/json?cause=script` })
+              yield* page.goto(url)
+              const document = Option.some(Url.Url.make(yield* page.url))
+              const parsed = Option.getOrThrow((yield* markup).cause)
+              const fetched = Option.getOrThrow((yield* script).cause)
+              // Where the backend reports causes in part, a request it can't say the cause of is `Other`
+              const full = yield* fullySupports("requests.cause")
+              if (full || parsed._tag !== "Other") {
+                assert(parsed._tag === "Parser")
+                assert.deepStrictEqual([parsed.url, parsed.line], [document, Option.some(2)], "the <img> on line 2")
+                if (full) assert.isTrue(Option.isSome(parsed.column))
+              }
+              if (full || fetched._tag !== "Other") {
+                assert(fetched._tag === "Script")
+                // Innermost first; stock WebKit puts the native `fetch` it called before it
+                const caller = fetched.stackTrace.find((frame) => frame.functionName === "go")
+                assert.deepInclude(caller, { url: document, line: 5 })
+                assert.strictEqual(fetched.stackTrace.at(-1)?.line, 7, "called from the script's top level")
+              }
+            }))
+          }),
+        timeout
+      )
+
       it.effect("runs call sites 4 and 9: a response body, decoded and filtered", () =>
         Effect.gen(function*() {
           const { origin, url } = yield* fixture(() => button("Add to cart", "fetch('/cart', { method: 'POST' })"))

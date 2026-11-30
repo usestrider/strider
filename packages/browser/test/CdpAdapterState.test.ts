@@ -3471,6 +3471,7 @@ describe("CDP request body identity", () => {
         url: `${origin}/send` as Request.NetworkRequest["url"],
         headers: Headers.empty,
         resourceType: "fetch",
+        cause: Option.none(),
         initiator: { _tag: "Unattributed" },
         at: 0 as Request.NetworkRequest["at"]
       })
@@ -3509,6 +3510,7 @@ describe("CDP request body fallback completeness", () => {
         url: `${origin}/send` as Request.NetworkRequest["url"],
         headers: Headers.empty,
         resourceType: "fetch",
+        cause: Option.none(),
         initiator: { _tag: "Unattributed" },
         at: 0 as Request.NetworkRequest["at"]
       })

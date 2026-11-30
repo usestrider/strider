@@ -23,6 +23,7 @@ const request = (id: number, initiator: NetworkRequest.Initiator) =>
     url: "https://example.com/" as Url.Url,
     headers: Headers.fromInput({ "x-snapshot": "yes" }),
     resourceType: "fetch",
+    cause: Option.none(),
     initiator,
     at: 0 as NetworkRequest.NetworkRequest["at"]
   })
