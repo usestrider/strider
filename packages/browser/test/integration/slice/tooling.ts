@@ -583,7 +583,7 @@ export const tooling = (name: string, backend: Layer.Layer<Browser.Browser, unkn
                 return
               }
               const staying = yield* Dialog.handle(page, Dialog.dismissAll)
-              const canceled = yield* page.close({ runBeforeUnload: true }).pipe(Effect.flip)
+              const canceled = yield* page.close({ runBeforeUnload: true, reason: "First close refused" }).pipe(Effect.flip)
               assert(canceled._tag === "PageError", String(canceled))
               assert.strictEqual(canceled.reason._tag, "CloseCanceled")
               yield* staying.handled.waitFor((count) => count === 1)
@@ -591,10 +591,11 @@ export const tooling = (name: string, backend: Layer.Layer<Browser.Browser, unkn
               yield* page.getByRole("button", { name: "Edit" }).pipe(Expect.toBeVisible)
               yield* staying.remove
               const leaving = yield* Dialog.handle(page, Dialog.acceptAll)
-              yield* page.close({ runBeforeUnload: true })
+              yield* page.close({ runBeforeUnload: true, reason: "Second close accepted" })
               const closed = yield* page.closed
               assert(closed._tag === "PageClosed", String(closed))
               assert.strictEqual(closed.by, "command")
+              assert.strictEqual(closed.reason, "Second close accepted")
               yield* leaving.handled.waitFor((count) => count === 1)
             }))
           }),
