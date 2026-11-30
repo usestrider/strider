@@ -1534,23 +1534,31 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
           }))
         }), timeout)
 
-      it.effect("ends a WebSocket whose handshake the server refuses as failed, where the backend can", () =>
-        Effect.gen(function*() {
-          if (name === "Firefox") return
-          const { url } = yield* fixture(() =>
-            button("Open", "window.socket = new WebSocket('ws://' + location.host + '/ws-refused')")
-          )
-          yield* Effect.scoped(Effect.gen(function*() {
-            const page = yield* SharedContext.newPage
-            yield* page.goto(url, { waitUntil: "load" })
-            const opened = yield* NetworkConnection.next(page, { kind: "webSocket" })
-            yield* page.getByText("Open").click()
-            const socket = yield* opened
-            const reason = yield* socket.closed
-            assert(reason._tag === "NetworkConnectionFailed", reason._tag)
-            assert.match(reason.error, /400/)
-          }))
-        }), timeout)
+      it.effect(
+        "ends a WebSocket whose handshake the server refuses as failed, where the backend can",
+        () =>
+          Effect.gen(function*() {
+            if (name === "Firefox") return
+            const { url } = yield* fixture(() =>
+              button("Open", "window.socket = new WebSocket('ws://' + location.host + '/ws-refused')")
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              const opened = yield* NetworkConnection.next(page, { kind: "webSocket" })
+              yield* page.getByText("Open").click()
+              const socket = yield* opened
+              const reason = yield* socket.closed
+              assert(reason._tag === "NetworkConnectionFailed", reason._tag)
+              // The browser's own message: Chromium names the status, WebKit only the refusal
+              assert.match(
+                reason.error,
+                name === "Chromium" ? /response code: 400/ : /did not accept the WebSocket handshake/
+              )
+            }))
+          }),
+        timeout
+      )
 
       it.effect("reports an EventSource's messages where the backend can", () =>
         Effect.gen(function*() {

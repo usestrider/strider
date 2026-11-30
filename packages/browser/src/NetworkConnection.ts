@@ -14,6 +14,9 @@
  * - BiDi reports a WebSocket's handshake as a request and nothing after it, so subscribing fails with
  *   `Unsupported`.
  *
+ * A WebSocket that fails, as when the server refuses its handshake, is reported through how it ends: its `closed`
+ * gives `NetworkConnectionFailed` with the browser's message. There is no separate error event.
+ *
  * @stability unstable
  * @since 0.1.0
  */
@@ -143,7 +146,14 @@ export interface NetworkConnection extends Pipeable.Pipeable, Inspectable.Inspec
   >
   /**
    * Waits as long as the connection is open, then gives the reason it ended: `NetworkConnectionClosed` when the
-   * page or the server closed it.
+   * page or the server closed it, and `NetworkConnectionFailed` when it ended on an error, such as a handshake the
+   * server refused, with the browser's message.
+   *
+   * **Details**
+   *
+   * The reason stays on the connection, so waiting after it ended gives the same reason at once. The messages are
+   * each browser's own: Chromium's names the status (`"Error during WebSocket handshake: Unexpected response code:
+   * 400"`), WebKit's doesn't (`"The server did not accept the WebSocket handshake."`).
    *
    * **Example** (Checking that leaving a chat closes its socket)
    *

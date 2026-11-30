@@ -276,6 +276,7 @@ type CloseReason =
   | FrameDetached | DocumentReplaced | DocumentEvicted | DocumentDestroyed | DocumentUnloaded
   | RealmDestroyed
   | NetworkConnectionClosed                              // a WebSocket or EventSource the page or the server closed
+  | NetworkConnectionFailed /* error */                  // a WebSocket that ended on an error, with the browser's message
 // Each is a Schema.Error class with a `hint` (Target.PageClosed, ...). State holds the instances, and TargetGone carries the same one: nothing converts at the boundary.
 ```
 

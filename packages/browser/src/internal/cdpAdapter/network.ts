@@ -461,6 +461,11 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       Network.webSocketFrameReceived,
       (params, event) => webSocketFrame(event, params.requestId, "received", params.response)
     )
+    .on(Network.webSocketFrameError, (params, { state, target }) => {
+      if (target === undefined) return
+      const id = state.connections.get(requestKey(target, params.requestId))
+      if (id !== undefined) state.buffer.emit({ _tag: "ConnectionFailed", connection: id, error: params.errorMessage })
+    })
     .on(Network.webSocketClosed, (params, { state, target }) => {
       if (target === undefined) return
       const key = requestKey(target, params.requestId)
