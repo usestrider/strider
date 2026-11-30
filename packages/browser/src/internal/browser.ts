@@ -942,7 +942,14 @@ export const make = Effect.fnUntraced(function*(model: Model.Model) {
         }).pipe(Effect.catch(failed))
         yield* Effect.annotateCurrentSpan("browser.context.downloads", downloads.value)
       }
-      // This setup's directory replaces an earlier setup's, as a reclaim's does; its downloads keep their own
+      // This setup's directory replaces an earlier setup's, as a reclaim's does; its downloads keep their own.
+      // A reclaim that fails before it commits rolls its declarations back, and the earlier directory with them
+      const priorDownloads = entry.downloads
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => {
+          if (!committed()) entry.downloads = priorDownloads
+        })
+      )
       entry.downloads = asked !== "deny" && Option.isSome(downloads)
         ? { path: downloads.value, temporary: asked === "temporary" }
         : undefined
