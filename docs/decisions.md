@@ -1677,7 +1677,10 @@ winning when names match. Removal restores the preceding map within the scope, a
 context headers. This matches BiDi's native header merging and Playwright's contract. Rejected: replacing the
 whole inherited map, which BiDi cannot implement natively; interception solely to remove inherited headers,
 which adds unnecessary request handling. Unset configuration adds no header commands or request state,
-following [Pay for what you use](#pay-for-what-you-use).
+following [Pay for what you use](#pay-for-what-you-use). A navigation's `referer` option and an extra `Referer`
+header can't both own the header: `goto` with a `referer` while the page's effective extra headers name `Referer`,
+in any case, fails with `InvalidInput` before anything is sent, as Playwright refuses it. Rejected: letting one
+silently win, which would send a referrer the caller didn't ask for.
 
 ## Scoped overlay dispatch
 

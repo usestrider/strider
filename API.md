@@ -441,7 +441,10 @@ interface Page extends ReadonlyPage {
     // ScreenshotOptions, animations, and mask: locators whose elements a box of maskColor (default "#FF00FF") hides
   goto(url: Url.Url | string, options?: GotoOptions | undefined): Effect<PageNavigation.PageNavigation, PageError>
     // waitUntil default "commit"; accept: ["download", "noContent"] returns those as navigations, and by default
-    // a download fails with BecameDownload, a 204 with NoContent; either way the page stays where it was
+    // a download fails with BecameDownload, a 204 with NoContent; either way the page stays where it was;
+    // referer (an absolute URL) and referrerPolicy ("no-referrer", "origin", …, the Referrer-Policy header's
+    // spellings) set the request's Referer and document.referrer, whatever the page left allows; a referer while
+    // the page's extra headers set Referer is InvalidInput; both Unsupported over BiDi and on stock WebKit
   setContent(html: string, options?: { readonly waitUntil?: PageNavigation.LoadState | undefined } | undefined): Effect<void, PageError | TargetGone | Timeout>
     // default "load"; document.open/write/close replaces the DOM, preserving URL, history and document identity
   reload(options?: ReloadOptions | undefined): Effect<PageNavigation.PageNavigation, PageError>   // waitUntil, bypassCache
