@@ -341,8 +341,8 @@ export const launchedCapabilities = (info: Browser.Info, video = false) => {
     ]],
     "emulation.media": ["supported", []],
     "emulation.extraHTTPHeaders": ["supported", []],
-    "emulation.serviceWorkers": ["partial", [
-      "only in a new context's options: stock WebKit can't send requests past a worker already registered"
+    "emulation.serviceWorkers": ["unsupported", [
+      "a popup gets none of its context's init scripts, so it, and an opener borrowing its register, can register"
     ]],
     "emulation.serviceWorkers.existing": ["unsupported", [
       "stock WebKit can't send requests past a worker already registered"

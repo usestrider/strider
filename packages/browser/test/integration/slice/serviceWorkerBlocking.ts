@@ -1,8 +1,9 @@
 /**
  * Blocking service workers (`serviceWorkers: "block"`), through every backend: a document loaded under it can't
- * register one, a frame of another origin included, and its requests and navigations reach the network. Where the
- * backend can send a page's requests past a worker already registered, a declaration made at run time does, until its
- * scope closes; where it can't, the declaration is refused.
+ * register one, a frame of another origin or a popup's method included, and its requests and navigations reach the
+ * network. Where the backend can send a page's requests past a worker already registered, a declaration made at run
+ * time does, until its scope closes; where it can't, the declaration is refused, and where it can't keep every
+ * document of a new context from registering, the context's option is refused too.
  */
 import { assert, describe, layer } from "@effect/vitest"
 import { Browser, type Page } from "@usestrider/browser"
@@ -84,6 +85,11 @@ export const serviceWorkerBlocking = (name: string, backend: Layer.Layer<Browser
         "refuses a blocked context's registrations and sends its requests to the network",
         () =>
           Effect.gen(function*() {
+            if (!(yield* supports("emulation.serviceWorkers"))) {
+              const error = yield* Effect.flip(Browser.newContext({ emulation: { serviceWorkers: "block" } }))
+              if (error._tag !== "UserContextError") return assert.fail(String(error))
+              return assert.strictEqual(error.reason._tag, "Unsupported", String(error))
+            }
             const origin = `http://127.0.0.1:${yield* serve}`
             const page = yield* Browser.newPage({ emulation: { serviceWorkers: "block" } })
             yield* page.goto(`${origin}/`, { waitUntil: "load" })
@@ -97,6 +103,8 @@ export const serviceWorkerBlocking = (name: string, backend: Layer.Layer<Browser
         "refuses a registration from a blocked context's frame of another origin",
         () =>
           Effect.gen(function*() {
+            // Refused where the block can't be complete, which the first case checks
+            if (!(yield* supports("emulation.serviceWorkers"))) return
             const port = yield* serve
             const page = yield* Browser.newPage({ emulation: { serviceWorkers: "block" } })
             yield* page.goto(`http://127.0.0.1:${port}/`, { waitUntil: "load" })
@@ -116,6 +124,8 @@ export const serviceWorkerBlocking = (name: string, backend: Layer.Layer<Browser
         "cannot restore registration from a newly opened popup",
         () =>
           Effect.gen(function*() {
+            // Refused where the block can't be complete, which the first case checks
+            if (!(yield* supports("emulation.serviceWorkers"))) return
             const origin = `http://127.0.0.1:${yield* serve}`
             const page = yield* Browser.newPage({ emulation: { serviceWorkers: "block" } })
             yield* page.goto(`${origin}/`, { waitUntil: "load" })
@@ -152,16 +162,15 @@ export const serviceWorkerBlocking = (name: string, backend: Layer.Layer<Browser
         "sends a page's requests past its worker while declared at run time, or refuses it",
         () =>
           Effect.gen(function*() {
-            const origin = `http://127.0.0.1:${yield* serve}`
             const page = yield* Browser.newPage()
-            yield* page.goto(`${origin}/`, { waitUntil: "load" })
-            assert.strictEqual(yield* register(page), "registered")
             if (!(yield* supports("emulation.serviceWorkers.existing"))) {
               const error = yield* Effect.flip(page.emulate({ serviceWorkers: "block" }))
               if (error._tag !== "DeclarationError") return assert.fail(String(error))
-              assert.strictEqual(error.reason._tag, "Unsupported", String(error))
-              return
+              return assert.strictEqual(error.reason._tag, "Unsupported", String(error))
             }
+            const origin = `http://127.0.0.1:${yield* serve}`
+            yield* page.goto(`${origin}/`, { waitUntil: "load" })
+            assert.strictEqual(yield* register(page), "registered")
             yield* Effect.scoped(Effect.gen(function*() {
               yield* page.emulate({ serviceWorkers: "block" })
               assert.deepStrictEqual(yield* answers(page, origin), { data: "network", doc: "network" })
