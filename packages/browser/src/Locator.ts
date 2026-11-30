@@ -1256,6 +1256,20 @@ export interface PointerOptions extends ActionOptions {
 /**
  * Settings for `dblclick`.
  *
+ * **Example** (Opening a file with a double click after a gradual move)
+ *
+ * ```ts import.meta.vitest
+ * import { Page } from "@usestrider/browser"
+ * import { Effect } from "effect"
+ *
+ * const openFile = Effect.fn("openFile")(function*(page: Page.Page) {
+ *   yield* page.getByRole("gridcell", { name: "report.pdf" }).dblclick({
+ *     button: "left",
+ *     steps: 10
+ *   })
+ * })
+ * ```
+ *
  * @stability unstable
  * @category models
  * @since 0.1.0
@@ -1278,6 +1292,20 @@ export interface DblclickOptions extends PointerOptions {
 
 /**
  * Settings for `click`.
+ *
+ * **Example** (Selecting a line of a code block with a triple click)
+ *
+ * ```ts import.meta.vitest
+ * import { Page } from "@usestrider/browser"
+ * import { Effect } from "effect"
+ *
+ * const selectLine = Effect.fn("selectLine")(function*(page: Page.Page) {
+ *   yield* page.locator("pre code").first.click({
+ *     clickCount: 3,
+ *     position: { x: 8, y: 30 }
+ *   })
+ * })
+ * ```
  *
  * @stability unstable
  * @category models

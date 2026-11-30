@@ -36,8 +36,10 @@ export interface Point {
 }
 
 /**
- * A mouse button. `"back"` and `"forward"` are the side buttons a page sees as `MouseEvent.button` 3 and 4; clicking
- * them fires the page's mouse events and leaves its history alone.
+ * A mouse button. `"back"` and `"forward"` are the side buttons a page sees as `MouseEvent.button` 3 and 4. After
+ * their mouse events, Chromium goes back or forward in the page's history, as with a real mouse, unless a `mouseup`
+ * listener cancels the event; Firefox leaves the history alone. Stock WebKit can't send them
+ * (`input.sideButtons`).
  *
  * @stability unstable
  * @category models
@@ -180,7 +182,8 @@ export interface Mouse {
    * Moves the pointer to a point and clicks there, with no checks first: there is no element to check. With a
    * modifier held or asked for, it fails with `Unsupported` on a backend whose pointer can't carry one
    * (`input.pointerModifiers`), and with the `"back"` or `"forward"` button on one that can't send it
-   * (`input.sideButtons`).
+   * (`input.sideButtons`). After a back or forward click, Chromium goes back or forward in the page's history unless
+   * a `mouseup` listener cancels the event.
    *
    * **Gotchas**
    *
