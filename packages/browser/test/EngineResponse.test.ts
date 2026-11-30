@@ -28,6 +28,19 @@ describe("Engine.decodeResponse", () => {
       })
     }))
 
+  it.effect("rejects malformed steps in a normalized locator", () =>
+    Effect.gen(function*() {
+      const valid = yield* Engine.decodeResponse(JSON.stringify({
+        _tag: "Normalized",
+        steps: [{ _tag: "Css", selector: "button" }, { _tag: "Nth", index: 0 }]
+      }))
+      assert.strictEqual(valid._tag, "Normalized")
+      for (const steps of [[null], [{ _tag: "Css", selector: 42 }], [{ _tag: "UnknownStep" }]]) {
+        const forged = yield* Effect.exit(Engine.decodeResponse(JSON.stringify({ _tag: "Normalized", steps })))
+        assert.isTrue(Exit.isFailure(forged))
+      }
+    }))
+
   it.effect("fails on one it doesn't, and on text that isn't JSON", () =>
     Effect.gen(function*() {
       // A forged `Ready` without the action point's fields
