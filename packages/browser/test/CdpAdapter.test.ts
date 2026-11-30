@@ -3834,8 +3834,11 @@ describe("CDP owned Chromium shutdown", () => {
  * A page whose init scripts the fake keeps as Chromium does: it carries out each command as it arrives, and holds
  * only the reply to the methods the test names, as when a reply comes after the deadline.
  */
-const initScriptPage = Effect.fnUntraced(function*() {
+const initScriptPage = Effect.fnUntraced(function*(options?: { readonly slowRemovalsAfterHold?: number }) {
   const browser = yield* makeBrowser
+  const log: Array<string> = []
+  let phase = "setup"
+  let heldOnce = false
   const ready = yield* Deferred.make<void>()
   const live = new Map<string, string>()
   const holding = new Set<string>()
@@ -3881,12 +3884,27 @@ const initScriptPage = Effect.fnUntraced(function*() {
   yield* Effect.gen(function*() {
     while (true) {
       const command = yield* browser.next
-      const reply = browser.receive({ id: command.id, sessionId: command.sessionId, ...answer(command) })
+      const answered = answer(command)
+      const reply = browser.receive({ id: command.id, sessionId: command.sessionId, ...answered })
+      const isScript = command.method.includes("ScriptToEvaluateOnNewDocument")
+      const what = `${phase}: ${command.method.replace("Page.", "").replace("ScriptToEvaluateOnNewDocument", "")}${
+        command.params?.identifier === undefined ? "" : ` ${command.params.identifier as string}`
+      } -> ${"error" in answered ? "Script not found" : JSON.stringify((answered as any).result)}`
       if (holding.has(command.method)) {
         holding.delete(command.method)
+        heldOnce = true
+        if (isScript) log.push(`${what} (reply held)`)
         yield* Queue.offer(held, reply)
         continue
       }
+      if (
+        options?.slowRemovalsAfterHold !== undefined && heldOnce &&
+        command.method === "Page.removeScriptToEvaluateOnNewDocument"
+      ) {
+        const delay = options.slowRemovalsAfterHold
+        if (isScript) log.push(`${what} (reply after ${delay} ms real)`)
+        yield* Effect.promise(() => new Promise((resolve) => setTimeout(resolve, delay)))
+      } else if (isScript) log.push(what)
       yield* reply
     }
   }).pipe(Effect.forkScoped)
@@ -3914,6 +3932,8 @@ const initScriptPage = Effect.fnUntraced(function*() {
   return {
     page,
     live,
+    log,
+    setPhase: (name: string) => Effect.sync(() => (phase = name)),
     /** The identifiers whose removal was rejected because Chromium no longer had them. */
     rejected,
     /** Holds the reply to the next command of this method; the returned effect waits for it and returns the reply. */
@@ -3964,6 +3984,35 @@ describe("Chromium init-script writes cut short by a deadline", () => {
       assert.deepStrictEqual(h.rejected, ["script-1"], "the unanswered removal was not asked again exactly once")
       yield* h.page.addInitScript({ source: "self.fourth = true" })
       assert.deepStrictEqual(h.rejected, ["script-1"], "a settled removal was sent again")
+    }).pipe(onTestClock))
+
+  // The replacing declaration fails, and its release rewrites the scripts at once: that write re-asks the unanswered
+  // removal too, and its reply, like every removal's after the held one here, takes longer than the 10 ms the
+  // replacing declaration's caller gave its commands.
+  it.effect("re-asks an unanswered removal once when later removal replies also take longer than CommandTimeout", () =>
+    Effect.gen(function*() {
+      const h = yield* initScriptPage({ slowRemovalsAfterHold: 30 })
+      yield* h.page.addInitScript({ source: "self.first = true" })
+      const remove = yield* h.hold("Page.removeScriptToEvaluateOnNewDocument")
+      yield* h.setPhase("replacing")
+      const replacing = yield* Effect.forkScoped(
+        h.page.addInitScript({ source: "self.second = true" }).pipe(
+          Protocol.withCommandTimeout("10 millis"),
+          Effect.exit
+        )
+      )
+      const reply = yield* remove
+      assert(Exit.isFailure(yield* Fiber.join(replacing)))
+      yield* reply
+      yield* TestClock.adjust("0 millis")
+      yield* h.setPhase("next")
+      const next = yield* Effect.exit(h.page.addInitScript({ source: "self.third = true" }))
+      assert(Exit.isSuccess(next), `the next declaration failed: ${Exit.isFailure(next) ? String(next.cause) : ""}`)
+      assert.deepStrictEqual(
+        h.rejected,
+        ["script-1"],
+        `the unanswered removal was not asked again exactly once:\n${h.log.join("\n")}`
+      )
     }).pipe(onTestClock))
 
   it.effect("removes on release the script an add whose reply came after the deadline installed", () =>
