@@ -24,6 +24,7 @@ import * as Handles from "./internal/handles.ts"
 import * as HarImpl from "./internal/har.ts"
 import * as HarLog from "./internal/harLog.ts"
 import * as Operation from "./internal/operation.ts"
+import * as Paths from "./internal/paths.ts"
 import * as ReasonCause from "./internal/reasonCause.ts"
 import * as Recordings from "./internal/recordings.ts"
 import * as Spans from "./internal/spans.ts"
@@ -60,6 +61,14 @@ export interface Options {
    * file extension.
    */
   readonly content: "embed" | "attach" | "omit"
+  /**
+   * With `content: "attach"`, the directory the bodies are written into, beside a plain HAR, rather than one zip.
+   * A relative one is resolved as the export's path is, and it must be the HAR's directory or inside it, so
+   * `Route.fromHar` can read the HAR back. Refused with any other `content`.
+   *
+   * @default none: the HAR and its bodies are one zip
+   */
+  readonly resourcesDir?: string | undefined
   /**
    * Full entries, or only what tools need to show a timeline.
    *
@@ -162,7 +171,11 @@ export interface Recording extends Declaration.Registration {
  * - Timings come from Strider's clock, so they mean the same on every backend: `send` is 0, `wait` runs from the
  *   request to its response, `receive` from the response to the end, and `blocked`, `dns`, `connect`, and `ssl`
  *   are -1.
- * - `exportHar` writes HAR 1.2, or with `content: "attach"` one zip holding `har.har` and the bodies it names.
+ * - `exportHar` writes HAR 1.2. With `content: "attach"`, it writes one zip holding `har.har` and the bodies it
+ *   names, or with `resourcesDir` a plain HAR, and each body a file in that directory, which `_file` names
+ *   relative to the HAR's directory.
+ * - With `content: "attach"`, a WebSocket's frames are a `.jsonl` file, one message a line, which the handshake's
+ *   `response.content._file` names, rather than its `_webSocketMessages`.
  * - A URL's credentials, cookie values, and the `Authorization` and `Proxy-Authorization` headers are `REDACTED`
  *   unless `include` names their class.
  * - A response's body, where it is embedded, is `text` when its MIME type is textual and its bytes are valid UTF-8,
@@ -262,6 +275,15 @@ export const record = (
         ))
       }
     }
+    if (options.resourcesDir !== undefined && options.content !== "attach") {
+      return yield* Effect.fail(fail(
+        new Reason.InvalidInput({
+          input: "resourcesDir",
+          expected: "resourcesDir only with content: \"attach\"",
+          hint: `content is "${options.content}", which writes no body files`
+        })
+      ))
+    }
     if (options.webSocketFrames === true) {
       yield* Filters.requires(runtime, "Har.record", "webSocketFrames").pipe(
         Effect.mapError((error) => fail(error.reason as HarErrorReason))
@@ -298,6 +320,18 @@ export const record = (
       exportHar: (path, exportOptions) =>
         Effect.gen(function*() {
           yield* (options.inFlightAtStop ?? "markIncomplete") === "wait" ? recorder.settle : recorder.flush
+          const resolved = yield* Recordings.resolve(runtime, path)
+          // Bodies in resourcesDir are named relative to the HAR's directory, which must hold them
+          const resources = options.resourcesDir === undefined
+            ? undefined
+            : yield* Recordings.resolve(runtime, options.resourcesDir)
+          const relative = resources === undefined ? undefined : Paths.within(Paths.dirname(resolved), resources)
+          if (resources !== undefined && relative === undefined) {
+            return yield* Effect.fail<Recordings.WriteFailure>({
+              path: resolved,
+              hint: `resourcesDir ${resources} is outside the HAR's directory, where replay reads its files`
+            })
+          }
           const { log, files } = HarImpl.logOf(
             recorder.entries,
             recorder.clock,
@@ -307,7 +341,7 @@ export const record = (
               bodies: options.content === "embed"
                 ? { _tag: "Embed" }
                 : options.content === "attach"
-                ? { _tag: "File", prefix: "" }
+                ? { _tag: "File", prefix: relative === undefined || relative === "" ? "" : `${relative}/` }
                 : { _tag: "Omit" }
             },
             { name: info.product, version: info.version }
@@ -318,7 +352,15 @@ export const record = (
               hint: `The HAR couldn't be encoded: ${error.message}`
             }))
           )
-          const resolved = yield* Recordings.resolve(runtime, path)
+          if (resources !== undefined) {
+            yield* Effect.forEach(
+              files,
+              (file) =>
+                Recordings.write(runtime, `${Paths.dirname(resolved)}/${file.path}` as FilePath.Local, file.content),
+              { discard: true }
+            )
+            return yield* Recordings.write(runtime, resolved, new TextEncoder().encode(text))
+          }
           const bytes = options.content === "attach"
             ? yield* Recordings.zip([{ path: "har.har", content: text }, ...files])
             : new TextEncoder().encode(text)

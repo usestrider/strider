@@ -166,7 +166,7 @@ describe("A WebSocket's frames in a HAR", () => {
     assert.strictEqual(files.length, 1)
     assert.strictEqual(files[0]!.path, "bodies/Q1.0.jsonl")
     const lines = new TextDecoder().decode(files[0]!.content).trimEnd().split("\n").map((line) => JSON.parse(line))
-    assert.deepStrictEqual(lines, embedded._webSocketMessages)
+    assert.deepStrictEqual(lines, [...(embedded._webSocketMessages ?? [])])
   })
 })
 
@@ -345,11 +345,17 @@ describe("Route.fromHar", () => {
       const file = write(
         "plain/plain.har",
         harOf([
-          { ...logo, response: { ...logo.response, content: { size: 3, mimeType: "image/png", _file: "bodies/logo.png" } } },
+          {
+            ...logo,
+            response: { ...logo.response, content: { size: 3, mimeType: "image/png", _file: "bodies/logo.png" } }
+          },
           entry("PUT", "https://shop.example.com/upload", { status: 200, text: "other" }, "{}"),
           {
             ...upload,
-            request: { ...upload.request, postData: { mimeType: "application/octet-stream", text: "", _file: "bodies/upload.bin" } }
+            request: {
+              ...upload.request,
+              postData: { mimeType: "application/octet-stream", text: "", _file: "bodies/upload.bin" }
+            }
           }
         ])
       )
@@ -357,11 +363,13 @@ describe("Route.fromHar", () => {
       const answered = fulfilled(yield* handler(paused("GET", "https://shop.example.com/logo.png")))
       assert.deepStrictEqual(answered.body._tag === "Uint8Array" ? Array.from(answered.body.body) : [], [4, 5, 6])
       // A request's body in a file is matched as one in the entry is
-      const stored = fulfilled(yield* handler({
-        phase: "request",
-        request: request("PUT", "https://shop.example.com/upload"),
-        requestBody: Effect.succeed(Option.some(new Uint8Array([7, 8])))
-      }))
+      const stored = fulfilled(
+        yield* handler({
+          phase: "request",
+          request: request("PUT", "https://shop.example.com/upload"),
+          requestBody: Effect.succeed(Option.some(new Uint8Array([7, 8])))
+        })
+      )
       assert.strictEqual(bodyText(stored), "stored")
     }).pipe(Effect.provide(NodeServices.layer)))
 
@@ -371,7 +379,10 @@ describe("Route.fromHar", () => {
       write("secret.txt", "secret")
       const named = (file: string) => {
         const each = entry("GET", "https://shop.example.com/", { status: 200 })
-        return harOf([{ ...each, response: { ...each.response, content: { size: 1, mimeType: "text/plain", _file: file } } }])
+        return harOf([{
+          ...each,
+          response: { ...each.response, content: { size: 1, mimeType: "text/plain", _file: file } }
+        }])
       }
       for (const escaping of ["../secret.txt", path.join(directory, "secret.txt")]) {
         const error = yield* Effect.flip(Route.fromHar(write("escapes/escapes.har", named(escaping))))
