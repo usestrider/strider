@@ -6,8 +6,13 @@
  * fiber of its registration's scope, with the requirements captured at `handle` and `Deadline.DefaultBudget`
  * as read then. Failing, being interrupted or running out of time leaves the obligation to the policy, and
  * the failure is logged at Effect's `References.UnhandledLogLevel`, unless it was interrupted.
+ *
+ * Each decision is an operation of its own, named for the handler's module, with a span on the page: a recording
+ * of the page has it as a top-level step, not one of the span `handle` was called in, and the operations the
+ * handler runs are its steps. A decision that fails or runs out of time fails its span.
  */
 import * as Cause from "effect/Cause"
+import * as Context from "effect/Context"
 import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
@@ -17,6 +22,7 @@ import * as Option from "effect/Option"
 import * as References from "effect/References"
 import * as Scope from "effect/Scope"
 import * as SubscriptionRef from "effect/SubscriptionRef"
+import * as Tracer from "effect/Tracer"
 import * as Deadline from "../Deadline.ts"
 import * as Declaration from "../Declaration.ts"
 import type * as MonotonicInstant from "../MonotonicInstant.ts"
@@ -25,7 +31,9 @@ import type * as Adapter from "./adapter.ts"
 import * as BrowserClock from "./browserClock.ts"
 import type * as Model from "./model.ts"
 import * as Operation from "./operation.ts"
+import * as Recorders from "./recorders.ts"
 import type * as Runtime from "./runtime.ts"
+import * as Spans from "./spans.ts"
 import * as Watchable from "./watchable.ts"
 
 /** Logs a handler that didn't decide, at Effect's level for unhandled failures, unless it was interrupted. */
@@ -50,11 +58,13 @@ export interface Options<S, P, D, E, R> {
    * @default false
    */
   readonly scopedDecision?: boolean | undefined
+  /** What its span says of an obligation, besides its page: `{ "browser.dialog.kind": "confirm" }`. */
+  readonly attributes: (subject: S) => Readonly<Record<string, unknown>>
   /** What it decides, for the log: `"confirm"`, `"file chooser"`. */
   readonly noun: (subject: S) => string
   /** What a wait on `handled` reports: `"Dialog.handle.handled.waitFor"`. */
   readonly operation: string
-  /** The handler's module, for the log: `"Dialog.handle"`. */
+  /** The handler's module, for the log and its decisions' spans: `"Dialog.handle"`. */
   readonly name: string
   /** What decides when it doesn't: `"the context's policy"`. */
   readonly fallback: string
@@ -73,7 +83,7 @@ export interface Staged {
 /** The bounded work's outcome; reporting stays in the resolving fiber's context. */
 type Outcome =
   | { readonly _tag: "Failed"; readonly phase: "handler" | "decision"; readonly cause: Cause.Cause<unknown> }
-  | { readonly _tag: "Expired" }
+  | { readonly _tag: "Expired"; readonly timeout: Deadline.Timeout }
   | { readonly _tag: "Decided"; readonly decision: Adapter.Decision }
 
 /** Registers a handler for the scope; removing it, or closing its scope, leaves later obligations to the one before. */
@@ -107,12 +117,17 @@ export const register = <S, P, D, E, R>(
   options: Options<S, P, D, E, R>
 ): Effect.Effect<Declaration.HandlerRegistration, never, Scope.Scope | R> =>
   Effect.gen(function*() {
-    const context = yield* Effect.context<R>()
+    // Without the caller's span, frame and subject: a decision is no step of what was running at `handle`
+    const context = Context.omit(
+      Tracer.ParentSpan,
+      References.CurrentStackFrame,
+      Recorders.CurrentSubject
+    )(yield* Effect.context<R>()) as Context.Context<R>
     const registrationScope = yield* Effect.scope
     const budget = yield* Effect.service(Deadline.DefaultBudget)
     const clock = yield* Effect.service(BrowserClock.CurrentClock)
     // The handler's fibers end with its scope, which leaves an undecided obligation to the policy
-    const fibers = yield* FiberSet.make<Outcome>()
+    const fibers = yield* FiberSet.make<Outcome, unknown>()
     const handled = yield* SubscriptionRef.make(0)
     const id = options.page.id
     // In force once this returns: an obligation folded after it is this handler's to decide
@@ -138,49 +153,64 @@ export const register = <S, P, D, E, R>(
           `${described} within ${Duration.format(budget)}, so ${options.fallback} decides`,
           Cause.empty
         )
+        // The outcome the decision's operation ended with, which its span shows as a failure where it didn't decide
+        let ended: Outcome | undefined
+        const decided = Effect.gen(function*() {
+          const chosen = yield* options.handler(options.pending(subject)).pipe(Effect.exit)
+          if (Exit.isFailure(chosen)) return { _tag: "Failed", phase: "handler", cause: chosen.cause } as const
+          if (expired()) return undefined
+          // Internal preparation owns resources through staged application; the user handler keeps its registration scope.
+          const deciding = Effect.gen(function*() {
+            const decision = yield* options.decision(chosen.value, subject).pipe(Effect.exit)
+            if (Exit.isFailure(decision)) {
+              return { _tag: "Failed", phase: "decision", cause: decision.cause } as const
+            }
+            // A read may finish after its deadline even if its service masks interruption.
+            if (expired()) return undefined
+            yield* SubscriptionRef.update(handled, (count) => count + 1)
+            if (decision.value._tag !== "Staged") return { _tag: "Decided", decision: decision.value } as const
+            const applied = yield* decision.value.apply.pipe(Effect.exit)
+            return Exit.isFailure(applied)
+              ? { _tag: "Failed", phase: "decision", cause: applied.cause } as const
+              : { _tag: "Decided", decision: applied.value } as const
+          })
+          return yield* (options.scopedDecision
+            ? Effect.scoped(deciding)
+            : Scope.provide(deciding, registrationScope))
+        })
+        const operation = Effect.gen(function*() {
+          const record = yield* Operation.record
+          const outcome = yield* decided.pipe(BrowserClock.timeoutOn(clock, BrowserClock.millisLeft(clock, at)))
+          ended = Option.isNone(outcome) || outcome.value === undefined
+            ? { _tag: "Expired", timeout: record.timeout(Option.none()) }
+            : outcome.value
+          if (ended._tag === "Failed") return yield* Effect.failCause(ended.cause)
+          if (ended._tag === "Expired") return yield* Effect.fail(ended.timeout)
+          yield* Effect.annotateCurrentSpan("browser.handler.decision", ended.decision._tag)
+          return ended
+        }).pipe(
+          (self) => Operation.under(self, at),
+          Operation.apart(options.name, budget),
+          Spans.operation(options.name, { attributes: { "browser.page.id": id, ...options.attributes(subject) } })
+        )
         const fiber = yield* FiberSet.run(
           fibers,
           Effect.provideContext(
-            Effect.gen(function*() {
-              const chosen = yield* options.handler(options.pending(subject)).pipe(Effect.exit)
-              if (Exit.isFailure(chosen)) return { _tag: "Failed", phase: "handler", cause: chosen.cause } as const
-              if (expired()) return { _tag: "Expired" } as const
-              // Internal preparation owns resources through staged application; the user handler keeps its registration scope.
-              const deciding = Effect.gen(function*() {
-                const decision = yield* options.decision(chosen.value, subject).pipe(Effect.exit)
-                if (Exit.isFailure(decision)) {
-                  return { _tag: "Failed", phase: "decision", cause: decision.cause } as const
-                }
-                // A read may finish after its deadline even if its service masks interruption.
-                if (expired()) return { _tag: "Expired" } as const
-                yield* SubscriptionRef.update(handled, (count) => count + 1)
-                if (decision.value._tag !== "Staged") return { _tag: "Decided", decision: decision.value } as const
-                const applied = yield* decision.value.apply.pipe(Effect.exit)
-                return Exit.isFailure(applied)
-                  ? { _tag: "Failed", phase: "decision", cause: applied.cause } as const
-                  : { _tag: "Decided", decision: applied.value } as const
-              })
-              return yield* (options.scopedDecision
-                ? Effect.scoped(deciding)
-                : Scope.provide(deciding, registrationScope))
-            }).pipe(
-              (self) => Operation.under(self, at),
-              Operation.apart(options.name, budget)
+            Effect.catchCause(
+              operation,
+              (cause): Effect.Effect<Outcome, unknown> =>
+                ended === undefined ? Effect.failCause(cause) : Effect.succeed(ended)
             ),
             context
           )
         )
-        const exit = yield* Fiber.await(fiber).pipe(BrowserClock.timeoutOn(clock, BrowserClock.millisLeft(clock, at)))
-        if (Option.isNone(exit)) {
-          yield* Fiber.interrupt(fiber)
-          yield* timedOut
+        // The operation ends at its deadline, so this waits no longer
+        const exit = yield* Fiber.await(fiber)
+        if (Exit.isFailure(exit)) {
+          yield* report(`${described}: it failed, so ${options.fallback} decides`, exit.cause)
           return Option.none()
         }
-        if (Exit.isFailure(exit.value)) {
-          yield* report(`${described}: it failed, so ${options.fallback} decides`, exit.value.cause)
-          return Option.none()
-        }
-        const outcome = exit.value.value
+        const outcome = exit.value
         if (outcome._tag === "Expired") {
           yield* timedOut
           return Option.none()

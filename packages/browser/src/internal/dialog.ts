@@ -125,6 +125,7 @@ export const handle = <E, R>(
           isDecision(chosen) && "decision" in chosen
             ? Effect.succeed((chosen as DecisionImpl).decision)
             : Effect.die(new Error("Dialog.handle: the handler returned something that isn't a Dialog decision")),
+        attributes: (prompt) => ({ "browser.dialog.kind": prompt.kind }),
         noun: (prompt) => prompt.kind,
         operation: "Dialog.handle.handled.waitFor",
         name: "Dialog.handle",
