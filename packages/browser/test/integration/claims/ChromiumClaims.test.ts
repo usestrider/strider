@@ -24,6 +24,7 @@ import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
+import * as FileSystem from "effect/FileSystem"
 import * as Layer from "effect/Layer"
 import * as Logger from "effect/Logger"
 import * as Option from "effect/Option"
@@ -460,6 +461,41 @@ describe("Chromium claims", () => {
           const contexts = yield* Target.getBrowserContexts().pipe(Protocol.on(browser.observer.browser))
           assert.notInclude(contexts.browserContextIds, saved.target.browserContextId)
         }), 60_000)
+
+      it.effect(
+        "keeps caller-owned downloads after reclaiming a context that used temporary downloads",
+        () =>
+          Effect.gen(function*() {
+            const browser = yield* launch
+            const { origin } = yield* serve
+            const fs = yield* FileSystem.FileSystem
+            const directory = yield* fs.makeTempDirectoryScoped()
+            yield* Effect.scoped(Effect.gen(function*() {
+              const original = yield* api.UserContext.create({ reclaimable: true })
+              const claim = yield* api.UserContext.claim(original)
+              const { file, written } = yield* Effect.scoped(Effect.gen(function*() {
+                const { context } = yield* api.UserContext.reclaim(claim, { downloads: { directory } })
+                const page = yield* context.newPage
+                yield* page.goto(`${origin}/defaults`, { waitUntil: "load" })
+                const pending = yield* Download.next(page)
+                yield* page.getByText("Export").click()
+                const file = yield* pending
+                return { file, written: yield* file.path }
+              }))
+              assert.isTrue(yield* fs.exists(written))
+              const afterClose = yield* Effect.exit(file.path)
+              yield* file.delete
+              assert.deepStrictEqual(
+                {
+                  path: Exit.isSuccess(afterClose) ? afterClose.value : undefined,
+                  fileExists: yield* fs.exists(written)
+                },
+                { path: written, fileExists: false }
+              )
+            })).pipe(Effect.provide(browser.connect))
+          }),
+        60_000
+      )
 
       it.effect(
         "reclaims a killed client's context, reapplies settings, and owns context cleanup",
