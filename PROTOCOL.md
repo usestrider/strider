@@ -426,7 +426,9 @@ Adapter responsibilities:
   - Init scripts form one bundle per world, environment phase first, broader scopes first, each script in its own `try`. A target's bundles change one application at a time, which reads the registry and holds the target until the browser has them, so declarations that overlap on a page apply in turn: on CDP, each bundle's earlier script is removed once and the identifier of its replacement recorded before the next application reads it; on WebKit, an older bootstrap script never lands after a newer one; BiDi's preload scripts are replaced one change at a time per connection.
   - Intercepts are the union of patterns per phase; `Fetch` is never disabled while a request is paused.
 - **Script WebSocket routing** adds private transport metadata to an environment init script only in the
-  requesting context. CDP installs Runtime bindings and realm-event subscriptions only on covered targets.
+  requesting context or page. BiDi adds a preload per scope, a page's first; where a page and its context both
+  route, the page's preload leaves the routing holder under a random non-enumerable global that the context's
+  preload takes and deletes, before any document script, so a document keeps one holder. CDP installs Runtime bindings and realm-event subscriptions only on covered targets.
   Contexts share ordinary gate methods by prototype; opting in replaces only that context’s gate methods.
   Native targets reuse a cached dispatch context with a shared ordinary table; an opted-in target's table skips
   an execution context it already knows, and holds back the bridge's capture messages. Dedicated-worker bindings are armed before its existing before-script
