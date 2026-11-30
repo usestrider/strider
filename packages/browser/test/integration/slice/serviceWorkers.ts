@@ -100,7 +100,7 @@ export const serviceWorkers = (name: string, backend: Layer.Layer<Browser.Browse
       it.effect("fulfills a service worker's fetch by its context's route", () =>
         Effect.gen(function*() {
           const { context, origin, page } = yield* open()
-          yield* page.goto(`${origin}/`)
+          yield* page.goto(`${origin}/`, { waitUntil: "load" })
           yield* register(page)
           yield* context.route(`${origin}/data`, () => Route.fulfill(HttpServerResponse.text("routed")))
           assert.strictEqual(
@@ -112,7 +112,7 @@ export const serviceWorkers = (name: string, backend: Layer.Layer<Browser.Browse
       it.effect("fails a service worker's fetch while its context is offline", () =>
         Effect.gen(function*() {
           const { context, origin, page } = yield* open()
-          yield* page.goto(`${origin}/`)
+          yield* page.goto(`${origin}/`, { waitUntil: "load" })
           yield* register(page)
           if (!(yield* supports("emulation.network.offline"))) {
             const error = yield* Effect.flip(context.emulate({ network: "offline" }))
@@ -134,7 +134,7 @@ export const serviceWorkers = (name: string, backend: Layer.Layer<Browser.Browse
                 ...(userAgent ? { userAgent: "Strider-ServiceWorker/1" } : {})
               }
             })
-            yield* page.goto(`${origin}/`)
+            yield* page.goto(`${origin}/`, { waitUntil: "load" })
             yield* register(page)
             const reply = yield* fromServiceWorker(page, "/headers")
             const headers = JSON.parse(reply.replace(/^ok:/, "")) as Record<string, string>
@@ -150,7 +150,7 @@ export const serviceWorkers = (name: string, backend: Layer.Layer<Browser.Browse
         () =>
           Effect.gen(function*() {
             const { context, origin, page } = yield* open()
-            yield* page.goto(`${origin}/`)
+            yield* page.goto(`${origin}/`, { waitUntil: "load" })
             if (!(yield* reachesWorkers)) return yield* register(page)
             // Chromium's support is partial for the script load alone, which it fetches before the worker starts
             const scriptReported = yield* fullySupports("network.serviceWorkers")
@@ -166,7 +166,7 @@ export const serviceWorkers = (name: string, backend: Layer.Layer<Browser.Browse
       it.effect("reads a service worker's POST body through a body decoder", () =>
         Effect.gen(function*() {
           const { context, origin, page } = yield* open()
-          yield* page.goto(`${origin}/`)
+          yield* page.goto(`${origin}/`, { waitUntil: "load" })
           yield* register(page)
           // Unreported, the POST has no body to read
           if (!(yield* reachesWorkers)) {
@@ -185,7 +185,7 @@ export const serviceWorkers = (name: string, backend: Layer.Layer<Browser.Browse
         Effect.gen(function*() {
           if (!(yield* reachesWorkers)) return
           const { context, origin, page } = yield* open()
-          yield* page.goto(`${origin}/`)
+          yield* page.goto(`${origin}/`, { waitUntil: "load" })
           yield* register(page)
           const logged = yield* ConsoleMessage.nextCall(context, { text: /worker arguments/ })
           yield* fromServiceWorker(page, "/console")
@@ -198,7 +198,7 @@ export const serviceWorkers = (name: string, backend: Layer.Layer<Browser.Browse
         Effect.gen(function*() {
           const { context, origin, page } = yield* open()
           yield* context.route(`${origin}/data`, () => Route.fulfill(HttpServerResponse.text("routed")))
-          yield* page.goto(`${origin}/`)
+          yield* page.goto(`${origin}/`, { waitUntil: "load" })
           const reply = yield* page.evaluateInMainWorld(() =>
             new Promise<string>((resolve) => {
               const worker = new SharedWorker("/shared.js")
