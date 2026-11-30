@@ -82,6 +82,24 @@ const dismiss = Effect.fn("dismiss")(function*(popup: Page.Page) {
 })
 ```
 
+A page you close can say why. `page.close({ reason })` puts the text on the page's `PageClosed`, whose message quotes
+it, so whatever the close interrupts fails saying why:
+
+```ts
+import { Expect, Page } from "@usestrider/browser"
+import { Effect, Fiber } from "effect"
+
+const cancelOrder = Effect.fn("cancelOrder")(function*(page: Page.Page) {
+  const confirmed = yield* page.getByText("Order confirmed").pipe(
+    Expect.toBeVisible,
+    Effect.forkChild
+  )
+  yield* page.close({ reason: "The order was canceled" })
+  // TargetGone: Page gone: The page closed (by command: "The order was canceled"; Open a new page)
+  return yield* Effect.exit(Fiber.join(confirmed))
+})
+```
+
 ## Strictness
 
 An action or read needs exactly one element, so a run can't pass having clicked whichever of two matches the page

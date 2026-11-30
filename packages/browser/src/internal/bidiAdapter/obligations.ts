@@ -239,7 +239,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         // A refused beforeunload prompt keeps the page open, so a later end isn't the close's
         if (obligation.beforeUnload && !params.accepted) {
           const navigable = navigableOf(state, params.context)
-          if (navigable !== undefined) navigable.page.closeRequested = false
+          if (navigable !== undefined) navigable.page.closeRequested = undefined
           // The blank tab the close added to keep its window goes again, leaving the page alone there
           const blank = Windows.refused(state, params.context)
           if (blank !== undefined) state.buffer.later(Windows.close(state, blank))

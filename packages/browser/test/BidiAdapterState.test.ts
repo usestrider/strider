@@ -5379,7 +5379,7 @@ describe("BiDi frame removal without contextDestroyed", () => {
         yield* destroyRealms()
         yield* settle
         assert.strictEqual(commands.length, phase === "parent reply" ? 1 : 2)
-        page.closeRequested = true
+        page.closeRequested = new Target.PageClosed({ by: "command" })
         yield* Deferred.succeed(reply, phase === "parent reply" ? evaluated : tree([]))
         yield* settle
         assert.isFalse(frame.removed, "the page's teardown must supply the frame's close reason")

@@ -1055,6 +1055,15 @@ export interface Claims {
   readonly findContext: (context: string) => Effect.Effect<UserContext.Id | undefined, AdapterError>
 }
 
+/**
+ * How a page is closed: whether its `beforeunload` handlers run first, and the reason `Page.close` was given, which
+ * the page's `PageClosed` carries when the close ends it. Closes Strider makes itself give none.
+ */
+export interface ClosePage {
+  readonly runBeforeUnload: boolean
+  readonly reason?: string | undefined
+}
+
 /** What a grant or a denial sets a permission to. */
 export type PermissionSetting = "granted" | "denied"
 
@@ -1109,10 +1118,7 @@ export interface AdapterConnection {
    * Closes a page, returning once the browser has answered, or once the command is sent where the reply waits on a
    * beforeunload prompt; its end is the page's fact, which L1 waits for.
    */
-  readonly closePage: (
-    page: Target.NavigableId,
-    options: { readonly runBeforeUnload: boolean }
-  ) => Effect.Effect<void, AdapterError>
+  readonly closePage: (page: Target.NavigableId, options: ClosePage) => Effect.Effect<void, AdapterError>
   /** Reads the viewport declaration in force, without measuring the browser window. */
   readonly viewportSize: (page: Target.NavigableId) => Effect.Effect<Option.Option<Page.ViewportSize>, AdapterError>
   readonly activatePage: (page: Target.NavigableId) => Effect.Effect<void, AdapterError>

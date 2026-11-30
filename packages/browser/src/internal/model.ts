@@ -573,7 +573,7 @@ export interface Model {
    */
   readonly closeApart: (
     page: Target.NavigableId,
-    options: { readonly runBeforeUnload: boolean }
+    options: Adapter.ClosePage
   ) => Effect.Effect<Fiber.Fiber<void, Adapter.AdapterError>>
   /**
    * Removes a context its creator's scope released, and waits for its end, after its pages', under the default

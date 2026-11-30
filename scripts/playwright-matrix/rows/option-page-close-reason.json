@@ -1,7 +1,13 @@
 {
-  "status": "missing",
-  "api": [],
-  "notes": "No corresponding public option for this contract.",
+  "status": "has",
+  "api": [
+    {
+      "module": "Page",
+      "symbol": "Page.close",
+      "url": "/docs/api/browser/Page#Page.close"
+    }
+  ],
+  "notes": "close({ reason }) puts the text on the page's PageClosed, whose message every operation the close interrupts quotes.",
   "capabilities": [],
   "id": "option-page-close-reason",
   "upstream": [

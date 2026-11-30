@@ -270,7 +270,7 @@ type Readiness = { _tag: "Ready" } | { _tag: "NotReady"; predicate: Predicate; r
 type CloseReason =
   | BrowserClosed | BrowserCrashed | ConnectionLost | ModelUnavailable
   | UserContextRemoved | AccessReleased
-  | PageClosed /* by: command | script | userContextRemoved */ | PageCrashed
+  | PageClosed /* by: command | script | userContextRemoved; reason?: the text page.close was given */ | PageCrashed
   | ObligationEnded | DownloadEnded | HopEnded            // a dialog, file chooser or paused request; a download; a request hop
   | Vanished                                              // gone for a reason nothing reported
   | FrameDetached | DocumentReplaced | DocumentEvicted | DocumentDestroyed | DocumentUnloaded
