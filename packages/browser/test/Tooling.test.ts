@@ -308,6 +308,79 @@ describe("Recordings", () => {
       assert.strictEqual(entry._resourceType, "fetch")
     }).pipe(Effect.provide(NodeServices.layer)))
 
+  it.effect("writes an attached HAR's bodies into resourcesDir, named relative to the HAR", () =>
+    Effect.gen(function*() {
+      const root = directory()
+      const out = path.join(root, "cart.har")
+      const resources = path.join(root, "bodies", "cart")
+      yield* Effect.scoped(Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        const har = yield* Har.record(page, { content: "attach", resourcesDir: resources })
+        yield* TestClock.adjust("20 millis")
+        yield* har.entries.waitFor((count) => count === 1)
+        yield* har.exportHar(out)
+        // A resourcesDir outside the HAR's directory couldn't be replayed, so it is refused
+        const outside = yield* Effect.flip(har.exportHar(path.join(root, "nested", "cart.har")))
+        assert.strictEqual(outside.reason._tag, "WriteFailed")
+        assert.include(outside.message, resources)
+      })).pipe(Effect.provide(Browser.layerTest("--resp(cart)--")))
+      // The HAR is plain JSON, not a zip
+      const { log } = JSON.parse(fs.readFileSync(out, "utf8"))
+      const file: string = log.entries[0].response.content._file
+      assert.match(file, /^bodies\/cart\/[^/]+$/)
+      assert.isTrue(fs.existsSync(path.join(root, file)))
+    }).pipe(Effect.provide(NodeServices.layer)))
+
+  it.effect("refuses resourcesDir that is a symlink outside the HAR directory", () =>
+    Effect.gen(function*() {
+      const root = directory()
+      const outside = directory()
+      const resources = path.join(root, "bodies")
+      fs.symlinkSync(outside, resources, "dir")
+      yield* Effect.scoped(Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        const har = yield* Har.record(page, { content: "attach", resourcesDir: resources })
+        yield* TestClock.adjust("20 millis")
+        yield* har.entries.waitFor((count) => count === 1)
+        const error = yield* Effect.flip(har.exportHar(path.join(root, "cart.har")))
+        assert.strictEqual(error.reason._tag, "WriteFailed")
+        assert.deepStrictEqual(fs.readdirSync(outside), [])
+      })).pipe(Effect.provide(Browser.layerTest("--resp(cart)--")))
+    }).pipe(Effect.provide(NodeServices.layer)))
+
+  it.effect("refuses an attached body symlink whose outside target does not exist yet", () =>
+    Effect.gen(function*() {
+      const root = directory()
+      const out = path.join(root, "cart.har")
+      const outside = path.join(directory(), "new-body.txt")
+      yield* Effect.scoped(Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        const har = yield* Har.record(page, { content: "attach", resourcesDir: path.join(root, "bodies") })
+        yield* TestClock.adjust("20 millis")
+        yield* har.entries.waitFor((count) => count === 1)
+        yield* har.exportHar(out)
+        const { log } = JSON.parse(fs.readFileSync(out, "utf8"))
+        const body = path.join(root, log.entries[0].response.content._file)
+        fs.unlinkSync(body)
+        fs.symlinkSync(outside, body)
+        const result = yield* har.exportHar(out).pipe(Effect.exit)
+        assert.isFalse(fs.existsSync(outside), "export must not create the dangling link's outside target")
+        assert.strictEqual(result._tag, "Failure")
+      })).pipe(Effect.provide(Browser.layerTest("--resp(cart)--")))
+    }).pipe(Effect.provide(NodeServices.layer)))
+
+  it.effect("refuses resourcesDir unless bodies are attached", () =>
+    Effect.gen(function*() {
+      for (const content of ["embed", "omit"] as const) {
+        const error = yield* Effect.scoped(Effect.gen(function*() {
+          const page = yield* Browser.newPage()
+          return yield* Effect.flip(Har.record(page, { content, resourcesDir: directory() }))
+        })).pipe(Effect.provide(Browser.layerTest("")))
+        assert.strictEqual(error._tag, "HarError")
+        assert.strictEqual(error._tag === "HarError" ? error.reason._tag : "", "InvalidInput")
+      }
+    }).pipe(Effect.provide(NodeServices.layer)))
+
   it.effect("exports expectation evidence in the viewer's error message", () =>
     Effect.gen(function*() {
       const out = path.join(directory(), "expectation.zip")

@@ -28,6 +28,7 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
     entries: [
       entry("network.sizes", "unsupported", ["size collection requires a newly created context"]),
       entry("network.sizes.request", "unsupported"),
+      entry("browser.close", "unsupported", ["stock WebKit has no command that ends the browser"]),
       entry("network.sizes.responseHeaders", "unsupported"),
       entry("network.sizes.responseBody", "unsupported"),
       entry("network.sizes.encoded", "unsupported"),
@@ -35,6 +36,7 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
       entry("network.timing.redirect", "unsupported", ["redirect responses omit native timing origins"]),
       entry("network.timing", "unsupported", ["timing collection requires a newly created context"]),
       entry("input.topLevelDesignMode", "unsupported", [noInput]),
+      entry("input.frameBoundaries", "unsupported", [noInput]),
       entry("webSocketRouting", "partial", [
         "explicit script consent and bestEffort timing; admission ceilings; main-world WebSocket only"
       ]),
@@ -67,6 +69,8 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
       entry("initScripts.workers", "supported", ["dedicated workers started after the script was declared"]),
       entry("input.native", "unsupported", [noInput]),
       entry("input.keyboardLayout", "unsupported", [noInput]),
+      entry("input.mediaKeys", "unsupported", [noInput]),
+      entry("input.modifierSides", "unsupported", [noInput]),
       entry("input.insertText", "unsupported", [noInput]),
       entry("input.pointerModifiers", "unsupported", [noInput]),
       entry("input.fractionalPointer", "unsupported", [noInput]),
@@ -90,9 +94,14 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
       entry("interception.redirects", "partial", ["only a redirect's first hop pauses"]),
       entry("bodies", "supported"),
       entry("console", "supported", [
-        "a message with only primitive arguments is attributed to the main frame"
+        "a message names no frame (`console.frame`); one with only primitive arguments is attributed to the main " +
+        "frame's realm"
       ]),
       entry("console.arguments", "supported"),
+      entry("console.scriptIds", "supported"),
+      entry("console.frame", "unsupported", [
+        "a message's frame is always none, since WebKit names no frame or execution context for a console message"
+      ]),
       entry("console.source", "partial", [
         "the browser's \"Fetch API cannot load … due to access control checks\" arrives as an uncaught exception, " +
         "with no source: WebKit sends it on its `javascript` channel at level `error`, which Strider reads as an " +
@@ -115,6 +124,9 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
       entry("navigation.referrer", "unsupported", [
         "stock WebKit navigates by script, with the document's own referrer"
       ]),
+      entry("navigation.referrerPolicy", "unsupported", [
+        "stock WebKit navigates by script, under the document's own policy"
+      ]),
       entry("navigation.traverse", "unsupported", [
         "stock WebKit's inspector reports going back or forward under the old document's URL"
       ]),
@@ -136,6 +148,8 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
       entry("pdf", "unsupported", [noPdf]),
       entry("pdf.headerFooter", "unsupported", [noPdf]),
       entry("pdf.preferCssPageSize", "unsupported", [noPdf]),
+      entry("pdf.tagged", "unsupported", [noPdf]),
+      entry("pdf.outline", "unsupported", [noPdf]),
       entry("evaluation.userActivation", "supported"),
       entry("webSocketFrames", "supported"),
       entry("networkConnections", "partial", ["no EventSource connections: WebKit reports only their request"]),
@@ -166,6 +180,7 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
       entry("workers.service", "unsupported", ["WebKit doesn't report service workers"]),
       entry("workers.evaluate", "supported"),
       entry("exceptions.kind", "supported"),
+      entry("exceptions.location", "supported"),
       entry("cookies", "partial", [
         "a context's list is the cookies its pages' documents and resources are sent"
       ]),
@@ -283,12 +298,17 @@ export const launchedCapabilities = (info: Browser.Info, video = false) => {
       "a page a page opens is found when the browser lists it, and isn't paused"
     ]],
     "input.topLevelDesignMode": ["supported", []],
+    "input.frameBoundaries": ["supported", []],
     "input.native": ["supported", ["Automation's simulated input, which the page trusts"]],
     "input.insertText": ["supported", [
       "Automation inserts text only by key, so Strider inserts it with the page's editing command, which fires a trusted beforeinput and input and no key events"
     ]],
     "input.keyboardLayout": ["unsupported", [
       "Automation types characters and named keys, not a layout's physical keys"
+    ]],
+    "input.mediaKeys": ["unsupported", ["Automation has no keys for the audio and media keys"]],
+    "input.modifierSides": ["unsupported", [
+      "WebKit sends the page no event for a modifier's second side while its first is held"
     ]],
     "input.pointerModifiers": ["supported", []],
     "input.fractionalPointer": ["partial", [
@@ -301,6 +321,10 @@ export const launchedCapabilities = (info: Browser.Info, video = false) => {
       "every dialog is Unknown: stock WebKit's Automation says one is open, not which kind"
     ]],
     "close.runBeforeUnload": ["unsupported", ["stock WebKit's Automation closes a page without asking it"]],
+    "navigation.referrer": ["unsupported", ["stock WebKit's Automation navigates with no referrer of the caller's"]],
+    "navigation.referrerPolicy": ["unsupported", [
+      "stock WebKit's Automation navigates with no policy of the caller's"
+    ]],
     fileChooser: ["unsupported", [
       "a chooser a click opens is cancelled by the browser, unreported; a file input's files are set (setInputFiles)"
     ]],

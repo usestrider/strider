@@ -74,7 +74,11 @@ export const headlessPointerPrefs: Prefs = {
 
 /** The preferences a launch writes: the profile's, and when headless, its pointer's, unless the profile sets them. */
 export const prefsFor = (options: Settings): Prefs => {
-  const profile = { ...(options.profilePrefs ?? profilePrefs[options.profile ?? "automation"]), ...loopbackProxyPrefs }
+  const profile = {
+    ...(options.profilePrefs ?? profilePrefs[options.profile ?? "automation"]),
+    ...loopbackProxyPrefs,
+    ...testUtilsPrefs
+  }
   return options.headless ?? true ? { ...headlessPointerPrefs, ...profile } : profile
 }
 
@@ -83,6 +87,12 @@ export const prefsFor = (options: Settings): Prefs => {
  * other proxied context lists loopback in its bypass, so loopback stays direct there (`bidiAdapter/contexts.ts`).
  */
 export const loopbackProxyPrefs: Prefs = { "network.proxy.allow_hijacking_localhost": true }
+
+/**
+ * Gives each window the `TestUtils` global, whose `gc()` is how `Page.collectGarbage` collects garbage: WebDriver
+ * BiDi has no command for it. A page's own scripts can see the global too.
+ */
+export const testUtilsPrefs: Prefs = { "dom.testing.testutils.enabled": true }
 
 /** A `user.js` that sets preferences. */
 export const userJs = (prefs: Prefs): string =>

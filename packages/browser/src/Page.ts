@@ -24,6 +24,7 @@ import type * as Pipeable from "effect/Pipeable"
 import * as Predicate from "effect/Predicate"
 import * as Schema from "effect/Schema"
 import type * as Scope from "effect/Scope"
+import type * as Stream from "effect/Stream"
 import type * as AriaRole from "./AriaRole.ts"
 import type * as Binding from "./Binding.ts"
 import type * as BrowserWorker from "./BrowserWorker.ts"
@@ -192,7 +193,26 @@ export const FrameTree: Schema.Codec<FrameTree, FrameTreeEncoded> = Schema.Struc
  *
  * **Details**
  *
- * `quality` exists only for JPEG: `{ format: "jpeg", quality: 80 }`.
+ * `quality` exists only for JPEG and WebP, as an integer from 0 through 100: `{ format: "webp", quality: 80 }`. Any
+ * other quality, or a format other than `"png"`, `"jpeg"`, or `"webp"`, fails the capture with `InvalidInput`.
+ * Stock WebKit captures PNG only, and refuses JPEG and WebP as `Unsupported`. Settings that change the page during
+ * the capture need control access: `ControlScreenshotOptions`.
+ *
+ * **Example** (Capturing the full page as WebP)
+ *
+ * ```ts import.meta.vitest
+ * import { Page } from "@usestrider/browser"
+ * import { Effect } from "effect"
+ *
+ * const captureWebp = Effect.fn("captureWebp")(function*(page: Page.ReadonlyPage) {
+ *   const options: Page.ScreenshotOptions = {
+ *     area: "fullPage",
+ *     format: "webp",
+ *     quality: 80
+ *   }
+ *   return yield* page.screenshot(options)
+ * })
+ * ```
  *
  * @stability unstable
  * @category models
@@ -235,7 +255,126 @@ export type ScreenshotOptions = ScreenshotFormat & {
 }
 
 /**
- * A screenshot's image format: PNG, or JPEG with a quality from 0 to 100.
+ * Settings for `screenshot` on a page you control: `ScreenshotOptions`, and the settings that change the page while
+ * it is captured: stopping its animations and hiding elements behind a box.
+ *
+ * **Details**
+ *
+ * `animations: "disabled"` gives a capture that doesn't depend on when it was taken.
+ *
+ * Each locator in `mask` hides every element it matches, in its own frame, behind a box of `maskColor` over the
+ * element's border box, in every area a capture takes: the viewport, the full page or an element. A locator that
+ * matches nothing hides nothing and isn't an error. A `maskColor` that isn't a CSS color fails the capture with
+ * `InvalidInput` before any box is drawn.
+ *
+ * **Gotchas**
+ *
+ * The boxes are drawn into the page for the capture, so a headed browser shows them for that long, and the page's
+ * scripts can see the change. They are removed once it ends, however it ends, from each frame that answers within
+ * 5 seconds: a frame that doesn't keeps its boxes, and the capture still returns its image or its error. They
+ * don't cover what the browser draws above the page, such as an open `<dialog>` or popover.
+ *
+ * **Example** (Hiding every avatar in black)
+ *
+ * ```ts import.meta.vitest
+ * import { Page } from "@usestrider/browser"
+ * import { Effect } from "effect"
+ *
+ * const captureFeed = Effect.fn("captureFeed")(function*(page: Page.Page) {
+ *   const options: Page.ControlScreenshotOptions = {
+ *     area: "fullPage",
+ *     mask: [page.getByRole("img", { name: "Avatar" })],
+ *     maskColor: "black"
+ *   }
+ *   return yield* page.screenshot(options)
+ * })
+ * ```
+ *
+ * **Example** (Capturing the viewport with its animations stopped)
+ *
+ * ```ts import.meta.vitest
+ * import { Page } from "@usestrider/browser"
+ * import { Effect } from "effect"
+ *
+ * const captureStill = Effect.fn("captureStill")(function*(page: Page.Page) {
+ *   const options: Page.ControlScreenshotOptions = { animations: "disabled" }
+ *   return yield* page.screenshot(options)
+ * })
+ * ```
+ *
+ * @stability unstable
+ * @category models
+ * @since 0.1.0
+ */
+export type ControlScreenshotOptions = ScreenshotOptions & {
+  /**
+   * What happens to the page's CSS animations, CSS transitions and Web Animations during the capture, in every
+   * frame and open shadow root. `"allow"` leaves them running. `"disabled"` finishes the ones that end, firing
+   * their `transitionend` and `animationend` events and waiting one animation frame for the handlers, and cancels
+   * the infinite ones, which are captured as they are before they start and play again from the start after the
+   * capture. Animations that start during the capture, or that a handler plays again, are stopped the same way,
+   * an animation frame at a time until a frame finds nothing playing and no new shadow root, within the capture's
+   * deadline. One at a playback rate of 0 is left as it is.
+   *
+   * **Gotchas**
+   *
+   * The capture waits, within its deadline, until the browser has reported a document for each of the page's
+   * frames that has animations to stop, or whose document is from another origin, so it stops the animations of a
+   * frame an end event's handler adds. A frame still loading has none, and doesn't hold the capture.
+   *
+   * Playing the animations again after the capture is best effort: it can add up to 5 seconds to the screenshot, as
+   * every frame's resumption runs at once, and a frame that doesn't answer is left with its animations stopped.
+   *
+   * **Example** (Capturing a card with its animations stopped)
+   *
+   * ```ts import.meta.vitest
+   * import { Page } from "@usestrider/browser"
+   * import { Effect } from "effect"
+   *
+   * const card = Effect.fn("card")(function*(page: Page.Page) {
+   *   return yield* page.screenshot({
+   *     area: { element: page.locator(".card") },
+   *     animations: "disabled"
+   *   })
+   * })
+   * ```
+   *
+   * @default "allow"
+   */
+  readonly animations?: "allow" | "disabled" | undefined
+  /**
+   * Elements to hide behind a box in the image.
+   *
+   * @default []
+   */
+  readonly mask?: ReadonlyArray<Locator.ReadonlyLocator> | undefined
+  /**
+   * The masks' color: any CSS color. Anything else fails the capture with `InvalidInput`.
+   *
+   * @default "#FF00FF"
+   */
+  readonly maskColor?: string | undefined
+}
+
+/**
+ * A screenshot's image format: PNG, or JPEG or WebP with a quality, an integer from 0 through 100.
+ *
+ * **Details**
+ *
+ * PNG is lossless and takes no quality. JPEG and WebP are lossy and need one: a higher quality keeps more detail in a
+ * larger image. Stock WebKit captures PNG only, and refuses JPEG and WebP as `Unsupported`.
+ *
+ * **Example** (Capturing the viewport as WebP)
+ *
+ * ```ts import.meta.vitest
+ * import { Page } from "@usestrider/browser"
+ * import { Effect } from "effect"
+ *
+ * const captureWebp = Effect.fn("captureWebp")(function*(page: Page.ReadonlyPage) {
+ *   const format: Page.ScreenshotFormat = { format: "webp", quality: 75 }
+ *   return yield* page.screenshot(format)
+ * })
+ * ```
  *
  * @stability unstable
  * @category models
@@ -252,9 +391,22 @@ export type ScreenshotFormat =
     readonly quality?: undefined
   }
   | {
+    /**
+     * JPEG, lossy, with a quality.
+     */
     readonly format: "jpeg"
     /**
-     * The JPEG quality, from 0 to 100.
+     * The JPEG quality, an integer from 0 through 100.
+     */
+    readonly quality: number
+  }
+  | {
+    /**
+     * WebP, lossy, with a quality.
+     */
+    readonly format: "webp"
+    /**
+     * The WebP quality, an integer from 0 through 100.
      */
     readonly quality: number
   }
@@ -346,10 +498,55 @@ export interface PdfOptions {
    * @default none
    */
   readonly footer?: string | undefined
+  /**
+   * Print a tagged PDF, whose structure (headings, paragraphs, lists, tables, and images' text alternatives) screen
+   * readers and other assistive technology can read. `Unsupported` over WebDriver BiDi (`pdf.tagged`).
+   *
+   * @default false
+   */
+  readonly tagged?: boolean | undefined
+  /**
+   * Print an outline of the document's headings, which a PDF reader shows as bookmarks. The outline is built from
+   * the PDF's tags, so it needs `tagged: true`; without it, `outline: true` fails with `InvalidInput`. `Unsupported`
+   * over WebDriver BiDi (`pdf.outline`).
+   *
+   * @default false
+   */
+  readonly outline?: boolean | undefined
+  /**
+   * Wait, under the deadline in force, until the page's fonts have finished loading (`document.fonts.ready`) before
+   * printing. Loading has finished once each font has loaded or failed, so text whose font failed still prints in a
+   * fallback font. A page without `document.fonts`, or whose `document.fonts` throws, prints without the wait. `false`
+   * skips this wait; the browser's print may still wait on its own, and Firefox's waits for a font still loading.
+   *
+   * @default true
+   */
+  readonly waitForFonts?: boolean | undefined
 }
 
 /**
  * Settings for `goto`.
+ *
+ * **Gotchas**
+ *
+ * While the page's extra headers (`extraHTTPHeaders`, the page's or its context's) set `Referer`, they own it:
+ * `goto` with `referer` or `referrerPolicy` fails with `InvalidInput` before anything is sent, and a `goto`
+ * without either sends the extra header.
+ *
+ * **Example** (Arriving from a search page)
+ *
+ * ```ts import.meta.vitest
+ * import { Page } from "@usestrider/browser"
+ * import { Effect } from "effect"
+ *
+ * const fromSearch = Effect.fn("fromSearch")(function*(page: Page.Page) {
+ *   yield* page.goto("https://shop.example.com/item/42", {
+ *     referer: "https://search.example.com/?q=lamp",
+ *     waitUntil: "load"
+ *   })
+ *   return yield* page.evaluateInMainWorld(() => document.referrer)
+ * })
+ * ```
  *
  * @stability unstable
  * @category models
@@ -370,7 +567,62 @@ export interface GotoOptions {
    * @default none
    */
   readonly accept?: ReadonlyArray<"download" | "noContent"> | undefined
+  /**
+   * The absolute URL the navigation's request names as its `Referer`, which the new document reads as
+   * `document.referrer`; a URL that isn't absolute fails with `InvalidInput`. It applies whatever the policy of
+   * the page being left, and fails with `InvalidInput` while the page's extra headers set `Referer`.
+   * `Unsupported` over WebDriver BiDi and on stock WebKit (`navigation.referrer`).
+   *
+   * @default none
+   */
+  readonly referer?: Url.Url | string | undefined
+  /**
+   * The referrer policy applied to `referer`, in the `Referrer-Policy` header's spellings: `"no-referrer"` sends
+   * none, and `"origin"` sends its origin only. Fails with `InvalidInput` while the page's extra headers set
+   * `Referer`. `Unsupported` over WebDriver BiDi and on stock WebKit (`navigation.referrerPolicy`).
+   *
+   * @default none
+   */
+  readonly referrerPolicy?: ReferrerPolicy | undefined
 }
+
+/**
+ * A referrer policy, as the `Referrer-Policy` header spells it: how much of a referrer a request sends.
+ *
+ * **When to use**
+ *
+ * Use with `goto`'s `referer`, to send it as a page under that policy would.
+ *
+ * **Example** (Sending only the referer's origin)
+ *
+ * ```ts import.meta.vitest
+ * import { Page } from "@usestrider/browser"
+ * import { Effect } from "effect"
+ *
+ * const policy: Page.ReferrerPolicy = "origin"
+ *
+ * const fromArticle = Effect.fn("fromArticle")(function*(page: Page.Page) {
+ *   // The request's Referer is https://blog.example.com/
+ *   yield* page.goto("https://shop.example.com/", {
+ *     referer: "https://blog.example.com/posts/lamps",
+ *     referrerPolicy: policy
+ *   })
+ * })
+ * ```
+ *
+ * @stability unstable
+ * @category models
+ * @since 0.1.0
+ */
+export type ReferrerPolicy =
+  | "no-referrer"
+  | "no-referrer-when-downgrade"
+  | "origin"
+  | "origin-when-cross-origin"
+  | "same-origin"
+  | "strict-origin"
+  | "strict-origin-when-cross-origin"
+  | "unsafe-url"
 
 /**
  * Settings for `reload`.
@@ -750,6 +1002,33 @@ export interface ReadonlyPage extends ObservedPage, Locator.Queries<Locator.Read
    */
   pdf(options?: PdfOptions | undefined): Effect.Effect<Uint8Array, PageError | Target.TargetGone | Deadline.Timeout>
   /**
+   * The page printed as PDF, as a stream of its bytes, for a document too large to hold in memory at once. It takes
+   * `pdf`'s options. The print runs under the deadline in force; the chunks are read as the stream is pulled, and
+   * what the browser holds of the document is released when the stream ends, fails, or is interrupted.
+   * `Unsupported` on WebKit, which has no print-to-PDF (`pdf`).
+   *
+   * **Gotchas**
+   *
+   * WebDriver BiDi has no streamed print: on Firefox the stream emits the whole document as one chunk.
+   *
+   * **Example** (Writing a report to a file as it prints)
+   *
+   * ```ts import.meta.vitest
+   * import { Page } from "@usestrider/browser"
+   * import { Effect, FileSystem, Stream } from "effect"
+   *
+   * const saveReport = Effect.fn("saveReport")(function*(page: Page.ReadonlyPage) {
+   *   const fs = yield* FileSystem.FileSystem
+   *   yield* page.pdfStream({ paper: "a4", tagged: true }).pipe(
+   *     Stream.run(fs.sink("./report.pdf"))
+   *   )
+   * })
+   * ```
+   */
+  pdfStream(
+    options?: PdfOptions | undefined
+  ): Stream.Stream<Uint8Array, PageError | Target.TargetGone | Deadline.Timeout>
+  /**
    * The current origin's `localStorage`, readable.
    */
   readonly localStorage: OriginStorage.ReadonlyOriginStorage
@@ -804,8 +1083,9 @@ export interface ReadonlyPage extends ObservedPage, Locator.Queries<Locator.Read
    * })
    * ```
    */
-  capability<H>(
-    capability: Capability.Capability<H>
+  capability<H, Options = never>(
+    capability: Capability.Capability<H, "inspect", Options>,
+    options?: Options | undefined
   ): Effect.Effect<H, Capability.CapabilityError | Target.TargetGone | Deadline.Timeout, Scope.Scope>
 }
 
@@ -835,11 +1115,33 @@ export interface Page extends ReadonlyPage {
   /**
    * Acquires a specialized feature for the caller's scope, including features that change native page behavior.
    */
-  capability<H>(capability: Capability.Capability<H, "inspect" | "control">): Effect.Effect<
+  capability<H, Options = never>(
+    capability: Capability.Capability<H, "inspect" | "control", Options>,
+    options?: Options | undefined
+  ): Effect.Effect<
     H,
     Capability.CapabilityError | Target.TargetGone | Deadline.Timeout,
     Scope.Scope
   >
+
+  /**
+   * A screenshot; the viewport as PNG unless options say otherwise. With control access, the options include
+   * those that change the page while it is captured, such as `animations`.
+   *
+   * **Example** (Capturing a page with its animations stopped)
+   *
+   * ```ts import.meta.vitest
+   * import { Page } from "@usestrider/browser"
+   * import { Effect } from "effect"
+   *
+   * const still = Effect.fn("still")(function*(page: Page.Page) {
+   *   return yield* page.screenshot({ animations: "disabled" })
+   * })
+   * ```
+   */
+  screenshot(
+    options?: ControlScreenshotOptions | undefined
+  ): Effect.Effect<Uint8Array, PageError | Target.TargetGone | Deadline.Timeout>
 
   getByRole(role: AriaRole.AriaRole, options?: Locator.RoleOptions | undefined): Locator.Locator
   getByText(text: string | RegExp, options?: Locator.TextOptions | undefined): Locator.Locator
@@ -855,6 +1157,27 @@ export interface Page extends ReadonlyPage {
   snapshot(
     options?: Snapshot.Options | undefined
   ): Effect.Effect<Snapshot.Snapshot<Locator.Locator>, PageError | Target.TargetGone | Deadline.Timeout>
+  /**
+   * A screenshot; the viewport as PNG unless options say otherwise. With control, it can also hide elements
+   * behind a box (`mask`).
+   *
+   * **Example** (Hiding a timestamp that changes on every run)
+   *
+   * ```ts import.meta.vitest
+   * import { Page } from "@usestrider/browser"
+   * import { Effect } from "effect"
+   *
+   * const captureReceipt = Effect.fn("captureReceipt")(function*(page: Page.Page) {
+   *   return yield* page.screenshot({
+   *     mask: [page.getByTestId("issued-at")],
+   *     maskColor: "black"
+   *   })
+   * })
+   * ```
+   */
+  screenshot(
+    options?: ControlScreenshotOptions | undefined
+  ): Effect.Effect<Uint8Array, PageError | Target.TargetGone | Deadline.Timeout>
   readonly workers: Watchable.Watchable<ReadonlyArray<BrowserWorker.BrowserWorker>>
   readonly localStorage: OriginStorage.OriginStorage
   readonly sessionStorage: OriginStorage.OriginStorage
@@ -864,6 +1187,11 @@ export interface Page extends ReadonlyPage {
   readonly context: UserContext.UserContext
   /**
    * Navigates to `url`; returns at commit unless `waitUntil` asks for more.
+   *
+   * **Details**
+   *
+   * A URL that isn't absolute, such as `"/cart"`, resolves against the context's `baseURL`, as a link in a page at
+   * the base would. Without a base it fails with `InvalidInput`.
    *
    * **Example** (Opening the cart once it has loaded)
    *
@@ -1105,10 +1433,14 @@ export interface Page extends ReadonlyPage {
    *   dedicated workers bypass the browser's HTTP cache, so a request the route continues reaches the server.
    *   The cache is used again once the last such route is removed; an `"auth"` route leaves it alone.
    * - The page's routes are asked before its context's, the most recent first; `Route.fallthrough` passes the
-   *   request to the next.
+   *   request to the next, and `Route.fallthroughWith` passes it changed.
    * - `options.phase` (`"request"`, `"response"`, or `"auth"`) decides what the handler is given and may decide.
    * - Each request's handler runs in a fiber of the registration's scope, under the `Deadline.DefaultBudget` in
    *   effect where `route` was called.
+   * - `pattern` is a `Url.Filter`: a URL pattern string, a `RegExp`, or a `URLPattern` object. A string pattern
+   *   pauses the requests its intercept covers, which can include some it doesn't match, such as every URL under
+   *   a `URLPattern` string's fixed start, and Strider tests each; a `RegExp` or a `URLPattern` object, which the browser can't read, pauses every request
+   *   of the page while the route is registered.
    *
    * **Gotchas**
    *
@@ -1142,22 +1474,22 @@ export interface Page extends ReadonlyPage {
    * ```
    */
   route<E, R, P extends Route.Phase = "request">(
-    pattern: Url.Pattern | string,
+    pattern: Url.Filter,
     handler: Route.Handler<E, R, NoInfer<P>>,
     options: Route.Options<P> & { readonly phase: P }
   ): Effect.Effect<Route.Registration, Route.RouteError | Target.TargetGone | Deadline.Timeout, Scope.Scope | R>
   route<E, R>(
-    pattern: Url.Pattern | string,
+    pattern: Url.Filter,
     handler: Route.Handler<E, R>,
     options?: Route.Options | undefined
   ): Effect.Effect<Route.Registration, Route.RouteError | Target.TargetGone | Deadline.Timeout, Scope.Scope | R>
   route<E, R, P extends Route.Phase = "request">(
-    pattern: Url.Pattern | string,
+    pattern: Url.Filter,
     handler: Route.Handler<E, R, NoInfer<P> | "request">,
     options?: Route.Options<P> | undefined
   ): Effect.Effect<Route.Registration, Route.RouteError | Target.TargetGone | Deadline.Timeout, Scope.Scope | R>
   route<E, R, P extends Route.Phase = "request", D extends Route.Phase = P | "request">(
-    pattern: Url.Pattern | string,
+    pattern: Url.Filter,
     handler: RoutePhaseDiagnostic.Handler<E, R, NoInfer<P> | "request", D>,
     options?: Route.Options<P> | undefined
   ): Effect.Effect<Route.Registration, Route.RouteError | Target.TargetGone | Deadline.Timeout, Scope.Scope | R>
@@ -1389,6 +1721,50 @@ export interface Page extends ReadonlyPage {
    * ```
    */
   readonly activate: Effect.Effect<void, PageError | Target.TargetGone | Deadline.Timeout>
+  /**
+   * Runs a full garbage collection in every frame of the page, returning once it has.
+   *
+   * **When to use**
+   *
+   * Use to check that something the page dropped, such as a removed element, is no longer reachable: hold it through
+   * a `WeakRef`, drop it, collect, and read the reference again.
+   *
+   * **Details**
+   *
+   * Chromium collects in the page's process and in each process that holds one of its frames; stock WebKit collects
+   * in the page's process, which holds every frame. Firefox has no protocol command for it, so the page calls
+   * `TestUtils.gc()` in each frame, a global that Firefox gives its windows only with the pref
+   * `dom.testing.testutils.enabled`. Every Firefox Strider launches sets it, so the page's own scripts can see
+   * `TestUtils` there.
+   *
+   * **Gotchas**
+   *
+   * On Firefox, fails with `Unsupported` (`page.collectGarbage`) when a frame of the page has no `TestUtils`
+   * global: the browser was started without that pref, as one Strider attached to may be, or the page's own script
+   * removed it. A `WeakRef` keeps its target until the script that read it last has finished, so drop the
+   * object and read the reference in separate evaluations.
+   *
+   * **Example** (Checking that a closed dialog leaves nothing behind)
+   *
+   * ```ts import.meta.vitest
+   * import { Page } from "@usestrider/browser"
+   * import { Effect } from "effect"
+   *
+   * const dialogIsReleased = Effect.fn("dialogIsReleased")(function*(page: Page.Page) {
+   *   yield* page.evaluateInMainWorld(() => {
+   *     const dialog = document.querySelector("dialog")
+   *     if (dialog) Object.assign(globalThis, { released: new WeakRef(dialog) })
+   *   })
+   *   yield* page.getByRole("button", { name: "Close" }).click()
+   *   yield* page.collectGarbage
+   *   return yield* page.evaluateInMainWorld(() => {
+   *     const released = Reflect.get(globalThis, "released") as WeakRef<object> | undefined
+   *     return released?.deref() === undefined
+   *   })
+   * })
+   * ```
+   */
+  readonly collectGarbage: Effect.Effect<void, PageError | Target.TargetGone | Deadline.Timeout>
   /**
    * Closes the page without running `beforeunload`, so no prompt opens.
    *

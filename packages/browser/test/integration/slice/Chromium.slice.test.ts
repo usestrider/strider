@@ -11,6 +11,7 @@ import * as Option from "effect/Option"
 import { assertPinned, chromium } from "../browsers.ts"
 import { anyFrame } from "./anyFrame.ts"
 import { attaching, chromiumAttachable } from "./attaching.ts"
+import { baseUrl } from "./baseUrl.ts"
 import { clientCertificates } from "./clientCertificates.ts"
 import { contents } from "./contents.ts"
 import { deadlines } from "./deadlines.ts"
@@ -74,3 +75,4 @@ clientCertificates("Chromium", backend)
 screenshotBaselines("Chromium", backend)
 responseSecurityCases("Chromium", backend)
 serviceWorkers("Chromium", backend)
+baseUrl("Chromium", backend)

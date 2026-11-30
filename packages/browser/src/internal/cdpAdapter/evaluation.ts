@@ -295,7 +295,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       if (target === undefined) return
       const realm = state.realmsByContext.get(contextKey(target, params.executionContextId as number))
       if (realm === undefined) return
-      const top = params.stackTrace?.callFrames[0]
+      const stackTrace = Kit.stackFrames(params.stackTrace?.callFrames, 0)
       // Only where a subscriber asked for them does a message keep its arguments, each object as a handle: a
       // service or shared worker's messages where its context's subscriber did
       const where = realm.frame !== undefined ? placement(realm.frame.page) : placementOf(state, realm.target)
@@ -318,16 +318,12 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         message: new ConsoleMessage.ConsoleMessage({
           level: Kit.consoleLevel(params.type),
           text: ConsoleFormat.format(params.args.map(Kit.argumentOf)),
-          // CDP's lines and columns are 0-based; a location is 1-based, as stack traces print it. A script with no URL,
-          // or one named by a string that isn't a URL, has no location
-          location: top === undefined ? Option.none() : Option.map(Urls.reportedOption(top.url), (url) => ({
-            url,
-            line: top.lineNumber + 1,
-            column: top.columnNumber + 1
-          })),
+          location: Kit.topLocation(stackTrace),
+          stackTrace,
           origin: realm.frame !== undefined
             ? { _tag: "Page", page: realm.frame.page.id }
             : { _tag: "Worker", realm: realm.id },
+          frame: Option.fromUndefinedOr(realm.frame?.id),
           source: { _tag: "Page", method: Kit.consoleMethod(params.type) },
           timestamp: EpochTime.fromMillis(params.timestamp),
           at: Adapter.now()
@@ -353,18 +349,15 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       const realm = target.realm
       const page = target.page
       if (realm === undefined && page === undefined) return
-      const top = entry.stackTrace?.callFrames[0]
-      // CDP's lines and columns are 0-based; a location is 1-based. An entry with no stack names only a line
-      const location = top !== undefined
-        ? Option.map(Urls.reportedOption(top.url), (url) => ({
-          url,
-          line: top.lineNumber + 1,
-          column: top.columnNumber + 1
-        }))
+      const stackTrace = Kit.stackFrames(entry.stackTrace?.callFrames, 0)
+      // CDP's lines are 0-based; a location is 1-based. An entry with no stack names only a line
+      const location = stackTrace.length > 0
+        ? Kit.topLocation(stackTrace)
         : Option.map(Urls.reportedOption(entry.url ?? ""), (url) => ({
           url,
           line: (entry.lineNumber ?? 0) + 1,
-          column: 1
+          column: 1,
+          scriptId: Option.none()
         }))
       const fact: Adapter.Fact = {
         _tag: "ConsoleMessage",
@@ -373,9 +366,12 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           level: entry.level === "verbose" ? "debug" : Kit.consoleLevel(entry.level),
           text: entry.text,
           location,
+          stackTrace,
           origin: realm !== undefined
             ? { _tag: "Worker", realm: realm.id }
             : { _tag: "Page", page: page!.id },
+          // An entry names no frame: it is its session's, an out-of-process frame's or else the page's main frame's
+          frame: realm !== undefined ? Option.none() : Option.some(target.frame?.id ?? page!.id),
           source: { _tag: "Browser", category: categoryOf(entry) },
           timestamp: EpochTime.fromMillis(entry.timestamp),
           at: Adapter.now()
@@ -400,6 +396,16 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         : exception?.description ?? text
       const [first = text, ...rest] = description.split("\n")
       const colon = primitive ? -1 : first.indexOf(": ")
+      const stackTrace = Kit.stackFrames(details.stackTrace?.callFrames, 0)
+      // A script that doesn't parse has no frames, and the details name its script and where it failed, 0-based
+      const location = stackTrace.length > 0
+        ? Kit.topLocation(stackTrace)
+        : Option.map(Urls.reportedOption(details.url ?? ""), (url) => ({
+          url,
+          line: details.lineNumber + 1,
+          column: details.columnNumber + 1,
+          scriptId: details.scriptId === undefined ? Option.none() : Option.some(details.scriptId as string)
+        }))
       const fact: Adapter.Fact = {
         _tag: "UncaughtException",
         realm: Option.fromUndefinedOr(realm?.id),
@@ -408,6 +414,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           name: primitive ? "Error" : exception?.className ?? (colon > 0 ? first.slice(0, colon) : "Error"),
           message: colon > 0 ? first.slice(colon + 2) : first,
           stack: !primitive && rest.length > 0 ? Option.some(description) : Option.none(),
+          stackTrace,
+          location,
           origin: realm?.frame !== undefined
             ? { _tag: "Page", page: realm.frame.page.id }
             : realm !== undefined
@@ -483,7 +491,6 @@ export const evaluate = Effect.fnUntraced(function*(state: State, id: L1Target.R
       { discard: true }
     ).pipe(
       Operation.detached,
-      Effect.provideService(ProtocolClient.CommandDeadline, Option.none()),
       Effect.catchCause((cause) =>
         Cause.hasInterruptsOnly(cause)
           ? Effect.void

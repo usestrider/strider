@@ -1,20 +1,24 @@
 /**
  * Frames, documents and navigations on CDP: the `Page` domain's events, and the commands that navigate.
  *
- * Outcomes are reported only on affirmative evidence (PROTOCOL.md, CDP specifics): a navigation is correlated
- * by the loader id in `Page.frameStartedNavigating` or `Page.navigate`'s reply, a command's navigation is matched
- * to the browser's by URL, first in, first out, and a same-document one by frame and order.
+ * Outcomes are reported only on affirmative evidence (PROTOCOL.md, CDP specifics): a navigation's id is reserved by
+ * its `Page.frameStartedNavigating`, which matches a command's navigation by URL, and keyed by that event's loader
+ * id. `Page.navigate`'s reply isn't bound to it: its loader id is read only to tell a command that never started a
+ * navigation from one whose error page commits. A same-document navigation is correlated by frame and order.
  */
 import * as Effect from "effect/Effect"
 import * as Option from "effect/Option"
 import * as Page from "../../cdp/Page.ts"
+import type * as L2Page from "../../Page.ts"
 import type * as PageNavigation from "../../PageNavigation.ts"
 import * as Protocol from "../../protocol/Protocol.ts"
+import * as Reason from "../../Reason.ts"
 import * as L1Target from "../../Target.ts"
+import * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import * as Urls from "../urls.ts"
 import { frameUrl, initiatedAs, isSameDocument } from "./mapping.ts"
-import { type Event, frameById, frameOf, pageOf, type State } from "./state.ts"
+import { type Event, frameById, frameOf, pageOf, placement, type State } from "./state.ts"
 import { addFrame, commit, endNavigation, removeFrame, startNavigation } from "./tree.ts"
 
 // ── Events ────────────────────────────────────────────────────────────────────────────────────────────────
@@ -194,19 +198,53 @@ export const whileSwapping = <A>(effect: Effect.Effect<A, Protocol.ProtocolError
     times: 10_000
   }))
 
+/** CDP's names for the `Referrer-Policy` header's policies. */
+const referrerPolicies: Record<L2Page.ReferrerPolicy, Page.ReferrerPolicy> = {
+  "no-referrer": "noReferrer",
+  "no-referrer-when-downgrade": "noReferrerWhenDowngrade",
+  origin: "origin",
+  "origin-when-cross-origin": "originWhenCrossOrigin",
+  "same-origin": "sameOrigin",
+  "strict-origin": "strictOrigin",
+  "strict-origin-when-cross-origin": "strictOriginWhenCrossOrigin",
+  "unsafe-url": "unsafeUrl"
+}
+
 export const navigate = Effect.fnUntraced(function*(
   state: State,
   navigable: L1Target.NavigableId,
   url: string,
-  options: { readonly referrer: Option.Option<string> }
+  options: Adapter.NavigateOptions
 ) {
   const frame = yield* frameById(state, navigable)
+  // Extra headers that set `Referer` own it: Chromium would send theirs beside a referrer, and send it untrimmed
+  // against a policy, cancelling the navigation, so either option is refused before anything is sent
+  const headers = state.registry.overrides(placement(frame.page)).get("ExtraHeaders")
+  const given = Option.isSome(options.referrer)
+    ? "referer"
+    : Option.isSome(options.referrerPolicy)
+    ? "referrerPolicy"
+    : undefined
+  if (given !== undefined && headers?._tag === "ExtraHeaders" && "referer" in headers.headers) {
+    return yield* Effect.fail(
+      new Adapter.AdapterError({
+        reason: new Reason.InvalidInput({
+          input: given,
+          expected: `no ${given} while the page's extra headers set Referer`,
+          hint: `the page's extra headers set Referer; remove it from them, or leave out ${given}`
+        })
+      })
+    )
+  }
   const id = Kit.expect(state.ids, frame.expected, url)
   const reply = yield* Kit.protocol(
     Page.navigate({
       url,
       frameId: frame.frameId as Page.FrameId,
-      ...(Option.isSome(options.referrer) ? { referrer: options.referrer.value } : {})
+      ...(Option.isSome(options.referrer) ? { referrer: options.referrer.value } : {}),
+      ...(Option.isSome(options.referrerPolicy)
+        ? { referrerPolicy: referrerPolicies[options.referrerPolicy.value] }
+        : {})
     }).pipe(
       Protocol.on(frame.owner.session),
       Effect.map(Option.some),

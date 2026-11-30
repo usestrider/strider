@@ -35,6 +35,7 @@ import type * as MonotonicInstant from "../MonotonicInstant.ts"
 import * as Protocol from "../protocol/Protocol.ts"
 import * as SocketConnector from "../protocol/SocketConnector.ts"
 import * as Transport from "../protocol/Transport.ts"
+import * as Reason from "../Reason.ts"
 import * as Automation from "../webkit-automation-protocol/Automation.ts"
 import type * as Adapter from "./adapter.ts"
 import * as BrowserClock from "./browserClock.ts"
@@ -54,6 +55,28 @@ import * as WebKitWire from "./webkitWire.ts"
  */
 export const automationArguments = (executablePath: string): Option.Option<ReadonlyArray<string>> =>
   executablePath.split(/[\\/]/).at(-1) === "MiniBrowser" ? Option.some(["--automation"]) : Option.none()
+
+/** A proxy stock WebKit's process can't take, as a context created with it can't have it either. */
+export const refuseProxy = (proxy: Adapter.ProxyOptions): Reason.Unsupported | undefined =>
+  proxy.credentials !== undefined
+    ? new Reason.Unsupported({
+      capability: "userContexts.proxy.credentials",
+      backend: "WebKit",
+      hint: "Stock WebKit does not support proxy credentials"
+    })
+    : proxy.scheme === "https"
+    ? new Reason.Unsupported({
+      capability: "userContexts.proxy.https",
+      backend: "WebKit",
+      hint: "Stock WebKit's TLS connection to a proxy can't be verified"
+    })
+    : proxy.bypass.some((host) => host.startsWith("."))
+    ? new Reason.Unsupported({
+      capability: "userContexts.proxy.bypassSuffix",
+      backend: "WebKit",
+      hint: "Stock WebKit's proxy resolver matches a domain with its subdomains, never its subdomains alone"
+    })
+    : undefined
 
 /**
  * The proxy a launched process reads from its environment, through GLib's resolver. Its SOCKS4 resolves names
@@ -613,12 +636,13 @@ const startProcess = Effect.fnUntraced(function*(
 
 /** Starts the default context's browser, and the transport of every process's pages, for the scope. */
 export const start: (
-  settings: Settings
+  settings: Settings,
+  defaultProcess?: ProcessOptions
 ) => Effect.Effect<
   Group,
   Launch.LaunchError,
   Scope.Scope | FileSystem.FileSystem | ChildProcessSpawner.ChildProcessSpawner | SocketConnector.SocketConnector
-> = Effect.fnUntraced(function*(settings: Settings) {
+> = Effect.fnUntraced(function*(settings: Settings, defaultProcess?: ProcessOptions) {
   if (settings.headless === true) {
     return yield* Launch.invalidInput({
       input: "headless",
@@ -655,7 +679,7 @@ export const start: (
     return process
   })
   // The connection lives as long as the default context's browser
-  const first = yield* launch({}, "default")
+  const first = yield* launch(defaultProcess ?? {}, "default")
   yield* Effect.addFinalizer(() => Effect.sync(() => pages.lose(scopeClosed())))
   return {
     transport: pages.transport,

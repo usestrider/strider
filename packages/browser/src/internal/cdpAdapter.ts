@@ -23,7 +23,7 @@ import * as Target from "../cdp/Target.ts"
 import * as Protocol from "../protocol/Protocol.ts"
 import type * as Transport from "../protocol/Transport.ts"
 import * as VideoWriter from "../VideoWriter.ts"
-import type * as Adapter from "./adapter.ts"
+import * as Adapter from "./adapter.ts"
 import * as Kit from "./adapterKit.ts"
 import * as Capture from "./cdpAdapter/capture.ts"
 import * as Claims from "./cdpAdapter/claims.ts"
@@ -70,6 +70,7 @@ export const capabilities = (
         "context opt-in; native counts only; ambiguous cache and redirect evidence unavailable"
       ]),
       entry("network.sizes.request", "unsupported", ["no proven native sent-byte counts"]),
+      entry("browser.close", "supported"),
       entry("network.sizes.responseHeaders", "unsupported"),
       entry("network.sizes.responseBody", "unsupported"),
       entry("network.sizes.encoded", "unsupported"),
@@ -81,6 +82,9 @@ export const capabilities = (
         "successful completion only; redirect end may be an observation bound"
       ]),
       entry("input.topLevelDesignMode", "supported"),
+      entry("input.frameBoundaries", "partial", [
+        "a frame in another process sees the pointer leave it; the page's documents see no leave as it enters one"
+      ]),
       entry("userContexts", "supported"),
       entry("acceptInsecureCerts", "partial", [
         "per-page certificate override on each of the context's pages; refused for a reclaimable context"
@@ -103,6 +107,8 @@ export const capabilities = (
       entry("pauseOnStart.frames", "supported"),
       entry("pauseOnStart.workers", "supported"),
       entry("input.keyboardLayout", "supported"),
+      entry("input.mediaKeys", "supported"),
+      entry("input.modifierSides", "supported"),
       entry("initScripts.workers", "supported", ["dedicated workers started after the script was declared"]),
       entry("network.serviceWorkers", "partial", [
         "a new service worker's script load isn't reported: Chromium fetches it before the worker starts"
@@ -126,6 +132,8 @@ export const capabilities = (
       entry("console", "supported"),
       entry("console.arguments", "supported"),
       entry("console.source", "supported"),
+      entry("console.scriptIds", "supported"),
+      entry("console.frame", "supported"),
       entry("console.method", "partial", [
         "`console.timeLog` reads as `log`, since Chromium sends it as a plain message",
         "`console.countReset`, `timeLog`, and `timeEnd` of a counter or timer that doesn't exist read as `warn`, since " +
@@ -136,6 +144,8 @@ export const capabilities = (
       entry("prompts.kind", "supported"),
       entry("navigation.sameDocument", "supported"),
       entry("frames.readiness", "supported"),
+      entry("navigation.referrer", "supported"),
+      entry("navigation.referrerPolicy", "supported"),
       entry("navigation.traverse", "supported"),
       entry("frames.contentFrame", "supported"),
       entry("screenshot.format", "supported"),
@@ -193,6 +203,7 @@ export const capabilities = (
       entry("workers.service", "supported"),
       entry("workers.evaluate", "supported"),
       entry("exceptions.kind", "supported"),
+      entry("exceptions.location", "supported"),
       entry("network.servedBy", "supported", [
         "a script or stylesheet reused from the memory cache within one document produces no request"
       ]),
@@ -226,6 +237,8 @@ export const capabilities = (
       entry("screenshot.omitBackground", "supported"),
       entry("pdf.headerFooter", "supported"),
       entry("pdf.preferCssPageSize", "supported"),
+      entry("pdf.tagged", "supported"),
+      entry("pdf.outline", "supported"),
       entry("cookies.partitioned", "supported"),
       entry("snapshot.clickListeners", "unsupported", [
         "Strider doesn't read them yet: it would take a command per element"
@@ -350,6 +363,11 @@ export const connect: (
       Option.isSome(contextIds) ? contextIds.value.defaultBrowserContextId : undefined,
       true
     )
+    // Each of its pages gets the certificate override, which ends with the connection, as a launched browser does
+    if (options.acceptInsecureCerts === true) defaultEntry.ignoreCertificateErrors = true
+    // The launch's proxy is the browser's, whose challenges the default context's pages answer
+    defaultEntry.proxy = options.proxy
+    state.launchProxy = options.proxy !== undefined
     state.contexts.set(state.defaultContext, defaultEntry)
     if (defaultEntry.browserContextId !== undefined) {
       state.contextsByCdp.set(defaultEntry.browserContextId, defaultEntry)
@@ -393,6 +411,12 @@ export const connect: (
       capabilities: capabilitySet,
       pauseScope: options.ownership === "launched" ? "browser" : "related",
       closing: Kit.closing(state),
+      closeBrowser: () =>
+        Kit.closeBrowser(
+          state,
+          BrowserCdp.close().pipe(Protocol.on(client.root)),
+          options.ownership === "launched" && options.exited !== undefined ? options.exited : client.closed
+        ),
       // `Page.documentOpened`
       reportsDocumentOpen: true,
       defaultContext: state.defaultContext,
@@ -404,6 +428,7 @@ export const connect: (
       viewportSize: (id) =>
         Effect.map(State.pageOf(state, id), (page) => Declarations.viewportSize(state.registry, State.placement(page))),
       activatePage: (id) => Contexts.activatePage(state, id),
+      collectGarbage: (id) => Contexts.collectGarbage(state, id),
       navigate: (id, url, options) => Navigation.navigate(state, id, url, options),
       reload: (id, options) => Navigation.reload(state, id, options),
       traverse: (id, delta) => Navigation.traverse(state, id, delta),
@@ -424,17 +449,20 @@ export const connect: (
       captureGuard: { run: (page, effect) => Capture.guard(state, page, effect) },
       screenshot: (page, options) => Capture.screenshot(state, page, options),
       pdf: (page, options) => Capture.pdf(state, page, options),
+      pdfStream: (page, options) => Capture.pdfStream(state, page, options),
       accessibilityTree: (page) => Capture.accessibilityTree(state, page),
       screencast: (page) => Capture.screencast(state, page),
-      video: (page) => Capture.video(state, page, writer),
+      video: (page, options) => Capture.video(state, page, options, writer),
       createAuthenticator: (page) => WebAuthn.create(state, page),
       releaseAuthenticator: (ref) => WebAuthn.release(state, ref),
       authenticatorCredentials: (ref) => WebAuthn.credentials(state, ref),
       updateAuthenticator: (ref, update) => WebAuthn.update(state, ref, update),
       cookies: (context) => Storage.cookies(state, context),
       setCookies: (context, list) => Storage.setCookies(state, context, list),
+      deleteCookies: (context, list) => Storage.setCookies(state, context, Adapter.expired(list)),
       clearCookies: (context) => Storage.clearCookies(state, context),
-      grantPermissions: (context, origin, permissions) => Storage.grantPermissions(state, context, origin, permissions),
+      grantPermissions: (context, origin, permissions, setting) =>
+        Storage.grantPermissions(state, context, origin, permissions, setting),
       resetPermissions: (context) => Storage.resetPermissions(state, context),
       responseBody: (hop) => Network.responseBody(state, hop),
       captureRequestBody: (request, limit) => Network.captureRequestBody(state, request, limit),

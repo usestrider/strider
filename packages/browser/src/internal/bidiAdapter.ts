@@ -24,12 +24,13 @@ import type * as Scope from "effect/Scope"
 import * as SubscriptionRef from "effect/SubscriptionRef"
 import * as BidiBrowser from "../bidi-protocol/Browser.ts"
 import * as BrowsingContext from "../bidi-protocol/BrowsingContext.ts"
+import * as BidiNetwork from "../bidi-protocol/Network.ts"
 import * as Session from "../bidi-protocol/Session.ts"
 import * as Browser from "../Browser.ts"
 import * as Protocol from "../protocol/Protocol.ts"
 import type * as Transport from "../protocol/Transport.ts"
 import * as L1Target from "../Target.ts"
-import type * as Adapter from "./adapter.ts"
+import * as Adapter from "./adapter.ts"
 import * as Kit from "./adapterKit.ts"
 import * as Capture from "./bidiAdapter/capture.ts"
 import * as Contexts from "./bidiAdapter/contexts.ts"
@@ -43,11 +44,13 @@ import * as Obligations from "./bidiAdapter/obligations.ts"
 import * as State from "./bidiAdapter/state.ts"
 import * as Storage from "./bidiAdapter/storage.ts"
 import * as Tree from "./bidiAdapter/tree.ts"
+import * as Windows from "./bidiAdapter/windows.ts"
 import * as BidiWire from "./bidiWire.ts"
 import * as BrowserClock from "./browserClock.ts"
 import * as Declarations from "./declarations.ts"
 import * as Launch from "./launch.ts"
 import * as ProtocolClient from "./protocolClient.ts"
+import * as Proxy from "./proxy.ts"
 
 // ── Capabilities ──────────────────────────────────────────────────────────────────────────────────────────
 
@@ -65,6 +68,7 @@ export const capabilities = (info: Browser.Info, ownership: Adapter.ConnectOptio
         "context opt-in; native counts only; ambiguous cache and redirect evidence unavailable"
       ]),
       entry("network.sizes.request", "unsupported", ["no proven native sent-byte counts"]),
+      entry("browser.close", "supported"),
       entry("network.sizes.responseHeaders", "supported"),
       entry("network.sizes.responseBody", "partial"),
       entry("network.sizes.encoded", "supported"),
@@ -75,6 +79,7 @@ export const capabilities = (info: Browser.Info, ownership: Adapter.ConnectOptio
         "missing native phases remain unavailable; TLS timing is not exposed",
         "successful completion only; redirect end may be an observation bound"
       ]),
+      entry("input.frameBoundaries", "supported"),
       entry("input.topLevelDesignMode", "unsupported", [
         "Firefox cannot focus an input in a top-level design-mode document; native typing reaches the document body"
       ]),
@@ -134,10 +139,19 @@ export const capabilities = (info: Browser.Info, ownership: Adapter.ConnectOptio
       entry("console.method", "partial", [
         "`console.groupEnd` and `console.clear` write no message, since Firefox sends none for them"
       ]),
+      entry("console.scriptIds", "unsupported", [
+        "a stack frame and a location have no script id, since Firefox's stack frames name none"
+      ]),
+      entry("console.frame", "partial", [
+        "a frame's messages name no frame while it has a dedicated worker running, since Firefox sends the worker's " +
+        "messages as its owner's"
+      ]),
       entry("prompts", "supported"),
       entry("prompts.kind", "supported"),
       entry("navigation.sameDocument", "supported"),
       entry("frames.readiness", "supported"),
+      entry("navigation.referrer", "unsupported", ["WebDriver BiDi's navigate takes no referrer"]),
+      entry("navigation.referrerPolicy", "unsupported", ["WebDriver BiDi's navigate takes no referrer policy"]),
       entry("navigation.traverse", "supported"),
       entry("frames.contentFrame", "supported"),
       entry("screenshot.format", "supported"),
@@ -194,6 +208,10 @@ export const capabilities = (info: Browser.Info, ownership: Adapter.ConnectOptio
       entry("input.keyboardLayout", "partial", [
         "WebDriver BiDi sends a key as its value: the code is Firefox's for that key on a US keyboard, and there is no AltGr or dead key"
       ]),
+      entry("input.mediaKeys", "unsupported", ["WebDriver has no keys for the audio and media keys"]),
+      entry("input.modifierSides", "unsupported", [
+        "Firefox tracks a held key by its value, so a modifier's two sides are one key, released at the first release"
+      ]),
       entry("input.dragAndDrop", "unsupported", [
         "Firefox starts an HTML drag from WebDriver actions, and never drops it"
       ]),
@@ -206,6 +224,10 @@ export const capabilities = (info: Browser.Info, ownership: Adapter.ConnectOptio
       entry("workers.service", "unsupported", ["Firefox reports service workers, but not whose context they are in"]),
       entry("workers.evaluate", "unsupported", ["Firefox can't evaluate in a worker realm"]),
       entry("exceptions.kind", "partial", ["an unhandled rejection is reported as a throw, so its kind is unknown"]),
+      entry("exceptions.location", "partial", [
+        "a script that doesn't parse has no location, since Firefox sends its syntax error with no stack and names no " +
+        "script"
+      ]),
       entry("network.servedBy", "partial", [
         "a cache and a service worker look alike: both are cacheOrServiceWorker (Firefox's fromCache)"
       ]),
@@ -243,6 +265,8 @@ export const capabilities = (info: Browser.Info, ownership: Adapter.ConnectOptio
       entry("screenshot.omitBackground", "unsupported", ["WebDriver BiDi has no background override"]),
       entry("pdf.headerFooter", "unsupported", ["WebDriver BiDi prints no header or footer"]),
       entry("pdf.preferCssPageSize", "unsupported", ["WebDriver BiDi prints at the size it is given"]),
+      entry("pdf.tagged", "unsupported", ["WebDriver BiDi prints no tagged PDF"]),
+      entry("pdf.outline", "unsupported", ["WebDriver BiDi prints no document outline"]),
       entry("cookies.partitioned", "unsupported", ["Firefox doesn't say which partition a cookie is in"]),
       entry("snapshot.clickListeners", "unsupported", ["WebDriver BiDi can't list event listeners"]),
       entry("capability.virtualAuthenticator", "unsupported", [
@@ -254,7 +278,10 @@ export const capabilities = (info: Browser.Info, ownership: Adapter.ConnectOptio
         "Firefox's browsingContext.startScreencast records a WebM file on the browser's host, and streams no frames"
       ]),
       ownership === "launched"
-        ? entry("capability.video", "supported", ["written where the page's context downloads to"])
+        ? entry("capability.video", "supported", [
+          "written to the given path, or else where the page's context downloads to",
+          "the size is a box the page fits inside with its shape kept, unpadded; the frame rate is a ceiling"
+        ])
         : entry("capability.video", "unsupported", [
           "Firefox writes the file on its own host, out of the program's reach"
         ])
@@ -374,6 +401,10 @@ export const connect: (
       const created = yield* Session.new_({
         capabilities: {
           alwaysMatch: {
+            // The session's setting is its default context's; a context it creates states its own
+            ...(options.acceptInsecureCerts === true ? { acceptInsecureCerts: true } : {}),
+            // The session's proxy is the whole browser's, which a launch gives its default context
+            ...(options.proxy === undefined ? {} : { proxy: Contexts.bidiProxy(options.proxy) }),
             // A session's prompt settings are the whole browser's: an attached one leaves the user's file choosers
             // alone
             unhandledPromptBehavior: {
@@ -399,6 +430,24 @@ export const connect: (
       on,
       Effect.catch(failConnect)
     )
+    if (options.proxy !== undefined) {
+      const entry = state.contexts.get(state.defaultContext)!
+      entry.proxy = options.proxy
+      // Firefox caches a proxy's credentials for the browser, so a context created for the same endpoint keeps them
+      state.proxyBindings.set(Proxy.endpoint(options.proxy), {
+        credentials: options.proxy.credentials,
+        pending: 0,
+        retained: true
+      })
+      if (options.proxy.credentials !== undefined) {
+        const { intercept } = yield* BidiNetwork.addIntercept({ phases: ["authRequired"] }).pipe(
+          on,
+          Effect.catch(failConnect)
+        )
+        entry.proxyIntercept = intercept
+        entry.proxyAttempts = new Set()
+      }
+    }
     // An attached browser's contexts, empty ones too, are asked for alongside its tree: no event announces them, and
     // a launched browser's fresh profile has none
     const [{ tree }, userContexts] = yield* Effect.all([
@@ -421,6 +470,13 @@ export const connect: (
       const exited = options.exited
       yield* Effect.addFinalizer(() => Launch.closeGracefully("Firefox.close", BidiBrowser.close().pipe(on), exited))
     }
+    // A browser Strider didn't launch outlives the connection: the blank tabs that keep its windows, Strider's own,
+    // close before the session ends
+    if (options.ownership !== "launched") {
+      yield* Effect.addFinalizer(() =>
+        Windows.closeAll(state).pipe(Effect.timeoutOption("1 second"), Effect.ignore, BrowserClock.onLive)
+      )
+    }
 
     return {
       ownership: options.ownership,
@@ -428,6 +484,12 @@ export const connect: (
       capabilities: capabilitySet,
       pauseScope: "context",
       closing: Kit.closing(state),
+      closeBrowser: () =>
+        Kit.closeBrowser(
+          state,
+          BidiBrowser.close().pipe(on),
+          options.ownership === "launched" && options.exited !== undefined ? options.exited : client.closed
+        ),
       // Its `historyUpdated` is also what a `history.pushState` to the same URL sends
       reportsDocumentOpen: false,
       defaultContext: state.defaultContext,
@@ -442,6 +504,7 @@ export const connect: (
           (page) => Declarations.viewportSize(state.registry, State.placement(page))
         ),
       activatePage: (id) => Contexts.activatePage(state, id),
+      collectGarbage: (id) => Contexts.collectGarbage(state, id),
       navigate: (id, url, options) => Navigation.navigate(state, id, url, options),
       reload: (id, options) => Navigation.reload(state, id, options),
       traverse: (id, delta) => Navigation.traverse(state, id, delta),
@@ -461,6 +524,7 @@ export const connect: (
       declare: (scope, declaration) => Declare.declare(state, scope, declaration),
       screenshot: (page, options) => Capture.screenshot(state, page, options),
       pdf: (page, options) => Capture.pdf(state, page, options),
+      pdfStream: (page, options) => Capture.pdfStream(state, page, options),
       accessibilityTree: () =>
         Effect.fail(Kit.unsupported("capability.axTree", "WebDriver BiDi has no accessibility tree")),
       screencast: () =>
@@ -470,7 +534,7 @@ export const connect: (
             "Firefox's browsingContext.startScreencast records a WebM file on the browser's host, and streams no frames"
           )
         ),
-      video: (page) => Capture.video(state, page),
+      video: (page, options) => Capture.video(state, page, options),
       createAuthenticator: () =>
         Effect.fail(
           Kit.unsupported("capability.virtualAuthenticator", "Native virtual authenticators require Chromium CDP")
@@ -486,8 +550,10 @@ export const connect: (
         ),
       cookies: (context) => Storage.cookies(state, context),
       setCookies: (context, list) => Storage.setCookies(state, context, list),
+      deleteCookies: (context, list) => Storage.setCookies(state, context, Adapter.expired(list)),
       clearCookies: (context) => Storage.clearCookies(state, context),
-      grantPermissions: (context, origin, permissions) => Storage.grantPermissions(state, context, origin, permissions),
+      grantPermissions: (context, origin, permissions, setting) =>
+        Storage.grantPermissions(state, context, origin, permissions, setting),
       resetPermissions: (context) => Storage.resetPermissions(state, context),
       responseBody: (hop) => Network.responseBody(state, hop),
       captureRequestBody: (request, limit) => Network.captureRequestBody(state, request, limit),

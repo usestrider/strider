@@ -1597,7 +1597,14 @@ const replyMetrics = (browser: Effect.Success<typeof makeBrowser>, command: Sent
 
 /** A synthetic CDP connection folded into the real public Browser layer. */
 const sentHeaders = Effect.fnUntraced(
-  function*(holdMetrics = false, holdStart = false, holdStop = false, blockStop = false, blockStart = false) {
+  function*(
+    holdMetrics = false,
+    holdStart = false,
+    holdStop = false,
+    blockStop = false,
+    blockStart = false,
+    pdf: { holdPrint?: boolean; holdRead?: boolean } = {}
+  ) {
     const browser = yield* makeBrowser
     const ready = yield* Deferred.make<void>()
     const settled = yield* Queue.unbounded<void>()
@@ -1613,6 +1620,9 @@ const sentHeaders = Effect.fnUntraced(
     const startWriteGate = yield* Deferred.make<void>()
     const captures = yield* Queue.unbounded<Sent>()
     const preparation = yield* Queue.unbounded<Sent>()
+    const pdfCloseDeadlines: Array<Option.Option<number>> = []
+    const pdfWork = yield* Queue.unbounded<Sent>()
+    let pdfReads = 0
     yield* Effect.gen(function*() {
       while (true) {
         const command = yield* browser.next
@@ -1643,8 +1653,16 @@ const sentHeaders = Effect.fnUntraced(
           if (holdStop) continue
         }
         if (holdStart && command.method === "Page.startScreencast") continue
+        if (command.method === "Page.printToPDF" || command.method === "IO.read") {
+          yield* Queue.offer(pdfWork, command)
+          if (command.method === "Page.printToPDF" ? pdf.holdPrint : pdf.holdRead) continue
+        }
         const result = command.method === "Runtime.evaluate"
           ? { result: { type: "number", value: 2 } }
+          : command.method === "Page.printToPDF"
+          ? command.params?.transferMode === "ReturnAsStream" ? { data: "", stream: "pdf-1" } : { data: "JVBERi0=" }
+          : command.method === "IO.read"
+          ? pdfReads++ === 0 ? { data: "JVBERi0=", base64Encoded: true, eof: false } : { data: "1.7", eof: true }
           : command.method === "Browser.getVersion"
           ? {
             protocolVersion: "1.3",
@@ -1676,6 +1694,9 @@ const sentHeaders = Effect.fnUntraced(
       CdpAdapter.connect({
         ...browser.transport,
         send: Effect.fnUntraced(function*(message: string) {
+          if (JSON.parse(message).method === "IO.close") {
+            pdfCloseDeadlines.push(yield* ProtocolClient.CommandDeadline)
+          }
           if (JSON.parse(message).method === "Page.startScreencast" && blockStart) {
             yield* Queue.offer(startWrites, undefined)
             yield* Deferred.await(startWriteGate)
@@ -1754,11 +1775,116 @@ const sentHeaders = Effect.fnUntraced(
       startWriteGate,
       commands,
       screenshotWork,
+      pdfWork,
+      pdfCloseDeadlines,
       preparation,
       facts
     }
   }
 )
+
+describe("Chromium PDF printing", () => {
+  const printing = (commands: ReadonlyArray<Sent>) =>
+    commands.filter((command) =>
+      command.sessionId === "S1" &&
+      (command.method === "Page.printToPDF" || command.method.startsWith("IO.") ||
+        String(command.params?.expression).includes("document.fonts"))
+    ).map((command) =>
+      command.method === "Page.printToPDF"
+        ? [
+          command.method,
+          command.params?.generateTaggedPDF,
+          command.params?.generateDocumentOutline,
+          command.params?.transferMode
+        ]
+        : [command.method]
+    )
+
+  it.effect("sends tagging and the outline explicitly, waiting for fonts unless told not to", () =>
+    Effect.gen(function*() {
+      const h = yield* sentHeaders()
+      const page = yield* h.page.control
+      yield* page.pdf()
+      yield* page.pdf({ tagged: true, outline: true, waitForFonts: false })
+      assert.deepStrictEqual(printing(h.commands), [
+        ["Runtime.evaluate"],
+        ["Page.printToPDF", false, false, undefined],
+        ["Page.printToPDF", true, true, undefined]
+      ])
+    }).pipe(onTestClock))
+
+  it.effect("streams the PDF in the chunks Chromium reads out, and closes its handle", () =>
+    Effect.gen(function*() {
+      const h = yield* sentHeaders()
+      const page = yield* h.page.control
+      const chunks = yield* Stream.runCollect(page.pdfStream({ waitForFonts: false }))
+      assert.deepStrictEqual(chunks.map((chunk) => new TextDecoder().decode(chunk)), ["%PDF-", "1.7"])
+      yield* h.barrier
+      assert.deepStrictEqual(printing(h.commands), [
+        ["Page.printToPDF", false, false, "ReturnAsStream"],
+        ["IO.read"],
+        ["IO.read"],
+        ["IO.close"]
+      ])
+    }).pipe(onTestClock))
+
+  it.effect("closes a PDF handle returned after the print deadline", () =>
+    Effect.gen(function*() {
+      const h = yield* sentHeaders(false, false, false, false, false, { holdPrint: true })
+      const page = yield* h.page.control
+      const pending = yield* Effect.forkScoped(
+        Stream.runDrain(page.pdfStream({ waitForFonts: false })).pipe(Deadline.within("1 second"), Effect.flip)
+      )
+      const print = yield* Queue.take(h.pdfWork)
+      yield* TestClock.adjust("1 second")
+      const error = yield* Fiber.join(pending)
+      assert.strictEqual(error._tag, "Timeout")
+      yield* h.browser.receive({ id: print.id, sessionId: print.sessionId, result: { data: "", stream: "late-pdf" } })
+      yield* h.barrier
+      yield* TestClock.adjust("0 millis")
+      assert.deepStrictEqual(
+        h.commands.filter((command) => command.method === "IO.close").map((command) => command.params?.handle),
+        ["late-pdf"]
+      )
+    }).pipe(onTestClock))
+
+  it.effect("closes a PDF handle outside the print deadline", () =>
+    Effect.gen(function*() {
+      const h = yield* sentHeaders()
+      const page = yield* h.page.control
+      yield* Stream.runForEach(page.pdfStream({ waitForFonts: false }), () => TestClock.adjust("2 seconds")).pipe(
+        Deadline.within("1 second")
+      )
+      yield* h.barrier
+      assert.deepStrictEqual(h.pdfCloseDeadlines, [Option.none()])
+    }).pipe(onTestClock))
+
+  for (const ending of ["failure", "interruption"] as const) {
+    it.effect(`closes a PDF handle after a read ${ending}`, () =>
+      Effect.gen(function*() {
+        const h = yield* sentHeaders(false, false, false, false, false, { holdRead: true })
+        const page = yield* h.page.control
+        const pending = yield* Effect.forkScoped(Effect.exit(Stream.runDrain(page.pdfStream({ waitForFonts: false }))))
+        yield* Queue.take(h.pdfWork)
+        const read = yield* Queue.take(h.pdfWork)
+        if (ending === "failure") {
+          yield* h.browser.receive({
+            id: read.id,
+            sessionId: read.sessionId,
+            error: { code: -32000, message: "read failed" }
+          })
+          assert.isTrue(Exit.isFailure(yield* Fiber.join(pending)))
+        } else {
+          yield* Fiber.interrupt(pending)
+        }
+        yield* h.barrier
+        assert.deepStrictEqual(
+          h.commands.filter((command) => command.method === "IO.close").map((command) => command.params?.handle),
+          ["pdf-1"]
+        )
+      }).pipe(onTestClock))
+  }
+})
 
 describe("Chromium public sent-header waiting", () => {
   it.effect("returns the snapshot for a new lookup after eviction while releasing an existing waiter", () =>
@@ -2525,6 +2651,32 @@ describe("Chromium video writer lifetime", () => {
       }
     })
 
+  it.effect("refuses invalid video options before starting a screencast or writer", () =>
+    Effect.gen(function*() {
+      let writes = 0
+      const h = yield* sentHeaders().pipe(Effect.provideService(VideoWriter.VideoWriter, {
+        write: (_frames, target) =>
+          Effect.sync(() => {
+            writes++
+            return target.path
+          })
+      }))
+      const page = yield* h.page.control
+      for (
+        const options of [
+          { size: { width: 0, height: 100 } },
+          { fps: Number.NaN },
+          { path: "relative.webm" }
+        ]
+      ) {
+        const failure = yield* page.capability(Capability.Video, options).pipe(Effect.flip)
+        assert(Capability.isCapabilityError(failure))
+        assert.strictEqual(failure.reason._tag, "InvalidInput")
+      }
+      assert.strictEqual(writes, 0)
+      assert.isFalse(h.commands.some((command) => command.method === "Page.startScreencast"))
+    }).pipe(onTestClock))
+
   it.effect("does not retain the acquisition protocol deadline in recording work", () =>
     Effect.gen(function*() {
       const deadline = yield* Deferred.make<Option.Option<number>>()
@@ -2539,7 +2691,9 @@ describe("Chromium video writer lifetime", () => {
         behavior: { _tag: "Allow", directory: "/tmp" }
       })
       const page = yield* h.page.control
-      const video = yield* page.capability(Capability.Video).pipe(Deadline.within("1 second"))
+      const video = yield* page.capability(Capability.Video, { size: { width: 800, height: 600 } }).pipe(
+        Deadline.within("1 second")
+      )
       yield* frame(h, 70)
       const recordedDeadline = yield* Deferred.await(deadline)
       yield* video.file
@@ -2549,6 +2703,23 @@ describe("Chromium video writer lifetime", () => {
         h.ackDeadlines.every(Option.isNone),
         "releasing a pending frame must also clear the acquisition deadline"
       )
+    }).pipe(onTestClock))
+
+  it.effect("prepares default-sized video without acquiring a document realm", () =>
+    Effect.gen(function*() {
+      const h = yield* sentHeaders(true).pipe(Effect.provideService(VideoWriter.VideoWriter, {
+        write: (_frames, target) => Effect.succeed(target.path)
+      }))
+      yield* h.connection.declare({ _tag: "UserContext", context: h.connection.defaultContext }, {
+        _tag: "Downloads",
+        behavior: { _tag: "Allow", directory: "/tmp" }
+      })
+      const page = yield* h.page.control
+      yield* page.capability(Capability.Video).pipe(Effect.forkScoped)
+      // No realm has been announced. Navigation can replace it while the page session survives.
+      const preparation = yield* Queue.take(h.preparation)
+      assert.strictEqual(preparation.method, "Page.getLayoutMetrics")
+      assert.notInclude(h.commands.map((command) => command.method), "Page.createIsolatedWorld")
     }).pipe(onTestClock))
 
   it.effect("keeps idle images until the recording scope closes", () =>
@@ -2568,7 +2739,9 @@ describe("Chromium video writer lifetime", () => {
       })
       const page = yield* h.page.control
       const scope = yield* Scope.make()
-      const video = yield* page.capability(Capability.Video).pipe(Scope.provide(scope))
+      const video = yield* page.capability(Capability.Video, { size: { width: 800, height: 600 } }).pipe(
+        Scope.provide(scope)
+      )
       yield* frame(h, 51, 1000)
       assert.match((yield* Deferred.await(destination)).path, /^\/tmp\/strider-.*\.webm$/)
       const first = yield* Queue.take(written)
@@ -2603,7 +2776,9 @@ describe("Chromium video writer lifetime", () => {
       })
       const page = yield* h.page.control
       const scope = yield* Scope.make()
-      const video = yield* page.capability(Capability.Video).pipe(Scope.provide(scope))
+      const video = yield* page.capability(Capability.Video, { size: { width: 800, height: 600 } }).pipe(
+        Scope.provide(scope)
+      )
       yield* frame(h, 81, 1000)
       assert.strictEqual((yield* Queue.take(written)).at, 0)
       yield* TestClock.adjust("40 millis")
@@ -2637,7 +2812,9 @@ describe("Chromium video writer lifetime", () => {
           // Reusing the page after a complete stop must establish a new clock mapping.
           for (const shift of [0, 3600]) {
             const scope = yield* Scope.make()
-            const video = yield* page.capability(Capability.Video).pipe(Scope.provide(scope))
+            const video = yield* page.capability(Capability.Video, { size: { width: 800, height: 600 } }).pipe(
+              Scope.provide(scope)
+            )
             const clock = yield* BrowserClock.CurrentClock
             const base = typeof epoch === "number"
               ? epoch + shift
@@ -2682,7 +2859,7 @@ describe("Chromium video writer lifetime", () => {
         behavior: { _tag: "Allow", directory: "/tmp" }
       })
       const page = yield* h.page.control
-      const video = yield* page.capability(Capability.Video)
+      const video = yield* page.capability(Capability.Video, { size: { width: 800, height: 600 } })
       yield* frame(h, 52)
       const error = yield* Effect.flip(video.file)
       assert(Capability.isCapabilityError(error))
@@ -2713,7 +2890,9 @@ describe("Chromium video writer lifetime", () => {
         const cast = yield* page.capability(Capability.Screencast).pipe(Scope.provide(castScope))
         yield* cast.frames.pipe(Stream.runDrain, Effect.forkIn(castScope))
         const videoScope = yield* Scope.make()
-        const video = yield* page.capability(Capability.Video).pipe(Scope.provide(videoScope))
+        const video = yield* page.capability(Capability.Video, { size: { width: 800, height: 600 } }).pipe(
+          Scope.provide(videoScope)
+        )
         yield* frame(h, 61)
         yield* Deferred.await(started)
         yield* drain
@@ -2751,7 +2930,9 @@ describe("Chromium video writer lifetime", () => {
         })
         const page = yield* h.page.control
         const scope = yield* Scope.make()
-        const video = yield* page.capability(Capability.Video).pipe(Scope.provide(scope))
+        const video = yield* page.capability(Capability.Video, { size: { width: 800, height: 600 } }).pipe(
+          Scope.provide(scope)
+        )
         yield* drain
         // No Page.screencastFrame arrives before the scope closes, as when the page never paints.
         const closing = yield* Effect.forkScoped(Scope.close(scope, Exit.void))
@@ -2796,7 +2977,9 @@ describe("Chromium video writer lifetime", () => {
           })
           const page = yield* h.page.control
           const recordingScope = yield* Scope.make()
-          const video = yield* page.capability(Capability.Video).pipe(Scope.provide(recordingScope))
+          const video = yield* page.capability(Capability.Video, { size: { width: 800, height: 600 } }).pipe(
+            Scope.provide(recordingScope)
+          )
           const file = yield* Effect.forkScoped(Effect.exit(video.file))
           if (mode !== "empty") {
             yield* frame(h, 71)
@@ -2884,7 +3067,7 @@ describe("Chromium video writer lifetime", () => {
         })
         const page = yield* h.page.control
         const scope = yield* Scope.make()
-        const video = yield* page.capability(Capability.Video).pipe(
+        const video = yield* page.capability(Capability.Video, { size: { width: 800, height: 600 } }).pipe(
           Scope.provide(scope),
           Deadline.withDefaultBudget("2 seconds")
         )
@@ -3853,7 +4036,7 @@ const initScriptPage = Effect.fnUntraced(function*() {
   const browser = yield* makeBrowser
   const ready = yield* Deferred.make<void>()
   const live = new Map<string, string>()
-  const holding = new Set<string>()
+  const holding = new Map<string, number>()
   const held = yield* Queue.unbounded<Effect.Effect<void>>()
   const rejected: Array<string> = []
   let nextIdentifier = 0
@@ -3896,9 +4079,12 @@ const initScriptPage = Effect.fnUntraced(function*() {
   yield* Effect.gen(function*() {
     while (true) {
       const command = yield* browser.next
-      const reply = browser.receive({ id: command.id, sessionId: command.sessionId, ...answer(command) })
-      if (holding.has(command.method)) {
-        holding.delete(command.method)
+      const answered = answer(command)
+      const reply = browser.receive({ id: command.id, sessionId: command.sessionId, ...answered })
+      const holds = holding.get(command.method) ?? 0
+      if (holds > 0) {
+        if (holds === 1) holding.delete(command.method)
+        else holding.set(command.method, holds - 1)
         yield* Queue.offer(held, reply)
         continue
       }
@@ -3931,8 +4117,12 @@ const initScriptPage = Effect.fnUntraced(function*() {
     live,
     /** The identifiers whose removal was rejected because Chromium no longer had them. */
     rejected,
-    /** Holds the reply to the next command of this method; the returned effect waits for it and returns the reply. */
-    hold: (method: string) => Effect.sync(() => holding.add(method)).pipe(Effect.as(Queue.take(held)))
+    /**
+     * Holds the reply to one more command of this method; the returned effect waits for the next held reply, in the
+     * order the commands arrived, and returns it.
+     */
+    hold: (method: string) =>
+      Effect.sync(() => holding.set(method, (holding.get(method) ?? 0) + 1)).pipe(Effect.as(Queue.take(held)))
   }
 })
 
@@ -3956,29 +4146,37 @@ describe("Chromium init-script writes cut short by a deadline", () => {
       assert.deepStrictEqual(h.rejected, [], "a script was removed twice")
     }).pipe(onTestClock))
 
+  // The replacing declaration's caller gives its commands 10 ms. That write's removal gets no reply in time, so the
+  // declaration fails, and its release rewrites the scripts under the same caller's timeout: it asks for the removal
+  // again, and that reply is held too. Holding both leaves no reply to race the real 10 ms timer.
   it.effect("keeps the next declaration working after a remove whose reply also misses CommandTimeout", () =>
     Effect.gen(function*() {
       const h = yield* initScriptPage()
       yield* h.page.addInitScript({ source: "self.first = true" })
       const remove = yield* h.hold("Page.removeScriptToEvaluateOnNewDocument")
+      const reask = yield* h.hold("Page.removeScriptToEvaluateOnNewDocument")
       const replacing = yield* Effect.forkScoped(
         h.page.addInitScript({ source: "self.second = true" }).pipe(
           Protocol.withCommandTimeout("10 millis"),
           Effect.exit
         )
       )
-      const reply = yield* remove
-      // Wait for the independent write's real command timer, not the operation's test clock.
+      const removed = yield* remove
+      const rejectedLate = yield* reask
+      // Wait for the independent writes' real command timers, not the operation's test clock.
       assert(Exit.isFailure(yield* Fiber.join(replacing)))
       // Chromium removed the script; its reply comes after the command wait ended.
-      yield* reply
+      yield* removed
       yield* TestClock.adjust("0 millis")
       const next = yield* Effect.exit(h.page.addInitScript({ source: "self.third = true" }))
       assert(Exit.isSuccess(next), `the next declaration failed: ${Exit.isFailure(next) ? String(next.cause) : ""}`)
-      // Nothing told Strider the removal took effect, so the next write asked again, and Chromium's answer settled it.
-      assert.deepStrictEqual(h.rejected, ["script-1"], "the unanswered removal was not asked again exactly once")
+      // Chromium's rejection of the release's re-ask came after its command wait ended too, so the removal was still
+      // unconfirmed; the next declaration asked once more, and that answer settled it.
+      yield* rejectedLate
+      yield* TestClock.adjust("0 millis")
+      assert.deepStrictEqual(h.rejected, ["script-1", "script-1"], "the unanswered removal was not settled")
       yield* h.page.addInitScript({ source: "self.fourth = true" })
-      assert.deepStrictEqual(h.rejected, ["script-1"], "a settled removal was sent again")
+      assert.deepStrictEqual(h.rejected, ["script-1", "script-1"], "a settled removal was sent again")
     }).pipe(onTestClock))
 
   it.effect("removes on release the script an add whose reply came after the deadline installed", () =>

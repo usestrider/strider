@@ -6,6 +6,7 @@
  */
 import * as Effect from "effect/Effect"
 import * as Option from "effect/Option"
+import * as Stream from "effect/Stream"
 import type * as Deadline from "../Deadline.ts"
 import type * as Diagnostics from "../Diagnostics.ts"
 import * as Locator from "../Locator.ts"
@@ -13,6 +14,7 @@ import * as Page from "../Page.ts"
 import * as Reason from "../Reason.ts"
 import type * as Target from "../Target.ts"
 import type * as Adapter from "./adapter.ts"
+import * as BrowserClock from "./browserClock.ts"
 import * as LocatorImpl from "./locator.ts"
 import type * as Model from "./model.ts"
 import * as Operation from "./operation.ts"
@@ -101,28 +103,205 @@ const elementBox = (
     return Option.some({ x: x + scroll.x, y: y + scroll.y, width: response.rect.width, height: response.rect.height })
   })
 
+/** The page's current documents, its frames' included, each with the frame it is the document of. */
+const documentsOf = (
+  state: Model.PageState,
+  page: Model.PageEntry
+): ReadonlyArray<{ readonly frame: Target.NavigableId; readonly document: Target.DocumentId }> => {
+  const documents: Array<{ readonly frame: Target.NavigableId; readonly document: Target.DocumentId }> = []
+  if (state.status._tag === "Open") documents.push({ frame: page.id, document: state.status.document.id })
+  for (const frame of state.frames) {
+    if (Option.isSome(frame.document)) documents.push({ frame: frame.id, document: frame.document.value })
+  }
+  return documents
+}
+
+/**
+ * Runs `self` with the animations of every document of the page stopped (the engine's `animationsStop`), and
+ * resumes them however it exits. Stopping them can add frames, as one an end event's handler attaches, and the
+ * page reports them before the browser's events about them arrive, so each stopped document answers with the
+ * count of its child frames with animations to stop (a frame still loading has none), and preparation waits, within the operation's deadline, until the page's state holds that
+ * many frames with a document under each stopped document's frame, stopping each document new to it, before
+ * `self` runs. A document that has gone has nothing to resume, and a resumption that fails, or that the page
+ * doesn't answer within 5 seconds, leaves the capture's own result as it is.
+ */
+const animationsStopped = <A, E>(
+  runtime: Runtime.Runtime,
+  page: Model.PageEntry,
+  operation: string,
+  record: Operation.Record,
+  self: Effect.Effect<A, E>
+): Effect.Effect<A, E | Page.PageError | Target.TargetGone | Deadline.Timeout> => {
+  const token = record.id
+  return Effect.acquireUseRelease(
+    // Each stopped document, with the child frame count it answered; it is here from before its stop is sent, so
+    // a stop cut short is undone on release too
+    Effect.sync(() => new Map<Target.DocumentId, number>()),
+    (stopped) => {
+      const stop = (document: Target.DocumentId) =>
+        Runtime.sendToDocument(runtime, page, document, { op: "animationsStop", token }, record.id).pipe(
+          Effect.mapError(failed(operation, record)),
+          (stopping) =>
+            record.bound(stopping, () => Option.some("The page didn't stop its animations before the deadline")),
+          Effect.map((answer) => {
+            // A document that has gone has no frames to wait for
+            stopped.set(document, Option.isSome(answer) && answer.value._tag === "Animations" ? answer.value.frames : 0)
+          })
+        )
+      const fresh = (state: Model.PageState) =>
+        documentsOf(state, page).filter(({ document }) => !stopped.has(document))
+      /** Whether the state holds, under each stopped document's frame, as many frames with a document as it has. */
+      const known = (state: Model.PageState) =>
+        documentsOf(state, page).every(({ document, frame }) => {
+          const frames = stopped.get(document)
+          return frames === undefined ||
+            state.frames.filter((each) => each.parent === frame && Option.isSome(each.document)).length >= frames
+        })
+      return Effect.gen(function*() {
+        while (true) {
+          const state = yield* page.state.get
+          const next = fresh(state)
+          if (next.length > 0) {
+            for (const { document } of next) stopped.set(document, 0)
+            yield* Effect.forEach(next, ({ document }) => stop(document), { concurrency: "unbounded", discard: true })
+            continue
+          }
+          if (known(state)) break
+          const changed = yield* page.state.changes.pipe(
+            Stream.filter((state) => fresh(state).length > 0 || known(state)),
+            Stream.runHead,
+            BrowserClock.until(record.budget.at)
+          )
+          if (Option.isNone(changed)) {
+            return yield* Effect.fail(
+              record.timeout(Option.some("The browser didn't report the page's frames before the deadline"))
+            )
+          }
+        }
+        return yield* self
+      })
+    },
+    (stopped) =>
+      Effect.forEach(
+        stopped.keys(),
+        (document) =>
+          Runtime.sendToDocument(runtime, page, document, { op: "animationsResume", token }, record.id).pipe(
+            BrowserClock.timeoutOption(5000),
+            Effect.ignore
+          ),
+        { concurrency: "unbounded", discard: true }
+      ).pipe(Operation.detached)
+  )
+}
+
+/**
+ * Covers what each locator matches with a box of `color`, in its frame's document, adding each document drawn in
+ * to `documents`. A locator that matches nothing masks nothing: a mask isn't a target.
+ */
+const drawMasks = (
+  runtime: Runtime.Runtime,
+  page: Model.PageEntry,
+  masks: ReadonlyArray<Locator.ReadonlyLocator>,
+  color: string,
+  token: string,
+  documents: Set<Target.DocumentId>,
+  operation: string,
+  record: Operation.Record
+): Effect.Effect<void, Page.PageError | Target.TargetGone | Deadline.Timeout> =>
+  Effect.forEach(masks, (locator) =>
+    Effect.gen(function*() {
+      if (!(locator instanceof LocatorImpl.LocatorImpl) || locator.owner.page.id !== page.id) {
+        return yield* Effect.die(new Error("Page.screenshot: a mask's locator belongs to another page"))
+      }
+      const answer = yield* Runtime.sendRouted(
+        runtime,
+        page,
+        { op: "mask", steps: locator.steps, color, token },
+        record.id,
+        record.budget.at,
+        // Owned before the request can draw, so a capture cut short before the reply still removes its boxes
+        (document) => documents.add(document)
+      ).pipe(Effect.mapError(failed(operation, record)))
+      const response = answer.response
+      if (response._tag === "Masked") return
+      if (response._tag === "InvalidColor") {
+        return yield* Effect.fail(invalid(operation, record.id, "maskColor", "a CSS color", `${color} isn't one`))
+      }
+      if (response._tag === "NoMatch" || response._tag === "StaleRef") return
+      return yield* Effect.fail(
+        invalid(
+          operation,
+          record.id,
+          "mask",
+          "locators of the page",
+          `${locator.description}: the engine answered ${response._tag}`
+        )
+      )
+    }), { discard: true })
+
+/**
+ * Removes a capture's masks from every document it may have drawn them in; a document that went took them with
+ * it. One that doesn't answer within 5 seconds keeps its boxes, and the capture's own result stays as it is.
+ */
+const removeMasks = (
+  runtime: Runtime.Runtime,
+  page: Model.PageEntry,
+  token: string,
+  documents: ReadonlySet<Target.DocumentId>,
+  id: Diagnostics.OperationId
+): Effect.Effect<void> =>
+  Effect.forEach(
+    documents,
+    (document) =>
+      Runtime.sendToDocument(runtime, page, document, { op: "unmask", token }, id).pipe(
+        // Interruptible inside the release, so the bound can end it
+        Effect.interruptible,
+        BrowserClock.timeoutOption(5000),
+        Effect.ignore
+      ),
+    { discard: true, concurrency: "unbounded" }
+  ).pipe(
+    // Removing them is cleanup, which no operation's deadline ends
+    Operation.detached
+  )
+
+/** Distinguishes each capture's masks from another's drawn in the same document. */
+let masksDrawn = 0
+
 /** `page.screenshot`. */
 export const screenshot = (
   runtime: Runtime.Runtime,
   page: Model.PageEntry,
-  options: Page.ScreenshotOptions | undefined
+  options: Page.ControlScreenshotOptions | undefined
 ): Effect.Effect<Uint8Array, Page.PageError | Target.TargetGone | Deadline.Timeout> => {
   const operation = "Page.screenshot"
   const area = options?.area ?? "viewport"
   const areaName = typeof area === "string" ? area : area.element !== undefined ? "element" : "clip"
   const format = options?.format ?? "png"
+  const animations = options?.animations ?? "allow"
   return Effect.gen(function*() {
     const record = yield* Operation.record
     const id = record.id
     const budget = record.budget
     const quality = options?.quality
     const validQuality = quality !== undefined && Number.isInteger(quality) && quality >= 0 && quality <= 100
-    if (format === "jpeg" && !validQuality) {
+    if (format !== "png" && format !== "jpeg" && format !== "webp") {
       return yield* Effect.fail(
-        invalid(operation, id, "quality", "a JPEG quality from 0 to 100", `${quality} isn't one`)
+        invalid(operation, id, "format", "\"png\", \"jpeg\", or \"webp\"", `${String(format)} isn't one`)
       )
     }
-    const capture = Effect.gen(function*() {
+    if (format !== "png" && !validQuality) {
+      return yield* Effect.fail(
+        invalid(
+          operation,
+          id,
+          "quality",
+          `a ${format === "jpeg" ? "JPEG" : "WebP"} quality, an integer from 0 through 100`,
+          `${quality} isn't one`
+        )
+      )
+    }
+    const prepared = Effect.gen(function*() {
       let clip = Option.none<Box>()
       if (typeof area !== "string" && area.clip !== undefined) {
         const { height, width, x, y } = area.clip
@@ -149,9 +328,22 @@ export const screenshot = (
         }
         clip = box
       }
+      const masks = options?.mask ?? []
+      if (masks.length === 0) return yield* shoot(clip)
+      const token = `${id}:${++masksDrawn}`
+      return yield* Effect.acquireUseRelease(
+        Effect.sync(() => new Set<Target.DocumentId>()),
+        (documents) =>
+          drawMasks(runtime, page, masks, options?.maskColor ?? "#FF00FF", token, documents, operation, record).pipe(
+            Effect.andThen(shoot(clip))
+          ),
+        (documents) => removeMasks(runtime, page, token, documents, id)
+      )
+    })
+    const shoot = Effect.fnUntraced(function*(clip: Option.Option<Box>) {
       const captureOptions: Adapter.ScreenshotOptions = {
         format,
-        quality: format === "jpeg" && quality !== undefined ? Option.some(quality) : Option.none(),
+        quality: format !== "png" && quality !== undefined ? Option.some(quality) : Option.none(),
         clip,
         fullPage: area === "fullPage",
         scale: options?.scale ?? "device",
@@ -168,6 +360,10 @@ export const screenshot = (
           record.bound(capturing, () => Option.some("The browser didn't finish the capture before the deadline"))
       )
     })
+    // The animations stop before the element is measured, so its box is where the capture shows it
+    const capture = animations === "disabled"
+      ? animationsStopped(runtime, page, operation, record, prepared)
+      : prepared
     const guard = runtime.model.adapter.captureGuard
     return yield* (guard === undefined ? capture : guard.run(page.id, capture).pipe(
       Effect.mapError((error) =>
@@ -184,6 +380,7 @@ export const screenshot = (
       attributes: {
         "browser.page.id": page.id,
         "browser.screenshot.area": areaName,
+        "browser.screenshot.animations": animations,
         "browser.screenshot.format": format,
         "browser.screenshot.scale": options?.scale ?? "device"
       }
@@ -215,6 +412,52 @@ const inches = (length: Page.Length): number => {
   }
 }
 
+/** `pdf`'s options, checked, as the adapter takes them. */
+const pdfSettings = (
+  operation: string,
+  id: Diagnostics.OperationId,
+  options: Page.PdfOptions | undefined
+): Effect.Effect<Adapter.PdfOptions, Page.PageError> => {
+  const paper = options?.paper ?? "letter"
+  const size = typeof paper === "string"
+    ? papers[paper]
+    : { width: inches(paper.width), height: inches(paper.height) }
+  if (!(size.width > 0 && size.height > 0)) {
+    return Effect.fail(invalid(operation, id, "paper", "a positive width and height", "It has none"))
+  }
+  const scale = options?.scale ?? 1
+  if (!(scale >= 0.1 && scale <= 2)) {
+    return Effect.fail(invalid(operation, id, "scale", "a factor from 0.1 to 2", `${scale} isn't one`))
+  }
+  if (options?.outline === true && options.tagged !== true) {
+    return Effect.fail(
+      invalid(operation, id, "outline", "a tagged PDF (`tagged: true`)", "The outline is built from the tags")
+    )
+  }
+  const margin = (length: Page.Length | undefined) => length === undefined ? 0 : inches(length)
+  const margins = options?.margins
+  return Effect.succeed({
+    landscape: options?.landscape ?? false,
+    printBackground: options?.background ?? false,
+    scale,
+    paperWidth: size.width,
+    paperHeight: size.height,
+    margins: {
+      top: margin(margins?.top),
+      bottom: margin(margins?.bottom),
+      left: margin(margins?.left),
+      right: margin(margins?.right)
+    },
+    pageRanges: Option.fromUndefinedOr(options?.pageRanges),
+    header: Option.fromUndefinedOr(options?.header),
+    footer: Option.fromUndefinedOr(options?.footer),
+    preferCssPageSize: options?.preferCssPageSize ?? false,
+    tagged: options?.tagged ?? false,
+    outline: options?.outline ?? false,
+    waitForFonts: options?.waitForFonts ?? true
+  })
+}
+
 /** `page.pdf`. */
 export const pdf = (
   runtime: Runtime.Runtime,
@@ -224,43 +467,45 @@ export const pdf = (
   const operation = "Page.pdf"
   return Effect.gen(function*() {
     const record = yield* Operation.record
-    const id = record.id
-    const paper = options?.paper ?? "letter"
-    const size = typeof paper === "string"
-      ? papers[paper]
-      : { width: inches(paper.width), height: inches(paper.height) }
-    if (!(size.width > 0 && size.height > 0)) {
-      return yield* Effect.fail(invalid(operation, id, "paper", "a positive width and height", "It has none"))
-    }
-    const scale = options?.scale ?? 1
-    if (!(scale >= 0.1 && scale <= 2)) {
-      return yield* Effect.fail(invalid(operation, id, "scale", "a factor from 0.1 to 2", `${scale} isn't one`))
-    }
-    const margin = (length: Page.Length | undefined) => length === undefined ? 0 : inches(length)
-    const margins = options?.margins
+    const settings = yield* pdfSettings(operation, record.id, options)
     record.markSent()
-    return yield* runtime.model.adapter.pdf(page.id, {
-      landscape: options?.landscape ?? false,
-      printBackground: options?.background ?? false,
-      scale,
-      paperWidth: size.width,
-      paperHeight: size.height,
-      margins: {
-        top: margin(margins?.top),
-        bottom: margin(margins?.bottom),
-        left: margin(margins?.left),
-        right: margin(margins?.right)
-      },
-      pageRanges: Option.fromUndefinedOr(options?.pageRanges),
-      header: Option.fromUndefinedOr(options?.header),
-      footer: Option.fromUndefinedOr(options?.footer),
-      preferCssPageSize: options?.preferCssPageSize ?? false
-    }).pipe(
-      Effect.mapError((error) => failed(operation, record)(Runtime.fromAdapter(error, id, runtime.backend))),
+    return yield* runtime.model.adapter.pdf(page.id, settings).pipe(
+      Effect.mapError((error) => failed(operation, record)(Runtime.fromAdapter(error, record.id, runtime.backend))),
       (printing) => record.bound(printing, () => Option.some("The browser didn't finish printing before the deadline"))
     )
   }).pipe(
     Effect.raceFirst(Runtime.pageEnded(page)),
     Operation.named(operation, { attributes: { "browser.page.id": page.id } })
+  )
+}
+
+/**
+ * `page.pdfStream`: the print is the operation, under its deadline; the chunks are read as the stream is pulled,
+ * and what the browser holds of the document is released when the stream ends, fails, or is interrupted.
+ */
+export const pdfStream = (
+  runtime: Runtime.Runtime,
+  page: Model.PageEntry,
+  options: Page.PdfOptions | undefined
+): Stream.Stream<Uint8Array, Page.PageError | Target.TargetGone | Deadline.Timeout> => {
+  const operation = "Page.pdfStream"
+  return Stream.unwrap(
+    Effect.gen(function*() {
+      const record = yield* Operation.record
+      const id = record.id
+      const settings = yield* pdfSettings(operation, id, options)
+      record.markSent()
+      const fail = (error: Adapter.AdapterError | Deadline.Timeout) =>
+        failed(operation, record)(Runtime.fromAdapter(error, id, runtime.backend))
+      const chunks = yield* runtime.model.adapter.pdfStream(page.id, settings).pipe(
+        Effect.mapError(fail),
+        (printing) =>
+          record.bound(printing, () => Option.some("The browser didn't finish printing before the deadline"))
+      )
+      return Stream.mapError(chunks, fail)
+    }).pipe(
+      Effect.raceFirst(Runtime.pageEnded(page)),
+      Operation.named(operation, { attributes: { "browser.page.id": page.id } })
+    )
   )
 }

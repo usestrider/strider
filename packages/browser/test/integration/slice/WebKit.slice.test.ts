@@ -15,6 +15,7 @@ import { socketConnector } from "../sockets.ts"
 import { useXvfb } from "../stockWebKit.ts"
 import { anyFrame } from "./anyFrame.ts"
 import { attaching } from "./attaching.ts"
+import { baseUrl } from "./baseUrl.ts"
 import { clientCertificates } from "./clientCertificates.ts"
 import { contents } from "./contents.ts"
 import { deadlines } from "./deadlines.ts"
@@ -78,3 +79,4 @@ screenshotBaselines("WebKit", backend)
 sharedContextChecks("WebKit", backend)
 responseSecurityCases("WebKit", backend)
 serviceWorkers("WebKit", backend)
+baseUrl("WebKit", backend)
