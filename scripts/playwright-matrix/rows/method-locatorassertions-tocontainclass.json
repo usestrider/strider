@@ -11,7 +11,7 @@
       "url": "/docs/api/browser/Expect#toContainClass"
     }
   ],
-  "notes": "Whitespace-separated class names, each required in the class list in any order; ordered arrays require equal counts. Strings only. Scalar zero/multiple matches retry with typed expectation evidence.",
+  "notes": "Whitespace-separated class names, each required in the class list in any order; ordered arrays require equal counts. Strings only. Scalar zero/multiple matches retry with typed expectation evidence. Names split on ASCII whitespace, as the class attribute does, so a nonbreaking space is part of a name; Playwright splits on JavaScript's \\s, so \"foo\\u00a0bar\" names two classes there and one here.",
   "capabilities": [],
   "requirements": []
 }

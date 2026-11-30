@@ -614,10 +614,16 @@ export const toHaveClass: DualMatcher<
  *
  * **Details**
  *
- * `expected` is split on whitespace into class names, and each must be one of the element's classes, whole and with
- * its case; the order of the names and any other classes don't matter, so `"b a"` passes for `class="a b c"` and
- * `"a"` doesn't pass for `class="ab"`. An empty string passes for any one match. Scalars retry zero or multiple
- * matches; an empty array passes when nothing matches. Failures include the observed class strings or match count.
+ * `expected` is split on ASCII whitespace (space, tab, line feed, form feed, and carriage return) into class names, as
+ * the `class` attribute is, and each must be one of the element's classes, whole and with its case; the order of the
+ * names and any other classes don't matter, so `"b a"` passes for `class="a b c"` and `"a"` doesn't pass for
+ * `class="ab"`. An empty string passes for any one match. Scalars retry zero or multiple matches; an empty array
+ * passes when nothing matches. Failures include the observed class strings or match count.
+ *
+ * **Gotchas**
+ *
+ * Other whitespace, such as a nonbreaking space, is part of a class name, as it is in the `class` attribute, so
+ * `"foo\u00a0bar"` names one class, not two.
  *
  * **Example** (Waiting for a tab to be selected)
  *
