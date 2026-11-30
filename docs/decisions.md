@@ -1589,6 +1589,10 @@ Virtual authenticators use native Chromium WebAuthn and belong to one page's sco
 
 Snapshots and role filters use the same pressed, expanded, and selected readers, with positive snapshot markers only for exactly true, and `pressed=mixed` for a mixed pressed state. Preserve the documented query defaults and ASCII case-insensitive keywords without trimming, rather than introducing browser-dependent accessibility error handling or new malformed-token defaults. Native option selection and details open state take precedence over ARIA; open ordinary details is a native exception to snapshot role gating, without admitting group expanded filters or adding summary semantics. Reject independent attribute-only snapshot parsing because it contradicts query results, and reject copying browser accessibility trees because their native/ARIA conflict resolution can differ from Strider's existing native-property query contract.
 
+## A ref names a locator by generating one in its page
+
+`normalize` turns a locator, a snapshot's ref included, into an ordinary locator: the engine in the element's document generates the first of the queries a person would write (test id, role and name, label, placeholder, alt text, title, text, then CSS from an id or `name`, then tag and `nth`) that matches that element alone there, and each iframe on the way is named the same way in the document that holds it, through the runtime's frame tree, so cross-origin frames work. Nothing is stored in a snapshot for it: the ref table is already in the page, and a locator generated at the time it is asked for describes the page as it is then, not as the snapshot saw it. Recording a locator for every node when the snapshot is taken was rejected because it would cost every snapshot the generation for refs that are never normalized, and those locators could already be ambiguous by the time they were used. Returning the chain that reached the element was rejected because a ref, or a positional chain, isn't what a person would write and doesn't survive a re-render.
+
 ## Route declaration boundary
 
 A route is in force for requests that start after its declaration returns. On Chromium, requests already underway without response interception may miss a later response route; existing response pauses select the current routes by precedence. This follows the browser's selection of interception stages at request start while keeping later handler selection current. Requiring retroactive response interception was rejected because it would require pausing responses from the start even without response routes.
@@ -2045,3 +2049,14 @@ have to read wherever a HAR points. The check is of the files as they are when t
 starts, and a directory changed while they are read or written isn't guarded against: Effect's portable
 `FileSystem` can't open a file without following links, or relative to a directory already checked, so guarding at
 the moment of use, which no second check could do, was rejected.
+
+## Firefox launches expose `TestUtils` so pages can collect garbage
+
+`Page.collectGarbage` runs on all three browsers. Chromium and stock WebKit have a protocol command for it; WebDriver
+BiDi has none, and Firefox's one way for a page to ask for a full collection is `TestUtils.gc()`, a global it gives its
+windows only with the pref `dom.testing.testutils.enabled`. Every Firefox Strider launches sets the pref, whatever the
+launch profile, as it sets the loopback proxy pref, so the page's own scripts can see `TestUtils` there. A Firefox
+Strider attaches to without the pref refuses the call as `Unsupported`, never as a call that does nothing. Leaving
+Firefox without garbage collection was rejected: a test that checks what a page leaves reachable would then run on two
+browsers of three. Setting the pref only in the `automation` profile was rejected too: a `stock` launch would lose
+the operation for a global it doesn't otherwise notice.

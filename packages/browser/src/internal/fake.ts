@@ -407,6 +407,7 @@ export const connect = (
       viewportSize: (id) =>
         Effect.map(pageOf(id), (page) => Declarations.viewportSize(registry, { page: page.id, context: page.context })),
       activatePage: (id) => Effect.asVoid(pageOf(id)),
+      collectGarbage: (id) => Effect.asVoid(pageOf(id)),
       navigate: (id, url, options) =>
         Option.isSome(options.referrer)
           ? unsupported("navigation.referrer", noRequests)

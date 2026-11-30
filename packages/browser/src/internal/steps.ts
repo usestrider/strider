@@ -83,6 +83,8 @@ const describePlain = (steps: ReadonlyArray<Engine.Step>): string =>
         return `and(page.${describeSteps(step.other)})`
       case "Or":
         return `or(page.${describeSteps(step.other)})`
+      case "Chain":
+        return `locator(page.${describeSteps(step.steps)})`
       case "Frame":
         return "frame()"
       case "AnyFrame":

@@ -3459,6 +3459,37 @@ document.getElementById("list").attachShadow({ mode: "open" }).innerHTML = '<ul>
             ])
           }), timeout)
 
+        it.effect("boolean operands in a has filter start at each candidate", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              "<b>Outside</b><section><a>A</a><b>B</b></section><section><b>C</b><b>D</b></section><section></section>"
+            )
+            const css = (selector: string): Engine.Step => ({ _tag: "Css", selector })
+            const matching = (has: ReadonlyArray<Engine.Step>) =>
+              send({
+                op: "count",
+                steps: [css("section"), {
+                  _tag: "Filter",
+                  has,
+                  hasNot: null,
+                  hasText: null,
+                  hasNotText: null,
+                  visible: null
+                }]
+              })
+            assert.strictEqual(count(yield* matching([css("a"), { _tag: "Or", other: [css("b")] }])), 2)
+            assert.strictEqual(
+              count(
+                yield* matching([css("b"), {
+                  _tag: "And",
+                  other: [css("b"), { _tag: "First" }]
+                }])
+              ),
+              2
+            )
+          }), timeout)
+
         it.effect("searches open shadow roots, and chains, filters and picks", () =>
           Effect.gen(function*() {
             const { send } = yield* open(
