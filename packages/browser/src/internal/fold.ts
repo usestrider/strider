@@ -241,16 +241,12 @@ export const make = Effect.fnUntraced(function*(options: {
   const workers = new Map<Target.RealmId, Model.WorkerEntry>()
   const downloads = new Map<Download.Id, Model.DownloadEntry>()
   const connections = new Map<NetworkConnection.Id, Model.ConnectionEntry>()
-<<<<<<< HEAD
+  /** The error each connection reported, which its close then ends it with. */
+  const connectionErrors = new Map<NetworkConnection.Id, string>()
   const prompts = new Map<Dialog.PromptId, Model.PromptEvent>()
   // Who is deciding each open dialog, recorded before the decision is sent, since a browser can report the close
   // before it answers the command that sent it
   const deciders = new Map<Dialog.PromptId, Model.DialogDecider>()
-=======
-  /** The error each connection reported, which its close then ends it with. */
-  const connectionErrors = new Map<NetworkConnection.Id, string>()
-  const prompts = new Map<Dialog.PromptId, Target.NavigableId>()
->>>>>>> origin/main
   // Popups whose URL is still unknown, until their first navigation starts
   const popupUrls = new Map<
     Target.NavigableId,
