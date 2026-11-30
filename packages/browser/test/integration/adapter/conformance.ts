@@ -102,7 +102,10 @@ const evaluate = Effect.fnUntraced(function*(
 
 /** Navigates and waits for the navigation's outcome. */
 const goto = Effect.fnUntraced(function*(world: World, navigable: Target.NavigableId, url: string) {
-  const navigation = yield* world.adapter.navigate(navigable, url, { referrer: Option.none() })
+  const navigation = yield* world.adapter.navigate(navigable, url, {
+    referrer: Option.none(),
+    referrerPolicy: Option.none()
+  })
   const ended = yield* world.facts.when("NavigationEnded", (fact) => fact.navigation === navigation)
   return { navigation, outcome: ended.outcome }
 })
@@ -1566,7 +1569,10 @@ export const conformance = (backend: Backend) =>
                 patterns: [`${origin}/auth*`],
                 phases: ["auth"]
               })
-              const navigating = yield* world.adapter.navigate(page, `${origin}/auth`, { referrer: Option.none() })
+              const navigating = yield* world.adapter.navigate(page, `${origin}/auth`, {
+                referrer: Option.none(),
+                referrerPolicy: Option.none()
+              })
                 .pipe(
                   Effect.forkChild
                 )
@@ -1601,7 +1607,10 @@ export const conformance = (backend: Backend) =>
                 patterns: [`${origin}/blocked*`],
                 phases: ["request"]
               })
-              const navigating = yield* world.adapter.navigate(page, `${origin}/blocked`, { referrer: Option.none() })
+              const navigating = yield* world.adapter.navigate(page, `${origin}/blocked`, {
+                referrer: Option.none(),
+                referrerPolicy: Option.none()
+              })
                 .pipe(
                   Effect.forkChild
                 )
@@ -1861,7 +1870,8 @@ export const conformance = (backend: Backend) =>
                     clip: Option.none(),
                     fullPage,
                     scale: "device",
-                    omitBackground: false
+                    omitBackground: false,
+                    clipScale: 1
                   })
                   const view = new DataView(png.buffer, png.byteOffset, png.byteLength)
                   assert.deepStrictEqual(
@@ -1956,7 +1966,8 @@ export const conformance = (backend: Backend) =>
                 quality: Option.none(),
                 fullPage: false,
                 scale: "device" as const,
-                omitBackground: false
+                omitBackground: false,
+                clipScale: 1
               }
               const viewport = yield* world.adapter.screenshot(page, { ...options, clip: Option.none() })
               const clipped = yield* world.adapter.screenshot(page, { ...options, clip: Option.some(region) })
@@ -2011,6 +2022,7 @@ export const conformance = (backend: Backend) =>
                 fullPage: false,
                 scale: "device",
                 omitBackground: false,
+                clipScale: 1,
                 clip: Option.some({ x: 50, y, width: 100, height: 120 })
               })
               const pixels = yield* evaluate(
@@ -2048,7 +2060,8 @@ export const conformance = (backend: Backend) =>
               clip: Option.none(),
               fullPage: false,
               scale: "device",
-              omitBackground: false
+              omitBackground: false,
+              clipScale: 1
             })
             assert.deepStrictEqual([...png.subarray(1, 4)], [0x50, 0x4e, 0x47])
             const capabilities = yield* SubscriptionRef.get(world.adapter.capabilities)
@@ -2065,7 +2078,10 @@ export const conformance = (backend: Backend) =>
               pageRanges: Option.none(),
               header: Option.none(),
               footer: Option.none(),
-              preferCssPageSize: false
+              preferCssPageSize: false,
+              tagged: false,
+              outline: false,
+              waitForFonts: true
             })
             assert.strictEqual(new TextDecoder().decode(pdf.subarray(0, 5)), "%PDF-")
           }), timeout)
@@ -2228,7 +2244,10 @@ export const conformance = (backend: Backend) =>
             }
             yield* declared
             yield* goto(world, page, `${world.site.origin}/hello`)
-            yield* world.adapter.navigate(page, `${world.site.origin}/slow-download`, { referrer: Option.none() })
+            yield* world.adapter.navigate(page, `${world.site.origin}/slow-download`, {
+              referrer: Option.none(),
+              referrerPolicy: Option.none()
+            })
             const started = yield* world.facts.when("DownloadStarted")
             const canceled = world.adapter.cancelDownload(started.download)
             const capabilities = yield* SubscriptionRef.get(world.adapter.capabilities)

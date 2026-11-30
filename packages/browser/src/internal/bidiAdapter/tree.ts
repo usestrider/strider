@@ -10,7 +10,9 @@ import * as L1Target from "../../Target.ts"
 import type * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import * as Urls from "../urls.ts"
+import * as Carry from "./carry.ts"
 import type { ContextEntry, DocumentEntry, NavigableEntry, NavigationEntry, RealmEntry, State } from "./state.ts"
+import * as Windows from "./windows.ts"
 
 // ── Ending things ─────────────────────────────────────────────────────────────────────────────────────────
 
@@ -117,6 +119,7 @@ export const removeNavigable = (
 ) =>
   Kit.removeNavigable(state.buffer, navigable, reason, evidence, (navigable, reason) => {
     cancelRestoration(navigable)
+    if (navigable.page === navigable) Carry.dropPage(state, navigable.bidi)
     for (const [key, request] of state.requests) {
       if (request.navigable === navigable) navigable.context.proxyAttempts?.delete(key)
     }
@@ -305,6 +308,8 @@ export const addNavigable = (state: State, info: {
 }, adopted: boolean): NavigableEntry | undefined => {
   const known = state.navigables.get(info.context)
   if (known !== undefined) return known
+  // The adapter's own blank tabs, which keep idle windows for reuse, are never pages
+  if (Windows.hidden(state, info.context)) return undefined
   // Firefox names no user context for a window's context as it goes (QUIRKS.md, Q178): one that never came
   // can't be placed, and isn't adopted
   if (info.userContext === null) return undefined
@@ -378,11 +383,20 @@ export const addNavigable = (state: State, info: {
   return navigable
 }
 
+/** Adds a context and the frames in it, as a rebuild from the tree finds them, returning the context's navigable. */
+export const addTree = (state: State, info: BrowsingContext.Info, adopted: boolean): NavigableEntry | undefined => {
+  const navigable = addNavigable(state, info, adopted)
+  for (const child of info.children ?? []) addTree(state, child, adopted)
+  return navigable
+}
+
 /** Rebuilds from a fresh tree: contexts that are gone end, new ones are adopted. */
 export const reconcile = (state: State, tree: BrowsingContext.GetTreeResult) => {
   const seen = new Set<string>()
   const visit = (info: BrowsingContext.Info) => {
     seen.add(info.context)
+    // A possible blank tab whose creation hasn't answered is held back, with its frames, as its creation event would be
+    if (Windows.hold(state, info, true)) return
     addNavigable(state, info, true)
     for (const child of info.children ?? []) visit(child)
   }

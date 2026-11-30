@@ -15,6 +15,8 @@ export const settings = (options: Browser.LaunchOptions) => ({
   profileArgs: options.profile?.args,
   profilePrefs: options.profile?.prefs,
   userDataDir: options.userDataDir,
+  temporaryDirectory: options.temporaryDirectory,
+  env: options.env,
   coreDumps: options.coreDumps
 })
 

@@ -483,7 +483,6 @@ export const declare = Effect.fnUntraced(
         const unconfirmed = yield* DeclarationCleanup.Unconfirmed
         const work = release.pipe(
           Operation.detached,
-          Effect.provideService(ProtocolClient.CommandDeadline, Option.none()),
           Effect.provideContext(registrationContext),
           Effect.provideService(DeclarationCleanup.Unconfirmed, unconfirmed),
           Effect.interruptible

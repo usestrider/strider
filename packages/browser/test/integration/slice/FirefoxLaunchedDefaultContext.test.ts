@@ -8,9 +8,9 @@ import { launchedDefaultContext } from "./launchedDefaultContext.ts"
 
 launchedDefaultContext(
   "Firefox",
-  (defaultContext) =>
-    Firefox.layer({ executablePath: firefox.executable, defaultContext }).pipe(
+  (defaultContext, process) =>
+    Firefox.layer({ executablePath: firefox.executable, defaultContext, ...process }).pipe(
       Layer.provide(Layer.mergeAll(NodeServices.layer, NodeSocket.layerWebSocketConstructor))
     ),
-  ["interception.auth", "downloads", "acceptInsecureCerts"]
+  ["interception.auth", "downloads", "acceptInsecureCerts", "userContexts.proxy.credentials"]
 )

@@ -93,6 +93,10 @@ export interface Options extends Adapter.ConnectOptions {
 const refuse = (capability: string, hint: string) => () =>
   Effect.fail(Adapter.unsent(Kit.unsupported(capability, hint)))
 
+const noClose =
+  "neither stock WebKit's inspector nor its Automation protocol has a command that ends the browser; close the " +
+  "scope a launched browser's layer runs in, which ends its processes"
+
 const noPages = "stock WebKit's inspector makes no contexts or pages, and closes none"
 
 /**
@@ -187,6 +191,7 @@ export const connect: (
       activatePage: refuse("emulation.focus", "stock WebKit's inspector has no Emulation domain"),
       navigate: (id, url, options) => Navigation.navigateByScript(state, id, url, options),
       reload: (id, options) => Navigation.reload(state, id, options),
+      collectGarbage: (id) => Navigation.collectGarbage(state, id),
       traverse: refuse(
         "navigation.traverse",
         "stock WebKit's inspector reports a traversal under the old document's URL, with no realm (QUIRKS.md, Q215)"
@@ -201,6 +206,7 @@ export const connect: (
       declare: (scope, declaration) => Declare.declare(state, scope, declaration),
       screenshot: (page, options) => Capture.screenshot(state, page, options),
       pdf: refuse("pdf", "WebKit has no print-to-PDF"),
+      pdfStream: refuse("pdf", "WebKit has no print-to-PDF"),
       accessibilityTree: refuse("capability.axTree", "WebKit reads accessibility one node at a time"),
       screencast: refuse("capability.screencast", "stock WebKit's inspector has no Screencast domain"),
       video: (id, output) => Capture.video(state, id, options.video, writer, output),
@@ -239,7 +245,8 @@ export const connect: (
       pausedResponseBody: (obligation) => Obligations.pausedResponseBody(state, obligation),
       setInputFiles: refuse("fileChooser", "stock WebKit's inspector can't set a file input's files"),
       downloadPath: refuse("downloads", "stock WebKit's inspector reports no downloads"),
-      cancelDownload: refuse("downloads.cancel", "stock WebKit's inspector reports no downloads")
+      cancelDownload: refuse("downloads.cancel", "stock WebKit's inspector reports no downloads"),
+      closeBrowser: refuse("browser.close", noClose)
     } satisfies Adapter.AdapterConnection
     if (options.automation === undefined) return attached
     return {

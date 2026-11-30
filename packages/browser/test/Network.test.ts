@@ -23,6 +23,7 @@ import type * as Model from "../src/internal/model.ts"
 import * as RouteDecision from "../src/internal/routeDecision.ts"
 import * as Routes from "../src/internal/routes.ts"
 import * as Version from "../src/internal/version.ts"
+import * as NetworkConnection from "../src/NetworkConnection.ts"
 import * as NetworkRequest from "../src/NetworkRequest.ts"
 import * as NetworkResponse from "../src/NetworkResponse.ts"
 
@@ -137,6 +138,37 @@ const writing = (
 ): Har.Writing => ({ detail: "full", include: new Set(include), bodies })
 
 const requestOf = (entry: Record<string, unknown>) => entry.request as Record<string, unknown>
+
+describe("A WebSocket's frames in a HAR", () => {
+  const clock = { wall: 0, monotonic: 0 as NetworkRequest.NetworkRequest["at"] }
+  const handshake = (): Har.Recorded => ({
+    ...recorded(request("GET", "wss://chat.example.com/socket"), undefined),
+    frames: [
+      new NetworkConnection.Frame({
+        direction: "sent",
+        payload: { _tag: "Text", text: "ping" },
+        at: 1e6 as NetworkConnection.Frame["at"]
+      }),
+      new NetworkConnection.Frame({
+        direction: "received",
+        payload: { _tag: "Binary", bytes: new Uint8Array([1, 2]) },
+        at: 2e6 as NetworkConnection.Frame["at"]
+      })
+    ]
+  })
+
+  it("are inline where bodies are embedded, and a .jsonl file, one message a line, where they are attached", () => {
+    const embedded = Har.entryOf(handshake(), clock, writing([])).entry
+    assert.strictEqual(embedded._webSocketMessages?.length, 2)
+    const { entry, files } = Har.entryOf(handshake(), clock, writing([], { _tag: "File", prefix: "bodies/" }))
+    assert.isUndefined(entry._webSocketMessages)
+    assert.strictEqual(entry.response.content._file, "bodies/Q1.0.jsonl")
+    assert.strictEqual(files.length, 1)
+    assert.strictEqual(files[0]!.path, "bodies/Q1.0.jsonl")
+    const lines = new TextDecoder().decode(files[0]!.content).trimEnd().split("\n").map((line) => JSON.parse(line))
+    assert.deepStrictEqual(lines, [...(embedded._webSocketMessages ?? [])])
+  })
+})
 
 describe("A request's body in a HAR", () => {
   const form = request("POST", "https://shop.example.com/login", {
@@ -301,6 +333,138 @@ describe("Route.fromHar", () => {
       const handler = yield* Route.fromHar(write("recording.har", bytes))
       const logo = fulfilled(yield* handler(paused("GET", "https://shop.example.com/logo.png")))
       assert.deepStrictEqual(logo.body._tag === "Uint8Array" ? Array.from(logo.body.body) : [], [1, 2, 3])
+    }).pipe(Effect.provide(NodeServices.layer)))
+
+  it.effect("reads the files a plain HAR's entries name, relative to its directory", () =>
+    Effect.gen(function*() {
+      fs.mkdirSync(path.join(directory, "plain", "bodies"), { recursive: true })
+      write("plain/bodies/logo.png", new Uint8Array([4, 5, 6]))
+      write("plain/bodies/upload.bin", new Uint8Array([7, 8]))
+      const logo = entry("GET", "https://shop.example.com/logo.png", { status: 200 })
+      const upload = entry("PUT", "https://shop.example.com/upload", { status: 200, text: "stored" })
+      const file = write(
+        "plain/plain.har",
+        harOf([
+          {
+            ...logo,
+            response: { ...logo.response, content: { size: 3, mimeType: "image/png", _file: "bodies/logo.png" } }
+          },
+          entry("PUT", "https://shop.example.com/upload", { status: 200, text: "other" }, "{}"),
+          {
+            ...upload,
+            request: {
+              ...upload.request,
+              postData: { mimeType: "application/octet-stream", text: "", _file: "bodies/upload.bin" }
+            }
+          }
+        ])
+      )
+      const handler = yield* Route.fromHar(file)
+      const answered = fulfilled(yield* handler(paused("GET", "https://shop.example.com/logo.png")))
+      assert.deepStrictEqual(answered.body._tag === "Uint8Array" ? Array.from(answered.body.body) : [], [4, 5, 6])
+      // A request's body in a file is matched as one in the entry is
+      const stored = fulfilled(
+        yield* handler({
+          phase: "request",
+          request: request("PUT", "https://shop.example.com/upload"),
+          requestBody: Effect.succeed(Option.some(new Uint8Array([7, 8])))
+        })
+      )
+      assert.strictEqual(bodyText(stored), "stored")
+    }).pipe(Effect.provide(NodeServices.layer)))
+
+  it.effect("fails as it is made, naming the file, for a _file outside the HAR's directory or missing", () =>
+    Effect.gen(function*() {
+      fs.mkdirSync(path.join(directory, "escapes"), { recursive: true })
+      write("secret.txt", "secret")
+      const named = (file: string) => {
+        const each = entry("GET", "https://shop.example.com/", { status: 200 })
+        return harOf([{
+          ...each,
+          response: { ...each.response, content: { size: 1, mimeType: "text/plain", _file: file } }
+        }])
+      }
+      for (const escaping of ["../secret.txt", path.join(directory, "secret.txt")]) {
+        const error = yield* Effect.flip(Route.fromHar(write("escapes/escapes.har", named(escaping))))
+        assert.strictEqual(error.reason._tag, "InvalidInput")
+        assert.include(error.message, escaping)
+      }
+      const missing = yield* Effect.flip(Route.fromHar(write("escapes/missing.har", named("gone.bin"))))
+      assert.strictEqual(missing.reason._tag, "ReadFailed")
+      assert.include(missing.message, "gone.bin")
+    }).pipe(Effect.provide(NodeServices.layer)))
+
+  it.effect("refuses a plain HAR body reached through a symlink outside its directory", () =>
+    Effect.gen(function*() {
+      fs.mkdirSync(path.join(directory, "linked"), { recursive: true })
+      write("private.txt", "private")
+      fs.symlinkSync(path.join(directory, "private.txt"), path.join(directory, "linked", "body.txt"))
+      const each = entry("GET", "https://shop.example.com/", { status: 200 })
+      const file = write(
+        "linked/log.har",
+        harOf([{
+          ...each,
+          response: { ...each.response, content: { size: 7, mimeType: "text/plain", _file: "body.txt" } }
+        }])
+      )
+      const error = yield* Effect.flip(Route.fromHar(file))
+      assert.strictEqual(error.reason._tag, "InvalidInput")
+      assert.include(error.message, "body.txt")
+    }).pipe(Effect.provide(NodeServices.layer)))
+
+  it.effect("reads attached bodies when the HAR path starts with parent directory segments", () =>
+    Effect.gen(function*() {
+      write("relative-body.txt", "body")
+      const each = entry("GET", "https://shop.example.com/", { status: 200 })
+      const file = write(
+        "relative.har",
+        harOf([{
+          ...each,
+          response: { ...each.response, content: { size: 4, mimeType: "text/plain", _file: "relative-body.txt" } }
+        }])
+      )
+      const handler = yield* Route.fromHar(path.relative(process.cwd(), file))
+      assert.strictEqual(bodyText(fulfilled(yield* handler(paused("GET", "https://shop.example.com/")))), "body")
+    }).pipe(Effect.provide(NodeServices.layer)))
+
+  it.effect("does not score an absent request header as a matching empty value", () =>
+    Effect.gen(function*() {
+      const url = "https://shop.example.com/empty-header"
+      const each = entry("GET", url, { status: 200, text: "empty header" })
+      const handler = yield* Route.fromHar(write(
+        "empty-header.har",
+        harOf([
+          { ...each, request: { ...each.request, headers: [{ name: "x-empty", value: "" }] } },
+          entry("GET", url, { status: 200, text: "latest" })
+        ])
+      ))
+      assert.strictEqual(bodyText(fulfilled(yield* handler(paused("GET", url)))), "latest")
+    }).pipe(Effect.provide(NodeServices.layer)))
+
+  it.effect("tells entries apart by request headers: the most matching pairs win, a tie the latest", () =>
+    Effect.gen(function*() {
+      const url = "https://shop.example.com/api/item"
+      const withHeaders = (text: string, headers: ReadonlyArray<[string, string]>) => {
+        const each = entry("GET", url, { status: 200, text })
+        return { ...each, request: { ...each.request, headers: headers.map(([name, value]) => ({ name, value })) } }
+      }
+      const file = write(
+        "headers.har",
+        harOf([
+          withHeaders("baz1", [["X-Baz", "1"], ["accept", "*/*"]]),
+          withHeaders("baz2", [["x-baz", "2"], ["accept", "*/*"]]),
+          withHeaders("baz3", [["x-baz", "3"], ["accept", "*/*"]])
+        ])
+      )
+      const handler = yield* Route.fromHar(file)
+      const sent = (headers: Record<string, string>) =>
+        handler({ phase: "request", request: request("GET", url, headers), requestBody: Effect.succeed(Option.none()) })
+          .pipe(Effect.map((decision) => bodyText(fulfilled(decision))))
+      // Names match whatever their case; values exactly
+      assert.strictEqual(yield* sent({ "x-baz": "1", accept: "*/*" }), "baz1")
+      assert.strictEqual(yield* sent({ "x-baz": "2" }), "baz2")
+      assert.strictEqual(yield* sent({ "x-baz": "4", accept: "*/*" }), "baz3")
+      assert.strictEqual(yield* sent({}), "baz3")
     }).pipe(Effect.provide(NodeServices.layer)))
 
   it.effect("fails as it is made for a file that isn't a HAR", () =>

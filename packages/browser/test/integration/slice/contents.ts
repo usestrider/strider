@@ -33,6 +33,7 @@ import * as Option from "effect/Option"
 import * as Redacted from "effect/Redacted"
 import * as Schema from "effect/Schema"
 import type * as Scope from "effect/Scope"
+import * as Stream from "effect/Stream"
 import * as Tracer from "effect/Tracer"
 import * as zlib from "node:zlib"
 import { vi } from "vitest"
@@ -42,8 +43,10 @@ import * as Runtime from "../../../src/internal/runtime.ts"
 import * as Protocol from "../../../src/protocol/Protocol.ts"
 import { pngRegion } from "../../pngRegion.ts"
 import { site } from "../adapter/harness.ts"
+import { animations } from "./animations.ts"
 import { consoleMethodReads, fullySupports, status, supports } from "./capabilities.ts"
 import { consoleCalls } from "./consoleCalls.ts"
+import { garbage } from "./garbage.ts"
 import { overlays } from "./overlays.ts"
 import { scriptTags } from "./scriptTags.ts"
 import * as SharedContext from "./sharedContext.ts"
@@ -82,6 +85,17 @@ const cssRect = (rect: { x: number; y: number; width: number; height: number }) 
   width: Pixels.Css.make(rect.width),
   height: Pixels.Css.make(rect.height)
 })
+
+/**
+ * A tall page scrolled 100 pixels down, with a green band along the viewport's bottom edge, red below it and out of
+ * view, and an element above the viewport.
+ */
+const viewportEdge = `<body style="margin:0;height:3000px;background:white">` +
+  `<div id="above" style="position:absolute;top:0;left:0;width:50px;height:50px;background:blue"></div>` +
+  `<div id="band" style="position:absolute;left:0;width:100px;height:30px;background:rgb(30,170,90)"></div>` +
+  `<div id="below" style="position:absolute;left:0;width:100px;height:100px;background:rgb(200,30,30)"></div>` +
+  `<script>const edge = 100 + document.documentElement.clientHeight; band.style.top = (edge - 30) + "px"; ` +
+  `below.style.top = edge + "px"; scrollTo(0, 100)</script></body>`
 
 /** A PNG's size, from its header. */
 const pngSize = (png: Uint8Array) => {
@@ -156,6 +170,8 @@ export const contents = (
       scriptTags(name, it)
       consoleCalls(name, it)
       overlays(it)
+      animations(it)
+      garbage(name, it)
 
       it.effect("preserves viewport assertions while a locator handler is registered", () =>
         Effect.gen(function*() {
@@ -1053,6 +1069,261 @@ export const contents = (
           assert.strictEqual(yield* inside.count, 1)
         }), timeout)
 
+      it.effect("a locator chained under another counts its nth within each match", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const page = yield* SharedContext.newPage
+          yield* page.goto(
+            fixtureUrl(
+              origin,
+              "<table><tr><td>a1</td><td>a2</td></tr><tr><td>b1</td><td>b2</td></tr><tr><td>c1</td></tr></table>"
+            ),
+            { waitUntil: "load" }
+          )
+          const second = page.getByRole("cell").nth(1).within(page.getByRole("row"))
+          assert.strictEqual(yield* second.count, 2)
+          assert.deepStrictEqual(
+            yield* Effect.forEach(yield* second.all, (cell) =>
+              cell.readText),
+            ["a2", "b2"]
+          )
+          // Each element once, in document order, though nested rows' scopes overlap
+          const firsts = page.locator("table").locator(page.locator("tr").locator(page.locator("td").first))
+          assert.deepStrictEqual(
+            yield* Effect.forEach(yield* firsts.all, (cell) =>
+              cell.readText),
+            ["a1", "b1", "c1"]
+          )
+        }), timeout)
+
+      it.effect("a locator chained in a frame reads the other locator's query in the frame's document", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const page = yield* SharedContext.newPage
+          const child = fixtureUrl(origin, "<div><input value=\"inner\"></div>")
+          yield* page.goto(
+            fixtureUrl(origin, `<div><input value="outer"></div><iframe src="${child}"></iframe>`),
+            { waitUntil: "load" }
+          )
+          const input = page.locator("input")
+          const frame = page.frame(page.locator("iframe"))
+          assert.strictEqual(yield* page.locator("div").locator(input).readValue, "outer")
+          assert.strictEqual(yield* frame.locator(input).readValue, "inner")
+          assert.strictEqual(yield* frame.locator("div").locator(input).readValue, "inner")
+          assert.strictEqual(yield* frame.locator(page.locator("div")).locator("input").readValue, "inner")
+          // Built from the same frame: the frame it shares is left out
+          assert.strictEqual(yield* frame.locator("div").locator(frame.locator("input")).readValue, "inner")
+        }), timeout)
+
+      it.effect("boolean locator operands start in the entered frame document", () =>
+        Effect.gen(function*() {
+          const { origin, crossSite } = yield* site
+          const page = yield* SharedContext.newPage
+          const child = fixtureUrl(crossSite, "<a>A</a><b>B</b><b>C</b>")
+          yield* page.goto(fixtureUrl(origin, `<a>Parent A</a><b>Parent B</b><iframe src="${child}"></iframe>`), {
+            waitUntil: "load"
+          })
+          const frame = page.frame(page.locator("iframe"))
+          const union = frame.locator("a").or(frame.locator("b"))
+          assert.deepStrictEqual(
+            yield* Effect.forEach(yield* union.all, (item) =>
+              item.readText),
+            ["A", "B", "C"]
+          )
+          assert.strictEqual(yield* frame.locator("b").and(frame.locator("b").first).readText, "B")
+        }), timeout)
+
+      it.effect("a locator names the page it was built from, at the access it was built with", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const page = yield* SharedContext.newPage
+          yield* page.goto(fixtureUrl(origin, "<button>Save</button>"), { waitUntil: "load" })
+          assert.strictEqual(page.getByRole("button").page, page)
+          const snapshot = yield* page.snapshot()
+          const [ref] = [...snapshot.refs.keys()]
+          assert.strictEqual(snapshot.ref(ref!).page, page)
+          yield* Effect.scoped(Effect.gen(function*() {
+            const reader = yield* page.inspect
+            const button = reader.getByRole("button")
+            assert.strictEqual(button.page, reader)
+            const readSnapshot = yield* reader.snapshot()
+            const [readRef] = [...readSnapshot.refs.keys()]
+            assert.strictEqual(readSnapshot.ref(readRef!).page, reader)
+            assert.strictEqual((yield* readSnapshot.ref(readRef!).normalize).page, reader)
+            assert.strictEqual(yield* button.page.locator("button").readText, "Save")
+          }))
+        }), timeout)
+
+      it.effect("normalize names an element by the first query that finds it alone in its document", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const page = yield* SharedContext.newPage
+          yield* page.goto(
+            fixtureUrl(
+              origin,
+              "<span data-testid=\"box\">Box</span><button>Save</button><div aria-label=\"Notes\"></div>" +
+                "<input placeholder=\"Search\" aria-label=\"Find\"><input aria-label=\"Find\">" +
+                "<img alt=\"Logo\" aria-label=\"Brand\"><img alt=\"Mark\" aria-label=\"Brand\">" +
+                "<span title=\"Tip\">i</span><span>Hello there</span><span id=\"slot\"></span>" +
+                "<input type=\"hidden\" name=\"token\"><b></b><b></b>"
+            ),
+            { waitUntil: "load" }
+          )
+          const named = (locator: Locator.ReadonlyLocator) =>
+            Effect.map(locator.normalize, String)
+          assert.deepStrictEqual(
+            yield* Effect.forEach([
+              page.locator("[data-testid]"),
+              page.locator("button"),
+              page.locator("div[aria-label]"),
+              page.locator("input[placeholder]"),
+              page.locator("img").first,
+              page.locator("[title]"),
+              page.locator("span").nth(2),
+              page.locator("span").nth(3),
+              page.locator("input[type=hidden]"),
+              page.locator("b").last
+            ], named),
+            [
+              `Locator(page.getByTestId("box"))`,
+              `Locator(page.getByRole("button", { name: "Save", exact: true }))`,
+              `Locator(page.getByLabel("Notes", { exact: true }))`,
+              `Locator(page.getByPlaceholder("Search", { exact: true }))`,
+              `Locator(page.getByAltText("Logo", { exact: true }))`,
+              `Locator(page.getByTitle("Tip", { exact: true }))`,
+              `Locator(page.getByText("Hello there", { exact: true }))`,
+              `Locator(page.locator("#slot"))`,
+              `Locator(page.locator("input[name=\\"token\\"]"))`,
+              `Locator(page.locator("b").nth(1))`
+            ]
+          )
+          const reason = (locator: Locator.ReadonlyLocator) =>
+            Effect.map(Effect.flip(locator.normalize), (e) =>
+              Locator.isLocatorError(e) ? e.reason._tag : e._tag)
+          assert.strictEqual(yield* reason(page.locator("table")), "NoMatch")
+          assert.strictEqual(yield* reason(page.locator("b")), "StrictViolation")
+        }), timeout)
+
+      it.effect("normalize names a snapshot's ref in nested frames by each iframe in the document that holds it", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const page = yield* SharedContext.newPage
+          const inner = fixtureUrl(origin, "<button>Go</button>")
+          const outer = fixtureUrl(origin, `<iframe title="Inner" src="${inner}"></iframe>`)
+          yield* page.goto(fixtureUrl(origin, `<iframe name="outer" src="${outer}"></iframe>`), { waitUntil: "load" })
+          yield* page.frame(page.locator("iframe")).frame(page.frame(page.locator("iframe")).locator("iframe"))
+            .getByRole("button").pipe(Expect.toBeVisible)
+          const snapshot = yield* page.snapshot()
+          const [ref] = [...snapshot.refs].find(([, node]) =>
+            node.role.role === "button"
+          )!
+          const go = yield* snapshot.ref(ref).normalize
+          assert.strictEqual(
+            String(go),
+            `Locator(page.frame(page.frame(page.locator("iframe[name=\\"outer\\"]")).getByTitle("Inner", { exact: true })).getByRole("button", { name: "Go", exact: true }))`
+          )
+          assert.strictEqual(yield* go.readText, "Go")
+        }), timeout)
+
+      it.effect("normalize checks candidates in each document across a cross-site frame", () =>
+        Effect.gen(function*() {
+          const { origin, crossSite } = yield* site
+          const page = yield* SharedContext.newPage
+          const child = fixtureUrl(
+            crossSite,
+            "<div><button data-testid=\"duplicate\">Save</button></div><button data-testid=\"duplicate\">Other</button>"
+          )
+          yield* page.goto(fixtureUrl(origin, `<button>Save</button><iframe title="Editor" src="${child}"></iframe>`), {
+            waitUntil: "load"
+          })
+          const inside = page.frame(page.getByTitle("Editor"))
+          yield* inside.getByRole("button", { name: "Save" }).pipe(Expect.toBeVisible)
+          const normalized = yield* inside.locator("div").locator("button").normalize
+          assert.strictEqual(
+            String(normalized),
+            "Locator(page.frame(page.getByTitle(\"Editor\", { exact: true })).getByRole(\"button\", { name: \"Save\", exact: true }))"
+          )
+          assert.strictEqual(yield* normalized.readText, "Save")
+          const snapshot = yield* page.snapshot()
+          const [ref] = [...snapshot.refs].find(([, node]) =>
+            node.name._tag === "Accessible" && node.name.value === "Other"
+          )!
+          const other = yield* snapshot.ref(ref).normalize
+          assert.strictEqual(yield* other.readText, "Other")
+          assert.strictEqual(other.page, page)
+        }), timeout)
+
+      it.effect("chained locators deduplicate overlapping scopes and restore document order", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const page = yield* SharedContext.newPage
+          yield* page.goto(fixtureUrl(origin, "<section><div><b>A</b></div><b>B</b></section>"), { waitUntil: "load" })
+          const scopes = page.locator("section, div")
+          const all = scopes.locator(page.locator("b"))
+          assert.deepStrictEqual(
+            yield* Effect.forEach(yield* all.all, (item) =>
+              item.readText),
+            ["A", "B"]
+          )
+          const lasts = scopes.locator(page.locator("b").last)
+          assert.deepStrictEqual(
+            yield* Effect.forEach(yield* lasts.all, (item) =>
+              item.readText),
+            ["A", "B"]
+          )
+        }), timeout)
+
+      it.effect("a chained union keeps both operands inside the outer scope", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const page = yield* SharedContext.newPage
+          yield* page.goto(fixtureUrl(origin, "<div><button>Inside</button><a>Link</a></div><a>Outside</a>"), {
+            waitUntil: "load"
+          })
+          const matches = page.locator("div").locator(page.locator("button").or(page.locator("a")))
+          assert.deepStrictEqual(
+            yield* Effect.forEach(yield* matches.all, (item) =>
+              item.readText),
+            ["Inside", "Link"]
+          )
+        }), timeout)
+
+      it.effect("normalize names an element in a frameset's frame", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const page = yield* SharedContext.newPage
+          const child = fixtureUrl(origin, "<button>Go</button>")
+          yield* page.goto(fixtureUrl(origin, `<frameset><frame name="left" src="${child}"></frameset>`), {
+            waitUntil: "load"
+          })
+          const button = page.frame(page.locator("frame")).getByRole("button")
+          yield* button.pipe(Expect.toBeVisible)
+          const go = yield* button.normalize
+          assert.strictEqual(
+            String(go),
+            `Locator(page.frame(page.locator("frame[name=\\"left\\"]")).getByRole("button", { name: "Go", exact: true }))`
+          )
+          assert.strictEqual(yield* go.readText, "Go")
+        }), timeout)
+
+      it.effect("a ref's normalized locator finds the element again after the page renders it anew", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const page = yield* SharedContext.newPage
+          yield* page.goto(fixtureUrl(origin, "<div id=\"app\"><button>Save</button></div>"), { waitUntil: "load" })
+          const snapshot = yield* page.snapshot()
+          const [ref] = [...snapshot.refs].find(([, node]) =>
+            node.role.role === "button"
+          )!
+          const save = yield* snapshot.ref(ref).normalize
+          yield* page.evaluateInMainWorld(() => {
+            document.getElementById("app")!.innerHTML = "<button>Save</button>"
+          })
+          assert.strictEqual(yield* save.readText, "Save")
+          const stale = yield* Effect.flip(snapshot.ref(ref).normalize)
+          assert.strictEqual(Locator.isLocatorError(stale) ? stale.reason._tag : stale._tag, "StaleRef")
+        }), timeout)
+
       it.effect("an XPath locator keeps only the elements its expression selects", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
@@ -1899,21 +2170,33 @@ export const contents = (
             const paragraph = yield* body.evaluateHandle((element) =>
               element.querySelector("p")!
             )
-            assert.strictEqual(yield* paragraph.evaluate((element) => element.id), "x")
+            assert.strictEqual(
+              yield* paragraph.evaluate((element) =>
+                element.id
+              ),
+              "x"
+            )
             const data = yield* page.evaluateHandle(() => ({ a: 1, list: [1, 2] }))
             assert.deepStrictEqual(yield* data.read, { a: 1, list: [1, 2] })
             // A handle passed as an argument crosses as itself
             assert.strictEqual(
-              yield* page.evaluate((value: { a: number }) => value.a + 1, data as unknown as { a: number }),
+              yield* page.evaluate((value: { a: number }) =>
+                value.a + 1, data as unknown as { a: number }),
               2
             )
-            const primitive = yield* page.evaluateHandle(() => 7)
+            const primitive = yield* page.evaluateHandle(() =>
+              7
+            )
             assert.strictEqual(yield* primitive.read, 7)
             yield* data.release
             yield* data.release
             // A new document ends the realm, and the handle with it
             yield* page.goto(fixtureUrl(origin, `<p>next</p>`), { waitUntil: "load" })
-            const gone = reasonOf(yield* Effect.exit(body.evaluate((element) => element.tagName)))
+            const gone = reasonOf(
+              yield* Effect.exit(body.evaluate((element) =>
+                element.tagName
+              ))
+            )
             assert.strictEqual(gone?._tag, "TargetGone")
           }))
         }), timeout)
@@ -1937,13 +2220,22 @@ export const contents = (
               yield* isolatedRefused(page.evaluateHandle(() =>
                 document.body
               ))
-            ) return
+            ) {
+              return
+            }
             yield* Effect.scoped(Effect.gen(function*() {
               const paragraphs = yield* Effect.forEach(
                 [0, 1, 2],
-                (index) => page.evaluateHandle((at: number) => document.querySelectorAll("p")[at]!, index)
+                (index) =>
+                  page.evaluateHandle((at: number) =>
+                    document.querySelectorAll("p")[at]!, index)
               )
-              assert.strictEqual(yield* paragraphs[1]!.evaluate((element) => element.textContent), "b")
+              assert.strictEqual(
+                yield* paragraphs[1]!.evaluate((element) =>
+                  element.textContent
+                ),
+                "b"
+              )
               yield* paragraphs[2]!.release
             })).pipe(Effect.provideService(Browser.TraceProtocolCommands, true))
           })).pipe(Effect.withTracer(tracer))
@@ -1952,7 +2244,9 @@ export const contents = (
             return typeof method === "string" && /^Runtime\.release|^script\.disown/.test(method) ? [method] : []
           })
           // The one released alone, then the other two together as the scope closed
-          if (!worlds) return
+          if (!worlds) {
+            return
+          }
           assert.deepStrictEqual(
             released,
             name === "Firefox"
@@ -2057,7 +2351,8 @@ export const contents = (
             const worlds = yield* supports("isolatedWorlds")
             const crossed = reasonOf(
               yield* Effect.exit(page.evaluate(
-                (value: { answer: number }) => value.answer,
+                (value: { answer: number }) =>
+                  value.answer,
                 secret as unknown as {
                   answer: number
                 }
@@ -2201,6 +2496,103 @@ export const contents = (
           }))
         }), timeout)
 
+      it.effect("Checks.animationFrame checks a page function again on each frame, with no DOM change", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(fixtureUrl(origin, "<p>still</p>"), { waitUntil: "load" })
+            let checks = 0
+            // The first check sets the global 300 ms later; nothing changes the DOM
+            const flag = Effect.suspend(() =>
+              ++checks === 1
+                ? page.evaluateInMainWorld(() => {
+                  setTimeout(() =>
+                    (window as { flag?: boolean }).flag = true, 300)
+                  return false
+                })
+                : page.evaluateInMainWorld(() =>
+                  (window as { flag?: boolean }).flag === true
+                )
+            )
+            yield* Expect.that(flag, Condition.make("set", (set: boolean) => set)).pipe(
+              Expect.withChecks(Expect.Checks.animationFrame(page)),
+              Deadline.within("5 seconds")
+            )
+            // A wait that only ended at its one-second cap would have checked twice
+            assert.isAbove(checks, 3)
+          }))
+        }), timeout)
+
+      it.effect("Checks.mutation checks a page function again on a DOM mutation, and not on a global's change", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(fixtureUrl(origin, "<p>still</p>"), { waitUntil: "load" })
+            let checks = 0
+            const flag = (appendAfter: number | undefined) =>
+              Effect.suspend(() =>
+                ++checks === 1
+                  ? page.evaluateInMainWorld((append: number | null) => {
+                    const global = window as { flag?: boolean }
+                    global.flag = false
+                    setTimeout(() =>
+                      global.flag = true, 50)
+                    if (append !== null) {
+                      setTimeout(() =>
+                        document.body.append(document.createElement("p")), append)
+                    }
+                    return false
+                  }, appendAfter ?? null)
+                  : page.evaluateInMainWorld(() =>
+                    (window as { flag?: boolean }).flag === true
+                  )
+              )
+            const set = Condition.make("set", (value: boolean) => value)
+            // Long enough for the global's change and many frames; a wait's cap is the unit tests' (Expect.test.ts)
+            const unseen = yield* Expect.that(flag(undefined), set).pipe(
+              Expect.withChecks(Expect.Checks.mutation(page)),
+              Deadline.within("300 millis"),
+              Effect.flip
+            )
+            assert(Expect.isExpectationFailed(unseen), String(unseen))
+            assert.strictEqual(unseen.checks.count, 1)
+            assert.strictEqual(checks, 1)
+            checks = 0
+            yield* Expect.that(flag(300), set).pipe(
+              Expect.withChecks(Expect.Checks.mutation(page)),
+              Deadline.within("5 seconds")
+            )
+            assert.strictEqual(checks, 2)
+          }))
+        }), timeout)
+
+      it.effect("Checks.mutation ends within its deadline when a dialog blocks the page it watches", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          // Closing the page at the scope's end closes the dialog left open
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* Browser.newPage({ dialogs: "leaveOpen" })
+            yield* page.goto(fixtureUrl(origin, "<p>still</p>"), { waitUntil: "load" })
+            yield* page.evaluateInMainWorld(() => {
+              setTimeout(() =>
+                confirm("Stop?"), 200)
+            })
+            const ready = page.evaluateInMainWorld(() =>
+              (window as { ready?: boolean }).ready === true
+            )
+            const started = Date.now()
+            // The watches it armed can't be released behind the dialog, and the expectation doesn't wait for them
+            yield* Expect.that(ready, Condition.make("ready", (value: boolean) => value)).pipe(
+              Expect.withChecks(Expect.Checks.mutation(page)),
+              Deadline.within("1 second"),
+              Effect.flip
+            )
+            assert.isBelow(Date.now() - started, 2000)
+          }))
+        }), timeout)
+
       it.effect("toSatisfy waits for its match, then for the page function to return true after a change", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
@@ -2238,7 +2630,9 @@ export const contents = (
             if (
               yield* isolatedRefused(Expect.toSatisfy(page.locator("#x"), () =>
                 true))
-            ) return
+            ) {
+              return
+            }
             const expected = yield* page.evaluateHandle(() => ({ text: "hello" }))
             yield* Expect.toSatisfy(
               page.locator("#x"),
@@ -2259,7 +2653,9 @@ export const contents = (
             const page = yield* SharedContext.newPage
             yield* page.goto(fixtureUrl(origin, `<p id="x">hello</p>`), { waitUntil: "load" })
             const later = async (element: Element) => {
-              await new Promise((resume) => setTimeout(resume, 20))
+              await new Promise((resume) =>
+                setTimeout(resume, 20)
+              )
               return element.textContent === "hello"
             }
             if (yield* isolatedRefused(page.locator("#x").pipe(Expect.toSatisfy(later)))) return
@@ -3480,6 +3876,18 @@ export const contents = (
                 capability: "screenshot.format"
               })
             }
+            const webp = yield* Effect.exit(page.screenshot({ format: "webp", quality: 50 }))
+            if (yield* fullySupports("screenshot.format")) {
+              assert(Exit.isSuccess(webp), String(webp))
+              // RIFF, a length, then WEBP
+              assert.strictEqual(new TextDecoder().decode(webp.value.subarray(0, 4)), "RIFF")
+              assert.strictEqual(new TextDecoder().decode(webp.value.subarray(8, 12)), "WEBP")
+            } else {
+              assert.deepInclude((reasonOf(webp) as unknown as Page.PageError).reason, {
+                _tag: "Unsupported",
+                capability: "screenshot.format"
+              })
+            }
             const missing = reasonOf(
               yield* Effect.exit(page.screenshot({ area: { element: page.locator("#none") } }))
             )
@@ -3548,6 +3956,93 @@ export const contents = (
           }))
         }), timeout)
 
+      it.effect("cuts a clip to the part the viewport shows when it isn't to go beyond it", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            // Scrolled 100 down: a green band at the viewport's bottom edge, and red below it, out of view
+            yield* page.goto(
+              fixtureUrl(origin, `<!DOCTYPE html>${viewportEdge}`),
+              { waitUntil: "load" }
+            )
+            const { height, ratio, scrolled } = yield* page.evaluateInMainWorld(() => ({
+              height: document.documentElement.clientHeight,
+              ratio: devicePixelRatio,
+              scrolled: scrollY
+            }))
+            assert.strictEqual(scrolled, 100)
+            const png = yield* page.screenshot({
+              area: { clip: cssRect({ x: 0, y: 70 + height, width: 100, height: 130 }) },
+              beyondViewport: false
+            })
+            assert.deepStrictEqual(pngSize(png), { width: 100 * ratio, height: 30 * ratio })
+            const bottom = pngRegion(png, { x: 50 * ratio, y: 28 * ratio, width: 1, height: 1 })
+            assert.deepStrictEqual(bottom[0], [30, 170, 90, 255])
+            // On the viewport it changes nothing
+            const viewport = yield* page.screenshot({ beyondViewport: false })
+            assert.deepStrictEqual(pngSize(viewport), pngSize(yield* page.screenshot()))
+          }))
+        }), timeout)
+
+      it.effect("refuses an area wholly out of view, and a full page, when a capture isn't to go beyond it", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(fixtureUrl(origin, `<!DOCTYPE html>${viewportEdge}`), { waitUntil: "load" })
+            const inputOf = (exit: Exit.Exit<Uint8Array, Page.PageError | unknown>) => {
+              const reason = (reasonOf(exit) as unknown as Page.PageError | undefined)?.reason
+              return reason?._tag === "InvalidInput" ? reason.input : reason?._tag
+            }
+            const outOfView = yield* Effect.exit(
+              page.screenshot({
+                area: { clip: cssRect({ x: 0, y: 2500, width: 50, height: 50 }) },
+                beyondViewport: false
+              })
+            )
+            assert.strictEqual(inputOf(outOfView), "area")
+            const above = yield* Effect.exit(
+              page.screenshot({ area: { element: page.locator("#above") }, beyondViewport: false })
+            )
+            assert.strictEqual(inputOf(above), "area")
+            const fullPage = yield* Effect.exit(page.screenshot({ area: "fullPage", beyondViewport: false }))
+            assert.strictEqual(inputOf(fullPage), "beyondViewport")
+          }))
+        }), timeout)
+
+      it.effect("scales a clip's image where the backend can, and refuses a scale that isn't positive", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(fixtureUrl(origin, `<!DOCTYPE html><p>hi</p>`), { waitUntil: "load" })
+            const ratio = yield* page.evaluateInMainWorld(() =>
+              devicePixelRatio
+            )
+            const doubled = yield* Effect.exit(
+              page.screenshot({ area: { clip: { ...cssRect({ x: 0, y: 0, width: 20, height: 10 }), scale: 2 } } })
+            )
+            if (yield* supports("screenshot.clipScale")) {
+              assert.isTrue(Exit.isSuccess(doubled))
+              if (Exit.isSuccess(doubled)) {
+                assert.deepStrictEqual(pngSize(doubled.value), { width: 40 * ratio, height: 20 * ratio })
+              }
+            } else {
+              assert.deepInclude((reasonOf(doubled) as unknown as Page.PageError).reason, {
+                _tag: "Unsupported",
+                capability: "screenshot.clipScale"
+              })
+            }
+            const zero = reasonOf(
+              yield* Effect.exit(
+                page.screenshot({ area: { clip: { ...cssRect({ x: 0, y: 0, width: 20, height: 10 }), scale: 0 } } })
+              )
+            ) as unknown as Page.PageError
+            assert.deepInclude(zero.reason, { _tag: "InvalidInput", input: "area" })
+          }))
+        }), timeout)
+
       it.effect("removes screenshot masks when interrupted before the drawing reply arrives", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
@@ -3588,7 +4083,9 @@ export const contents = (
             assert.strictEqual(yield* page.locator(Locator.xpath("//strider-mask")).count, 0)
             yield* Fiber.interrupt(pending)
             assert.strictEqual(
-              yield* page.evaluateInMainWorld(() => document.querySelectorAll("strider-mask").length),
+              yield* page.evaluateInMainWorld(() =>
+                document.querySelectorAll("strider-mask").length
+              ),
               0
             )
           }))
@@ -3627,7 +4124,9 @@ export const contents = (
             )
             const pending = yield* page.screenshot({ mask: [target] }).pipe(
               Deadline.within("1 second"),
-              Effect.onExit(() => Deferred.succeed(ended, undefined)),
+              Effect.onExit(() =>
+                Deferred.succeed(ended, undefined)
+              ),
               Effect.forkChild
             )
             yield* Deferred.await(cleaning)
@@ -3771,6 +4270,326 @@ export const contents = (
           }))
         }), timeout)
 
+      it.effect("hides an inline important caret color during capture and restores it", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(fixtureUrl(origin, `<input id="field" style="caret-color:rgb(255,0,0) !important">`), {
+              waitUntil: "load"
+            })
+            const field = page.locator("#field")
+            yield* field.focus()
+            assert(field instanceof LocatorImpl)
+            const adapter = field.owner.runtime.model.adapter
+            const original = adapter.screenshot
+            const color = page.evaluateInMainWorld(() =>
+              getComputedStyle(document.querySelector("input")!).caretColor
+            )
+            let during = ""
+            const hook = vi.spyOn(adapter, "screenshot").mockImplementation((...args) =>
+              color.pipe(
+                Effect.orDie,
+                Effect.tap((value) =>
+                  Effect.sync(() => {
+                    during = value
+                  })
+                ),
+                Effect.andThen(original(...args))
+              )
+            )
+            yield* Effect.addFinalizer(() =>
+              Effect.sync(() =>
+                hook.mockRestore()
+              )
+            )
+            yield* page.screenshot()
+            assert.strictEqual(yield* color, "rgb(255, 0, 0)")
+            assert.strictEqual(during, "rgba(0, 0, 0, 0)")
+          }))
+        }), timeout)
+
+      it.effect("keeps an important caret hidden until overlapping captures both end", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(fixtureUrl(origin, `<input id="field" style="caret-color:red !important">`), {
+              waitUntil: "load"
+            })
+            const field = page.locator("#field")
+            yield* field.focus()
+            assert(field instanceof LocatorImpl)
+            const adapter = field.owner.runtime.model.adapter
+            const firstReady = yield* Deferred.make<void>()
+            const secondReady = yield* Deferred.make<void>()
+            let calls = 0
+            const hook = vi.spyOn(adapter, "screenshot").mockImplementation(() =>
+              Effect.suspend(() => {
+                const ready = ++calls === 1 ? firstReady : secondReady
+                return Deferred.succeed(ready, undefined).pipe(Effect.andThen(Effect.never))
+              })
+            )
+            yield* Effect.addFinalizer(() => Effect.sync(() => hook.mockRestore()))
+            const first = yield* page.screenshot().pipe(Effect.forkChild)
+            yield* Deferred.await(firstReady)
+            const second = yield* page.screenshot().pipe(Effect.forkChild)
+            yield* Deferred.await(secondReady)
+            yield* Fiber.interrupt(first)
+            const during = yield* page.evaluateInMainWorld(() =>
+              getComputedStyle(document.querySelector("input")!).caretColor
+            )
+            yield* Fiber.interrupt(second)
+            assert.strictEqual(
+              yield* page.evaluateInMainWorld(() => getComputedStyle(document.querySelector("input")!).caretColor),
+              "rgb(255, 0, 0)"
+            )
+            assert.strictEqual(during, "rgba(0, 0, 0, 0)")
+          }))
+        }), timeout)
+
+      it.effect("hides an important caret when focus changes during a capture", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(
+              fixtureUrl(
+                origin,
+                `<input id="first" style="caret-color:red !important"><input id="second" style="caret-color:blue !important">`
+              ),
+              { waitUntil: "load" }
+            )
+            const first = page.locator("#first")
+            yield* first.focus()
+            assert(first instanceof LocatorImpl)
+            const adapter = first.owner.runtime.model.adapter
+            const ready = yield* Deferred.make<void>()
+            const hook = vi.spyOn(adapter, "screenshot").mockImplementation(() =>
+              Deferred.succeed(ready, undefined).pipe(Effect.andThen(Effect.never))
+            )
+            yield* Effect.addFinalizer(() => Effect.sync(() => hook.mockRestore()))
+            const pending = yield* page.screenshot().pipe(Effect.forkChild)
+            yield* Deferred.await(ready)
+            yield* page.locator("#second").focus()
+            const during = yield* page.evaluateInMainWorld(() => getComputedStyle(document.activeElement!).caretColor)
+            yield* Fiber.interrupt(pending)
+            assert.deepStrictEqual(
+              yield* page.evaluateInMainWorld(() =>
+                Array.from(document.querySelectorAll("input"), (input) => getComputedStyle(input).caretColor)
+              ),
+              ["rgb(255, 0, 0)", "rgb(0, 0, 255)"]
+            )
+            assert.strictEqual(during, "rgba(0, 0, 0, 0)")
+          }))
+        }), timeout)
+
+      it.effect("hides an important caret when focus moves within one shadow root", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(
+              fixtureUrl(
+                origin,
+                `<input id="first" style="caret-color:red !important"><input id="second" style="caret-color:blue !important">`
+              ),
+              { waitUntil: "load" }
+            )
+            yield* page.evaluateInMainWorld(() => {
+              const root = document.body.attachShadow({ mode: "open" })
+              for (const input of document.querySelectorAll("input")) root.append(input)
+            })
+            const first = page.locator("#first")
+            yield* first.focus()
+            assert(first instanceof LocatorImpl)
+            const adapter = first.owner.runtime.model.adapter
+            const ready = yield* Deferred.make<void>()
+            const hook = vi.spyOn(adapter, "screenshot").mockImplementation(() =>
+              Deferred.succeed(ready, undefined).pipe(Effect.andThen(Effect.never))
+            )
+            yield* Effect.addFinalizer(() => Effect.sync(() => hook.mockRestore()))
+            const pending = yield* page.screenshot().pipe(Effect.forkChild)
+            yield* Deferred.await(ready)
+            yield* page.locator("#second").focus()
+            const during = yield* page.evaluateInMainWorld(() =>
+              getComputedStyle(document.body.shadowRoot!.activeElement!).caretColor
+            )
+            yield* Fiber.interrupt(pending)
+            assert.deepStrictEqual(
+              yield* page.evaluateInMainWorld(() =>
+                Array.from(
+                  document.body.shadowRoot!.querySelectorAll("input"),
+                  (input) => getComputedStyle(input).caretColor
+                )
+              ),
+              ["rgb(255, 0, 0)", "rgb(0, 0, 255)"]
+            )
+            assert.strictEqual(during, "rgba(0, 0, 0, 0)")
+          }))
+        }), timeout)
+
+      it.effect("hides an important caret on refocus after the page changes its inline color", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(
+              fixtureUrl(
+                origin,
+                `<input id="first" style="caret-color:red !important"><input id="second" style="caret-color:blue !important">`
+              ),
+              { waitUntil: "load" }
+            )
+            const first = page.locator("#first")
+            yield* first.focus()
+            assert(first instanceof LocatorImpl)
+            const adapter = first.owner.runtime.model.adapter
+            const ready = yield* Deferred.make<void>()
+            const hook = vi.spyOn(adapter, "screenshot").mockImplementation(() =>
+              Deferred.succeed(ready, undefined).pipe(Effect.andThen(Effect.never))
+            )
+            yield* Effect.addFinalizer(() => Effect.sync(() => hook.mockRestore()))
+            const pending = yield* page.screenshot().pipe(Effect.forkChild)
+            yield* Deferred.await(ready)
+            yield* page.locator("#second").focus()
+            yield* page.evaluateInMainWorld(() => {
+              document.querySelector<HTMLInputElement>("#first")!.style.setProperty("caret-color", "green", "important")
+            })
+            yield* first.focus()
+            const during = yield* page.evaluateInMainWorld(() => getComputedStyle(document.activeElement!).caretColor)
+            yield* Fiber.interrupt(pending)
+            assert.deepStrictEqual(
+              yield* page.evaluateInMainWorld(() =>
+                Array.from(document.querySelectorAll("input"), (input) => getComputedStyle(input).caretColor)
+              ),
+              ["rgb(255, 0, 0)", "rgb(0, 0, 255)"]
+            )
+            assert.strictEqual(during, "rgba(0, 0, 0, 0)")
+          }))
+        }), timeout)
+
+      it.effect("hides the caret by inheritance in a shadow root attached during the capture", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(fixtureUrl(origin, `<body><div id="host"></div></body>`), { waitUntil: "load" })
+            const host = page.locator("#host")
+            assert(host instanceof LocatorImpl)
+            const adapter = host.owner.runtime.model.adapter
+            const original = adapter.screenshot
+            let during = ""
+            // A component attaches its shadow tree after the capture's stylesheet went in: the stylesheet doesn't
+            // reach the new root, but its elements inherit the host's transparent caret
+            const hook = vi.spyOn(adapter, "screenshot").mockImplementation((...args) =>
+              page.evaluateInMainWorld(() => {
+                const root = document.querySelector("#host")!.attachShadow({ mode: "open" })
+                root.innerHTML = "<input>"
+                return getComputedStyle(root.querySelector("input")!).caretColor
+              }).pipe(
+                Effect.orDie,
+                Effect.tap((value) =>
+                  Effect.sync(() => {
+                    during = value
+                  })
+                ),
+                Effect.andThen(original(...args))
+              )
+            )
+            yield* Effect.addFinalizer(() =>
+              Effect.sync(() =>
+                hook.mockRestore()
+              )
+            )
+            yield* page.screenshot()
+            assert.strictEqual(during, "rgba(0, 0, 0, 0)")
+          }))
+        }), timeout)
+
+      it.effect("hides a focused field's caret in every capture by default", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(
+              fixtureUrl(
+                origin,
+                `<!DOCTYPE html><body style="margin:0;background:white"><div id="field" contenteditable style="margin:10px;width:80px;height:40px;font-size:32px;line-height:40px;outline:none;caret-color:rgb(255,0,0)"></div></body>`
+              ),
+              { waitUntil: "load" }
+            )
+            yield* page.locator("#field").focus()
+            const ratio = yield* page.evaluateInMainWorld(() =>
+              devicePixelRatio
+            )
+            // Each capture of the field's box, a blink apart, so a caret that shows in any of them is seen
+            for (let i = 0; i < 6; i++) {
+              const png = yield* page.screenshot()
+              const red = pngRegion(png, { x: 10 * ratio, y: 10 * ratio, width: 80 * ratio, height: 40 * ratio })
+                .filter(([r, g, b]) => r! > 200 && g! < 80 && b! < 80)
+              assert.strictEqual(red.length, 0, `capture ${i} shows the caret`)
+              yield* page.evaluateInMainWorld(() => new Promise<void>((resolve) => setTimeout(resolve, 150)))
+            }
+          }))
+        }), timeout)
+
+      it.effect("applies a capture's style in every frame for that capture alone", () =>
+        Effect.gen(function*() {
+          const { crossSite, origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(
+              fixtureUrl(
+                origin,
+                `<!DOCTYPE html><body style="margin:0;background:white"><iframe id="frame" style="display:block;margin-top:60px;border:0;width:200px;height:100px" src="${
+                  fixtureUrl(crossSite, `<!DOCTYPE html><body style="margin:0;background:white"><p>inner</p></body>`)
+                }"></iframe></body>`
+              ),
+              { waitUntil: "load" }
+            )
+            yield* page.frame(page.locator("#frame")).locator("p").pipe(Expect.toBeVisible)
+            const ratio = yield* page.evaluateInMainWorld(() => devicePixelRatio)
+            const at = (png: Uint8Array, x: number, y: number) =>
+              pngRegion(png, { x: x * ratio, y: y * ratio, width: 1, height: 1 })[0]
+            const styled = yield* page.screenshot({ style: "body { background: rgb(0,255,0) !important }" })
+            assert.deepStrictEqual(at(styled, 150, 20), [0, 255, 0, 255])
+            assert.deepStrictEqual(at(styled, 150, 140), [0, 255, 0, 255])
+            const after = yield* page.screenshot()
+            assert.deepStrictEqual(at(after, 150, 20), [255, 255, 255, 255])
+            assert.deepStrictEqual(at(after, 150, 140), [255, 255, 255, 255])
+          }))
+        }), timeout)
+
+      it.effect("leaves no stylesheet in a document or shadow root once a styled capture ends", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(
+              fixtureUrl(
+                origin,
+                `<!DOCTYPE html><body><div id="host"></div><iframe srcdoc="<p>child</p>"></iframe><script>document.getElementById("host").attachShadow({ mode: "open" }).innerHTML = "<input>"</script></body>`
+              ),
+              { waitUntil: "load" }
+            )
+            const sheets = page.evaluateInMainWorld(() => {
+              const host = document.getElementById("host")!
+              const child = document.querySelector("iframe")!.contentDocument!
+              return [
+                document.adoptedStyleSheets.length + document.styleSheets.length,
+                host.shadowRoot!.adoptedStyleSheets.length + host.shadowRoot!.styleSheets.length,
+                child.adoptedStyleSheets.length + child.styleSheets.length
+              ]
+            })
+            const before = yield* sheets
+            const html = yield* page.readHtml
+            yield* page.screenshot({ style: "p { color: red }" })
+            assert.deepStrictEqual(yield* sheets, before)
+            assert.strictEqual(yield* page.readHtml, html)
+          }))
+        }), timeout)
+
       it.effect("prints a PDF where the backend can, and reads the document's HTML", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
@@ -3823,6 +4642,101 @@ export const contents = (
           }))
         }), timeout)
 
+      it.effect("prints a tagged or outlined PDF where the backend can, and streams one", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(fixtureUrl(origin, `<!DOCTYPE html><title>Doc</title><h1>One</h1><p>a</p><h2>Two</h2>`), {
+              waitUntil: "load"
+            })
+            const text = (bytes: Uint8Array) =>
+              new TextDecoder("latin1").decode(bytes)
+            const tagged = yield* Effect.exit(page.pdf({ tagged: true }))
+            const outlined = yield* Effect.exit(page.pdf({ outline: true, tagged: true }))
+            for (const [capability, exit] of [["pdf.tagged", tagged], ["pdf.outline", outlined]] as const) {
+              if (yield* supports(capability)) {
+                assert.isTrue(Exit.isSuccess(exit), capability)
+              } else {
+                assert.deepInclude((reasonOf(exit) as unknown as Page.PageError).reason, {
+                  _tag: "Unsupported",
+                  capability: name === "WebKit" ? "pdf" : capability
+                })
+              }
+            }
+            // A PDF's bytes are mostly compressed streams, so a failure names the marker rather than print them
+            if (Exit.isSuccess(tagged)) {
+              assert.isTrue(text(tagged.value).includes("/StructTreeRoot"), "a tagged PDF has a structure tree")
+              assert.isFalse(text(tagged.value).includes("/Outlines"), "a tagged PDF has no outline of its own")
+              assert.isFalse(text(yield* page.pdf()).includes("/StructTreeRoot"), "a PDF is untagged by default")
+            }
+            if (Exit.isSuccess(outlined)) {
+              assert.isTrue(text(outlined.value).includes("/Outlines"), "an outlined PDF has an outline")
+            }
+            // An outline is built from the tagged structure, so one without it is refused on every backend
+            const untagged = reasonOf(yield* Effect.exit(page.pdf({ outline: true })))
+            assert.deepInclude((untagged as unknown as Page.PageError).reason, {
+              _tag: "InvalidInput",
+              input: "outline"
+            })
+            const streamed = yield* Effect.exit(Stream.runCollect(page.pdfStream()))
+            if (name === "WebKit") {
+              assert.deepInclude((reasonOf(streamed) as unknown as Page.PageError).reason, {
+                _tag: "Unsupported",
+                capability: "pdf"
+              })
+            } else {
+              assert.isTrue(Exit.isSuccess(streamed))
+              if (Exit.isSuccess(streamed)) {
+                const whole = text(Uint8Array.from(streamed.value.flatMap((chunk) => [...chunk])))
+                assert.isTrue(whole.startsWith("%PDF-") && whole.trimEnd().endsWith("%%EOF"))
+              }
+            }
+          }))
+        }), timeout)
+
+      it.effect("prints once the page's fonts have loaded, or at once without waitForFonts", () =>
+        Effect.gen(function*() {
+          const { hold, origin, requested } = yield* site
+          if (!(yield* supports("pdf"))) {
+            return
+          }
+          yield* Effect.scoped(Effect.gen(function*() {
+            const font = `/held-font?${name}-${Date.now()}`
+            const release = yield* hold(font)
+            const page = yield* SharedContext.newPage
+            yield* page.goto(
+              fixtureUrl(
+                origin,
+                `<style>@font-face { font-family: Held; src: url("${font}") }</style>` +
+                  `<p style="font-family: Held">Held</p><script>document.fonts.load("16px Held")</script>`
+              ),
+              { waitUntil: "domContentLoaded" }
+            )
+            yield* requested(font)
+            // The font is held until released, so a print that finishes didn't wait for it
+            const atOnce = yield* Effect.exit(
+              name === "Firefox"
+                ? page.pdf({ waitForFonts: false }).pipe(Deadline.within("1 second"))
+                : page.pdf({ waitForFonts: false })
+            )
+            if (name === "Firefox") {
+              // Firefox's own print waits for a font that is still loading
+              assert.strictEqual(reasonOf(atOnce)?._tag, "Timeout")
+            } else {
+              assert.isTrue(Exit.isSuccess(atOnce))
+              if (Exit.isSuccess(atOnce)) {
+                assert.strictEqual(new TextDecoder().decode(atOnce.value.subarray(0, 5)), "%PDF-")
+              }
+            }
+            const waiting = yield* Effect.exit(page.pdf().pipe(Deadline.within("1 second")))
+            assert.strictEqual(reasonOf(waiting)?._tag, "Timeout")
+            yield* release
+            const printed = yield* page.pdf()
+            assert.strictEqual(new TextDecoder().decode(printed.subarray(0, 5)), "%PDF-")
+          }))
+        }), timeout)
+
       // ── Storage ──
 
       it.effect("reads, sets and removes a context's cookies, and lists what a request would send", () =>
@@ -3847,7 +4761,9 @@ export const contents = (
               })
               assert.deepStrictEqual(yield* listed, ["plain"])
               yield* page.goto(`${origin}/app/page`)
-              const token = (yield* jar.list).find((cookie) => cookie.name === "token")
+              const token = (yield* jar.list).find((cookie) =>
+                cookie.name === "token"
+              )
               assert.isDefined(token)
               assert.strictEqual(Redacted.value(token.value), "secret")
               assert.strictEqual(token.path, "/app")
@@ -3871,7 +4787,9 @@ export const contents = (
             // The loopback origin is a secure context over http, so a request to it sends a Secure cookie
             yield* jar.set({ name: "safe", value: "3", scope: { url: origin }, secure: true })
             const all = yield* jar.list
-            const token = all.find((cookie) => cookie.name === "token")!
+            const token = all.find((cookie) =>
+              cookie.name === "token"
+            )!
             assert.strictEqual(Redacted.value(token.value), "secret")
             assert.strictEqual(token.path, "/app")
             assert.deepStrictEqual(token.sameSite, Option.some("lax"))
@@ -3937,7 +4855,9 @@ export const contents = (
             // Where a context's list is the cookies its pages are sent (QUIRKS.md, Q225), this page is sent all four
             yield* page.goto(`${origin}/app/page`)
             const names = Effect.map(jar.list, (cookies) =>
-              cookies.map((cookie) => cookie.name).sort())
+              cookies.map((cookie) =>
+                cookie.name
+              ).sort())
             assert.deepStrictEqual(yield* names, ["keep", "pref_a", "pref_b", "scoped"])
             yield* jar.remove({ name: /^pref_/g })
             assert.deepStrictEqual(yield* names, ["keep", "scoped"])
@@ -4359,9 +5279,7 @@ document.getElementById("form").addEventListener("submit", (event) => {
             )
             if (yield* supports("isolatedWorlds")) {
               assert.strictEqual(
-                yield* frame.evaluate(() =>
-                  Reflect.get(window, "innerGlobal") ?? null
-                ),
+                yield* frame.evaluate(() => Reflect.get(window, "innerGlobal") ?? null),
                 null
               )
               assert.strictEqual(

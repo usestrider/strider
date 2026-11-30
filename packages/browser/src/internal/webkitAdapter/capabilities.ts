@@ -28,10 +28,12 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
     entries: [
       entry("network.sizes", "unsupported", ["size collection requires a newly created context"]),
       entry("network.sizes.request", "unsupported"),
+      entry("browser.close", "unsupported", ["stock WebKit has no command that ends the browser"]),
       entry("network.sizes.responseHeaders", "unsupported"),
       entry("network.sizes.responseBody", "unsupported"),
       entry("network.sizes.encoded", "unsupported"),
       entry("network.sizes.decoded", "unsupported"),
+      entry("network.bodyChunks", "unsupported", ["a streamed body is read whole once it has loaded"]),
       entry("network.timing.redirect", "unsupported", ["redirect responses omit native timing origins"]),
       entry("network.timing", "unsupported", ["timing collection requires a newly created context"]),
       entry("input.topLevelDesignMode", "unsupported", [noInput]),
@@ -61,15 +63,19 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
       ]),
       entry("pauseOnStart.frames", "supported", ["frames run in their page's process, which is paused"]),
       entry("pauseOnStart.workers", "supported"),
+      entry("network.serviceWorkers", "unsupported", ["service and shared workers aren't attached"]),
       entry("pauseOnStart.popups", "unsupported", [
         "a page the browser opens is found by reading the inspector's list"
       ]),
       entry("initScripts.workers", "supported", ["dedicated workers started after the script was declared"]),
       entry("input.native", "unsupported", [noInput]),
       entry("input.keyboardLayout", "unsupported", [noInput]),
+      entry("input.mediaKeys", "unsupported", [noInput]),
+      entry("input.modifierSides", "unsupported", [noInput]),
       entry("input.insertText", "unsupported", [noInput]),
       entry("input.pointerModifiers", "unsupported", [noInput]),
       entry("input.fractionalPointer", "unsupported", [noInput]),
+      entry("input.sideButtons", "unsupported", [noInput]),
       entry("input.dragAndDrop", "unsupported", [noInput]),
       entry("input.touch", "unsupported", [noInput]),
       // An intercept never sees the requests of a page a service worker controls, even those the worker passes to
@@ -87,12 +93,19 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
       ]),
       entry("interception.continueUrl", "supported"),
       entry("interception.abortReason", "unsupported", ["WebKit reports every reason as \"Blocked by Web Inspector\""]),
-      entry("interception.redirects", "partial", ["only a redirect's first hop pauses"]),
+      entry("interception.redirects", "partial", [
+        "only a redirect's first hop pauses, so a continue's header change reaches only that hop"
+      ]),
       entry("bodies", "supported"),
       entry("console", "supported", [
-        "a message with only primitive arguments is attributed to the main frame"
+        "a message names no frame (`console.frame`); one with only primitive arguments is attributed to the main " +
+        "frame's realm"
       ]),
       entry("console.arguments", "supported"),
+      entry("console.scriptIds", "supported"),
+      entry("console.frame", "unsupported", [
+        "a message's frame is always none, since WebKit names no frame or execution context for a console message"
+      ]),
       entry("console.source", "partial", [
         "the browser's \"Fetch API cannot load … due to access control checks\" arrives as an uncaught exception, " +
         "with no source: WebKit sends it on its `javascript` channel at level `error`, which Strider reads as an " +
@@ -115,6 +128,9 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
       entry("navigation.referrer", "unsupported", [
         "stock WebKit navigates by script, with the document's own referrer"
       ]),
+      entry("navigation.referrerPolicy", "unsupported", [
+        "stock WebKit navigates by script, under the document's own policy"
+      ]),
       entry("navigation.traverse", "unsupported", [
         "stock WebKit's inspector reports going back or forward under the old document's URL"
       ]),
@@ -132,10 +148,13 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
       entry("screenshot", "supported"),
       entry("screenshot.format", "partial", ["PNG only: stock WebKit's snapshotRect writes nothing else"]),
       entry("screenshot.cssScale", "unsupported", ["stock WebKit's snapshotRect captures device pixels, as PNG"]),
+      entry("screenshot.clipScale", "unsupported", ["stock WebKit's snapshotRect captures a clip at its size"]),
       entry("screenshot.omitBackground", "unsupported", ["stock WebKit's inspector has no background override"]),
       entry("pdf", "unsupported", [noPdf]),
       entry("pdf.headerFooter", "unsupported", [noPdf]),
       entry("pdf.preferCssPageSize", "unsupported", [noPdf]),
+      entry("pdf.tagged", "unsupported", [noPdf]),
+      entry("pdf.outline", "unsupported", [noPdf]),
       entry("evaluation.userActivation", "supported"),
       entry("webSocketFrames", "supported"),
       entry("networkConnections", "partial", ["no EventSource connections: WebKit reports only their request"]),
@@ -166,6 +185,7 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
       entry("workers.service", "unsupported", ["WebKit doesn't report service workers"]),
       entry("workers.evaluate", "supported"),
       entry("exceptions.kind", "supported"),
+      entry("exceptions.location", "supported"),
       entry("cookies", "partial", [
         "a context's list is the cookies its pages' documents and resources are sent"
       ]),
@@ -291,9 +311,16 @@ export const launchedCapabilities = (info: Browser.Info, video = false) => {
     "input.keyboardLayout": ["unsupported", [
       "Automation types characters and named keys, not a layout's physical keys"
     ]],
+    "input.mediaKeys": ["unsupported", ["Automation has no keys for the audio and media keys"]],
+    "input.modifierSides": ["unsupported", [
+      "WebKit sends the page no event for a modifier's second side while its first is held"
+    ]],
     "input.pointerModifiers": ["supported", []],
     "input.fractionalPointer": ["partial", [
       "Strider sends the exact point, but WebKit delivers pointer events at whole pixels, truncating the fraction"
+    ]],
+    "input.sideButtons": ["unsupported", [
+      "WebKitGTK's Automation delivers the back and forward buttons as the middle button"
     ]],
     "input.dragAndDrop": ["unsupported", ["untested with Automation's pointer"]],
     "input.touch": ["unsupported", ["WebKitGTK builds its Automation without touch"]],
@@ -302,6 +329,10 @@ export const launchedCapabilities = (info: Browser.Info, video = false) => {
       "every dialog is Unknown: stock WebKit's Automation says one is open, not which kind"
     ]],
     "close.runBeforeUnload": ["unsupported", ["stock WebKit's Automation closes a page without asking it"]],
+    "navigation.referrer": ["unsupported", ["stock WebKit's Automation navigates with no referrer of the caller's"]],
+    "navigation.referrerPolicy": ["unsupported", [
+      "stock WebKit's Automation navigates with no policy of the caller's"
+    ]],
     fileChooser: ["unsupported", [
       "a chooser a click opens is cancelled by the browser, unreported; a file input's files are set (setInputFiles)"
     ]],

@@ -14,6 +14,7 @@ describe("options a caller writes", () => {
     expect(page.screenshot({ area: { clip: rect } })).type.not.toRaiseError()
     expect(page.screenshot({ area: { element: locator } })).type.not.toRaiseError()
     expect(page.screenshot({ format: "jpeg", quality: 80 })).type.not.toRaiseError()
+    expect(page.screenshot({ format: "webp", quality: 80 })).type.not.toRaiseError()
     expect(page.screenshot({ area: { _tag: "FullPage" } })).type.toRaiseError()
   })
   it("keep a screenshot's choices exclusive", () => {
@@ -21,6 +22,7 @@ describe("options a caller writes", () => {
     expect(page.screenshot({ format: "png", quality: 80 })).type.toRaiseError()
     expect(page.screenshot({ quality: 80 })).type.toRaiseError()
     expect(page.screenshot({ format: "jpeg" })).type.toRaiseError()
+    expect(page.screenshot({ format: "webp" })).type.toRaiseError()
   })
   it("scope a cookie by a URL, or by a domain and path", () => {
     expect<{ url: string }>().type.toBeAssignableTo<CookieJar.Input["scope"]>()

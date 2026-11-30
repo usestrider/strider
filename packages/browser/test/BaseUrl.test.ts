@@ -195,6 +195,7 @@ describe("A launched default context's base URL", () => {
       }).pipe(Effect.provide(BrowserImpl.layerLaunched(
         "fake",
         { baseURL: base },
+        () => undefined,
         Fake.connect([], {
           info: new Browser.Info(Fake.info),
           capabilities: new Browser.CapabilitySet({ entries: Fake.capabilities })

@@ -672,7 +672,21 @@ export type Declaration =
     readonly maxBytes: number
     /** Reserve native encoding overhead for decoded request-byte subscriptions; legacy collectors keep their encoded limit. */
     readonly decodedRequestBytes?: true | undefined
+    /**
+     * The response bodies are read as they arrive (`responseBodyChunks`), so the backend keeps them where chunks can
+     * be read from, rather than where they last longest.
+     */
+    readonly streamed?: true | undefined
   }
+
+/**
+ * A navigation's referrer and the policy applied to it. A referrer while the navigable's extra headers set
+ * `Referer` fails with `InvalidInput`, before anything is sent.
+ */
+export interface NavigateOptions {
+  readonly referrer: Option.Option<string>
+  readonly referrerPolicy: Option.Option<Page.ReferrerPolicy>
+}
 
 /** A decision for an obligation. */
 export type Decision =
@@ -799,6 +813,8 @@ export interface ScreenshotOptions {
   readonly fullPage: boolean
   /** One image pixel per CSS pixel, or per device pixel (`screenshot.cssScale`). */
   readonly scale: "css" | "device"
+  /** A multiplier of a clip's image pixels, over `scale`: 1 unless a clip is given (`screenshot.clipScale`). */
+  readonly clipScale: number
   /** The default white background made transparent (`screenshot.omitBackground`). */
   readonly omitBackground: boolean
 }
@@ -818,6 +834,12 @@ export interface PdfOptions {
   readonly footer: Option.Option<string>
   /** The page's CSS `@page` size over `paperWidth` and `paperHeight` (`pdf.preferCssPageSize`). */
   readonly preferCssPageSize: boolean
+  /** A tagged, accessible PDF (`pdf.tagged`). */
+  readonly tagged: boolean
+  /** An outline of the document's headings (`pdf.outline`). */
+  readonly outline: boolean
+  /** Printed once `document.fonts.ready` has settled. */
+  readonly waitForFonts: boolean
 }
 
 /** A cookie, as every backend can read and write it. */
@@ -927,6 +949,7 @@ export type TargetDescription = Target.Description
 /** Why an adapter operation failed, beyond the protocol's own errors. */
 export type AdapterErrorReason =
   | Reason.BackendFailure
+  | Reason.InvalidInput
   | Page.CaptureInvalidated
   | {
     readonly _tag: "ViewportMismatch"
@@ -951,6 +974,7 @@ export class AdapterError extends Data.TaggedError("AdapterError")<{
     const reason = this.reason
     switch (reason._tag) {
       case "BackendFailure":
+      case "InvalidInput":
         return reason.message
       case "CaptureInvalidated":
         return reason.message
@@ -1004,6 +1028,11 @@ export interface ConnectOptions {
   readonly ownership: "launched" | "attached"
   /** Whether the default context accepts insecure certificates, as a launch sets for the connection's life. */
   readonly acceptInsecureCerts?: boolean | undefined
+  /**
+   * The default context's proxy, which a launch set for the whole browser. Its credentials answer the proxy's
+   * challenges in the default context, and a context created without a proxy of its own goes direct.
+   */
+  readonly proxy?: ProxyOptions | undefined
 }
 
 /** One connected backend: what L1 asks of it. */
@@ -1057,6 +1086,13 @@ export interface AdapterConnection {
    * page closed by command or by its context's removal, or a replaced document, keeps precedence.
    */
   readonly closing: (reason: Target.CloseReason) => Effect.Effect<void>
+  /**
+   * Ends the browser for every client, not only this connection: Chromium's `Browser.close`, BiDi's
+   * `browser.close`. It waits for a launched browser's exit, or else for the connection's end, and afterwards a
+   * page or the connection that ends with no more particular cause ends with `BrowserClosed`. A backend with no
+   * command that ends its browser fails with `Unsupported` (`browser.close`).
+   */
+  readonly closeBrowser: () => Effect.Effect<void, AdapterError>
 
   // Contexts and pages
   readonly createUserContext: (
@@ -1080,13 +1116,15 @@ export interface AdapterConnection {
   /** Reads the viewport declaration in force, without measuring the browser window. */
   readonly viewportSize: (page: Target.NavigableId) => Effect.Effect<Option.Option<Page.ViewportSize>, AdapterError>
   readonly activatePage: (page: Target.NavigableId) => Effect.Effect<void, AdapterError>
+  /** Runs a full garbage collection of every heap that holds a frame of the page, returning once it has. */
+  readonly collectGarbage: (page: Target.NavigableId) => Effect.Effect<void, AdapterError>
 
   // Navigation
   /** Starts a navigation and returns its id, minted before the command is sent. */
   readonly navigate: (
     navigable: Target.NavigableId,
     url: string,
-    options: { readonly referrer: Option.Option<string> }
+    options: NavigateOptions
   ) => Effect.Effect<PageNavigation.Id, AdapterError>
   readonly reload: (
     page: Target.NavigableId,
@@ -1168,6 +1206,14 @@ export interface AdapterConnection {
     options: ScreenshotOptions
   ) => Effect.Effect<Uint8Array, AdapterError>
   readonly pdf: (page: Target.NavigableId, options: PdfOptions) => Effect.Effect<Uint8Array, AdapterError>
+  /**
+   * A page printed as PDF, its bytes read in chunks as the stream is pulled; what the browser holds of it is
+   * released when the scope closes.
+   */
+  readonly pdfStream: (
+    page: Target.NavigableId,
+    options: PdfOptions
+  ) => Effect.Effect<Stream.Stream<Uint8Array, AdapterError>, AdapterError, Scope.Scope>
 
   // Capabilities: what only some backends have; the others fail with `Unsupported`
   /**
@@ -1217,6 +1263,12 @@ export interface AdapterConnection {
   ) => Effect.Effect<void, AdapterError>
   readonly resetPermissions: (context: UserContext.Id) => Effect.Effect<void, AdapterError>
   readonly responseBody: (hop: NetworkRequest.HopId) => Effect.Effect<Uint8Array, AdapterError>
+  /**
+   * A hop's body as the browser receives it: the bytes so far, then each chunk, ending when the hop has loaded. Only
+   * a backend that reports chunks has it (`network.bodyChunks`). It isn't bounded by an operation, since a body may
+   * never end.
+   */
+  readonly responseBodyChunks?: ((hop: NetworkRequest.HopId) => Stream.Stream<Uint8Array, AdapterError>) | undefined
   /**
    * The body a hop's request sent; `None` without one (Q164). Kept only where `BodyCollection` was
    * declared before the request started; `Unsupported` (`body.notCollected`, `body.redirect`) where it wasn't kept.

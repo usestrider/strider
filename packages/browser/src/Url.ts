@@ -137,6 +137,46 @@ export const Pattern = Schema.String.pipe(Schema.brand("~@usestrider/browser/Url
 export type Pattern = typeof Pattern.Type
 
 /**
+ * What a route or a HAR recording's `url` filter accepts: a URL pattern, as a `Url.Pattern` or a plain string, a
+ * `RegExp`, or a `URLPattern` object.
+ *
+ * **Details**
+ *
+ * A string is read as `Url.Pattern` says, and joined to a `baseURL` as it says. A `RegExp` is tested against the
+ * whole URL, such as `https://shop.example.com/api/items?page=2`; its `g` and `y` flags are dropped, so each URL is
+ * tested from its start. A `URLPattern` object matches as its own `test` does, so one made with
+ * `{ ignoreCase: true }` ignores case. Neither is joined to a `baseURL`. Both are recognized by their type rather
+ * than `instanceof`, so one made in another realm, such as a `node:vm` context, works too.
+ *
+ * **Gotchas**
+ *
+ * - The browser can't match a `RegExp` or a `URLPattern` object itself, so a route given one pauses every request
+ *   while it is registered, and Strider decides in Node whether it matches. Each request, matched or not, waits for
+ *   that round trip. A string pattern can pause fewer: a glob, an exact URL, or the fixed start of a `URLPattern`
+ *   string, up to its first `:name` or other variable part, so it can still pause some requests it doesn't match.
+ *
+ * **Example** (Routing with a `RegExp` and a case-insensitive `URLPattern`)
+ *
+ * ```ts import.meta.vitest
+ * import { Page, Route } from "@usestrider/browser"
+ * import { Effect } from "effect"
+ *
+ * const blockTracking = Effect.fn("blockTracking")(function*(page: Page.Page) {
+ *   yield* page.route(/\.(png|jpe?g)$/, () => Route.abort())
+ *   yield* page.route(
+ *     new URLPattern({ pathname: "/Analytics/*" }, { ignoreCase: true }),
+ *     () => Route.abort()
+ *   )
+ * })
+ * ```
+ *
+ * @stability unstable
+ * @category models
+ * @since 0.1.0
+ */
+export type Filter = Pattern | string | RegExp | URLPattern
+
+/**
  * Schema for an origin: scheme, host, and port, such as `https://shop.example.com`.
  *
  * **Details**

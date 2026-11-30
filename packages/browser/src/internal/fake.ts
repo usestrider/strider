@@ -15,6 +15,7 @@
  * Whitespace is ignored, and anything else fails the layer's construction as a defect, naming where.
  */
 import * as Clock from "effect/Clock"
+import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Headers from "effect/http/Headers"
 import * as Option from "effect/Option"
@@ -24,6 +25,7 @@ import type * as Browser from "../Browser.ts"
 import * as NetworkRequest from "../NetworkRequest.ts"
 import * as NetworkResponse from "../NetworkResponse.ts"
 import type * as PageNavigation from "../PageNavigation.ts"
+import * as Transport from "../protocol/Transport.ts"
 import * as Target from "../Target.ts"
 import type * as UserContext from "../UserContext.ts"
 import * as Adapter from "./adapter.ts"
@@ -92,6 +94,8 @@ interface FakePage {
 
 const noDom = "Browser.layerTest's pages have no DOM"
 
+const noRequests = "the fake's navigations send no requests"
+
 const unsupported = (capability: string, hint = noDom) =>
   Effect.fail(new Adapter.AdapterError({ reason: { _tag: "Unsupported", capability, hint } }))
 
@@ -122,10 +126,13 @@ const sameCookie = (a: Adapter.Cookie, b: Adapter.Cookie) => {
 /** What the fake can do, as `Browser.layerTest` makes its `CapabilitySet` of. */
 export const capabilities: ReadonlyArray<Browser.CapabilityEntry> = [
   entry("userContexts", "supported"),
+  entry("browser.close", "supported", ["ends the fake's connection"]),
   entry("prompts", "supported"),
   entry("prompts.kind", "supported"),
   entry("popups.opener", "supported"),
   entry("close.runBeforeUnload", "supported", ["no page has a document to ask"]),
+  entry("navigation.referrer", "unsupported", [noRequests]),
+  entry("navigation.referrerPolicy", "unsupported", [noRequests]),
   entry("engine", "unsupported", [noDom]),
   entry("boundingBox.frameTransforms", "unsupported", [noDom]),
   entry("isolatedWorlds", "unsupported", [noDom]),
@@ -139,6 +146,8 @@ export const capabilities: ReadonlyArray<Browser.CapabilityEntry> = [
   entry("console.arguments", "unsupported", ["the timeline has no console messages"]),
   entry("console.source", "unsupported", ["the timeline has no console messages"]),
   entry("console.method", "unsupported", ["the timeline has no console messages"]),
+  entry("console.scriptIds", "unsupported", ["the timeline has no console messages"]),
+  entry("console.frame", "unsupported", ["the timeline has no console messages"]),
   entry("fileChooser", "unsupported", [noDom]),
   entry("downloads", "unsupported", ["the timeline has no downloads"]),
   entry("screenshot", "unsupported", ["nothing is painted"]),
@@ -353,6 +362,7 @@ export const connect = (
           : Effect.succeed(page)
       })
 
+    const ended = yield* Deferred.make<Transport.ConnectionLost>()
     const adapter: Adapter.AdapterConnection = {
       ownership: "attached",
       info: describe.info,
@@ -361,7 +371,14 @@ export const connect = (
       closing: () => Effect.void,
       reportsDocumentOpen: false,
       defaultContext,
-      closed: Effect.never,
+      closed: Deferred.await(ended),
+      closeBrowser: () =>
+        Effect.asVoid(
+          Deferred.succeed(
+            ended,
+            new Transport.ConnectionLost({ initiator: "local", description: "The browser closed" })
+          )
+        ),
       createUserContext: Effect.fnUntraced(function*() {
         const context = ids.userContext()
         contexts.add(context)
@@ -392,7 +409,13 @@ export const connect = (
       viewportSize: (id) =>
         Effect.map(pageOf(id), (page) => Declarations.viewportSize(registry, { page: page.id, context: page.context })),
       activatePage: (id) => Effect.asVoid(pageOf(id)),
-      navigate: (id, url) => Effect.flatMap(pageOf(id), (page) => commit(page, url, "crossDocument", true)),
+      collectGarbage: (id) => Effect.asVoid(pageOf(id)),
+      navigate: (id, url, options) =>
+        Option.isSome(options.referrer)
+          ? unsupported("navigation.referrer", noRequests)
+          : Option.isSome(options.referrerPolicy)
+          ? unsupported("navigation.referrerPolicy", noRequests)
+          : Effect.flatMap(pageOf(id), (page) => commit(page, url, "crossDocument", true)),
       reload: (id) => Effect.flatMap(pageOf(id), (page) => commit(page, page.url, "reload", true)),
       traverse: (id) => Effect.as(pageOf(id), Option.none<PageNavigation.Id>()),
       realm: () => unsupported("engine"),
@@ -431,6 +454,7 @@ export const connect = (
       }),
       screenshot: () => unsupported("screenshot", "nothing is painted"),
       pdf: () => unsupported("pdf", "nothing is painted"),
+      pdfStream: () => unsupported("pdf", "nothing is painted"),
       accessibilityTree: () => unsupported("capability.axTree"),
       screencast: () => unsupported("capability.screencast", "nothing is painted"),
       video: () => unsupported("capability.video", "nothing is painted"),

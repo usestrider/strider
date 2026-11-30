@@ -252,6 +252,77 @@ export interface Browser {
    * ```
    */
   readonly contexts: Watchable.Watchable<ReadonlyArray<UserContext.ObservedUserContext>>
+  /**
+   * Waits as long as the connection to the browser lives, then says why it ended: `BrowserClosed` when the browser
+   * was closed, by `close` or by the layer's scope closing, and `ConnectionLost` when the connection ended
+   * otherwise, as when the browser's process exits or is killed.
+   *
+   * **Details**
+   *
+   * Every page and context of the browser ends with it, and their own `closed` gives the same reason.
+   *
+   * **Example** (Logging why the browser went away)
+   *
+   * ```ts import.meta.vitest
+   * import { Browser } from "@usestrider/browser"
+   * import { Effect } from "effect"
+   *
+   * const watch = Effect.gen(function*() {
+   *   const browser = yield* Browser.Browser
+   *   const reason = yield* browser.closed
+   *   yield* Effect.logWarning(`The browser went away: ${reason._tag}`)
+   * })
+   * ```
+   */
+  readonly closed: Effect.Effect<Target.CloseReason>
+  /**
+   * Whether the connection to the browser still lives: `false` once `closed` has completed.
+   *
+   * **Example** (Checking the connection before opening a page)
+   *
+   * ```ts import.meta.vitest
+   * import { Browser } from "@usestrider/browser"
+   * import { Effect } from "effect"
+   *
+   * const ready = Effect.gen(function*() {
+   *   const browser = yield* Browser.Browser
+   *   return yield* browser.isConnected
+   * })
+   * ```
+   */
+  readonly isConnected: Effect.Effect<boolean>
+  /**
+   * Ends the browser itself, for every client connected to it, and waits for the connection to end. It works
+   * the same on a browser the layer launched and one it connected to.
+   *
+   * **Details**
+   *
+   * Chromium is sent `Browser.close` and Firefox `browser.close`. For a launched browser, `close` waits for the
+   * process to exit, as closing the layer's scope does, which then has nothing left to do. Afterwards `closed`
+   * gives `BrowserClosed`, as does each page's and context's `closed`. Calling it on a browser whose connection
+   * has already ended does nothing.
+   *
+   * **Gotchas**
+   *
+   * Closing the scope of a layer that connected to a running browser only disconnects from it, and leaves it
+   * running for its other clients; only `close` ends it. Stock WebKit has no command that ends the browser, so
+   * there `close` fails with `Unsupported`, naming `browser.close`; a launched WebKit ends when its layer's scope
+   * closes.
+   *
+   * **Example** (Closing a browser shared with another client)
+   *
+   * ```ts import.meta.vitest
+   * import { Browser } from "@usestrider/browser"
+   * import { Effect } from "effect"
+   *
+   * const shutDown = Effect.gen(function*() {
+   *   const browser = yield* Browser.Browser
+   *   yield* browser.close
+   *   return yield* browser.closed
+   * })
+   * ```
+   */
+  readonly close: Effect.Effect<void, BrowserError | Deadline.Timeout>
 }
 
 /**
@@ -431,6 +502,68 @@ export interface LaunchOptions {
    */
   readonly userDataDir?: FilePath.Local | string | undefined
   /**
+   * The directory the temporary profile is made in, as an absolute path. The profile is still deleted after the
+   * browser exits. On WebKit, it holds the temporary profile of every process the launch starts.
+   *
+   * **Gotchas**
+   *
+   * A relative path fails with `InvalidInput` before the browser starts, and so does a launch that sets
+   * `userDataDir` too, since that profile is never temporary. Downloads go to their own directory, which the
+   * default context's `downloads` option sets.
+   *
+   * **Example** (Making the temporary profile on a larger disk)
+   *
+   * ```ts import.meta.vitest
+   * import { NodeServices } from "@effect/platform-node"
+   * import { Chromium } from "@usestrider/browser/chromium"
+   * import { Layer } from "effect"
+   *
+   * const ChromiumLive = Chromium.layer({
+   *   executablePath: "/usr/bin/chromium",
+   *   temporaryDirectory: "/mnt/scratch"
+   * }).pipe(Layer.provide(NodeServices.layer))
+   * ```
+   *
+   * @default the system's temporary directory
+   */
+  readonly temporaryDirectory?: FilePath.Local | string | undefined
+  /**
+   * The browser process's whole environment. It replaces the launching process's environment rather than adding
+   * to it, so to leave a variable out, pass the environment without it. A variable whose value is `undefined` is
+   * left out.
+   *
+   * **Details**
+   *
+   * WebKit's launch still sets what it needs over it: `WEBKIT_INSPECTOR_SERVER`, the address it connects on;
+   * `XDG_DATA_HOME`, `XDG_CACHE_HOME`, and `XDG_CONFIG_HOME`, inside the profile; and, with a proxy, `http_proxy`,
+   * `https_proxy`, `all_proxy`, `no_proxy`, and their upper-case names.
+   *
+   * **Gotchas**
+   *
+   * Off Windows, unless `coreDumps` is `true`, the browser starts through `/bin/sh`, which turns core dumps off, so
+   * it also gets the variables the shell sets for itself, such as `PWD` and `SHLVL`. Nothing else of the launching
+   * process's environment reaches it. With `coreDumps: true`, and on Windows, no shell variables are added: Chromium
+   * and Firefox get exactly this environment, and WebKit gets it with the variables listed above set over it.
+   *
+   * **Example** (Launching without a display, in another time zone)
+   *
+   * ```ts import.meta.vitest
+   * import { NodeServices } from "@effect/platform-node"
+   * import { Chromium } from "@usestrider/browser/chromium"
+   * import { Layer } from "effect"
+   *
+   * const { DISPLAY, ...env } = process.env
+   *
+   * const ChromiumLive = Chromium.layer({
+   *   executablePath: "/usr/bin/chromium",
+   *   env: { ...env, TZ: "Asia/Tokyo" }
+   * }).pipe(Layer.provide(NodeServices.layer))
+   * ```
+   *
+   * @default the launching process's environment
+   */
+  readonly env?: Readonly<Record<string, string | undefined>> | undefined
+  /**
    * Let the browser write a core dump when it crashes. A crashed page is reported once its process has exited, and
    * on a host that writes core dumps, a process doesn't exit until its core is written, which can take half a
    * minute or more. So the browser starts with the limit on core dumps at 0, through `sh`, which then becomes the
@@ -453,10 +586,13 @@ export interface LaunchOptions {
    * **Gotchas**
    *
    * Some options can only be set when a context is created. The launch sets `acceptInsecureCerts` itself, for the
-   * default context alone. `proxy`, `clientCertificates`, `requestTiming`, and `requestSizes` fail with
-   * `Unsupported` before the browser starts, and `storageStateTracking` with `InvalidInput`; set them on a context
-   * of your own instead. An option the backend lacks, such as `bypassCSP` on
-   * Firefox, fails the launch as it fails `newContext`.
+   * default context alone, and `proxy` as the whole browser's proxy, which the default context uses; a context
+   * created later without a proxy of its own connects directly. A proxy the backend's contexts refuse, such as
+   * credentials on stock WebKit, fails the launch with `Unsupported` before the browser starts, and on Firefox a
+   * later context for the same proxy endpoint must use the same credentials. `clientCertificates`,
+   * `requestTiming`, and `requestSizes` fail with `Unsupported` before the browser starts, and
+   * `storageStateTracking` with `InvalidInput`; set them on a context of your own instead. An option the backend
+   * lacks, such as `bypassCSP` on Firefox, fails the launch as it fails `newContext`.
    *
    * **Example** (Launching with credentials and a downloads directory for the default context)
    *
@@ -753,7 +889,7 @@ export class ConnectionFailed extends Schema.Error<ConnectionFailed>("@usestride
 }
 
 /**
- * Schema for the reasons launching or connecting can fail.
+ * Schema for the reasons launching, connecting, or closing can fail.
  *
  * @stability unstable
  * @category schemas
@@ -764,11 +900,13 @@ export const BrowserErrorReason = Schema.Union([
   ProcessExited,
   IncompatibleRevision,
   ConnectionFailed,
-  Reason.InvalidInput
+  Reason.InvalidInput,
+  Reason.Unsupported,
+  Reason.BackendFailure
 ])
 
 /**
- * The reasons launching or connecting can fail.
+ * The reasons launching, connecting, or closing can fail.
  *
  * @stability unstable
  * @category models
@@ -779,7 +917,7 @@ export type BrowserErrorReason = typeof BrowserErrorReason.Type
 const BrowserErrorTypeId = "~@usestrider/browser/Browser/BrowserError"
 
 /**
- * Error for a browser that couldn't be launched or connected to.
+ * Error for a browser that couldn't be launched, connected to, or closed.
  *
  * **Example** (Logging the output of a browser that exited at launch)
  *

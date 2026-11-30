@@ -60,6 +60,7 @@ export const groups: ReadonlyArray<{ readonly label: string; readonly names: Rea
       "input.keyboardLayout": "Keyboard layouts",
       "input.pointerModifiers": "Modifiers on pointer actions",
       "input.fractionalPointer": "Pointer events at fractional positions",
+      "input.sideButtons": "The back and forward mouse buttons",
       "hitTest.shadowHostBoxes":
         "Seeing a shadow host's own boxes, such as a `::before`, over its content when checking that an action point receives the pointer",
       "input.dragAndDrop": "Native HTML drag and drop",
@@ -108,6 +109,7 @@ export const groups: ReadonlyArray<{ readonly label: string; readonly names: Rea
       "interception.response": "Routes at the response phase",
       "interception.auth": "Routes at an authentication challenge",
       "network.challenges": "The server's response to a challenge no route answers",
+      "network.serviceWorkers": "Context routes, emulation, and network events in service and shared workers",
       "interception.responseBody": "Reading a paused response's body",
       "interception.responseFulfill": "Fulfilling at the response phase",
       "interception.responseHeaders": "Changing a response's status and headers",

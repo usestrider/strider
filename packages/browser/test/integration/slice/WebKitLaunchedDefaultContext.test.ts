@@ -11,8 +11,8 @@ const display = Layer.effectDiscard(useXvfb()).pipe(Layer.provide(NodeServices.l
 
 launchedDefaultContext(
   "WebKit",
-  (defaultContext) =>
-    WebKit.layer({ executablePath: webkitgtk.executable, defaultContext }).pipe(
+  (defaultContext, process) =>
+    WebKit.layer({ executablePath: webkitgtk.executable, defaultContext, ...process }).pipe(
       Layer.provide(Layer.mergeAll(NodeServices.layer, socketConnector, display))
     ),
   ["acceptInsecureCerts"]
