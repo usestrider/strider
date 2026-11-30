@@ -15,6 +15,7 @@ import { socketConnector } from "../sockets.ts"
 import { useXvfb } from "../stockWebKit.ts"
 import { anyFrame } from "./anyFrame.ts"
 import { attaching } from "./attaching.ts"
+import { baseUrl } from "./baseUrl.ts"
 import { clientCertificates } from "./clientCertificates.ts"
 import { contents } from "./contents.ts"
 import { deadlines } from "./deadlines.ts"
@@ -27,7 +28,10 @@ import { requestBodies } from "./requestBodies.ts"
 import { requestSizes } from "./requestSizes.ts"
 import { requestTiming } from "./requestTiming.ts"
 import { responseSecurityCases } from "./responseSecurity.ts"
+import { responseStreams } from "./responseStreams.ts"
 import { screenshotBaselines } from "./screenshotBaselines.ts"
+import { serviceWorkerBlocking } from "./serviceWorkerBlocking.ts"
+import { serviceWorkers } from "./serviceWorkers.ts"
 import { sharedContextChecks } from "./sharedContextChecks.ts"
 import { slice } from "./slice.ts"
 import { storageReplacement } from "./storageReplacement.ts"
@@ -69,6 +73,7 @@ requestTiming("WebKit", backend)
 
 storageReplacement("WebKit", backend)
 requestSizes("WebKit", backend)
+responseStreams("WebKit", backend)
 styleTags("WebKit", backend)
 
 bindings("WebKit", backend)
@@ -76,3 +81,6 @@ clientCertificates("WebKit", backend)
 screenshotBaselines("WebKit", backend)
 sharedContextChecks("WebKit", backend)
 responseSecurityCases("WebKit", backend)
+serviceWorkers("WebKit", backend)
+serviceWorkerBlocking("WebKit", backend)
+baseUrl("WebKit", backend)

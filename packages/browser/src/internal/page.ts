@@ -19,14 +19,12 @@ import * as Equal from "effect/Equal"
 import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import * as Hash from "effect/Hash"
-import * as HttpUrl from "effect/http/Url"
 import * as Inspectable from "effect/Inspectable"
 import * as Option from "effect/Option"
 import { pipeArguments } from "effect/Pipeable"
-import * as Result from "effect/Result"
 import type * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
-import type * as Deadline from "../Deadline.ts"
+import * as Deadline from "../Deadline.ts"
 import type * as Diagnostics from "../Diagnostics.ts"
 import type * as JSHandle from "../JSHandle.ts"
 import type * as Locator from "../Locator.ts"
@@ -43,6 +41,7 @@ import type * as Url from "../Url.ts"
 import type * as UserContext from "../UserContext.ts"
 import * as Access from "./access.ts"
 import type * as Adapter from "./adapter.ts"
+import * as BaseUrl from "./baseUrl.ts"
 import * as Bindings from "./bindings.ts"
 import * as BrowserClock from "./browserClock.ts"
 import * as Capabilities from "./capabilities.ts"
@@ -59,6 +58,7 @@ import * as Handles from "./handles.ts"
 import * as InitScripts from "./initScripts.ts"
 import * as LocatorImpl from "./locator.ts"
 import * as LocatorHandlers from "./locatorHandlers.ts"
+import type * as LocatorOwner from "./locatorOwner.ts"
 import type * as Model from "./model.ts"
 import * as Navigated from "./navigated.ts"
 import * as Navigation from "./navigation.ts"
@@ -226,6 +226,24 @@ export interface Driven<E> {
     | undefined
 }
 
+/** What `goto`'s options ask of the adapter's navigation, or why its referer isn't one. */
+export const navigateOptions = (
+  options: Page.GotoOptions | undefined
+): Adapter.NavigateOptions | Reason.InvalidInput => {
+  const referer = options?.referer
+  if (referer !== undefined && !URL.canParse(referer)) {
+    return new Reason.InvalidInput({
+      input: "referer",
+      expected: "an absolute URL",
+      hint: `${JSON.stringify(referer)} doesn't parse as one`
+    })
+  }
+  return {
+    referrer: referer === undefined ? Option.none() : Option.some(new URL(referer).href),
+    referrerPolicy: Option.fromUndefinedOr(options?.referrerPolicy)
+  }
+}
+
 /** Waits for a navigation the adapter started, then for `waitUntil` on the document it committed. */
 export const navigateIn = <E>(
   target: Driven<E>,
@@ -371,7 +389,9 @@ export const make = (owner: PageOwner): Page.Page => {
   const { runtime, entry } = owner
   const model = runtime.model
   const adapter = model.adapter
-  const queries = LocatorImpl.pageQueries({ runtime, page: entry, grant: owner.grant })
+  /** What the page's locators belong to: this page, and the handle their `page` returns. */
+  const locatorOwner: LocatorOwner.Owner = { runtime, page: entry, grant: owner.grant, handle: () => handle }
+  const queries = LocatorImpl.pageQueries(locatorOwner)
   /** Where the page's declarations apply. */
   const declared: Adapter.DeclarationScope = { _tag: "Page", page: entry.id }
 
@@ -405,11 +425,11 @@ export const make = (owner: PageOwner): Page.Page => {
   const page: Page.Page = {
     ...observeMembers(owner),
     ...queries,
-    frame: (iframe) => LocatorImpl.pageFrame({ runtime, page: entry, grant: owner.grant }, iframe),
+    frame: (iframe) => LocatorImpl.pageFrame(locatorOwner, iframe),
     get anyFrame() {
-      return LocatorImpl.anyFrameLocator({ runtime, page: entry, grant: owner.grant }, [])
+      return LocatorImpl.anyFrameLocator(locatorOwner, [])
     },
-    frameById: (id) => FrameImpl.byId({ runtime, page: entry, grant: owner.grant }, id),
+    frameById: (id) => FrameImpl.byId(locatorOwner, id),
     get viewportSize() {
       return Effect.gen(function*() {
         const record = yield* Operation.record
@@ -457,10 +477,9 @@ export const make = (owner: PageOwner): Page.Page => {
     snapshot: (options) =>
       Effect.gen(function*() {
         const record = yield* Operation.record
-        const snapshotOwner = { runtime, page: entry, grant: owner.grant }
         const taken = yield* Snapshots.take(
-          snapshotOwner,
-          LocatorImpl.locatorOn(snapshotOwner),
+          locatorOwner,
+          LocatorImpl.locatorOn(locatorOwner),
           null,
           options,
           record.id,
@@ -479,6 +498,7 @@ export const make = (owner: PageOwner): Page.Page => {
       ),
     screenshot: (options) => Captures.screenshot(runtime, entry, options),
     pdf: (options) => Captures.pdf(runtime, entry, options),
+    pdfStream: (options) => Captures.pdfStream(runtime, entry, options),
     localStorage: Storage.originStorage(runtime, entry, "local"),
     sessionStorage: Storage.originStorage(runtime, entry, "session"),
     evaluate: <Args extends ReadonlyArray<unknown>, A>(fn: (...args: Args) => A | Promise<A>, ...args: Args) =>
@@ -494,29 +514,39 @@ export const make = (owner: PageOwner): Page.Page => {
         JSHandle.Serialized<A>,
         Page.PageError | Target.TargetGone | Deadline.Timeout
       >,
-    capability: (capability) => Capabilities.acquire(runtime, entry, capability, owner.grant),
+    capability: (capability, options) => Capabilities.acquire(runtime, entry, capability, options, owner.grant),
     context: owner.context,
     goto: (url, options) => {
-      const result = HttpUrl.fromString(url)
-      if (Result.isFailure(result)) {
+      const base = BaseUrl.of(entry)
+      const parsed = BaseUrl.url(url, base)
+      if (parsed === undefined) {
         return Effect.fail(pageError(
           "Page.goto",
           new Reason.InvalidInput({
             input: "url",
-            expected: "an absolute URL",
-            hint: `${JSON.stringify(url)} doesn't parse`
+            expected: base === undefined ? "an absolute URL" : `a URL, absolute or relative to ${base}`,
+            hint: base === undefined
+              ? `${JSON.stringify(url)} doesn't parse; a context's baseURL would resolve a relative one`
+              : `${JSON.stringify(url)} doesn't parse`
           }),
           Operation.idNow()
         ))
       }
-      const parsed = result.success
+      const navigation = navigateOptions(options)
+      if (navigation instanceof Reason.InvalidInput) {
+        return Effect.fail(pageError("Page.goto", navigation, Operation.idNow()))
+      }
       return navigateIn(
         self,
         "Page.goto",
         Option.some(Urls.reported(parsed.href)),
         (id) =>
-          Effect.map(adapter.navigate(entry.id, parsed.href, { referrer: Option.none() }), Option.some).pipe(
-            Effect.mapError((error) => failure("Page.goto", id, error))
+          Effect.map(adapter.navigate(entry.id, parsed.href, navigation), Option.some).pipe(
+            Effect.mapError((error) =>
+              !Deadline.isTimeout(error) && error.reason._tag === "InvalidInput"
+                ? pageError("Page.goto", error.reason, id)
+                : failure("Page.goto", id, error)
+            )
           ),
         options?.waitUntil ?? "commit",
         options?.accept ?? []
@@ -744,7 +774,7 @@ export const make = (owner: PageOwner): Page.Page => {
         Clock.isInstalled(runtime.timelines, entry.contextEntry) ? Option.some("UserContext.clock") : Option.none()
     }, entry),
     route: (<E, R, P extends Route.Phase = "request">(
-      pattern: Url.Pattern | string,
+      pattern: Url.Filter,
       handler: Route.Handler<E, R, P>,
       options?: Route.Options<P>
     ) =>
@@ -758,10 +788,10 @@ export const make = (owner: PageOwner): Page.Page => {
         },
         pattern,
         handler,
-        (options?.phase ?? "request") as P
+        (options?.phase ?? "request") as P,
+        options?.times
       )) as Page.Page["route"],
-    addLocatorHandler: (locator, handler, options) =>
-      LocatorHandlers.add({ runtime, page: entry, grant: owner.grant }, locator, handler, options),
+    addLocatorHandler: (locator, handler, options) => LocatorHandlers.add(locatorOwner, locator, handler, options),
     exposeBinding: (name, schemas, handler) =>
       Bindings.expose(runtime, entry.contextEntry, entry, name, schemas, handler),
     addInitScript: (script, options) =>
@@ -811,8 +841,21 @@ export const make = (owner: PageOwner): Page.Page => {
         })
       )
     }).pipe(Operation.named("Page.activate", { attributes: { "browser.page.id": entry.id } })),
-    close: ((options?: { readonly runBeforeUnload: boolean }) => {
+    collectGarbage: Effect.gen(function*() {
+      const { id } = yield* Operation.record
+      yield* adapter.collectGarbage(entry.id).pipe(
+        Effect.catch((error): Effect.Effect<never, Page.PageError | Target.TargetGone | Deadline.Timeout> => {
+          const mapped = Operation.fromAdapter(error, id, runtime.backend)
+          // A Firefox started without the pref that gives its windows `TestUtils` can't collect
+          return mapped._tag === "Reason"
+            ? Effect.fail(pageError("Page.collectGarbage", mapped.reason, id))
+            : Effect.fail(mapped.error)
+        })
+      )
+    }).pipe(Operation.named("Page.collectGarbage", { attributes: { "browser.page.id": entry.id } })),
+    close: ((options?: { readonly runBeforeUnload?: boolean | undefined; readonly reason?: string | undefined }) => {
       const runBeforeUnload = options?.runBeforeUnload === true
+      const reason = options?.reason
       return Effect.gen(function*() {
         const record = yield* Operation.record
         const id = record.id
@@ -825,7 +868,7 @@ export const make = (owner: PageOwner): Page.Page => {
           : Effect.never
         record.markSent()
         // Sent apart, in the model's scope: the close runs to its own end, whenever this stops waiting
-        const close = yield* model.closeApart(entry.id, { runBeforeUnload })
+        const close = yield* model.closeApart(entry.id, { runBeforeUnload, reason })
         // Its failure, unless the page was gone already, which its end reports; its reply is no outcome
         const refused = Effect.flatMap(
           Fiber.await(close),

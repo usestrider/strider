@@ -40,7 +40,10 @@ describe("Firefox adapter, BiDi only", () => {
             const adapter = yield* BidiAdapter.connect(transport, { sink: facts.sink, ownership: "launched" })
             assertPinned("Firefox", adapter.info.version, firefox.version)
             const page = yield* adapter.createPage(adapter.defaultContext)
-            const navigation = yield* adapter.navigate(page, `${served.origin}/hello`, { referrer: Option.none() })
+            const navigation = yield* adapter.navigate(page, `${served.origin}/hello`, {
+              referrer: Option.none(),
+              referrerPolicy: Option.none()
+            })
             const ended = yield* facts.when("NavigationEnded", (fact) => fact.navigation === navigation)
             assert(ended.outcome._tag === "Committed")
             const document = ended.outcome.document
@@ -91,7 +94,7 @@ describe("Firefox adapter, BiDi only", () => {
                   assertPinned("Firefox", browser.info.version, firefox.version)
                   const context = yield* browser.defaultContext.control
                   const page = yield* context.newPage
-                  yield* page.goto(`${served.origin}/hello`)
+                  yield* page.goto(`${served.origin}/hello`, { waitUntil: "load" })
                   if (round === 0) {
                     yield* page.evaluateInMainWorld(() => {
                       document.cookie = "scope-shutdown=kept; expires=Fri, 31 Dec 9999 23:59:59 GMT; path=/"

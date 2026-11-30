@@ -188,6 +188,30 @@ export const fromRemote = (value: Adapter.RemoteValue): Effect.Effect<unknown, F
     }
   })
 
+/**
+ * A library function's answer, read as one of the strings it can return. The remote value is checked as it came,
+ * not materialized first, so any other answer, whatever its type, is a backend's answer the library can't read:
+ * `BackendFailure{kind: "IncompatibleResponse"}` naming the operation, its hint naming the type that came back.
+ */
+export const fromRemoteLiteral = <const Literals extends ReadonlyArray<string>>(
+  literals: Literals,
+  method: string
+) =>
+(value: Adapter.RemoteValue): Effect.Effect<Literals[number], Failure> => {
+  if (value.type === "string" && literals.includes(value.value)) {
+    return Effect.succeed(value.value as Literals[number])
+  }
+  const answer = value.type === "string" ? `the string ${JSON.stringify(value.value)}` : `a value of type ${value.type}`
+  return Effect.fail({
+    _tag: "Reason" as const,
+    reason: new Reason.BackendFailure({
+      kind: "IncompatibleResponse",
+      method,
+      hint: `The page answered ${answer}, not one of ${literals.join(", ")}`
+    })
+  })
+}
+
 export interface Call {
   readonly releaseResult?: boolean | undefined
   /** The operation sending a write; absent for read-only queries. */

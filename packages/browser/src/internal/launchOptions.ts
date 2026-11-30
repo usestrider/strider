@@ -15,8 +15,19 @@ export const settings = (options: Browser.LaunchOptions) => ({
   profileArgs: options.profile?.args,
   profilePrefs: options.profile?.prefs,
   userDataDir: options.userDataDir,
+  temporaryDirectory: options.temporaryDirectory,
+  env: options.env,
   coreDumps: options.coreDumps
 })
+
+/**
+ * The default context's options for a launch that sets certificate acceptance itself, as Chromium's and Firefox's
+ * do: the rest, which the default context takes for the connection's life.
+ */
+export const launchedDefaultContext = (options: Browser.LaunchOptions) =>
+  options.defaultContext === undefined
+    ? undefined
+    : { ...options.defaultContext, acceptInsecureCerts: undefined }
 
 /** A backend's `layerConfig`: its `layer`, with the options read from configuration. */
 export const fromConfig = <E, R>(

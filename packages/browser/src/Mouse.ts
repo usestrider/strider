@@ -36,13 +36,16 @@ export interface Point {
 }
 
 /**
- * A mouse button.
+ * A mouse button. `"back"` and `"forward"` are the side buttons a page sees as `MouseEvent.button` 3 and 4. After
+ * their mouse events, Chromium goes back or forward in the page's history, as with a real mouse, unless a `mouseup`
+ * listener cancels the event; Firefox leaves the history alone. Stock WebKit can't send them
+ * (`input.sideButtons`).
  *
  * @stability unstable
  * @category models
  * @since 0.1.0
  */
-export type Button = "left" | "right" | "middle"
+export type Button = "left" | "right" | "middle" | "back" | "forward"
 
 /**
  * Settings for moving the pointer.
@@ -80,6 +83,13 @@ export interface ClickOptions {
    * @default 1
    */
   readonly clickCount?: number | undefined
+  /**
+   * How many move events to send on the way from the pointer's position, the last of them at the point, before the
+   * press.
+   *
+   * @default 1
+   */
+  readonly steps?: number | undefined
   /**
    * Modifiers held for the click.
    *
@@ -171,7 +181,9 @@ export interface Mouse {
   /**
    * Moves the pointer to a point and clicks there, with no checks first: there is no element to check. With a
    * modifier held or asked for, it fails with `Unsupported` on a backend whose pointer can't carry one
-   * (`input.pointerModifiers`).
+   * (`input.pointerModifiers`), and with the `"back"` or `"forward"` button on one that can't send it
+   * (`input.sideButtons`). After a back or forward click, Chromium goes back or forward in the page's history unless
+   * a `mouseup` listener cancels the event.
    *
    * **Gotchas**
    *
@@ -201,7 +213,8 @@ export interface Mouse {
   ): Effect.Effect<void, MouseError | Target.TargetGone | Deadline.Timeout>
   /**
    * Presses a button at the pointer and holds it until the returned handle is released or its scope closes, so
-   * moves meanwhile are a drag.
+   * moves meanwhile are a drag. The `"back"` and `"forward"` buttons fail with `Unsupported` on a backend that can't
+   * send them (`input.sideButtons`).
    *
    * **Gotchas**
    *
