@@ -5535,3 +5535,61 @@ describe("BiDi adopted popup openers", () => {
       assert.strictEqual(state.reservedIds.size, 0)
     })))
 })
+
+describe("BiDi carried header lifetime", () => {
+  it.effect("releases a carried manual redirect when its page closes", () =>
+    Effect.gen(function*() {
+      const { state, page, sent } = yield* withPage({ "network.addIntercept": { intercept: "carry" } })
+      const registration = state.ids.registration()
+      state.intercepts.set(registration, {
+        registration,
+        bidi: "route" as State.InterceptEntry["bidi"],
+        scope: { _tag: "Browser" },
+        globs: [],
+        phases: ["request"]
+      })
+      const handlers = Network.register(Kit.handlers<State.Event>())
+      const params = {
+        context: "C1",
+        userContext: "default",
+        navigation: null,
+        timestamp: 1,
+        redirectCount: 0,
+        isBlocked: true,
+        intercepts: ["route"],
+        request: {
+          request: "manual",
+          url: "http://site.test/redirect",
+          method: "GET",
+          headers: [],
+          destination: "",
+          bodySize: 0
+        },
+        response: {
+          url: "http://site.test/redirect",
+          status: 302,
+          statusText: "Found",
+          protocol: "HTTP/1.1",
+          headers: [{ name: "Location", value: { type: "string", value: "/next" } }],
+          fromCache: false,
+          bytesReceived: 0
+        }
+      }
+      handlers.apply("network.beforeRequestSent", params, { state })
+      yield* Obligations.resolve(state, [...state.obligations.keys()][0]!, {
+        _tag: "Continue",
+        overrides: Option.some({ headers: { "x-chain": "1" } })
+      })
+      handlers.apply("network.responseStarted", { ...params, isBlocked: false }, { state })
+      handlers.apply("network.responseCompleted", { ...params, isBlocked: false }, { state })
+      Tree.removeNavigable(
+        state,
+        page,
+        new Target.PageClosed({ by: "command" }),
+        "bidi:browsingContext.contextDestroyed"
+      )
+      yield* state.buffer.flush
+      assert.strictEqual(state.carried.size, 0)
+      assert.include(sent, "network.removeIntercept")
+    }))
+})

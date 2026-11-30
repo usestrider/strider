@@ -318,6 +318,10 @@ export type ObligationEntry =
     /** The `Network` domain's id for it, which a body too large to carry is read by. */
     readonly networkId: string | undefined
     readonly hasBody: boolean
+    /** The headers `Fetch.requestPaused` gave, which a continue's header change is measured from. */
+    readonly headers: Readonly<Record<string, string>>
+    /** For a later hop of a redirect chain: the header change an earlier hop's continue made, which it carries. */
+    readonly carried: Kit.HeaderChange | undefined
   }
   | {
     readonly _tag: "Prompt"
@@ -428,6 +432,11 @@ export interface State extends Kit.Ending {
   readonly answeredLocally: Set<string>
   /** Requests a route failed, by their `Network` key: an abort a route made has nothing after it to end it. */
   readonly routeFailed: Set<string>
+  /**
+   * The header change a route's continue made to a request, by its Network id, with the target its hops pause on:
+   * each later hop of its redirect chain carries it, until the request finishes or fails.
+   */
+  readonly carried: Map<string, { readonly target: TargetEntry; readonly change: Kit.HeaderChange }>
   readonly obligations: Map<Adapter.ObligationId, ObligationEntry>
   readonly downloads: Map<string, DownloadEntry>
   /**
@@ -532,6 +541,7 @@ export const make = (options: {
     earlyHeaders: new Map(),
     answeredLocally: new Set(),
     routeFailed: new Set(),
+    carried: new Map(),
     obligations: new Map(),
     downloads: new Map(),
     retiredFrames: new Map(),

@@ -139,6 +139,10 @@ export const endPage = (state: State, page: PageEntry, reason: L1Target.CloseRea
   for (const [key, pending] of state.pendingAttribution) {
     if (pending.target.page === page || pending.target === page.target) state.pendingAttribution.delete(key)
   }
+  // A chain on a page that's gone carries nothing, whether or not its request reported an end
+  for (const [key, carried] of state.carried) {
+    if (carried.target.page === page || carried.target === page.target) state.carried.delete(key)
+  }
   state.credentialsAttempted.delete(pageCredentialsScope(page))
   state.pages.delete(page.id)
   state.heldButtons.delete(page.id)

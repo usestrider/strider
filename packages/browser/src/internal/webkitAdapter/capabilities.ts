@@ -92,7 +92,9 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
       ]),
       entry("interception.continueUrl", "supported"),
       entry("interception.abortReason", "unsupported", ["WebKit reports every reason as \"Blocked by Web Inspector\""]),
-      entry("interception.redirects", "partial", ["only a redirect's first hop pauses"]),
+      entry("interception.redirects", "partial", [
+        "only a redirect's first hop pauses, so a continue's header change reaches only that hop"
+      ]),
       entry("bodies", "supported"),
       entry("console", "supported", [
         "a message names no frame (`console.frame`); one with only primitive arguments is attributed to the main " +
