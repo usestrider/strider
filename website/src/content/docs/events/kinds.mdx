@@ -156,6 +156,8 @@ const deleteAccount = Effect.fn("deleteAccount")(function*(page: Page.Page) {
 - Each decision is an Effect: return it directly, or end a generator with `return yield* dialog.accept`
   after other work.
 - Each kind offers only its own decisions: an alert can only be accepted, a prompt can be answered.
+- Every kind has a `message`. A `BeforeUnload`'s is the browser's own text, not the page's: empty on Chromium,
+  and a fixed sentence on Firefox.
 - `Dialog.acceptAll` and [`Dialog.dismissAll`](/docs/api/browser/Dialog#dismissAll) are ready-made handlers.
 - On WebKit every dialog is `Unknown`, since WebKit doesn't say which kind is open: a handler meant for WebKit
   [decides from the message](/docs/browsers/webkit#differences) in its `Unknown` branch.
