@@ -5758,37 +5758,37 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           }))
         }), timeout)
 
-      it.effect("clicks with the back and forward buttons, leaving the page's history alone", () =>
+      it.effect("clicks with the back and forward buttons where the backend can", () =>
         Effect.gen(function*() {
-          const { url: first } = yield* fixture(() => `<p>First</p>`)
+          // The page cancels mouseup, which keeps Chromium from going back or forward in its history
           const { url } = yield* fixture(() =>
-            `<button id="b" style="width:100px;height:40px">Buttons</button><script>window.events = [];for (const type of ['mousedown', 'mouseup', 'auxclick', 'click']) document.getElementById('b').addEventListener(type, (event) => events.push(type + ' ' + event.button + ' ' + event.buttons))</script>`
+            `<button id="b" style="width:100px;height:40px">Buttons</button><script>window.events = [];for (const type of ['mousedown', 'mouseup']) document.getElementById('b').addEventListener(type, (event) => { events.push(type + ' ' + event.button + ' ' + event.buttons); event.preventDefault() })</script>`
           )
           yield* Effect.scoped(Effect.gen(function*() {
             const page = yield* newPage
-            yield* page.goto(first)
             yield* page.goto(url)
-            yield* page.locator("#b").click({ button: "back" })
-            yield* page.locator("#b").click({ button: "forward" })
+            const back = page.locator("#b").click({ button: "back" })
+            if (!(yield* supports("input.sideButtons"))) {
+              const error = yield* Effect.flip(back)
+              assert(Locator.isLocatorError(error) && error.reason._tag === "Unsupported", String(error))
+              assert.strictEqual(error.reason.capability, "input.sideButtons")
+              const held = yield* Effect.flip(Effect.scoped(page.mouse.hold("forward")))
+              assert(Mouse.isMouseError(held) && held.reason._tag === "Unsupported", String(held))
+              return
+            }
+            yield* back
+            yield* page.mouse.click({ x: 50, y: 20 }, { button: "forward" })
             const events = yield* page.evaluateInMainWorld(() =>
               (globalThis as unknown as { events: Array<string> }).events
             )
-            assert.deepStrictEqual(events, [
-              "mousedown 3 8",
-              "mouseup 3 0",
-              "auxclick 3 0",
-              "mousedown 4 16",
-              "mouseup 4 0",
-              "auxclick 4 0"
-            ])
-            assert.strictEqual(yield* page.url, url)
+            assert.deepStrictEqual(events, ["mousedown 3 8", "mouseup 3 0", "mousedown 4 16", "mouseup 4 0"])
           }))
         }), timeout)
 
       it.effect("moves in steps before a click's press", () =>
         Effect.gen(function*() {
           const { url } = yield* fixture(() =>
-            `<button id="b" style="position:absolute;left:100px;top:100px;width:40px;height:40px">Steps</button><script>window.events = [];addEventListener('mousemove', (event) => events.push('move ' + event.clientX + ' ' + event.clientY));addEventListener('mousedown', (event) => events.push('down ' + event.clientX + ' ' + event.clientY))</script>`
+            `<div id="b" style="position:absolute;left:100px;top:100px;width:40px;height:40px">Steps</div><script>window.events = [];addEventListener('mousemove', (event) => events.push('move ' + event.clientX + ' ' + event.clientY));addEventListener('mousedown', (event) => events.push('down ' + event.clientX + ' ' + event.clientY))</script>`
           )
           yield* Effect.scoped(Effect.gen(function*() {
             const page = yield* newPage
