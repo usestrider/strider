@@ -1441,7 +1441,12 @@ it.effect("evaluateAll runs in the realm of the bound nodes' document when a fra
 const syntheticDrag = (from: Locator.Locator, to: Locator.Locator) =>
   Operation.named("Locator.dragTo")(
     Effect.flatMap(Operation.record, (record) =>
-      ((from as any).syntheticDrag(to, undefined, record)) as Effect.Effect<unknown, unknown>)
+      ((from as any).syntheticDrag(
+        to,
+        undefined,
+        record,
+        (hint: string) => () => record.timeout(Option.some(hint))
+      )) as Effect.Effect<unknown, unknown>)
   ).pipe(Effect.flip, Effect.option)
 
 it.effect("a synthetic dragTo runs in the realm of the bound nodes' document when a frame commits during resolution", () =>
