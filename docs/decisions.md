@@ -1286,6 +1286,15 @@ control lasts only for the caller's scope, so the startup page would lose them m
 options a launch must set. A separate `ignoreDefaultArgs` was rejected too: the launch profile already states every
 flag a launch adds, so `LaunchProfile.stock`, or a profile with some arguments filtered out, says the same.
 
+## A launch's environment replaces the launching process's
+
+`env` is the browser process's whole environment, as in Playwright and Puppeteer, not variables merged over the
+launching process's. A replacement says everything the browser sees in one value, so leaving a variable out,
+such as `DISPLAY`, is ordinary object code, `const { DISPLAY, ...env } = process.env`. Merging was rejected: it needs
+a second rule, such as `undefined` meaning remove, to take a variable away, and it leaves what the browser sees
+depending on the launching process as well as on the option. Stock WebKit's launch still sets the few variables it
+needs to run, which the option's documentation names.
+
 ## Retain Chromium's startup window by default
 
 Keep the initial window in Chromium's automation profile and, by inheritance, concurrent. Skipping it saves
