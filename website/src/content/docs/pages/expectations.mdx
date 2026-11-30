@@ -201,6 +201,21 @@ const checkResults = Effect.fn("checkResults")(function*(page: Page.ReadonlyPage
 })
 ```
 
+`toHaveURL` passes as soon as the URL matches, when the new document has only committed. `waitUntil` waits for the
+document to reach a load state too: `"domContentLoaded"` once its HTML is parsed, and `"load"` once its stylesheets,
+images, and other resources have loaded. It is checked again whenever the URL or the document changes, and a
+failure reports each URL with its document's `readiness`.
+
+```ts
+import { Expect, Page } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const openOrders = Effect.fn("openOrders")(function*(page: Page.Page) {
+  yield* page.getByRole("link", { name: "Orders" }).click()
+  yield* page.pipe(Expect.toHaveURL(/\/orders$/, { waitUntil: "load" }))
+})
+```
+
 Use an accessible-name expectation to check what assistive technology calls a control, including names from labels
 and ARIA references. Strings match the whole name with whitespace normalized; `ignoreCase` overrides a regular
 expression's case flag, and folds a string's case whatever the browser's locale. A hidden element has an empty name, while a hidden label can still name a visible control.
