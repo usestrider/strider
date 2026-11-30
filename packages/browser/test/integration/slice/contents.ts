@@ -33,6 +33,7 @@ import * as Option from "effect/Option"
 import * as Redacted from "effect/Redacted"
 import * as Schema from "effect/Schema"
 import type * as Scope from "effect/Scope"
+import * as Stream from "effect/Stream"
 import * as Tracer from "effect/Tracer"
 import * as zlib from "node:zlib"
 import { vi } from "vitest"
@@ -3938,6 +3939,100 @@ export const contents = (
           }))
         }), timeout)
 
+      it.effect("prints a tagged or outlined PDF where the backend can, and streams one", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(fixtureUrl(origin, `<!DOCTYPE html><title>Doc</title><h1>One</h1><p>a</p><h2>Two</h2>`), {
+              waitUntil: "load"
+            })
+            const text = (bytes: Uint8Array) => new TextDecoder("latin1").decode(bytes)
+            const tagged = yield* Effect.exit(page.pdf({ tagged: true }))
+            const outlined = yield* Effect.exit(page.pdf({ outline: true, tagged: true }))
+            for (const [capability, exit] of [["pdf.tagged", tagged], ["pdf.outline", outlined]] as const) {
+              if (yield* supports(capability)) {
+                assert.isTrue(Exit.isSuccess(exit), capability)
+              } else {
+                assert.deepInclude((reasonOf(exit) as unknown as Page.PageError).reason, {
+                  _tag: "Unsupported",
+                  capability: name === "WebKit" ? "pdf" : capability
+                })
+              }
+            }
+            // A PDF's bytes are mostly compressed streams, so a failure names the marker rather than print them
+            if (Exit.isSuccess(tagged)) {
+              assert.isTrue(text(tagged.value).includes("/StructTreeRoot"), "a tagged PDF has a structure tree")
+              assert.isFalse(text(tagged.value).includes("/Outlines"), "a tagged PDF has no outline of its own")
+              assert.isFalse(text(yield* page.pdf()).includes("/StructTreeRoot"), "a PDF is untagged by default")
+            }
+            if (Exit.isSuccess(outlined)) {
+              assert.isTrue(text(outlined.value).includes("/Outlines"), "an outlined PDF has an outline")
+            }
+            // An outline is built from the tagged structure, so one without it is refused on every backend
+            const untagged = reasonOf(yield* Effect.exit(page.pdf({ outline: true })))
+            assert.deepInclude((untagged as unknown as Page.PageError).reason, {
+              _tag: "InvalidInput",
+              input: "outline"
+            })
+            const streamed = yield* Effect.exit(Stream.runCollect(page.pdfStream()))
+            if (name === "WebKit") {
+              assert.deepInclude((reasonOf(streamed) as unknown as Page.PageError).reason, {
+                _tag: "Unsupported",
+                capability: "pdf"
+              })
+            } else {
+              assert.isTrue(Exit.isSuccess(streamed))
+              if (Exit.isSuccess(streamed)) {
+                const whole = text(Uint8Array.from(streamed.value.flatMap((chunk) => [...chunk])))
+                assert.isTrue(whole.startsWith("%PDF-") && whole.trimEnd().endsWith("%%EOF"))
+              }
+            }
+          }))
+        }), timeout)
+
+      it.effect("prints once the page's fonts have loaded, or at once without waitForFonts", () =>
+        Effect.gen(function*() {
+          const { hold, origin, requested } = yield* site
+          if (!(yield* supports("pdf"))) {
+            return
+          }
+          yield* Effect.scoped(Effect.gen(function*() {
+            const font = `/held-font?${name}-${Date.now()}`
+            const release = yield* hold(font)
+            const page = yield* SharedContext.newPage
+            yield* page.goto(
+              fixtureUrl(
+                origin,
+                `<style>@font-face { font-family: Held; src: url("${font}") }</style>` +
+                  `<p style="font-family: Held">Held</p><script>document.fonts.load("16px Held")</script>`
+              ),
+              { waitUntil: "domContentLoaded" }
+            )
+            yield* requested(font)
+            // The font is held until released, so a print that finishes didn't wait for it
+            const atOnce = yield* Effect.exit(
+              name === "Firefox"
+                ? page.pdf({ waitForFonts: false }).pipe(Deadline.within("1 second"))
+                : page.pdf({ waitForFonts: false })
+            )
+            if (name === "Firefox") {
+              // Firefox's own print waits for a font that is still loading
+              assert.strictEqual(reasonOf(atOnce)?._tag, "Timeout")
+            } else {
+              assert.isTrue(Exit.isSuccess(atOnce))
+              if (Exit.isSuccess(atOnce)) {
+                assert.strictEqual(new TextDecoder().decode(atOnce.value.subarray(0, 5)), "%PDF-")
+              }
+            }
+            const waiting = yield* Effect.exit(page.pdf().pipe(Deadline.within("1 second")))
+            assert.strictEqual(reasonOf(waiting)?._tag, "Timeout")
+            yield* release
+            const printed = yield* page.pdf()
+            assert.strictEqual(new TextDecoder().decode(printed.subarray(0, 5)), "%PDF-")
+          }))
+        }), timeout)
+
       // ── Storage ──
 
       it.effect("reads, sets and removes a context's cookies, and lists what a request would send", () =>
@@ -3962,7 +4057,9 @@ export const contents = (
               })
               assert.deepStrictEqual(yield* listed, ["plain"])
               yield* page.goto(`${origin}/app/page`)
-              const token = (yield* jar.list).find((cookie) => cookie.name === "token")
+              const token = (yield* jar.list).find((cookie) =>
+                cookie.name === "token"
+              )
               assert.isDefined(token)
               assert.strictEqual(Redacted.value(token.value), "secret")
               assert.strictEqual(token.path, "/app")
@@ -3986,7 +4083,9 @@ export const contents = (
             // The loopback origin is a secure context over http, so a request to it sends a Secure cookie
             yield* jar.set({ name: "safe", value: "3", scope: { url: origin }, secure: true })
             const all = yield* jar.list
-            const token = all.find((cookie) => cookie.name === "token")!
+            const token = all.find((cookie) =>
+              cookie.name === "token"
+            )!
             assert.strictEqual(Redacted.value(token.value), "secret")
             assert.strictEqual(token.path, "/app")
             assert.deepStrictEqual(token.sameSite, Option.some("lax"))

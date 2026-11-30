@@ -1541,6 +1541,7 @@ const sentHeaders = Effect.fnUntraced(
     const startWriteGate = yield* Deferred.make<void>()
     const captures = yield* Queue.unbounded<Sent>()
     const preparation = yield* Queue.unbounded<Sent>()
+    let pdfReads = 0
     yield* Effect.gen(function*() {
       while (true) {
         const command = yield* browser.next
@@ -1573,6 +1574,10 @@ const sentHeaders = Effect.fnUntraced(
         if (holdStart && command.method === "Page.startScreencast") continue
         const result = command.method === "Runtime.evaluate"
           ? { result: { type: "number", value: 2 } }
+          : command.method === "Page.printToPDF"
+          ? command.params?.transferMode === "ReturnAsStream" ? { data: "", stream: "pdf-1" } : { data: "JVBERi0=" }
+          : command.method === "IO.read"
+          ? pdfReads++ === 0 ? { data: "JVBERi0=", base64Encoded: true, eof: false } : { data: "1.7", eof: true }
           : command.method === "Browser.getVersion"
           ? {
             protocolVersion: "1.3",
@@ -1687,6 +1692,52 @@ const sentHeaders = Effect.fnUntraced(
     }
   }
 )
+
+describe("Chromium PDF printing", () => {
+  const printing = (commands: ReadonlyArray<Sent>) =>
+    commands.filter((command) =>
+      command.sessionId === "S1" &&
+      (command.method === "Page.printToPDF" || command.method.startsWith("IO.") ||
+        String(command.params?.expression).includes("document.fonts"))
+    ).map((command) =>
+      command.method === "Page.printToPDF"
+        ? [
+          command.method,
+          command.params?.generateTaggedPDF,
+          command.params?.generateDocumentOutline,
+          command.params?.transferMode
+        ]
+        : [command.method]
+    )
+
+  it.effect("sends tagging and the outline explicitly, waiting for fonts unless told not to", () =>
+    Effect.gen(function*() {
+      const h = yield* sentHeaders()
+      const page = yield* h.page.control
+      yield* page.pdf()
+      yield* page.pdf({ tagged: true, outline: true, waitForFonts: false })
+      assert.deepStrictEqual(printing(h.commands), [
+        ["Runtime.evaluate"],
+        ["Page.printToPDF", false, false, undefined],
+        ["Page.printToPDF", true, true, undefined]
+      ])
+    }).pipe(onTestClock))
+
+  it.effect("streams the PDF in the chunks Chromium reads out, and closes its handle", () =>
+    Effect.gen(function*() {
+      const h = yield* sentHeaders()
+      const page = yield* h.page.control
+      const chunks = yield* Stream.runCollect(page.pdfStream({ waitForFonts: false }))
+      assert.deepStrictEqual(chunks.map((chunk) => new TextDecoder().decode(chunk)), ["%PDF-", "1.7"])
+      yield* h.barrier
+      assert.deepStrictEqual(printing(h.commands), [
+        ["Page.printToPDF", false, false, "ReturnAsStream"],
+        ["IO.read"],
+        ["IO.read"],
+        ["IO.close"]
+      ])
+    }).pipe(onTestClock))
+})
 
 describe("Chromium public sent-header waiting", () => {
   it.effect("returns the snapshot for a new lookup after eviction while releasing an existing waiter", () =>
