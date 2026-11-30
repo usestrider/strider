@@ -749,6 +749,21 @@ export const toHaveClass = (
   )
 }
 
+/** A class string's names, split on ASCII whitespace as the `class` attribute is. */
+const classNames = (classes: string): ReadonlyArray<string> =>
+  classes.split(/[\t\n\f\r ]+/).filter((name) => name !== "")
+
+export const toContainClass = (locator: Locator.ReadonlyLocator, expected: string | ReadonlyArray<string>) => {
+  const list = Array.isArray(expected)
+  const all = (list ? expected : [expected]) as ReadonlyArray<string>
+  return expectLocator(
+    locator,
+    { _tag: "ContainsClass", expected: all.map(classNames), list },
+    "toContainClass",
+    `to contain the class ${list ? `[${all.map(show).join(", ")}]` : show(all[0]!)}`
+  )
+}
+
 export const toContainText = (
   locator: Locator.ReadonlyLocator,
   expected: string | RegExp | ReadonlyArray<string | RegExp>,

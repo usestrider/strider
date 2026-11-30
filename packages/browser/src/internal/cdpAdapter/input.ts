@@ -193,7 +193,6 @@ const dragStarted = Effect.fnUntraced(
         on,
         Effect.ignore,
         Operation.detached,
-        Effect.provideService(ProtocolClient.CommandDeadline, Option.none()),
         Effect.interruptible,
         Effect.forkIn(state.cleanupScope, { startImmediately: true }),
         Effect.asVoid

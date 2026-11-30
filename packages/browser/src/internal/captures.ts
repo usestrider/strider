@@ -412,6 +412,52 @@ const inches = (length: Page.Length): number => {
   }
 }
 
+/** `pdf`'s options, checked, as the adapter takes them. */
+const pdfSettings = (
+  operation: string,
+  id: Diagnostics.OperationId,
+  options: Page.PdfOptions | undefined
+): Effect.Effect<Adapter.PdfOptions, Page.PageError> => {
+  const paper = options?.paper ?? "letter"
+  const size = typeof paper === "string"
+    ? papers[paper]
+    : { width: inches(paper.width), height: inches(paper.height) }
+  if (!(size.width > 0 && size.height > 0)) {
+    return Effect.fail(invalid(operation, id, "paper", "a positive width and height", "It has none"))
+  }
+  const scale = options?.scale ?? 1
+  if (!(scale >= 0.1 && scale <= 2)) {
+    return Effect.fail(invalid(operation, id, "scale", "a factor from 0.1 to 2", `${scale} isn't one`))
+  }
+  if (options?.outline === true && options.tagged !== true) {
+    return Effect.fail(
+      invalid(operation, id, "outline", "a tagged PDF (`tagged: true`)", "The outline is built from the tags")
+    )
+  }
+  const margin = (length: Page.Length | undefined) => length === undefined ? 0 : inches(length)
+  const margins = options?.margins
+  return Effect.succeed({
+    landscape: options?.landscape ?? false,
+    printBackground: options?.background ?? false,
+    scale,
+    paperWidth: size.width,
+    paperHeight: size.height,
+    margins: {
+      top: margin(margins?.top),
+      bottom: margin(margins?.bottom),
+      left: margin(margins?.left),
+      right: margin(margins?.right)
+    },
+    pageRanges: Option.fromUndefinedOr(options?.pageRanges),
+    header: Option.fromUndefinedOr(options?.header),
+    footer: Option.fromUndefinedOr(options?.footer),
+    preferCssPageSize: options?.preferCssPageSize ?? false,
+    tagged: options?.tagged ?? false,
+    outline: options?.outline ?? false,
+    waitForFonts: options?.waitForFonts ?? true
+  })
+}
+
 /** `page.pdf`. */
 export const pdf = (
   runtime: Runtime.Runtime,
@@ -421,43 +467,45 @@ export const pdf = (
   const operation = "Page.pdf"
   return Effect.gen(function*() {
     const record = yield* Operation.record
-    const id = record.id
-    const paper = options?.paper ?? "letter"
-    const size = typeof paper === "string"
-      ? papers[paper]
-      : { width: inches(paper.width), height: inches(paper.height) }
-    if (!(size.width > 0 && size.height > 0)) {
-      return yield* Effect.fail(invalid(operation, id, "paper", "a positive width and height", "It has none"))
-    }
-    const scale = options?.scale ?? 1
-    if (!(scale >= 0.1 && scale <= 2)) {
-      return yield* Effect.fail(invalid(operation, id, "scale", "a factor from 0.1 to 2", `${scale} isn't one`))
-    }
-    const margin = (length: Page.Length | undefined) => length === undefined ? 0 : inches(length)
-    const margins = options?.margins
+    const settings = yield* pdfSettings(operation, record.id, options)
     record.markSent()
-    return yield* runtime.model.adapter.pdf(page.id, {
-      landscape: options?.landscape ?? false,
-      printBackground: options?.background ?? false,
-      scale,
-      paperWidth: size.width,
-      paperHeight: size.height,
-      margins: {
-        top: margin(margins?.top),
-        bottom: margin(margins?.bottom),
-        left: margin(margins?.left),
-        right: margin(margins?.right)
-      },
-      pageRanges: Option.fromUndefinedOr(options?.pageRanges),
-      header: Option.fromUndefinedOr(options?.header),
-      footer: Option.fromUndefinedOr(options?.footer),
-      preferCssPageSize: options?.preferCssPageSize ?? false
-    }).pipe(
-      Effect.mapError((error) => failed(operation, record)(Runtime.fromAdapter(error, id, runtime.backend))),
+    return yield* runtime.model.adapter.pdf(page.id, settings).pipe(
+      Effect.mapError((error) => failed(operation, record)(Runtime.fromAdapter(error, record.id, runtime.backend))),
       (printing) => record.bound(printing, () => Option.some("The browser didn't finish printing before the deadline"))
     )
   }).pipe(
     Effect.raceFirst(Runtime.pageEnded(page)),
     Operation.named(operation, { attributes: { "browser.page.id": page.id } })
+  )
+}
+
+/**
+ * `page.pdfStream`: the print is the operation, under its deadline; the chunks are read as the stream is pulled,
+ * and what the browser holds of the document is released when the stream ends, fails, or is interrupted.
+ */
+export const pdfStream = (
+  runtime: Runtime.Runtime,
+  page: Model.PageEntry,
+  options: Page.PdfOptions | undefined
+): Stream.Stream<Uint8Array, Page.PageError | Target.TargetGone | Deadline.Timeout> => {
+  const operation = "Page.pdfStream"
+  return Stream.unwrap(
+    Effect.gen(function*() {
+      const record = yield* Operation.record
+      const id = record.id
+      const settings = yield* pdfSettings(operation, id, options)
+      record.markSent()
+      const fail = (error: Adapter.AdapterError | Deadline.Timeout) =>
+        failed(operation, record)(Runtime.fromAdapter(error, id, runtime.backend))
+      const chunks = yield* runtime.model.adapter.pdfStream(page.id, settings).pipe(
+        Effect.mapError(fail),
+        (printing) =>
+          record.bound(printing, () => Option.some("The browser didn't finish printing before the deadline"))
+      )
+      return Stream.mapError(chunks, fail)
+    }).pipe(
+      Effect.raceFirst(Runtime.pageEnded(page)),
+      Operation.named(operation, { attributes: { "browser.page.id": page.id } })
+    )
   )
 }
