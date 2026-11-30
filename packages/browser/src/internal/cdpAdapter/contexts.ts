@@ -8,6 +8,7 @@ import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Option from "effect/Option"
 import * as BrowserCdp from "../../cdp/Browser.ts"
+import * as HeapProfiler from "../../cdp/HeapProfiler.ts"
 import * as Page from "../../cdp/Page.ts"
 import * as Target from "../../cdp/Target.ts"
 import type * as Download from "../../Download.ts"
@@ -36,7 +37,8 @@ import {
   keepEndedFramesIfDeclared,
   pageNow,
   pageOf,
-  type State
+  type State,
+  type TargetEntry
 } from "./state.ts"
 import { endNavigation } from "./tree.ts"
 
@@ -324,6 +326,28 @@ export const activatePage = (state: State, id: L1Target.NavigableId) =>
   pageOf(state, id).pipe(
     Effect.flatMap((page) => Kit.protocol(Page.bringToFront().pipe(Protocol.on(page.target.session))))
   )
+
+/**
+ * Collects garbage on the page's session and on each of its out-of-process frames' sessions, since a frame out of
+ * process has a heap of its own. A frame that ends while it collects has no heap left to collect.
+ */
+export const collectGarbage = (state: State, id: L1Target.NavigableId) =>
+  Effect.flatMap(pageOf(state, id), (page) => {
+    const frames = Array.from(state.targets.values()).filter((target) =>
+      target.page === page && target.kind === "iframe" && !target.ended
+    )
+    const collect = (target: TargetEntry) =>
+      Kit.protocol(HeapProfiler.collectGarbage().pipe(Protocol.on(target.session)))
+    return Effect.all(
+      [
+        collect(page.target),
+        ...frames.map((frame) =>
+          collect(frame).pipe(Effect.catch((error) => frame.ended ? Effect.void : Effect.fail(error)))
+        )
+      ],
+      { concurrency: "unbounded", discard: true }
+    )
+  })
 
 // ── Downloads ─────────────────────────────────────────────────────────────────────────────────────────────
 

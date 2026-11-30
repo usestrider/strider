@@ -87,6 +87,11 @@ export type Step =
   | { readonly _tag: "And"; readonly other: ReadonlyArray<Step> }
   | { readonly _tag: "Or"; readonly other: ReadonlyArray<Step> }
   /**
+   * Another locator's steps, run from each element so far, so its `nth`, `first` and `last` count within each one:
+   * every element they find, once, in document order.
+   */
+  | { readonly _tag: "Chain"; readonly steps: ReadonlyArray<Step> }
+  /**
    * A frame boundary: the steps before it find an iframe, and those after it resolve in
    * the iframe's document. L1 splits steps at each one before resolution; validation receives the complete query.
    */
@@ -411,6 +416,12 @@ export type Request =
    */
   | { readonly op: "insert"; readonly text: string; readonly beforeInput: boolean }
   | { readonly op: "read"; readonly steps: ReadonlyArray<Step>; readonly read: Read }
+  /**
+   * The one match, named by the first of the queries a person would write that finds only it in this document:
+   * its test id by `testIdAttribute`, role and name, label, placeholder, alt text, title, text, then CSS from its id
+   * or `name`, then its tag and position.
+   */
+  | { readonly op: "normalize"; readonly steps: ReadonlyArray<Step>; readonly testIdAttribute: string }
   | {
     readonly op: "expect"
     readonly steps: ReadonlyArray<Step>
@@ -538,6 +549,27 @@ const Point = Schema.Struct({ x: Schema.Number, y: Schema.Number })
  * What the engine answers, decoded from the JSON it returns: where the engine shares the page's world, as on stock
  * WebKit, a page's script can answer in its place, so nothing it says is taken on trust.
  */
+/** A matcher `normalize` generates: always the exact string. */
+const ExactMatcher = Schema.TaggedStruct("String", { value: Schema.String, exact: Schema.Literal(true) })
+
+/** The steps `normalize` generates: one query, or CSS and a position. */
+type NormalizedStep = typeof NormalizedStep.Type
+const NormalizedStep = Schema.Union([
+  Schema.TaggedStruct("TestId", { matcher: ExactMatcher, attribute: Schema.String }),
+  Schema.TaggedStruct("Role", {
+    role: Schema.String,
+    name: Schema.NullOr(ExactMatcher),
+    includeHidden: Schema.Boolean
+  }),
+  Schema.TaggedStruct("Label", { matcher: ExactMatcher }),
+  Schema.TaggedStruct("Placeholder", { matcher: ExactMatcher }),
+  Schema.TaggedStruct("AltText", { matcher: ExactMatcher }),
+  Schema.TaggedStruct("Title", { matcher: ExactMatcher }),
+  Schema.TaggedStruct("Text", { matcher: ExactMatcher }),
+  Schema.TaggedStruct("Css", { selector: Schema.String }),
+  Schema.TaggedStruct("Nth", { index: Schema.Number })
+])
+
 export const Response = Schema.Union([
   Schema.TaggedStruct("Validation", { lines: Schema.Array(Schema.String) }),
   Schema.TaggedStruct("Count", { count: Schema.Number }),
@@ -594,6 +626,8 @@ export const Response = Schema.Union([
     held: Schema.optionalKey(Schema.Boolean)
   }),
   Schema.TaggedStruct("Read", { value: Schema.NullOr(Schema.Union([Schema.String, Schema.Boolean])) }),
+  /** The steps that find the one match, and only it, in its document: `normalize`'s answer. */
+  Schema.TaggedStruct("Normalized", { steps: Schema.Array(NormalizedStep) }),
   Schema.TaggedStruct("NoMatch", {}),
   Schema.TaggedStruct("Expected", {
     passed: Schema.Boolean,
@@ -2515,6 +2549,9 @@ export function engine(render: (root: SnapNode) => string) {
         case "Or":
           validateSteps(step.other)
           break
+        case "Chain":
+          validateSteps(step.steps)
+          break
       }
     }
   }
@@ -2547,17 +2584,24 @@ export function engine(render: (root: SnapNode) => string) {
           })
           break
         }
+        // Both operands start where this chain started: the document, or the match a `Chain` runs from
         case "And": {
-          const other = new Set(resolve(step.other))
+          const other = new Set(resolve(step.other, from))
           current = current.filter((element) => element instanceof Element && other.has(element))
           break
         }
         case "Or":
           current = treeOrder([
             ...current.filter((scope): scope is Element => scope instanceof Element),
-            ...resolve(step.other)
+            ...resolve(step.other, from)
           ])
           break
+        case "Chain": {
+          const found = new Set<Element>()
+          for (const scope of current) for (const element of resolve(step.steps, [scope])) found.add(element)
+          current = current.length === 1 ? Array.from(found) : treeOrder(found)
+          break
+        }
         case "Ref":
           current = [byRef(step)]
           break
@@ -4772,6 +4816,56 @@ export function engine(render: (root: SnapNode) => string) {
     return { _tag: "Read", value: doctype + (copy as Element).outerHTML }
   }
 
+  /** The queries a person would write for `target`, in order of preference, the first that finds only it. */
+  const normalize = (request: Extract<Request, { op: "normalize" }>): Response => {
+    const found = resolve(request.steps)
+    if (found.length > 1) return strict(found)
+    const target = found[0]
+    if (target === undefined) return { _tag: "NoMatch" }
+    const exact = (value: string) => ({ _tag: "String", value, exact: true }) as const
+    const only = (steps: ReadonlyArray<Step>) => {
+      const matched = resolve(steps)
+      return matched.length === 1 && matched[0] === target
+    }
+    const tag = dom.localName(target)
+    const attribute = (name: string) => {
+      const value = dom.getAttribute(target, name)
+      return value === null || collapse(value) === "" ? null : value
+    }
+    const candidates = function*(): Generator<ReadonlyArray<NormalizedStep>> {
+      const testId = dom.getAttribute(target, request.testIdAttribute)
+      if (testId !== null && testId !== "") {
+        yield [{ _tag: "TestId", matcher: exact(testId), attribute: request.testIdAttribute }]
+      }
+      const role = roleOf(target)
+      if (role !== null && role !== "generic" && role !== "none" && role !== "presentation") {
+        const name = collapse(accessibleName(target, false))
+        yield [{ _tag: "Role", role, name: name === "" ? null : exact(name), includeHidden: false }]
+      }
+      const label = labelTexts(target).find((text) => text !== "")
+      if (label !== undefined) yield [{ _tag: "Label", matcher: exact(label) }]
+      for (const [name, _tag] of [["placeholder", "Placeholder"], ["alt", "AltText"], ["title", "Title"]] as const) {
+        const value = attribute(name)
+        if (value !== null) yield [{ _tag, matcher: exact(collapse(value)) }]
+      }
+      const text = textOf(target)
+      if (text !== "" && text.length <= 80) yield [{ _tag: "Text", matcher: exact(text) }]
+      const id = dom.id(target)
+      if (id !== "") {
+        yield [{ _tag: "Css", selector: /^[A-Za-z_][\w-]*$/.test(id) ? `#${id}` : `[id=${JSON.stringify(id)}]` }]
+      }
+      const name = attribute("name")
+      if (name !== null) yield [{ _tag: "Css", selector: `${tag}[name=${JSON.stringify(name)}]` }]
+      const index = resolve([{ _tag: "Css", selector: tag }]).indexOf(target)
+      if (index >= 0) yield [{ _tag: "Css", selector: tag }, { _tag: "Nth", index }]
+    }
+    for (const steps of candidates()) if (only(steps)) return { _tag: "Normalized", steps }
+    return {
+      _tag: "Final",
+      final: { _tag: "WrongElement", expected: "an element a query can find", element: describe(target) }
+    }
+  }
+
   // Every match's count and how many are visible, and the first ten described
   const strict = (found: ReadonlyArray<Element>): Response => ({
     _tag: "Strict",
@@ -5129,6 +5223,8 @@ export function engine(render: (root: SnapNode) => string) {
           return JSON.stringify({ _tag: "Guarded", blocked: disarm() } satisfies Response)
         case "read":
           return JSON.stringify(read(request))
+        case "normalize":
+          return JSON.stringify(normalize(request))
         case "expectStop":
           viewportRounds?.get(request.token)?.()
           return JSON.stringify({ _tag: "Expected", passed: false, observed: null, changed: false } satisfies Response)
