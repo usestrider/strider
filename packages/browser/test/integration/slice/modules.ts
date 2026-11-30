@@ -50,7 +50,7 @@ import * as os from "node:os"
 import * as path from "node:path"
 import * as Handles from "../../../src/internal/handles.ts"
 import { site } from "../adapter/harness.ts"
-import { fullySupports, supports } from "./capabilities.ts"
+import { fullySupports, requestCausesInPart, status, supports } from "./capabilities.ts"
 import { navigationFailure } from "./navigationFailure.ts"
 import * as SharedContext from "./sharedContext.ts"
 
@@ -1226,28 +1226,38 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
             const { origin, url } = yield* fixture(() =>
               `<p>causes</p>\n<img src="/json?cause=markup">\n<script>\nfunction go() {\n  return fetch("/json?cause=script")\n}\ngo()\n</script>`
             )
+            const reported = yield* status("requests.cause")
+            const partial = reported === "partial" ? requestCausesInPart[name] : undefined
+            if (reported === "partial") assert.isDefined(partial, `${name} says what it reports of requests.cause`)
             yield* Effect.scoped(Effect.gen(function*() {
               const page = yield* SharedContext.newPage
               const markup = yield* NetworkRequest.next(page, { url: `${origin}/json?cause=markup` })
               const script = yield* NetworkRequest.next(page, { url: `${origin}/json?cause=script` })
               yield* page.goto(url)
+              const parsed = (yield* markup).cause
+              const fetched = (yield* script).cause
+              if (reported === "unsupported") {
+                assert.deepStrictEqual([parsed, fetched], [Option.none(), Option.none()])
+                return
+              }
+              if (partial === "other") {
+                const other = Option.some<NetworkRequest.Cause>({ _tag: "Other" })
+                assert.deepStrictEqual([parsed, fetched], [other, other], "every cause is Other")
+                return
+              }
               const document = Option.some(Url.Url.make(yield* page.url))
-              const parsed = Option.getOrThrow((yield* markup).cause)
-              const fetched = Option.getOrThrow((yield* script).cause)
-              // Where the backend reports causes in part, a request it can't say the cause of is `Other`
-              const full = yield* fullySupports("requests.cause")
-              if (full || parsed._tag !== "Other") {
-                assert(parsed._tag === "Parser")
-                assert.deepStrictEqual([parsed.url, parsed.line], [document, Option.some(2)], "the <img> on line 2")
-                if (full) assert.isTrue(Option.isSome(parsed.column))
-              }
-              if (full || fetched._tag !== "Other") {
-                assert(fetched._tag === "Script")
-                // Innermost first; stock WebKit puts the native `fetch` it called before it
-                const caller = fetched.stackTrace.find((frame) => frame.functionName === "go")
-                assert.deepInclude(caller, { url: document, line: 5 })
-                assert.strictEqual(fetched.stackTrace.at(-1)?.line, 7, "called from the script's top level")
-              }
+              const parser = Option.getOrThrow(parsed)
+              assert(parser._tag === "Parser", `the <img> is the parser's, not ${parser._tag}`)
+              assert.deepStrictEqual([parser.url, parser.line], [document, Option.some(2)], "the <img> on line 2")
+              assert.strictEqual(Option.isSome(parser.column), partial !== "noColumn", "a column where one is reported")
+              const caller = Option.getOrThrow(fetched)
+              assert(caller._tag === "Script", `the fetch is the script's, not ${caller._tag}`)
+              // Innermost first; stock WebKit puts the native `fetch` it called before it
+              assert.deepInclude(caller.stackTrace.find((frame) => frame.functionName === "go"), {
+                url: document,
+                line: 5
+              })
+              assert.strictEqual(caller.stackTrace.at(-1)?.line, 7, "called from the script's top level")
             }))
           }),
         timeout

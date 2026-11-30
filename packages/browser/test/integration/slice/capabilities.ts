@@ -128,3 +128,12 @@ export const responseSecurity: Readonly<
     addressInHar: { redirect: false, final: true }
   }
 }
+
+/**
+ * What a backend whose `requests.cause` is partial reports: Firefox reports every request's cause as `Other`, and
+ * stock WebKit reports the parser's and a script's, a parser cause with no column.
+ */
+export const requestCausesInPart: Readonly<Record<string, "other" | "noColumn">> = {
+  Firefox: "other",
+  WebKit: "noColumn"
+}
