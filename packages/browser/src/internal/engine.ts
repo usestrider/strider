@@ -1797,10 +1797,11 @@ export function engine(render: (root: SnapNode) => string) {
   // Accessible names (accname 1.2)
   /**
    * Where an element's own name came from, of the sources its description could otherwise come from, or `label`
-   * for `aria-label` or `aria-labelledby`.
+   * for `aria-label` or `aria-labelledby`, kept apart for names that count hidden content, as the names are.
    */
   type NameSource = "label" | "native" | "content" | "title"
   const nameSources = new Map<Element, NameSource>()
+  const hiddenNameSources = new Map<Element, NameSource>()
 
   interface NameContext {
     readonly visited: Set<Element>
@@ -1999,12 +2000,14 @@ export function engine(render: (root: SnapNode) => string) {
   /**
    * Records which of the sources HTML-AAM also reads for a description gave the root its own name, however the
    * computation reached it, as through an `aria-labelledby` that names the root itself. Another element's
-   * sources only contribute, and aren't recorded, and neither is a name that counts hidden content, which no
-   * description reads. An `aria-labelledby` that names the root keeps the source its traversal of the root found.
+   * sources only contribute, and aren't recorded. A name that counts hidden content records into its own map,
+   * which the description that counts hidden content reads. An `aria-labelledby` that names the root keeps the
+   * source its traversal of the root found.
    */
   const nameSource = (context: NameContext, element: Element, source: NameSource): void => {
-    if (element !== nameRoot || context.includeHidden) return
-    if (source !== "label" || !nameSources.has(element)) nameSources.set(element, source)
+    if (element !== nameRoot) return
+    const sources = context.includeHidden ? hiddenNameSources : nameSources
+    if (source !== "label" || !sources.has(element)) sources.set(element, source)
   }
 
   /**
@@ -2255,7 +2258,7 @@ export function engine(render: (root: SnapNode) => string) {
       const attribute = dom.getAttribute(element, "aria-description")
       if (attribute !== null) return attribute
       accessibleName(element, includeHidden)
-      const source = nameSources.get(element)
+      const source = (includeHidden ? hiddenNameSources : nameSources).get(element)
       // The host language's source, when the element has one and it didn't give the name, wins even when empty.
       if (source !== "native" && source !== "content") {
         if (element instanceof HTMLTableElement) {
@@ -4494,6 +4497,7 @@ export function engine(render: (root: SnapNode) => string) {
     nameCache.clear()
     hiddenNameCache.clear()
     nameSources.clear()
+    hiddenNameSources.clear()
     descriptionCache.clear()
     hiddenDescriptionCache.clear()
     inertness = undefined
@@ -5207,6 +5211,7 @@ export function engine(render: (root: SnapNode) => string) {
       nameCache.clear()
       hiddenNameCache.clear()
       nameSources.clear()
+      hiddenNameSources.clear()
       descriptionCache.clear()
       hiddenDescriptionCache.clear()
       inertness = undefined
