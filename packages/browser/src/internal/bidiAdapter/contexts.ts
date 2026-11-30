@@ -13,6 +13,7 @@ import * as Network from "../../bidi-protocol/Network.ts"
 import * as Script from "../../bidi-protocol/Script.ts"
 import type * as Download from "../../Download.ts"
 import * as Protocol from "../../protocol/Protocol.ts"
+import * as Reason from "../../Reason.ts"
 import * as L1Target from "../../Target.ts"
 import type * as UserContext from "../../UserContext.ts"
 import type * as Adapter from "../adapter.ts"
@@ -140,6 +141,36 @@ export const confirmFrameRemoval = (state: State, navigable: NavigableEntry) => 
 
 // ── Operations ────────────────────────────────────────────────────────────────────────────────────────────
 
+/**
+ * A proxy as BiDi configures one, for a context or a session. Launched profiles let a proxy carry loopback, so it
+ * stays direct here.
+ */
+export const bidiProxy = (proxy: Adapter.ProxyOptions) =>
+  proxy.scheme === "http"
+    ? {
+      proxyType: "manual" as const,
+      httpProxy: proxy.server,
+      sslProxy: proxy.server,
+      noProxy: [...new Set([...Proxy.loopback, ...proxy.bypass])]
+    }
+    : {
+      // Firefox's SOCKS4 sends names for the proxy to resolve (SOCKS4a)
+      proxyType: "manual" as const,
+      socksProxy: proxy.server,
+      socksVersion: proxy.scheme === "socks4" ? 4 : 5,
+      noProxy: [...new Set([...Proxy.loopback, ...proxy.bypass])]
+    }
+
+/** A proxy a launch can't give Firefox, as a context created with it can't have it either. */
+export const refuseProxy = (proxy: Adapter.ProxyOptions): Reason.Unsupported | undefined =>
+  proxy.scheme === "https"
+    ? new Reason.Unsupported({
+      capability: "userContexts.proxy.https",
+      backend: "Firefox",
+      hint: "Firefox's BiDi proxy settings have no TLS connection to the proxy"
+    })
+    : undefined
+
 export const createUserContext = Effect.fnUntraced(function*(state: State, options: Adapter.UserContextOptions) {
   let settle = (_retain: boolean): void => {}
   const certificateProxy = Option.getOrUndefined(options.certificateProxy ?? Option.none())
@@ -152,12 +183,9 @@ export const createUserContext = Effect.fnUntraced(function*(state: State, optio
     )
   }
   if (Option.isSome(options.proxy)) {
-    const { credentials, scheme } = options.proxy.value
-    if (scheme === "https") {
-      return yield* Effect.fail(
-        Kit.unsupported("userContexts.proxy.https", "Firefox's BiDi proxy settings have no TLS connection to the proxy")
-      )
-    }
+    const { credentials } = options.proxy.value
+    const refused = refuseProxy(options.proxy.value)
+    if (refused !== undefined) return yield* Effect.fail(Kit.unsupported(refused.capability, refused.hint))
     // socks5://h:p and http://h:p are different endpoints, with different credentials
     const server = Proxy.endpoint(options.proxy.value)
     if (credentials !== undefined && state.options.ownership !== "launched") {
@@ -211,23 +239,7 @@ export const createUserContext = Effect.fnUntraced(function*(state: State, optio
             ? { acceptInsecureCerts: false }
             : {}),
           ...(Option.isSome(options.proxy)
-            ? {
-              // Launched profiles let proxies carry loopback; it stays direct here
-              proxy: options.proxy.value.scheme === "http"
-                ? {
-                  proxyType: "manual",
-                  httpProxy: options.proxy.value.server,
-                  sslProxy: options.proxy.value.server,
-                  noProxy: [...new Set([...Proxy.loopback, ...options.proxy.value.bypass])]
-                }
-                : {
-                  // Firefox's SOCKS4 sends names for the proxy to resolve (SOCKS4a)
-                  proxyType: "manual",
-                  socksProxy: options.proxy.value.server,
-                  socksVersion: options.proxy.value.scheme === "socks4" ? 4 : 5,
-                  noProxy: [...new Set([...Proxy.loopback, ...options.proxy.value.bypass])]
-                }
-            }
+            ? { proxy: bidiProxy(options.proxy.value) }
             : certificateProxy !== undefined
             ? {
               // Firefox refuses a PAC proxy for a user context, and sends TLS straight to an sslProxy given alone,
@@ -239,6 +251,9 @@ export const createUserContext = Effect.fnUntraced(function*(state: State, optio
                 noProxy: []
               }
             }
+            // A context without a proxy would take the one a launch gave the session
+            : state.options.proxy !== undefined
+            ? { proxy: { proxyType: "direct" as const } }
             : {})
         })).pipe(Effect.onError((cause) =>
           Effect.sync(() => {

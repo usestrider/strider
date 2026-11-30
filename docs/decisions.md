@@ -785,6 +785,12 @@ The policy applies to `page.screenshot`; trace screenshot collection is outside 
 
 Rejected: retaining a 30-second wait for this observed race; retrying or returning replacement-document pixels; waiting for destination load; increasing deadlines; silently restoring viewport or browser state without evidence that this repairs the pending native work; reusing `NavigationSuperseded`, which describes a navigation operation; and generalizing the workaround to browsers not covered by the Chromium evidence. The upstream report remains independent of the workaround and is not posted externally.
 
+## Screenshot animations restore on a best-effort bound
+
+`page.screenshot({ animations: "disabled" })` stops animations through the engine in every document of the page, and its release asks each of those documents to resume them on every exit, success, failure, timeout, or interruption, apart from the operation's deadline. Before the capture, the engine walks each document an animation frame at a time, finishing or cancelling what is playing, until a walk finds nothing playing and no new shadow root, within the operation's deadline, so what an end event's handler starts or plays again is stopped too. Each resumption is bounded at 5 seconds on the browser's clock, all at once, so cleanup adds at most 5 seconds to the capture, and a failure or an unanswered resumption is ignored, leaving that document's animations stopped. Before the capture, each stopped document counts the child frames it needs stopped, a cross-origin one or a same-origin one with animations, and the capture waits within its deadline for the browser to report a document for that many, so a frame an end event's handler adds is stopped too. A document keeps one record of the captures holding its animations stopped, so overlapping captures share it and the last to finish plays them again.
+
+Rejected: an unbounded resumption, which lets a page that stops answering after the capture hold its release, and an interruption, forever; failing the capture when the resumption fails, which would discard a capture the page already gave for cleanup it can't guarantee; keeping each capture's cancelled animations apart, which let the first of two overlapping captures play what the second was still capturing; serializing captures of a page, which would make one capture wait on another for no reason the browser imposes; and counting every child frame (`window.length`), which made a frame still loading, which has no document on Chromium and WebKit until it commits, hold every capture to its deadline.
+
 ## Chromium screenshot and screencast renderer synchronization
 
 Read `Page.getLayoutMetrics` once for every Chromium screenshot and reuse it for full-page and CSS sizing. For `page.screenshot`, it runs inside the existing document guard and operation deadline. Keep the wait interruptible, then drain observed events and check the document before native capture dispatch. A rejected or malformed metrics reply drains observed events and checks the guard before returning its typed failure, so an earlier observed replacement wins; metrics receipt never counts as native capture receipt. Lost sessions, unanswered commands, timeouts, and interruption keep their existing behavior. Per-action and polled trace captures use the same adapter metrics read and incur its renderer/layout cost, without acquiring the public screenshot document guard. No new timeout default, option, retry, or delay is added. The operation already marks dispatch before adapter preparation, so a readiness timeout remains `dispatchedUnconfirmed`; cancellation prevents later dispatch but cannot cancel commands already sent.
@@ -1544,7 +1550,12 @@ redirect hops was rejected because attribution must remain correct.
 ## Context proxy routing and authentication
 
 Route a context through an HTTP proxy at its creation, leaving omitted proxy settings unchanged and keeping
-loopback destinations direct. Use native per-context proxy settings on CDP/BiDi and isolated process environment
+loopback destinations direct. A launch's default context takes its proxy as the whole browser's (Chromium's command
+line, the Firefox session's capability, stock WebKit's first process), because the default context exists before any
+context option could reach it; Chromium and Firefox would give that proxy to every later context, so a context
+created without one is set explicitly to go direct rather than inherit a setting it never asked for. Rejected: a
+separate browser-wide launch proxy that later contexts inherit, which would route them through a proxy nothing in
+their own options names. Use native per-context proxy settings on CDP/BiDi and isolated process environment
 overrides for launched stock WebKit, whose command-line proxy setting does not apply in automation mode. Keep
 proxy credentials separate from endpoint URLs and Redacted through protocol encoding. Answer only positively
 identified proxy challenges, once per request, retaining website auth routes. Reject WebKit credentials and
@@ -1992,3 +2003,14 @@ which comes from Chromium's `Browser.grantPermissions` and lands differently on 
 no one stated over a set of names that differs by browser; and a `prompt` declaration of its own, left out to keep the
 API small: `prompt` is what a permission is when no declaration in force covers it, so returning to it is removing
 declarations, not adding one.
+
+## Codes name places, characters name what's typed
+
+A key name passed to `press` or `hold` may be a key value or character, which names what is typed wherever the
+layout has it, or a UI Events `code`, which names a place on the keyboard (`ControlRight`, `Numpad1`, `KeyW`), and the
+page gets what the context's layout types there. They answer different questions, as the DOM's own `key` and `code`
+do, so they aren't two spellings of one thing; where both name the same key, bare `Shift`, `Control`, `Alt`, and
+`Meta` are the left-hand keys, the same press as `ShiftLeft` and the rest. The numeric keypad types with Num Lock on,
+the usual default, so `Numpad1` types `1`. A backend that can't send a key refuses it as `Unsupported` through its
+capability table. A `{ location }` option on a key value (`press("Control", { location: "right" })`) was rejected:
+it can't name a letter key by place regardless of layout, and code that drives keys by `code` would need translating.

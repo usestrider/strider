@@ -49,6 +49,13 @@ describe("access is typed", () => {
     expect(reader.locator("button").page.locator("button").click()).type.toRaiseError()
   })
 
+  it("screenshot settings that change the page need control", () => {
+    expect(page.screenshot({ animations: "disabled" })).type.not.toRaiseError()
+    expect(page.screenshot({ area: { element: page.locator("main") }, animations: "allow" })).type.not.toRaiseError()
+    expect(reader.screenshot({ animations: "disabled" })).type.toRaiseError()
+    expect(reader.screenshot({ area: "fullPage" })).type.not.toRaiseError()
+  })
+
   it("console calls give handles that evaluate in the main world, so they need control", () => {
     expect(ConsoleMessage.nextCall(page)).type.not.toRaiseError()
     expect(ConsoleMessage.streamCalls(context)).type.not.toRaiseError()

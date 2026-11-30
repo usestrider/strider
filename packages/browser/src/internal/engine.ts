@@ -489,6 +489,20 @@ export type Request =
   | { readonly op: "explain"; readonly steps: ReadonlyArray<Step> }
   /** The one match's box in its viewport, and its document's scroll offset. */
   | { readonly op: "rect"; readonly steps: ReadonlyArray<Step> }
+  /**
+   * Stops the document's animations for a capture, its open shadow roots' included, until every token that stopped
+   * them has resumed (`animationsResume`): a finite one is finished, firing its end events, and an infinite one
+   * cancelled; those that start meanwhile, in roots there then too, are stopped as they start. Answers with the
+   * document's child frame count once a frame's walk finds nothing playing and no new shadow root: after the page's
+   * next animation frame, once the end events' handlers have run, and after each further frame while those
+   * handlers start animations, play them again or attach shadow roots.
+   */
+  | { readonly op: "animationsStop"; readonly token: string }
+  /**
+   * Ends `animationsStop`'s token. When it is the last stop of the document still active, the infinite animations
+   * cancelled play again, and those that start are no longer stopped.
+   */
+  | { readonly op: "animationsResume"; readonly token: string }
   /** The document's doctype and HTML. */
   | { readonly op: "html" }
   /** Draws the page's overlays as they now are, over the document, or removes them all when there are none. */
@@ -592,6 +606,11 @@ export const Response = Schema.Union([
   Schema.TaggedStruct("Final", { final: Final }),
   Schema.TaggedStruct("Guarded", { blocked: Schema.NullOr(Schema.String) }),
   Schema.TaggedStruct("Overlaid", {}),
+  /**
+   * The document's child frames whose documents have animations to stop, as it answers `animationsStop`: each
+   * frame it can't read, and each it can read with animations in it or a frame under it.
+   */
+  Schema.TaggedStruct("Animations", { frames: Schema.Number }),
   /** How many elements a `mask` covered, or 0 for `unmask`. */
   Schema.TaggedStruct("Masked", { count: Schema.Number }),
   /** A `mask` whose color isn't a CSS color: nothing was drawn. */
@@ -4993,6 +5012,136 @@ export function engine(render: (root: SnapNode) => string) {
   // Invalid events do not bubble or cross shadow boundaries. Listen on each existing open root,
   // without probing validity or changing page behavior. Each call owns its listeners and deduplication.
   const validationObservers = new Map<string, () => Array<string>>()
+  /**
+   * The document's stopped animations, shared by every capture that stopped them: the captures' tokens, the
+   * animations finished or cancelled, the infinite ones cancelled, and the roots listened to for animations that
+   * start. The cancelled play again, and the listeners go, when the last token resumes.
+   */
+  let animationsStopped:
+    | {
+      readonly tokens: Set<string>
+      readonly cancelled: Set<Animation>
+      readonly roots: Map<Document | ShadowRoot, () => void>
+    }
+    | undefined
+  /** Finishes or cancels the root's animations: whether it stopped any that was playing. */
+  const stopRootAnimations = (root: Document | ShadowRoot, cancelled: Set<Animation>): boolean => {
+    let stopped = false
+    for (const animation of root.getAnimations()) {
+      const playing = animation.playState !== "finished" && animation.playState !== "idle"
+      try {
+        // An animation with no effect or at a playback rate of 0 has no end to reach, and `finish` refuses one
+        // at rate 0, which stays as it is
+        if (
+          animation.effect === null || animation.playbackRate === 0 ||
+          animation.effect.getComputedTiming().endTime !== Infinity
+        ) {
+          animation.finish()
+        } else if (animation.playState !== "idle") {
+          animation.cancel()
+          cancelled.add(animation)
+        }
+        if (playing) stopped = true
+      } catch {
+        // An animation the browser won't finish is left as it is
+      }
+    }
+    return stopped
+  }
+  /**
+   * Stops the animations of the document and of every open shadow root now in it, listening to roots new to it:
+   * whether there was a new root or an animation playing.
+   */
+  const stopAllAnimations = (): boolean => {
+    const stopped = animationsStopped
+    if (stopped === undefined) return false
+    let found = false
+    const visit = (root: Document | ShadowRoot) => {
+      if (!stopped.roots.has(root)) {
+        found = true
+        const listener = () => stopAllAnimations()
+        root.addEventListener("transitionrun", listener)
+        root.addEventListener("animationstart", listener)
+        stopped.roots.set(root, () => {
+          root.removeEventListener("transitionrun", listener)
+          root.removeEventListener("animationstart", listener)
+        })
+      }
+      if (stopRootAnimations(root, stopped.cancelled)) found = true
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT)
+      for (let node = walker.nextNode(); node !== null; node = walker.nextNode()) {
+        const shadow = (node as Element).shadowRoot
+        if (shadow !== null) visit(shadow)
+      }
+    }
+    visit(document)
+    return found
+  }
+  /** Whether the root, or an open shadow root under it, has animations. */
+  const rootAnimated = (root: Document | ShadowRoot): boolean => {
+    if (root.getAnimations().length > 0) return true
+    const walker = (root.ownerDocument ?? root as Document).createTreeWalker(root, NodeFilter.SHOW_ELEMENT)
+    for (let node = walker.nextNode(); node !== null; node = walker.nextNode()) {
+      const shadow = (node as Element).shadowRoot
+      if (shadow !== null && rootAnimated(shadow)) return true
+    }
+    return false
+  }
+  /**
+   * Whether a frame's document has animations to stop: a document the frame can't read, as a cross-origin one,
+   * which has committed; or one it can read with animations, in it or in a frame under it. A frame still loading
+   * shows its initial `about:blank`, which it can read and which has none, so it isn't waited for.
+   */
+  const frameToStop = (frame: Window): boolean => {
+    let child: Document
+    try {
+      child = frame.document
+    } catch {
+      return true
+    }
+    if (rootAnimated(child)) return true
+    for (let index = 0; index < frame.length; index++) {
+      if (frameToStop(frame[index]!)) return true
+    }
+    return false
+  }
+  /** The document's child frames whose documents have animations to stop. */
+  const framesToStop = (): number => {
+    let count = 0
+    for (let index = 0; index < window.length; index++) {
+      if (frameToStop(window[index]!)) count++
+    }
+    return count
+  }
+  const stopAnimations = async (token: string): Promise<Response> => {
+    animationsStopped ??= { tokens: new Set(), cancelled: new Set(), roots: new Map() }
+    animationsStopped.tokens.add(token)
+    stopAllAnimations()
+    // The end events are dispatched as the next frame's animations update, before its animation frame callbacks.
+    // What their handlers started or played again is stopped too, a frame at a time until a walk finds nothing
+    // playing and no new shadow root: a root attached since has no listener yet, and its animations' start events
+    // stop at it, and a Web Animation a handler starts or plays again dispatches no start event at all. A handler
+    // that plays one again each time it finishes keeps it walking until the operation's deadline
+    do await new Promise((resolve) => requestAnimationFrame(resolve))
+    while (stopAllAnimations())
+    return { _tag: "Animations", frames: framesToStop() }
+  }
+  const resumeAnimations = (token: string): Response => {
+    const stopped = animationsStopped
+    if (stopped === undefined || !stopped.tokens.delete(token) || stopped.tokens.size > 0) {
+      return { _tag: "Animations", frames: window.length }
+    }
+    animationsStopped = undefined
+    for (const remove of stopped.roots.values()) remove()
+    for (const animation of stopped.cancelled) {
+      try {
+        animation.play()
+      } catch {
+        // An animation removed from the document has nothing to play
+      }
+    }
+    return { _tag: "Animations", frames: window.length }
+  }
   const observeValidation = (token: string, full: boolean) => {
     validationObservers.get(token)?.()
     const roots: Array<Document | ShadowRoot> = [document]
@@ -5095,6 +5244,10 @@ export function engine(render: (root: SnapNode) => string) {
           return JSON.stringify(explain(request.steps))
         case "rect":
           return JSON.stringify(rect(request.steps))
+        case "animationsStop":
+          return JSON.stringify(await stopAnimations(request.token))
+        case "animationsResume":
+          return JSON.stringify(resumeAnimations(request.token))
         case "html":
           return JSON.stringify(html())
         case "overlay":
