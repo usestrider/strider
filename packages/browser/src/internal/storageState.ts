@@ -1,5 +1,5 @@
 /**
- * Storage state: a context's cookies, and the `localStorage` and IndexedDB of every origin
+ * Storage state: a context's cookies, and the `localStorage`, IndexedDB, and private file system of every origin
  * of a document open in its pages and frames, exported; and the same written into a new context before its first
  * page.
  *
@@ -8,11 +8,15 @@
  * - **IndexedDB records** cross in an encoding of ours (`readOrigin`), so what JSON can't write survives. Firefox
  *   gives the isolated world the page's objects, so types are told by their tag, not `instanceof`. A value
  *   that can't be encoded fails the export with `Unsupported`, naming its database and store.
+ * - **Private files** cross as a flat list sorted by path, directories as entries of their own and files' bytes in
+ *   base64. A file a worker holds a sync access handle to still reads; one the page can't read fails the export,
+ *   naming its path. A backend without them (`storageState.opfs`) refuses a state that has some.
  * - **Import** sets the cookies, then writes each origin's storage from a page of the new context whose document a
  *   route of ours fulfills, from a frame of a page at the partition's top-level site where it is partitioned.
  *   The page and the routes are gone when the context is returned.
  */
 import * as Effect from "effect/Effect"
+import * as Encoding from "effect/encoding/Base64"
 import * as Exit from "effect/Exit"
 import * as HttpServerResponse from "effect/http/HttpServerResponse"
 import * as Option from "effect/Option"
@@ -63,7 +67,9 @@ const Read = Schema.Struct({
       })),
       records: Schema.Array(Schema.Struct({ key: Schema.Unknown, value: Schema.Unknown }))
     }))
-  }))
+  })),
+  /** The private file system's entries, sorted by path: a file's bytes in base64, a directory's `null`. */
+  files: Schema.Array(Schema.Struct({ path: Schema.String, data: Schema.NullOr(Schema.String) }))
 })
 
 type Read = typeof Read.Type
@@ -71,7 +77,8 @@ type Read = typeof Read.Type
 /** What `readOrigin` answers, as JSON text: the storage, or what it couldn't encode, and where. */
 const ReadAnswer = Schema.fromJsonString(Schema.Union([
   Schema.TaggedStruct("Read", { read: Read }),
-  Schema.TaggedStruct("Unencodable", { database: Schema.String, store: Schema.String, what: Schema.String })
+  Schema.TaggedStruct("Unencodable", { database: Schema.String, store: Schema.String, what: Schema.String }),
+  Schema.TaggedStruct("UnreadableFile", { path: Schema.String, what: Schema.String })
 ]))
 
 type ReadAnswer = typeof ReadAnswer.Type
@@ -240,7 +247,42 @@ export async function readOrigin(): Promise<string> {
       db.close()
     }
   }
-  return JSON.stringify({ _tag: "Read", read: { local, indexedDb: databases } } satisfies ReadAnswer)
+  const files: Array<Read["files"][number]> = []
+  const storage = navigator.storage as StorageManager & { getDirectory?: () => Promise<FileSystemDirectoryHandle> }
+  if (isSecureContext && storage?.getDirectory !== undefined) {
+    // Firefox Xrays do not expose Symbol.asyncIterator; drive the WebIDL iterator directly
+    const walk = async (directory: FileSystemDirectoryHandle, prefix: string): Promise<string | undefined> => {
+      const iterator = (directory as FileSystemDirectoryHandle & { values: () => AsyncIterator<FileSystemHandle> })
+        .values()
+      while (true) {
+        const next = await iterator.next()
+        if (next.done) return undefined
+        const path = `${prefix}${next.value.name}`
+        if (next.value.kind === "directory") {
+          files.push({ path, data: null })
+          const unreadable = await walk(next.value as FileSystemDirectoryHandle, `${path}/`)
+          if (unreadable !== undefined) return unreadable
+        } else {
+          try {
+            const buffer = await (await (next.value as FileSystemFileHandle).getFile()).arrayBuffer()
+            files.push({ path, data: base64(bytesOf(buffer, 0, buffer.byteLength)) })
+          } catch (error) {
+            return JSON.stringify(
+              {
+                _tag: "UnreadableFile",
+                path,
+                what: String((error as { name?: string }).name ?? error)
+              } satisfies ReadAnswer
+            )
+          }
+        }
+      }
+    }
+    const unreadable = await walk(await storage.getDirectory(), "")
+    if (unreadable !== undefined) return unreadable
+    files.sort((left, right) => left.path < right.path ? -1 : left.path > right.path ? 1 : 0)
+  }
+  return JSON.stringify({ _tag: "Read", read: { local, indexedDb: databases, files } } satisfies ReadAnswer)
 }
 
 /** Writes an origin's storage, from JSON text as `readOrigin` gave it. Self-contained, as `readOrigin` is. */
@@ -334,6 +376,31 @@ export async function writeOrigin(text: string): Promise<void> {
       })
     } finally {
       db.close()
+    }
+  }
+  if (state.files.length > 0) {
+    const storage = navigator.storage as StorageManager & { getDirectory?: () => Promise<FileSystemDirectoryHandle> }
+    if (!isSecureContext || storage?.getDirectory === undefined) {
+      throw new Error("the document has no origin-private file system to write its files to")
+    }
+    const root = await storage.getDirectory()
+    const directoryOf = async (names: ReadonlyArray<string>) => {
+      let directory = root
+      for (const name of names) directory = await directory.getDirectoryHandle(name, { create: true })
+      return directory
+    }
+    for (const entry of state.files) {
+      const names = entry.path.split("/")
+      if (entry.data === null) {
+        await directoryOf(names)
+        continue
+      }
+      const file = await (await directoryOf(names.slice(0, -1))).getFileHandle(names[names.length - 1]!, {
+        create: true
+      })
+      const writable = await file.createWritable()
+      await writable.write(bytes(entry.data))
+      await writable.close()
     }
   }
 }
@@ -488,6 +555,17 @@ export const exportState = (runtime: Runtime.Runtime, context: UserContext.Id, h
           )
         )
       )
+      if (answer._tag === "UnreadableFile") {
+        return yield* Effect.fail(contextError(
+          new Reason.BackendFailure({
+            kind: "Rejected",
+            method: operation,
+            hint: `${source.origin}: reading the private file ${JSON.stringify(answer.path)} failed (${answer.what})`
+          }),
+          id,
+          operation
+        ))
+      }
       if (answer._tag === "Unencodable") {
         return yield* Effect.fail(contextError(
           new Reason.Unsupported({
@@ -517,7 +595,10 @@ export const exportState = (runtime: Runtime.Runtime, context: UserContext.Id, h
             indexes: store.indexes,
             records: store.records.map((record) => ({ key: record.key, value: Redacted.make(record.value) }))
           }))
-        }))
+        })),
+        ...(answer.read.files.length > 0
+          ? { opfs: yield* Effect.forEach(answer.read.files, opfsEntry(source, id)) }
+          : {})
       })
     }
     const kept = cookies.map(Storage.fromAdapter).filter((cookie) =>
@@ -529,6 +610,26 @@ export const exportState = (runtime: Runtime.Runtime, context: UserContext.Id, h
     )
     return new StorageState.StorageState({ cookies: kept, origins })
   }).pipe(Operation.named("UserContext.exportStorageState", { attributes: { "browser.context.id": context } }))
+
+/** A private file system entry as the page read it, as a saved one: a file's base64 decoded. */
+const opfsEntry = (source: Source, id: Diagnostics.OperationId) =>
+(
+  entry: Read["files"][number]
+): Effect.Effect<typeof StorageState.OpfsEntry.Type, UserContext.UserContextError> => {
+  if (entry.data === null) return Effect.succeed({ _tag: "Directory", path: entry.path })
+  const decoded = Encoding.decode(entry.data)
+  return decoded._tag === "Success"
+    ? Effect.succeed({ _tag: "File", path: entry.path, data: Redacted.make(decoded.success) })
+    : Effect.fail(contextError(
+      new Reason.BackendFailure({
+        kind: "IncompatibleResponse",
+        method: "UserContext.exportStorageState",
+        hint: `${source.origin}: the page's file ${JSON.stringify(entry.path)} didn't read as base64`
+      }),
+      id,
+      "UserContext.exportStorageState"
+    ))
+}
 
 // ── Import ────────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -552,6 +653,30 @@ export const unsupportedPartitions = (runtime: Runtime.Runtime, state: StorageSt
     ]
   })
 
+/**
+ * Fails with `Unsupported` where the backend has no private file system (`storageState.opfs`) and the state has
+ * files for one. Checked before anything is created or changed, so nothing is applied partly.
+ */
+export const refuseUnsupportedOpfs = (
+  runtime: Runtime.Runtime,
+  state: StorageState.StorageState,
+  id: Diagnostics.OperationId,
+  operation: string
+) =>
+  Effect.flatMap(SubscriptionRef.get(runtime.model.adapter.capabilities), (capabilities) => {
+    const entry = capabilities.entries.find((each) => each.name === "storageState.opfs")
+    const origins = state.origins.filter((origin) => (origin.opfs?.length ?? 0) > 0).map((origin) => origin.origin)
+    return entry?.status !== "unsupported" || origins.length === 0 ? Effect.void : Effect.fail(contextError(
+      new Reason.Unsupported({
+        capability: "storageState.opfs",
+        backend: runtime.backend,
+        hint: `${runtime.backend} has no origin-private file system to restore the files of ${origins.join(", ")}`
+      }),
+      id,
+      operation
+    ))
+  })
+
 /** The data `writeOrigin` takes, from a saved origin. */
 const toRead = (origin: typeof StorageState.OriginState.Type): Read => ({
   local: origin.localStorage.map(([key, value]) => [key, Redacted.value(value)] as const),
@@ -565,7 +690,12 @@ const toRead = (origin: typeof StorageState.OriginState.Type): Read => ({
       indexes: store.indexes,
       records: store.records.map((record) => ({ key: record.key, value: Redacted.value(record.value) }))
     }))
-  }))
+  })),
+  files: (origin.opfs ?? []).map((entry) =>
+    entry._tag === "Directory"
+      ? { path: entry.path, data: null }
+      : { path: entry.path, data: Encoding.encode(Redacted.value(entry.data)) }
+  )
 })
 
 /**
@@ -604,7 +734,9 @@ export const applyState = (
       )
     }
     const origins = replacement === undefined
-      ? state.origins.filter((origin) => origin.localStorage.length > 0 || origin.indexedDb.length > 0)
+      ? state.origins.filter((origin) =>
+        origin.localStorage.length > 0 || origin.indexedDb.length > 0 || (origin.opfs?.length ?? 0) > 0
+      )
       : state.origins
     if (origins.length === 0) return
     yield* Effect.acquireUseRelease(Scope.make(), (scope) =>
@@ -892,6 +1024,7 @@ export const replaceState = (
               operation
             ))
           }
+          yield* refuseUnsupportedOpfs(runtime, state, id, operation)
           const partitions = yield* unsupportedPartitions(runtime, state)
           if (partitions.length > 0) {
             return yield* Effect.fail(

@@ -1,5 +1,6 @@
 /**
- * A context's saved storage: cookies, `localStorage`, and IndexedDB, for each origin and partition.
+ * A context's saved storage: cookies, `localStorage`, IndexedDB, and origin-private files, for each origin and
+ * partition.
  *
  * Export a signed-in context's state with `context.exportStorageState`, save it with the `Json` codec, and start
  * new contexts from it with `UserContext.Options.storageState`. It carries secrets: values are `Redacted` in
@@ -45,6 +46,24 @@ export const IndexedDbDatabase = Schema.Struct({
 })
 
 /**
+ * Schema for one entry of an origin's private file system (OPFS): a directory, or a file and its bytes.
+ *
+ * **Details**
+ *
+ * `path` is relative to the origin's root, its names joined by `/`. An origin's entries are sorted by path, so a
+ * directory comes before what it holds; an empty directory is an entry of its own. A file's bytes are `Redacted`
+ * in memory, and `Json` writes them as base64.
+ *
+ * @stability unstable
+ * @category schemas
+ * @since 0.1.0
+ */
+export const OpfsEntry = Schema.Union([
+  Schema.TaggedStruct("Directory", { path: Schema.String }),
+  Schema.TaggedStruct("File", { path: Schema.String, data: Schema.Redacted(Schema.Uint8Array) })
+])
+
+/**
  * Schema for one origin's storage within one partition.
  *
  * **Details**
@@ -53,6 +72,9 @@ export const IndexedDbDatabase = Schema.Struct({
  * storage from a frame in a page at that origin, or, in a state saved without one, at `partition`'s site on its
  * default port. WebKit needs it, because it keys a partition by the top-level origin, port included; Chromium
  * and Firefox key it by site.
+ *
+ * `opfs` holds the origin's private file system, where it has entries. It is absent for an origin with none, for
+ * one whose browser has no private file system (stock WebKit), and in a state saved before Strider carried it.
  *
  * @stability unstable
  * @category schemas
@@ -63,7 +85,8 @@ export const OriginState = Schema.Struct({
   partition: CookieJar.PartitionKey,
   topLevelOrigin: Schema.optionalKey(Url.Origin),
   localStorage: Schema.Array(Schema.Tuple([Schema.String, Schema.Redacted(Schema.String)])),
-  indexedDb: Schema.Array(IndexedDbDatabase)
+  indexedDb: Schema.Array(IndexedDbDatabase),
+  opfs: Schema.optionalKey(Schema.Array(OpfsEntry))
 })
 
 /**

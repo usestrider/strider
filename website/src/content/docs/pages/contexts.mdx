@@ -275,7 +275,8 @@ const locationRefused = Effect.fn("locationRefused")(function*(page: Page.Page) 
 
 ## Logging in once
 
-Storage state is a context's cookies, and the `localStorage` and IndexedDB of each origin it has open.
+Storage state is a context's cookies, and the `localStorage`, IndexedDB, and origin-private files of each origin it
+has open.
 `exportStorageState` reads it after signing in, and the `storageState` option starts a later context from it,
 already signed in:
 
@@ -436,8 +437,8 @@ const replaceLogin = Effect.fn("replaceLogin")(
 ```
 
 Replacement clears all cookies and the localStorage, IndexedDB databases, and available origin-private files of
-incoming and previously visited origins and partitions, then restores the supplied cookies, localStorage, and
-IndexedDB. Omitted data is cleared. Pages keep their identity and URLs; reload a page yourself if its application
+incoming and previously visited origins and partitions, then restores the supplied cookies, localStorage,
+IndexedDB, and origin-private files. Omitted data is cleared. Pages keep their identity and URLs; reload a page yourself if its application
 needs to read the new state. Existing-page sessionStorage, HTTP cache, and service-worker registrations are unchanged.
 
 Stop page and worker writes, including storage-writing init scripts, and release IndexedDB connections and file handles first. A blocked database deletion,
