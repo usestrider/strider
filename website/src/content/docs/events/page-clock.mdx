@@ -9,8 +9,8 @@ or five minutes passing in one call.
 
 ## Installing a clock
 
-`page.clock.install` replaces `Date`, `performance.now`, and the timers in every current and later document of the
-page. It's a [declaration](/docs/events/routes#declarations), held until its scope
+`page.clock.install` replaces `Date`, `performance.now`, `Temporal.Now`, the timers, and `AbortSignal.timeout` in
+every current and later document of the page. It's a [declaration](/docs/events/routes#declarations), held until its scope
 closes:
 
 ```ts

@@ -12,7 +12,8 @@
  *   actionability and expectations run on native rendering. Where it shares the page's world, as on
  *   stock WebKit, the shim leaves the real ones under a symbol the engine takes them from (QUIRKS.md, Q222).
  * - **What it covers**: `Date`, `performance.now`, `setTimeout`, `setInterval`, `requestAnimationFrame` and their
- *   clears, and in controlled mode `performance.timeOrigin`. Not CSS animations or `document.timeline`.
+ *   clears, `Temporal.Now`'s readings of the time, `AbortSignal.timeout`, and in controlled mode
+ *   `performance.timeOrigin`. Not CSS animations or `document.timeline`.
  * - **It owns every timer in every mode**, so any clock can be moved or paused. A fixed or offset clock's timers
  *   are due on a running timeline, real time plus a skew that `adjust`, and `setTime` on an offset clock, move, which
  *   `performance.now()` reads, and one real timer drives the earliest; its animation frames wait on one real
