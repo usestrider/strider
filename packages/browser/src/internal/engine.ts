@@ -185,6 +185,7 @@ export const appliesInRound = (action: Action): boolean =>
 /** A one-shot read of the one match. */
 export type Read =
   | { readonly _tag: "Text" }
+  | { readonly _tag: "InnerText" }
   | { readonly _tag: "Value" }
   | { readonly _tag: "Html" }
   | { readonly _tag: "Attribute"; readonly name: string }
@@ -4018,6 +4019,10 @@ export function engine(render: (root: SnapNode) => string) {
     switch (request.read._tag) {
       case "Text":
         return { _tag: "Read", value: textOf(element) }
+      case "InnerText":
+        return element instanceof HTMLElement
+          ? { _tag: "Read", value: dom.innerText(element) }
+          : wrong("an HTML element")
       case "Value": {
         const value = valueOf(element)
         return value === null ? wrong("an input, a textarea, or a select") : { _tag: "Read", value }

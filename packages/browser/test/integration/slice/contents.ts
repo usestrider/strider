@@ -1013,14 +1013,9 @@ export const contents = (
         Effect.gen(function*() {
           const { origin } = yield* site
           const page = yield* SharedContext.newPage
-          yield* page.goto(
-            fixtureUrl(
-              origin,
-              `<p id="p">One<br>Two<span style="display: none"> hidden</span></p>` +
-                `<svg><text id="label" x="0" y="20">Chart</text></svg>`
-            ),
-            { waitUntil: "load" }
-          )
+          const html = `<p id="p">One<br>Two<span style="display: none"> hidden</span></p>
+            <svg><text id="label" x="0" y="20">Chart</text></svg>`
+          yield* page.goto(fixtureUrl(origin, html), { waitUntil: "load" })
           const paragraph = page.locator("#p")
           assert.strictEqual(yield* paragraph.readText, "OneTwo hidden")
           assert.strictEqual(yield* paragraph.readInnerText, "One\nTwo")
@@ -2324,12 +2319,16 @@ export const contents = (
             // A promise is held as itself, never waited for, and a thenable's `then` never runs
             for (const key of ["resolved", "pending"]) {
               assert.strictEqual(
-                yield* properties.get(key)!.evaluate((value) => value instanceof Promise),
+                yield* properties.get(key)!.evaluate((value) =>
+                  value instanceof Promise
+                ),
                 true
               )
             }
             assert.strictEqual(
-              yield* properties.get("thenable")!.evaluate((value) => typeof (value as { then: unknown }).then),
+              yield* properties.get("thenable")!.evaluate((value) =>
+                typeof (value as { then: unknown }).then
+              ),
               "function"
             )
             assert.deepStrictEqual(
