@@ -111,6 +111,34 @@ const exportOrders = Effect.fn("exportOrders")(function*(page: Page.Page) {
 A request can also be captured with a decoder; see [Request bodies](/docs/events/request-bodies) for submitted
 text, JSON, forms, byte limits, and browser restrictions.
 
+## Streaming bodies
+
+With `body: "stream"`, the response arrives as soon as its headers do, and its `body` is an Effect `Stream` of
+byte chunks: the bytes received so far, then each chunk as it arrives, ending when the response has loaded.
+
+```ts
+import { NetworkResponse, Page } from "@usestrider/browser"
+import { Effect, Stream } from "effect"
+
+const feedText = Effect.fn("feedText")(function*(page: Page.Page) {
+  const arrived = yield* NetworkResponse.next(page, { url: "**/feed", body: "stream" })
+  yield* page.getByRole("button", { name: "Refresh" }).click()
+  const response = yield* arrived
+  return yield* response.body.pipe(Stream.decodeText(), Stream.mkString)
+})
+```
+
+- The body is readable while the subscription's scope is open; a read after it closes, or after borrowed access is
+  released, fails with `BodyUnavailable`, `why: "evicted"`, and so does a read under way.
+- No deadline bounds it, so a body that never ends, such as server-sent events, can be read as it comes. Ending the
+  stream early stops reading it.
+- It fails with the same `BodyUnavailable` reasons as a decoded body.
+- Chromium gives each chunk as it arrives, except on a page where a decoded subscription or a recording also keeps
+  bodies: there the body comes whole once it has loaded. Firefox and WebKit always give it whole, as one chunk.
+  `Browser.capabilities` says which (`network.bodyChunks`).
+- A streamed body isn't kept past a navigation on Chromium or WebKit: read after the page navigates away, it fails
+  with `why: "evicted"`. Firefox still has it.
+
 ## Streams and history
 
 `stream` gives every match from now on. Given a context rather than a page, it watches every page in it, and on
