@@ -388,8 +388,7 @@ const ownersOf = Effect.fnUntraced(function*(state: State, session: Protocol.Pro
     return Effect.gen(function*() {
       const run = yield* FiberSet.makeRuntime().pipe(
         Effect.provideService(Scope.Scope, state.cleanupScope),
-        Operation.detached,
-        Effect.provideService(ProtocolClient.CommandDeadline, Option.none())
+        Operation.detached
       )
       const owners: ScreencastOwners = {
         termination: Deferred.makeUnsafe<void, Adapter.AdapterError>(),
@@ -501,7 +500,6 @@ const screencastDeliveries = Effect.fnUntraced(function*(state: State, id: L1Tar
       Effect.asVoid,
       Effect.ignore,
       Operation.detached,
-      Effect.provideService(ProtocolClient.CommandDeadline, Option.none()),
       Effect.provideService(Protocol.CommandTimeout, Duration.seconds(1)),
       Effect.ensuring(Effect.sync(() => {
         owners.stopping = undefined
