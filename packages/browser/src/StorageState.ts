@@ -54,6 +54,21 @@ export const IndexedDbDatabase = Schema.Struct({
  * directory comes before what it holds; an empty directory is an entry of its own. A file's bytes are `Redacted`
  * in memory, and `Json` writes them as base64.
  *
+ * **Example** (Listing the files a saved state carries)
+ *
+ * ```ts import.meta.vitest
+ * import { StorageState } from "@usestrider/browser"
+ * import { Redacted } from "effect"
+ *
+ * const describe = (entry: typeof StorageState.OpfsEntry.Type) =>
+ *   entry._tag === "File"
+ *     ? `${entry.path}: ${Redacted.value(entry.data).byteLength} bytes`
+ *     : `${entry.path}/`
+ *
+ * const listing = (state: StorageState.StorageState) =>
+ *   state.origins.flatMap((origin) => (origin.opfs ?? []).map(describe))
+ * ```
+ *
  * @stability unstable
  * @category schemas
  * @since 0.1.0
@@ -75,6 +90,38 @@ export const OpfsEntry = Schema.Union([
  *
  * `opfs` holds the origin's private file system, where it has entries. It is absent for an origin with none, for
  * one whose browser has no private file system (stock WebKit), and in a state saved before Strider carried it.
+ *
+ * **Example** (Saving an origin with a private file)
+ *
+ * ```ts import.meta.vitest
+ * import { StorageState, Url } from "@usestrider/browser"
+ * import { Effect, Redacted, Schema } from "effect"
+ *
+ * const saved = Schema.encodeEffect(StorageState.Json)(
+ *   new StorageState.StorageState({
+ *     cookies: [],
+ *     origins: [{
+ *       origin: Url.Origin.make("https://app.example.com"),
+ *       partition: { _tag: "Unpartitioned" },
+ *       localStorage: [],
+ *       indexedDb: [],
+ *       opfs: [
+ *         { _tag: "Directory", path: "cache" },
+ *         {
+ *           _tag: "File",
+ *           path: "cache/token",
+ *           data: Redacted.make(new TextEncoder().encode("s3cret"))
+ *         }
+ *       ]
+ *     }]
+ *   })
+ * )
+ *
+ * const program = Effect.gen(function*() {
+ *   const json = yield* saved
+ *   yield* Effect.log(json.length)
+ * })
+ * ```
  *
  * @stability unstable
  * @category schemas

@@ -307,6 +307,8 @@ const signedIn = Effect.fn("signedIn")(function*() {
 
 - In memory, its secrets are `Redacted`. `StorageState.Json` writes them out in full: keep the file out of version
   control.
+- Origin-private files need a browser that has them and a secure origin, HTTPS or `localhost`: a state with files
+  for an `http://` origin, or any state with files on WebKit, which has none, is refused before a context is made.
 - It doesn't carry `sessionStorage`, service workers, or logins bound to a device. For those, use a profile
   directory: `userDataDir` keeps the profile in a directory of yours instead of a temporary one, so a login made
   there once, by hand in a headed run, is there at the next launch.
