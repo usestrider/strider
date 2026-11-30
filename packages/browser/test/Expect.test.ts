@@ -15,6 +15,7 @@ import type * as Adapter from "../src/internal/adapter.ts"
 import * as BrowserImpl from "../src/internal/browser.ts"
 import * as BrowserClock from "../src/internal/browserClock.ts"
 import * as Engine from "../src/internal/engine.ts"
+import type * as Execution from "../src/internal/execution.ts"
 import * as ExpectImpl from "../src/internal/expect.ts"
 import * as Fake from "../src/internal/fake.ts"
 import * as Handles from "../src/internal/handles.ts"
@@ -371,9 +372,13 @@ describe("Expect in the page while locator handlers are registered", () => {
               observed: "about:blank",
               changed: false
             })
-            // The next round waits for another handler's callback past the deadline, as a busy page's would
+            // The next round waits for another handler's callback past the deadline, as a busy page's would, and
+            // the handlers report their own wait's expiry as the round's deadline
             : Deferred.await(expired).pipe(
-              Effect.andThen(Effect.fail(record.timeout(Option.some("Waiting for another locator handler"))))
+              Effect.andThen(Effect.fail<Execution.Failure>({
+                _tag: "Deadline",
+                error: record.timeout(Option.some("Waiting for another locator handler"))
+              }))
             )
       ).pipe(Deadline.within("100 millis"), Effect.flip, Effect.forkChild)
       yield* TestClock.adjust("100 millis")
