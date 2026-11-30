@@ -18,6 +18,7 @@ import * as Engine from "../src/internal/engine.ts"
 import * as ExpectImpl from "../src/internal/expect.ts"
 import * as Fake from "../src/internal/fake.ts"
 import * as Handles from "../src/internal/handles.ts"
+import * as Operation from "../src/internal/operation.ts"
 import * as Runtime from "../src/internal/runtime.ts"
 
 const observed = { matches: 2, visible: 2 }
@@ -382,6 +383,45 @@ describe("Expect in the page while locator handlers are registered", () => {
       assert.deepStrictEqual(error.history.map((entry) => entry.value), ["about:blank"])
     })).pipe(Effect.provide(Browser.layerTest(""))))
 
+  it.effect("preserves a callback's emitted Timeout when its inherited deadline expires after a check", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      const entered = yield* Deferred.make<void>()
+      let rounds = 0
+      let original: Deadline.Timeout | undefined
+      const callback = Effect.gen(function*() {
+        const record = yield* Operation.record
+        yield* Deferred.succeed(entered, undefined)
+        return yield* record.bound(Effect.never, () => Option.some("callback's own wait")).pipe(
+          Effect.tapError((error) =>
+            Effect.sync(() => {
+              original = error
+            })
+          )
+        )
+      }).pipe(Operation.named("Callback.wait"))
+      // Isolate delivery of the callback error from the cooperative round's competing outer timer.
+      const pending = yield* ExpectImpl.handlerURL(page, "https://example.test/", undefined, () =>
+        ++rounds === 1
+          ? Effect.succeed<Engine.Response>({
+            _tag: "Expected",
+            passed: false,
+            observed: "about:blank",
+            changed: false
+          })
+          : callback.pipe(Effect.andThen(Effect.die("The callback should time out")))).pipe(
+          Deadline.within("100 millis"),
+          Effect.flip,
+          Effect.forkChild
+        )
+      yield* Deferred.await(entered)
+      yield* TestClock.adjust("100 millis")
+      const error = yield* Fiber.join(pending)
+      assert.isDefined(original)
+      assert(Deadline.isTimeout(error), String(error))
+      assert.deepStrictEqual(error.hint, original!.hint)
+    })).pipe(Effect.provide(Browser.layerTest(""))))
+
   it.effect("keeps a Timeout from a shorter deadline inside a check as the check's own", () =>
     Effect.scoped(Effect.gen(function*() {
       const page = yield* Browser.newPage()
@@ -408,6 +448,18 @@ describe("Expect in the page while locator handlers are registered", () => {
 })
 
 describe("Expect.toHaveURL waitUntil", () => {
+  it.effect("an immediately started URL wait selects the model before handler registration", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      const pending = yield* Expect.toHaveURL(page, "https://example.test/", { waitUntil: "load" }).pipe(
+        Effect.forkScoped({ startImmediately: true })
+      )
+      yield* page.addLocatorHandler(page.locator("#never"), () => Effect.die("Model wait invoked a handler"))
+      yield* page.goto("https://example.test/")
+      // The fake has no DOM engine: successful completion must come from the model watcher.
+      yield* Fiber.join(pending)
+    })).pipe(Effect.provide(Browser.layerTest(""))))
+
   it.live("passes at commit unless set, before the document is ready", () =>
     Effect.scoped(Effect.gen(function*() {
       const page = yield* Browser.newPage()
