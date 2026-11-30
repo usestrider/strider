@@ -352,6 +352,36 @@ describe("Expect URL call forms", () => {
     })).pipe(Effect.provide(Browser.layerTest(""))))
 })
 
+describe("Expect.toHaveURL waitUntil", () => {
+  it.live("passes at commit unless set, before the document is ready", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      yield* Expect.toHaveURL(page, "https://example.test/")
+    })).pipe(Effect.provide(Browser.layerTest("-commit"))))
+
+  it.live("fails with the document's readiness when the URL matched but the document wasn't ready", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      yield* Expect.toHaveURL(page, "https://example.test/")
+      const error = yield* Expect.toHaveURL(page, "https://example.test/", { waitUntil: "domContentLoaded" }).pipe(
+        Deadline.within("100 millis"),
+        Effect.flip
+      )
+      assert(Expect.isExpectationFailed(error), String(error))
+      assert.strictEqual(error.condition, `to have the URL "https://example.test/" once its document is interactive`)
+      assert.deepStrictEqual(
+        Option.map(error.last, (entry) => entry.value),
+        Option.some({ url: "https://example.test/", readiness: "loading" })
+      )
+    })).pipe(Effect.provide(Browser.layerTest("-commit"))))
+
+  it.live("passes once the document with the URL is loaded", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      yield* Expect.toHaveURL(page, "https://example.test/", { waitUntil: "load" })
+    })).pipe(Effect.provide(Browser.layerTest("-commit--load"))))
+})
+
 describe("Expect.withChecks", () => {
   it.effect("checks again every 100 ms unless set", () =>
     Effect.gen(function*() {
