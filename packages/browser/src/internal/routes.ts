@@ -50,12 +50,15 @@ export interface Owner {
 }
 
 /**
- * The L0 intercept that covers a pattern. A glob is passed as it is, since L0's `*` matches more than ours (`/`
+ * The L0 intercept that covers a filter. A `RegExp` or a `URLPattern` object, which L0 can't read, is every
+ * request (`*`), and the route decides which match. A glob is passed as it is, since L0's `*` matches more than ours (`/`
  * included); a URL as the browser writes it, which is what L0 compares it with; a `URLPattern`, which L0 can't read,
  * as its fixed prefix (Q106).
  */
-export const covering = (pattern: string): string =>
-  pattern.includes("*") || !/:[a-zA-Z_]/.test(pattern.replace(/^[a-z][a-z0-9+.-]*:/i, ""))
+export const covering = (pattern: Url.Filter): string =>
+  typeof pattern !== "string" ?
+    "*" :
+    pattern.includes("*") || !/:[a-zA-Z_]/.test(pattern.replace(/^[a-z][a-z0-9+.-]*:/i, ""))
     ? UrlPattern.normalize(pattern)
     : `${fixedPrefix(pattern)}*`
 
@@ -302,7 +305,7 @@ const intercepted = (
  */
 export const register = <E, R, P extends Route.Phase>(
   owner: Owner,
-  given: Url.Pattern | string,
+  given: Url.Filter,
   handler: Route.Handler<E, R, P>,
   phase: P,
   times: number | undefined
@@ -311,17 +314,23 @@ export const register = <E, R, P extends Route.Phase>(
     const { id } = yield* Operation.record
     const adapter = owner.runtime.model.adapter
     const fail = (reason: Route.RouteErrorReason) =>
-      new Route.RouteError({ pattern: given as Url.Pattern, reason, diagnostics: Operation.diagnostics(id) })
-    // A relative pattern resolves against the context's base URL, or the page's context's
-    const pattern = BaseUrl.pattern(given, BaseUrl.of(owner.routes))
+      new Route.RouteError({
+        pattern: UrlPattern.describe(given) as Url.Pattern,
+        reason,
+        diagnostics: Operation.diagnostics(id)
+      })
+    // A relative pattern resolves against the context's base URL, or the page's context's; a RegExp or a URLPattern
+    // object is used as given
+    const filter = typeof given === "string" ? BaseUrl.pattern(given, BaseUrl.of(owner.routes)) : given
+    const pattern = UrlPattern.describe(filter)
     const matches = yield* Effect.try({
-      try: () => UrlPattern.compile(pattern),
+      try: () => UrlPattern.compile(filter),
       catch: (error) =>
         fail(
           new Reason.InvalidInput({
             input: "pattern",
-            expected: "a glob such as https://*.example.com/api/**, a URLPattern, or a URL",
-            hint: `${JSON.stringify(pattern)} doesn't compile: ${
+            expected: "a glob such as https://*.example.com/api/**, a URLPattern, a URL, or a RegExp",
+            hint: `${typeof filter === "string" ? JSON.stringify(pattern) : pattern} doesn't compile: ${
               error instanceof Error ? error.message : String(error)
             }`
           })
@@ -405,7 +414,7 @@ export const register = <E, R, P extends Route.Phase>(
     )
     // Added before its intercept is declared, so no request the intercept pauses misses it
     yield* owner.runtime.model.route(owner.routes, route).pipe(Scope.provide(scope))
-    yield* adapter.declare(owner.scope, { _tag: "Intercept", patterns: [covering(pattern)], phases: [phase] }).pipe(
+    yield* adapter.declare(owner.scope, { _tag: "Intercept", patterns: [covering(filter)], phases: [phase] }).pipe(
       Scope.provide(scope),
       Effect.mapError((error) => {
         const mapped = Operation.fromAdapter(error, id, owner.runtime.backend)
@@ -429,7 +438,7 @@ export const register = <E, R, P extends Route.Phase>(
     Operation.named(owner.operation, {
       attributes: {
         ...Spans.scopeAttributes(owner.scope),
-        "browser.route.pattern": given,
+        "browser.route.pattern": UrlPattern.describe(given),
         "browser.route.phase": phase
       }
     })
