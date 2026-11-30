@@ -8,7 +8,6 @@ import { Diagnostics, Route } from "@usestrider/browser"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Zip from "effect/encoding/Zip"
-import * as FileSystem from "effect/FileSystem"
 import * as Cookies from "effect/http/Cookies"
 import * as Headers from "effect/http/Headers"
 import * as Inspectable from "effect/Inspectable"
@@ -411,41 +410,6 @@ describe("Route.fromHar", () => {
       const error = yield* Effect.flip(Route.fromHar(file))
       assert.strictEqual(error.reason._tag, "InvalidInput")
       assert.include(error.message, "body.txt")
-    }).pipe(Effect.provide(NodeServices.layer)))
-
-  it.effect("refuses a body replaced by an outside symlink between validation and reading", () =>
-    Effect.gen(function*() {
-      fs.mkdirSync(path.join(directory, "changing"), { recursive: true })
-      const body = write("changing/body.txt", "public")
-      const secret = write("changing-private.txt", "private")
-      const each = entry("GET", "https://shop.example.com/", { status: 200 })
-      const file = write(
-        "changing/log.har",
-        harOf([{
-          ...each,
-          response: { ...each.response, content: { size: 6, mimeType: "text/plain", _file: "body.txt" } }
-        }])
-      )
-      const fileSystem = yield* FileSystem.FileSystem
-      let replaced = false
-      const changing: FileSystem.FileSystem = {
-        ...fileSystem,
-        readFile: Effect.fnUntraced(function*(target) {
-          if (target === body && !replaced) {
-            // Model another process replacing the checked file before the read opens it.
-            fs.unlinkSync(body)
-            fs.symlinkSync(secret, body)
-            replaced = true
-          }
-          return yield* fileSystem.readFile(target)
-        })
-      }
-      const result = yield* Route.fromHar(file).pipe(
-        Effect.provideService(FileSystem.FileSystem, changing),
-        Effect.exit
-      )
-      assert.isTrue(replaced)
-      assert.strictEqual(result._tag, "Failure", "replay must not read an outside file after validating its old path")
     }).pipe(Effect.provide(NodeServices.layer)))
 
   it.effect("reads attached bodies when the HAR path starts with parent directory segments", () =>

@@ -9,6 +9,7 @@ import * as Effect from "effect/Effect"
 import * as Zip from "effect/encoding/Zip"
 import * as Mime from "effect/http/Mime"
 import * as Option from "effect/Option"
+import type * as PlatformError from "effect/PlatformError"
 import * as Stream from "effect/Stream"
 import type * as FilePath from "../FilePath.ts"
 import type * as MonotonicInstant from "../MonotonicInstant.ts"
@@ -57,19 +58,43 @@ export const resolve = (
 
 /**
  * A path as the file system has it, its symbolic links followed: the real path of the part of it that exists,
- * with the rest, not yet created, after it. Without Effect's `FileSystem`, the path as it is.
+ * with the rest, not yet created, after it. A link whose target doesn't exist is followed to where its target would
+ * be, as a write would follow it; an error other than a missing entry fails, since where the path leads is then
+ * unknown. Without Effect's `FileSystem`, the path as it is.
  */
-export const canonical = (runtime: Runtime.Runtime, path: string): Effect.Effect<string> =>
+export const canonical = (runtime: Runtime.Runtime, path: string): Effect.Effect<string, WriteFailure> =>
   Option.match(runtime.fileSystem, {
     onNone: () => Effect.succeed(path),
     onSome: (fs) => {
-      const real = (at: string): Effect.Effect<string> =>
-        fs.realPath(at).pipe(Effect.catch(() => {
-          const parent = dirname(at)
-          if (parent === at) return Effect.succeed(at)
-          const name = at.slice(parent.length).replace(/^[\\/]+/, "")
-          return Effect.map(real(parent), (head) => `${head.replace(/[\\/]+$/, "")}/${name}`)
-        }))
+      const missing = (error: PlatformError.PlatformError) =>
+        error.reason._tag === "NotFound" ? Effect.void : Effect.fail(error)
+      const unknown = (at: string) => (error: PlatformError.PlatformError): WriteFailure => ({
+        path: at,
+        hint: `Where it leads couldn't be read: ${error.message}`,
+        cause: error
+      })
+      const real = (at: string): Effect.Effect<string, WriteFailure> =>
+        fs.realPath(at).pipe(
+          Effect.catch((error) =>
+            // Not there, or a link whose target isn't: a link is followed, and a missing entry is under its parent
+            missing(error).pipe(
+              Effect.andThen(fs.readLink(at)),
+              Effect.matchEffect({
+                onSuccess: (target) => real(isAbsolute(target) ? target : `${dirname(at)}/${target}`),
+                onFailure: (error) =>
+                  missing(error).pipe(
+                    Effect.mapError(unknown(at)),
+                    Effect.andThen(() => {
+                      const parent = dirname(at)
+                      if (parent === at) return Effect.succeed(at)
+                      const name = at.slice(parent.length).replace(/^[\\/]+/, "")
+                      return Effect.map(real(parent), (head) => `${head.replace(/[\\/]+$/, "")}/${name}`)
+                    })
+                  )
+              })
+            )
+          )
+        )
       return real(path)
     }
   })

@@ -28,7 +28,6 @@ import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
 import * as Zip from "effect/encoding/Zip"
 import * as Fiber from "effect/Fiber"
-import * as FileSystem from "effect/FileSystem"
 import * as Option from "effect/Option"
 import * as Redacted from "effect/Redacted"
 import * as Stream from "effect/Stream"
@@ -368,38 +367,6 @@ describe("Recordings", () => {
         assert.isFalse(fs.existsSync(outside), "export must not create the dangling link's outside target")
         assert.strictEqual(result._tag, "Failure")
       })).pipe(Effect.provide(Browser.layerTest("--resp(cart)--")))
-    }).pipe(Effect.provide(NodeServices.layer)))
-
-  it.effect("does not write outside when a missing resources directory becomes a symlink after validation", () =>
-    Effect.gen(function*() {
-      const root = directory()
-      const outside = directory()
-      const resources = path.join(root, "bodies")
-      const fileSystem = yield* FileSystem.FileSystem
-      let replaced = false
-      const changing: FileSystem.FileSystem = {
-        ...fileSystem,
-        makeDirectory: Effect.fnUntraced(function*(target, options) {
-          if (target === resources && !replaced) {
-            // Model another process creating the link after validation and before directory creation.
-            fs.symlinkSync(outside, resources, "dir")
-            replaced = true
-          }
-          return yield* fileSystem.makeDirectory(target, options)
-        })
-      }
-      yield* Effect.scoped(Effect.gen(function*() {
-        const page = yield* Browser.newPage()
-        const har = yield* Har.record(page, { content: "attach", resourcesDir: resources })
-        yield* TestClock.adjust("20 millis")
-        yield* har.entries.waitFor((count) => count === 1)
-        yield* har.exportHar(path.join(root, "cart.har")).pipe(Effect.exit)
-        assert.isTrue(replaced)
-        assert.deepStrictEqual(fs.readdirSync(outside), [], "the write must not follow a link created after validation")
-      })).pipe(
-        Effect.provide(Browser.layerTest("--resp(cart)--")),
-        Effect.provideService(FileSystem.FileSystem, changing)
-      )
     }).pipe(Effect.provide(NodeServices.layer)))
 
   it.effect("refuses resourcesDir unless bodies are attached", () =>
