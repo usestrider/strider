@@ -47,8 +47,9 @@ const clickWhatTheModelPicks = Effect.fn("clickWhatTheModelPicks")(
 - A ref is a locator pinned to one node, never resolved again. If the node is removed or its document replaced,
   acting on it fails with a `LocatorError` whose reason, `StaleRef`, says which.
 - A node keeps its ref while its document lives, even if its name changes.
-- To keep finding the element after the page renders it again, turn the ref into an ordinary locator with
+- To find the element again after the page renders it anew, turn the ref into an ordinary locator with
   [`normalize`](/docs/pages/locators#narrowing), such as `page.getByRole("button", { name: "Save", exact: true })`.
+  An element with nothing to name it by gets its tag and position, which find whatever is in that place later.
 
 ## Inferred controls
 

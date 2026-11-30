@@ -588,16 +588,17 @@ export interface ReadonlyLocator
   readonly page: Page.ReadonlyPage
   /**
    * An ordinary locator for the one element this locator matches now, built from the queries a person would
-   * write, so a snapshot's ref, or a long chain, becomes a locator that keeps finding the element after the page
-   * renders it again.
+   * write, so a snapshot's ref, or a long chain, becomes a locator that can find the element again after the page
+   * renders it anew, unless it had to fall back to a position.
    *
    * **Details**
    *
    * The locator is generated in the element's document and checked there to match that element alone. It uses
    * the first of these that does: `getByTestId`, `getByRole` with the accessible name, `getByLabel`,
-   * `getByPlaceholder`, `getByAltText`, `getByTitle`, `getByText`, each matching exactly, then CSS from the
-   * element's id or `name` attribute, then its tag and `nth`. An element in a frame gets each iframe's locator, in
-   * the document that holds it, joined by `frame`, so cross-origin frames work the same.
+   * `getByPlaceholder`, `getByAltText`, `getByTitle`, `getByText` for text of up to 80 characters, each matching
+   * exactly, then CSS from the element's id or `name` attribute, then its tag and `nth`. An element in a frame gets
+   * each iframe's locator, in the document that holds it, joined by `frame`, so cross-origin frames work the same.
+   * An element none of these finds alone, as one CSS can't select, fails with `WrongElement`.
    *
    * **Gotchas**
    *
