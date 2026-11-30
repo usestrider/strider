@@ -179,8 +179,9 @@ const undecidedDialogs = Effect.fn("undecidedDialogs")(function*(page: Page.Page
 })
 ```
 
-Every dialog that closes is a `DialogClose` event, however it was decided: it says how it closed and who decided,
-a handler, the policy, or something outside Strider, such as the user:
+Each close the browser reports is a `DialogClose` event, however the dialog was decided: it says how it closed and
+who decided, a handler, the policy, or something outside Strider, such as the user. A dialog still open when its
+page closes or crashes reports no close:
 
 ```ts
 import { DialogClose, Page } from "@usestrider/browser"

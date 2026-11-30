@@ -26,6 +26,15 @@ import type * as UserContext from "./UserContext.ts"
 /**
  * Schema for how a dialog closed, as the browser reported it.
  *
+ * **Example** (Decoding an outcome)
+ *
+ * ```ts import.meta.vitest
+ * import { DialogClose } from "@usestrider/browser"
+ * import { Schema } from "effect"
+ *
+ * const dismissed = Schema.decodeUnknownSync(DialogClose.Outcome)({ _tag: "Dismissed" })
+ * ```
+ *
  * @stability unstable
  * @category schemas
  * @since 0.1.0
@@ -47,6 +56,16 @@ export const Outcome = Schema.Union([
  * - `Unknown`: the browser reported the close but not how. Stock WebKit reports only that a dialog closed, so a
  *   dialog Strider didn't answer there, as one the user closed, is `Unknown`.
  *
+ * **Example** (Reading what a prompt was answered with)
+ *
+ * ```ts import.meta.vitest
+ * import { DialogClose } from "@usestrider/browser"
+ * import { Option } from "effect"
+ *
+ * const answer = (outcome: DialogClose.Outcome): string | undefined =>
+ *   outcome._tag === "Accepted" ? Option.getOrUndefined(outcome.text) : undefined
+ * ```
+ *
  * @stability unstable
  * @category models
  * @since 0.1.0
@@ -55,6 +74,15 @@ export type Outcome = typeof Outcome.Type
 
 /**
  * Schema for who decided a dialog.
+ *
+ * **Example** (Checking a decider read from a log)
+ *
+ * ```ts import.meta.vitest
+ * import { DialogClose } from "@usestrider/browser"
+ * import { Schema } from "effect"
+ *
+ * const isDecidedBy = Schema.is(DialogClose.DecidedBy)
+ * ```
  *
  * @stability unstable
  * @category schemas
@@ -77,6 +105,29 @@ export const DecidedBy = Schema.Union([
  * - `Outside`: something other than Strider, such as the user or another connection to the browser, as when the
  *   policy is `"leaveOpen"`.
  *
+ * **Gotchas**
+ *
+ * The decider is recorded as it sends its decision, before the browser answers. If something outside Strider
+ * closes the dialog while that decision is on its way, and the browser then refuses the decision, the close still
+ * names the handler or the policy.
+ *
+ * **Example** (Describing who decided)
+ *
+ * ```ts import.meta.vitest
+ * import { DialogClose } from "@usestrider/browser"
+ *
+ * const describe = (decidedBy: DialogClose.DecidedBy): string => {
+ *   switch (decidedBy._tag) {
+ *     case "Handler":
+ *       return "a handler"
+ *     case "Policy":
+ *       return "the context's policy"
+ *     case "Outside":
+ *       return "something outside Strider"
+ *   }
+ * }
+ * ```
+ *
  * @stability unstable
  * @category models
  * @since 0.1.0
@@ -91,6 +142,18 @@ export type DecidedBy = typeof DecidedBy.Type
  * It is data, so a history of closes can be encoded with `Subscription.History`. `dialog.id` matches the `id` of
  * the `Dialog` its opening reported.
  *
+ * **Example** (Encoding the dialogs a page closed)
+ *
+ * ```ts import.meta.vitest
+ * import { DialogClose, Page, Subscription } from "@usestrider/browser"
+ * import { Effect, Schema } from "effect"
+ *
+ * const encodedCloses = Effect.fn("encodedCloses")(function*(page: Page.Page) {
+ *   const closes = yield* DialogClose.history(page)
+ *   return Schema.encodeUnknownSync(Subscription.History(DialogClose.DialogClose))(closes)
+ * })
+ * ```
+ *
  * @stability unstable
  * @category models
  * @since 0.1.0
@@ -104,6 +167,14 @@ export class DialogClose extends Schema.Class<DialogClose>("@usestrider/browser/
 
 /**
  * Which dialog closes to match.
+ *
+ * **Example** (Matching confirms nothing in Strider decided)
+ *
+ * ```ts import.meta.vitest
+ * import { DialogClose } from "@usestrider/browser"
+ *
+ * const outsideConfirms: DialogClose.Filter = { kind: "Confirm", decidedBy: "Outside" }
+ * ```
  *
  * @stability unstable
  * @category models
