@@ -4,11 +4,22 @@
  * events report them, a service worker's script load included.
  */
 import { assert, describe, layer } from "@effect/vitest"
-import { Browser, ConsoleMessage, NetworkRequest, type Page, Route, type UserContext } from "@usestrider/browser"
+import {
+  Browser,
+  ConsoleMessage,
+  NetworkRequest,
+  NetworkResponse,
+  type Page,
+  Route,
+  type UserContext
+} from "@usestrider/browser"
+import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
+import * as Fiber from "effect/Fiber"
 import * as HttpServerResponse from "effect/http/HttpServerResponse"
 import type * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
+import * as Stream from "effect/Stream"
 import * as http from "node:http"
 import type * as net from "node:net"
 import { fullySupports, status, supports } from "./capabilities.ts"
@@ -35,6 +46,9 @@ const sharedWorker = `self.onconnect = (event) => {
     (error) => 'failed:' + error.message).then((outcome) => port.postMessage(outcome));
 };`
 
+/** The rest of each server's `/held` body, by its host, sent when the case releases it. */
+const held = new Map<string, () => void>()
+
 const handler: http.RequestListener = (request, response) => {
   const send = (type: string, body: string) => {
     response.writeHead(200, { "content-type": type, "cache-control": "no-store" })
@@ -44,7 +58,11 @@ const handler: http.RequestListener = (request, response) => {
   else if (request.url === "/imported.js") send("text/javascript", "self.imported = true;")
   else if (request.url === "/shared.js") send("text/javascript", sharedWorker)
   else if (request.url === "/data") send("text/plain", "network")
-  else if (request.url === "/headers") send("application/json", JSON.stringify(request.headers))
+  else if (request.url === "/held") {
+    response.writeHead(200, { "content-type": "text/plain", "cache-control": "no-store" })
+    response.write("first")
+    held.set(request.headers.host ?? "", () => response.end("last"))
+  } else if (request.url === "/headers") send("application/json", JSON.stringify(request.headers))
   else send("text/html", "<title>service workers</title>")
 }
 
@@ -192,6 +210,30 @@ export const serviceWorkers = (name: string, backend: Layer.Layer<Browser.Browse
           const call = yield* logged
           assert.strictEqual(call.args.length, 2)
           assert.deepStrictEqual(yield* call.args[1]!.read, { value: 42 })
+        }), timeout)
+
+      it.effect("streams a service worker's response body to its context's subscriber", () =>
+        Effect.gen(function*() {
+          if (!(yield* reachesWorkers) || !(yield* supports("network.bodyChunks"))) return
+          const { context, origin, page } = yield* open()
+          yield* page.goto(`${origin}/`, { waitUntil: "load" })
+          yield* register(page)
+          const next = yield* NetworkResponse.next(context, { url: `${origin}/held`, body: "stream" })
+          const reply = yield* fromServiceWorker(page, "/held").pipe(Effect.forkScoped)
+          const response = yield* next
+          const first = yield* Deferred.make<void>()
+          const all = yield* response.body.pipe(
+            Stream.tap(() => Deferred.succeed(first, undefined)),
+            Stream.runCollect,
+            Effect.forkScoped
+          )
+          // The rest comes only after the stream has its first chunk, so it arrives as a chunk of its own
+          yield* Deferred.await(first)
+          held.get(new URL(origin).host)!()
+          const decoder = new TextDecoder()
+          const text = [...(yield* Fiber.join(all))].map((chunk) => decoder.decode(chunk, { stream: true })).join("")
+          assert.strictEqual(text, "firstlast")
+          assert.strictEqual(yield* Fiber.join(reply), "ok:firstlast")
         }), timeout)
 
       it.effect("fulfills a shared worker's fetch by its context's route", () =>
