@@ -5,8 +5,12 @@
  * - **Primary** names are each zone's, and each link's that `zone.tab` lists, as a link kept for a country of its
  *   own (`Europe/Copenhagen`, a link to `Europe/Berlin`) is. ECMAScript names `UTC` primary instead of `Etc/UTC` and
  *   `Etc/GMT`.
- * - **Every other name** is a link, which resolves to its target's primary name: `Asia/Calcutta` to `Asia/Kolkata`,
- *   `GMT` to `UTC`.
+ * - **Every other name** is a link, which resolves to the primary name of its own country, as ECMAScript resolves
+ *   it: the name a `#= ` comment in `backward` gives, where tzdata links a name to another country's zone only
+ *   because a link may not point at a link (`Link Africa/Abidjan Iceland #= Atlantic/Reykjavik`), and otherwise its
+ *   target; followed again while that name is itself a link. So `Iceland` resolves to `Atlantic/Reykjavik`,
+ *   `Asia/Calcutta` to `Asia/Kolkata`, and `GMT` to `UTC`. Five links have no such comment, as only tzdata's
+ *   `backzone`, which isn't vendored, places them in their country; `elsewhere` names their country's zone.
  */
 
 /** The files whose `Zone` and `Link` lines are read. */
@@ -21,6 +25,23 @@ export const sources = [
   "etcetera",
   "backward"
 ] as const
+
+/**
+ * The links whose country `backward` doesn't give, each with its country's primary name, as ECMAScript's `Intl`
+ * resolves it (Firefox 158.0 and `zone.tab`).
+ */
+export const elsewhere: Readonly<Record<string, string>> = {
+  // Mali
+  "Africa/Timbuktu": "Africa/Bamako",
+  // Canada, Nunavut (zone.tab: "NU (Coral H)")
+  "America/Coral_Harbour": "America/Atikokan",
+  // Antarctica
+  "Antarctica/South_Pole": "Antarctica/McMurdo",
+  // Svalbard and Jan Mayen
+  "Atlantic/Jan_Mayen": "Arctic/Longyearbyen",
+  // Micronesia
+  "Pacific/Yap": "Pacific/Chuuk"
+}
 
 /** The names ECMAScript resolves to `UTC`. */
 const utc = new Set(["Etc/UTC", "Etc/GMT", "UTC"])
@@ -39,14 +60,20 @@ export interface Names {
 export const names = (files: ReadonlyArray<string>, zoneTab: string): Names => {
   const zones = new Set<string>()
   const targets = new Map<string, string>()
+  // A link's own country's name, where it differs from its target
+  const annotated = new Map<string, string>()
   for (const file of files) {
     for (const line of file.split("\n")) {
       const fields = line.replace(/#.*/, "").trim().split(/\s+/)
+      const annotation = /#=\s*(\S+)/.exec(line)?.[1]
       const name = fields[0] === "Zone" ? fields[1] : fields[0] === "Link" ? fields[2] : undefined
       if (name === undefined) continue
       if (zones.has(name) || targets.has(name)) throw new Error(`${name} is defined twice`)
       if (fields[0] === "Zone") zones.add(name)
-      else targets.set(name, fields[1]!)
+      else {
+        targets.set(name, fields[1]!)
+        if (annotation !== undefined) annotated.set(name, annotation)
+      }
     }
   }
   const countries = zoneTab.split("\n").filter((line) => line !== "" && !line.startsWith("#")).map((line) =>
@@ -54,13 +81,20 @@ export const names = (files: ReadonlyArray<string>, zoneTab: string): Names => {
   )
   const primary = new Set([...zones, ...countries].filter((name) => !utc.has(name)))
   primary.add("UTC")
+  const resolve = (name: string, seen: ReadonlySet<string>): string => {
+    if (primary.has(name)) return name
+    if (utc.has(name)) return "UTC"
+    if (seen.has(name)) throw new Error(`${name} links back to itself`)
+    const next = elsewhere[name] ?? annotated.get(name) ?? targets.get(name)
+    if (next === undefined) throw new Error(`${[...seen].join(" to ")} to ${name}, which isn't a zone`)
+    return resolve(next, new Set([...seen, name]))
+  }
+  for (const [name, country] of Object.entries(elsewhere)) {
+    if (targets.has(name) && !primary.has(country)) throw new Error(`${name}'s country's zone ${country} isn't primary`)
+  }
   const links = new Map<string, string>()
   for (const name of [...zones, ...targets.keys()]) {
-    if (primary.has(name)) continue
-    const target = utc.has(name) ? "UTC" : targets.get(name)!
-    const resolved = utc.has(target) ? "UTC" : target
-    if (!zones.has(target) && resolved !== "UTC") throw new Error(`${name} links to ${target}, which isn't a zone`)
-    links.set(name, resolved)
+    if (!primary.has(name)) links.set(name, resolve(name, new Set()))
   }
   const sorted = <A>(values: Iterable<A>, key: (value: A) => string) =>
     [...values].sort((a, b) => key(a) < key(b) ? -1 : key(a) > key(b) ? 1 : 0)

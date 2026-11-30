@@ -1,7 +1,8 @@
 /**
  * The time zones Strider accepts, and the form each backend sends one in. Firefox's BiDi takes only the names its
- * `Intl.supportedValuesOf("timeZone")` lists, captured once from the pinned Firefox
- * (`fixtures/firefoxTimeZones.ts`), so every name Strider accepts must reach Firefox as one of them.
+ * `Intl.supportedValuesOf("timeZone")` lists, captured once from the pinned Firefox with what its `Intl` resolves
+ * every other name to (`fixtures/firefoxTimeZones.ts`), so every name Strider accepts must reach Firefox as the
+ * name Firefox itself resolves it to.
  */
 import { assert, describe, it } from "@effect/vitest"
 import * as Adapter from "../src/internal/adapter.ts"
@@ -38,10 +39,14 @@ describe("TimeZone", () => {
     assert.strictEqual(TimeZone.bidi(parse("Pacific/Truk")), "Pacific/Chuuk")
   })
 
-  it("sends every other name as one Firefox lists", () => {
+  it("sends every other name as the name Firefox resolves it to", () => {
     const listed = new Set(firefox.timeZones)
     for (const name of [...TimeZones.primary, ...Object.keys(TimeZones.links)]) {
       assert.isTrue(listed.has(TimeZone.bidi(parse(name))), `${name} is sent as ${TimeZone.bidi(parse(name))}`)
+    }
+    assert.deepStrictEqual(Object.keys(TimeZones.links).sort(), Object.keys(firefox.resolved).sort())
+    for (const [name, primary] of Object.entries(firefox.resolved)) {
+      assert.strictEqual(TimeZone.bidi(parse(name)), primary, name)
     }
     assert.strictEqual(TimeZone.bidi(parse("Asia/Calcutta")), "Asia/Kolkata")
     assert.strictEqual(TimeZone.bidi(parse("US/Pacific")), "America/Los_Angeles")

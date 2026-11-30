@@ -13,19 +13,38 @@ Link\tEtc/GMT\t\tGMT`
 const backward = `Link\tEurope/Berlin\t\tEurope/Copenhagen
 Link\tEurope/Kyiv\t\tEurope/Kiev
 Link\tEtc/UTC\t\tUTC
-Link\tEtc/UTC\t\tEtc/Zulu`
+Link\tEtc/UTC\t\tEtc/Zulu
+Link\tEurope/Berlin\t\tAtlantic/Jan_Mayen
+Link\tEurope/Berlin\t\tArctic/Longyearbyen
+Link\tEurope/Berlin\t\tEurope/Copenhagen_Old\t#= Europe/Copenhagen`
 const zoneTab = `# country\tcoordinates\tTZ
 DE\t+5230+01322\tEurope/Berlin
 DK\t+5540+01235\tEurope/Copenhagen
+SJ\t+7800+01600\tArctic/Longyearbyen
 UA\t+5026+03031\tEurope/Kyiv`
 
 describe("TimeZones", () => {
-  it("names zones, country links and UTC primary, and resolves every other link", () => {
+  it("names zones, country links and UTC primary, and resolves every other link within its country", () => {
     const names = TimeZones.names([europe, etcetera, backward], zoneTab)
-    assert.deepStrictEqual(names.primary, ["Etc/GMT-10", "Europe/Berlin", "Europe/Copenhagen", "Europe/Kyiv", "UTC"])
+    assert.deepStrictEqual(names.primary, [
+      "Arctic/Longyearbyen",
+      "Etc/GMT-10",
+      "Europe/Berlin",
+      "Europe/Copenhagen",
+      "Europe/Kyiv",
+      "UTC"
+    ])
     assert.deepStrictEqual(
       Object.fromEntries(names.links),
-      { "Etc/GMT": "UTC", "Etc/UTC": "UTC", "Etc/Zulu": "UTC", "Europe/Kiev": "Europe/Kyiv", "GMT": "UTC" }
+      {
+        "Atlantic/Jan_Mayen": "Arctic/Longyearbyen",
+        "Etc/GMT": "UTC",
+        "Etc/UTC": "UTC",
+        "Etc/Zulu": "UTC",
+        "Europe/Copenhagen_Old": "Europe/Copenhagen",
+        "Europe/Kiev": "Europe/Kyiv",
+        "GMT": "UTC"
+      }
     )
   })
 
