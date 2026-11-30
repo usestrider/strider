@@ -142,6 +142,7 @@ interface HarEntry {
   }
   readonly timings: Record<string, number>
   readonly _incomplete?: boolean
+  readonly _webSocketMessages?: ReadonlyArray<unknown>
 }
 
 export const recordings = (name: string, backend: Layer.Layer<Browser.Browser, unknown>) =>
@@ -780,6 +781,136 @@ export const recordings = (name: string, backend: Layer.Layer<Browser.Browser, u
           }),
         timeout
       )
+
+      it.effect(
+        "writes an attached HAR's bodies into resourcesDir and replays them from there",
+        () =>
+          Effect.gen(function*() {
+            const served = yield* site
+            const root = directory()
+            const out = path.join(root, "json.har")
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              const har = yield* Har.record(page, {
+                content: "attach",
+                resourcesDir: path.join(root, "bodies"),
+                url: "**/json",
+                inFlightAtStop: "wait"
+              })
+              yield* page.goto(`${served.origin}/fetching`, { waitUntil: "load" })
+              yield* page.evaluateInMainWorld(() => (window as unknown as { fetched: Promise<string> }).fetched)
+              yield* har.entries.waitFor((count) => count === 1)
+              yield* har.exportHar(out)
+            }))
+            // A plain HAR, its body a file in resourcesDir named relative to the HAR's directory
+            const [entry]: ReadonlyArray<HarEntry> = JSON.parse(fs.readFileSync(out, "utf8")).log.entries
+            const file = entry!.response.content._file!
+            assert.match(file, /^bodies\/[^/]+\.json$/)
+            assert.strictEqual(fs.readFileSync(path.join(root, file), "utf8"), `{"hello":"world"}`)
+            // The recording's answer, told apart from the site's
+            fs.writeFileSync(path.join(root, file), `{"hello":"recorded"}`)
+            const page = yield* SharedContext.newPage
+            yield* page.goto(`${served.origin}/cookie`)
+            yield* page.route("**/json", yield* Route.fromHar(out).pipe(Effect.provide(NodeFileSystem.layer)))
+            const answer = yield* page.evaluateInMainWorld(() => fetch("/json").then((response) => response.text()))
+            assert.strictEqual(answer, `{"hello":"recorded"}`)
+          }),
+        timeout
+      )
+
+      it.effect("replays the entry whose request headers match the request's most", () =>
+        Effect.gen(function*() {
+          const served = yield* site
+          const url = `${served.origin}/json`
+          const entry = (text: string, value: string) => ({
+            startedDateTime: "2026-11-30T00:00:00.000Z",
+            time: 0,
+            request: {
+              method: "GET",
+              url,
+              httpVersion: "HTTP/1.1",
+              cookies: [],
+              headers: [{ name: "X-Baz", value }],
+              queryString: [],
+              headersSize: -1,
+              bodySize: 0
+            },
+            response: {
+              status: 200,
+              statusText: "OK",
+              httpVersion: "HTTP/1.1",
+              cookies: [],
+              headers: [{ name: "content-type", value: "text/plain" }],
+              content: { size: text.length, mimeType: "text/plain", text },
+              redirectURL: "",
+              headersSize: -1,
+              bodySize: text.length
+            },
+            cache: {},
+            timings: { send: 0, wait: 0, receive: 0 }
+          })
+          const file = path.join(directory(), "headers.har")
+          fs.writeFileSync(
+            file,
+            JSON.stringify({
+              log: {
+                version: "1.2",
+                creator: { name: "test", version: "0" },
+                entries: [entry("baz1", "1"), entry("baz2", "2"), entry("baz3", "3")]
+              }
+            })
+          )
+          const page = yield* SharedContext.newPage
+          yield* page.goto(`${served.origin}/cookie`)
+          yield* page.route("**/json", yield* Route.fromHar(file).pipe(Effect.provide(NodeFileSystem.layer)))
+          const answers = yield* page.evaluateInMainWorld(() =>
+            Promise.all(
+              ["1", "2", "3", "4"].map((baz) =>
+                fetch("/json", { headers: { "x-baz": baz } }).then((response) => response.text())
+              )
+            )
+          )
+          // No entry has x-baz: 4, so the latest of the three answers it
+          assert.deepStrictEqual(answers, ["baz1", "baz2", "baz3", "baz3"])
+        }), timeout)
+
+      it.effect("writes an attached HAR's WebSocket frames as a .jsonl file, one message a line", () =>
+        Effect.gen(function*() {
+          if (!(yield* supports("webSocketFrames"))) return
+          const served = yield* site
+          const out = path.join(directory(), "socket.zip")
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            const har = yield* Har.record(page, { content: "attach", webSocketFrames: true, url: "**/ws" })
+            yield* page.goto(`${served.origin}/cookie`)
+            // The page sends ping, the site echoes it, and the page closes once the echo arrives
+            const echo = yield* page.evaluateInMainWorld(() =>
+              new Promise<string>((resolve) => {
+                const socket = new WebSocket(`ws://${location.host}/ws`)
+                let received = ""
+                socket.onopen = () => socket.send("ping")
+                socket.onmessage = (event) => {
+                  received = event.data
+                  socket.close()
+                }
+                socket.onclose = () => resolve(received)
+              })
+            )
+            assert.strictEqual(echo, "ping")
+            yield* har.entries.waitFor((count) => count === 1)
+            yield* har.exportHar(out)
+          }))
+          const files = yield* unzip(out)
+          const [handshake]: ReadonlyArray<HarEntry> = JSON.parse(text(files.get("har.har"))).log.entries
+          assert.isUndefined(handshake!._webSocketMessages)
+          const file = handshake!.response.content._file!
+          assert.match(file, /\.jsonl$/)
+          const messages = text(files.get(file)).trimEnd().split("\n").map((line) => JSON.parse(line))
+          assert.deepStrictEqual(
+            messages.map(({ type, opcode, data }) => ({ type, opcode, data })),
+            [{ type: "send", opcode: 1, data: "ping" }, { type: "receive", opcode: 1, data: "ping" }]
+          )
+        }), timeout)
 
       it.effect("replays a form navigation through a 303 HAR redirect", () =>
         Effect.gen(function*() {
