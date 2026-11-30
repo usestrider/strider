@@ -97,14 +97,16 @@ const whereLogged = Effect.fn("whereLogged")(function*(page: Page.ObservedPage) 
 })
 ```
 
-Code run by `eval` has no URL, so its frames' `url` is `none`, and so is the message's `location`; a frame's
-`scriptId` tells such scripts apart, except on Firefox, which sends none (`console.scriptIds`). A worker's message has
-no `frame`. WebKit names no frame for a message, so Strider takes it from an object the message logged, and a message
-with only primitive arguments names the page's main frame there (`console.frame`).
+Code run by `eval` that names no source URL has no URL, so its frames' `url` is `none`, and so is the message's
+`location`; a frame's `scriptId` tells such scripts apart, except on Firefox, which sends none (`console.scriptIds`).
+A line or column is `0` where the browser doesn't know it, as for the native `eval` frame WebKit reports. A worker's
+message has no `frame`, and on WebKit no message has one, since WebKit names no frame for a console message.
+Firefox sends a dedicated worker's messages as if its frame wrote them, so while a frame has a worker running, its
+messages have no `frame` there either (`console.frame`).
 
 An [uncaught exception](/docs/api/browser/UncaughtException) has a `stackTrace` and a `location` too. A script that
 doesn't parse throws a `SyntaxError` before any of it runs; its location is the script's URL and line, which Chromium
-and WebKit report, and Firefox doesn't (`exceptions.location`).
+and WebKit report, and Firefox doesn't (`exceptions.location`). WebKit reports no column for it, so the column is `0`.
 
 ## Text
 
