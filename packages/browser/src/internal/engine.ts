@@ -233,6 +233,15 @@ export type Expectation =
   /** The raw class string of one match, or each match in order. */
   | { readonly _tag: "Class"; readonly expected: ReadonlyArray<TextMatcher>; readonly list: boolean }
   /**
+   * The one match's class list holds each of its entry's names, or with `list`, as many matches as entries, each
+   * holding its entry's names, in order; an empty list holds when nothing matches.
+   */
+  | {
+    readonly _tag: "ContainsClass"
+    readonly expected: ReadonlyArray<ReadonlyArray<string>>
+    readonly list: boolean
+  }
+  /**
    * The one match's text contains its entry, or with `list`, the entries are contained in a subsequence of the
    * matches, in order; an empty list holds when nothing matches.
    */
@@ -4106,6 +4115,21 @@ export function engine(render: (root: SnapNode) => string) {
         }
         if (found.length !== 1) return { passed: false, observed: { matches: found.length } }
         return { passed: rawMatches(expectation.expected[0]!, texts[0]!), observed: texts[0] }
+      }
+      case "ContainsClass": {
+        const texts = found.map((element) => dom.classList(element).toString())
+        const lists = found.map((element) => Array.from(dom.classList(element)))
+        const holds = (names: ReadonlyArray<string>, list: ReadonlyArray<string>) =>
+          names.every((name) => list.includes(name))
+        if (expectation.list) {
+          return {
+            passed: lists.length === expectation.expected.length &&
+              lists.every((list, index) => holds(expectation.expected[index]!, list)),
+            observed: texts
+          }
+        }
+        if (found.length !== 1) return { passed: false, observed: { matches: found.length } }
+        return { passed: holds(expectation.expected[0]!, lists[0]!), observed: texts[0] }
       }
       default:
         break

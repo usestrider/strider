@@ -206,7 +206,7 @@ export const expectLocator = (
 ) =>
   Effect.suspend(() => {
     if (!Locator.isLocator(subject)) return Effect.die(new Error("Expect: not a locator of this library"))
-    const { description, owner, steps } = subject as LocatorImpl
+    const { displayName: description, owner, steps } = subject as LocatorImpl
     return expectIn(
       { runtime: owner.runtime, page: owner.page, grant: owner.grant, steps, description },
       expectation,
@@ -749,6 +749,21 @@ export const toHaveClass = (
   )
 }
 
+/** A class string's names, split on ASCII whitespace as the `class` attribute is. */
+const classNames = (classes: string): ReadonlyArray<string> =>
+  classes.split(/[\t\n\f\r ]+/).filter((name) => name !== "")
+
+export const toContainClass = (locator: Locator.ReadonlyLocator, expected: string | ReadonlyArray<string>) => {
+  const list = Array.isArray(expected)
+  const all = (list ? expected : [expected]) as ReadonlyArray<string>
+  return expectLocator(
+    locator,
+    { _tag: "ContainsClass", expected: all.map(classNames), list },
+    "toContainClass",
+    `to contain the class ${list ? `[${all.map(show).join(", ")}]` : show(all[0]!)}`
+  )
+}
+
 export const toContainText = (
   locator: Locator.ReadonlyLocator,
   expected: string | RegExp | ReadonlyArray<string | RegExp>,
@@ -928,7 +943,7 @@ export const toSatisfy = (locator: Locator.ReadonlyLocator, fn: Function, args: 
   Effect.suspend(() => {
     if (!Locator.isLocator(locator)) return Effect.die(new Error("Expect: not a locator of this library"))
     const impl = locator as LocatorImpl
-    const { description, owner, steps } = impl
+    const { displayName: description, owner, steps } = impl
     const subject: InPage = { runtime: owner.runtime, page: owner.page, grant: owner.grant, steps, description }
     const operation = "Expect.toSatisfy"
     const condition = "to satisfy the page function"
@@ -1157,7 +1172,7 @@ export const toHaveJSProperty = (
       const failed = (handlerFailure?: Reason.LocatorHandlerFailed) =>
         failure(
           id,
-          subject.description,
+          subject.displayName,
           condition,
           started,
           history,
@@ -1236,7 +1251,7 @@ export const toHaveJSProperty = (
     }).pipe(Operation.named("Expect.toHaveJSProperty", {
       attributes: {
         "browser.page.id": subject.owner.page.id,
-        "browser.subject": subject.description,
+        "browser.subject": subject.displayName,
         "browser.property": path
       }
     }))

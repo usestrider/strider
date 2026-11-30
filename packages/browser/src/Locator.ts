@@ -771,6 +771,29 @@ export interface ReadonlyLocator
    */
   describe(label: string): ReadonlyLocator
   /**
+   * The label `describe` gave this locator, or `None` when it has none.
+   *
+   * **Details**
+   *
+   * Only the locator `describe` returned carries the label: a locator built from it, such as with `nth`, `filter`
+   * or `getByRole`, has none of its own. Calling `describe` again replaces the label.
+   *
+   * **Example** (Reading a locator's label back)
+   *
+   * ```ts import.meta.vitest
+   * import { Page } from "@usestrider/browser"
+   * import { Effect, Option } from "effect"
+   *
+   * const checkoutLabel = Effect.fn("checkoutLabel")(function*(page: Page.ReadonlyPage) {
+   *   const button = page.getByRole("button", { name: "Checkout" }).describe(
+   *     "the checkout button"
+   *   )
+   *   return Option.getOrElse(button.description, () => "an unnamed locator")
+   * })
+   * ```
+   */
+  readonly description: Option.Option<string>
+  /**
    * How many elements match now.
    *
    * **Example** (Counting search results)

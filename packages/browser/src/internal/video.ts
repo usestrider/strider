@@ -15,7 +15,6 @@ import type * as VideoWriter from "../VideoWriter.ts"
 import * as Adapter from "./adapter.ts"
 import * as BrowserClock from "./browserClock.ts"
 import * as Operation from "./operation.ts"
-import * as ProtocolClient from "./protocolClient.ts"
 import * as VideoOptions from "./videoOptions.ts"
 
 export interface Delivery {
@@ -92,7 +91,6 @@ export const record = Effect.fnUntraced(function*(
     ),
     Effect.ensuring(end),
     Operation.detached,
-    Effect.provideService(ProtocolClient.CommandDeadline, Option.none()),
     Effect.forkIn(sourceScope)
   )
   // Observe the session separately: a blocked writer may prevent the frame consumer from pulling again.
@@ -172,7 +170,6 @@ export const record = Effect.fnUntraced(function*(
     Effect.exit,
     Effect.flatMap((exit) => Deferred.done(result, exit)),
     Operation.detached,
-    Effect.provideService(ProtocolClient.CommandDeadline, Option.none()),
     Effect.interruptible,
     Effect.forkIn(scope)
   )

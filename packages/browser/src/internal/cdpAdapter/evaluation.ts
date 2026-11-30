@@ -489,7 +489,6 @@ export const evaluate = Effect.fnUntraced(function*(state: State, id: L1Target.R
       { discard: true }
     ).pipe(
       Operation.detached,
-      Effect.provideService(ProtocolClient.CommandDeadline, Option.none()),
       Effect.catchCause((cause) =>
         Cause.hasInterruptsOnly(cause)
           ? Effect.void

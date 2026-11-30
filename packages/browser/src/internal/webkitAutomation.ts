@@ -100,6 +100,10 @@ export interface Settings {
   readonly headless?: boolean | undefined
   readonly args?: ReadonlyArray<string> | undefined
   readonly userDataDir?: string | undefined
+  /** Where each process's temporary profile is made; the system's temporary directory otherwise. */
+  readonly temporaryDirectory?: string | undefined
+  /** Each process's whole environment, beneath what the launch sets; the launching process's otherwise. */
+  readonly env?: Readonly<Record<string, string | undefined>> | undefined
   /** @default false */
   readonly coreDumps?: boolean | undefined
   /**
@@ -318,7 +322,10 @@ const spawnProcess = Effect.fnUntraced(function*(
       hint: `${path} isn't one this launches in automation mode`
     }, "check the executable")
   }
-  const directory = yield* Launch.profileDirectory(index === 0 ? settings.userDataDir : undefined, "strider-webkit-")
+  const directory = yield* Launch.profileDirectory(
+    { userDataDir: index === 0 ? settings.userDataDir : undefined, temporaryDirectory: settings.temporaryDirectory },
+    "strider-webkit-"
+  )
   const args = [
     ...automationArgs.value,
     ...(options.timeZone === undefined ? [] : [`--time-zone=${options.timeZone}`]),
@@ -331,6 +338,7 @@ const spawnProcess = Effect.fnUntraced(function*(
     return yield* Effect.gen(function*() {
       const launched = yield* Launch.spawn(path, args, directory, {
         coreDumps: settings.coreDumps,
+        environment: settings.env,
         env: {
           WEBKIT_INSPECTOR_SERVER: `127.0.0.1:${port}`,
           ...(options.proxy === undefined ? {} : proxyEnvironment(options.proxy)),

@@ -1525,7 +1525,14 @@ const replyMetrics = (browser: Effect.Success<typeof makeBrowser>, command: Sent
 
 /** A synthetic CDP connection folded into the real public Browser layer. */
 const sentHeaders = Effect.fnUntraced(
-  function*(holdMetrics = false, holdStart = false, holdStop = false, blockStop = false, blockStart = false) {
+  function*(
+    holdMetrics = false,
+    holdStart = false,
+    holdStop = false,
+    blockStop = false,
+    blockStart = false,
+    pdf: { holdPrint?: boolean; holdRead?: boolean } = {}
+  ) {
     const browser = yield* makeBrowser
     const ready = yield* Deferred.make<void>()
     const settled = yield* Queue.unbounded<void>()
@@ -1541,6 +1548,9 @@ const sentHeaders = Effect.fnUntraced(
     const startWriteGate = yield* Deferred.make<void>()
     const captures = yield* Queue.unbounded<Sent>()
     const preparation = yield* Queue.unbounded<Sent>()
+    const pdfCloseDeadlines: Array<Option.Option<number>> = []
+    const pdfWork = yield* Queue.unbounded<Sent>()
+    let pdfReads = 0
     yield* Effect.gen(function*() {
       while (true) {
         const command = yield* browser.next
@@ -1571,8 +1581,16 @@ const sentHeaders = Effect.fnUntraced(
           if (holdStop) continue
         }
         if (holdStart && command.method === "Page.startScreencast") continue
+        if (command.method === "Page.printToPDF" || command.method === "IO.read") {
+          yield* Queue.offer(pdfWork, command)
+          if (command.method === "Page.printToPDF" ? pdf.holdPrint : pdf.holdRead) continue
+        }
         const result = command.method === "Runtime.evaluate"
           ? { result: { type: "number", value: 2 } }
+          : command.method === "Page.printToPDF"
+          ? command.params?.transferMode === "ReturnAsStream" ? { data: "", stream: "pdf-1" } : { data: "JVBERi0=" }
+          : command.method === "IO.read"
+          ? pdfReads++ === 0 ? { data: "JVBERi0=", base64Encoded: true, eof: false } : { data: "1.7", eof: true }
           : command.method === "Browser.getVersion"
           ? {
             protocolVersion: "1.3",
@@ -1604,6 +1622,9 @@ const sentHeaders = Effect.fnUntraced(
       CdpAdapter.connect({
         ...browser.transport,
         send: Effect.fnUntraced(function*(message: string) {
+          if (JSON.parse(message).method === "IO.close") {
+            pdfCloseDeadlines.push(yield* ProtocolClient.CommandDeadline)
+          }
           if (JSON.parse(message).method === "Page.startScreencast" && blockStart) {
             yield* Queue.offer(startWrites, undefined)
             yield* Deferred.await(startWriteGate)
@@ -1682,11 +1703,116 @@ const sentHeaders = Effect.fnUntraced(
       startWriteGate,
       commands,
       screenshotWork,
+      pdfWork,
+      pdfCloseDeadlines,
       preparation,
       facts
     }
   }
 )
+
+describe("Chromium PDF printing", () => {
+  const printing = (commands: ReadonlyArray<Sent>) =>
+    commands.filter((command) =>
+      command.sessionId === "S1" &&
+      (command.method === "Page.printToPDF" || command.method.startsWith("IO.") ||
+        String(command.params?.expression).includes("document.fonts"))
+    ).map((command) =>
+      command.method === "Page.printToPDF"
+        ? [
+          command.method,
+          command.params?.generateTaggedPDF,
+          command.params?.generateDocumentOutline,
+          command.params?.transferMode
+        ]
+        : [command.method]
+    )
+
+  it.effect("sends tagging and the outline explicitly, waiting for fonts unless told not to", () =>
+    Effect.gen(function*() {
+      const h = yield* sentHeaders()
+      const page = yield* h.page.control
+      yield* page.pdf()
+      yield* page.pdf({ tagged: true, outline: true, waitForFonts: false })
+      assert.deepStrictEqual(printing(h.commands), [
+        ["Runtime.evaluate"],
+        ["Page.printToPDF", false, false, undefined],
+        ["Page.printToPDF", true, true, undefined]
+      ])
+    }).pipe(onTestClock))
+
+  it.effect("streams the PDF in the chunks Chromium reads out, and closes its handle", () =>
+    Effect.gen(function*() {
+      const h = yield* sentHeaders()
+      const page = yield* h.page.control
+      const chunks = yield* Stream.runCollect(page.pdfStream({ waitForFonts: false }))
+      assert.deepStrictEqual(chunks.map((chunk) => new TextDecoder().decode(chunk)), ["%PDF-", "1.7"])
+      yield* h.barrier
+      assert.deepStrictEqual(printing(h.commands), [
+        ["Page.printToPDF", false, false, "ReturnAsStream"],
+        ["IO.read"],
+        ["IO.read"],
+        ["IO.close"]
+      ])
+    }).pipe(onTestClock))
+
+  it.effect("closes a PDF handle returned after the print deadline", () =>
+    Effect.gen(function*() {
+      const h = yield* sentHeaders(false, false, false, false, false, { holdPrint: true })
+      const page = yield* h.page.control
+      const pending = yield* Effect.forkScoped(
+        Stream.runDrain(page.pdfStream({ waitForFonts: false })).pipe(Deadline.within("1 second"), Effect.flip)
+      )
+      const print = yield* Queue.take(h.pdfWork)
+      yield* TestClock.adjust("1 second")
+      const error = yield* Fiber.join(pending)
+      assert.strictEqual(error._tag, "Timeout")
+      yield* h.browser.receive({ id: print.id, sessionId: print.sessionId, result: { data: "", stream: "late-pdf" } })
+      yield* h.barrier
+      yield* TestClock.adjust("0 millis")
+      assert.deepStrictEqual(
+        h.commands.filter((command) => command.method === "IO.close").map((command) => command.params?.handle),
+        ["late-pdf"]
+      )
+    }).pipe(onTestClock))
+
+  it.effect("closes a PDF handle outside the print deadline", () =>
+    Effect.gen(function*() {
+      const h = yield* sentHeaders()
+      const page = yield* h.page.control
+      yield* Stream.runForEach(page.pdfStream({ waitForFonts: false }), () => TestClock.adjust("2 seconds")).pipe(
+        Deadline.within("1 second")
+      )
+      yield* h.barrier
+      assert.deepStrictEqual(h.pdfCloseDeadlines, [Option.none()])
+    }).pipe(onTestClock))
+
+  for (const ending of ["failure", "interruption"] as const) {
+    it.effect(`closes a PDF handle after a read ${ending}`, () =>
+      Effect.gen(function*() {
+        const h = yield* sentHeaders(false, false, false, false, false, { holdRead: true })
+        const page = yield* h.page.control
+        const pending = yield* Effect.forkScoped(Effect.exit(Stream.runDrain(page.pdfStream({ waitForFonts: false }))))
+        yield* Queue.take(h.pdfWork)
+        const read = yield* Queue.take(h.pdfWork)
+        if (ending === "failure") {
+          yield* h.browser.receive({
+            id: read.id,
+            sessionId: read.sessionId,
+            error: { code: -32000, message: "read failed" }
+          })
+          assert.isTrue(Exit.isFailure(yield* Fiber.join(pending)))
+        } else {
+          yield* Fiber.interrupt(pending)
+        }
+        yield* h.barrier
+        assert.deepStrictEqual(
+          h.commands.filter((command) => command.method === "IO.close").map((command) => command.params?.handle),
+          ["pdf-1"]
+        )
+      }).pipe(onTestClock))
+  }
+})
 
 describe("Chromium public sent-header waiting", () => {
   it.effect("returns the snapshot for a new lookup after eviction while releasing an existing waiter", () =>

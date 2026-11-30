@@ -32,7 +32,8 @@ const response = new NetworkResponse.NetworkResponse({
 const setup = (
   body: Effect.Effect<unknown, never>,
   grant: Option.Option<Access.Grant>,
-  channel = Events.make<Model.ResponseEvent>({ _tag: "Browser" }, () => 10)
+  channel = Events.make<Model.ResponseEvent>({ _tag: "Browser" }, () => 10),
+  responseBodyChunks?: Adapter.AdapterConnection["responseBodyChunks"]
 ) => {
   const declarations: Array<Adapter.Declaration> = []
   let released = 0
@@ -43,7 +44,8 @@ const setup = (
       yield* Effect.addFinalizer(() => Effect.sync(() => void released++))
       return "registration" as Adapter.RegistrationId
     }),
-    responseBody: () => body
+    responseBody: () => body,
+    ...(responseBodyChunks === undefined ? {} : { responseBodyChunks })
   }
   Handles.registerPage(page, {
     grant,
@@ -172,3 +174,68 @@ describe("NetworkResponse body subscriptions and borrowed access", () => {
       assert.deepStrictEqual((yield* wait).body, "owned")
     })))
 })
+
+it.live("refuses a streamed body read after its subscription scope closes", () =>
+  Effect.scoped(Effect.gen(function*() {
+    const scope = yield* Scope.make()
+    const world = setup(bytes, Option.none())
+    const wait = yield* NetworkResponse.next(world.page, { url: "**/data", body: "stream" }).pipe(
+      Scope.provide(scope)
+    )
+    yield* world.publish
+    const captured = yield* wait
+    yield* Scope.close(scope, Exit.void)
+    assert.strictEqual(world.released(), 1)
+    const result = yield* Stream.runCollect(captured.body).pipe(Effect.exit)
+    assert.isTrue(Exit.isFailure(result), "a body is readable only while its subscription scope is open")
+    const error = yield* Effect.flip(result)
+    assert.strictEqual(error.reason._tag, "BodyUnavailable")
+    assert.propertyVal(error.reason, "why", "released")
+  })))
+
+it.live("interrupts a body chunk consumer when borrowed inspect access is released", () =>
+  Effect.scoped(Effect.gen(function*() {
+    const accessScope = yield* Scope.make()
+    const grant = yield* Access.acquire("inspect", { _tag: "Browser" }).pipe(Scope.provide(accessScope))
+    const started = yield* Deferred.make<void>()
+    const cancelled = yield* Deferred.make<void>()
+    const world = setup(
+      Deferred.succeed(started, undefined).pipe(
+        Effect.andThen(Effect.never),
+        Effect.ensuring(Deferred.succeed(cancelled, undefined))
+      ),
+      Option.some(grant)
+    )
+    const wait = yield* NetworkResponse.next(world.page, { url: "**/data", body: "stream" })
+    yield* world.publish
+    const captured = yield* wait
+    yield* Stream.runDrain(captured.body).pipe(Effect.forkScoped)
+    yield* Deferred.await(started)
+    yield* Scope.close(accessScope, Exit.void)
+    assert.strictEqual(world.released(), 1)
+    yield* Deferred.await(cancelled).pipe(Effect.timeout("500 millis"))
+  })))
+
+it.live("releases an active chunk reader from a response stream when its subscription closes", () =>
+  Effect.scoped(Effect.gen(function*() {
+    const scope = yield* Scope.make()
+    const started = yield* Deferred.make<void>()
+    const cancelled = yield* Deferred.make<void>()
+    const chunks = Stream.fromEffect(
+      Deferred.succeed(started, undefined).pipe(
+        Effect.andThen(Effect.never),
+        Effect.ensuring(Deferred.succeed(cancelled, undefined))
+      )
+    )
+    const world = setup(bytes, Option.none(), undefined, () => chunks)
+    const responses = yield* NetworkResponse.stream(world.page, { url: "**/data", body: "stream" }).pipe(
+      Scope.provide(scope)
+    )
+    yield* world.publish
+    const captured = Option.getOrThrow(yield* Stream.runHead(responses))
+    yield* Stream.runDrain(captured.body).pipe(Effect.forkScoped)
+    yield* Deferred.await(started)
+    yield* Scope.close(scope, Exit.void)
+    assert.strictEqual(world.released(), 1)
+    yield* Deferred.await(cancelled).pipe(Effect.timeout("500 millis"))
+  })))

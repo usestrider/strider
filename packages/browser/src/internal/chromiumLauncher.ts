@@ -38,6 +38,10 @@ export interface Settings {
   readonly args?: ReadonlyArray<string> | undefined
   /** A profile directory the caller owns, never deleted; otherwise a temporary one. */
   readonly userDataDir?: string | undefined
+  /** Where the temporary profile is made; the system's temporary directory otherwise. */
+  readonly temporaryDirectory?: string | undefined
+  /** The browser's whole environment; the launching process's otherwise. */
+  readonly env?: Readonly<Record<string, string | undefined>> | undefined
   /** @default false */
   readonly coreDumps?: boolean | undefined
   /** The whole browser's proxy, which the default context uses. */
@@ -101,12 +105,13 @@ export const launch: (
   Scope.Scope | FileSystem.FileSystem | ChildProcessSpawner.ChildProcessSpawner
 > = Effect.fnUntraced(function*(options: Options) {
   const path = yield* Launch.executable(options.executablePath)
-  const userDataDir = yield* Launch.profileDirectory(options.userDataDir, "strider-chromium-")
+  const userDataDir = yield* Launch.profileDirectory(options, "strider-chromium-")
   const args = argsFor(options, userDataDir, "pipe")
   yield* Effect.annotateCurrentSpan("browser.launch.args", args)
   const launched = yield* Launch.spawn(path, args, userDataDir, {
     additionalFds: Transport.pipeFds,
-    coreDumps: options.coreDumps
+    coreDumps: options.coreDumps,
+    environment: options.env
   })
   const transport = yield* Transport.pipe(launched.handle)
   return { launched, transport }
@@ -120,14 +125,15 @@ export const launchWithPort = Effect.fnUntraced(function*(
   options: Options & { readonly timeout?: Duration.Input | undefined }
 ) {
   const path = yield* Launch.executable(options.executablePath)
-  const userDataDir = yield* Launch.profileDirectory(options.userDataDir, "strider-chromium-")
+  const userDataDir = yield* Launch.profileDirectory(options, "strider-chromium-")
   const previous = yield* DevToolsActivePort.snapshot(userDataDir).pipe(
     Effect.catch((error) => Launch.refused(`Couldn't read the previous DevToolsActivePort: ${error.message}`))
   )
   const args = argsFor(options, userDataDir, "port")
   yield* Effect.annotateCurrentSpan("browser.launch.args", args)
   const launched = yield* Launch.spawn(path, args, userDataDir, {
-    coreDumps: options.coreDumps
+    coreDumps: options.coreDumps,
+    environment: options.env
   })
   const timeout = options.timeout ?? "30 seconds"
   const deadline = Launch.readinessDeadline(timeout)
