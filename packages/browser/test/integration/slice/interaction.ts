@@ -4027,27 +4027,40 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           }), timeout)
       }
 
-      it.effect("expects an indeterminate checkbox, native or aria-checked mixed, and an unchecked one", () =>
-        Effect.gen(function*() {
-          const { url } = yield* fixture(() =>
-            `<input id="native" type="checkbox"><div id="aria" role="checkbox" aria-checked="mixed">Mixed</div><input id="checked" type="checkbox" checked><input id="unchecked" type="checkbox"><script>document.querySelector("#native").indeterminate = true</script>`
-          )
-          yield* Effect.scoped(Effect.gen(function*() {
-            const page = yield* newPage
-            yield* page.goto(url, { waitUntil: "load" })
-            yield* page.locator("#native").pipe(Expect.toBeChecked({ indeterminate: true }), Deadline.within("1 second"))
-            yield* page.locator("#aria").pipe(Expect.toBeChecked({ indeterminate: true }), Deadline.within("1 second"))
-            yield* page.locator("#unchecked").pipe(Expect.toBeChecked({ checked: false }), Deadline.within("1 second"))
-            const error = yield* page.locator("#checked").pipe(
-              Expect.toBeChecked({ indeterminate: true }),
-              Deadline.within("300 millis"),
-              Effect.flip
+      it.effect(
+        "expects an indeterminate checkbox, native or aria-checked mixed, and an unchecked one",
+        () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<input id="native" type="checkbox"><div id="aria" role="checkbox" aria-checked="mixed">Mixed</div><input id="checked" type="checkbox" checked><input id="unchecked" type="checkbox"><script>document.querySelector("#native").indeterminate = true</script>`
             )
-            assert(Expect.isExpectationFailed(error), String(error))
-            assert.strictEqual(error.condition, "to be indeterminate")
-            assert.deepStrictEqual(Option.map(error.last, (entry) => entry.value), Option.some("checked"))
-          }))
-        }), timeout)
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              yield* page.locator("#native").pipe(
+                Expect.toBeChecked({ indeterminate: true }),
+                Deadline.within("1 second")
+              )
+              yield* page.locator("#aria").pipe(
+                Expect.toBeChecked({ indeterminate: true }),
+                Deadline.within("1 second")
+              )
+              yield* page.locator("#unchecked").pipe(
+                Expect.toBeChecked({ checked: false }),
+                Deadline.within("1 second")
+              )
+              const error = yield* page.locator("#checked").pipe(
+                Expect.toBeChecked({ indeterminate: true }),
+                Deadline.within("300 millis"),
+                Effect.flip
+              )
+              assert(Expect.isExpectationFailed(error), String(error))
+              assert.strictEqual(error.condition, "to be indeterminate")
+              assert.deepStrictEqual(Option.map(error.last, (entry) => entry.value), Option.some("checked"))
+            }))
+          }),
+        timeout
+      )
 
       it.effect("waits for a checkbox to become indeterminate", () =>
         Effect.gen(function*() {

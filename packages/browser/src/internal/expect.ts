@@ -688,7 +688,6 @@ const stateOf = (
     | "Hidden"
     | "Enabled"
     | "Disabled"
-    | "Checked"
     | "Focused"
     | "Editable"
     | "Empty"
@@ -702,7 +701,19 @@ export const toBeVisible = stateOf("Visible")("toBeVisible", "to be visible")
 export const toBeHidden = stateOf("Hidden")("toBeHidden", "to be hidden")
 export const toBeEnabled = stateOf("Enabled")("toBeEnabled", "to be enabled")
 export const toBeDisabled = stateOf("Disabled")("toBeDisabled", "to be disabled")
-export const toBeChecked = stateOf("Checked")("toBeChecked", "to be checked")
+/** The types exclude `checked` beside `indeterminate: true`; a call that gets past them dies. */
+export const toBeChecked = (locator: Locator.ReadonlyLocator, options?: Expect.CheckedOptions | undefined) =>
+  Effect.suspend(() => {
+    if (options?.indeterminate === true && options.checked !== undefined) {
+      return Effect.die(new Error("Expect.toBeChecked: indeterminate can't be combined with checked"))
+    }
+    const expected = options?.indeterminate === true
+      ? "indeterminate"
+      : options?.checked === false
+      ? "unchecked"
+      : "checked"
+    return expectLocator(locator, { _tag: "Checked", expected }, "toBeChecked", `to be ${expected}`)
+  })
 export const toBeFocused = stateOf("Focused")("toBeFocused", "to have focus")
 export const toBeEmpty = stateOf("Empty")("toBeEmpty", "to be empty")
 export const toBeEditable = stateOf("Editable")("toBeEditable", "to be editable")
