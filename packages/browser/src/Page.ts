@@ -1559,8 +1559,9 @@ export interface Page extends ReadonlyPage {
    *
    * **Gotchas**
    *
-   * Fails with `Unsupported` (`page.collectGarbage`) on a Firefox started without that pref, as one Strider
-   * attached to may be. A `WeakRef` keeps its target until the script that read it last has finished, so drop the
+   * On Firefox, fails with `Unsupported` (`page.collectGarbage`) when a frame of the page has no `TestUtils`
+   * global: the browser was started without that pref, as one Strider attached to may be, or the page's own script
+   * removed it. A `WeakRef` keeps its target until the script that read it last has finished, so drop the
    * object and read the reference in separate evaluations.
    *
    * **Example** (Checking that a closed dialog leaves nothing behind)
