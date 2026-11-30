@@ -37,7 +37,10 @@ principles produces it:
 - Lazy locators: a held element goes stale, a query doesn't.
 - Strictness: ambiguity fails at once instead of picking an element.
 - Actionability checks are named, adjustable per call, and reported in errors.
-- Retrying expectations: a retry has a name and is asked for in code.
+- Retrying expectations: a retry has a name and is asked for in code. When an expectation checks again is set one
+  way, `Expect.withChecks`: on a page's animation frames, on its DOM mutations, or at an interval (100 ms unless
+  set), rather than an interval setting with page strategies beside it, or a second wait that loops a function in
+  the page.
 - Contexts and storage state: isolation per user context is a spec concept, and export is deliberate.
 - Routes: an intercepted request gets exactly one decision.
 - Init scripts: declarations with stated timing.
@@ -390,6 +393,13 @@ things.
 **The page clock is a main-world shim, not Chromium's virtual time.** Virtual time exists only on Chromium, and it
 stops rendering, which actionability's frame-based checks depend on. The library's isolated world keeps the real
 timers and frames on every backend.
+
+**The page clock's shim owns every timer in every mode.** A fixed or offset clock's timers are the shim's own, due
+on a timeline of real time plus a skew it can move, and one real timer drives the earliest; a running clock's
+animation frames wait on one real frame. That is what lets `adjust` and `setTime` move a running clock, `adjust` step
+a fixed clock's timers, and `pauseAt` take a running clock's timers back into controlled time. Handing those modes'
+timers to the browser was rejected: a real timer can't be moved or taken back, which made `resume` one-way and left
+running clocks unmovable.
 
 **A challenge no route answers gets the server's response, in a context the library creates.** Headless, a
 browser's own answer to an authentication challenge is a prompt nobody sees: Firefox and stock WebKit wait on it, and
@@ -781,6 +791,12 @@ Bind Chromium `page.screenshot` to the current main document before L1 geometry 
 The policy applies to `page.screenshot`; trace screenshot collection is outside this contract. This policy cannot cancel Chromium's pending command or prove temporary capture settings were restored. The pinned Chromium 155.0.8059.79 regression explicitly captures again immediately after invalidation and observes replacement pixels at 1100×1000, without waiting for load, repair, or retry. That successful observation is no general repair or completion guarantee. Keep other backends unchanged; a subframe-only change or a hang without a committed main-document replacement remains bounded by the existing deadline.
 
 Rejected: retaining a 30-second wait for this observed race; retrying or returning replacement-document pixels; waiting for destination load; increasing deadlines; silently restoring viewport or browser state without evidence that this repairs the pending native work; reusing `NavigationSuperseded`, which describes a navigation operation; and generalizing the workaround to browsers not covered by the Chromium evidence. The upstream report remains independent of the workaround and is not posted externally.
+
+## Screenshot animations restore on a best-effort bound
+
+`page.screenshot({ animations: "disabled" })` stops animations through the engine in every document of the page, and its release asks each of those documents to resume them on every exit, success, failure, timeout, or interruption, apart from the operation's deadline. Before the capture, the engine walks each document an animation frame at a time, finishing or cancelling what is playing, until a walk finds nothing playing and no new shadow root, within the operation's deadline, so what an end event's handler starts or plays again is stopped too. Each resumption is bounded at 5 seconds on the browser's clock, all at once, so cleanup adds at most 5 seconds to the capture, and a failure or an unanswered resumption is ignored, leaving that document's animations stopped. Before the capture, each stopped document counts the child frames it needs stopped, a cross-origin one or a same-origin one with animations, and the capture waits within its deadline for the browser to report a document for that many, so a frame an end event's handler adds is stopped too. A document keeps one record of the captures holding its animations stopped, so overlapping captures share it and the last to finish plays them again.
+
+Rejected: an unbounded resumption, which lets a page that stops answering after the capture hold its release, and an interruption, forever; failing the capture when the resumption fails, which would discard a capture the page already gave for cleanup it can't guarantee; keeping each capture's cancelled animations apart, which let the first of two overlapping captures play what the second was still capturing; serializing captures of a page, which would make one capture wait on another for no reason the browser imposes; and counting every child frame (`window.length`), which made a frame still loading, which has no document on Chromium and WebKit until it commits, hold every capture to its deadline.
 
 ## Chromium screenshot and screencast renderer synchronization
 
@@ -1317,6 +1333,19 @@ teardown was rejected because the reproduced normal shutdown lost a recent write
 wait could hang scope closure, and a caller-configurable budget would add public configuration for a bounded
 internal cleanup policy. Attached browsers and failed connections retain their existing release behavior.
 
+## Only an explicit close ends an attached browser
+
+Closing the scope of a layer that connected to a running browser disconnects from it and never closes it, while
+`browser.close` ends the browser for every client, attached or launched: CDP's Browser.close, BiDi's browser.close,
+then a wait for a launched browser's exit, or else the connection's end. On a launched browser it is the layer's own
+graceful close run early, so the release then has nothing left to do. An attached browser is often someone else's,
+such as a developer's Chrome or a shared remote browser, so ending it as a side effect of a scope closing would
+surprise its other clients; closing it is an action the program asks for. Closing attached browsers on release was
+rejected for that reason, and a `close` that only disconnects an attached browser, as Playwright's does for
+`connectOverCDP`, was rejected because disconnecting is already what the scope does. Stock WebKit's inspector and
+Automation protocols have no command that ends the browser, so its capability table lists `browser.close` as
+unsupported rather than `close` doing nothing there.
+
 ## Chromium screencast ownership belongs to the session
 
 CDP's parameterless Page.stopScreencast stops the session's stream, not one acquisition. Pinned Chromium
@@ -1528,7 +1557,12 @@ redirect hops was rejected because attribution must remain correct.
 ## Context proxy routing and authentication
 
 Route a context through an HTTP proxy at its creation, leaving omitted proxy settings unchanged and keeping
-loopback destinations direct. Use native per-context proxy settings on CDP/BiDi and isolated process environment
+loopback destinations direct. A launch's default context takes its proxy as the whole browser's (Chromium's command
+line, the Firefox session's capability, stock WebKit's first process), because the default context exists before any
+context option could reach it; Chromium and Firefox would give that proxy to every later context, so a context
+created without one is set explicitly to go direct rather than inherit a setting it never asked for. Rejected: a
+separate browser-wide launch proxy that later contexts inherit, which would route them through a proxy nothing in
+their own options names. Use native per-context proxy settings on CDP/BiDi and isolated process environment
 overrides for launched stock WebKit, whose command-line proxy setting does not apply in automation mode. Keep
 proxy credentials separate from endpoint URLs and Redacted through protocol encoding. Answer only positively
 identified proxy challenges, once per request, retaining website auth routes. Reject WebKit credentials and
@@ -1944,6 +1978,29 @@ only a page showing its actions waits before input. Compositing overlays into vi
 rejected: Firefox writes its own video file, which no frame passes through, and screenshots would lack them.
 Playwright's deprecated `fontSize` option is not built; `style.title` sets the title's font like any other CSS.
 
+## A context's base URL resolves what its pages are given, in one place
+
+`UserContext.Options.baseURL` is the one base a context's relative input resolves against, with no default. `goto`
+on a page or a frame uses an absolute URL as given and resolves any other as a link at the base would (WHATWG: `/a`
+replaces the path, `a` its last segment). A URL pattern that starts with `*` or a scheme is used as given; any other is
+joined as text to the part of the base it replaces (`//host…` the base's scheme, `/…` its scheme and host, `?…` the
+base without its query, `#…` without its fragment, the empty pattern the base without its fragment, keeping its path
+and query, anything else its path up to the last `/`), its path's `.` and
+`..` segments are removed (RFC 3986, 5.2.4), and it is then read as a glob, a `URLPattern`, or an exact URL as
+before. A host after `//` takes the URL parser's lowercased, decoded form only when that adds no pattern syntax (none
+of `*{}()\`, and no `:` before a letter or `_` the written host didn't have), and is kept as written otherwise, so a
+literal host means what it would in an absolute pattern; userinfo before the host, up to its last `@`, and the rest of the pattern's text is kept as written, as an
+absolute pattern's is. Resolving the pattern with the URL parser, its syntax
+set aside under placeholders, was rejected: the parser can make placeholder text out of a literal host, by
+lowercasing, percent-decoding, or mapping full-width characters, and that text would come back as a wildcard. A WebSocket route's pattern resolves against the base with `http:` made
+`ws:` and `https:` made `wss:`. The rules live in one internal function that `goto`, routes, WebSocket routes, HAR
+recording's `url`, the toolkit, and every event filter call, so no operation resolves differently. This follows
+Playwright's rules except that a pattern with a scheme is never resolved, so an absolute pattern always means what it
+says. A per-page base was rejected: a page's routes, filters, and navigation would disagree with its context's, and
+the option belongs where the context's other settings are. Resolving inside the page, against its document's URL, was
+rejected: what a pattern matches would change as the page navigates, and a pattern given before any document has
+nothing to resolve against.
+
 ## A permission denial names its permissions
 
 `UserContext.deny` sets the permissions it names to `denied` for its scope, as `grant` sets them to `granted`. For
@@ -1959,3 +2016,14 @@ which comes from Chromium's `Browser.grantPermissions` and lands differently on 
 no one stated over a set of names that differs by browser; and a `prompt` declaration of its own, left out to keep the
 API small: `prompt` is what a permission is when no declaration in force covers it, so returning to it is removing
 declarations, not adding one.
+
+## Codes name places, characters name what's typed
+
+A key name passed to `press` or `hold` may be a key value or character, which names what is typed wherever the
+layout has it, or a UI Events `code`, which names a place on the keyboard (`ControlRight`, `Numpad1`, `KeyW`), and the
+page gets what the context's layout types there. They answer different questions, as the DOM's own `key` and `code`
+do, so they aren't two spellings of one thing; where both name the same key, bare `Shift`, `Control`, `Alt`, and
+`Meta` are the left-hand keys, the same press as `ShiftLeft` and the rest. The numeric keypad types with Num Lock on,
+the usual default, so `Numpad1` types `1`. A backend that can't send a key refuses it as `Unsupported` through its
+capability table. A `{ location }` option on a key value (`press("Control", { location: "right" })`) was rejected:
+it can't name a letter key by place regardless of layout, and code that drives keys by `code` would need translating.

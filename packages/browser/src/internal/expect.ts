@@ -2,6 +2,7 @@
  * The expectations behind `Expect`: the round that waits in the page, the wait on a `Watchable`, the poll of any
  * other effect, and what a failed expectation says.
  */
+import * as Context from "effect/Context"
 import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
 import * as Fiber from "effect/Fiber"
@@ -14,8 +15,8 @@ import * as Diagnostics from "../Diagnostics.ts"
 import * as Expect from "../Expect.ts"
 import * as Locator from "../Locator.ts"
 import type * as Page from "../Page.ts"
-import type * as Reason from "../Reason.ts"
-import type * as Target from "../Target.ts"
+import * as Reason from "../Reason.ts"
+import * as Target from "../Target.ts"
 import type * as Watchable from "../Watchable.ts"
 import * as Access from "./access.ts"
 import { now } from "./adapter.ts"
@@ -372,8 +373,176 @@ export const watching = <A>(
     )
   }).pipe(Operation.named(`Expect.${matcherName}`, { attributes: { ...attributes, "browser.subject": description } }))
 
+/** When an expectation checks again, as `Expect.withChecks` sets it, the one way it is set: every 100 ms unless set. */
+export const CheckCadence = Context.Reference<Expect.Checks>("@usestrider/browser/Expect/CheckCadence", {
+  defaultValue: () => ({ _tag: "Interval", interval: "100 millis" })
+})
+
+/** An interval's milliseconds when it is positive and finite, the only intervals a check can wait. */
+export const intervalMillis = (input: Duration.Input): number | undefined => {
+  const decoded = Duration.fromInput(input)
+  if (Option.isNone(decoded)) return undefined
+  const millis = Duration.toMillis(decoded.value)
+  return Number.isFinite(millis) && millis > 0 ? millis : undefined
+}
+
+/** An interval as a failure names it. */
+export const showInterval = (input: Duration.Input): string => {
+  try {
+    return typeof input === "string"
+      ? JSON.stringify(input)
+      : Duration.isDuration(input)
+      ? String(input)
+      : JSON.stringify(input) ?? String(input)
+  } catch {
+    return String(input)
+  }
+}
+
 /**
- * An expectation on any other effect: run again at `CheckInterval` until its value holds or the deadline ends.
+ * The waits between an expectation's checks, as `Expect.withChecks` set them: `arm` before each check, so a change
+ * during it wakes the wait after it at once; `wait` up to `cap` milliseconds for the next; `release` on every exit.
+ * A wait that can't reach its page is a reason the expectation ends, or the page's `TargetGone`.
+ */
+/** Why a wait on a page's changes couldn't be made: what no further check mends. */
+type WaitReason = Reason.Unsupported | Reason.BackendFailure | Reason.PromptBlocking
+
+const isWaitReason = (u: unknown): u is WaitReason =>
+  u instanceof Reason.Unsupported || u instanceof Reason.BackendFailure || u instanceof Reason.PromptBlocking
+
+interface Rechecks {
+  readonly arm: Effect.Effect<void, Target.TargetGone | WaitReason>
+  /** Whether the next check is due: a change came, or the interval passed. */
+  readonly wait: (cap: number) => Effect.Effect<boolean, Target.TargetGone | WaitReason>
+  readonly release: Effect.Effect<void>
+}
+
+const rechecks = (checks: Expect.Checks, record: Operation.Record): Rechecks => {
+  if (checks._tag === "Interval") {
+    const interval = intervalMillis(checks.interval)
+    if (interval === undefined) {
+      throw new Error(`Expect.withChecks: the interval ${showInterval(checks.interval)} isn't positive and finite`)
+    }
+    // On the browser's clock: Effect's would stop under TestClock (QUIRKS.md, Q235)
+    return {
+      arm: Effect.void,
+      wait: (cap) => Effect.as(record.clock.sleep(Math.min(interval, cap)), cap >= interval),
+      release: Effect.void
+    }
+  }
+  const { entry, grant, runtime } = Handles.page(checks.page)
+  const signals: Engine.ChangeSignals = checks._tag === "AnimationFrame" ? "frames" : "mutations"
+  const owned: Array<OwnedWatch> = []
+  const waits = changeWatcher(runtime, entry, [], record.id, record.budget.at, owned, signals)
+  // A page handle whose access was released does nothing more in the page: checked before every request
+  const send = (cap: number) =>
+    Access.check(grant).pipe(
+      Effect.andThen(waits(cap)),
+      // An answer that isn't a watch's is a change: what happened since the last is unknown
+      Effect.map(({ response }) => response._tag !== "Watching" || response.changed),
+      Effect.catch((failure): Effect.Effect<boolean, Target.TargetGone | WaitReason> =>
+        Target.isTargetGone(failure)
+          ? Effect.fail(failure)
+          : failure._tag === "Deadline"
+          ? Effect.succeed(false)
+          : failure._tag === "Gone"
+          ? Effect.fail(failure.error)
+          : Effect.fail(failure.reason)
+      )
+    )
+  return {
+    arm: Effect.asVoid(Effect.suspend(() => send(0))),
+    wait: (cap) => Effect.suspend(() => send(cap)),
+    release: releaseWatches(runtime, owned, record.id)
+  }
+}
+
+/** A watch a `change` request arms, in the document the request was sent to. */
+interface OwnedWatch {
+  readonly token: string
+  readonly document: Target.DocumentId
+}
+
+/**
+ * Starts the release of each watch in `owned`, emptying it, without waiting for any: a release stays queued while
+ * its document can't run it, as behind a dialog or a long script, so an expectation ends at its own exit, not at
+ * the release's. A watch its release never reaches expires in the page after 60 seconds.
+ */
+const releaseWatches = (runtime: Runtime.Runtime, owned: Array<OwnedWatch>, id: Diagnostics.OperationId) =>
+  Effect.suspend(() => Effect.forEach(owned.splice(0), (watch) => releaseWatch(runtime, watch, id), { discard: true }))
+
+/** Starts a watch's release in the model's scope, and returns once it has started. */
+const releaseWatch = (runtime: Runtime.Runtime, watch: OwnedWatch, id: Diagnostics.OperationId) =>
+  Runtime.releaseInDocument(runtime, watch.document, { op: "unwatch", token: watch.token }, id).pipe(
+    Operation.detached,
+    Effect.catchCause((cause) => Effect.logWarning("Expectation watch cleanup failed", cause)),
+    Effect.forkIn(runtime.model.scope, { startImmediately: true }),
+    Effect.asVoid
+  )
+
+/**
+ * A sequence of waits on a document's change signals, each reading the watch the one before armed. Each request
+ * names the watch it arms, and that watch joins `owned` for each document the request is sent to before it is
+ * sent, so one whose answer never arrives, as when the wait is interrupted or cut by the deadline, is still
+ * released. A watch the answer shows consumed leaves `owned`; one armed in a document the wait didn't end in
+ * leaves `owned` once its release has started.
+ */
+const changeWatcher = (
+  runtime: Runtime.Runtime,
+  page: Model.PageEntry,
+  steps: ReadonlyArray<Engine.Step>,
+  id: Diagnostics.OperationId,
+  at: Parameters<typeof Runtime.sendRouted>[4],
+  owned: Array<OwnedWatch>,
+  signals: Engine.ChangeSignals | undefined
+) => {
+  let token: string | null = null
+  return (cap: number) =>
+    Effect.suspend(() => {
+      const read = token
+      const next = crypto.randomUUID()
+      const request: Engine.Request = {
+        op: "change",
+        steps,
+        token: read,
+        next,
+        cap: Runtime.roundCap(cap),
+        ...(signals === undefined ? {} : { signals })
+      }
+      return Runtime.sendRouted(runtime, page, request, id, at, (document) => {
+        owned.push({ token: next, document })
+      }).pipe(
+        Effect.flatMap((answer) => {
+          const { response, routed } = answer
+          const stale: Array<OwnedWatch> = []
+          if (response._tag === "Watching") {
+            for (let index = owned.length - 1; index >= 0; index--) {
+              const watch = owned[index]!
+              if (watch.token !== read && watch.token !== next) continue
+              // The watch read is consumed where the wait ended; the next is armed there and nowhere else
+              if (watch.token === next && watch.document === routed.document) continue
+              // A stale watch stays owned until its release starts, so an interruption before then leaves it to `release`
+              if (watch.document !== routed.document) stale.push(watch)
+              else owned.splice(index, 1)
+            }
+          }
+          token = response._tag === "Watching" ? next : null
+          return Effect.as(
+            Effect.forEach(stale, (watch) =>
+              Effect.tap(releaseWatch(runtime, watch, id), () =>
+                Effect.sync(() => {
+                  const index = owned.indexOf(watch)
+                  if (index >= 0) owned.splice(index, 1)
+                })), { discard: true }),
+            answer
+          )
+        })
+      )
+    })
+}
+
+/**
+ * An expectation on any other effect: run again as `Expect.withChecks` set, until its value holds or the deadline ends.
  * The subject runs under the expectation's deadline, so a check still running at it, or failing with it, is a
  * check that didn't finish, and the expectation fails with what the others saw.
  */
@@ -382,7 +551,9 @@ export const polling = Operation.fn("Expect.that")(
     const record = yield* Operation.record
     const id = record.id
     const budget = record.budget
-    const interval = Duration.toMillis(yield* Effect.service(Expect.CheckInterval))
+    const cadence = yield* Effect.service(CheckCadence)
+    const waits = rechecks(cadence, record)
+    const trigger = cadence._tag === "Interval" ? "interval" : "change"
     const started = now()
     const history: Array<Diagnostics.ObservedValue> = []
     const triggers = new Set<"initial" | "change" | "interval">(["initial"])
@@ -400,35 +571,47 @@ export const polling = Operation.fn("Expect.that")(
         "that",
         subject
       )
-    while (true) {
-      checks++
-      const checked = yield* Operation.under(subject, budget.at).pipe(
-        Effect.map(Option.some),
-        // A shorter deadline inside the subject is the subject's own failure
-        Effect.catchIf(
-          (error: E) => Deadline.isTimeout(error) && record.left() <= 0,
-          () => Effect.succeedNone
-        ),
-        BrowserClock.timeoutOn(record.clock, record.left()),
-        Effect.map(Option.flatten)
-      )
-      if (Option.isNone(checked)) {
-        // A check cut off at the deadline is the observation only when no check completed
-        if (history.length === 0) {
-          Operation.appendObservation(history, { error: "a check was still running at the deadline" })
-        }
-        return yield* Effect.fail(failed())
-      }
-      Operation.appendObservation(history, checked.value)
-      if (ConditionImpl.holds(condition, checked.value)) return
-      const left = record.left()
-      if (left <= 0) return yield* Effect.fail(failed())
-      triggers.add("interval")
-      // On the browser's clock: Effect's would stop under TestClock (QUIRKS.md, Q235)
-      yield* record.clock.sleep(Math.min(interval, left))
-      // Never start a check with no time left: the last completed one is the observation
-      if (record.left() <= 0) return yield* Effect.fail(failed())
+    /** A wait the page refused: the observation, and the end, since no check after it would be woken. */
+    const refused = (reason: WaitReason) => {
+      Operation.appendObservation(history, { error: reason.message })
+      return Effect.fail(failed())
     }
+    return yield* Effect.gen(function*() {
+      while (true) {
+        checks++
+        // Armed before the check, so a change while it runs wakes the wait after it at once
+        yield* waits.arm.pipe(Effect.catchIf(isWaitReason, refused))
+        const checked = yield* Operation.under(subject, budget.at).pipe(
+          Effect.map(Option.some),
+          // A shorter deadline inside the subject is the subject's own failure
+          Effect.catchIf(
+            (error: E) => Deadline.isTimeout(error) && record.left() <= 0,
+            () => Effect.succeedNone
+          ),
+          BrowserClock.timeoutOn(record.clock, record.left()),
+          Effect.map(Option.flatten)
+        )
+        if (Option.isNone(checked)) {
+          // A check cut off at the deadline is the observation only when no check completed
+          if (history.length === 0) {
+            Operation.appendObservation(history, { error: "a check was still running at the deadline" })
+          }
+          return yield* Effect.fail(failed())
+        }
+        Operation.appendObservation(history, checked.value)
+        if (ConditionImpl.holds(condition, checked.value)) return
+        const left = record.left()
+        if (left <= 0) return yield* Effect.fail(failed())
+        triggers.add(trigger)
+        // Each wait is capped by the time left, so a page that renders no frames ends at the deadline; one that ends
+        // with no change waits again, so no check runs without one
+        while (!(yield* waits.wait(record.left()).pipe(Effect.catchIf(isWaitReason, refused)))) {
+          if (record.left() <= 0) return yield* Effect.fail(failed())
+        }
+        // Never start a check with no time left: the last completed one is the observation
+        if (record.left() <= 0) return yield* Effect.fail(failed())
+      }
+    }).pipe(Effect.ensuring(waits.release))
   }
 )
 
@@ -791,17 +974,9 @@ export const toSatisfy = (locator: Locator.ReadonlyLocator, fn: Function, args: 
           )
         )
       const dispatch = subject.page.execution
-      // The watches this expectation armed, with the document each was armed in: released on every exit, so one
-      // left only expires when its release can't reach the page
-      const owned = new Map<string, Target.DocumentId>()
-      const release = (token: string, document: Target.DocumentId) =>
-        Runtime.releaseInDocument(subject.runtime, document, { op: "unwatch", token }, id).pipe(
-          Effect.ignore,
-          Operation.detached
-        )
-      const releaseAll = Effect.suspend(() =>
-        Effect.forEach(Array.from(owned), ([token, document]) => release(token, document), { discard: true })
-      )
+      // The watches this expectation armed, with the document each was armed in: released on every exit
+      const owned: Array<OwnedWatch> = []
+      const releaseAll = releaseWatches(subject.runtime, owned, id)
       type Waited =
         | { readonly _tag: "Waited"; readonly changed: boolean }
         | { readonly _tag: "Routed"; readonly response: Engine.Response }
@@ -810,30 +985,20 @@ export const toSatisfy = (locator: Locator.ReadonlyLocator, fn: Function, args: 
        * one answered, which armed the watch it reads. The first only arms.
        */
       const watcher = () => {
-        let token: string | null = null
+        const waits = changeWatcher(subject.runtime, subject.page, steps, id, record.budget.at, owned, undefined)
         return (cap: number) =>
-          Runtime.sendRouted(subject.runtime, subject.page, { op: "change", steps, token, cap }, id, record.budget.at)
-            .pipe(
-              Effect.flatMap(({ response, routed }) => {
-                const previous = token === null ? undefined : owned.get(token)
-                const released = previous === undefined || previous === routed.document
-                  ? Effect.void
-                  : release(token!, previous)
-                if (token !== null) owned.delete(token)
-                if (response._tag !== "Watching") {
-                  token = null
-                  return Effect.as(released, { _tag: "Routed", response } as Waited)
-                }
-                token = response.token
-                owned.set(token, routed.document)
-                return Effect.as(released, { _tag: "Waited", changed: response.changed } as Waited)
-              }),
-              Effect.catch((failure) =>
-                failure._tag === "Deadline"
-                  ? Effect.succeed<Waited>({ _tag: "Waited", changed: false })
-                  : Effect.fail(impl.sendFailure(operation, failure, record))
-              )
+          waits(cap).pipe(
+            Effect.map(({ response }): Waited =>
+              response._tag === "Watching"
+                ? { _tag: "Waited", changed: response.changed }
+                : { _tag: "Routed", response }
+            ),
+            Effect.catch((failure) =>
+              failure._tag === "Deadline"
+                ? Effect.succeed<Waited>({ _tag: "Waited", changed: false })
+                : Effect.fail(impl.sendFailure(operation, failure, record))
             )
+          )
       }
       // The page's locator handlers: a callback's typed failure fails the expectation with it, and its own
       // Timeout or TargetGone is the expectation's, as in the other locator expectations
@@ -964,7 +1129,7 @@ export const toSatisfy = (locator: Locator.ReadonlyLocator, fn: Function, args: 
 /**
  * A JavaScript property of the one match, read in its document's main world at each check and compared here by
  * deep equality, until it holds or the deadline ends. No match, several, and a value that can't come back by value
- * are observations, checked again at `CheckInterval`.
+ * are observations, checked again as `Expect.withChecks` sets.
  */
 export const toHaveJSProperty = (
   locator: Locator.Locator,
@@ -982,7 +1147,9 @@ export const toHaveJSProperty = (
       yield* Access.check(subject.owner.grant)
       const record = yield* Operation.record
       const id = record.id
-      const interval = Duration.toMillis(yield* Effect.service(Expect.CheckInterval))
+      const cadence = yield* Effect.service(CheckCadence)
+      const waits = rechecks(cadence, record)
+      const trigger = cadence._tag === "Interval" ? "interval" : "change"
       const started = now()
       const history: Array<Diagnostics.ObservedValue> = []
       const triggers = new Set<"initial" | "change" | "interval">(["initial"])
@@ -1001,61 +1168,71 @@ export const toHaveJSProperty = (
           undefined,
           handlerFailure
         )
-      while (true) {
-        checks++
-        // The page's locator handlers run before each check, as the engine's expectations run them
-        const serviced = yield* subject.owner.page.execution.beforeCheck.pipe(
-          Effect.as(undefined),
-          Effect.catch((failure) =>
-            failure._tag === "Timeout" || failure._tag === "TargetGone"
-              ? Effect.fail(failure)
-              : failure._tag === "Gone"
-              ? Effect.fail(failure.error)
-              : Effect.succeed(failure)
-          )
-        )
-        if (serviced !== undefined) {
-          if (serviced._tag === "Reason" && serviced.reason._tag === "LocatorHandlerFailed") {
-            return yield* Effect.fail(failed(serviced.reason))
-          }
-          if (serviced._tag === "Deadline") return yield* Effect.fail(failed())
-          Operation.appendObservation(history, { error: serviced.reason.message })
-          // A dialog nothing will decide holds the page until someone else decides it
-          if (serviced.reason._tag === "PromptBlocking") return yield* Effect.fail(failed())
-        }
-        const checked = yield* subject.readJSProperty(keys).pipe(
-          Effect.map((read) =>
-            Option.some(
-              read._tag === "Unmatched" ? { observed: { matches: read.matches }, passed: false } : {
-                observed: read.value,
-                passed: deepEqual(read.value, expected) !== not
-              }
-            )
-          ),
-          Effect.catchTag("LocatorError", (error) =>
-            Effect.succeed(Option.some({ observed: { error: error.reason.message }, passed: false }))),
-          // A check the deadline cut off didn't finish: the observations are what the others saw
-          Effect.catchIf(
-            (error) =>
-              Deadline.isTimeout(error) && record.left() <= 0,
-            () => Effect.succeedNone
-          )
-        )
-        if (Option.isNone(checked)) {
-          if (history.length === 0) {
-            Operation.appendObservation(history, { error: "a check was still running at the deadline" })
-          }
-          return yield* Effect.fail(failed())
-        }
-        Operation.appendObservation(history, checked.value.observed)
-        if (checked.value.passed) return
-        const left = record.left()
-        if (left <= 0) return yield* Effect.fail(failed())
-        triggers.add("interval")
-        // On the browser's clock: Effect's would stop under TestClock (QUIRKS.md, Q235)
-        yield* record.clock.sleep(Math.min(interval, left))
-        if (record.left() <= 0) return yield* Effect.fail(failed())
+      const refused = (reason: WaitReason) => {
+        Operation.appendObservation(history, { error: reason.message })
+        return Effect.fail(failed())
       }
+      return yield* Effect.gen(function*() {
+        while (true) {
+          checks++
+          yield* waits.arm.pipe(Effect.catchIf(isWaitReason, refused))
+          // The page's locator handlers run before each check, as the engine's expectations run them
+          const serviced = yield* subject.owner.page.execution.beforeCheck.pipe(
+            Effect.as(undefined),
+            Effect.catch((failure) =>
+              failure._tag === "Timeout" || failure._tag === "TargetGone"
+                ? Effect.fail(failure)
+                : failure._tag === "Gone"
+                ? Effect.fail(failure.error)
+                : Effect.succeed(failure)
+            )
+          )
+          if (serviced !== undefined) {
+            if (serviced._tag === "Reason" && serviced.reason._tag === "LocatorHandlerFailed") {
+              return yield* Effect.fail(failed(serviced.reason))
+            }
+            if (serviced._tag === "Deadline") return yield* Effect.fail(failed())
+            Operation.appendObservation(history, { error: serviced.reason.message })
+            // A dialog nothing will decide holds the page until someone else decides it
+            if (serviced.reason._tag === "PromptBlocking") return yield* Effect.fail(failed())
+          }
+          const checked = yield* subject.readJSProperty(keys).pipe(
+            Effect.map((read) =>
+              Option.some(
+                read._tag === "Unmatched" ? { observed: { matches: read.matches }, passed: false } : {
+                  observed: read.value,
+                  passed: deepEqual(read.value, expected) !== not
+                }
+              )
+            ),
+            Effect.catchTag("LocatorError", (error) =>
+              Effect.succeed(Option.some({ observed: { error: error.reason.message }, passed: false }))),
+            // A check the deadline cut off didn't finish: the observations are what the others saw
+            Effect.catchIf(
+              (error) =>
+                Deadline.isTimeout(error) && record.left() <= 0,
+              () => Effect.succeedNone
+            )
+          )
+          if (Option.isNone(checked)) {
+            if (history.length === 0) {
+              Operation.appendObservation(history, { error: "a check was still running at the deadline" })
+            }
+            return yield* Effect.fail(failed())
+          }
+          Operation.appendObservation(history, checked.value.observed)
+          if (checked.value.passed) return
+          const left = record.left()
+          if (left <= 0) return yield* Effect.fail(failed())
+          triggers.add(trigger)
+          // Each wait is capped by the time left, so a page that renders no frames ends at the deadline; one that ends
+          // with no change waits again, so no check runs without one
+          while (!(yield* waits.wait(record.left()).pipe(Effect.catchIf(isWaitReason, refused)))) {
+            if (record.left() <= 0) return yield* Effect.fail(failed())
+          }
+          if (record.left() <= 0) return yield* Effect.fail(failed())
+        }
+      }).pipe(Effect.ensuring(waits.release))
     }).pipe(Operation.named("Expect.toHaveJSProperty", {
       attributes: {
         "browser.page.id": subject.owner.page.id,

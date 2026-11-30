@@ -9,13 +9,18 @@
  *
  * **Details**
  *
- * The clock is a script Strider runs in each document's main world before the page's own. It replaces `Date` and
- * `performance.now`, and in controlled mode `performance.timeOrigin`, the timers, and animation frames. Its
+ * The clock is a script Strider runs in each document's main world before the page's own. It replaces `Date`,
+ * `performance.now`, the timers, and animation frames, and in controlled mode `performance.timeOrigin`. Its
  * controls are on a symbol, which a page that lists the window's symbols can find.
  *
- * On a controlled clock, `performance.now()` is the controlled time that has passed in a document, from 0 where
- * the clock reached it, and `performance.timeOrigin` is the clock's time then, which never moves. After `resume`,
- * `performance.now()` carries on in real time from where it was. Controlled time moves by whole milliseconds.
+ * On a clock installed as controlled, `performance.now()` is the controlled time that has passed in a document,
+ * from 0 where the clock reached it, and `performance.timeOrigin` is the clock's time then, which stays put while
+ * the clock does. After `pauseAt`, `performance.now()` carries on from where it was instead of starting from 0,
+ * and `performance.timeOrigin` becomes the time it counts from. After `resume`, `performance.now()` carries on in
+ * real time from where it was. Controlled time moves by whole milliseconds. On a fixed or offset clock,
+ * `performance.now()` runs in real time, and moves forward with the timers when `adjust` moves the clock, or when
+ * `setTime` moves an offset clock forward. Animation frames on a fixed or offset clock follow the browser's
+ * rendering: moving the clock doesn't run them sooner.
  *
  * Calls on one clock that run at the same time take turns, in the order they start: each applies to the time the
  * one before it left.
@@ -48,11 +53,12 @@ import type * as Target from "./Target.ts"
  *
  * **Details**
  *
- * - `fixed`: wall time frozen at `at`; timers still run.
- * - `offset`: wall time shifted by `by`, truncated toward zero to a whole millisecond; everything else real. A
- *   `by` that isn't finite, or has a part that isn't, such as `{ seconds: NaN }`, fails with `InvalidInput`.
+ * - `fixed`: wall time frozen at `at`; timers still run in real time, and `adjust` fires them sooner.
+ * - `offset`: wall time shifted by `by`, truncated toward zero to a whole millisecond; it runs in real time, and
+ *   `adjust` and `setTime` move it forward. A `by` that isn't finite, or has a part that isn't, such as
+ *   `{ seconds: NaN }`, fails with `InvalidInput`.
  * - `controlled`: wall time, monotonic time, timers, and animation frames move only when you call `adjust` or
- *   `setTime`.
+ *   `setTime`. `pauseAt` makes any clock controlled, and `resume` makes it run again as an `offset` clock.
  *
  * **Example** (Running a page a week ahead)
  *
@@ -85,8 +91,8 @@ export type Mode =
 export interface InstallOptions {
   /**
    * Whether the pages' dedicated workers get the clock too, on the same timeline: a running worker gets it at
-   * once, and a later one before its own script. `adjust`, `setTime`, and `resume` reach workers as they reach
-   * documents. Fails with `Unsupported` on Firefox (`initScripts.workers`).
+   * once, and a later one before its own script. `adjust`, `setTime`, `pauseAt`, and `resume` reach workers as
+   * they reach documents. Fails with `Unsupported` on Firefox (`initScripts.workers`).
    *
    * @default false
    */
@@ -143,10 +149,13 @@ export interface PageClock {
     Scope.Scope
   >
   /**
-   * Advances a controlled clock, firing every due timer in order, an interval as often as it falls due. Fails with
-   * `WrongMode` on a `fixed` or `offset` clock.
+   * Advances the clock by `duration`, firing every due timer in order, an interval as often as it falls due.
    *
    * **Details**
+   *
+   * A controlled clock stays at the time it reaches. An `offset` clock's wall time and `performance.now()` move by
+   * `duration`, and it keeps running from there. A `fixed` clock's timers and `performance.now()` move, and its wall
+   * time stays put.
    *
    * A fractional duration is rounded up to a whole millisecond. After each timer, the page's queued tasks run:
    * the clock waits for the messages the document posted, to a port or to its window, for as long as it keeps
@@ -186,13 +195,14 @@ export interface PageClock {
    */
   adjust(duration: Duration.Input): Effect.Effect<void, PageClockError | Target.TargetGone | Deadline.Timeout>
   /**
-   * Jumps a fixed or controlled clock to `at`; due timers fire at most once.
+   * Jumps the clock to `at`; due timers fire at most once.
    *
    * **Details**
    *
-   * On a controlled clock, a jump forward passes time as `adjust` does: `performance.now()` moves with it, the page's
-   * queued tasks run between the timers it fires, and a timer that throws makes it fail with `EvaluationThrown`
-   * once the clock is at `at`. A jump back moves only the wall time.
+   * On a controlled or `offset` clock, a jump forward passes time as `adjust` does: `performance.now()` moves with
+   * it, the page's queued tasks run between the timers it fires, and a timer that throws makes it fail with
+   * `EvaluationThrown` once the clock is at `at`. A jump back moves only the wall time. An `offset` clock keeps
+   * running from `at`. On a `fixed` clock, it sets the frozen wall time, and the timers keep their schedule.
    *
    * **Example** (Jumping past the end of a sale)
    *
@@ -210,8 +220,35 @@ export interface PageClock {
    */
   setTime(at: DateTime.DateTime.Input): Effect.Effect<void, PageClockError | Target.TargetGone | Deadline.Timeout>
   /**
+   * Stops the clock at `at`, making it controlled: from there, time moves only when you call `adjust` or
+   * `setTime`, and `resume` runs it again.
+   *
+   * **Details**
+   *
+   * The clock jumps to `at` as `setTime` does, so the timers due on the way fire at most once. A timer set before
+   * the pause keeps the delay it had left, in controlled time, and `performance.now()` carries on from where it
+   * was. A time earlier than the clock's own fails with `InvalidInput`, checked against the clock's time when the
+   * call starts: on an offset clock, real time can pass `at` before the pause reaches a document, which then stops
+   * at `at` a few milliseconds back.
+   *
+   * **Example** (Pausing a running clock before a deadline)
+   *
+   * ```ts import.meta.vitest
+   * import { Expect, Page } from "@usestrider/browser"
+   * import { Effect } from "effect"
+   *
+   * const lastMinute = Effect.fn("lastMinute")(function*(page: Page.Page) {
+   *   yield* page.clock.install({ mode: "offset", by: 0 })
+   *   yield* page.goto("https://shop.example.com/sale")
+   *   yield* page.clock.pauseAt("2026-11-30T23:59:00Z")
+   *   yield* page.getByText("1 minute left").pipe(Expect.toBeVisible)
+   * })
+   * ```
+   */
+  pauseAt(at: DateTime.DateTime.Input): Effect.Effect<void, PageClockError | Target.TargetGone | Deadline.Timeout>
+  /**
    * Lets the clock run in real time again, from the time it shows now: it becomes an `offset` clock, and the
-   * timers waiting on a controlled clock become real timers.
+   * timers waiting on a controlled clock fire in real time, keeping the delay each had left.
    *
    * **Example** (Jumping to the next day, then running in real time)
    *
@@ -247,23 +284,6 @@ export class NotInstalled extends Schema.Error<NotInstalled>("@usestrider/browse
 }
 
 /**
- * Reason for a clock operation the installed mode doesn't allow, such as `adjust` on a `fixed` clock.
- *
- * @stability unstable
- * @category reasons
- * @since 0.1.0
- */
-export class WrongMode extends Schema.Error<WrongMode>("@usestrider/browser/PageClock/WrongMode")({
-  _tag: Schema.tag("WrongMode"),
-  mode: Schema.Literals(["fixed", "offset", "controlled"]),
-  hint: Schema.String
-}) {
-  override get message(): string {
-    return `Not allowed on a ${this.mode} clock (${this.hint})`
-  }
-}
-
-/**
  * Schema for the reasons a clock operation can fail.
  *
  * **Example** (Reading the error a page's timer threw)
@@ -289,7 +309,6 @@ export class WrongMode extends Schema.Error<WrongMode>("@usestrider/browser/Page
  */
 export const PageClockErrorReason = Schema.Union([
   NotInstalled,
-  WrongMode,
   Reason.InvalidInput,
   Reason.EvaluationThrown,
   Reason.BackendFailure
@@ -309,7 +328,7 @@ const PageClockErrorTypeId = "~@usestrider/browser/PageClock/PageClockError"
 /**
  * Error for a clock operation that failed.
  *
- * **Example** (Advancing only a controlled clock)
+ * **Example** (Advancing a clock only once it is installed)
  *
  * ```ts import.meta.vitest
  * import { Page } from "@usestrider/browser"
@@ -319,8 +338,8 @@ const PageClockErrorTypeId = "~@usestrider/browser/PageClock/PageClockError"
  *   yield* page.clock.adjust("10 minutes").pipe(
  *     Effect.catchReason(
  *       "PageClockError",
- *       "WrongMode",
- *       (reason) => Effect.logWarning(`A ${reason.mode} clock can't be advanced`)
+ *       "NotInstalled",
+ *       (reason) => Effect.logWarning(`No clock to advance: ${reason.hint}`)
  *     )
  *   )
  * })

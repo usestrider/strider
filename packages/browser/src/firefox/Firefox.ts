@@ -17,6 +17,7 @@ import type * as Socket from "effect/socket/Socket"
 import type * as Browser from "../Browser.ts"
 import type * as Deadline from "../Deadline.ts"
 import * as BidiAdapter from "../internal/bidiAdapter.ts"
+import * as BidiContexts from "../internal/bidiAdapter/contexts.ts"
 import * as BrowserImpl from "../internal/browser.ts"
 import * as Connect from "../internal/connect.ts"
 import * as FirefoxLauncher from "../internal/firefoxLauncher.ts"
@@ -89,17 +90,23 @@ export const layer = (
   Browser.BrowserError | UserContext.UserContextError | Deadline.Timeout,
   ChildProcessSpawner.ChildProcessSpawner | FileSystem.FileSystem | Socket.WebSocketConstructor
 > =>
-  BrowserImpl.layerLaunched("Firefox", LaunchOptions.launchedDefaultContext(options), (sink) =>
-    Effect.flatMap(
-      FirefoxLauncher.launch(LaunchOptions.settings(options)),
-      ({ launched, transport }) =>
-        BidiAdapter.connect(transport, {
-          sink,
-          ownership: "launched",
-          exited: launched.handle.exitCode,
-          acceptInsecureCerts: options.defaultContext?.acceptInsecureCerts
-        })
-    ))
+  BrowserImpl.layerLaunched(
+    "Firefox",
+    LaunchOptions.launchedDefaultContext(options),
+    BidiContexts.refuseProxy,
+    (sink, proxy) =>
+      Effect.flatMap(
+        FirefoxLauncher.launch(LaunchOptions.settings(options)),
+        ({ launched, transport }) =>
+          BidiAdapter.connect(transport, {
+            sink,
+            ownership: "launched",
+            exited: launched.handle.exitCode,
+            acceptInsecureCerts: options.defaultContext?.acceptInsecureCerts,
+            proxy
+          })
+      )
+  )
 
 /**
  * Launches Firefox as `layer` does, with options read from configuration, such as the executable path from each

@@ -28,7 +28,7 @@ import * as Redacted from "effect/Redacted"
 import * as Scope from "effect/Scope"
 import * as SubscriptionRef from "effect/SubscriptionRef"
 import * as Binding from "../Binding.ts"
-import type * as Browser from "../Browser.ts"
+import * as Browser from "../Browser.ts"
 import * as CookieJar from "../CookieJar.ts"
 import * as Deadline from "../Deadline.ts"
 import * as Declaration from "../Declaration.ts"
@@ -69,6 +69,7 @@ import * as Routes from "./routes.ts"
 import * as Runtime from "./runtime.ts"
 import * as Storage from "./storage.ts"
 import * as StorageStates from "./storageState.ts"
+import * as UrlPattern from "./urlPattern.ts"
 import * as Watchable from "./watchable.ts"
 import * as WebSocketRoutes from "./webSocketRoutes.ts"
 import * as WorkerImpl from "./worker.ts"
@@ -242,7 +243,7 @@ const makeContext = (
           : Option.none()
     }, entry),
     route: (<E, R, P extends Route.Phase = "request">(
-      pattern: Url.Pattern | string,
+      pattern: Url.Filter,
       handler: Route.Handler<E, R, P>,
       options?: Route.Options<P>
     ) =>
@@ -402,10 +403,10 @@ const makeDeniedContext = (
       setTime: () => notInstalled("PageClock.setTime"),
       resume: Effect.suspend(() => notInstalled("PageClock.resume"))
     },
-    route: (pattern: Url.Pattern | string) =>
+    route: (pattern: Url.Filter) =>
       Effect.fail(
         new Route.RouteError({
-          pattern: Url.Pattern.make(String(pattern)),
+          pattern: Url.Pattern.make(UrlPattern.describe(pattern)),
           reason: notPermitted("UserContext.route"),
           diagnostics: Operation.diagnostics(id())
         })
@@ -643,6 +644,18 @@ export const make = Effect.fnUntraced(function*(model: Model.Model) {
           id
         ))
       }
+      const baseURL = options?.baseURL === undefined ? undefined : URL.parse(options.baseURL)?.href
+      if (options?.baseURL !== undefined && baseURL === undefined) {
+        return yield* Effect.fail(contextError(
+          operation,
+          new Reason.InvalidInput({
+            input: "baseURL",
+            expected: "an absolute URL, such as \"http://localhost:3000/\"",
+            hint: `${JSON.stringify(options.baseURL)} doesn't parse as an absolute URL`
+          }),
+          id
+        ))
+      }
       const credentials = options?.httpCredentials
       if (
         credentials !== undefined && (typeof credentials.username !== "string" ||
@@ -874,7 +887,8 @@ export const make = Effect.fnUntraced(function*(model: Model.Model) {
         policy: adopt ? Option.none() : Option.some(options?.dialogs ?? "dismiss"),
         eventLog: options?.eventLog ?? settings.eventLog,
         keyboardLayout: options?.keyboardLayout ?? settings.keyboardLayout,
-        testIdAttribute: options?.testIdAttribute ?? settings.testIdAttribute
+        testIdAttribute: options?.testIdAttribute ?? settings.testIdAttribute,
+        baseURL: baseURL ?? settings.baseURL
       })
       const scope: Adapter.DeclarationScope = { _tag: "UserContext", context: created }
       // Set by the first of this scope's finalizers to run, below the declarations, ahead of their releases: the
@@ -1067,6 +1081,28 @@ export const make = Effect.fnUntraced(function*(model: Model.Model) {
       operation: "Browser.pages.waitFor"
     }),
     defaultContext,
+    closed: model.ended,
+    isConnected: model.isConnected,
+    close: Effect.gen(function*() {
+      const { id } = yield* Operation.record
+      yield* model.closeBrowser.pipe(
+        Effect.catch((error): Effect.Effect<void, Browser.BrowserError | Deadline.Timeout> => {
+          const mapped = Operation.fromAdapter(error, id, runtime.backend)
+          if (mapped._tag === "Gone") return Effect.void
+          if (mapped._tag === "Timeout") return Effect.fail(mapped.error)
+          return Effect.fail(
+            new Browser.BrowserError({
+              reason: mapped.reason._tag === "Unsupported" ? mapped.reason : new Reason.BackendFailure({
+                kind: "Rejected",
+                method: "browser.close",
+                hint: mapped.reason.message
+              }),
+              diagnostics: Operation.diagnostics(id)
+            })
+          )
+        })
+      )
+    }).pipe(Operation.named("Browser.close")),
     contexts: Watchable.make({
       ref: model.contexts,
       project: (entries) => {
@@ -1120,30 +1156,40 @@ export const layer = <E, R>(
 /**
  * The layer a backend's launch builds: `layer`, whose default context takes `defaultContext` for the connection's
  * life. An option only creating a context sets is refused before the browser starts, unless the launch has set it
- * and taken it out.
+ * and taken it out. A proxy is the launch's to set: it's validated, checked against what the backend's launch can
+ * apply (`refuseProxy`), and handed to `connect`.
  */
 export const layerLaunched = <E, R>(
   backend: string,
   defaultContext: UserContext.Options | undefined,
-  connect: (sink: Adapter.Sink) => Effect.Effect<Adapter.AdapterConnection, E, R>
+  refuseProxy: (proxy: Adapter.ProxyOptions) => Reason.Unsupported | undefined,
+  connect: (sink: Adapter.Sink, proxy: Adapter.ProxyOptions | undefined) => Effect.Effect<
+    Adapter.AdapterConnection,
+    E,
+    R
+  >
 ): Layer.Layer<
   Browser.Browser,
   E | UserContext.UserContextError | Deadline.Timeout,
   Exclude<R, Scope.Scope>
 > =>
   Layer.effect(BrowserService.Browser)(Effect.gen(function*() {
-    const refused = creationOnly(defaultContext, backend)
-    if (refused !== undefined) {
-      return yield* Effect.flatMap(
-        Operation.record,
-        ({ id }) => Effect.fail(contextError("Browser.launch", refused, id))
-      )
+    const { proxy: requested, ...rest } = defaultContext ?? {}
+    const refuse = (reason: UserContext.UserContextErrorReason) =>
+      Effect.flatMap(Operation.record, ({ id }) => Effect.fail(contextError("Browser.launch", reason, id)))
         .pipe(Operation.named("Browser.launch"))
+    const refused = creationOnly(rest, backend)
+    if (refused !== undefined) return yield* refuse(refused)
+    let proxy: Adapter.ProxyOptions | undefined
+    if (requested !== undefined) {
+      proxy = yield* Proxy.normalize(requested, backend).pipe(Effect.catch(refuse))
+      const unsupported = refuseProxy(proxy)
+      if (unsupported !== undefined) return yield* refuse(unsupported)
     }
-    const { browser, scope } = yield* build(connect)
+    const { browser, scope } = yield* build((sink) => connect(sink, proxy))
     if (defaultContext !== undefined) {
       // In the browser's scope, which closes as the layer's does
-      yield* configureDefault.get(browser)!(defaultContext).pipe(Scope.provide(scope))
+      yield* configureDefault.get(browser)!(rest).pipe(Scope.provide(scope))
     }
     return browser
   }))

@@ -63,7 +63,8 @@ const defaultSettings: Model.ContextSettings = {
   policy: Option.none(),
   eventLog: defaultEventLog,
   keyboardLayout: "us",
-  testIdAttribute: "data-testid"
+  testIdAttribute: "data-testid",
+  baseURL: undefined
 }
 
 /** How a target's end ends its event streams: normally when it was closed, or with `TargetGone` otherwise. */
@@ -1075,7 +1076,7 @@ export const make = Effect.fnUntraced(function*(options: {
               ...(Option.isSome(owner.page) ? [...owner.page.value.state.getUnsafe().routes].reverse() : []),
               ...(Option.isSome(owner.context) ? [...owner.context.value.state.getUnsafe().routes].reverse() : [])
             ].filter((route) =>
-              route.phase === paused.phase && route.matches(paused.request.url)
+              route.phase === paused.phase
             )
             Queue.offerUnsafe(obligations, {
               _tag: "PausedRequest",
