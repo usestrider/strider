@@ -50,6 +50,10 @@ describe("TimeZone", () => {
     assert.strictEqual(TimeZone.bidi(parse("utc")), "UTC")
   })
 
+  it("does not fold non-ASCII characters into an IANA name", () => {
+    assert.isUndefined(TimeZone.parse("Asia/\u212Aolkata"))
+  })
+
   it("sends an offset as GMT±HH:MM to CDP and ±HH:MM to BiDi", () => {
     for (
       const [input, cdp, bidi] of [
