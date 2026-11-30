@@ -73,6 +73,31 @@ const request = (method: NetworkRequest.NetworkRequest["method"], url: string, h
   })
 
 describe("A request in a log", () => {
+  for (const kind of ["Parser", "Script"] as const) {
+    it.effect(`redacts the ${kind} cause's URL under the strict preset`, () =>
+      Effect.gen(function*() {
+        const url =
+          request("GET", "https://user:secret-password@shop.example.com/source?token=secret-token#secret-fragment").url
+        const cause: NetworkRequest.Cause = kind === "Parser"
+          ? { _tag: "Parser", url: Option.some(url), line: Option.some(1), column: Option.some(1) }
+          : {
+            _tag: "Script",
+            stackTrace: [{ functionName: "fetch", url: Option.some(url), line: 1, column: 1, scriptId: Option.none() }]
+          }
+        const sent = new NetworkRequest.NetworkRequest({
+          ...request("GET", "https://shop.example.com/data"),
+          cause: Option.some(cause)
+        })
+        const strict = JSON.stringify(Inspectable.toJson(sent))
+        for (const secret of ["secret-password", "secret-token", "secret-fragment"]) assert.notInclude(strict, secret)
+        const local = yield* Effect.sync(() => JSON.stringify(Inspectable.toJson(sent))).pipe(
+          Diagnostics.withPreset("local")
+        )
+        assert.include(local, "secret-token")
+        assert.include(JSON.stringify(sent), "secret-token", "serialized data preserves the original URL")
+      }))
+  }
+
   it.effect("shows its URL as the preset in context does, and keeps it whole as data", () =>
     Effect.gen(function*() {
       const sent = request("GET", "https://user:pw@shop.example.com/search?q=shoes#top")

@@ -508,6 +508,96 @@ describe("CdpAdapter handles", () => {
     }))
 })
 
+describe("CDP request attribution snapshots", () => {
+  for (const order of ["pause first", "network first"] as const) {
+    it.effect(`keeps the reported cause after ${order}, including authentication`, () =>
+      Effect.gen(function*() {
+        const { state, target, facts } = yield* withPage()
+        const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
+        const event = { state, target }
+        const request = sent(`${origin}/auth`)
+        const network = () => handlers.apply("Network.requestWillBeSent", request, event)
+        const pause = () =>
+          handlers.apply("Fetch.requestPaused", {
+            requestId: "F1",
+            networkId: "R1",
+            frameId: "T1",
+            resourceType: "Fetch",
+            request: request.request
+          }, event)
+        if (order === "pause first") {
+          pause()
+          network()
+        } else {
+          network()
+          pause()
+        }
+        handlers.apply("Fetch.authRequired", {
+          requestId: "F1",
+          frameId: "T1",
+          resourceType: "Fetch",
+          request: request.request,
+          authChallenge: { source: "Server", origin, scheme: "basic", realm: "website" }
+        }, event)
+        yield* state.buffer.flush
+        const published = facts.find((fact) => fact._tag === "RequestSent")!
+        assert(published._tag === "RequestSent")
+        const expected = Option.some<Request.Cause>({ _tag: "Script", stackTrace: [] })
+        assert.deepStrictEqual(published.request.cause, expected)
+        const snapshots = facts.flatMap((fact) =>
+          fact._tag === "ObligationOpened" && fact.subject._tag === "PausedRequest" ? [fact.subject] : []
+        )
+        assert.deepStrictEqual(snapshots[0]!.request.cause, order === "pause first" ? Option.none() : expected)
+        assert.deepStrictEqual(snapshots[1]!.request.cause, expected, "the auth route sees the already reported cause")
+      }).pipe(Effect.scoped))
+  }
+
+  it.effect("gives a worker's paused request the same owner frame as its sent event", () =>
+    Effect.gen(function*() {
+      const { state, target, page, facts } = yield* withPage()
+      const iframe = Tree.newFrame({
+        frameId: "iframe",
+        id: state.ids.navigable(),
+        page,
+        parent: state.frames.get("T1")!,
+        owner: target
+      })
+      state.frames.set("iframe", iframe)
+      state.registry.add({ _tag: "Page", page: page.id }, {
+        _tag: "Intercept",
+        patterns: ["*"],
+        phases: ["request"]
+      }, state.ids.registration())
+      const worker: State.TargetEntry = { ...target, kind: "worker", page, ownerFrameId: "iframe" }
+      worker.realm = Tree.addRealm(state, {
+        uniqueId: "worker-realm",
+        contextId: 1,
+        target: worker,
+        frame: undefined,
+        world: { _tag: "Main" },
+        origin
+      })
+      const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
+      const request = { ...sent(`${origin}/worker-fetch`), frameId: undefined }
+      handlers.apply("Network.requestWillBeSent", request, { state, target: worker })
+      handlers.apply("Fetch.requestPaused", {
+        requestId: "F1",
+        networkId: "R1",
+        frameId: "",
+        resourceType: "Fetch",
+        request: request.request
+      }, { state, target: worker })
+      yield* state.buffer.flush
+      const published = facts.find((fact) => fact._tag === "RequestSent")!
+      assert(published._tag === "RequestSent")
+      assert.deepStrictEqual(Request.frame(published.request), Option.some(iframe.id))
+      const paused = facts.find((fact) => fact._tag === "ObligationOpened")!
+      assert(paused._tag === "ObligationOpened" && paused.subject._tag === "PausedRequest")
+      assert.deepStrictEqual(Request.frame(paused.subject.request), Option.some(iframe.id))
+      assert.deepStrictEqual(paused.subject.request.initiator, published.request.initiator)
+    }).pipe(Effect.scoped))
+})
+
 describe("CdpAdapter redirect headers", () => {
   // The page's events, and the network's, which come in hop order but can overtake the page's
   const first = ["Network.requestWillBeSent", sent(`${origin}/redirect`)] as const

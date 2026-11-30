@@ -25,6 +25,7 @@ import {
   PageLifecycle,
   PageNavigation,
   Reason,
+  Route,
   Subscription,
   Target,
   UncaughtException,
@@ -1201,12 +1202,20 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
           )
           yield* Effect.scoped(Effect.gen(function*() {
             const page = yield* SharedContext.newPage
+            const routed = yield* Deferred.make<NetworkRequest.NetworkRequest>()
+            yield* page.route(`${origin}/json?from=worker`, ({ request }) =>
+              Deferred.succeed(routed, request).pipe(Effect.andThen(Route.continue)))
             const fetched = yield* NetworkRequest.next(page, { url: `${origin}/json?from=worker` })
             yield* page.goto(url)
             const request = yield* fetched
             const iframe = (yield* page.frames).children[0]
             assert.isDefined(iframe)
             assert.deepStrictEqual(NetworkRequest.frame(request), Option.some(iframe.id))
+            assert.deepStrictEqual(
+              NetworkRequest.frame(yield* Deferred.await(routed)),
+              Option.some(iframe.id),
+              "the route names the same frame"
+            )
           }))
         }), timeout)
 
