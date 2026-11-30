@@ -70,7 +70,7 @@ const defaultSettings: Model.ContextSettings = {
 /** How a target's end ends its event streams: normally when it was closed, or with `TargetGone` otherwise. */
 const endOf = (reason: Target.CloseReason): Events.End => ({
   normal: reason._tag === "PageClosed" || reason._tag === "UserContextRemoved" ||
-    reason._tag === "NetworkConnectionClosed",
+    reason._tag === "NetworkConnectionClosed" || reason._tag === "NetworkConnectionFailed",
   reason
 })
 
@@ -236,6 +236,8 @@ export const make = Effect.fnUntraced(function*(options: {
   const workers = new Map<Target.RealmId, Model.WorkerEntry>()
   const downloads = new Map<Download.Id, Model.DownloadEntry>()
   const connections = new Map<NetworkConnection.Id, Model.ConnectionEntry>()
+  /** The error each connection reported, which its close then ends it with. */
+  const connectionErrors = new Map<NetworkConnection.Id, string>()
   const prompts = new Map<Dialog.PromptId, Target.NavigableId>()
   // Popups whose URL is still unknown, until their first navigation starts
   const popupUrls = new Map<
@@ -367,6 +369,7 @@ export const make = Effect.fnUntraced(function*(options: {
 
   const endConnection = Effect.fnUntraced(function*(connection: Model.ConnectionEntry, reason: Target.CloseReason) {
     if (!connections.delete(connection.id)) return
+    connectionErrors.delete(connection.id)
     Events.end(connection.frames, endOf(reason))
     yield* Deferred.succeed(connection.closed, reason)
   })
@@ -1021,9 +1024,18 @@ export const make = Effect.fnUntraced(function*(options: {
           if (connection !== undefined) Events.publish(connection.frames, fact.frame)
           return
         }
+        case "ConnectionFailed": {
+          if (connections.has(fact.connection)) connectionErrors.set(fact.connection, fact.error)
+          return
+        }
         case "ConnectionClosed": {
           const connection = connections.get(fact.connection)
-          if (connection !== undefined) yield* endConnection(connection, new Target.NetworkConnectionClosed({}))
+          if (connection === undefined) return
+          const error = connectionErrors.get(fact.connection)
+          yield* endConnection(
+            connection,
+            error === undefined ? new Target.NetworkConnectionClosed({}) : new Target.NetworkConnectionFailed({ error })
+          )
           return
         }
         case "DownloadStarted": {

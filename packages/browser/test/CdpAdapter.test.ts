@@ -1,6 +1,14 @@
 /** Deterministic CDP event ordering regressions, without launching a browser. */
 import { assert, describe, it } from "@effect/vitest"
-import { Browser, Capability, Deadline, NetworkRequest, Reason, VideoWriter } from "@usestrider/browser"
+import {
+  Browser,
+  Capability,
+  Deadline,
+  NetworkConnection,
+  NetworkRequest,
+  Reason,
+  VideoWriter
+} from "@usestrider/browser"
 import * as Context from "effect/Context"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
@@ -1884,6 +1892,37 @@ describe("Chromium PDF printing", () => {
         )
       }).pipe(onTestClock))
   }
+})
+
+describe("Chromium WebSocket ends", () => {
+  const ended = Effect.fnUntraced(function*(error: boolean) {
+    const { browser, page } = yield* sentHeaders()
+    const opened = yield* NetworkConnection.next(page, { kind: "webSocket" })
+    const event = (method: string, params: object) =>
+      browser.receive({ method, sessionId: "S1", params: { requestId: "socket", ...params } })
+    yield* event("Network.webSocketCreated", { url: "ws://127.0.0.1/chat" })
+    const socket = yield* opened
+    if (error) {
+      yield* event("Network.webSocketFrameError", {
+        timestamp: 1,
+        errorMessage: "Error during WebSocket handshake: Unexpected response code: 400"
+      })
+    }
+    yield* event("Network.webSocketClosed", { timestamp: 2 })
+    return yield* socket.closed
+  })
+
+  it.effect("ends a socket that reported an error before its close with the error", () =>
+    Effect.gen(function*() {
+      const reason = yield* ended(true)
+      assert(reason._tag === "NetworkConnectionFailed", reason._tag)
+      assert.strictEqual(reason.error, "Error during WebSocket handshake: Unexpected response code: 400")
+    }))
+
+  it.effect("ends a socket that closed without an error as closed", () =>
+    Effect.gen(function*() {
+      assert.strictEqual((yield* ended(false))._tag, "NetworkConnectionClosed")
+    }))
 })
 
 describe("Chromium public sent-header waiting", () => {
