@@ -3239,11 +3239,11 @@ export function engine(render: (root: SnapNode) => string) {
    * rendering update. `nearest` is left out: it doesn't move an element already in view.
    */
   const coverAlignments = ["end", "center", "start"] as const
-  const scrollAside = (element: Element, state: { alignment: number; scrolled: boolean }) => {
+  // It leaves `scrolled`, which says the target was scrolled into view, and allows that scroll once a round
+  const scrollAside = (element: Element, state: { alignment: number }) => {
     const alignment = coverAlignments[state.alignment % coverAlignments.length]!
     dom.scrollIntoView(element, { block: alignment, inline: alignment, behavior: "instant" })
     state.alignment = (state.alignment + 1) % coverAlignments.length
-    state.scrolled = true
   }
 
   /** Keep integer-coordinate backends inside the fragment whenever it contains an integer point. */
