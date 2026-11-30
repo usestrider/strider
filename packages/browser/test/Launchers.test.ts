@@ -852,10 +852,15 @@ describe("Firefox launcher", () => {
             assert.strictEqual(prefs["ui.primaryPointerCapabilities"], 6, profile)
             assert.strictEqual(prefs["ui.allPointerCapabilities"], 6, profile)
             assert.strictEqual(prefs["network.proxy.allow_hijacking_localhost"], true, profile)
+            assert.strictEqual(prefs["dom.testing.testutils.enabled"], true, profile)
           }
           assert.deepStrictEqual(
             FirefoxLauncher.prefsFor({ headless: false }),
-            { ...FirefoxLauncher.profilePrefs.automation, ...FirefoxLauncher.loopbackProxyPrefs }
+            {
+              ...FirefoxLauncher.profilePrefs.automation,
+              ...FirefoxLauncher.loopbackProxyPrefs,
+              ...FirefoxLauncher.testUtilsPrefs
+            }
           )
           const own = FirefoxLauncher.prefsFor({ profilePrefs: { "ui.primaryPointerCapabilities": 2 } })
           assert.strictEqual(own["ui.primaryPointerCapabilities"], 2)

@@ -67,6 +67,7 @@ const methods: { readonly [K in Method]: K extends Release ? typeof release : Ki
   closing: release,
   viewportSize: read("the configured viewport"),
   activatePage: write("bringing the page forward"),
+  collectGarbage: write("the garbage collection"),
   navigate: write("the navigation"),
   reload: write("the reload"),
   traverse: write("the move through history"),

@@ -18,6 +18,7 @@ import * as L1Target from "../../Target.ts"
 import type * as UserContext from "../../UserContext.ts"
 import type * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
+import * as FirefoxLauncher from "../firefoxLauncher.ts"
 import * as Proxy from "../proxy.ts"
 import * as Urls from "../urls.ts"
 import * as Cleanup from "./cleanup.ts"
@@ -426,6 +427,41 @@ export const activatePage = (state: State, id: L1Target.NavigableId) =>
   navigableById(state, id).pipe(
     Effect.flatMap((navigable) => Kit.protocol(state.send(BrowsingContext.activate({ context: navigable.bidi }))))
   )
+
+/**
+ * Collects garbage through `TestUtils.gc()` in every frame of the page, since a frame of another origin runs in a
+ * process, and a heap, of its own: WebDriver BiDi has no command for it. A Firefox started without the pref has no
+ * `TestUtils`, which the main frame's answer reports; a frame that ends while it collects has no heap left to collect.
+ */
+export const collectGarbage = Effect.fnUntraced(function*(state: State, id: L1Target.NavigableId) {
+  const page = yield* navigableById(state, id)
+  const frames: Array<NavigableEntry> = []
+  const visit = (navigable: NavigableEntry) => {
+    if (navigable.removed) return
+    frames.push(navigable)
+    navigable.children.forEach(visit)
+  }
+  visit(page)
+  for (const frame of frames) {
+    const reply = yield* Kit.protocol(state.send(Script.evaluate({
+      expression: "typeof TestUtils === 'object' && TestUtils !== null ? TestUtils.gc().then(() => true) : false",
+      target: { context: frame.bidi },
+      awaitPromise: true,
+      resultOwnership: "none"
+    }))).pipe(
+      Effect.catch((error) => frame === page || !frame.removed ? Effect.fail(error) : Effect.succeed(undefined))
+    )
+    if (reply === undefined || frame !== page) continue
+    if (reply.type !== "success" || reply.result.type !== "boolean" || !reply.result.value) {
+      return yield* Effect.fail(Kit.unsupported(
+        "page.collectGarbage",
+        `this Firefox has no TestUtils to collect garbage with; launch it with the pref ${
+          Object.keys(FirefoxLauncher.testUtilsPrefs)[0]
+        }, as Strider's launches do`
+      ))
+    }
+  }
+})
 
 const downloadOf = (state: State, id: Download.Id) =>
   Kit.lookup(state.ids, state.downloadsById, id, () => Kit.ended({ _tag: "Download", id }))

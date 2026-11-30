@@ -403,6 +403,7 @@ export const connect = (
       viewportSize: (id) =>
         Effect.map(pageOf(id), (page) => Declarations.viewportSize(registry, { page: page.id, context: page.context })),
       activatePage: (id) => Effect.asVoid(pageOf(id)),
+      collectGarbage: (id) => Effect.asVoid(pageOf(id)),
       navigate: (id, url) => Effect.flatMap(pageOf(id), (page) => commit(page, url, "crossDocument", true)),
       reload: (id) => Effect.flatMap(pageOf(id), (page) => commit(page, page.url, "reload", true)),
       traverse: (id) => Effect.as(pageOf(id), Option.none<PageNavigation.Id>()),

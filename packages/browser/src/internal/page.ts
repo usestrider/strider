@@ -813,6 +813,18 @@ export const make = (owner: PageOwner): Page.Page => {
         })
       )
     }).pipe(Operation.named("Page.activate", { attributes: { "browser.page.id": entry.id } })),
+    collectGarbage: Effect.gen(function*() {
+      const { id } = yield* Operation.record
+      yield* adapter.collectGarbage(entry.id).pipe(
+        Effect.catch((error): Effect.Effect<never, Page.PageError | Target.TargetGone | Deadline.Timeout> => {
+          const mapped = Operation.fromAdapter(error, id, runtime.backend)
+          // A Firefox started without the pref that gives its windows `TestUtils` can't collect
+          return mapped._tag === "Reason"
+            ? Effect.fail(pageError("Page.collectGarbage", mapped.reason, id))
+            : Effect.fail(mapped.error)
+        })
+      )
+    }).pipe(Operation.named("Page.collectGarbage", { attributes: { "browser.page.id": entry.id } })),
     close: ((options?: { readonly runBeforeUnload: boolean }) => {
       const runBeforeUnload = options?.runBeforeUnload === true
       return Effect.gen(function*() {
