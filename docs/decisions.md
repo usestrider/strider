@@ -2112,8 +2112,19 @@ scrolls the target with the next alignment of a fixed cycle, `end`, `center`, `s
 and checks again on the next rendering update. The cycle's place is carried from one round of the action to the next,
 so a long wait goes through every alignment rather than starting over at `end`. A fixed or sticky header over a target
 the page was scrolled under is the case: the target is in view, so nothing else scrolls it, and waiting can't uncover
-it. It is a named step of the check, bounded by the action's deadline, and the scroll moves the box, so stability
-starts over before the next hit test, which paces the cycle. With InViewport off nothing scrolls. Rejected: waiting in
+it. It is a named step of the check, bounded by the action's deadline. The check waits for a rendering update after
+every unsuccessful sample, so at most one alignment is tried a frame; with stability on, the moved box also starts its
+observation over, which adds its frames, but with `stable: 0` the frame wait alone paces the cycle. With InViewport off
+nothing scrolls.
+
+This reverses the earlier rejection of scrolling a covered target because it moves the page for overlays, and that
+cost is real: a passing full-page overlay, such as a loading spinner, scrolls the page from alignment to alignment
+while the action waits for it to go, and a target clipped by a box that can't scroll reads as covered, so an
+unrelated ancestor scroller moves though no alignment uncovers the target. It is preferred anyway because the moves
+are bounded and visible: the target stays in view at every alignment, so an overlay that leaves is followed by a
+click on the target where it now is, and the action's deadline ends it with `Covered` as before. Waiting in place
+can't tell a header that will never move from an overlay that will, and fails the first for good, which is the
+common case on real pages. A caller who needs the page left where it is turns InViewport off. Rejected: waiting in
 place, as before, which leaves such a click to fail with `Covered` though the page can show its target; adding
 `nearest`, which doesn't move an element already in view; and smooth scrolling, which a page's `scroll-behavior`
 would otherwise choose and which spreads one move over many frames.
