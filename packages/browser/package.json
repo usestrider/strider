@@ -1,6 +1,6 @@
 {
   "name": "@usestrider/browser",
-  "version": "0.14.1",
+  "version": "0.15.0",
   "type": "module",
   "license": "MIT",
   "homepage": "https://usestrider.dev",
@@ -109,6 +109,7 @@
   "devDependencies": {
     "@effect/platform-node": "^4.1.2",
     "@usestrider/utils": "workspace:^",
-    "effect": "^4.1.2"
+    "effect": "^4.1.2",
+    "typescript-js-api": "npm:typescript@~6.0.3"
   }
 }

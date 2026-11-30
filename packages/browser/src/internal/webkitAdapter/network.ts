@@ -420,6 +420,10 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       Network.webSocketFrameReceived,
       (params, { state, session }) => webSocketFrame(state, session, params.requestId, "received", params.response)
     )
+    .on(Network.webSocketFrameError, (params, { state, session }) => {
+      const id = state.connections.get(requestKey(session, params.requestId))
+      if (id !== undefined) state.buffer.emit({ _tag: "ConnectionFailed", connection: id, error: params.errorMessage })
+    })
     .on(Network.webSocketClosed, (params, { state, session }) => {
       const key = requestKey(session, params.requestId)
       const id = state.connections.get(key)

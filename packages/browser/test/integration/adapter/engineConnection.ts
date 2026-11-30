@@ -220,7 +220,10 @@ export const make = Effect.fnUntraced(function*(backend: Backend) {
       top: seen.topOf(page),
       read: (realm) => StorageLeft.readRealm(connection.adapter.evaluate, realm),
       navigateBack: Effect.fnUntraced(function*(origin: string) {
-        const navigation = yield* connection.adapter.navigate(page, `${origin}/`, { referrer: Option.none() })
+        const navigation = yield* connection.adapter.navigate(page, `${origin}/`, {
+          referrer: Option.none(),
+          referrerPolicy: Option.none()
+        })
         const ended = yield* facts.when("NavigationEnded", (fact) => fact.navigation === navigation)
         if (ended.outcome._tag !== "Committed") return undefined
         return yield* connection.adapter.realm(ended.outcome.document, { _tag: "Main" })

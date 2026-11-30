@@ -134,7 +134,15 @@ const listed = (names: ReadonlyArray<string>) =>
 
 /** Where the session's browser came from, as the test's layer names it. */
 export type Browser =
-  | { readonly _tag: "Launch"; readonly backend: "chromium" | "firefox" | "webkit"; readonly executablePath: string }
+  | {
+    readonly _tag: "Launch"
+    readonly backend: "chromium" | "firefox" | "webkit"
+    readonly executablePath: string
+    /** The arguments the session added to the browser's command line, when it added any. */
+    readonly args?: ReadonlyArray<string> | undefined
+    /** `false` when the session showed the browser's window. */
+    readonly headless?: false | undefined
+  }
   | { readonly _tag: "Attach"; readonly backend: "chromium" | "bidi" | "webkit"; readonly endpoint: string }
 
 const quote = (text: string) => JSON.stringify(text)
@@ -690,7 +698,13 @@ export const render = (options: {
     ? { module: "webkit", name: "WebKit" }
     : { module: "bidi", name: "Bidi" }
   const browserLayer = options.browser._tag === "Launch"
-    ? `${layer.name}.layer({ executablePath: ${quote(options.browser.executablePath)} })`
+    ? `${layer.name}.layer({ ${
+      [
+        `executablePath: ${quote(options.browser.executablePath)}`,
+        ...(options.browser.args === undefined ? [] : [`args: [${options.browser.args.map(quote).join(", ")}]`]),
+        ...(options.browser.headless === undefined ? [] : ["headless: false"])
+      ].join(", ")
+    } })`
     : `${layer.name}.${options.browser.backend === "webkit" ? "layerAttach" : "layerConnect"}(${
       quote(options.browser.endpoint)
     })`

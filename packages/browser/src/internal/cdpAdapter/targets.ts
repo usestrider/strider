@@ -28,7 +28,7 @@ import * as L1Target from "../../Target.ts"
 import * as Kit from "../adapterKit.ts"
 import type * as ProtocolClient from "../protocolClient.ts"
 import * as Urls from "../urls.ts"
-import { configureTarget, type Setup, workerCache } from "./declare.ts"
+import { configureTarget, configureWorker, type Setup, workerCache } from "./declare.ts"
 import * as HostBridge from "./hostBridge.ts"
 import { frameUrl, targetKind } from "./mapping.ts"
 import {
@@ -40,6 +40,7 @@ import {
   type Event,
   type FrameEntry,
   type PageEntry,
+  pageless,
   placement,
   type State,
   type TargetEntry
@@ -121,7 +122,7 @@ const attached = (state: State, parent: TargetEntry | undefined, params: Target.
         ready: Deferred.makeUnsafe(),
         treeRead: Deferred.makeUnsafe(),
         closing: undefined,
-        closeRequested: false,
+        closeRequested: undefined,
         ended: false
       }
       const entry = { ...target, page }
@@ -480,7 +481,9 @@ const workerGate = Effect.fnUntraced(function*(state: State, target: TargetEntry
     Runtime.enable().pipe(on),
     Log.enable().pipe(on),
     Network.enable({}).pipe(on),
-    workerCache(state, target, (command) => command.pipe(on, Effect.asVoid)),
+    ...(pageless(target)
+      ? configureWorker(state, target, (command) => command.pipe(on, Effect.asVoid))
+      : [workerCache(state, target, (command) => command.pipe(on, Effect.asVoid))]),
     resume(target.session, waiting)
   ], {
     concurrency: "unbounded",

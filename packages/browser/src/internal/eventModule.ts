@@ -88,8 +88,11 @@ export interface EventModule<T, F, B, DE = never> {
   >
   readonly history: (
     target: T,
-    filter?: F | undefined
+    filter?: F | undefined,
+    options?: { readonly sinceNavigation?: boolean | undefined } | undefined
   ) => Effect.Effect<Subscription.History<B>, Subscription.SubscriptionError>
+  /** Empties the target's log of the module's events, and forgets what it dropped. */
+  readonly clearHistory: (target: T) => Effect.Effect<void, Subscription.SubscriptionError>
 }
 
 /** Makes the `next`, `stream` and `history` of an event module. */
@@ -130,10 +133,15 @@ export const make = <T, F, A, B, DE = never>(spec: Spec<T, F, A, B, DE>): EventM
               : (overflowed) => ended(overflowed === undefined ? undefined : prepared.deliver(overflowed))
           )
       ),
-    history: (target, filter) =>
+    history: (target, filter, options) =>
       Effect.flatMap(
         prepare(target, filter, `${spec.name}.history`),
-        ({ kind, prepared }) => Events.history(kind, prepared.channel, prepared.accepts)
+        ({ kind, prepared }) => Events.history(kind, prepared.channel, prepared.accepts, options)
+      ),
+    clearHistory: (target) =>
+      Effect.flatMap(
+        prepare(target, undefined, `${spec.name}.clearHistory`),
+        ({ prepared }) => Effect.sync(() => Events.clear(prepared.channel))
       )
   }
 }

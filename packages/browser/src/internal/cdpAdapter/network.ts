@@ -3,9 +3,12 @@
  * their headers as the network sent and received them (`ExtraInfo`, QUIRKS.md, Q158); WebSocket and EventSource
  * connections; and the bodies kept for them.
  */
+import * as Cause from "effect/Cause"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Option from "effect/Option"
+import * as Queue from "effect/Queue"
+import * as Stream from "effect/Stream"
 import * as Network from "../../cdp/Network.ts"
 import { Frame as NetworkConnectionFrame } from "../../NetworkConnection.ts"
 import * as NetworkRequest from "../../NetworkRequest.ts"
@@ -16,6 +19,7 @@ import type * as ProtocolClient from "../protocolClient.ts"
 import * as Sizes from "../requestSizes.ts"
 import * as Timing from "../requestTiming.ts"
 import * as Urls from "../urls.ts"
+import { carryIntercepts } from "./declare.ts"
 import { postData, resourceTypes } from "./mapping.ts"
 import { emitResponse, release, servedBy } from "./responses.ts"
 import {
@@ -24,10 +28,11 @@ import {
   type Event,
   type ExtraInfo,
   frameOf,
-  placement,
+  placementOf,
   type RequestEntry,
   requestKey,
   type State,
+  streamOwner,
   type TargetEntry,
   withdrawHop
 } from "./state.ts"
@@ -43,9 +48,8 @@ const notKept = (state: State, hop: NetworkRequest.HopId) =>
 
 /** A request's body is kept as its event carried it where a body collection covers the page and it fits. */
 const sentBody = (state: State, target: TargetEntry, request: Network.Request) => {
-  const limit = target.page === undefined
-    ? Option.none<number>()
-    : state.registry.bodyLimit(placement(target.page), "request")
+  const where = placementOf(state, target)
+  const limit = where === undefined ? Option.none<number>() : state.registry.bodyLimit(where, "request")
   return {
     hasBody: request.hasPostData === true,
     carried: Option.isNone(limit)
@@ -154,14 +158,28 @@ export const eventScopes = (state: State): NonNullable<ProtocolClient.Fold["even
   new Map([
     [Network.dataReceived.method, (session: ProtocolClient.Session) => {
       const target = state.targets.get(session)
-      const page = target?.page ?? target?.frame?.page
-      return target !== undefined && !target.ended &&
-        page !== undefined && !page.ended && !page.context.disposed &&
-        page.context.requestSizes !== undefined
+      if (target === undefined || target.ended) return false
+      const page = target.page ?? target.frame?.page
+      // A service or shared worker's chunks are counted where its context streams bodies, or a reader streams one
+      if (page === undefined) {
+        const context = state.workerContexts.get(target)
+        return context !== undefined && !context.disposed &&
+          (state.bodyStreams.has(context) || state.streaming.has(session))
+      }
+      return !page.ended && !page.context.disposed &&
+        (page.context.requestSizes !== undefined || state.bodyStreams.has(page) || state.streaming.has(session))
     }]
   ])
 
 // ── Events ────────────────────────────────────────────────────────────────────────────────────────────────
+
+/** A request's chain carries no header change once it ends, and its target pauses only what it declared again. */
+const dropCarried = (state: State, networkId: string) => {
+  const carried = state.carried.get(networkId)
+  if (carried === undefined) return
+  state.carried.delete(networkId)
+  state.buffer.later(carryIntercepts(state, carried.target).pipe(Effect.ignore))
+}
 
 export const register = (handlers: Kit.Handlers<Event>) =>
   handlers
@@ -323,8 +341,14 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       emitResponse(state, request, params.response)
     })
     .on(Network.dataReceived, (params, { state, target }) => {
-      if (target === undefined || (target.page ?? target.frame?.page)?.context.requestSizes === undefined) return
+      if (target === undefined) return
       const request = state.requests.get(requestKey(target, params.requestId))
+      if (request !== undefined && params.data !== undefined) {
+        for (const listener of request.chunks ?? []) listener(params.data)
+      } else if (request !== undefined && bodyStreamed(state, request)) {
+        request.receivedBytes = (request.receivedBytes ?? 0) + params.dataLength
+      }
+      if ((target.page ?? target.frame?.page)?.context.requestSizes === undefined) return
       const sizes = request?.frame?.page.context.requestSizes?.get(request.hop)
       if (sizes !== undefined && sizes.decoded !== undefined) {
         const length = Sizes.count(params.dataLength)
@@ -335,6 +359,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     })
     .on(Network.loadingFinished, (params, { state, target }) => {
       if (target === undefined) return
+      dropCarried(state, params.requestId)
       dropPending(state, requestKey(target, params.requestId))
       state.credentialsAttempted.get(credentialsScope(target))?.delete(params.requestId)
       state.answeredLocally.delete(requestKey(target, params.requestId))
@@ -370,6 +395,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     })
     .on(Network.loadingFailed, (params, { state, target }) => {
       if (target === undefined) return
+      dropCarried(state, params.requestId)
       dropPending(state, requestKey(target, params.requestId))
       state.credentialsAttempted.get(credentialsScope(target))?.delete(params.requestId)
       state.answeredLocally.delete(requestKey(target, params.requestId))
@@ -440,6 +466,11 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       Network.webSocketFrameReceived,
       (params, event) => webSocketFrame(event, params.requestId, "received", params.response)
     )
+    .on(Network.webSocketFrameError, (params, { state, target }) => {
+      if (target === undefined) return
+      const id = state.connections.get(requestKey(target, params.requestId))
+      if (id !== undefined) state.buffer.emit({ _tag: "ConnectionFailed", connection: id, error: params.errorMessage })
+    })
     .on(Network.webSocketClosed, (params, { state, target }) => {
       if (target === undefined) return
       const key = requestKey(target, params.requestId)
@@ -499,6 +530,84 @@ export const responseBody = Effect.fnUntraced(function*(state: State, hop: Netwo
   return yield* Kit.bodyBytes(body, base64Encoded, "Network.getResponseBody")
 })
 
+/** Whether a request's response body is streamed: its frame's page's setting, or else its target's. */
+const bodyStreamed = (state: State, request: RequestEntry) => {
+  const owner = request.frame?.page ?? streamOwner(state, request.target)
+  return owner !== undefined && state.bodyStreams.has(owner)
+}
+
+/**
+ * A hop's body as Chromium receives it: what it has buffered, then each `Network.dataReceived` chunk, until the
+ * request finishes loading. A request that has already finished is read whole (`Network.getResponseBody`).
+ */
+export const responseBodyChunks = (
+  state: State,
+  hop: NetworkRequest.HopId
+): Stream.Stream<Uint8Array, Adapter.AdapterError> =>
+  Stream.unwrap(Effect.gen(function*() {
+    const request = yield* hopOf(state, hop)
+    if (request.hop !== hop) {
+      return yield* Effect.fail(
+        Kit.unsupported("body.redirect", "A redirect's body isn't kept; only the last hop's is")
+      )
+    }
+    if (Deferred.isDoneUnsafe(request.finished)) return Stream.fromEffect(responseBody(state, hop))
+    const session = request.target.session
+    const queue = yield* Queue.unbounded<Uint8Array, Adapter.AdapterError | Cause.Done>()
+    // Chunks that come before the command's reply follow what it buffered
+    const early: Array<string> = []
+    const decode = (data: string) => Uint8Array.from(atob(data), (char) => char.charCodeAt(0))
+    // This reader's own listener: it buffers what comes before the reply, then offers to the queue
+    let listener = (data: string) => {
+      early.push(data)
+    }
+    const listen = (data: string) => listener(data)
+    const listeners = request.chunks ??= new Set()
+    listeners.add(listen)
+    const unlisten = () => {
+      listeners.delete(listen)
+      if (listeners.size === 0 && request.chunks === listeners) request.chunks = undefined
+    }
+    state.streaming.set(session, (state.streaming.get(session) ?? 0) + 1)
+    yield* Effect.addFinalizer(() =>
+      Effect.sync(() => {
+        unlisten()
+        const count = (state.streaming.get(session) ?? 1) - 1
+        if (count === 0) state.streaming.delete(session)
+        else state.streaming.set(session, count)
+      })
+    )
+    const { bufferedData } = yield* Kit.protocol(
+      Network.streamResourceContent({ requestId: request.requestId as Network.RequestId }).pipe(Protocol.on(session))
+    )
+    const buffered = decode(bufferedData)
+    // Chromium buffers what came before only where it keeps bodies in the renderer: where they're also kept to
+    // outlast a navigation (`Network.configureDurableMessages`), it doesn't, and the body is read whole at its end
+    if (buffered.length < (request.receivedBytes ?? 0)) {
+      unlisten()
+      return Stream.fromEffect(responseBody(state, hop))
+    }
+    Queue.offerUnsafe(queue, buffered)
+    for (const data of early) Queue.offerUnsafe(queue, decode(data))
+    listener = (data) => {
+      Queue.offerUnsafe(queue, decode(data))
+    }
+    yield* Deferred.await(request.finished).pipe(
+      Effect.matchEffect({
+        onSuccess: () => Effect.sync(() => Queue.endUnsafe(queue)),
+        onFailure: (error) =>
+          Effect.sync(() =>
+            Queue.failCauseUnsafe(
+              queue,
+              Cause.fail(Kit.unsupported("body.failed", `The request failed (${error}), so it has no body`))
+            )
+          )
+      }),
+      Effect.forkScoped
+    )
+    return Stream.fromQueue(queue).pipe(Stream.filter((chunk) => chunk.length > 0))
+  }))
+
 // Chromium keeps only a request's last body, so an earlier hop's is read from what its event carried (QUIRKS.md,
 // Q182)
 export const requestBody = Effect.fnUntraced(function*(state: State, hop: NetworkRequest.HopId) {
@@ -527,8 +636,8 @@ export const captureRequestBody = Effect.fnUntraced(
     limit: number
   ): Effect.fn.Return<Adapter.RequestBody, Adapter.AdapterError> {
     const request = yield* hopOf(state, snapshot.hop)
-    const page = request.target.page
-    if (page === undefined || Option.isNone(state.registry.bodyLimit(placement(page), "request"))) {
+    const where = placementOf(state, request.target)
+    if (where === undefined || Option.isNone(state.registry.bodyLimit(where, "request"))) {
       return { _tag: "Unavailable", why: "notCollected" }
     }
     const sent = request.sentBodies[state.ids.redirectsOf(snapshot.hop)]

@@ -156,10 +156,10 @@ export interface PageEntry {
   closing: L1Target.CloseReason | undefined
   /**
    * A close that runs `beforeunload` was sent and its prompt, if any, hasn't refused it: the page's end is the
-   * command's, unless its context was removed, whose end stays its own. Kept apart from `closing`, since the page
-   * stays usable until the prompt is answered.
+   * command's, with its reason, unless its context was removed, whose end stays its own. Kept apart from `closing`,
+   * since the page stays usable until the prompt is answered.
    */
-  closeRequested: boolean
+  closeRequested: L1Target.PageClosed | undefined
   ended: boolean
 }
 
@@ -206,9 +206,7 @@ export interface RealmEntry extends Kit.RealmNode {
 export const closingReason = (state: State, page: PageEntry): L1Target.CloseReason | undefined =>
   page.closing ?? (page.context.removing
     ? new L1Target.PageClosed({ by: "userContextRemoved" })
-    : page.closeRequested
-    ? new L1Target.PageClosed({ by: "command" })
-    : state.browserEnd)
+    : page.closeRequested ?? state.browserEnd)
 
 /** Why a realm's page is closing, once a close command or its context's removal closes it. */
 export const closingOf = (state: State, realm: RealmEntry) => (): L1Target.CloseReason | undefined => {
@@ -286,6 +284,13 @@ export interface RequestEntry {
   readonly navigation: NavigationEntry | undefined
   /** Completes when the last hop finishes loading, or fails with the browser's error text. */
   readonly finished: Deferred.Deferred<void, string>
+  /**
+   * Where `Network.dataReceived`'s chunks go while its body is streamed (`Network.streamResourceContent`): one
+   * listener per reader, each removed when its reader ends.
+   */
+  chunks?: Set<(data: string) => void> | undefined
+  /** Bytes `Network.dataReceived` reported without them, on a page whose bodies are streamed. */
+  receivedBytes?: number | undefined
   /** `Network.requestServedFromCache` came for the current hop: `responseReceived` doesn't say so. */
   servedFromCache: boolean
   /**
@@ -338,6 +343,10 @@ export type ObligationEntry =
     /** The `Network` domain's id for it, which a body too large to carry is read by. */
     readonly networkId: string | undefined
     readonly hasBody: boolean
+    /** The headers `Fetch.requestPaused` gave, which a continue's header change is measured from. */
+    readonly headers: Readonly<Record<string, string>>
+    /** For a later hop of a redirect chain: the header change an earlier hop's continue made, which it carries. */
+    readonly carried: Kit.HeaderChange | undefined
   }
   | {
     readonly _tag: "Prompt"
@@ -430,6 +439,13 @@ export interface State extends Kit.Ending {
   readonly retire: (key: string) => void
   /** A Fetch pause preceding its Network request shares this hop record until the request arrives or ends. */
   readonly pendingAttribution: Map<string, Attribution>
+  /** How many bodies each session is streaming, whose `Network.dataReceived` events are kept for them. */
+  readonly streaming: Map<ProtocolClient.Session, number>
+  /**
+   * The pages whose response bodies a collection streams, and the contexts whose service and shared workers' it
+   * does, whose `Network.dataReceived` events are counted (`streamOwner`).
+   */
+  readonly bodyStreams: Set<PageEntry | ContextEntry>
   /**
    * The `Network` ids of request chains a context's credentials were sent for, by `credentialsScope`. A Fetch
    * pause names its chain before Network reports it, so the one attempt is counted from the first pause.
@@ -441,6 +457,11 @@ export interface State extends Kit.Ending {
   readonly answeredLocally: Set<string>
   /** Requests a route failed, by their `Network` key: an abort a route made has nothing after it to end it. */
   readonly routeFailed: Set<string>
+  /**
+   * The header change a route's continue made to a request, by its Network id, with the target its hops pause on:
+   * each later hop of its redirect chain carries it, until the request finishes or fails.
+   */
+  readonly carried: Map<string, { readonly target: TargetEntry; readonly change: Kit.HeaderChange }>
   readonly obligations: Map<Adapter.ObligationId, ObligationEntry>
   readonly downloads: Map<string, DownloadEntry>
   /**
@@ -471,6 +492,11 @@ export interface State extends Kit.Ending {
     L1Target.NavigableId,
     PointerTarget
   >
+  /**
+   * The session each page's last mouse event went on, until the page ends. The next one that goes on another first
+   * tells each out-of-process session the pointer leaves that it has left (`leaveSessions`).
+   */
+  readonly pointerOn: Map<L1Target.NavigableId, TargetEntry>
   /** Pages whose held Escape canceled an intercepted drag: its release is the drag's too, and isn't sent. */
   readonly escapeCanceled: Set<L1Target.NavigableId>
   /** The frames each page's held press landed in, where its gesture named them, until every button is released or the frame detaches. */
@@ -480,6 +506,8 @@ export interface State extends Kit.Ending {
   /** Targets attached now existed before the connection: they are adopted. */
   attachedAtConnect: boolean
   defaultUserAgent: string
+  /** Whether a launch gave the whole browser a proxy, which a context created without one must not take. */
+  launchProxy: boolean
 }
 
 /** A connection's empty state, with the release that retiring a request needs (`responses.ts`). */
@@ -532,10 +560,13 @@ export const make = (options: {
       for (let hop = 0; hop <= request.redirects; hop++) hops.delete(state.ids.hop(request.id, hop))
     }),
     pendingAttribution: new Map(),
+    streaming: new Map(),
+    bodyStreams: new Set(),
     credentialsAttempted: new Map(),
     earlyHeaders: new Map(),
     answeredLocally: new Set(),
     routeFailed: new Set(),
+    carried: new Map(),
     obligations: new Map(),
     downloads: new Map(),
     retiredFrames: new Map(),
@@ -549,10 +580,12 @@ export const make = (options: {
     touchCapture: new Map(),
     pressedIn: new Map(),
     pressedOn: new Map(),
+    pointerOn: new Map(),
     escapeCanceled: new Set(),
     workerContexts: new Map(),
     attachedAtConnect: true,
-    defaultUserAgent: ""
+    defaultUserAgent: "",
+    launchProxy: false
   }
   return state
 }
@@ -594,6 +627,26 @@ export const frameOf = (state: State, frameId: string | undefined) =>
 
 /** Where a page sits, for the declarations registry. */
 export const placement = (page: PageEntry): Declarations.Placement => ({ page: page.id, context: page.context.id })
+
+/**
+ * Where a target's declarations are read: its page's, or for a service or shared worker, which has no page, its
+ * context's. A worker of no context Strider knows has none, and takes no declaration.
+ */
+export const placementOf = (state: State, target: TargetEntry): Declarations.Placement | undefined => {
+  if (target.page !== undefined) return placement(target.page)
+  const context = state.workerContexts.get(target)
+  return context === undefined ? undefined : { context: context.id }
+}
+
+/**
+ * Whose body-stream setting a target's responses follow: its page's, or for a service or shared worker, its
+ * context's (`bodyStreams`).
+ */
+export const streamOwner = (state: State, target: TargetEntry): PageEntry | ContextEntry | undefined =>
+  target.page ?? state.workerContexts.get(target)
+
+/** A service or shared worker: a worker with no page, whose declarations are its context's. */
+export const pageless = (target: TargetEntry) => target.kind === "service_worker" || target.kind === "shared_worker"
 
 /** Where a context's downloads go, if a declaration allows them to a directory. */
 export const downloadDirectory = (state: State, context: UserContext.Id) => {

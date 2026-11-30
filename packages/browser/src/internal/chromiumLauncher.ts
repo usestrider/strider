@@ -12,10 +12,13 @@ import type * as ChildProcessSpawner from "effect/process/ChildProcessSpawner"
 import type * as Scope from "effect/Scope"
 import * as Browser from "../Browser.ts"
 import * as Transport from "../protocol/Transport.ts"
+import * as Reason from "../Reason.ts"
+import type * as Adapter from "./adapter.ts"
 import * as BrowserClock from "./browserClock.ts"
 import * as DevToolsActivePort from "./devToolsActivePort.ts"
 import * as Launch from "./launch.ts"
 import * as Profiles from "./profiles.ts"
+import * as Proxy from "./proxy.ts"
 
 /** A launch profile's name; its arguments are Chromium's own. */
 export type Profile = Profiles.Profile
@@ -35,8 +38,14 @@ export interface Settings {
   readonly args?: ReadonlyArray<string> | undefined
   /** A profile directory the caller owns, never deleted; otherwise a temporary one. */
   readonly userDataDir?: string | undefined
+  /** Where the temporary profile is made; the system's temporary directory otherwise. */
+  readonly temporaryDirectory?: string | undefined
+  /** The browser's whole environment; the launching process's otherwise. */
+  readonly env?: Readonly<Record<string, string | undefined>> | undefined
   /** @default false */
   readonly coreDumps?: boolean | undefined
+  /** The whole browser's proxy, which the default context uses. */
+  readonly proxy?: Adapter.ProxyOptions | undefined
 }
 
 /** A launch: the executable it names, as an absolute path, and its settings. */
@@ -53,13 +62,34 @@ export const headlessPointerArgs: ReadonlyArray<string> = [
   "--blink-settings=primaryHoverType=2,availableHoverTypes=2,primaryPointerType=4,availablePointerTypes=4"
 ]
 
+/** A proxy a launch can't give Chromium, as a context created with it can't have it either. */
+export const refuseProxy = (proxy: Adapter.ProxyOptions): Reason.Unsupported | undefined =>
+  proxy.scheme === "socks4"
+    ? new Reason.Unsupported({
+      capability: "userContexts.proxy.socks4",
+      backend: "Chromium",
+      hint: "Chromium's SOCKS4 resolves names locally; use socks5://"
+    })
+    : undefined
+
 /**
- * The arguments a launch passes, in order: the profile's, headless with its pointer, the caller's, then ours. A
- * caller's own `--blink-settings` comes later, so it wins.
+ * The browser's proxy as switches. Chromium bypasses loopback unless the list says `<-loopback>`, so loopback stays
+ * direct as it does for a context's proxy.
+ */
+export const proxyArgs = (proxy: Adapter.ProxyOptions | undefined): ReadonlyArray<string> =>
+  proxy === undefined ? [] : [
+    `--proxy-server=${Proxy.endpoint(proxy)}`,
+    ...(proxy.bypass.length === 0 ? [] : [`--proxy-bypass-list=${proxy.bypass.join(";")}`])
+  ]
+
+/**
+ * The arguments a launch passes, in order: the profile's, headless with its pointer, the proxy's, the caller's, then
+ * ours. A caller's own `--blink-settings` comes later, so it wins.
  */
 export const argsFor = (options: Settings, userDataDir: string, debugging: "pipe" | "port"): ReadonlyArray<string> => [
   ...(options.profileArgs ?? profileArgs[options.profile ?? "automation"]),
   ...(options.headless ?? true ? ["--headless", ...headlessPointerArgs] : []),
+  ...proxyArgs(options.proxy),
   ...(options.args ?? []),
   debugging === "pipe" ? "--remote-debugging-pipe" : "--remote-debugging-port=0",
   `--user-data-dir=${userDataDir}`,
@@ -75,12 +105,13 @@ export const launch: (
   Scope.Scope | FileSystem.FileSystem | ChildProcessSpawner.ChildProcessSpawner
 > = Effect.fnUntraced(function*(options: Options) {
   const path = yield* Launch.executable(options.executablePath)
-  const userDataDir = yield* Launch.profileDirectory(options.userDataDir, "strider-chromium-")
+  const userDataDir = yield* Launch.profileDirectory(options, "strider-chromium-")
   const args = argsFor(options, userDataDir, "pipe")
   yield* Effect.annotateCurrentSpan("browser.launch.args", args)
   const launched = yield* Launch.spawn(path, args, userDataDir, {
     additionalFds: Transport.pipeFds,
-    coreDumps: options.coreDumps
+    coreDumps: options.coreDumps,
+    environment: options.env
   })
   const transport = yield* Transport.pipe(launched.handle)
   return { launched, transport }
@@ -94,14 +125,15 @@ export const launchWithPort = Effect.fnUntraced(function*(
   options: Options & { readonly timeout?: Duration.Input | undefined }
 ) {
   const path = yield* Launch.executable(options.executablePath)
-  const userDataDir = yield* Launch.profileDirectory(options.userDataDir, "strider-chromium-")
+  const userDataDir = yield* Launch.profileDirectory(options, "strider-chromium-")
   const previous = yield* DevToolsActivePort.snapshot(userDataDir).pipe(
     Effect.catch((error) => Launch.refused(`Couldn't read the previous DevToolsActivePort: ${error.message}`))
   )
   const args = argsFor(options, userDataDir, "port")
   yield* Effect.annotateCurrentSpan("browser.launch.args", args)
   const launched = yield* Launch.spawn(path, args, userDataDir, {
-    coreDumps: options.coreDumps
+    coreDumps: options.coreDumps,
+    environment: options.env
   })
   const timeout = options.timeout ?? "30 seconds"
   const deadline = Launch.readinessDeadline(timeout)

@@ -26,6 +26,7 @@ import { readFile } from "node:fs/promises"
 import { inspect } from "node:util"
 import { vi } from "vitest"
 import * as Adapter from "../src/internal/adapter.ts"
+import * as BidiContexts from "../src/internal/bidiAdapter/contexts.ts"
 import * as BoundedAdapter from "../src/internal/boundedAdapter.ts"
 import * as BrowserClock from "../src/internal/browserClock.ts"
 import * as ChromiumLauncher from "../src/internal/chromiumLauncher.ts"
@@ -851,10 +852,15 @@ describe("Firefox launcher", () => {
             assert.strictEqual(prefs["ui.primaryPointerCapabilities"], 6, profile)
             assert.strictEqual(prefs["ui.allPointerCapabilities"], 6, profile)
             assert.strictEqual(prefs["network.proxy.allow_hijacking_localhost"], true, profile)
+            assert.strictEqual(prefs["dom.testing.testutils.enabled"], true, profile)
           }
           assert.deepStrictEqual(
             FirefoxLauncher.prefsFor({ headless: false }),
-            { ...FirefoxLauncher.profilePrefs.automation, ...FirefoxLauncher.loopbackProxyPrefs }
+            {
+              ...FirefoxLauncher.profilePrefs.automation,
+              ...FirefoxLauncher.loopbackProxyPrefs,
+              ...FirefoxLauncher.testUtilsPrefs
+            }
           )
           const own = FirefoxLauncher.prefsFor({ profilePrefs: { "ui.primaryPointerCapabilities": 2 } })
           assert.strictEqual(own["ui.primaryPointerCapabilities"], 2)
@@ -2172,4 +2178,149 @@ describe("Core dumps", () => {
         })
     )
   })
+})
+
+describe("Launch profile location and environment", () => {
+  layer(NodeServices.layer, { excludeTestServices: true })((it) => {
+    it.effect("fails with InvalidInput before starting, for a relative temporaryDirectory or one beside userDataDir", () =>
+      Effect.gen(function*() {
+        const fs = yield* FileSystem.FileSystem
+        const directory = yield* fs.makeTempDirectoryScoped({ prefix: "strider-test-" })
+        for (
+          const options of [
+            { temporaryDirectory: "profiles" },
+            { temporaryDirectory: directory, userDataDir: `${directory}/kept` }
+          ]
+        ) {
+          // An executable that exists, so the profile is what fails
+          const error = yield* ChromiumLauncher.launch({ executablePath: process.execPath, ...options }).pipe(
+            Effect.flip
+          )
+          assert(error.reason._tag === "InvalidInput")
+          assert.strictEqual(error.reason.input, "temporaryDirectory")
+          assert.deepStrictEqual(error.diagnostics.progress.map((step) => step.step), ["check the profile"])
+        }
+        // Nothing was made in it
+        assert.deepStrictEqual(yield* fs.readDirectory(directory), [])
+      }))
+
+    it.effect("makes the temporary profile in temporaryDirectory, and deletes it as the scope closes", () =>
+      Effect.gen(function*() {
+        const fs = yield* FileSystem.FileSystem
+        const directory = yield* fs.makeTempDirectoryScoped({ prefix: "strider-test-" })
+        const profile = yield* Effect.scoped(Effect.gen(function*() {
+          const profile = yield* Launch.profileDirectory({ temporaryDirectory: directory }, "strider-chromium-")
+          assert.isTrue(profile.startsWith(`${directory}/strider-chromium-`), profile)
+          assert.isTrue(yield* fs.exists(profile))
+          return profile
+        }))
+        assert.isFalse(yield* fs.exists(profile))
+        // A userDataDir is the caller's, and used as it is
+        assert.strictEqual(yield* Launch.profileDirectory({ userDataDir: "/kept" }, "strider-chromium-"), "/kept")
+      }))
+
+    const printEnvironment = ["-e", "process.stderr.write(`env ${JSON.stringify(process.env)}\\n`)"]
+
+    /** The environment a process started through `spawn` sees: Node's, or what runs `Node` after `prefix`. */
+    const environmentOf = Effect.fnUntraced(function*(
+      options: Parameters<typeof Launch.spawn>[3],
+      prefix: ReadonlyArray<string> = []
+    ) {
+      const [executable, ...args] = [...prefix, process.execPath, ...printEnvironment]
+      const launched = yield* Launch.spawn(executable!, args, "/tmp", options)
+      const line = yield* launched.stderrLine(/^env (.*)$/)
+      return JSON.parse(Option.getOrThrow(line)[1]!) as Record<string, string>
+    })
+
+    it.effect.skipIf(process.platform === "win32")(
+      "passes an empty environment as it is with core dumps, and with what /bin/sh sets for itself without",
+      () =>
+        Effect.gen(function*() {
+          assert.deepStrictEqual(yield* environmentOf({ environment: {}, coreDumps: true }), {})
+          // What this host's /bin/sh sets for itself, given nothing, before it execs a program
+          const shell = yield* environmentOf({ environment: {}, coreDumps: true }, [
+            "/bin/sh",
+            "-c",
+            "exec \"$@\"",
+            "sh"
+          ])
+          assert.deepStrictEqual(yield* environmentOf({ environment: {}, coreDumps: false }), shell)
+          // None of it is the launching process's: a variable the shell doesn't set never arrives
+          const replaced = yield* environmentOf({ environment: { TZ: "Asia/Tokyo" }, coreDumps: false })
+          assert.deepStrictEqual(replaced, { ...shell, TZ: "Asia/Tokyo" })
+        })
+    )
+
+    it.effect("starts the process with the environment given in place of its own, under what the launch sets", () =>
+      Effect.gen(function*() {
+        const replaced = yield* environmentOf({
+          environment: { TZ: "Asia/Tokyo", LEFT_OUT: undefined },
+          env: { WEBKIT_INSPECTOR_SERVER: "127.0.0.1:1" }
+        })
+        // Nothing of the launching process's environment
+        assert.strictEqual(replaced["TZ"], "Asia/Tokyo")
+        assert.strictEqual(replaced["WEBKIT_INSPECTOR_SERVER"], "127.0.0.1:1")
+        assert.notProperty(replaced, "LEFT_OUT")
+        assert.notProperty(replaced, "PATH")
+        // Without one, it inherits the launching process's
+        const inherited = yield* environmentOf({})
+        assert.strictEqual(inherited["PATH"], process.env["PATH"])
+      }))
+  })
+})
+
+describe("Launch proxies", () => {
+  const http: Adapter.ProxyOptions = { scheme: "http", server: "proxy.test:8080", bypass: ["skip.test", ".internal"] }
+
+  it.effect("gives Chromium the proxy and its bypass list before the caller's arguments, and nothing without one", () =>
+    Effect.sync(() => {
+      assert.deepStrictEqual(ChromiumLauncher.proxyArgs(http), [
+        "--proxy-server=http://proxy.test:8080",
+        "--proxy-bypass-list=skip.test;.internal"
+      ])
+      assert.deepStrictEqual(ChromiumLauncher.proxyArgs({ ...http, bypass: [] }), [
+        "--proxy-server=http://proxy.test:8080"
+      ])
+      const args = ChromiumLauncher.argsFor({ proxy: http, args: ["--proxy-server=direct://"] }, "/p", "pipe")
+      // The caller's own switch comes later, so it wins
+      assert.isBelow(args.indexOf("--proxy-server=http://proxy.test:8080"), args.indexOf("--proxy-server=direct://"))
+      assert.isFalse(ChromiumLauncher.argsFor({}, "/p", "pipe").some((arg) => arg.startsWith("--proxy-")))
+    }))
+
+  it.effect("gives Firefox's session the proxy with loopback and the bypass list left direct", () =>
+    Effect.sync(() => {
+      assert.deepStrictEqual(BidiContexts.bidiProxy(http), {
+        proxyType: "manual",
+        httpProxy: "proxy.test:8080",
+        sslProxy: "proxy.test:8080",
+        noProxy: ["localhost", "127.0.0.1", "::1", "skip.test", ".internal"]
+      })
+      assert.deepInclude(BidiContexts.bidiProxy({ ...http, scheme: "socks4", bypass: [] }), {
+        socksProxy: "proxy.test:8080",
+        socksVersion: 4
+      })
+    }))
+
+  it.effect("refuses at launch the proxies each backend's contexts refuse", () =>
+    Effect.sync(() => {
+      const credentials = { username: "u", password: Redacted.make("p") }
+      assert.isUndefined(ChromiumLauncher.refuseProxy({ ...http, scheme: "https", credentials }))
+      assert.strictEqual(
+        ChromiumLauncher.refuseProxy({ ...http, scheme: "socks4" })?.capability,
+        "userContexts.proxy.socks4"
+      )
+      assert.isUndefined(BidiContexts.refuseProxy({ ...http, credentials }))
+      assert.strictEqual(BidiContexts.refuseProxy({ ...http, scheme: "https" })?.capability, "userContexts.proxy.https")
+      const plain = { ...http, bypass: ["skip.test"] }
+      assert.isUndefined(WebKitAutomation.refuseProxy(plain))
+      assert.strictEqual(
+        WebKitAutomation.refuseProxy({ ...plain, credentials })?.capability,
+        "userContexts.proxy.credentials"
+      )
+      assert.strictEqual(
+        WebKitAutomation.refuseProxy({ ...plain, scheme: "https" })?.capability,
+        "userContexts.proxy.https"
+      )
+      assert.strictEqual(WebKitAutomation.refuseProxy(http)?.capability, "userContexts.proxy.bypassSuffix")
+    }))
 })

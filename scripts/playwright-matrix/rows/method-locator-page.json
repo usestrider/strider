@@ -3,9 +3,15 @@
   "upstream": [
     "method:Locator.page"
   ],
-  "status": "missing",
-  "api": [],
-  "notes": "No corresponding Locator operation. Generic element evaluation can read DOM properties, but does not implement this contract’s actionability, atomicity or handle semantics.",
+  "status": "has",
+  "api": [
+    {
+      "module": "Locator",
+      "symbol": "ReadonlyLocator.page",
+      "url": "/docs/api/browser/Locator#ReadonlyLocator.page"
+    }
+  ],
+  "notes": "A value, not a method: the page handle the locator was built from, the same object, at the locator's access.",
   "capabilities": [],
   "audit": {
     "sources": [

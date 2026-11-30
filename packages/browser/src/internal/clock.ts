@@ -11,11 +11,16 @@
  * - **The engine is untouched**: it runs in its own world, which keeps the real timers and frames, so
  *   actionability and expectations run on native rendering. Where it shares the page's world, as on
  *   stock WebKit, the shim leaves the real ones under a symbol the engine takes them from (QUIRKS.md, Q222).
- * - **What it covers**: `Date`, `performance.now`, and in controlled mode `performance.timeOrigin`, `setTimeout`,
- *   `setInterval`, `requestAnimationFrame` and their clears. Not CSS animations or `document.timeline`.
+ * - **What it covers**: `Date`, `performance.now`, `setTimeout`, `setInterval`, `requestAnimationFrame` and their
+ *   clears, `Temporal.Now`'s readings of the time, `AbortSignal.timeout`, and in controlled mode
+ *   `performance.timeOrigin`. Not CSS animations or `document.timeline`.
+ * - **It owns every timer in every mode**, so any clock can be moved or paused. A fixed or offset clock's timers
+ *   are due on a running timeline, real time plus a skew that `adjust`, and `setTime` on an offset clock, move, which
+ *   `performance.now()` reads, and one real timer drives the earliest; its animation frames wait on one real
+ *   frame. `pauseAt` moves them into controlled time, keeping the delay each has left, and `resume` back.
  * - **The timeline's rules** are Playwright's clock's: controlled time moves by whole milliseconds, and
- *   `performance.now()` counts it from 0 where the clock reaches a document, or where a document's clock becomes
- *   controlled. An operation runs one due timer at a time, then lets the page's queued tasks run, so the evaluation
+ *   `performance.now()` counts it from 0 where the clock reaches a document, or where a later install makes a
+ *   document's clock controlled; after `pauseAt` it carries on from where it was. An operation runs one due timer at a time, then lets the page's queued tasks run, so the evaluation
  *   that drives it awaits a promise: it waits on its own port while the document keeps posting messages, not for other documents' work, counted by
  *   wrapping `postMessage`, until the host's deadline, then for one real timer. A timer set during that turn with
  *   no delay waits 1 ms. After `resume`, animation frames carry times on the timeline `performance.now()` reads. A timer that throws is reported to the page and the rest still run;
@@ -52,10 +57,19 @@ export type State =
   | { readonly mode: "controlled"; readonly wall: number }
 
 /**
- * The shim: installed once per document under a symbol, it keeps the newest state it is given. It must be
- * self-contained, since it is sent as its source.
+ * The message of the `TimeoutError` a browser's own `AbortSignal.timeout` aborts with: Chromium's, over CDP or
+ * WebDriver BiDi, says "signal timed out", where Firefox's and WebKit's say "The operation timed out.". The host
+ * chooses it from what the backend reported, since nothing a page can read tells the engines apart reliably.
  */
-const shim = (key: string, initial: State, version: number): string => {
+export const timeoutMessage = (info: { readonly product: string; readonly protocol: string }): string =>
+  info.protocol === "cdp" || /chrom|edge/i.test(info.product) ? "signal timed out" : "The operation timed out."
+
+/**
+ * The shim: installed once per document under a symbol, it keeps the newest state it is given. It must be
+ * self-contained, since it is sent as its source. `timedOut` is the message of the `TimeoutError` an
+ * `AbortSignal.timeout` signal aborts with, the browser's own.
+ */
+const shim = (key: string, initial: State, version: number, timedOut: string): string => {
   const global = globalThis as any
   const symbol = Symbol.for(key)
   const existing = global[symbol]
@@ -68,7 +82,6 @@ const shim = (key: string, initial: State, version: number): string => {
   const realPerf = performance.now.bind(performance)
   const realSetTimeout = global.setTimeout.bind(global)
   const realClearTimeout = global.clearTimeout.bind(global)
-  const realSetInterval = global.setInterval.bind(global)
   const realClearInterval = global.clearInterval.bind(global)
   // A worker may have no animation frames
   const frames = typeof global.requestAnimationFrame === "function"
@@ -127,10 +140,13 @@ const shim = (key: string, initial: State, version: number): string => {
   let current = version
   /** Controlled time that passed in this document, in milliseconds. */
   let ticks = 0
-  /** After `resume`, what `performance.now()` adds to the real one, so it carries on from `ticks`. */
-  let perfBy: number | undefined = undefined
-  /** After `resume`, the time it resumed at: no animation frame of the resumed clock is earlier. */
-  let resumedAt = 0
+  /**
+   * On a running clock, what `performance.now()` adds to the real one: 0 until the clock is moved, or until it
+   * resumes, when it carries on from `ticks`.
+   */
+  let skew = 0
+  /** When `skew` last changed, on the timeline: no animation frame of the running clock is earlier. */
+  let floor = 0
   const realOrigin = performance.timeOrigin
   /** A controlled clock's `performance.timeOrigin`: the timeline's wall time where it reached this document. */
   let origin: number | undefined = initial.mode === "controlled" ? initial.wall : undefined
@@ -141,28 +157,46 @@ const shim = (key: string, initial: State, version: number): string => {
   })
   /** Whether a timer is running, or the page's tasks after it: a timer set then waits at least 1 ms. */
   let duringTick = false
+  /** Whether a control is running: the real timer that drives a running clock's timers leaves them to it. */
+  let busy = false
   /** The controls run one after another: a host deadline can leave one running when the next arrives. */
   let chain: Promise<unknown> = Promise.resolve()
-  /** Controlled timers, by an id real timers never reach. */
+  /**
+   * The timers, by an id real timers never reach, each due at a time on the timeline `performance.now()` reads.
+   * On a controlled clock this includes its animation frames.
+   */
   const timers = new Map<number, Timer>()
+  /** A running clock's animation frames, which the next real frame runs. */
+  const frameQueue = new Map<number, Timer>()
   let nextId = 1_000_000_000
-  /** Controlled timers moved to real ones by `resume`, by their controlled id. */
-  const moved = new Map<number, { readonly real: number; readonly frame: boolean }>()
+  /** The real timer set for a running clock's earliest timer, and the real frame set for its frames. */
+  let driver: unknown = undefined
+  let frameDriver: number | undefined = undefined
 
   const wall = (): number =>
     state.mode === "fixed" ? state.wall : state.mode === "offset" ? realNow() + state.by : state.wall + ticks
-  const perf = (): number =>
-    state.mode === "controlled" ? ticks : perfBy === undefined ? realPerf() : realPerf() + perfBy
+  const perf = (): number => state.mode === "controlled" ? ticks : realPerf() + skew
+  /** Moves a running clock forward by `by`: its `performance.now()`, and an offset clock's wall time. */
+  const skip = (by: number) => {
+    skew += by
+    floor = perf()
+    if (state.mode === "offset") state = { mode: "offset", by: state.by + by }
+  }
 
   const callable = (callback: unknown): (...args: Array<unknown>) => void =>
     typeof callback === "function"
       ? callback as (...args: Array<unknown>) => void
       // oxlint-disable-next-line no-eval -- a string is a script, as the platform's own timers run it
       : () => (0, eval)(String(callback))
+  /**
+   * A real animation frame's time on the timeline `performance.now()` reads: not before the running clock last
+   * moved, nor after now, which Firefox's coarser `performance.now()` can otherwise read as earlier than the frame.
+   */
+  const frameTime = (at: number): number => Math.min(perf(), Math.max(floor, at + skew))
   /** Runs a timer, reporting what it throws to the page, and returns that. */
-  const run = (timer: Timer): { readonly error: unknown } | undefined => {
+  const run = (timer: Timer, frameAt?: number): { readonly error: unknown } | undefined => {
     try {
-      timer.callback.apply(global, timer.frame ? [perf()] : timer.args)
+      timer.callback.apply(global, timer.frame ? [frameAt ?? perf()] : timer.args)
       return undefined
     } catch (error) {
       report(error)
@@ -210,19 +244,6 @@ const shim = (key: string, initial: State, version: number): string => {
       duringTick = false
     }
   }
-  const schedule = (callback: unknown, delay: unknown, args: Array<unknown>, every: boolean, frame: boolean) => {
-    const id = nextId++
-    const wait = Math.max(duringTick ? 1 : 0, Math.floor(Number(delay) || 0))
-    timers.set(id, {
-      id,
-      at: frame ? (Math.floor(ticks / 16) + 1) * 16 : ticks + wait,
-      callback: callable(callback),
-      args,
-      every: every ? Math.max(1, wait) : undefined,
-      frame
-    })
-    return id
-  }
   const due = (to: number) => {
     let next: Timer | undefined
     for (const timer of timers.values()) {
@@ -234,64 +255,140 @@ const shim = (key: string, initial: State, version: number): string => {
     }
     return next
   }
-  /** Advances controlled time to `to`: each due timer runs in order, an interval as often as it falls due. */
-  const advance = async (to: number) => {
-    for (let timer = due(to); timer !== undefined; timer = due(to)) {
-      ticks = Math.max(ticks, timer.at)
+  /** The longest delay a real timer takes: a later timer is driven again when it fires. */
+  const longest = 2_147_483_647
+  /** The time the real timer that drives a running clock is set for. */
+  let armedAt = Infinity
+  const armAt = (at: number) => {
+    if (driver !== undefined) realClearTimeout(driver)
+    armedAt = at
+    driver = realSetTimeout(drive, Math.min(longest, Math.max(0, at - perf())))
+  }
+  /** Sets the real timer that drives a running clock for its earliest timer, replacing the one before. */
+  const arm = () => {
+    if (driver !== undefined) realClearTimeout(driver)
+    driver = undefined
+    armedAt = Infinity
+    if (state.mode === "controlled" || busy || timers.size === 0) return
+    let earliest = Infinity
+    for (const timer of timers.values()) earliest = Math.min(earliest, timer.at)
+    armAt(earliest)
+  }
+  /** Runs a running clock's earliest due timer, as its own task, as a real timer would. */
+  const drive = () => {
+    driver = undefined
+    armedAt = Infinity
+    if (state.mode === "controlled" || busy) return
+    const timer = due(perf())
+    if (timer !== undefined) {
+      if (timer.every === undefined) timers.delete(timer.id)
+      else timer.at = Math.max(timer.at + timer.every, perf())
+      run(timer)
+    }
+    arm()
+  }
+  /** Runs the animation frames a running clock queued before this real one, with its time. */
+  const runFrames = (at: number) => {
+    frameDriver = undefined
+    const time = frameTime(at)
+    for (const id of [...frameQueue.keys()]) {
+      const timer = frameQueue.get(id)
+      // One an earlier frame canceled doesn't run
+      if (timer === undefined) continue
+      frameQueue.delete(id)
+      run(timer, time)
+    }
+  }
+  const queueFrame = (timer: Timer) => {
+    frameQueue.set(timer.id, timer)
+    if (frameDriver === undefined) frameDriver = realFrame(runFrames)
+  }
+  const schedule = (callback: unknown, delay: unknown, args: Array<unknown>, every: boolean, frame: boolean) => {
+    const id = nextId++
+    const wait = Math.max(duringTick ? 1 : 0, Math.floor(Number(delay) || 0))
+    const timer: Timer = {
+      id,
+      at: frame ? (Math.floor(ticks / 16) + 1) * 16 : perf() + wait,
+      callback: callable(callback),
+      args,
+      every: every ? Math.max(1, wait) : undefined,
+      frame
+    }
+    if (frame && state.mode !== "controlled") queueFrame(timer)
+    else {
+      timers.set(id, timer)
+      if (state.mode !== "controlled" && !busy && timer.at < armedAt) armAt(timer.at)
+    }
+    return id
+  }
+  /**
+   * Advances the timeline by `by`: each timer due by where the timeline was plus `by` runs in order, an interval as
+   * often as it falls due by then. On a running clock, the real time its timers take passes on the timeline too, and
+   * a timer that falls due only through that time is left to the real timer that drives the clock.
+   */
+  const advance = async (by: number) => {
+    const end = perf() + by
+    let moved = 0
+    for (let timer = due(end); timer !== undefined; timer = due(end)) {
+      const gap = Math.max(0, timer.at - perf())
+      moved += gap
+      if (state.mode === "controlled") ticks += gap
+      else skip(gap)
       if (timer.every === undefined) timers.delete(timer.id)
       else timer.at += timer.every
       await step(timer)
     }
-    ticks = Math.max(ticks, to)
+    if (state.mode === "controlled") ticks = Math.max(ticks, end)
+    else skip(Math.max(0, by - moved))
   }
-  /** Jumps controlled time to `to`: each due timer runs once, as on waking from sleep. */
-  const jump = async (to: number) => {
+  /** Jumps the timeline forward by `by`: each due timer runs once, as on waking from sleep. */
+  const jump = async (by: number) => {
+    if (state.mode === "controlled") ticks += by
+    else skip(by)
+    const to = perf()
     const list = [...timers.values()].filter((timer) => timer.at <= to).sort((a, b) => a.at - b.at || a.id - b.id)
-    ticks = Math.max(ticks, to)
     for (const timer of list) {
       // One an earlier timer cleared doesn't run
       if (timers.get(timer.id) !== timer) continue
       if (timer.every === undefined) timers.delete(timer.id)
-      else timer.at = ticks + timer.every
+      else timer.at = perf() + timer.every
       await step(timer)
     }
   }
   const clear = (id: unknown) => {
     const key = Number(id)
-    if (timers.delete(key)) return
-    const real = moved.get(key)
-    if (real === undefined) return realClearTimeout(id)
-    moved.delete(key)
-    if (real.frame) realCancelFrame(real.real)
-    else realClearTimeout(real.real)
+    if (timers.delete(key) || frameQueue.delete(key)) return
+    realClearTimeout(id)
+  }
+  /** Real time again, `performance.now()` carrying on from `ticks`: the waiting frames go to real ones. */
+  const toRunning = () => {
+    skew = ticks - realPerf()
+    floor = ticks
+    for (const timer of [...timers.values()]) {
+      if (!timer.frame) continue
+      timers.delete(timer.id)
+      queueFrame(timer)
+    }
   }
   /**
-   * A real animation frame's time on the timeline `performance.now()` reads: not before the clock resumed, nor
-   * after now, which Firefox's coarser `performance.now()` can otherwise read as earlier than the frame.
+   * Controlled time from `at`: the timers keep the delay each has left, and the running clock's frames wait for
+   * the next frame of controlled time.
    */
-  const frameTime = (at: number): number =>
-    perfBy === undefined ? at : Math.min(perf(), Math.max(resumedAt, at + perfBy))
-  /** Real time again: the controlled timers waiting move to real ones. */
-  const release = () => {
-    for (const timer of timers.values()) {
-      const wait = Math.max(0, timer.at - ticks)
-      const real = timer.frame
-        ? realFrame((at: number) => {
-          moved.delete(timer.id)
-          timer.callback.call(global, frameTime(at))
-        })
-        : realSetTimeout(() => {
-          if (timer.every === undefined) {
-            moved.delete(timer.id)
-            run(timer)
-          } else {
-            run(timer)
-            moved.set(timer.id, { real: realSetInterval(() => run(timer), timer.every), frame: false })
-          }
-        }, wait)
-      moved.set(timer.id, { real, frame: timer.frame })
+  const toControlled = (at: number) => {
+    const shift = at - perf()
+    if (driver !== undefined) realClearTimeout(driver)
+    driver = undefined
+    armedAt = Infinity
+    if (frameDriver !== undefined) realCancelFrame(frameDriver)
+    frameDriver = undefined
+    ticks = at
+    skew = 0
+    for (const timer of timers.values()) timer.at = Math.max(at, Math.ceil(timer.at + shift))
+    for (const timer of frameQueue.values()) {
+      timer.at = (Math.floor(at / 16) + 1) * 16
+      timers.set(timer.id, timer)
     }
-    timers.clear()
+    frameQueue.clear()
   }
 
   function FakeDate(this: unknown, ...args: Array<unknown>) {
@@ -308,43 +405,78 @@ const shim = (key: string, initial: State, version: number): string => {
   global.Date = FakeDate
   performance.now = () => perf()
   global.setTimeout = (callback: unknown, delay?: unknown, ...args: Array<unknown>) =>
-    state.mode === "controlled"
-      ? schedule(callback, delay, args, false, false)
-      : realSetTimeout(callback, delay, ...args)
+    schedule(callback, delay, args, false, false)
   global.setInterval = (callback: unknown, delay?: unknown, ...args: Array<unknown>) =>
-    state.mode === "controlled"
-      ? schedule(callback, delay, args, true, false)
-      : realSetInterval(callback, delay, ...args)
+    schedule(callback, delay, args, true, false)
   global.clearTimeout = clear
   global.clearInterval = (id: unknown) => {
-    if (timers.has(Number(id)) || moved.has(Number(id))) clear(id)
+    if (timers.has(Number(id))) clear(id)
     else realClearInterval(id)
   }
   if (frames) {
-    global.requestAnimationFrame = (callback: unknown) =>
-      state.mode === "controlled"
-        ? schedule(callback, 0, [], false, true)
-        : perfBy !== undefined && typeof callback === "function"
-        ? realFrame((at: number) => callback.call(global, frameTime(at)))
-        : realFrame(callback)
+    global.requestAnimationFrame = (callback: unknown) => schedule(callback, 0, [], false, true)
     global.cancelAnimationFrame = (id: unknown) => {
-      if (timers.has(Number(id)) || moved.has(Number(id))) clear(id)
+      if (timers.has(Number(id)) || frameQueue.has(Number(id))) clear(id)
       else realCancelFrame(id)
     }
   }
+  /** A method's descriptor, as the platform's own are: writable, configurable, and not enumerable. */
+  const method = (value: (...args: Array<any>) => unknown) => ({ value, writable: true, configurable: true })
+  // `Temporal.Now` reads the clock's wall time, in the page's own time zone unless given one; the rest of
+  // `Temporal` stays the browser's
+  const RealTemporal = global.Temporal
+  if (typeof RealTemporal === "object" && RealTemporal !== null && typeof RealTemporal.Now === "object") {
+    const RealNow = RealTemporal.Now
+    const at = () => RealTemporal.Instant.fromEpochMilliseconds(Math.trunc(wall()))
+    const zoned = (zone: unknown) => at().toZonedDateTimeISO(zone === undefined ? RealNow.timeZoneId() : zone)
+    const Now = Object.create(Object.getPrototypeOf(RealNow), Object.getOwnPropertyDescriptors(RealNow))
+    Object.defineProperties(Now, {
+      instant: method(function instant() {
+        return at()
+      }),
+      zonedDateTimeISO: method(function zonedDateTimeISO(zone?: unknown) {
+        return zoned(zone)
+      }),
+      plainDateTimeISO: method(function plainDateTimeISO(zone?: unknown) {
+        return zoned(zone).toPlainDateTime()
+      }),
+      plainDateISO: method(function plainDateISO(zone?: unknown) {
+        return zoned(zone).toPlainDate()
+      }),
+      plainTimeISO: method(function plainTimeISO(zone?: unknown) {
+        return zoned(zone).toPlainTime()
+      })
+    })
+    const FakeTemporal = Object.create(
+      Object.getPrototypeOf(RealTemporal),
+      Object.getOwnPropertyDescriptors(RealTemporal)
+    )
+    Object.defineProperty(FakeTemporal, "Now", { value: Now, writable: true, configurable: true })
+    global.Temporal = FakeTemporal
+  }
+  // `AbortSignal.timeout` sets its timer on the clock's timeline, and aborts with the browser's own `TimeoutError`
+  const RealAbortSignal = global.AbortSignal
+  if (typeof RealAbortSignal === "function" && typeof RealAbortSignal.timeout === "function") {
+    Object.defineProperty(
+      RealAbortSignal,
+      "timeout",
+      method(function timeout(ms: unknown) {
+        // As Web IDL converts an `[EnforceRange] unsigned long long`: a BigInt throws, as does what isn't finite,
+        // and the range is checked after truncation, so -0.5 is 0
+        const delay = Math.trunc(+(ms as number))
+        if (!Number.isFinite(delay) || delay < 0 || delay > Number.MAX_SAFE_INTEGER) {
+          throw new TypeError("AbortSignal.timeout: the delay is outside the range of an unsigned long long")
+        }
+        const controller = new global.AbortController()
+        // Aborting reports what an abort listener throws to the page itself, so the timer never throws
+        schedule(() => controller.abort(new global.DOMException(timedOut, "TimeoutError")), delay, [], false, false)
+        return controller.signal
+      })
+    )
+  }
+  // A running clock's timers wait on the real timer that drives them
+  if (initial.mode !== "controlled") arm()
 
-  /** Moves controlled real time to an offset one, `performance.now()` carrying on from where it is. */
-  const toReal = () => {
-    perfBy = ticks - realPerf()
-    resumedAt = ticks
-    release()
-  }
-  /** Starts a controlled timeline in this document, from 0 at the timeline's wall time `wall`. */
-  const toControlled = (wall: number) => {
-    ticks = 0
-    perfBy = undefined
-    origin = wall
-  }
   /**
    * What the host can read of a thrown value, whatever it is: a property read, a conversion and even `instanceof`
    * can run the page's getters or a proxy's traps, so each runs guarded, and what throws or isn't a string is left
@@ -385,7 +517,13 @@ const shim = (key: string, initial: State, version: number): string => {
     const next = chain.then(async () => {
       thrown = undefined
       until = stop
-      await control()
+      busy = true
+      try {
+        await control()
+      } finally {
+        busy = false
+        arm()
+      }
       // `thrown` is set inside `control`, which narrowing can't see
       const result = thrown as { readonly error: unknown } | undefined
       thrown = undefined
@@ -394,6 +532,22 @@ const shim = (key: string, initial: State, version: number): string => {
     })
     chain = next.catch(() => undefined)
     return next
+  }
+  /**
+   * Moves the clock forward to the wall time `to`, each due timer firing once; back, it moves only the wall time. An
+   * offset clock moves to the offset `by` the host declared, its wall time and `performance.now()` by the same jump,
+   * so the time its timers take passes on both.
+   */
+  const jumpTo = async (to: number, by: number | null) => {
+    if (state.mode === "offset" && by !== null) {
+      if (by > state.by) await jump(by - state.by)
+      else state = { mode: "offset", by }
+      return
+    }
+    const delta = to - wall()
+    if (delta > 0 && state.mode !== "fixed") await jump(delta)
+    if (state.mode === "controlled") state = { mode: "controlled", wall: to - ticks }
+    else if (state.mode === "fixed") state = { mode: "fixed", wall: to }
   }
 
   const controls = {
@@ -405,31 +559,42 @@ const shim = (key: string, initial: State, version: number): string => {
       queue(() => {
         if (at <= current) return
         current = at
-        if (state.mode === "controlled" && next.mode !== "controlled") toReal()
-        if (state.mode !== "controlled" && next.mode === "controlled") toControlled(next.wall)
+        if (state.mode === "controlled" && next.mode !== "controlled") toRunning()
+        if (state.mode !== "controlled" && next.mode === "controlled") {
+          // A clock that becomes controlled counts its time from 0 here
+          toControlled(0)
+          origin = next.wall
+        }
         // A controlled document keeps the time that passed in it: the timeline's wall time is now `next.wall`
         state = next.mode === "controlled" ? { mode: "controlled", wall: next.wall - ticks } : next
       }),
     adjust: (by: number, at: number, budget: number) =>
       queue(async () => {
         current = Math.max(current, at)
-        await advance(ticks + by)
+        await advance(by)
       }, budget),
-    setTime: (to: number, at: number, budget: number) =>
+    setTime: (to: number, by: number | null, at: number, budget: number) =>
       queue(async () => {
         current = Math.max(current, at)
-        if (state.mode === "fixed") state = { mode: "fixed", wall: to }
-        else if (state.mode === "controlled") {
-          const delta = to - wall()
-          if (delta > 0) await jump(ticks + delta)
-          state = { mode: "controlled", wall: to - ticks }
+        await jumpTo(to, by)
+      }, budget),
+    pauseAt: (to: number, at: number, budget: number) =>
+      queue(async () => {
+        current = Math.max(current, at)
+        if (state.mode !== "controlled") {
+          // `performance.now()` and the timers carry on from where they are, in whole milliseconds
+          const now = wall()
+          toControlled(Math.ceil(perf()))
+          origin = now - ticks
+          state = { mode: "controlled", wall: now - ticks }
         }
+        await jumpTo(to, null)
       }, budget),
     resume: (at: number) =>
       queue(() => {
         current = Math.max(current, at)
         const by = wall() - realNow()
-        if (state.mode === "controlled") toReal()
+        if (state.mode === "controlled") toRunning()
         state = { mode: "offset", by }
       })
   }
@@ -438,8 +603,8 @@ const shim = (key: string, initial: State, version: number): string => {
 }
 
 /** The script that installs the shim with a state: for a document's start, and for evaluation in one now. */
-const installer = (key: string, state: State, version: number) =>
-  `(${shim.toString()})(${JSON.stringify(key)}, ${JSON.stringify(state)}, ${version})`
+const installer = (key: string, state: State, version: number, timedOut: string) =>
+  `(${shim.toString()})(${JSON.stringify(key)}, ${JSON.stringify(state)}, ${version}, ${JSON.stringify(timedOut)})`
 
 /**
  * Runs an operation in a document that has the shim: a function declaration for `evaluate`, whose promise
@@ -447,15 +612,15 @@ const installer = (key: string, state: State, version: number) =>
  */
 const operationSource = (
   key: string,
-  name: "adjust" | "setTime" | "resume",
-  argument: number | undefined,
+  name: "adjust" | "setTime" | "pauseAt" | "resume",
+  args: ReadonlyArray<number | null>,
   version: number
 ) =>
 (budget: number) =>
   `function() {
   const clock = globalThis[Symbol.for(${JSON.stringify(key)})];
   if (clock === undefined) return "missing";
-  return clock.${name}(${argument === undefined ? "" : `${argument}, `}${version}, ${budget});
+  return clock.${name}(${[...args, version, budget].map(String).join(", ")});
 }`
 
 /** A timer's error in one document, from the JSON the shim resolved to. */
@@ -546,6 +711,7 @@ export const make = (owner: Owner, key: object): PageClock.PageClock => {
    */
   let latest = 0
   const adapter = owner.runtime.model.adapter
+  const timedOut = timeoutMessage(adapter.info)
   // One operation at a time reads the timeline and replaces its init script, so each closes the one it replaced
   const permit = Semaphore.makeUnsafe(1)
   /**
@@ -628,7 +794,7 @@ export const make = (owner: Owner, key: object): PageClock.PageClock => {
     const script = yield* Scope.fork(installed.scope)
     yield* adapter.declare(owner.scope, {
       _tag: "InitScript",
-      source: installer(token, installed.state, installed.version),
+      source: installer(token, installed.state, installed.version, timedOut),
       world: { _tag: "Main" },
       phase: "environment",
       workers: installed.workers,
@@ -644,7 +810,7 @@ export const make = (owner: Owner, key: object): PageClock.PageClock => {
   const backendFailure = (method: string, hint: string) => new Reason.BackendFailure({ kind: "Rejected", method, hint })
 
   /** The installed timeline, or why an operation can't run on it. */
-  const require = (operation: string, modes: ReadonlyArray<State["mode"]>) =>
+  const require = (operation: string) =>
     Effect.suspend(() => {
       if (Option.isNone(timeline.installed)) {
         return Effect.fail(clockError(
@@ -653,15 +819,6 @@ export const make = (owner: Owner, key: object): PageClock.PageClock => {
         ))
       }
       const installed = timeline.installed.value
-      if (!modes.includes(installed.state.mode)) {
-        return Effect.fail(clockError(
-          operation,
-          new PageClock.WrongMode({
-            mode: installed.state.mode,
-            hint: `${operation} needs a clock that is ${modes.join(" or ")}`
-          })
-        ))
-      }
       return Effect.succeed(installed)
     })
 
@@ -672,12 +829,15 @@ export const make = (owner: Owner, key: object): PageClock.PageClock => {
    */
   const apply = (
     operation: string,
-    modes: ReadonlyArray<State["mode"]>,
-    step: (installed: Installed) => { readonly next: State; readonly run: (budget: number) => string }
+    step: (
+      installed: Installed
+    ) => { readonly next: State; readonly run: (budget: number) => string } | PageClock.PageClockErrorReason
   ) =>
     exclusive(Effect.gen(function*() {
-      const installed = yield* require(operation, modes)
-      const { next, run } = step(installed)
+      const installed = yield* require(operation)
+      const stepped = step(installed)
+      if (!("next" in stepped)) return yield* Effect.fail(clockError(operation, stepped))
+      const { next, run } = stepped
       yield* Effect.annotateCurrentSpan("browser.clock.mode", next.mode)
       installed.version++
       latest = installed.version
@@ -757,7 +917,11 @@ export const make = (owner: Owner, key: object): PageClock.PageClock => {
           Effect.onError(() => Scope.close(scope, Exit.void))
         )
         // The documents loaded already get it now; what their scripts captured before keeps real time
-        yield* broadcast(`function() { return ${installer(token, state, installed.version)} }`, workers, false).pipe(
+        yield* broadcast(
+          `function() { return ${installer(token, state, installed.version, timedOut)} }`,
+          workers,
+          false
+        ).pipe(
           Effect.mapError((hint) => Deadline.isTimeout(hint) ? hint : fail(backendFailure("evaluate", hint))),
           Effect.onError(() => Scope.close(scope, Exit.void))
         )
@@ -783,9 +947,14 @@ export const make = (owner: Owner, key: object): PageClock.PageClock => {
       }
       // Up to a whole millisecond, as timers and `Date.now()` count
       const ms = Math.ceil(by.value)
-      yield* apply(operation, ["controlled"], (installed) => ({
-        next: { mode: "controlled", wall: (installed.state as Extract<State, { mode: "controlled" }>).wall + ms },
-        run: operationSource(token, "adjust", ms, installed.version + 1)
+      yield* apply(operation, (installed) => ({
+        // A fixed clock's timers move, and its wall time stays put
+        next: installed.state.mode === "offset"
+          ? { mode: "offset", by: installed.state.by + ms }
+          : installed.state.mode === "fixed"
+          ? installed.state
+          : { mode: "controlled", wall: installed.state.wall + ms },
+        run: operationSource(token, "adjust", [ms], installed.version + 1)
       }))
     }),
     setTime: Effect.fnUntraced(function*(at: DateTime.DateTime.Input) {
@@ -797,17 +966,47 @@ export const make = (owner: Owner, key: object): PageClock.PageClock => {
           new Reason.InvalidInput({ input: "at", expected: "a time", hint: `${String(at)} isn't one` })
         ))
       }
-      yield* apply(operation, ["fixed", "controlled"], (installed) => ({
-        next: { mode: installed.state.mode as "fixed" | "controlled", wall: wall.value },
-        run: operationSource(token, "setTime", wall.value, installed.version + 1)
-      }))
+      yield* apply(operation, (installed) => {
+        // An offset clock's documents take the offset declared for later ones
+        const by = installed.state.mode === "offset" ? wall.value - Date.now() : null
+        return {
+          next: by !== null
+            ? { mode: "offset", by }
+            : { mode: installed.state.mode as "fixed" | "controlled", wall: wall.value },
+          run: operationSource(token, "setTime", [wall.value, by], installed.version + 1)
+        }
+      })
     }),
-    resume: apply(`${owner.name}.resume`, ["fixed", "offset", "controlled"], (installed) => {
+    pauseAt: Effect.fnUntraced(function*(at: DateTime.DateTime.Input) {
+      const operation = `${owner.name}.pauseAt`
+      const wall = Option.map(DateTime.make(at), DateTime.toEpochMillis)
+      if (Option.isNone(wall)) {
+        return yield* Effect.fail(clockError(
+          operation,
+          new Reason.InvalidInput({ input: "at", expected: "a time", hint: `${String(at)} isn't one` })
+        ))
+      }
+      yield* apply(operation, (installed) => {
+        const now = installed.state.mode === "offset" ? Date.now() + installed.state.by : installed.state.wall
+        if (wall.value < now) {
+          return new Reason.InvalidInput({
+            input: "at",
+            expected: "a time no earlier than the clock's",
+            hint: `${new Date(wall.value).toISOString()} is before the clock's time, ${new Date(now).toISOString()}`
+          })
+        }
+        return {
+          next: { mode: "controlled", wall: wall.value },
+          run: operationSource(token, "pauseAt", [wall.value], installed.version + 1)
+        }
+      })
+    }),
+    resume: apply(`${owner.name}.resume`, (installed) => {
       const now = Date.now()
       const wall = installed.state.mode === "offset" ? now + installed.state.by : installed.state.wall
       return {
         next: { mode: "offset", by: wall - now },
-        run: operationSource(token, "resume", undefined, installed.version + 1)
+        run: operationSource(token, "resume", [], installed.version + 1)
       }
     })
   }

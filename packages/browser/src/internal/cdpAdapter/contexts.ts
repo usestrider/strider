@@ -8,6 +8,7 @@ import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Option from "effect/Option"
 import * as BrowserCdp from "../../cdp/Browser.ts"
+import * as HeapProfiler from "../../cdp/HeapProfiler.ts"
 import * as Page from "../../cdp/Page.ts"
 import * as Target from "../../cdp/Target.ts"
 import type * as Download from "../../Download.ts"
@@ -17,6 +18,7 @@ import type * as UserContext from "../../UserContext.ts"
 import type * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import * as BrowserClock from "../browserClock.ts"
+import * as ChromiumLauncher from "../chromiumLauncher.ts"
 import * as Operation from "../operation.ts"
 import * as ProtocolClient from "../protocolClient.ts"
 import * as Proxy from "../proxy.ts"
@@ -35,7 +37,8 @@ import {
   keepEndedFramesIfDeclared,
   pageNow,
   pageOf,
-  type State
+  type State,
+  type TargetEntry
 } from "./state.ts"
 import { endNavigation } from "./tree.ts"
 
@@ -115,11 +118,8 @@ export const createUserContext = Effect.fnUntraced(function*(state: State, optio
       )
     )
   }
-  if (Option.isSome(options.proxy) && options.proxy.value.scheme === "socks4") {
-    return yield* Effect.fail(
-      Kit.unsupported("userContexts.proxy.socks4", "Chromium's SOCKS4 resolves names locally; use socks5://")
-    )
-  }
+  const refused = Option.isSome(options.proxy) ? ChromiumLauncher.refuseProxy(options.proxy.value) : undefined
+  if (refused !== undefined) return yield* Effect.fail(Kit.unsupported(refused.capability, refused.hint))
   const { browserContextId } = yield* Kit.protocol(
     Target.createBrowserContext({
       disposeOnDetach: !options.reclaimable,
@@ -128,6 +128,9 @@ export const createUserContext = Effect.fnUntraced(function*(state: State, optio
         : certificateProxy !== undefined
         // HTTPS and WebSocket over TLS only, loopback included, so local sites get the certificate too
         ? { proxyServer: `https=127.0.0.1:${certificateProxy}`, proxyBypassList: "<-loopback>" }
+        // A context without a proxy would take the one a launch gave the browser
+        : state.launchProxy
+        ? { proxyServer: "direct://" }
         : {})
     }).pipe(Protocol.on(state.root()))
   )
@@ -292,17 +295,17 @@ export const createPage = Effect.fnUntraced(function*(state: State, id: UserCont
 })
 
 export const closePage = Effect.fnUntraced(
-  function*(state: State, id: L1Target.NavigableId, options: { readonly runBeforeUnload: boolean }) {
+  function*(state: State, id: L1Target.NavigableId, options: Adapter.ClosePage) {
     // A close that runs `beforeunload` can open a prompt, an event the page's initial sync would hold while Chromium
     // withholds the frame tree, so it waits for the sync. A forced close causes nothing the model needs, and must
     // not wait on a sync a paused request or an open prompt holds up.
     const page = yield* (options.runBeforeUnload ? pageOf : pageNow)(state, id)
     if (options.runBeforeUnload) {
-      page.closeRequested = true
+      page.closeRequested = new L1Target.PageClosed({ by: "command", reason: options.reason })
       yield* Kit.protocol(whileSwapping(Page.close().pipe(Protocol.on(page.target.session)))).pipe(
         Effect.onError(() =>
           Effect.sync(() => {
-            page.closeRequested = false
+            page.closeRequested = undefined
           })
         )
       )
@@ -312,7 +315,7 @@ export const closePage = Effect.fnUntraced(
     // it accepts says the swap is over; this one is the browser's, so it is answered with a dialog open or the
     // page's script stuck
     yield* Kit.protocol(whileSwapping(Page.getNavigationHistory().pipe(Protocol.on(page.target.session))))
-    page.closing = new L1Target.PageClosed({ by: "command" })
+    page.closing = new L1Target.PageClosed({ by: "command", reason: options.reason })
     yield* Kit.protocol(
       Target.closeTarget({ targetId: page.targetId as Target.TargetID }).pipe(Protocol.on(state.root()))
     )
@@ -323,6 +326,28 @@ export const activatePage = (state: State, id: L1Target.NavigableId) =>
   pageOf(state, id).pipe(
     Effect.flatMap((page) => Kit.protocol(Page.bringToFront().pipe(Protocol.on(page.target.session))))
   )
+
+/**
+ * Collects garbage on the page's session and on each of its out-of-process frames' sessions, since a frame out of
+ * process has a heap of its own. A frame that ends while it collects has no heap left to collect.
+ */
+export const collectGarbage = (state: State, id: L1Target.NavigableId) =>
+  Effect.flatMap(pageOf(state, id), (page) => {
+    const frames = Array.from(state.targets.values()).filter((target) =>
+      target.page === page && target.kind === "iframe" && !target.ended
+    )
+    const collect = (target: TargetEntry) =>
+      Kit.protocol(HeapProfiler.collectGarbage().pipe(Protocol.on(target.session)))
+    return Effect.all(
+      [
+        collect(page.target),
+        ...frames.map((frame) =>
+          collect(frame).pipe(Effect.catch((error) => frame.ended ? Effect.void : Effect.fail(error)))
+        )
+      ],
+      { concurrency: "unbounded", discard: true }
+    )
+  })
 
 // ── Downloads ─────────────────────────────────────────────────────────────────────────────────────────────
 
