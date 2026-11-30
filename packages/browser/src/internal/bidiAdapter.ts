@@ -156,6 +156,7 @@ export const capabilities = (info: Browser.Info, ownership: Adapter.ConnectOptio
       entry("navigation.traverse", "supported"),
       entry("frames.contentFrame", "supported"),
       entry("screenshot.format", "supported"),
+      entry("storageState.opfs", "supported"),
       entry("storageState.closedFileHistory", "unsupported", [
         "file storage and file-top child partitions survive page closure; replacement refuses for the context lifetime"
       ]),

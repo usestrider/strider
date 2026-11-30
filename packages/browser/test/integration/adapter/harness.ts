@@ -357,6 +357,10 @@ self.addEventListener("fetch", (event) => {
 // a proxy's tunnel is cut, ends the socket too: http.Server's sockets are half-open, so it would stay open otherwise.
 const upgrade = (request: http.IncomingMessage, socket: net.Socket) => {
   socket.on("end", () => socket.end())
+  if (request.url?.startsWith("/ws-refused")) {
+    socket.end("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+    return
+  }
   const key = request.headers["sec-websocket-key"]
   const accept = createHash("sha1").update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest("base64")
   socket.write(
