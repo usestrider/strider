@@ -73,6 +73,7 @@ export const capabilities = (info: Browser.Info, ownership: Adapter.ConnectOptio
       entry("network.sizes.responseBody", "partial"),
       entry("network.sizes.encoded", "supported"),
       entry("network.sizes.decoded", "unsupported"),
+      entry("network.bodyChunks", "unsupported", ["a streamed body is read whole once it has loaded"]),
       entry("network.timing.redirect", "supported"),
       entry("network.timing", "partial", [
         "context-creation opt-in; bounded original-instance observations with live owners",
@@ -107,6 +108,7 @@ export const capabilities = (info: Browser.Info, ownership: Adapter.ConnectOptio
       ]),
       entry("pauseOnStart.workers", "unsupported", ["preload scripts don't run in workers"]),
       entry("initScripts.workers", "unsupported", ["WebDriver BiDi's preload scripts run in documents only"]),
+      entry("network.serviceWorkers", "unsupported", ["service and shared workers aren't attached"]),
       entry("pauseOnStart.popups", "supported", [
         "nothing is paused: WebDriver BiDi applies the context's scripts and settings to each new popup itself"
       ]),
@@ -154,6 +156,7 @@ export const capabilities = (info: Browser.Info, ownership: Adapter.ConnectOptio
       entry("navigation.traverse", "supported"),
       entry("frames.contentFrame", "supported"),
       entry("screenshot.format", "supported"),
+      entry("storageState.opfs", "supported"),
       entry("storageState.closedFileHistory", "unsupported", [
         "file storage and file-top child partitions survive page closure; replacement refuses for the context lifetime"
       ]),
@@ -198,6 +201,7 @@ export const capabilities = (info: Browser.Info, ownership: Adapter.ConnectOptio
         "WebDriver BiDi has no command for it, so Strider inserts the text with the page's editing command, which sends no key events, and dispatches the beforeinput before it itself, untrusted (isTrusted is false), since WebDriver BiDi sends none"
       ]),
       entry("input.pointerModifiers", "supported", ["modifiers are held as keys; a mouse event's flags are ignored"]),
+      entry("input.sideButtons", "supported"),
       entry("input.fractionalPointer", "partial", [
         "Strider sends the exact point, but Firefox delivers pointer events at whole pixels, up to half a pixel away"
       ]),
@@ -257,16 +261,24 @@ export const capabilities = (info: Browser.Info, ownership: Adapter.ConnectOptio
         "Firefox doesn't implement emulation.setScriptingEnabled"
       ]),
       entry("emulation.extraHTTPHeaders", "supported"),
+      entry("emulation.serviceWorkers", "partial", [
+        "only in a new context's options: Firefox can't send requests past a worker already registered"
+      ]),
+      entry("emulation.serviceWorkers.existing", "unsupported", [
+        "Firefox can't send requests past a worker already registered"
+      ]),
       entry("emulation.touch", "unsupported", ["Firefox doesn't implement emulation.setTouchOverride"]),
       entry("emulation.focus", "unsupported", ["WebDriver BiDi has no focus emulation"]),
       entry("bypassCSP", "unsupported", ["Firefox doesn't implement browsingContext.setBypassCSP"]),
       entry("screenshot.cssScale", "unsupported", ["WebDriver BiDi captures device pixels only"]),
+      entry("screenshot.clipScale", "unsupported", ["WebDriver BiDi captures a clip at its size"]),
       entry("screenshot.omitBackground", "unsupported", ["WebDriver BiDi has no background override"]),
       entry("pdf.headerFooter", "unsupported", ["WebDriver BiDi prints no header or footer"]),
       entry("pdf.preferCssPageSize", "unsupported", ["WebDriver BiDi prints at the size it is given"]),
       entry("pdf.tagged", "unsupported", ["WebDriver BiDi prints no tagged PDF"]),
       entry("pdf.outline", "unsupported", ["WebDriver BiDi prints no document outline"]),
       entry("cookies.partitioned", "unsupported", ["Firefox doesn't say which partition a cookie is in"]),
+      entry("cookies.nameless", "unsupported", ["Firefox's storage.setCookie refuses a cookie with an empty name"]),
       entry("snapshot.clickListeners", "unsupported", ["WebDriver BiDi can't list event listeners"]),
       entry("capability.virtualAuthenticator", "unsupported", [
         "Firefox implements authenticators through classic WebDriver, not this BiDi transport"

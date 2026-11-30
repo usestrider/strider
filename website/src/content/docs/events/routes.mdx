@@ -65,6 +65,12 @@ const asTestAccount = Effect.fn("asTestAccount")(function*(page: Page.Page) {
 - The page's routes are asked before its context's, the newest first; `fallthrough` passes to the next.
 - A route's handle counts the requests it was asked about in [`hits`](/docs/pages/attaching#access-levels), a
   watchable number.
+- A request header a `continueWith` sets or removes carries to the request's redirects, so the redirect's target
+  gets it too; headers it leaves alone follow the browser's redirect rules. On Chromium and Firefox, while a page
+  has such a request in flight, every request of the page pauses for a round trip, matched or not. On Firefox a
+  redirect with a `Location` that a `redirect: "manual"` fetch doesn't follow keeps that up until the page closes
+  or Strider lets the request go. WebKit pauses only a redirect's first hop, so there the change reaches only that
+  hop.
 - A handler that fails, is interrupted, or times out lets the request continue. So does a decision the browser
   can't apply, which fails with `Unsupported`: a `continueWith` to a new URL on Firefox, which would abort the
   request, or an `abort` reason other than `"failed"` anywhere but Chromium. The failure is logged and reported as
@@ -280,7 +286,9 @@ challenges only from credentials set in advance.
 
 `Route.fromHar` makes a handler that answers requests from a HAR file, recorded by
 [`Har.record`](/docs/tools/recordings) or another tool, so the page gets the same answers every run, with no server
-running. Each request is answered from the entry matching its method, URL, and body. Reading the file needs Effect's `FileSystem`, so build the backend's layer
+running. Each request is answered from the entry matching its method, URL, and body; where several do, the one that
+shares the most request headers with it, and of those the latest. The bodies a plain HAR names by `_file` are read
+from beside it, relative to its directory. Reading the file needs Effect's `FileSystem`, so build the backend's layer
 with `Layer.provideMerge(NodeServices.layer)` instead of `Layer.provide`, and the program gets it too:
 
 ```ts

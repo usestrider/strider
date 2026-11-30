@@ -39,7 +39,12 @@ const describePlain = (steps: ReadonlyArray<Engine.Step>): string =>
       case "Role": {
         const options = [
           ...(step.name === null ? [] : [`name: ${quote(step.name)}`]),
-          ...(step.name !== null && step.name._tag === "String" && step.name.exact ? ["exact: true"] : []),
+          ...(step.description === null ? [] : [`description: ${quote(step.description)}`]),
+          ...([step.name, step.description].some((matcher) =>
+              matcher !== null && matcher._tag === "String" && matcher.exact
+            )
+            ? ["exact: true"]
+            : []),
           ...(step.includeHidden ? ["includeHidden: true"] : []),
           ...(["level", "checked", "pressed", "expanded", "selected", "disabled"] as const).flatMap((key) =>
             step[key] === undefined ? [] : [`${key}: ${step[key]}`]
@@ -100,6 +105,7 @@ export const roleStep = (role: AriaRole.AriaRole, options: Locator.RoleOptions |
   _tag: "Role",
   role,
   name: options?.name === undefined ? null : matcher(options.name, options.exact),
+  description: options?.description === undefined ? null : matcher(options.description, options.exact),
   includeHidden: options?.includeHidden ?? false,
   ...Object.fromEntries(
     (["level", "checked", "pressed", "expanded", "selected", "disabled"] as const)

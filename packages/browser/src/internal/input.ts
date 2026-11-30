@@ -178,7 +178,7 @@ const record = (state: State, description: string, events: ReadonlyArray<Adapter
   })
 }
 
-const bits: Readonly<Record<Mouse.Button, number>> = { left: 1, right: 2, middle: 4 }
+const bits: Readonly<Record<Mouse.Button, number>> = { left: 1, right: 2, middle: 4, back: 8, forward: 16 }
 
 /** One move, press and release at the same point, with no other buttons held or modifier transitions. */
 export const singleClick = (events: ReadonlyArray<Adapter.InputEvent>) => {
@@ -186,7 +186,7 @@ export const singleClick = (events: ReadonlyArray<Adapter.InputEvent>) => {
   if (
     events.length !== 3 || move?._tag !== "Mouse" || down?._tag !== "Mouse" || up?._tag !== "Mouse" ||
     move.type !== "move" || move.buttons !== 0 || move.button !== "none" || move.clickCount !== 0 ||
-    down.type !== "down" || (down.button !== "left" && down.button !== "middle" && down.button !== "right") ||
+    down.type !== "down" || down.button === "none" ||
     down.buttons !== bits[down.button] || down.clickCount !== 1 ||
     up.type !== "up" || up.button !== down.button || up.buttons !== 0 || up.clickCount !== 1 ||
     move.x !== down.x || move.y !== down.y || up.x !== down.x || up.y !== down.y ||
@@ -365,16 +365,20 @@ export const move = (
   return path(state.position, to, steps).map((point) => mouse("move", point, "none", 0, flags, buttons(state)))
 }
 
-/** A move to `point`, then `clickCount` clicks there, the n-th with `clickCount: n`. */
+/** A move to `point` in `steps` events, then `clickCount` clicks there, the n-th with `clickCount: n`. */
 export const click = (
   state: State,
   point: Point,
   button: Mouse.Button,
   clickCount: number,
-  wanted: ReadonlyArray<Keyboard.Modifier> = []
+  wanted: ReadonlyArray<Keyboard.Modifier> = [],
+  steps = 1
 ): Array<Adapter.InputEvent> => {
   const { after, before, flags } = withModifiers(state, wanted)
-  const events = [...before, mouse("move", point, "none", 0, flags, buttons(state))]
+  const events = [
+    ...before,
+    ...path(state.position, point, steps).map((each) => mouse("move", each, "none", 0, flags, buttons(state)))
+  ]
   for (let count = 1; count <= clickCount; count++) {
     events.push(mouse("down", point, button, count, flags, buttons(state, button)))
     events.push(mouse("up", point, button, count, flags, buttons(state)))

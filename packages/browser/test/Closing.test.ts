@@ -5,7 +5,7 @@
  * under a budget of its own, warns, and never cuts the removal short.
  */
 import { assert, describe, it } from "@effect/vitest"
-import { AutoResolution, Browser, Deadline, Dialog, DialogClose } from "@usestrider/browser"
+import { AutoResolution, Browser, ConsoleMessage, Deadline, Dialog, DialogClose, Target } from "@usestrider/browser"
 import * as Clock from "effect/Clock"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
@@ -185,6 +185,18 @@ describe("Page.close", () => {
             : fake.resolve(decided, decision)
       }))))
     }))
+
+  it.effect("gives its reason to the page's close, which a wait the close interrupts fails with and quotes", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      const next = yield* ConsoleMessage.next(page)
+      const waiting = yield* next.pipe(Effect.flip, Effect.forkChild({ startImmediately: true }))
+      yield* page.close({ reason: "The test is over" })
+      const error = yield* Fiber.join(waiting)
+      assert(Target.isTargetGone(error), String(error))
+      assert.deepStrictEqual(error.reason, new Target.PageClosed({ by: "command", reason: "The test is over" }))
+      assert.include(error.message, "The test is over")
+    })).pipe(Effect.provide(layer(() => ({})))))
 })
 
 describe("a context's removal", () => {

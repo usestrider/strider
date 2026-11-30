@@ -226,8 +226,32 @@ export interface RoleOptions {
    */
   readonly name?: string | RegExp | undefined
   /**
-   * Match `name` exactly and case-sensitively. Whitespace is still collapsed on both sides, so a non-breaking space in
-   * a name matches a space.
+   * The accessible description, from the first of these that applies: the elements `aria-describedby` names;
+   * `aria-description`; a table's caption or a button, submit, or reset input's `value`, when that didn't give the
+   * name; a `summary` element's content, when `aria-label` or `aria-labelledby` gave the name; and the `title`, when
+   * it isn't the name. It's the description `Expect.toHaveAccessibleDescription` reads. A string matches as a
+   * case-insensitive substring unless `exact` is set; a `RegExp` is used as given. Both sides have their whitespace
+   * collapsed first. With `includeHidden`, a hidden element's description is computed too, hidden content included.
+   *
+   * **Example** (Filter by description)
+   *
+   * ```ts import.meta.vitest
+   * import { Page } from "@usestrider/browser"
+   *
+   * declare const page: Page.Page
+   *
+   * const target = page.getByRole("button", {
+   *   name: "Delete",
+   *   description: "Removes the draft"
+   * })
+   * ```
+   *
+   * @default any description
+   */
+  readonly description?: string | RegExp | undefined
+  /**
+   * Match `name` and `description`, when each is a string, exactly and case-sensitively. Whitespace is still
+   * collapsed on both sides, so a non-breaking space matches a space.
    *
    * @default false
    */
@@ -271,7 +295,7 @@ export interface TextOptions {
  */
 export interface Queries<L> {
   /**
-   * Elements with this ARIA role, and optionally this accessible name.
+   * Elements with this ARIA role, and optionally this accessible name and description.
    *
    * **Details**
    *
@@ -771,6 +795,29 @@ export interface ReadonlyLocator
    */
   describe(label: string): ReadonlyLocator
   /**
+   * The label `describe` gave this locator, or `None` when it has none.
+   *
+   * **Details**
+   *
+   * Only the locator `describe` returned carries the label: a locator built from it, such as with `nth`, `filter`
+   * or `getByRole`, has none of its own. Calling `describe` again replaces the label.
+   *
+   * **Example** (Reading a locator's label back)
+   *
+   * ```ts import.meta.vitest
+   * import { Page } from "@usestrider/browser"
+   * import { Effect, Option } from "effect"
+   *
+   * const checkoutLabel = Effect.fn("checkoutLabel")(function*(page: Page.ReadonlyPage) {
+   *   const button = page.getByRole("button", { name: "Checkout" }).describe(
+   *     "the checkout button"
+   *   )
+   *   return Option.getOrElse(button.description, () => "an unnamed locator")
+   * })
+   * ```
+   */
+  readonly description: Option.Option<string>
+  /**
    * How many elements match now.
    *
    * **Example** (Counting search results)
@@ -1068,9 +1115,11 @@ export interface ReadonlyLocator
  * **Details**
  *
  * With `inViewport` enabled, an action scrolls when no viewport fragment remains or an ancestor scroller
- * wholly clips the target, including scrollers in parent documents. Non-scrollable clipping and overlay
- * coverage alone do not scroll. Disabling `receivesPointer` preserves
- * this scrolling; disabling `inViewport` prevents it. Explicit positions remain padding-box offsets.
+ * wholly clips the target, including scrollers in parent documents. Non-scrollable clipping alone does not scroll.
+ * A pointer action whose target is in view but covered, as by a fixed header, scrolls it with the next alignment
+ * of `end`, `center`, `start`, instantly, and checks again; a cover no alignment escapes fails with `Covered` at the
+ * deadline, and a parent document's element over an iframe scrolls nothing. Disabling `receivesPointer` preserves
+ * the scrolling for clipping; disabling `inViewport` prevents both. Explicit positions remain padding-box offsets.
  *
  * Each action documents which checks it runs. An override is recorded in the action's span. `stable` waits for
  * the element's box to stay the same for 2 animation frames, or as many as `{ frames }` says, and a timeout says
@@ -1231,19 +1280,71 @@ export interface PointerOptions extends ActionOptions {
 }
 
 /**
- * Settings for `click` and `dblclick`.
+ * Settings for `dblclick`.
+ *
+ * **Example** (Opening a file with a double click after a gradual move)
+ *
+ * ```ts import.meta.vitest
+ * import { Page } from "@usestrider/browser"
+ * import { Effect } from "effect"
+ *
+ * const openFile = Effect.fn("openFile")(function*(page: Page.Page) {
+ *   yield* page.getByRole("gridcell", { name: "report.pdf" }).dblclick({
+ *     button: "left",
+ *     steps: 10
+ *   })
+ * })
+ * ```
  *
  * @stability unstable
  * @category models
  * @since 0.1.0
  */
-export interface ClickOptions extends PointerOptions {
+export interface DblclickOptions extends PointerOptions {
   /**
    * The button to click.
    *
    * @default "left"
    */
   readonly button?: Mouse.Button | undefined
+  /**
+   * How many move events to send on the way from the pointer's position, the last of them at the point, before the
+   * first press.
+   *
+   * @default 1
+   */
+  readonly steps?: number | undefined
+}
+
+/**
+ * Settings for `click`.
+ *
+ * **Example** (Selecting a line of a code block with a triple click)
+ *
+ * ```ts import.meta.vitest
+ * import { Page } from "@usestrider/browser"
+ * import { Effect } from "effect"
+ *
+ * const selectLine = Effect.fn("selectLine")(function*(page: Page.Page) {
+ *   yield* page.locator("pre code").first.click({
+ *     clickCount: 3,
+ *     position: { x: 8, y: 30 }
+ *   })
+ * })
+ * ```
+ *
+ * @stability unstable
+ * @category models
+ * @since 0.1.0
+ */
+export interface ClickOptions extends DblclickOptions {
+  /**
+   * Clicks in a row at the same point, the n-th press counting n: 2 is a double click, and 3 a triple click, which
+   * selects a paragraph.
+   *
+   * @default 1
+   */
+  readonly clickCount?: number | undefined
 }
 
 /**
@@ -1519,7 +1620,11 @@ export interface Locator extends ReadonlyLocator {
    * **Details**
    *
    * - The click is a move to the action point, then a press and a release, carrying the keys and buttons the page
-   *   holds.
+   *   holds. With `steps`, the move is that many moves from the pointer's position; with `clickCount`, it is that
+   *   many presses and releases, the n-th counting n, so 3 is a triple click.
+   * - The `"back"` and `"forward"` buttons reach the page as `MouseEvent.button` 3 and 4. Chromium then goes back or
+   *   forward in the page's history, as with a real mouse, unless a `mouseup` listener cancels the event. On a
+   *   backend without `input.sideButtons`, a click with either fails with `Unsupported` before anything is sent.
    * - The gesture is guarded: the first of its pointer, mouse, touch, and click events must land in the element that
    *   receives the pointer for it: its nearest enclosing `button`, `[role=button]`, `a`, or `[role=link]`, found
    *   through shadow roots and slots, or else the element itself, which an `input`, `textarea`, `select`, or
@@ -1549,6 +1654,17 @@ export interface Locator extends ReadonlyLocator {
    * })
    * ```
    *
+   * **Example** (Selecting a paragraph with a triple click)
+   *
+   * ```ts import.meta.vitest
+   * import { Page } from "@usestrider/browser"
+   * import { Effect } from "effect"
+   *
+   * const selectIntro = Effect.fn("selectIntro")(function*(page: Page.Page) {
+   *   yield* page.locator("article p").first.click({ clickCount: 3 })
+   * })
+   * ```
+   *
    * @default checks.rendered: true; wait for a drawn frame
    */
   click(options?: ClickOptions | undefined): ActionEffect
@@ -1569,7 +1685,7 @@ export interface Locator extends ReadonlyLocator {
    *
    * @default checks.rendered: true; wait for a drawn frame
    */
-  dblclick(options?: ClickOptions | undefined): ActionEffect
+  dblclick(options?: DblclickOptions | undefined): ActionEffect
   /**
    * Taps the one match: a touch start and end at the action point, with the same checks and guard as `click`.
    *

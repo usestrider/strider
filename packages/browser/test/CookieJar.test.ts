@@ -4,6 +4,7 @@ import { Browser, CookieJar, Url } from "@usestrider/browser"
 import * as Clock from "effect/Clock"
 import * as Effect from "effect/Effect"
 import * as Option from "effect/Option"
+import * as Result from "effect/Result"
 
 const sentOver = (host: string) =>
   Effect.scoped(Effect.gen(function*() {
@@ -237,4 +238,58 @@ describe("CookieJar filter isolation", () => {
       })
       assert.strictEqual((yield* cookies.list).length, 1)
     })).pipe(Effect.provide(Browser.layerTest(""))))
+})
+
+describe("CookieJar nameless cookies", () => {
+  it.effect("sets, lists and removes a cookie with an empty name, leaving a named one", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const { cookies } = yield* Browser.newContext()
+      yield* cookies.set({ name: "", value: "unnamed", scope: { url: "https://example.test/" } })
+      yield* cookies.set({ name: "named", value: "1", scope: { url: "https://example.test/" } })
+      const listed = yield* cookies.list
+      assert.deepStrictEqual(listed.map((cookie) => cookie.name).sort(), ["", "named"])
+      yield* cookies.remove({ name: "" })
+      assert.deepStrictEqual((yield* cookies.list).map((cookie) => cookie.name), ["named"])
+    })).pipe(Effect.provide(Browser.layerTest(""))))
+
+  it.effect("refuses a cookie whose name and value are both empty", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const { cookies } = yield* Browser.newContext()
+      const error = yield* Effect.flip(cookies.set({ name: "", value: "", scope: { url: "https://example.test/" } }))
+      if (error._tag !== "CookieJarError") return yield* Effect.die(error)
+      assert.strictEqual(error.reason._tag, "InvalidInput")
+      assert.deepStrictEqual(yield* cookies.list, [])
+    })).pipe(Effect.provide(Browser.layerTest(""))))
+})
+
+/** What `toCookie` makes of the cookie the jar lists after setting `name`. */
+const converted = (name: string) =>
+  Effect.scoped(Effect.gen(function*() {
+    const { cookies } = yield* Browser.newContext()
+    yield* cookies.set({ name, value: "v", scope: { url: "https://example.test/" } })
+    const listed = yield* cookies.listFor("https://example.test/")
+    assert.strictEqual(listed.length, 1)
+    return CookieJar.toCookie(listed[0]!)
+  })).pipe(Effect.provide(Browser.layerTest("")))
+
+describe("CookieJar.toCookie", () => {
+  it.effect("converts an ordinary cookie, its value unredacted", () =>
+    Effect.gen(function*() {
+      const result = yield* converted("session")
+      assert.isTrue(Result.isSuccess(result))
+      if (Result.isFailure(result)) return
+      assert.strictEqual(result.success.name, "session")
+      assert.strictEqual(result.success.value, "v")
+    }))
+
+  // Browsers store names outside the HTTP token grammar, which effect/http's Cookie requires
+  for (const name of ["", "cart[item]"]) {
+    it.effect(`fails InvalidCookieName for a listed cookie named ${JSON.stringify(name)}`, () =>
+      Effect.gen(function*() {
+        const result = yield* converted(name)
+        assert.isTrue(Result.isFailure(result))
+        if (Result.isSuccess(result)) return
+        assert.strictEqual(result.failure.reason._tag, "InvalidCookieName")
+      }))
+  }
 })

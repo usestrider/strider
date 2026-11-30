@@ -1,6 +1,14 @@
 /** Deterministic CDP event ordering regressions, without launching a browser. */
 import { assert, describe, it } from "@effect/vitest"
-import { Browser, Capability, Deadline, NetworkRequest, Reason, VideoWriter } from "@usestrider/browser"
+import {
+  Browser,
+  Capability,
+  Deadline,
+  NetworkConnection,
+  NetworkRequest,
+  Reason,
+  VideoWriter
+} from "@usestrider/browser"
 import * as Context from "effect/Context"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
@@ -29,6 +37,78 @@ import * as Protocol from "../src/protocol/Protocol.ts"
 import captured from "./fixtures/redirect-extra-info.ts"
 import { makeBrowser, type Sent } from "./utils/FakeBrowser.ts"
 import { onTestClock, withProtocolScheduler } from "./utils/ProtocolScheduler.ts"
+
+describe("CDP paused worker initialization", () => {
+  it.effect("writes both network overrides before resuming a service worker", () =>
+    Effect.gen(function*() {
+      const browser = yield* makeBrowser
+      const resumed = yield* Deferred.make<void>()
+      const commands: Array<Sent> = []
+      const held: Array<Sent> = []
+      let running = false
+      const reply = (command: Sent) =>
+        browser.receive({
+          id: command.id,
+          sessionId: command.sessionId,
+          result: command.method === "Browser.getVersion"
+            ? {
+              protocolVersion: "1.3",
+              product: "Chrome/155.0.8059.79",
+              revision: "test",
+              userAgent: "HeadlessChrome",
+              jsVersion: "test"
+            }
+            : command.method === "Target.getBrowserContexts"
+            ? { browserContextIds: [], defaultBrowserContextId: "default" }
+            : {}
+        })
+      yield* Effect.gen(function*() {
+        while (true) {
+          const command = yield* browser.next
+          commands.push(command)
+          if (!running && command.sessionId === "SW" && command.method !== "Runtime.runIfWaitingForDebugger") {
+            held.push(command)
+            continue
+          }
+          yield* reply(command)
+          if (command.method === "Runtime.runIfWaitingForDebugger") {
+            running = true
+            yield* Deferred.succeed(resumed, undefined)
+            for (const pending of held.splice(0)) yield* reply(pending)
+          }
+        }
+      }).pipe(Effect.forkScoped)
+      const adapter = yield* CdpAdapter.connect(browser.transport, {
+        ownership: "launched",
+        sink: () => Effect.void
+      })
+      yield* adapter.declare({ _tag: "UserContext", context: adapter.defaultContext }, {
+        _tag: "Override",
+        override: { _tag: "Offline", offline: true }
+      })
+      yield* browser.receive({
+        method: "Target.attachedToTarget",
+        params: {
+          sessionId: "SW",
+          targetInfo: {
+            targetId: "worker",
+            type: "service_worker",
+            title: "",
+            url: "https://worker.test/sw.js",
+            attached: true,
+            browserContextId: "default"
+          },
+          waitingForDebugger: true
+        }
+      })
+      yield* Deferred.await(resumed)
+      const methods = commands.filter((command) => command.sessionId === "SW").map((command) => command.method)
+      const beforeResume = methods.slice(0, methods.indexOf("Runtime.runIfWaitingForDebugger"))
+      yield* browser.lose("test complete")
+      assert.include(beforeResume, "Network.emulateNetworkConditionsByRule")
+      assert.include(beforeResume, "Network.overrideNetworkState")
+    }).pipe(Effect.scoped))
+})
 
 describe("CDP paused page initialization", () => {
   for (
@@ -1814,6 +1894,37 @@ describe("Chromium PDF printing", () => {
   }
 })
 
+describe("Chromium WebSocket ends", () => {
+  const ended = Effect.fnUntraced(function*(error: boolean) {
+    const { browser, page } = yield* sentHeaders()
+    const opened = yield* NetworkConnection.next(page, { kind: "webSocket" })
+    const event = (method: string, params: object) =>
+      browser.receive({ method, sessionId: "S1", params: { requestId: "socket", ...params } })
+    yield* event("Network.webSocketCreated", { url: "ws://127.0.0.1/chat" })
+    const socket = yield* opened
+    if (error) {
+      yield* event("Network.webSocketFrameError", {
+        timestamp: 1,
+        errorMessage: "Error during WebSocket handshake: Unexpected response code: 400"
+      })
+    }
+    yield* event("Network.webSocketClosed", { timestamp: 2 })
+    return yield* socket.closed
+  })
+
+  it.effect("ends a socket that reported an error before its close with the error", () =>
+    Effect.gen(function*() {
+      const reason = yield* ended(true)
+      assert(reason._tag === "NetworkConnectionFailed", reason._tag)
+      assert.strictEqual(reason.error, "Error during WebSocket handshake: Unexpected response code: 400")
+    }))
+
+  it.effect("ends a socket that closed without an error as closed", () =>
+    Effect.gen(function*() {
+      assert.strictEqual((yield* ended(false))._tag, "NetworkConnectionClosed")
+    }))
+})
+
 describe("Chromium public sent-header waiting", () => {
   it.effect("returns the snapshot for a new lookup after eviction while releasing an existing waiter", () =>
     Effect.gen(function*() {
@@ -2091,10 +2202,10 @@ describe("Chromium capture document replacement", () => {
         const pending = yield* Effect.forkScoped(
           reader.screenshot(
             preparation === "layout"
-              ? { area: "fullPage" }
+              ? { caret: "initial", area: "fullPage" }
               : preparation === "element"
-              ? { area: { element: reader.locator("main") } }
-              : undefined
+              ? { caret: "initial", area: { element: reader.locator("main") } }
+              : { caret: "initial" }
           ).pipe(Effect.flip)
         )
         yield* Queue.take(preparation !== "native" ? h.preparation : h.captures)
@@ -2122,7 +2233,7 @@ describe("Chromium capture document replacement", () => {
     Effect.gen(function*() {
       const h = yield* sentHeaders()
       const page = yield* h.page.control
-      const pending = yield* Effect.forkScoped(page.screenshot())
+      const pending = yield* Effect.forkScoped(page.screenshot({ caret: "initial" }))
       const command = yield* Queue.take(h.captures)
       yield* replyCapture(h.browser, command)
       yield* h.browser.receive(replacementEvent())
@@ -2135,7 +2246,9 @@ describe("Chromium capture document replacement", () => {
       Effect.gen(function*() {
         const h = yield* sentHeaders()
         const page = yield* h.page.control
-        const pending = yield* Effect.forkScoped(Effect.exit(page.screenshot({ omitBackground: true })))
+        const pending = yield* Effect.forkScoped(
+          Effect.exit(page.screenshot({ caret: "initial", omitBackground: true }))
+        )
         const command = yield* Queue.take(h.captures)
         yield* h.browser.receive({
           id: command.id,
@@ -2164,7 +2277,7 @@ describe("Chromium capture document replacement", () => {
     Effect.gen(function*() {
       const h = yield* sentHeaders()
       const page = yield* h.page.control
-      const pending = yield* Effect.forkScoped(page.screenshot().pipe(Effect.flip))
+      const pending = yield* Effect.forkScoped(page.screenshot({ caret: "initial" }).pipe(Effect.flip))
       const command = yield* Queue.take(h.captures)
       yield* h.browser.receive({
         id: command.id,
@@ -2182,7 +2295,7 @@ describe("Chromium capture document replacement", () => {
     Effect.gen(function*() {
       const h = yield* sentHeaders()
       const page = yield* h.page.control
-      const pending = yield* Effect.forkScoped(page.screenshot().pipe(Effect.flip))
+      const pending = yield* Effect.forkScoped(page.screenshot({ caret: "initial" }).pipe(Effect.flip))
       const command = yield* Queue.take(h.captures)
       yield* h.browser.receive(replacementEvent())
       yield* h.browser.receive({
@@ -2200,7 +2313,7 @@ describe("Chromium capture document replacement", () => {
     Effect.gen(function*() {
       const h = yield* sentHeaders()
       const page = yield* h.page.control
-      const pending = yield* Effect.forkScoped(page.screenshot().pipe(Effect.flip))
+      const pending = yield* Effect.forkScoped(page.screenshot({ caret: "initial" }).pipe(Effect.flip))
       yield* Queue.take(h.captures)
       yield* h.browser.receive({ method: "Inspector.targetCrashed", sessionId: "S1", params: {} })
       const error = yield* Fiber.join(pending)
@@ -2212,7 +2325,7 @@ describe("Chromium capture document replacement", () => {
     Effect.gen(function*() {
       const h = yield* sentHeaders()
       const page = yield* h.page.control
-      const pending = yield* Effect.forkScoped(page.screenshot().pipe(Effect.flip))
+      const pending = yield* Effect.forkScoped(page.screenshot({ caret: "initial" }).pipe(Effect.flip))
       const command = yield* Queue.take(h.captures)
       yield* h.browser.receive(replacementEvent())
       yield* replyCapture(h.browser, command)
@@ -2221,7 +2334,7 @@ describe("Chromium capture document replacement", () => {
       assert.strictEqual(error._tag, "PageError")
       if (error._tag === "PageError") assert.strictEqual(error.reason._tag, "CaptureInvalidated")
       // A late reply and the old guard cannot affect a subsequent caller.
-      const next = yield* Effect.forkScoped(page.screenshot())
+      const next = yield* Effect.forkScoped(page.screenshot({ caret: "initial" }))
       yield* replyCapture(h.browser, yield* Queue.take(h.captures))
       assert.deepStrictEqual(Array.from(yield* Fiber.join(next)), [0])
     }).pipe(onTestClock))
@@ -2231,7 +2344,7 @@ describe("Chromium capture document replacement", () => {
       Effect.gen(function*() {
         const h = yield* sentHeaders()
         const page = yield* h.page.control
-        const pending = yield* Effect.forkScoped(page.screenshot())
+        const pending = yield* Effect.forkScoped(page.screenshot({ caret: "initial" }))
         const command = yield* Queue.take(h.captures)
         yield* h.browser.receive({
           sessionId: "S1",
@@ -2253,7 +2366,7 @@ describe("Chromium capture document replacement", () => {
     Effect.gen(function*() {
       const h = yield* sentHeaders()
       const page = yield* h.page.control
-      const pending = yield* Effect.forkScoped(page.screenshot())
+      const pending = yield* Effect.forkScoped(page.screenshot({ caret: "initial" }))
       const command = yield* Queue.take(h.captures)
       const event = replacementEvent()
       yield* h.browser.receive({
@@ -2270,7 +2383,7 @@ describe("Chromium capture document replacement", () => {
     Effect.gen(function*() {
       const h = yield* sentHeaders()
       const page = yield* h.page.control
-      const pending = yield* Effect.forkScoped(page.screenshot().pipe(Effect.flip))
+      const pending = yield* Effect.forkScoped(page.screenshot({ caret: "initial" }).pipe(Effect.flip))
       yield* Queue.take(h.captures)
       const event = replacementEvent()
       yield* h.browser.receive({ ...event, params: { frame: { ...event.params.frame, url: "about:blank" } } })
@@ -2284,7 +2397,7 @@ describe("Chromium capture document replacement", () => {
     Effect.gen(function*() {
       const h = yield* sentHeaders()
       const page = yield* h.page.control
-      const pending = yield* Effect.forkScoped(page.screenshot().pipe(Effect.flip))
+      const pending = yield* Effect.forkScoped(page.screenshot({ caret: "initial" }).pipe(Effect.flip))
       yield* Queue.take(h.captures)
       yield* h.browser.receive({
         method: "Target.detachedFromTarget",
@@ -2299,14 +2412,16 @@ describe("Chromium capture document replacement", () => {
     Effect.gen(function*() {
       const h = yield* sentHeaders()
       const page = yield* h.page.control
-      const pending = yield* Effect.forkScoped(page.screenshot().pipe(Deadline.within("1 second"), Effect.flip))
+      const pending = yield* Effect.forkScoped(
+        page.screenshot({ caret: "initial" }).pipe(Deadline.within("1 second"), Effect.flip)
+      )
       yield* Queue.take(h.captures)
       yield* TestClock.adjust("1 second")
       const error = yield* Fiber.join(pending)
       assert.strictEqual(error._tag, "Timeout")
       yield* h.browser.receive(replacementEvent())
       yield* h.barrier
-      const next = yield* Effect.forkScoped(page.screenshot())
+      const next = yield* Effect.forkScoped(page.screenshot({ caret: "initial" }))
       yield* replyCapture(h.browser, yield* Queue.take(h.captures))
       assert.deepStrictEqual(Array.from(yield* Fiber.join(next)), [0])
     }).pipe(onTestClock))
@@ -2320,7 +2435,7 @@ describe("Chromium empty screenshot errors", () => {
       Effect.gen(function*() {
         const h = yield* sentHeaders(variant === "metrics")
         const page = yield* h.page.control
-        const pending = yield* Effect.forkScoped(page.screenshot().pipe(Effect.flip))
+        const pending = yield* Effect.forkScoped(page.screenshot({ caret: "initial" }).pipe(Effect.flip))
         const command = yield* Queue.take(variant === "metrics" ? h.preparation : h.captures)
         const code = variant === "otherCode" ? -32001 : -32000
         const description = variant === "otherMessage" ? "capture failed" : "Unable to capture screenshot"
@@ -2367,6 +2482,27 @@ describe("Chromium empty screenshot errors", () => {
 })
 
 describe("Chromium screenshot viewport containment", () => {
+  it.effect("multiplies a clip scale by the CSS pixel scale", () =>
+    Effect.gen(function*() {
+      const h = yield* sentHeaders()
+      const ready = h.facts.find((fact) => fact._tag === "PageReady")!
+      assert(ready._tag === "PageReady")
+      const pending = yield* Effect.forkScoped(h.connection.screenshot(ready.page, {
+        format: "png",
+        quality: Option.none(),
+        fullPage: false,
+        scale: "css",
+        omitBackground: false,
+        clipScale: 3,
+        clip: Option.some({ x: 10, y: 20, width: 40, height: 30 })
+      }))
+      const capture = yield* Queue.take(h.captures)
+      // The peer reports devicePixelRatio 2: three output pixels per CSS pixel means native scale 1.5.
+      assert.deepStrictEqual(capture.params?.clip, { x: 10, y: 20, width: 40, height: 30, scale: 1.5 })
+      yield* replyCapture(h.browser, capture)
+      yield* Fiber.join(pending)
+    }).pipe(onTestClock))
+
   for (
     const [name, clip, beyond] of [
       ["scrolled viewport edges", { x: 10, y: 20, width: 800, height: 600 }, false],
@@ -2388,6 +2524,7 @@ describe("Chromium screenshot viewport containment", () => {
           fullPage: false,
           scale: "device",
           omitBackground: false,
+          clipScale: 1,
           clip: Option.some(clip)
         }))
         const capture = yield* Queue.take(h.captures)
@@ -2414,6 +2551,7 @@ describe("Chromium screenshot viewport containment", () => {
           fullPage,
           scale,
           omitBackground: false,
+          clipScale: 1,
           clip: Option.none()
         }))
         const capture = yield* Queue.take(h.captures)
@@ -2430,7 +2568,7 @@ describe("Chromium screenshot renderer readiness", () => {
     Effect.gen(function*() {
       const h = yield* sentHeaders(true)
       const page = yield* h.page.control
-      const pending = yield* Effect.forkScoped(page.screenshot().pipe(Effect.flip))
+      const pending = yield* Effect.forkScoped(page.screenshot({ caret: "initial" }).pipe(Effect.flip))
       const readiness = yield* Queue.take(h.preparation)
       yield* h.browser.receive(replacementEvent())
       yield* h.browser.receive({
@@ -2448,7 +2586,7 @@ describe("Chromium screenshot renderer readiness", () => {
       Effect.gen(function*() {
         const h = yield* sentHeaders(true)
         const page = yield* h.page.control
-        const pending = yield* Effect.forkScoped(page.screenshot().pipe(Effect.flip))
+        const pending = yield* Effect.forkScoped(page.screenshot({ caret: "initial" }).pipe(Effect.flip))
         const readiness = yield* Queue.take(h.preparation)
         if (replace) yield* h.browser.receive(replacementEvent())
         yield* h.browser.receive({ id: readiness.id, sessionId: readiness.sessionId, result: {} })
@@ -2471,6 +2609,7 @@ describe("Chromium screenshot renderer readiness", () => {
         const h = yield* sentHeaders(true)
         const page = yield* h.page.control
         const pending = yield* Effect.forkScoped(page.screenshot({
+          caret: "initial",
           ...(sizing === "fullPage" || sizing === "fullPageCss" ? { area: "fullPage" as const } : {}),
           scale: sizing === "css" || sizing === "fullPageCss" ? "css" : "device"
         }))
@@ -2496,7 +2635,9 @@ describe("Chromium screenshot renderer readiness", () => {
       Effect.gen(function*() {
         const h = yield* sentHeaders(true)
         const page = yield* h.page.control
-        const pending = yield* Effect.forkScoped(Effect.exit(page.screenshot().pipe(Deadline.within("1 second"))))
+        const pending = yield* Effect.forkScoped(
+          Effect.exit(page.screenshot({ caret: "initial" }).pipe(Deadline.within("1 second")))
+        )
         const first = yield* Queue.take(h.screenshotWork)
         assert.strictEqual(first.method, "Page.getLayoutMetrics", "viewport capture must await renderer readiness")
         const readiness = yield* Queue.take(h.preparation)

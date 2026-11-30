@@ -81,6 +81,12 @@ export * as Declaration from "./Declaration.ts"
  * @stability unstable
  * @since 0.1.0
  */
+export * as Device from "./Device.ts"
+
+/**
+ * @stability unstable
+ * @since 0.1.0
+ */
 export * as Diagnostics from "./Diagnostics.ts"
 
 /**

@@ -370,6 +370,7 @@ export type Fact =
     readonly connection: NetworkConnection.Id
     readonly frame: NetworkConnection.Frame
   }
+  | { readonly _tag: "ConnectionFailed"; readonly connection: NetworkConnection.Id; readonly error: string }
   | { readonly _tag: "ConnectionClosed"; readonly connection: NetworkConnection.Id }
   | { readonly _tag: "ObligationOpened"; readonly obligation: ObligationId; readonly subject: ObligationSubject }
   | {
@@ -599,6 +600,8 @@ export type Override =
   | { readonly _tag: "Touch"; readonly enabled: boolean; readonly maxTouchPoints: number }
   | { readonly _tag: "FocusEmulation"; readonly enabled: boolean }
   | { readonly _tag: "CacheDisabled"; readonly disabled: boolean }
+  /** Whether the scope's requests go past any service worker to the network. */
+  | { readonly _tag: "ServiceWorkersBypassed"; readonly bypassed: boolean }
 
 /** A host transport that belongs to one declaration: a WebSocket routing or a binding. */
 export interface HostBridge {
@@ -686,6 +689,11 @@ export type Declaration =
     readonly maxBytes: number
     /** Reserve native encoding overhead for decoded request-byte subscriptions; legacy collectors keep their encoded limit. */
     readonly decodedRequestBytes?: true | undefined
+    /**
+     * The response bodies are read as they arrive (`responseBodyChunks`), so the backend keeps them where chunks can
+     * be read from, rather than where they last longest.
+     */
+    readonly streamed?: true | undefined
   }
 
 /**
@@ -822,6 +830,8 @@ export interface ScreenshotOptions {
   readonly fullPage: boolean
   /** One image pixel per CSS pixel, or per device pixel (`screenshot.cssScale`). */
   readonly scale: "css" | "device"
+  /** A multiplier of a clip's image pixels, over `scale`: 1 unless a clip is given (`screenshot.clipScale`). */
+  readonly clipScale: number
   /** The default white background made transparent (`screenshot.omitBackground`). */
   readonly omitBackground: boolean
 }
@@ -1062,6 +1072,15 @@ export interface Claims {
   readonly findContext: (context: string) => Effect.Effect<UserContext.Id | undefined, AdapterError>
 }
 
+/**
+ * How a page is closed: whether its `beforeunload` handlers run first, and the reason `Page.close` was given, which
+ * the page's `PageClosed` carries when the close ends it. Closes Strider makes itself give none.
+ */
+export interface ClosePage {
+  readonly runBeforeUnload: boolean
+  readonly reason?: string | undefined
+}
+
 /** What a grant or a denial sets a permission to. */
 export type PermissionSetting = "granted" | "denied"
 
@@ -1116,10 +1135,7 @@ export interface AdapterConnection {
    * Closes a page, returning once the browser has answered, or once the command is sent where the reply waits on a
    * beforeunload prompt; its end is the page's fact, which L1 waits for.
    */
-  readonly closePage: (
-    page: Target.NavigableId,
-    options: { readonly runBeforeUnload: boolean }
-  ) => Effect.Effect<void, AdapterError>
+  readonly closePage: (page: Target.NavigableId, options: ClosePage) => Effect.Effect<void, AdapterError>
   /** Reads the viewport declaration in force, without measuring the browser window. */
   readonly viewportSize: (page: Target.NavigableId) => Effect.Effect<Option.Option<Page.ViewportSize>, AdapterError>
   readonly activatePage: (page: Target.NavigableId) => Effect.Effect<void, AdapterError>
@@ -1271,6 +1287,12 @@ export interface AdapterConnection {
   readonly resetPermissions: (context: UserContext.Id) => Effect.Effect<void, AdapterError>
   readonly responseBody: (hop: NetworkRequest.HopId) => Effect.Effect<Uint8Array, AdapterError>
   /**
+   * A hop's body as the browser receives it: the bytes so far, then each chunk, ending when the hop has loaded. Only
+   * a backend that reports chunks has it (`network.bodyChunks`). It isn't bounded by an operation, since a body may
+   * never end.
+   */
+  readonly responseBodyChunks?: ((hop: NetworkRequest.HopId) => Stream.Stream<Uint8Array, AdapterError>) | undefined
+  /**
    * The body a hop's request sent; `None` without one (Q164). Kept only where `BodyCollection` was
    * declared before the request started; `Unsupported` (`body.notCollected`, `body.redirect`) where it wasn't kept.
    */
@@ -1331,8 +1353,9 @@ export interface VideoOptions {
 }
 
 /**
- * Cookies as a browser deletes them: each set again, in its own partition, with an empty value and an expiry at the
- * epoch's first second, which is in the past on a browser's wall clock.
+ * Cookies as a browser deletes them: each set again, in its own partition, with an expiry at the epoch's first
+ * second, which is in the past on a browser's wall clock. Each keeps its value: a cookie with an empty name and an
+ * empty value is one a browser refuses to set.
  */
 export const expired = (cookies: ReadonlyArray<Cookie>): ReadonlyArray<Cookie> =>
-  cookies.map((cookie) => ({ ...cookie, value: Redacted.make(""), expires: Option.some(1) }))
+  cookies.map((cookie) => ({ ...cookie, expires: Option.some(1) }))

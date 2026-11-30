@@ -10,6 +10,7 @@ import * as L1Target from "../../Target.ts"
 import type * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import * as Urls from "../urls.ts"
+import * as Carry from "./carry.ts"
 import type { ContextEntry, DocumentEntry, NavigableEntry, NavigationEntry, RealmEntry, State } from "./state.ts"
 import * as Windows from "./windows.ts"
 
@@ -118,6 +119,7 @@ export const removeNavigable = (
 ) =>
   Kit.removeNavigable(state.buffer, navigable, reason, evidence, (navigable, reason) => {
     cancelRestoration(navigable)
+    if (navigable.page === navigable) Carry.dropPage(state, navigable.bidi)
     for (const [key, request] of state.requests) {
       if (request.navigable === navigable) navigable.context.proxyAttempts?.delete(key)
     }
@@ -328,7 +330,7 @@ export const addNavigable = (state: State, info: {
       return parent?.page ?? navigable
     },
     closing: undefined,
-    closeRequested: false,
+    closeRequested: undefined,
     document: undefined,
     pendingRealms: [],
     restoring: undefined,

@@ -86,7 +86,7 @@ const probe = Effect.fnUntraced(function*(entry: Entry, record: Operation.Record
     reason: new Reason.BackendFailure({
       kind: "IncompatibleResponse",
       method: "Page.addLocatorHandler",
-      hint: `Trigger ${entry.locator.description} returned ${response._tag}`
+      hint: `Trigger ${entry.locator.displayName} returned ${response._tag}`
     })
   })
 })
@@ -126,7 +126,7 @@ const check = (state: State, final: boolean): Effect.Effect<"continue" | "invali
               _tag: "Reason",
               reason: new Reason.LocatorHandlerFailed({
                 error,
-                trigger: entry.locator.description,
+                trigger: entry.locator.displayName,
                 hint: failureHint(error)
               })
             })

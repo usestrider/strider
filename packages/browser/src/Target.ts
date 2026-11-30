@@ -303,12 +303,64 @@ export class NetworkConnectionClosed
 }
 
 /**
+ * Reason for a WebSocket that ended on an error, such as a handshake the server refused, with the browser's message.
+ *
+ * **Details**
+ *
+ * `error` is the browser's own text, such as Chromium's `"Error during WebSocket handshake: Unexpected response
+ * code: 400"`. A socket that closes without an error ends `NetworkConnectionClosed` instead. A page, context or
+ * browser that ends before the socket's own close gives its reason instead, such as `PageClosed`, even after an
+ * error.
+ *
+ * **Example** (Reading why a WebSocket failed)
+ *
+ * ```ts import.meta.vitest
+ * import type { NetworkConnection } from "@usestrider/browser"
+ * import { Effect } from "effect"
+ *
+ * const failure = Effect.fn("failure")(
+ *   function*(socket: NetworkConnection.NetworkConnection) {
+ *     const reason = yield* socket.closed
+ *     return reason._tag === "NetworkConnectionFailed" ? reason.error : undefined
+ *   }
+ * )
+ * ```
+ *
+ * @stability unstable
+ * @category reasons
+ * @since 0.1.0
+ */
+export class NetworkConnectionFailed
+  extends Schema.Error<NetworkConnectionFailed>("@usestrider/browser/Target/NetworkConnectionFailed")({
+    _tag: Schema.tag("NetworkConnectionFailed"),
+    error: Schema.String,
+    hint: hinted("Check the server the connection was opened to, then open it again")
+  })
+{
+  override get message(): string {
+    return `The network connection failed: ${this.error} (${this.hint})`
+  }
+}
+
+/**
  * Reason for a page that closed.
  *
  * **Details**
  *
  * `by` says what closed it: `"command"` when `page.close` did, `"script"` when the page closed itself or the user
- * did, and `"userContextRemoved"` when its context was removed.
+ * did, and `"userContextRemoved"` when its context was removed. `reason` is the text given to `page.close`, if any,
+ * which the message quotes, so an operation that fails with `TargetGone` carrying it, such as an expectation still
+ * waiting as the page closed, says why.
+ *
+ * **Example** (Reading the reason a page was closed with)
+ *
+ * ```ts import.meta.vitest
+ * import { Target } from "@usestrider/browser"
+ *
+ * const closed = new Target.PageClosed({ by: "command", reason: "The checkout finished" })
+ * console.log(closed.message)
+ * // The page closed (by command: "The checkout finished"; Open a new page)
+ * ```
  *
  * @stability unstable
  * @category reasons
@@ -317,10 +369,12 @@ export class NetworkConnectionClosed
 export class PageClosed extends Schema.Error<PageClosed>("@usestrider/browser/Target/PageClosed")({
   _tag: Schema.tag("PageClosed"),
   by: Schema.Literals(["command", "script", "userContextRemoved"]),
+  reason: Schema.optional(Schema.String),
   hint: hinted("Open a new page")
 }) {
   override get message(): string {
-    return `The page closed (by ${this.by}; ${this.hint})`
+    const reason = this.reason === undefined ? "" : `: ${JSON.stringify(this.reason)}`
+    return `The page closed (by ${this.by}${reason}; ${this.hint})`
   }
 }
 
@@ -402,13 +456,16 @@ export class Vanished extends Schema.Error<Vanished>("@usestrider/browser/Target
  *   of the browser's state). A context or page still held when its browser's scope closes ends with
  *   `BrowserClosed`.
  * - Context and access: `UserContextRemoved`, `AccessReleased`.
- * - Pages and frames: `PageClosed` (with what closed it), `PageCrashed`, `FrameDetached`.
+ * - Pages and frames: `PageClosed` (with what closed it, and the reason `page.close` was given), `PageCrashed`,
+ *   `FrameDetached`.
  * - Dialogs, file choosers, paused requests, downloads, and request hops: `ObligationEnded` (a dialog, file chooser,
  *   or paused request), `DownloadEnded`, `HopEnded`.
  * - No cause seen: `Vanished`, for a target Strider knows is gone but not why.
  * - Documents and realms: `DocumentReplaced`, `DocumentEvicted`, `DocumentDestroyed`, `DocumentUnloaded`,
  *   `RealmDestroyed`. A realm that ends with its page carries the page's reason instead, such as `PageClosed`.
- * - Connections: `NetworkConnectionClosed`, for a WebSocket or EventSource the page or the server closed.
+ * - Connections: `NetworkConnectionClosed`, for a WebSocket or EventSource the page or the server closed, and
+ *   `NetworkConnectionFailed`, for a WebSocket that ended on an error, with the browser's message. A connection
+ *   whose page, context or browser ends first takes that reason instead.
  *   (`ConnectionLost` is the browser's connection.)
  *
  * **Example** (Telling why a target ended)
@@ -455,6 +512,7 @@ export const CloseReason = Schema.Union([
   DocumentUnloaded,
   RealmDestroyed,
   NetworkConnectionClosed,
+  NetworkConnectionFailed,
   Vanished
 ])
 

@@ -26,6 +26,7 @@ import * as Kit from "../adapterKit.ts"
 import * as Declarations from "../declarations.ts"
 import type * as ProtocolClient from "../protocolClient.ts"
 import * as Retired from "../retired.ts"
+import * as Carry from "./carry.ts"
 
 // ── Entries ───────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -51,10 +52,10 @@ export interface NavigableEntry extends Kit.NavigableNode<NavigableEntry> {
   closing: L1Target.CloseReason | undefined
   /**
    * A close that runs `beforeunload` was sent and its prompt, if any, hasn't refused it: the context's end is the
-   * command's, unless its context was removed, whose end stays its own. Kept apart from `closing`, which refuses
-   * declarations, since the page stays usable until the prompt is answered.
+   * command's, with its reason, unless its context was removed, whose end stays its own. Kept apart from `closing`,
+   * which refuses declarations, since the page stays usable until the prompt is answered.
    */
-  closeRequested: boolean
+  closeRequested: L1Target.PageClosed | undefined
   document: DocumentEntry | undefined
   /**
    * Realms created for the next document, before it commits: replacement main realms, and the sandboxes held with
@@ -180,6 +181,8 @@ export type ObligationEntry =
     readonly phase: Phase
     /** The headers it was sent with, which a new body's `Content-Length` replaces one of. */
     readonly headers: ReadonlyArray<Network.Header>
+    /** For a later hop of a redirect chain: the header change an earlier hop's continue made, which it carries. */
+    readonly carried: Kit.HeaderChange | undefined
   }
   | {
     readonly _tag: "Prompt"
@@ -277,6 +280,12 @@ export interface State extends Kit.Ending {
   readonly downloadsById: Map<Download.Id, DownloadEntry>
   readonly handles: Map<Adapter.HandleId, HandleEntry>
   readonly intercepts: Map<Adapter.RegistrationId, InterceptEntry>
+  /** The header change a route's continue made to a request, which each later hop of its redirects carries. */
+  readonly carried: Map<Network.Request, Carry.Entry>
+  /** The intercept pausing every request of a page with a carried change, by its top-level context (`""`: none). */
+  readonly carryIntercepts: Map<string, Network.Intercept>
+  /** Serializes adding and removing those intercepts. */
+  readonly carryLock: Semaphore.Semaphore
   /** Body collections' data collectors. */
   readonly collectors: Map<Adapter.RegistrationId, Network.Collector>
   /** A request data collector for each intercept with a request phase, so a route can read a body. */
@@ -355,12 +364,17 @@ export const make = (options: {
       if (request === undefined || !Deferred.isDoneUnsafe(request.finished)) return
       requests.delete(key)
       for (let hop = 0; hop <= request.redirects; hop++) hops.delete(options.ids.hop(request.id, hop))
+      // A redirect a fetch doesn't follow completes as a followed one does, so its carried change ends here
+      Carry.drop(state, key)
     }),
     obligations: new Map(),
     downloads: new Map(),
     downloadsById: new Map(),
     handles: new Map(),
     intercepts: new Map(),
+    carried: new Map(),
+    carryIntercepts: new Map(),
+    carryLock: Semaphore.makeUnsafe(1),
     collectors: new Map(),
     requestCollectors: new Map(),
     granted: new Map(),
@@ -390,9 +404,7 @@ export const navigableOf = (state: State, context: string | null | undefined) =>
 export const closingReason = (state: State, page: NavigableEntry): L1Target.CloseReason | undefined =>
   page.closing ?? (page.context.removing
     ? new L1Target.PageClosed({ by: "userContextRemoved" })
-    : page.closeRequested
-    ? new L1Target.PageClosed({ by: "command" })
-    : state.browserEnd)
+    : page.closeRequested ?? state.browserEnd)
 
 /** Why a realm's page is closing, or its browser, for a call that fails before the realm is seen to end. */
 export const closingOf = (state: State, realm: RealmEntry) => (): L1Target.CloseReason | undefined =>

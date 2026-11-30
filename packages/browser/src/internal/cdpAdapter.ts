@@ -75,6 +75,9 @@ export const capabilities = (
       entry("network.sizes.responseBody", "unsupported"),
       entry("network.sizes.encoded", "unsupported"),
       entry("network.sizes.decoded", "supported"),
+      entry("network.bodyChunks", "partial", [
+        "a page whose bodies a decoded subscription or a recording also keeps reads its body whole at the end"
+      ]),
       entry("network.timing.redirect", "supported"),
       entry("network.timing", "partial", [
         "context-creation opt-in; bounded original-instance observations with live owners",
@@ -110,6 +113,9 @@ export const capabilities = (
       entry("input.mediaKeys", "supported"),
       entry("input.modifierSides", "supported"),
       entry("initScripts.workers", "supported", ["dedicated workers started after the script was declared"]),
+      entry("network.serviceWorkers", "partial", [
+        "a new service worker's script load isn't reported: Chromium fetches it before the worker starts"
+      ]),
       entry(
         "pauseOnStart.popups",
         ownership === "launched" ? "supported" : "unsupported",
@@ -146,6 +152,7 @@ export const capabilities = (
       entry("navigation.traverse", "supported"),
       entry("frames.contentFrame", "supported"),
       entry("screenshot.format", "supported"),
+      entry("storageState.opfs", "supported"),
       entry("storageState.closedFileHistory", "unsupported", [
         "file storage and file-top child partitions survive page closure; replacement refuses for the context lifetime"
       ]),
@@ -191,6 +198,7 @@ export const capabilities = (
       entry("input.insertText", "supported"),
       entry("input.pointerModifiers", "supported"),
       entry("input.fractionalPointer", "supported"),
+      entry("input.sideButtons", "supported"),
       entry("hitTest.shadowHostBoxes", "supported"),
       entry("input.dragAndDrop", "supported", ["Strider catches the drag Chromium starts, and finishes it"]),
       entry("webSocketFrames", "supported"),
@@ -227,16 +235,22 @@ export const capabilities = (
       entry("emulation.javaScript", "supported"),
       entry("emulation.javaScript.disabled", "supported", ["a document already loaded keeps running its scripts"]),
       entry("emulation.extraHTTPHeaders", "supported"),
+      entry("emulation.serviceWorkers", "supported", [
+        "a document already loaded can still register until it navigates"
+      ]),
+      entry("emulation.serviceWorkers.existing", "supported"),
       entry("emulation.touch", "supported", ["touch event handlers appear at the next document"]),
       entry("emulation.focus", "supported"),
       entry("bypassCSP", "supported"),
       entry("screenshot.cssScale", "supported"),
+      entry("screenshot.clipScale", "supported"),
       entry("screenshot.omitBackground", "supported"),
       entry("pdf.headerFooter", "supported"),
       entry("pdf.preferCssPageSize", "supported"),
       entry("pdf.tagged", "supported"),
       entry("pdf.outline", "supported"),
       entry("cookies.partitioned", "supported"),
+      entry("cookies.nameless", "supported"),
       entry("snapshot.clickListeners", "unsupported", [
         "Strider doesn't read them yet: it would take a command per element"
       ]),
@@ -462,6 +476,7 @@ export const connect: (
         Storage.grantPermissions(state, context, origin, permissions, setting),
       resetPermissions: (context) => Storage.resetPermissions(state, context),
       responseBody: (hop) => Network.responseBody(state, hop),
+      responseBodyChunks: (hop) => Network.responseBodyChunks(state, hop),
       captureRequestBody: (request, limit) => Network.captureRequestBody(state, request, limit),
       requestBody: (hop) => Network.requestBody(state, hop),
       downloadPath: (download) => Contexts.downloadPath(state, download),

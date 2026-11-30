@@ -118,6 +118,10 @@ const checksFor = (defaults: CheckSet, checks: Locator.Checks | undefined): Engi
   receivesPointer: checks?.receivesPointer ?? defaults.receivesPointer
 })
 
+/** What a timeout says of an action's input that may have reached the page, where the action says nothing more. */
+const sentInput =
+  "The input was sent and the browser hadn't confirmed it by the deadline; a dialog it opened may still be deciding"
+
 /** What a `NotReady` reason says, as a timeout's hint, suggesting focus emulation only where the backend has it. */
 
 const explain = (reason: Engine.NotReady, frames: number, emulatesFocus: boolean): string => {
@@ -278,8 +282,12 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
     this.label = label
   }
 
+  get description(): Option.Option<string> {
+    return this.label
+  }
+
   /** How the locator reads in code, or its label. */
-  get description(): string {
+  get displayName(): string {
     return Option.getOrElse(this.label, () => `page.${describeSteps(this.steps)}`)
   }
 
@@ -502,7 +510,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       })
     })).pipe(
       Operation.named(operation, {
-        attributes: { "browser.page.id": this.owner.page.id, "browser.locator": this.description }
+        attributes: { "browser.page.id": this.owner.page.id, "browser.locator": this.displayName }
       })
     )
   }
@@ -563,7 +571,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       }
       return new LocatorImpl(this.owner, steps)
     }).pipe(Operation.named(operation, {
-      attributes: { "browser.page.id": this.owner.page.id, "browser.locator": this.description }
+      attributes: { "browser.page.id": this.owner.page.id, "browser.locator": this.displayName }
     }))
   }
   get readText() {
@@ -612,7 +620,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       }
       return yield* this.unmatched(operation, taken.response, id)
     }).pipe(Operation.named(operation, {
-      attributes: { "browser.page.id": this.owner.page.id, "browser.locator": this.description }
+      attributes: { "browser.page.id": this.owner.page.id, "browser.locator": this.displayName }
     }))
   }
 
@@ -660,7 +668,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       }
       return yield* this.callOnMatch(operation, found, fn, args, result, world, record, then)
     }).pipe(Operation.named(operation, {
-      attributes: { "browser.page.id": this.owner.page.id, "browser.locator": this.description }
+      attributes: { "browser.page.id": this.owner.page.id, "browser.locator": this.displayName }
     }))
   }
 
@@ -833,7 +841,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         return yield* Tags.insert<A>(owner.runtime, realm, owner.page, tag, record)
       }).pipe(Effect.mapError(Tags.fail(record, (reason) => this.error(operation, reason, id))))
     }).pipe(Operation.named(operation, {
-      attributes: { "browser.page.id": this.owner.page.id, "browser.locator": this.description }
+      attributes: { "browser.page.id": this.owner.page.id, "browser.locator": this.displayName }
     }))
   }
 
@@ -900,7 +908,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       ))
       return value as JSHandle.Serialized<B>
     }).pipe(Operation.named(operation, {
-      attributes: { "browser.page.id": this.owner.page.id, "browser.locator": this.description }
+      attributes: { "browser.page.id": this.owner.page.id, "browser.locator": this.displayName }
     }))
   }
 
@@ -932,14 +940,25 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
     return this.pointer(
       "Locator.click",
       options,
-      (state, point) => Input.click(state, point, options?.button ?? "left", 1, options?.modifiers ?? [])
+      (state, point) =>
+        Input.click(
+          state,
+          point,
+          options?.button ?? "left",
+          options?.clickCount ?? 1,
+          options?.modifiers ?? [],
+          options?.steps ?? 1
+        ),
+      { button: options?.button }
     )
   }
-  dblclick(options?: Locator.ClickOptions) {
+  dblclick(options?: Locator.DblclickOptions) {
     return this.pointer(
       "Locator.dblclick",
       options,
-      (state, point) => Input.click(state, point, options?.button ?? "left", 2, options?.modifiers ?? [])
+      (state, point) =>
+        Input.click(state, point, options?.button ?? "left", 2, options?.modifiers ?? [], options?.steps ?? 1),
+      { button: options?.button }
     )
   }
   tap(options?: Locator.PointerOptions) {
@@ -1145,7 +1164,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
     }).pipe(
       Effect.raceFirst(Runtime.pageEnded(owner.page)),
       Operation.named(operation, {
-        attributes: { "browser.page.id": owner.page.id, "browser.locator": this.description }
+        attributes: { "browser.page.id": owner.page.id, "browser.locator": this.displayName }
       }),
       Effect.provideService(Recorders.CurrentSubject, Option.some({ steps: this.steps, secret: false }))
     )
@@ -1171,7 +1190,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       options,
       noChecks,
       { _tag: "FileInput" },
-      (_ready, _io, record) =>
+      (_ready, io, record) =>
         Effect.gen({ self: this }, function*() {
           const id = record.id
           const given = yield* FileInputImpl.prepare(owner.runtime, list).pipe(
@@ -1200,6 +1219,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           // The input went between the checks and now: check again
           if (found._tag !== "Found") return { retry: { _tag: "NoMatch" } } as const
           if (given._tag === "Made") {
+            const timedOut = io.unconfirmed("The page didn't answer before the deadline; the files may have been set")
             record.markSent()
             yield* FileInputImpl.setMade(owner.runtime, found.node, given.files, {
               dispatch: record,
@@ -1210,9 +1230,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
               failure._tag === "Gone"
                 ? failure.error
                 : failure._tag === "Deadline"
-                ? record.timeout(
-                  Option.some("The page didn't answer before the deadline; the files may have been set")
-                )
+                ? timedOut()
                 : this.error("Locator.setInputFiles", failure.reason, id)
             ))
             return "done" as const
@@ -1257,12 +1275,12 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
               ),
               "gesture" as const
             )
-            : Effect.andThen(io.disarm, this.syntheticDrag(to, options, record)),
+            : Effect.andThen(io.disarm, this.syntheticDrag(to, options, record, io.unconfirmed)),
         position: options?.position
       }
     ).pipe(
       Effect.annotateSpans({
-        "browser.locator.target": to.description,
+        "browser.locator.target": to.displayName,
         "browser.drag.steps": steps,
         "browser.drag.html": html
       })
@@ -1283,7 +1301,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       options,
       { ...pointerChecks, rendered: false, stable: false, receivesPointer: false },
       { _tag: "Point", position: options?.position ?? null, guard: false },
-      (_ready, _io, record) =>
+      (_ready, io, record) =>
         Effect.gen({ self: this }, function*() {
           const id = record.id
           const invalid = (expected: string, hint: string) =>
@@ -1308,6 +1326,9 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           )
           // The element went between the checks and now: check again
           if (found._tag !== "Found") return { retry: { _tag: "NoMatch" } } as const
+          const timedOut = io.unconfirmed(
+            "The page didn't answer before the deadline; the drop's events may have been sent"
+          )
           const outcome = yield* FileInputImpl.drop(owner.runtime, found.node, made, {
             data,
             position: options?.position === undefined ? null : { x: options.position.x, y: options.position.y },
@@ -1319,11 +1340,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
             failure._tag === "Gone"
               ? failure.error
               : failure._tag === "Deadline"
-              ? record.timeout(
-                record.dispatch._tag === "MayHaveBeenSent"
-                  ? Option.some("The page didn't answer before the deadline; the drop's events may have been sent")
-                  : Option.none()
-              )
+              ? timedOut()
               : this.error(operation, failure.reason, id, record.dispatch)
           ))
           if (outcome === "unsupported") {
@@ -1364,7 +1381,12 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
    * An HTML drag the page dispatches: the element and the target resolved now, in one
    * document, and the drag's events sent there from the isolated world, sharing one `DataTransfer`.
    */
-  private syntheticDrag(to: LocatorImpl, options: Locator.DragOptions | undefined, record: Operation.Record) {
+  private syntheticDrag(
+    to: LocatorImpl,
+    options: Locator.DragOptions | undefined,
+    record: Operation.Record,
+    unconfirmed: (hint: string) => () => Deadline.Timeout
+  ) {
     const operation = "Locator.dragTo"
     const owner = this.owner
     const id = record.id
@@ -1378,7 +1400,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
               ? Effect.succeed(found)
               : Effect.fail(this.error(
                 operation,
-                new Locator.NoMatch({ hint: `${locator.description} matched no one element as the drag began` }),
+                new Locator.NoMatch({ hint: `${locator.displayName} matched no one element as the drag began` }),
                 id
               ))
           )
@@ -1397,6 +1419,8 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         ))
       }
       const keys = options?.modifiers ?? []
+      // Before the drag's events are sent, a timeout says what its record shows
+      let timedOut = () => record.timeout(Option.none())
       const outcome = yield* Effect.gen(function*() {
         // The library's own function: the page's world where the backend makes no other
         const realm = yield* Evaluation.documentRealm(
@@ -1420,6 +1444,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           2
         )
         // From here the drag's events may have been sent
+        timedOut = unconfirmed("The page didn't answer before the deadline; the drag's events may have been sent")
         const result = yield* Evaluation.call(owner.runtime, {
           dispatch: record,
           realm,
@@ -1436,11 +1461,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         failure._tag === "Gone"
           ? failure.error
           : failure._tag === "Deadline"
-          ? record.timeout(
-            record.dispatch._tag === "MayHaveBeenSent"
-              ? Option.some("The page didn't answer before the deadline; the drag's events may have been sent")
-              : Option.none()
-          )
+          ? timedOut()
           : this.error(operation, failure.reason, id, record.dispatch)
       ))
       if (outcome === "unsupported") {
@@ -1490,7 +1511,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
   ) {
     return new Locator.LocatorError({
       operation,
-      locator: this.description,
+      locator: this.displayName,
       reason,
       diagnostics: Operation.diagnostics(id, { dispatch })
     })
@@ -1504,7 +1525,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       new Locator.StrictViolation({
         count: response.count,
         candidates: response.candidates,
-        suggestions: visible === 1 ? [`${this.description}.filter({ visible: true })`] : [],
+        suggestions: visible === 1 ? [`${this.displayName}.filter({ visible: true })`] : [],
         hint: response.frames !== undefined && visible !== 1
           ? `${response.count} elements match${where}, and a search across frames needs one frame; narrow the locator, or enter its frame with frame()`
           : visible === 1
@@ -1657,7 +1678,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       }
       return yield* answer(response, id)
     }).pipe(Operation.named(operation, {
-      attributes: { "browser.page.id": this.owner.page.id, "browser.locator": this.description }
+      attributes: { "browser.page.id": this.owner.page.id, "browser.locator": this.displayName }
     }))
   }
 
@@ -1765,7 +1786,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         ))
       }
     }).pipe(Operation.named(operation, {
-      attributes: { "browser.page.id": this.owner.page.id, "browser.locator": this.description }
+      attributes: { "browser.page.id": this.owner.page.id, "browser.locator": this.displayName }
     }))
   }
 
@@ -1828,9 +1849,13 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       /** For an HTML drag: send the gesture, or say it was done another way. */
       readonly draggable?: (
         record: Operation.Record,
-        io: { readonly disarm: Effect.Effect<Option.Option<string>> }
+        io: {
+          readonly disarm: Effect.Effect<Option.Option<string>>
+          readonly unconfirmed: (hint: string) => () => Deadline.Timeout
+        }
       ) => Effect.Effect<"gesture" | "done", Locator.LocatorError | Target.TargetGone | Deadline.Timeout>
       readonly position?: Mouse.Point | undefined
+      readonly button?: Mouse.Button | undefined
     } = {}
   ) {
     const owner = this.owner
@@ -1854,6 +1879,9 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           }
           if (Input.anyModifier(state, options?.modifiers ?? [])) {
             yield* this.requires(operation, "input.pointerModifiers", record.id)
+          }
+          if (extra.button === "back" || extra.button === "forward") {
+            yield* this.requires(operation, "input.sideButtons", record.id)
           }
           let target: { readonly x: number; readonly y: number; readonly frame?: Target.NavigableId } | undefined
           if (extra.target !== undefined) {
@@ -2085,6 +2113,8 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
    * input once. `perform` may ask for another round, only when a guard proved the page never saw the input. In a
    * frame, each round's point is translated into the page's viewport (`translate`), and input names the frame.
    * It succeeds with what `extra.result` reads from the `Ready` answer of the round it performed on, or nothing.
+   * A timeout once the input may have reached the page has one hint, whichever wait ends at the deadline: what
+   * `perform` said its input may have done (`io.unconfirmed`), or, where it said nothing, that the input was sent.
    */
   private act<A = void>(
     operation: string,
@@ -2101,6 +2131,11 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         ) => Effect.Effect<void, Locator.LocatorError | Target.TargetGone | Deadline.Timeout>
         /** Removes the guard the round armed: what stopped the gesture, if anything did. */
         readonly disarm: Effect.Effect<Option.Option<string>>
+        /**
+         * Says what the input `perform` sends from here may have done, the hint of the action's timeout while it may
+         * have reached the page, and returns that timeout, for `perform`'s own waits at the deadline to fail with.
+         */
+        readonly unconfirmed: (hint: string) => () => Deadline.Timeout
         readonly guardFill: (
           insert: Effect.Effect<void, Locator.LocatorError | Target.TargetGone | Deadline.Timeout>
         ) => Effect.Effect<
@@ -2131,6 +2166,8 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       // These actions happen in the round that applies them: once it is sent, the action may have happened, and
       // its answer says whether it did
       const inRound = Engine.appliesInRound(action)
+      // Where the cycle of scroll alignments for a covered target stands, carried from round to round
+      let alignment = 0
       const round = (cap: number, apply: boolean, stability?: string, final = false, sample = false) =>
         Effect.suspend(() => {
           return owner.page.execution.action(
@@ -2144,7 +2181,8 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
               action,
               apply,
               ...(sample ? { sample: true } : {}),
-              ...(stability === undefined ? {} : { stability })
+              ...(stability === undefined ? {} : { stability }),
+              ...(alignment === 0 ? {} : { alignment })
             },
             id,
             budget.at,
@@ -2180,14 +2218,13 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
               : this.sendFailure(operation, failure, record)
           )
         )
+      // What the input sent in this round may have done, as `perform` says it (`io.unconfirmed`)
+      let unconfirmed = sentInput
       // The record's phase says where the action stopped; the hint says why, from what it saw
       const hint = (noDocument?: string): Option.Option<string> => {
-        // Input that may have reached the page: a timeout after it can't say the action didn't happen
-        if (record.dispatch._tag === "MayHaveBeenSent") {
-          return Option.some(
-            "The input was sent and the browser hadn't confirmed it by the deadline; a dialog it opened may still be deciding"
-          )
-        }
+        // Input that may have reached the page: a timeout after it can't say the action didn't happen. The action's
+        // wait and `perform`'s own end at one deadline, in either order, so both give the same hint
+        if (record.dispatch._tag === "MayHaveBeenSent") return Option.some(unconfirmed)
         const reasons = record.history.map((each) => each.value as Engine.NotReady)
         const last = reasons.at(-1)
         // A page that rendered no frame in some rounds and one in others renders too seldom to tell the element
@@ -2216,6 +2253,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
             case "Final":
               return yield* Effect.fail(this.final(operation, response.final, id))
             case "NotReady":
+              if (response.alignment !== undefined) alignment = response.alignment
               for (const reason of response.history) record.observe(reason)
               // A round cut short before it checked anything adds nothing to what was seen
               return response.checked ? notReady(response.reason) : Option.none<Ready>()
@@ -2357,7 +2395,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           if (annotate !== undefined && !annotated && options?.trial !== true && annotatedActions.has(operation)) {
             annotated = true
             yield* annotate({
-              title: `${operation.slice("Locator.".length)} ${this.description}`,
+              title: `${operation.slice("Locator.".length)} ${this.displayName}`,
               point: first.value.response.point,
               box: this.boundingBox.pipe(
                 Effect.map(Option.map((box) => ({ x: box.x, y: box.y, width: box.width, height: box.height }))),
@@ -2385,9 +2423,15 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
             if (Option.isNone(again)) return "again" as const
             // A trial stops at the last check, holding the permit as the action would
             if (options?.trial === true) return { done: again.value.response }
+            unconfirmed = sentInput
             const done = yield* perform(again.value.response, {
               send: send(again.value),
               disarm,
+              unconfirmed: (said) => {
+                unconfirmed = said
+                return () =>
+                  record.timeout(record.dispatch._tag === "MayHaveBeenSent" ? Option.some(said) : Option.none())
+              },
               guardFill: (insert) => this.guardFill(operation, again.value.routed, record, insert)
             }, record)
             if (done === "done") return { done: again.value.response }
@@ -2415,7 +2459,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       Effect.raceFirst(Runtime.pageEnded(owner.page)),
       Operation.named(operation, {
         attributes: {
-          "browser.locator": this.description,
+          "browser.locator": this.displayName,
           "browser.page.id": owner.page.id,
           ...(options?.checks === undefined ? {} : { "browser.action.checks": JSON.stringify(options.checks) }),
           ...(extra.redacted === true ? { "browser.action.redacted": true } : {})
@@ -2442,10 +2486,10 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
     return pipeArguments(this, arguments)
   }
   override toString() {
-    return `Locator(${this.description})`
+    return `Locator(${this.displayName})`
   }
   toJSON() {
-    return { _id: "Locator", page: this.owner.page.id, locator: this.description }
+    return { _id: "Locator", page: this.owner.page.id, locator: this.displayName }
   }
 }
 

@@ -56,7 +56,7 @@ const elementBox = (
       return new Page.PageError({
         operation,
         reason: new Locator.NoMatch({
-          hint: `${locator.description}: a capture never waits, and Expect waits for what it expects`
+          hint: `${locator.displayName}: a capture never waits, and Expect waits for what it expects`
         }),
         diagnostics: Operation.diagnostics(id)
       })
@@ -68,7 +68,7 @@ const elementBox = (
           count: response.count,
           candidates: response.candidates,
           suggestions: [],
-          hint: `${response.count} elements match ${locator.description}, and a capture needs exactly one`
+          hint: `${response.count} elements match ${locator.displayName}, and a capture needs exactly one`
         }),
         diagnostics: Operation.diagnostics(id)
       })
@@ -82,7 +82,7 @@ const elementBox = (
         id,
         "area",
         "a locator that matches one element",
-        `${locator.description}: ${why}; a capture never waits, and Expect waits for what it expects`
+        `${locator.displayName}: ${why}; a capture never waits, and Expect waits for what it expects`
       )
     }
     let x = response.rect.x
@@ -234,16 +234,53 @@ const drawMasks = (
           record.id,
           "mask",
           "locators of the page",
-          `${locator.description}: the engine answered ${response._tag}`
+          `${locator.displayName}: the engine answered ${response._tag}`
         )
       )
     }), { discard: true })
 
 /**
- * Removes a capture's masks from every document it may have drawn them in; a document that went took them with
- * it. One that doesn't answer within 5 seconds keeps its boxes, and the capture's own result stays as it is.
+ * Adopts a stylesheet of `css` into every document of the page and each of its open shadow roots, adding each
+ * document to `documents` before the request is sent, so a capture cut short before the reply still removes it. A
+ * document that went before it answered took nothing with it.
  */
-const removeMasks = (
+const applyStyle = (
+  runtime: Runtime.Runtime,
+  page: Model.PageEntry,
+  css: string,
+  caret: boolean,
+  token: string,
+  documents: Set<Target.DocumentId>,
+  operation: string,
+  record: Operation.Record
+): Effect.Effect<void, Page.PageError | Target.TargetGone | Deadline.Timeout> =>
+  Effect.gen(function*() {
+    const state = yield* page.state.get
+    const all = [
+      ...(state.status._tag === "Open" ? [state.status.document.id] : []),
+      ...state.frames.flatMap((frame) => Option.toArray(frame.document))
+    ]
+    yield* Effect.forEach(all, (document) =>
+      Effect.gen(function*() {
+        documents.add(document)
+        const answer = yield* Runtime.sendToDocument(
+          runtime,
+          page,
+          document,
+          { op: "style", css, caret, token },
+          record.id
+        )
+          .pipe(Effect.mapError(failed(operation, record)))
+        if (Option.isNone(answer) || answer.value._tag === "Styled") return
+        return yield* Effect.die(new Error(`Page.screenshot: the engine answered ${answer.value._tag} to a style`))
+      }), { discard: true, concurrency: "unbounded" })
+  })
+
+/**
+ * Removes a capture's masks and stylesheet from every document it may have put them in; a document that went took
+ * them with it. One that doesn't answer within 5 seconds keeps them, and the capture's own result stays as it is.
+ */
+const removeDrawings = (
   runtime: Runtime.Runtime,
   page: Model.PageEntry,
   token: string,
@@ -254,6 +291,7 @@ const removeMasks = (
     documents,
     (document) =>
       Runtime.sendToDocument(runtime, page, document, { op: "unmask", token }, id).pipe(
+        Effect.andThen(Runtime.sendToDocument(runtime, page, document, { op: "unstyle", token }, id)),
         // Interruptible inside the release, so the bound can end it
         Effect.interruptible,
         BrowserClock.timeoutOption(5000),
@@ -265,8 +303,36 @@ const removeMasks = (
     Operation.detached
   )
 
-/** Distinguishes each capture's masks from another's drawn in the same document. */
-let masksDrawn = 0
+/** The part of the page's document its viewport shows, in CSS pixels, scrollbars excluded. */
+const viewportBox = (
+  runtime: Runtime.Runtime,
+  page: Model.PageEntry,
+  operation: string,
+  record: Operation.Record
+): Effect.Effect<Box, Page.PageError | Target.TargetGone | Deadline.Timeout> =>
+  Effect.gen(function*() {
+    const state = yield* page.state.get
+    const answer = state.status._tag === "Open"
+      ? yield* Runtime.sendToDocument(runtime, page, state.status.document.id, { op: "viewport" }, record.id).pipe(
+        Effect.mapError(failed(operation, record))
+      )
+      : Option.none()
+    if (Option.isNone(answer)) {
+      return yield* Effect.fail(
+        invalid(operation, record.id, "area", "a page whose document is there", "its document went")
+      )
+    }
+    if (answer.value._tag !== "Viewport") {
+      return yield* Effect.die(new Error(`Page.screenshot: the engine answered ${answer.value._tag} to a viewport`))
+    }
+    return answer.value.rect
+  })
+
+/** Distinguishes each capture's masks and stylesheet from another's in the same document. */
+let capturesDrawn = 0
+
+/** Hides the caret in every element, over any `caret-color` the page sets. */
+const hideCaret = "*, *::before, *::after { caret-color: transparent !important; }"
 
 /** `page.screenshot`. */
 export const screenshot = (
@@ -301,8 +367,36 @@ export const screenshot = (
         )
       )
     }
-    const prepared = Effect.gen(function*() {
-      let clip = Option.none<Box>()
+    const caret = options?.caret ?? "hide"
+    if (caret !== "hide" && caret !== "initial") {
+      return yield* Effect.fail(invalid(operation, id, "caret", `"hide" or "initial"`, `${String(caret)} isn't one`))
+    }
+    const css = [caret === "hide" ? hideCaret : "", options?.style ?? ""].filter((each) => each !== "").join("\n")
+    const masks = options?.mask ?? []
+    const beyondViewport = options?.beyondViewport ?? true
+    if (beyondViewport !== true && beyondViewport !== false) {
+      return yield* Effect.fail(
+        invalid(operation, id, "beyondViewport", "true or false", `${String(beyondViewport)} isn't one`)
+      )
+    }
+    if (!beyondViewport && area === "fullPage") {
+      return yield* Effect.fail(
+        invalid(
+          operation,
+          id,
+          "beyondViewport",
+          "true for a full-page capture",
+          "a full page extends beyond the viewport, and a capture doesn't resize it"
+        )
+      )
+    }
+    const clipScale = typeof area !== "string" && area.clip !== undefined ? area.clip.scale ?? 1 : 1
+    if (!(typeof clipScale === "number" && clipScale > 0 && Number.isFinite(clipScale))) {
+      return yield* Effect.fail(
+        invalid(operation, id, "area", "a clip scale that is a positive, finite number", `${clipScale} isn't one`)
+      )
+    }
+    const wholeClip = Effect.gen(function*() {
       if (typeof area !== "string" && area.clip !== undefined) {
         const { height, width, x, y } = area.clip
         if (!(width > 0 && height > 0 && Number.isFinite(x) && Number.isFinite(y))) {
@@ -310,7 +404,7 @@ export const screenshot = (
             invalid(operation, id, "area", "a clip with a positive width and height", `${width}×${height} isn't one`)
           )
         }
-        clip = Option.some({ x, y, width, height })
+        return Option.some<Box>({ x, y, width, height })
       }
       if (typeof area !== "string" && area.element !== undefined) {
         const locator = area.element
@@ -326,20 +420,67 @@ export const screenshot = (
             invalid(operation, id, "area", "an element in a frame that is there", "a frame on its way went")
           )
         }
-        clip = box
+        return box
       }
-      const masks = options?.mask ?? []
-      if (masks.length === 0) return yield* shoot(clip)
-      const token = `${id}:${++masksDrawn}`
-      return yield* Effect.acquireUseRelease(
-        Effect.sync(() => new Set<Target.DocumentId>()),
-        (documents) =>
-          drawMasks(runtime, page, masks, options?.maskColor ?? "#FF00FF", token, documents, operation, record).pipe(
-            Effect.andThen(shoot(clip))
-          ),
-        (documents) => removeMasks(runtime, page, token, documents, id)
-      )
+      return Option.none<Box>()
     })
+    // Cut to the part of the page the viewport shows, once for every backend, so each adapter takes a clip as ever
+    const areaClip = beyondViewport ? wholeClip : Effect.gen(function*() {
+      const whole = yield* wholeClip
+      if (Option.isNone(whole)) return whole
+      const view = yield* viewportBox(runtime, page, operation, record)
+      const box = whole.value
+      const left = Math.max(box.x, view.x)
+      const top = Math.max(box.y, view.y)
+      const right = Math.min(box.x + box.width, view.x + view.width)
+      const bottom = Math.min(box.y + box.height, view.y + view.height)
+      if (!(right > left && bottom > top)) {
+        return yield* Effect.fail(
+          invalid(
+            operation,
+            id,
+            "area",
+            "an area the viewport shows part of, with beyondViewport false",
+            `${box.width}×${box.height} at (${box.x}, ${box.y}) is wholly outside the viewport's ${view.width}×${view.height} at (${view.x}, ${view.y})`
+          )
+        )
+      }
+      return Option.some<Box>({ x: left, y: top, width: right - left, height: bottom - top })
+    })
+    // After the style, which can start transitions, and before the element is measured and the masks are drawn,
+    // so its box and theirs are where the capture shows them
+    const still = <A, E>(self: Effect.Effect<A, E>) =>
+      animations === "disabled" ? animationsStopped(runtime, page, operation, record, self) : self
+    const capture = masks.length === 0 && css === ""
+      ? still(Effect.flatMap(areaClip, (clip) => shoot(clip)))
+      : Effect.suspend(() => {
+        const token = `${id}:${++capturesDrawn}`
+        return Effect.acquireUseRelease(
+          Effect.sync(() => new Set<Target.DocumentId>()),
+          (documents) =>
+            Effect.gen(function*() {
+              // The style first, since it can move what the element's box and the masks are measured from
+              if (css !== "") {
+                yield* applyStyle(runtime, page, css, caret === "hide", token, documents, operation, record)
+              }
+              return yield* still(Effect.gen(function*() {
+                const clip = yield* areaClip
+                yield* drawMasks(
+                  runtime,
+                  page,
+                  masks,
+                  options?.maskColor ?? "#FF00FF",
+                  token,
+                  documents,
+                  operation,
+                  record
+                )
+                return yield* shoot(clip)
+              }))
+            }),
+          (documents) => removeDrawings(runtime, page, token, documents, id)
+        )
+      })
     const shoot = Effect.fnUntraced(function*(clip: Option.Option<Box>) {
       const captureOptions: Adapter.ScreenshotOptions = {
         format,
@@ -347,6 +488,7 @@ export const screenshot = (
         clip,
         fullPage: area === "fullPage",
         scale: options?.scale ?? "device",
+        clipScale,
         omitBackground: options?.omitBackground ?? false
       }
       record.markSent()
@@ -360,10 +502,6 @@ export const screenshot = (
           record.bound(capturing, () => Option.some("The browser didn't finish the capture before the deadline"))
       )
     })
-    // The animations stop before the element is measured, so its box is where the capture shows it
-    const capture = animations === "disabled"
-      ? animationsStopped(runtime, page, operation, record, prepared)
-      : prepared
     const guard = runtime.model.adapter.captureGuard
     return yield* (guard === undefined ? capture : guard.run(page.id, capture).pipe(
       Effect.mapError((error) =>

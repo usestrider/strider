@@ -221,6 +221,18 @@ const routes: Record<string, Route> = {
       response.end()
     })
   },
+  // A redirect to the `to` parameter, with the `status` parameter's redirect status (302 by default)
+  "/redirect-to": (request, response) => {
+    const params = new URL(request.url ?? "/", "http://site").searchParams
+    request.resume()
+    request.on("end", () => {
+      response.writeHead(Number(params.get("status") ?? 302), {
+        location: params.get("to") ?? "/echo",
+        "access-control-allow-origin": "*"
+      })
+      response.end()
+    })
+  },
   // Basic authentication: "strider" and "secret"
   "/auth": (request, response) => {
     const expected = `Basic ${Buffer.from("strider:secret").toString("base64")}`
@@ -345,6 +357,10 @@ self.addEventListener("fetch", (event) => {
 // a proxy's tunnel is cut, ends the socket too: http.Server's sockets are half-open, so it would stay open otherwise.
 const upgrade = (request: http.IncomingMessage, socket: net.Socket) => {
   socket.on("end", () => socket.end())
+  if (request.url?.startsWith("/ws-refused")) {
+    socket.end("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+    return
+  }
   const key = request.headers["sec-websocket-key"]
   const accept = createHash("sha1").update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest("base64")
   socket.write(

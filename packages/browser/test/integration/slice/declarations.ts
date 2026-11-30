@@ -10,6 +10,7 @@ import {
   Condition,
   Deadline,
   Declaration,
+  Device,
   Expect,
   Page,
   PageClock,
@@ -38,7 +39,14 @@ import type * as net from "node:net"
 import * as os from "node:os"
 import * as path from "node:path"
 import { site, tlsSite } from "../adapter/harness.ts"
-import { cachesFetches, responseRouteInFlight, status, supports, workerFetchesBypassCache } from "./capabilities.ts"
+import {
+  cachesFetches,
+  fullySupports,
+  responseRouteInFlight,
+  status,
+  supports,
+  workerFetchesBypassCache
+} from "./capabilities.ts"
 import * as SharedContext from "./sharedContext.ts"
 
 const timeout = 60_000
@@ -785,6 +793,102 @@ export const declarations = (
           }))
         }), timeout)
 
+      /**
+       * Runs `code` in a page whose route on `/redirect-to` continues with `change`, and reads what the redirect's
+       * target, the site's echo, saw. Where only a redirect's first hop pauses, the change can't reach a later hop,
+       * so the case checks only that the request arrived.
+       */
+      const redirected = Effect.fnUntraced(function*(
+        change: (request: HttpClientRequest.HttpClientRequest) => HttpClientRequest.HttpClientRequest,
+        code: string,
+        expected: ReadonlyArray<unknown>,
+        from?: string
+      ) {
+        const origin = from ?? (yield* site).origin
+        yield* Effect.scoped(Effect.gen(function*() {
+          const page = yield* SharedContext.newPage
+          const routed = yield* page.route(`${origin}/redirect-to**`, () =>
+            Route.continueWith(change))
+          const result = (yield* run(page, origin, code)) as ReadonlyArray<unknown>
+          assert.strictEqual(yield* routed.hits, 1)
+          if (yield* fullySupports("interception.redirects")) {
+            assert.deepStrictEqual(result, expected)
+          } else {
+            assert.strictEqual(result[0], expected[0])
+          }
+        }))
+      })
+
+      it.effect("carries a header a continue sets to the redirect's target", () =>
+        redirected(
+          HttpClientRequest.setHeader("x-set", "1"),
+          `const echo = await fetch('/redirect-to?to=/echo').then((r) => r.json());
+           return [echo.url, echo.headers['x-set'] ?? null]`,
+          ["/echo", "1"]
+        ), timeout)
+
+      it.effect("carries a later route restoring the original header through the next redirect", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            const seen: Array<string | undefined> = []
+            yield* page.route(`${origin}/redirect-to**`, (intercepted) => {
+              const later = new URL(intercepted.request.url).searchParams.has("later")
+              seen.push(intercepted.request.headers["x-chain"])
+              return Route.continueWith(HttpClientRequest.setHeader("x-chain", later ? "original" : "changed"))
+            })
+            const next = `/redirect-to?later=1&to=/echo`
+            const result = yield* run(
+              page,
+              origin,
+              `return fetch('/redirect-to?to=${encodeURIComponent(next)}', {
+              headers: { 'x-chain': 'original' }
+            }).then((r) => r.json()).then((r) => r.headers['x-chain'])`
+            )
+            if (yield* fullySupports("interception.redirects")) {
+              assert.deepStrictEqual(seen, ["original", "changed"])
+              assert.strictEqual(result, "original")
+            }
+          }))
+        }), timeout)
+
+      it.effect("keeps a header a continue removes off the redirect's target", () =>
+        redirected(
+          HttpClientRequest.removeHeader("x-removed"),
+          `const echo = await fetch('/redirect-to?to=/echo', { headers: { 'x-removed': '1' } }).then((r) => r.json());
+           return [echo.url, echo.headers['x-removed'] ?? null]`,
+          ["/echo", null]
+        ), timeout)
+
+      it.effect("carries a set header, but not the body's headers, when a redirect turns a POST into a GET", () =>
+        redirected(
+          HttpClientRequest.setHeader("x-set", "1"),
+          `const echo = await fetch('/redirect-to?status=303&to=/echo', { method: 'POST', headers: { 'content-type': 'text/plain' }, body: 'hello' }).then((r) => r.json());
+           return [echo.url, echo.method, echo.headers['x-set'] ?? null, echo.headers['content-type'] ?? null, echo.body]`,
+          ["/echo", "GET", "1", null, ""]
+        ), timeout)
+
+      it.effect("carries a header a continue sets to a cross-origin redirect's target", () =>
+        Effect.gen(function*() {
+          const { crossSite, origin } = yield* site
+          const code = `const echo = await fetch('/redirect-to?to=${
+            encodeURIComponent(`${crossSite}/echo`)
+          }').then((r) => r.json());
+             return [echo.url, echo.headers.host, echo.headers['x-set'] ?? null, echo.headers.origin ?? null]`
+          // The hop keeps the Origin the browser sends it without a route
+          const unrouted = (yield* Effect.scoped(
+            Effect.flatMap(SharedContext.newPage, (page) =>
+              run(page, origin, code))
+          )) as ReadonlyArray<unknown>
+          yield* redirected(
+            HttpClientRequest.setHeader("x-set", "1"),
+            code,
+            ["/echo", new URL(crossSite).host, "1", unrouted[3]],
+            origin
+          )
+        }), timeout)
+
       it.effect("ends a changed request's chain with a fulfill, an abort, a failure, or the default", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
@@ -1244,8 +1348,10 @@ export const declarations = (
                 password: Redacted.make("secret")
               }
             })
-            yield* canceled.context.route("**", () => Route.fallthrough, { phase: "auth" })
-            const cancel = yield* canceled.route("**", () => Route.continue, { phase: "auth" })
+            yield* canceled.context.route("**", () =>
+              Route.fallthrough, { phase: "auth" })
+            const cancel = yield* canceled.route("**", () =>
+              Route.continue, { phase: "auth" })
             yield* canceled.goto(`${origin}/auth`)
             yield* canceled.getByText("who are you?").pipe(Expect.toBeVisible)
             yield* cancel.remove
@@ -1350,13 +1456,16 @@ export const declarations = (
                   }
                 })
                 server.once("error", reject)
-                server.listen(0, "127.0.0.1", () => resolve(server))
+                server.listen(0, "127.0.0.1", () =>
+                  resolve(server))
               })
             ),
             (server) =>
               Effect.promise(() =>
                 new Promise<void>((resolve) => {
-                  server.close(() => resolve())
+                  server.close(() =>
+                    resolve()
+                  )
                   server.closeAllConnections()
                 })
               )
@@ -1837,6 +1946,36 @@ export const declarations = (
           }))
         }), timeout)
 
+      it.effect("gives a page a device's width, scale, user agent, and touch, or fails naming what it can't", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const device = Device.descriptors["Pixel 7"]
+            const page = yield* SharedContext.newPage
+            const emulated = page.emulate(device)
+            // A device's fields are declared in this order, and the first the backend can't apply is named
+            for (const capability of ["emulation.viewport.mobile", "emulation.userAgent", "emulation.touch"]) {
+              if (yield* supports(capability)) {
+                continue
+              }
+              const error = yield* Effect.flip(emulated)
+              assert(Declaration.isDeclarationError(error) && error.reason._tag === "Unsupported", String(error))
+              assert.strictEqual((error.reason as { capability: string }).capability, capability)
+              return
+            }
+            yield* emulated
+            assert.deepStrictEqual(
+              yield* run(
+                page,
+                origin,
+                "return [innerWidth, devicePixelRatio, navigator.userAgent, navigator.maxTouchPoints]",
+                "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+              ),
+              [device.viewport.width, device.viewport.deviceScaleFactor, device.userAgent, 5]
+            )
+          }))
+        }), timeout)
+
       it.effect("emulates each field, or fails naming what the backend can't", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
@@ -2125,17 +2264,25 @@ export const declarations = (
             const first = yield* run(
               page,
               origin,
-              `const worker = new Worker(URL.createObjectURL(new Blob(["onmessage = () => postMessage([self.__marked ?? 'none', Date.now()])"], { type: "text/javascript" })))
+              `const worker = new Worker(URL.createObjectURL(new Blob(["const signal = AbortSignal.timeout(1000); onmessage = () => postMessage([self.__marked ?? 'none', Date.now(), self.Temporal?.Now.instant().epochMilliseconds ?? null, signal.aborted, signal.reason?.message ?? null])"], { type: "text/javascript" })))
               window.ask = () => new Promise((resolve) => { worker.onmessage = (event) => resolve(event.data); worker.postMessage(0) })
               return await window.ask()`
             )
-            assert.deepStrictEqual(first, ["yes", start])
+            // `Temporal.Now` and `AbortSignal.timeout` follow the clock there too
+            assert.deepStrictEqual(first, ["yes", start, start, false, null])
             // An operation reaches the worker as it reaches the page's documents
             yield* page.clock.adjust("1 hour")
             const later = yield* page.evaluateInMainWorld(() =>
-              (window as unknown as { ask: () => Promise<[string, number]> }).ask()
+              (window as unknown as { ask: () => Promise<[string, number, number, boolean, string]> }).ask()
             )
-            assert.deepStrictEqual(later, ["yes", start + 3_600_000])
+            // With the browser's own message, which the main-world case reads natively
+            assert.deepStrictEqual(later, [
+              "yes",
+              start + 3_600_000,
+              start + 3_600_000,
+              true,
+              name === "Chromium" ? "signal timed out" : "The operation timed out."
+            ])
             // A script in workers comes after only scripts that run there too
             const documentsOnly = yield* page.addInitScript({ source: "self.__other = 1" })
             const refused = yield* Effect.flip(
@@ -2594,6 +2741,158 @@ export const declarations = (
             yield* page.evaluateInMainWorld(() => [Reflect.get(window, "__fired"), Date.now()]),
             [[5000], 5000]
           )
+        })), timeout)
+
+      it.effect("reports a fixed clock's time from Temporal.Now, in the zone given or the page's own", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.clock.install({ mode: "fixed", at: "2030-05-05T05:05:05.123Z" })
+            const read = yield* run(
+              page,
+              origin,
+              `const Now = globalThis.Temporal?.Now
+              if (Now === undefined) return "Temporal" in globalThis ? "present" : null
+              return [
+                Now.instant().epochMilliseconds,
+                Now.zonedDateTimeISO("Asia/Tokyo").toString(),
+                Now.zonedDateTimeISO().epochMilliseconds,
+                Now.zonedDateTimeISO().timeZoneId === Now.timeZoneId(),
+                Now.plainDateTimeISO("UTC").toString(),
+                Now.plainDateISO("Asia/Tokyo").toString(),
+                Now.plainTimeISO("UTC").toString()
+              ]`
+            )
+            // A browser without Temporal keeps it absent
+            if (read === null) {
+              return
+            }
+            assert.deepStrictEqual(read, [
+              1904187905123,
+              "2030-05-05T14:05:05.123+09:00[Asia/Tokyo]",
+              1904187905123,
+              true,
+              "2030-05-05T05:05:05.123",
+              "2030-05-05",
+              "05:05:05.123"
+            ])
+          }))
+        }), timeout)
+
+      it.effect("aborts AbortSignal.timeout's signal on the clock's timeline, with the browser's TimeoutError", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(fixtureUrl(origin, "<p>clock</p>"), { waitUntil: "load" })
+            // The browser's own message, before the clock replaces it
+            const native = yield* page.evaluateInMainWorld(() =>
+              new Promise<string>((resolve) => {
+                const signal = AbortSignal.timeout(0)
+                signal.onabort = () =>
+                  resolve((signal.reason as DOMException).message)
+              })
+            )
+            yield* page.clock.install({ mode: "controlled", at: 1000 })
+            yield* page.evaluateInMainWorld(() => {
+              Reflect.set(window, "__signal", AbortSignal.timeout(1000))
+            })
+            const read = page.evaluateInMainWorld(() => {
+              const signal = Reflect.get(window, "__signal") as AbortSignal
+              const reason = signal.reason as DOMException | undefined
+              return [
+                signal.aborted,
+                reason instanceof DOMException ? [reason.name, reason.message, reason.code] : null
+              ] as const
+            })
+            yield* page.clock.adjust(999)
+            assert.deepStrictEqual(yield* read, [false, null])
+            yield* page.clock.adjust(1)
+            assert.deepStrictEqual(yield* read, [true, ["TimeoutError", native, 23]])
+          }))
+        }), timeout)
+
+      it.effect("keeps AbortSignal.timeout argument conversion native under the clock", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const page = yield* SharedContext.newPage
+          const read = page.evaluateInMainWorld(() => {
+            const inputs = [
+              -0.5,
+              1n,
+              {
+                valueOf: () =>
+                  1n
+              },
+              NaN,
+              Infinity,
+              -1,
+              0,
+              "2",
+              Number.MAX_SAFE_INTEGER,
+              2 ** 53
+            ]
+            return inputs.map((value) => {
+              try {
+                AbortSignal.timeout(value as number)
+                return "accepted"
+              } catch (error) {
+                return (error as Error).name
+              }
+            })
+          })
+          const native = yield* read
+          yield* page.clock.install({ mode: "controlled", at: 1000 })
+          assert.deepStrictEqual(yield* read, native)
+        })), timeout)
+
+      it.effect("keeps AbortSignal.timeout's native message when the page limits error stacks", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const page = yield* SharedContext.newPage
+          const native = yield* page.evaluateInMainWorld(() =>
+            new Promise<string>((resolve) => {
+              const signal = AbortSignal.timeout(0)
+              signal.onabort = () =>
+                resolve((signal.reason as DOMException).message)
+              Reflect.set(Error, "stackTraceLimit", 0)
+            })
+          )
+          yield* page.clock.install({ mode: "controlled", at: 1000 })
+          yield* page.evaluateInMainWorld(() => {
+            Reflect.set(window, "__signal", AbortSignal.timeout(1))
+          })
+          yield* page.clock.adjust(1)
+          assert.strictEqual(
+            yield* page.evaluateInMainWorld(() =>
+              ((Reflect.get(window, "__signal") as AbortSignal).reason as DOMException).message
+            ),
+            native
+          )
+        })), timeout)
+
+      it.effect("moves AbortSignal.timeout through clock resume, pauseAt and setTime", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const page = yield* SharedContext.newPage
+          yield* page.clock.install({ mode: "controlled", at: 1000 })
+          yield* page.evaluateInMainWorld(() => {
+            Reflect.set(window, "__signals", [AbortSignal.timeout(60_000), AbortSignal.timeout(180_000)])
+          })
+          const read = page.evaluateInMainWorld(() =>
+            (Reflect.get(window, "__signals") as Array<AbortSignal>).map((signal) =>
+              signal.aborted
+            )
+          )
+          yield* page.clock.resume
+          yield* page.clock.pauseAt(121_000)
+          assert.deepStrictEqual(yield* read, [true, false])
+          // A timeout created while paused has an exact deadline on the controlled timeline.
+          yield* page.evaluateInMainWorld(() => {
+            ;(Reflect.get(window, "__signals") as Array<AbortSignal>).push(AbortSignal.timeout(1000))
+          })
+          yield* page.clock.setTime(121_999)
+          assert.deepStrictEqual(yield* read, [true, false, false])
+          yield* page.clock.setTime(122_000)
+          assert.deepStrictEqual(yield* read, [true, false, true])
         })), timeout)
 
       it.effect("moves a running clock by an adjustment, firing its timers, and keeps it running", () =>

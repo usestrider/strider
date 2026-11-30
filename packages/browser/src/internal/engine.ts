@@ -55,6 +55,7 @@ export type Step =
     readonly _tag: "Role"
     readonly role: string
     readonly name: TextMatcher | null
+    readonly description: TextMatcher | null
     readonly includeHidden: boolean
     readonly level?: number | undefined
     readonly checked?: boolean | undefined
@@ -207,7 +208,8 @@ export type Expectation =
   | { readonly _tag: "Hidden" }
   | { readonly _tag: "Enabled" }
   | { readonly _tag: "Disabled" }
-  | { readonly _tag: "Checked" }
+  /** The one match is checked, unchecked, or, with `"indeterminate"`, in its mixed state. */
+  | { readonly _tag: "Checked"; readonly expected: "checked" | "unchecked" | "indeterminate" }
   | { readonly _tag: "Focused" }
   | { readonly _tag: "Editable" }
   | { readonly _tag: "Empty" }
@@ -408,6 +410,12 @@ export type Request =
     readonly apply: boolean
     /** Capture stability for immediate revalidation, or consume the returned token. Expires at the next frame. */
     readonly stability?: string
+    /**
+     * Where the cycle of scroll alignments for a covered target stands, as an earlier round of the action
+     * answered it (`NotReady.alignment`).
+     * @default 0
+     */
+    readonly alignment?: number
   }
   /** Removes the guard an action armed, and says whether it stopped the gesture. */
   | { readonly op: "disarm" }
@@ -512,8 +520,13 @@ export type Request =
    * cancelled play again, and those that start are no longer stopped.
    */
   | { readonly op: "animationsResume"; readonly token: string }
-  /** The document's doctype and HTML. */
-  | { readonly op: "html" }
+  /**
+   * The document's doctype and HTML. With `includeShadow`, each open shadow root is serialized inside its host as
+   * declarative shadow DOM, a `<template shadowrootmode="open">` before the host's children.
+   */
+  | { readonly op: "html"; readonly includeShadow?: boolean | undefined }
+  /** The part of the document the viewport shows, in the document's CSS pixels, scrollbars excluded. */
+  | { readonly op: "viewport" }
   /** Draws the page's overlays as they now are, over the document, or removes them all when there are none. */
   | { readonly op: "overlay"; readonly overlays: ReadonlyArray<OverlayItem>; readonly hidden: boolean }
   /**
@@ -523,6 +536,16 @@ export type Request =
   | { readonly op: "mask"; readonly steps: ReadonlyArray<Step>; readonly color: string; readonly token: string }
   /** Removes the boxes `mask` drew with this token, and no others. */
   | { readonly op: "unmask"; readonly token: string }
+  /**
+   * Adopts a stylesheet of `css` into the document and each of its open shadow roots, for a capture: it stays
+   * until `unstyle` with the same token. With `caret`, a focused element whose caret the stylesheet can't hide,
+   * such as one whose own inline declaration is `!important`, gets a transparent caret in its inline style too,
+   * as does each element focused while any capture holds the caret hidden; those come back as they were when the
+   * last such capture is unstyled. A token already styled adds nothing.
+   */
+  | { readonly op: "style"; readonly css: string; readonly caret: boolean; readonly token: string }
+  /** Removes the stylesheet `style` adopted with this token, and no other. */
+  | { readonly op: "unstyle"; readonly token: string }
 
 /** One overlay: the caller's HTML, or a chapter's title card, fading out once it is `leaving`. */
 export type OverlayItem =
@@ -568,6 +591,7 @@ const NormalizedStep = Schema.Union([
   Schema.TaggedStruct("Role", {
     role: Schema.String,
     name: Schema.NullOr(ExactMatcher),
+    description: Schema.Null,
     includeHidden: Schema.Boolean
   }),
   Schema.TaggedStruct("Label", { matcher: ExactMatcher }),
@@ -606,6 +630,8 @@ export const Response = Schema.Union([
     /** Each reason seen this round, de-duplicated in order. */
     history: Schema.Array(NotReady),
     scrolled: Schema.Boolean,
+    /** Where the cycle of scroll alignments for a covered target stands, for the action's next round. */
+    alignment: Schema.optionalKey(Schema.Number),
     /**
      * Whether the round recorded reportable evidence in history. An incomplete stability baseline adds none,
      * even with rendered disabled; an observed blocker or established instability does.
@@ -624,6 +650,8 @@ export const Response = Schema.Union([
   Schema.TaggedStruct("Masked", { count: Schema.Number }),
   /** A `mask` whose color isn't a CSS color: nothing was drawn. */
   Schema.TaggedStruct("InvalidColor", {}),
+  /** A `style` adopted, or an `unstyle` removed. */
+  Schema.TaggedStruct("Styled", {}),
   Schema.TaggedStruct("Inserted", { inserted: Schema.Boolean }),
   /** The focused element is the `index`th of the document's frames, in the order a `"iframe, frame"` query finds them. */
   Schema.TaggedStruct("InFrame", { index: Schema.Number }),
@@ -701,6 +729,9 @@ export const Response = Schema.Union([
   Schema.TaggedStruct("Rect", {
     rect: Schema.Struct({ x: Schema.Number, y: Schema.Number, width: Schema.Number, height: Schema.Number }),
     scroll: Point
+  }),
+  Schema.TaggedStruct("Viewport", {
+    rect: Schema.Struct({ x: Schema.Number, y: Schema.Number, width: Schema.Number, height: Schema.Number })
   }),
   Schema.TaggedStruct("StaleRef", { why: Stale })
 ])
@@ -798,6 +829,14 @@ export function engine(render: (root: SnapNode) => string) {
     clientWidth: getter(Element.prototype, "clientWidth"),
     clientHeight: getter(Element.prototype, "clientHeight"),
     shadowRoot: getter(Element.prototype, "shadowRoot"),
+    attachShadow: method(Element.prototype, "attachShadow"),
+    getHTML: method(Element.prototype, "getHTML"),
+    appendChild: method(Node.prototype, "appendChild"),
+    removeChild: method(Node.prototype, "removeChild"),
+    templateContent: getter(HTMLTemplateElement.prototype, "content"),
+    implementation: getter(Document.prototype, "implementation"),
+    createHTMLDocument: method(DOMImplementation.prototype, "createHTMLDocument"),
+    importNode: method(Document.prototype, "importNode"),
     assignedSlot: getter(Element.prototype, "assignedSlot"),
     getAttribute: method(Element.prototype, "getAttribute"),
     hasAttribute: method(Element.prototype, "hasAttribute"),
@@ -832,8 +871,11 @@ export function engine(render: (root: SnapNode) => string) {
     createElement: method(Document.prototype, "createElement"),
     evaluate: method(Document.prototype, "evaluate"),
     snapshotLength: getter(XPathResult.prototype, "snapshotLength"),
-    snapshotItem: method(XPathResult.prototype, "snapshotItem")
+    snapshotItem: method(XPathResult.prototype, "snapshotItem"),
+    serializeToString: method(XMLSerializer.prototype, "serializeToString")
   }
+  /** The serializer the doctype is read with, made once as the engine loads. */
+  const xmlSerializer = new XMLSerializer()
   /** `document.evaluate`'s result type, read once, like the methods above, so a replaced `XPathResult` can't change it. */
   const ORDERED_NODE_SNAPSHOT_TYPE = XPathResult.ORDERED_NODE_SNAPSHOT_TYPE
   // The labelable elements, each with its own `labels` getter
@@ -1065,6 +1107,141 @@ export function engine(render: (root: SnapNode) => string) {
       maskHost = maskRoot = null
     }
     return { _tag: "Masked", count: 0 }
+  }
+
+  /**
+   * Each capture's stylesheet, by its token, and the roots it was adopted into. An adopted stylesheet adds no node,
+   * so the document's HTML and queries never see it.
+   */
+  const captureStyles = new Map<
+    string,
+    {
+      readonly sheet: CSSStyleSheet
+      readonly roots: Array<DocumentOrShadowRoot>
+      /** Whether the capture holds the caret hidden. */
+      readonly caret: boolean
+    }
+  >()
+  /**
+   * The page's one inline caret override, shared by every capture that hides the caret: the tokens holding it,
+   * and each element it made transparent, with its inline caret color, priority and `style` attribute before. It
+   * follows focus while held, and puts every element back when the last capture lets go.
+   */
+  const caretTokens = new Set<string>()
+  const caretSaved = new Map<
+    HTMLElement,
+    { readonly value: string; readonly priority: string; readonly attribute: boolean }
+  >()
+  const StyleSheet = CSSStyleSheet
+  const styleDom = {
+    replaceSync: method(CSSStyleSheet.prototype, "replaceSync"),
+    adopted: (root: DocumentOrShadowRoot) =>
+      Object.getOwnPropertyDescriptor(
+        root instanceof ShadowRoot ? ShadowRoot.prototype : Document.prototype,
+        "adoptedStyleSheets"
+      )!,
+    shadowActiveElement: getter(ShadowRoot.prototype, "activeElement"),
+    getPropertyValue: method(CSSStyleDeclaration.prototype, "getPropertyValue"),
+    getPropertyPriority: method(CSSStyleDeclaration.prototype, "getPropertyPriority"),
+    setProperty: method(CSSStyleDeclaration.prototype, "setProperty"),
+    removeProperty: method(CSSStyleDeclaration.prototype, "removeProperty"),
+    removeAttribute: method(Element.prototype, "removeAttribute"),
+    style: getter(HTMLElement.prototype, "style")
+  }
+  /**
+   * The focused element, inside the open shadow roots that hold it: the only one that paints a caret. Each open
+   * shadow root on the way is passed to `visit`.
+   */
+  const deepActiveElement = (visit?: (shadow: ShadowRoot) => void): Element | null => {
+    let element = dom.activeElement(document)
+    for (;;) {
+      const shadow = element === null ? null : dom.shadowRoot(element)
+      const inner = shadow === null ? null : styleDom.shadowActiveElement(shadow)
+      if (inner === null || inner === undefined) return element
+      visit?.(shadow!)
+      element = inner
+    }
+  }
+  /**
+   * Makes the focused element's caret transparent in its inline style when the stylesheet couldn't, as an inline
+   * `!important` color or a stronger `!important` rule keeps it, recording what it was the first time. It is
+   * applied again on every focus, as the page may have changed the inline color since.
+   */
+  const hideFocusedCaret = () => {
+    const element = deepActiveElement(followFocusIn)
+    if (!(element instanceof HTMLElement)) return
+    const color = getComputedStyle(element).caretColor
+    if (color === "transparent" || color === "rgba(0, 0, 0, 0)") return
+    const declaration = styleDom.style(element)
+    if (!caretSaved.has(element)) {
+      caretSaved.set(element, {
+        value: styleDom.getPropertyValue(declaration, "caret-color"),
+        priority: styleDom.getPropertyPriority(declaration, "caret-color"),
+        attribute: dom.hasAttribute(element, "style")
+      })
+    }
+    styleDom.setProperty(declaration, "caret-color", "transparent", "important")
+  }
+  /**
+   * The open shadow roots listened to while the caret is held, besides the document. Focus moving between two
+   * elements of one shadow root never leaves it, as `focusin`'s target and related target both retarget to the
+   * host, so each root focus is in or enters gets a listener of its own.
+   */
+  const caretRoots = new Set<ShadowRoot>()
+  const onFocusIn = () => hideFocusedCaret()
+  const followFocusIn = (shadow: ShadowRoot) => {
+    if (caretRoots.has(shadow)) return
+    caretRoots.add(shadow)
+    dom.addEventListener(shadow, "focusin", onFocusIn, true)
+  }
+  const holdCaret = (token: string) => {
+    if (caretTokens.size === 0) dom.addEventListener(document, "focusin", onFocusIn, true)
+    caretTokens.add(token)
+    hideFocusedCaret()
+  }
+  const releaseCaret = (token: string) => {
+    if (!caretTokens.delete(token) || caretTokens.size > 0) return
+    dom.removeEventListener(document, "focusin", onFocusIn, true)
+    for (const shadow of caretRoots) dom.removeEventListener(shadow, "focusin", onFocusIn, true)
+    caretRoots.clear()
+    // An element that left the document is put back too, so nothing of the capture's stays on it
+    for (const [element, saved] of caretSaved) {
+      const declaration = styleDom.style(element)
+      if (saved.value === "") styleDom.removeProperty(declaration, "caret-color")
+      else styleDom.setProperty(declaration, "caret-color", saved.value, saved.priority)
+      // An element that had no style attribute is left without one
+      if (!saved.attribute && declaration.length === 0) styleDom.removeAttribute(element, "style")
+    }
+    caretSaved.clear()
+  }
+  const style = (request: Extract<Request, { op: "style" }>): Response => {
+    if (captureStyles.has(request.token)) return { _tag: "Styled" }
+    const sheet = new StyleSheet()
+    styleDom.replaceSync(sheet, request.css)
+    const roots: Array<DocumentOrShadowRoot> = [document]
+    for (const element of elementsUnder(document)) {
+      const shadow = dom.shadowRoot(element)
+      if (shadow !== null) roots.push(shadow)
+    }
+    for (const root of roots) {
+      const adopted = styleDom.adopted(root)
+      call(adopted.set!, root, [[...call(adopted.get!, root, []) as ReadonlyArray<CSSStyleSheet>, sheet]])
+    }
+    captureStyles.set(request.token, { sheet, roots, caret: request.caret })
+    if (request.caret) holdCaret(request.token)
+    return { _tag: "Styled" }
+  }
+  const unstyle = (token: string): Response => {
+    const entry = captureStyles.get(token)
+    if (entry === undefined) return { _tag: "Styled" }
+    captureStyles.delete(token)
+    for (const root of entry.roots) {
+      const adopted = styleDom.adopted(root)
+      const sheets = call(adopted.get!, root, []) as ReadonlyArray<CSSStyleSheet>
+      call(adopted.set!, root, [sheets.filter((sheet) => sheet !== entry.sheet)])
+    }
+    if (entry.caret) releaseCaret(token)
+    return { _tag: "Styled" }
   }
 
   /**
@@ -1794,10 +1971,11 @@ export function engine(render: (root: SnapNode) => string) {
   // Accessible names (accname 1.2)
   /**
    * Where an element's own name came from, of the sources its description could otherwise come from, or `label`
-   * for `aria-label` or `aria-labelledby`.
+   * for `aria-label` or `aria-labelledby`, kept apart for names that count hidden content, as the names are.
    */
   type NameSource = "label" | "native" | "content" | "title"
   const nameSources = new Map<Element, NameSource>()
+  const hiddenNameSources = new Map<Element, NameSource>()
 
   interface NameContext {
     readonly visited: Set<Element>
@@ -1996,12 +2174,14 @@ export function engine(render: (root: SnapNode) => string) {
   /**
    * Records which of the sources HTML-AAM also reads for a description gave the root its own name, however the
    * computation reached it, as through an `aria-labelledby` that names the root itself. Another element's
-   * sources only contribute, and aren't recorded, and neither is a name that counts hidden content, which no
-   * description reads. An `aria-labelledby` that names the root keeps the source its traversal of the root found.
+   * sources only contribute, and aren't recorded. A name that counts hidden content records into its own map,
+   * which the description that counts hidden content reads. An `aria-labelledby` that names the root keeps the
+   * source its traversal of the root found.
    */
   const nameSource = (context: NameContext, element: Element, source: NameSource): void => {
-    if (element !== nameRoot || context.includeHidden) return
-    if (source !== "label" || !nameSources.has(element)) nameSources.set(element, source)
+    if (element !== nameRoot) return
+    const sources = context.includeHidden ? hiddenNameSources : nameSources
+    if (source !== "label" || !sources.has(element)) sources.set(element, source)
   }
 
   /**
@@ -2179,6 +2359,7 @@ export function engine(render: (root: SnapNode) => string) {
   const nameCache = new Map<Element, string>()
   const hiddenNameCache = new Map<Element, string>()
   const descriptionCache = new Map<Element, string>()
+  const hiddenDescriptionCache = new Map<Element, string>()
   /** An element's accessible name, as a flat string. With `includeHidden`, hidden descendants count too. */
   const accessibleName = (element: Element, includeHidden: boolean): string => {
     const cache = includeHidden ? hiddenNameCache : nameCache
@@ -2238,27 +2419,28 @@ export function engine(render: (root: SnapNode) => string) {
    * `aria-describedby` names, when any exists, even if their text is empty; else `aria-description`, when
    * present; else, when it didn't give the name, a table's caption or a button, submit or reset input's value;
    * else a summary element's content, when `aria-label` or `aria-labelledby` gave the name; else the title, when
-   * it isn't the name.
+   * it isn't the name. With `includeHidden`, a hidden element has its description too, and hidden content counts.
    */
-  const accessibleDescription = (element: Element): string => {
-    const cached = descriptionCache.get(element)
+  const accessibleDescription = (element: Element, includeHidden: boolean): string => {
+    const cache = includeHidden ? hiddenDescriptionCache : descriptionCache
+    const cached = cache.get(element)
     if (cached !== undefined) return cached
     const compute = (): string => {
-      if (hiddenFromAccessibility(element)) return ""
-      const referenced = referencedText(element, "aria-describedby", false)
+      if (!includeHidden && hiddenFromAccessibility(element)) return ""
+      const referenced = referencedText(element, "aria-describedby", includeHidden)
       if (referenced !== null) return referenced
       const attribute = dom.getAttribute(element, "aria-description")
       if (attribute !== null) return attribute
-      accessibleName(element, false)
-      const source = nameSources.get(element)
+      accessibleName(element, includeHidden)
+      const source = (includeHidden ? hiddenNameSources : nameSources).get(element)
       // The host language's source, when the element has one and it didn't give the name, wins even when empty.
       if (source !== "native" && source !== "content") {
         if (element instanceof HTMLTableElement) {
           const caption = Array.from(dom.children(element)).find((child) => dom.localName(child) === "caption")
-          if (caption !== undefined) return nameOfElement(caption, referenceContext(caption, false))
+          if (caption !== undefined) return nameOfElement(caption, referenceContext(caption, includeHidden))
         } else if (dom.localName(element) === "summary") {
           if (source === "label") {
-            const context = referenceContext(element, false)
+            const context = referenceContext(element, includeHidden)
             context.visited.add(element)
             return contentOf(element, context)
           }
@@ -2269,7 +2451,7 @@ export function engine(render: (root: SnapNode) => string) {
       return source === "title" ? "" : dom.getAttribute(element, "title") ?? ""
     }
     const description = flatString(compute())
-    descriptionCache.set(element, description)
+    cache.set(element, description)
     return description
   }
 
@@ -2478,6 +2660,8 @@ export function engine(render: (root: SnapNode) => string) {
         return under.filter((element) =>
           roleOf(element) === step.role && (step.includeHidden || !hiddenFromAccessibility(element)) &&
           (step.name === null || matches(step.name, collapse(accessibleName(element, step.includeHidden)))) &&
+          (step.description === null ||
+            matches(step.description, collapse(accessibleDescription(element, step.includeHidden)))) &&
           (step.level === undefined || levelOf(element) === step.level) &&
           (step.checked === undefined || checkedState(element).state === step.checked) &&
           (step.pressed === undefined || pressedOf(element) === step.pressed) &&
@@ -3073,6 +3257,18 @@ export function engine(render: (root: SnapNode) => string) {
     })
   }
 
+  /**
+   * A covered target in view is scrolled with the next of these alignments, both axes, and checked again on the next
+   * rendering update. `nearest` is left out: it doesn't move an element already in view.
+   */
+  const coverAlignments = ["end", "center", "start"] as const
+  // It leaves `scrolled`, which says the target was scrolled into view, and allows that scroll once a round
+  const scrollAside = (element: Element, state: { alignment: number }) => {
+    const alignment = coverAlignments[state.alignment % coverAlignments.length]!
+    dom.scrollIntoView(element, { block: alignment, inline: alignment, behavior: "instant" })
+    state.alignment = (state.alignment + 1) % coverAlignments.length
+  }
+
   /** Keep integer-coordinate backends inside the fragment whenever it contains an integer point. */
   const fragmentCenter = (min: number, max: number): number => {
     const center = (min + max) / 2
@@ -3419,6 +3615,7 @@ export function engine(render: (root: SnapNode) => string) {
       seen: new Set<string>(),
       last: { _tag: "NoMatch" } as NotReady,
       scrolled: false,
+      alignment: request.alignment ?? 0,
       frames: 0,
       sampled: false,
       tracked: null as Element | null,
@@ -3442,6 +3639,7 @@ export function engine(render: (root: SnapNode) => string) {
     reason: state.last,
     history: state.history,
     scrolled: state.scrolled,
+    alignment: state.alignment,
     // Sampling a stability baseline is progress, not failure evidence. Only noteAction records evidence.
     checked: state.history.length > 0
   })
@@ -3559,7 +3757,10 @@ export function engine(render: (root: SnapNode) => string) {
         if (point === null) reason = { _tag: "OutsideViewport" }
         else if (checks.receivesPointer) {
           const hit = hitTarget(point.x, point.y)
-          if (hit === null || !flatContains(pointerRecipient(element), hit)) reason = missed(element, hit)
+          if (hit === null || !flatContains(pointerRecipient(element), hit)) {
+            reason = missed(element, hit)
+            if (reason._tag === "Covered" && checks.inViewport) scrollAside(element, state)
+          }
         }
       }
       if (reason === null && element !== undefined && action._tag === "Select") {
@@ -3990,10 +4191,19 @@ export function engine(render: (root: SnapNode) => string) {
       case "Disabled":
         return { passed: !enabledControl(element), observed: enabledControl(element) ? "enabled" : "disabled" }
       case "Checked": {
-        const checked = checkedOf(element)
+        // Checked and unchecked read what isChecked reads; a mixed state is observed as indeterminate either way
+        const { checked, state } = checkedState(element)
         return {
-          passed: checked === true,
-          observed: checked === null ? "not checkable" : checked ? "checked" : "unchecked"
+          passed: expectation.expected === "indeterminate"
+            ? state === "mixed"
+            : checked === (expectation.expected === "checked"),
+          observed: checked === null
+            ? "not checkable"
+            : state === "mixed"
+            ? "indeterminate"
+            : checked
+            ? "checked"
+            : "unchecked"
         }
       }
       case "Focused": {
@@ -4021,7 +4231,7 @@ export function engine(render: (root: SnapNode) => string) {
       case "AccessibleDescription":
       case "AccessibleErrorMessage": {
         const text = expectation._tag === "AccessibleDescription"
-          ? accessibleDescription(element)
+          ? accessibleDescription(element, false)
           : accessibleErrorMessage(element)
         const matches = accessibleTextMatches(text, expectation.expected, expectation.ignoreCase)
         return { passed: expectation.not ? !matches : matches, observed: text }
@@ -4478,7 +4688,9 @@ export function engine(render: (root: SnapNode) => string) {
     nameCache.clear()
     hiddenNameCache.clear()
     nameSources.clear()
+    hiddenNameSources.clear()
     descriptionCache.clear()
+    hiddenDescriptionCache.clear()
     inertness = undefined
     inertAncestors.clear()
     insideModal.clear()
@@ -4809,11 +5021,27 @@ export function engine(render: (root: SnapNode) => string) {
     }
   }
 
-  const html = (): Response => {
+  const viewport = (): Response => {
+    const visual = globalThis.visualViewport
+    return {
+      _tag: "Viewport",
+      rect: visual
+        ? { x: visual.pageLeft, y: visual.pageTop, width: visual.width, height: visual.height }
+        : {
+          x: scrollX,
+          y: scrollY,
+          width: document.documentElement.clientWidth,
+          height: document.documentElement.clientHeight
+        }
+    }
+  }
+
+  const html = (includeShadow: boolean): Response => {
     const type = dom.doctype(document)
-    const doctype = type === null ? "" : new XMLSerializer().serializeToString(type)
+    const doctype = type === null ? "" : dom.serializeToString(xmlSerializer, type)
     const root = dom.documentElement(document)
     if (root === null) return { _tag: "Read", value: doctype }
+    if (includeShadow) return { _tag: "Read", value: doctype + withShadow(root) }
     const hosts = [overlayHost, maskHost].filter((host): host is Element => host !== null && dom.contains(root, host))
     if (hosts.length === 0) return { _tag: "Read", value: doctype + dom.outerHTML(root) }
     // The library's hosts leave the page's HTML by node, wherever the page moved them: the document element is
@@ -4823,21 +5051,87 @@ export function engine(render: (root: SnapNode) => string) {
       const path: Array<number> = []
       for (let node: Node = host; node !== root;) {
         const parent = dom.parentNode(node)!
-        path.unshift(Array.prototype.indexOf.call(dom.childNodes(parent), node))
+        const siblings = dom.childNodes(parent)
+        let index = 0
+        while (siblings[index] !== node) index++
+        path.unshift(index)
         node = parent
       }
       return path
     })
-    const inert = document.implementation.createHTMLDocument("")
-    const copy = inert.importNode(root, true)
+    const inert = dom.createHTMLDocument(dom.implementation(document), "")
+    const copy = dom.importNode(inert, root, true) as Element
     // Every copy is found before any is removed, so one's removal doesn't move another's path
     const twins = paths.map((path) => {
       let twin: Node = copy
-      for (const index of path) twin = twin.childNodes[index]!
+      for (const index of path) twin = dom.childNodes(twin)[index]!
       return twin
     })
-    for (const twin of twins) twin.parentNode?.removeChild(twin)
-    return { _tag: "Read", value: doctype + (copy as Element).outerHTML }
+    for (const twin of twins) remove(twin)
+    return { _tag: "Read", value: doctype + dom.outerHTML(copy) }
+  }
+
+  /** Removes a node of a copy from its parent, if it has one. */
+  const remove = (node: Node): void => {
+    const parent = dom.parentNode(node)
+    if (parent !== null) dom.removeChild(parent, node)
+  }
+
+  /**
+   * `root`'s HTML with each open shadow root inside its host as declarative shadow DOM. The tree is copied into a
+   * document with no browsing context, as `html` copies it, and a copy keeps only the clonable shadow roots: walking
+   * the page's tree and the copy side by side, a template's contents included, each open root the copy lacks is
+   * attached again to its host's copy, with its mode and flags, and filled with copies of its children. The
+   * library's hosts are left out of the copy wherever they are, a shadow root included, and the page's tree is never
+   * touched.
+   */
+  const withShadow = (root: Element): string => {
+    const inert = dom.createHTMLDocument(dom.implementation(document), "")
+    const copy = dom.importNode(inert, root, true) as Element
+    const roots: Array<ShadowRoot> = []
+    const drawnTwins: Array<Node> = []
+    const walk = (node: Node, twin: Node): void => {
+      if (drawn(node)) {
+        drawnTwins.push(twin)
+        return
+      }
+      if (dom.nodeType(node) === Node.ELEMENT_NODE) {
+        const open = dom.shadowRoot(node as Element)
+        if (open !== null) {
+          // A clonable root was copied with its host; any other is attached to the copy and filled here
+          let twinRoot = dom.shadowRoot(twin as Element)
+          if (twinRoot === null) {
+            twinRoot = dom.attachShadow(twin as Element, {
+              mode: "open",
+              delegatesFocus: open.delegatesFocus,
+              slotAssignment: open.slotAssignment,
+              clonable: open.clonable,
+              serializable: open.serializable
+            })
+            for (const child of dom.childNodes(open)) dom.appendChild(twinRoot, dom.importNode(inert, child, true))
+          }
+          roots.push(twinRoot)
+          walk(open, twinRoot)
+        }
+        // A template's contents are a fragment of their own, not its children
+        if (
+          dom.localName(node as Element) === "template" &&
+          dom.namespaceURI(node as Element) === "http://www.w3.org/1999/xhtml"
+        ) {
+          walk(dom.templateContent(node as HTMLTemplateElement), dom.templateContent(twin as HTMLTemplateElement))
+        }
+      }
+      const children = dom.childNodes(node)
+      const twins = dom.childNodes(twin)
+      for (let index = 0; index < children.length; index++) walk(children[index]!, twins[index]!)
+    }
+    walk(root, copy)
+    // Every copy is found before any is removed, so one's removal doesn't misalign the walk
+    for (const twin of drawnTwins) remove(twin)
+    // `getHTML` serializes an element's children, so the copy is serialized from a parent of its own
+    const parent = dom.createElement(inert, "div")
+    dom.appendChild(parent, copy)
+    return dom.getHTML(parent, { shadowRoots: roots })
   }
 
   /** The queries a person would write for `target`, in order of preference, the first that finds only it. */
@@ -4864,7 +5158,13 @@ export function engine(render: (root: SnapNode) => string) {
       const role = roleOf(target)
       if (role !== null && role !== "generic" && role !== "none" && role !== "presentation") {
         const name = collapse(accessibleName(target, false))
-        yield [{ _tag: "Role", role, name: name === "" ? null : exact(name), includeHidden: false }]
+        yield [{
+          _tag: "Role",
+          role,
+          name: name === "" ? null : exact(name),
+          description: null,
+          includeHidden: false
+        }]
       }
       const label = labelTexts(target).find((text) => text !== "")
       if (label !== undefined) yield [{ _tag: "Label", matcher: exact(label) }]
@@ -5184,7 +5484,9 @@ export function engine(render: (root: SnapNode) => string) {
       nameCache.clear()
       hiddenNameCache.clear()
       nameSources.clear()
+      hiddenNameSources.clear()
       descriptionCache.clear()
+      hiddenDescriptionCache.clear()
       inertness = undefined
       inertAncestors.clear()
       insideModal.clear()
@@ -5273,13 +5575,19 @@ export function engine(render: (root: SnapNode) => string) {
         case "animationsResume":
           return JSON.stringify(resumeAnimations(request.token))
         case "html":
-          return JSON.stringify(html())
+          return JSON.stringify(html(request.includeShadow === true))
+        case "viewport":
+          return JSON.stringify(viewport())
         case "overlay":
           return JSON.stringify((drawOverlays ??= makeOverlays())(request))
         case "mask":
           return JSON.stringify(mask(request))
         case "unmask":
           return JSON.stringify(unmask(request.token))
+        case "style":
+          return JSON.stringify(style(request))
+        case "unstyle":
+          return JSON.stringify(unstyle(request.token))
         case "role":
           return JSON.stringify(
             {

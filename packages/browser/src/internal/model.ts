@@ -268,6 +268,12 @@ export interface DownloadState {
   readonly path: Option.Option<string>
 }
 
+/** A directory downloads go into: a temporary one made for a context's setup, removed with it, or a caller's. */
+export interface DownloadDirectory {
+  readonly path: string
+  readonly temporary: boolean
+}
+
 export interface DownloadEntry {
   readonly id: Download.Id
   /** Fixed: the page that started it, and its context. */
@@ -275,6 +281,8 @@ export interface DownloadEntry {
   readonly context: ContextEntry
   readonly url: Url.Url
   readonly suggestedFilename: string
+  /** Fixed when it begins: the directory its context sent it to then, if it set one. */
+  readonly directory?: DownloadDirectory | undefined
   readonly state: Readable<DownloadState>
 }
 
@@ -386,6 +394,8 @@ export interface PageEntry {
    * gesture holding `input`, the one state the fold doesn't write (CONCEPTS.md §5).
    */
   readonly inputState: Input.State
+  /** Where its main frame last committed a new document, among the events the fold publishes. */
+  readonly navigated: Events.Navigated
   readonly events: PageEvents
   /**
    * The id of the page, or of the frame, the backend says opened this one, which can name a page or frame the model
@@ -454,6 +464,8 @@ export interface ContextEntry {
   storageSources?: StorageSourceObserver | undefined
   timings?: Map<NetworkRequest.HopId, NetworkRequest.Timing> | undefined
   sizes?: Map<NetworkRequest.HopId, NetworkRequest.Sizes> | undefined
+  /** Where its downloads go now, set on each setup, a reclaim's included; none where it sets no directory. */
+  downloads?: DownloadDirectory | undefined
   readonly id: UserContext.Id
   /** Fixed: the default context exists for the whole connection. */
   readonly isDefault: boolean
@@ -577,7 +589,7 @@ export interface Model {
    */
   readonly closeApart: (
     page: Target.NavigableId,
-    options: { readonly runBeforeUnload: boolean }
+    options: Adapter.ClosePage
   ) => Effect.Effect<Fiber.Fiber<void, Adapter.AdapterError>>
   /**
    * Removes a context its creator's scope released, and waits for its end, after its pages', under the default

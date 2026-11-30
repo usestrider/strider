@@ -126,8 +126,18 @@ export const modifierBits = (modifiers: Adapter.Modifiers): number =>
   (modifiers.alt ? 1 : 0) | (modifiers.control ? 2 : 0) | (modifiers.meta ? 4 : 0) | (modifiers.shift ? 8 : 0)
 
 /** The first button `MouseEvent.buttons` says is held, or none. */
-export const heldButton = (buttons: number): "none" | "left" | "right" | "middle" =>
-  buttons & 1 ? "left" : buttons & 2 ? "right" : buttons & 4 ? "middle" : "none"
+export const heldButton = (buttons: number): "none" | "left" | "right" | "middle" | "back" | "forward" =>
+  buttons & 1
+    ? "left"
+    : buttons & 2
+    ? "right"
+    : buttons & 4
+    ? "middle"
+    : buttons & 8
+    ? "back"
+    : buttons & 16
+    ? "forward"
+    : "none"
 
 /** Each reason a request can fail with, as `Network.ErrorReason` names it: CDP's are the full list. */
 export const failReasons: Readonly<

@@ -181,8 +181,9 @@ The command runs without a browser or session. It can also [generate a skill](/d
 ### Inspecting a tab before taking control
 
 [Inspection access](/docs/pages/attaching#access-levels) gives a tool attached to your browser a page type with
-reads, snapshots, and screenshots, so it can read a tab you're using without changing it. Clicking or navigating
-requires taking control explicitly:
+reads, snapshots, and screenshots, so it can read a tab you're using without changing it. The one exception is the
+text caret: every screenshot hides it while the capture runs. Clicking or navigating requires taking control
+explicitly:
 
 ```ts
 import { Page } from "@usestrider/browser"
@@ -235,7 +236,8 @@ strider -s login stop
 
 The saved file contains plaintext credentials; keep it private at an explicit home-directory path.
 
-Start each task from that file while the saved login is valid. Each session gets its own copy of the cookies, localStorage, and IndexedDB,
+Start each task from that file while the saved login is valid. Each session gets its own copy of the cookies, localStorage,
+IndexedDB, and origin-private files,
 so multiple agents can work concurrently without sharing browser tabs. An agent checking orders starts its own session:
 
 ```sh

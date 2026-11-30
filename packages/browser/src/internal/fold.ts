@@ -70,7 +70,7 @@ const defaultSettings: Model.ContextSettings = {
 /** How a target's end ends its event streams: normally when it was closed, or with `TargetGone` otherwise. */
 const endOf = (reason: Target.CloseReason): Events.End => ({
   normal: reason._tag === "PageClosed" || reason._tag === "UserContextRemoved" ||
-    reason._tag === "NetworkConnectionClosed",
+    reason._tag === "NetworkConnectionClosed" || reason._tag === "NetworkConnectionFailed",
   reason
 })
 
@@ -241,10 +241,16 @@ export const make = Effect.fnUntraced(function*(options: {
   const workers = new Map<Target.RealmId, Model.WorkerEntry>()
   const downloads = new Map<Download.Id, Model.DownloadEntry>()
   const connections = new Map<NetworkConnection.Id, Model.ConnectionEntry>()
+<<<<<<< HEAD
   const prompts = new Map<Dialog.PromptId, Model.PromptEvent>()
   // Who is deciding each open dialog, recorded before the decision is sent, since a browser can report the close
   // before it answers the command that sent it
   const deciders = new Map<Dialog.PromptId, Model.DialogDecider>()
+=======
+  /** The error each connection reported, which its close then ends it with. */
+  const connectionErrors = new Map<NetworkConnection.Id, string>()
+  const prompts = new Map<Dialog.PromptId, Target.NavigableId>()
+>>>>>>> origin/main
   // Popups whose URL is still unknown, until their first navigation starts
   const popupUrls = new Map<
     Target.NavigableId,
@@ -288,8 +294,9 @@ export const make = Effect.fnUntraced(function*(options: {
     pageChannel: (events: Model.PageEvents) => Events.Channel<A>,
     contextChannel: (events: Model.ContextEvents) => Events.Channel<A>
   ) => {
-    if (Option.isSome(owner.page)) Events.publish(pageChannel(owner.page.value.events), value)
-    if (Option.isSome(owner.context)) Events.publish(contextChannel(owner.context.value.events), value)
+    const navigated = Option.isSome(owner.page) ? owner.page.value.navigated : undefined
+    if (Option.isSome(owner.page)) Events.publish(pageChannel(owner.page.value.events), value, navigated)
+    if (Option.isSome(owner.context)) Events.publish(contextChannel(owner.context.value.events), value, navigated)
   }
 
   const publishLifecycle = (page: Model.PageEntry, event: PageLifecycle.PageLifecycle) =>
@@ -374,6 +381,7 @@ export const make = Effect.fnUntraced(function*(options: {
 
   const endConnection = Effect.fnUntraced(function*(connection: Model.ConnectionEntry, reason: Target.CloseReason) {
     if (!connections.delete(connection.id)) return
+    connectionErrors.delete(connection.id)
     Events.end(connection.frames, endOf(reason))
     yield* Deferred.succeed(connection.closed, reason)
   })
@@ -606,6 +614,7 @@ export const make = Effect.fnUntraced(function*(options: {
             closed: yield* Deferred.make<Target.CloseReason>(),
             input: yield* Semaphore.make(1),
             inputState: Input.make(),
+            navigated: Events.navigated(),
             events: {
               popup: Events.make(target, cap),
               dialog: Events.make(target, cap),
@@ -726,6 +735,8 @@ export const make = Effect.fnUntraced(function*(options: {
             })
             return
           }
+          // A new document in the page's main frame: what its page logs from here on is since its navigation
+          Events.navigate(page.navigated)
           yield* update(page.state, (state): Model.PageState => {
             const listener = page.contextEntry.storageSources
             if (listener !== undefined) committedStorage(listener, page, state, fact)
@@ -1033,9 +1044,18 @@ export const make = Effect.fnUntraced(function*(options: {
           if (connection !== undefined) Events.publish(connection.frames, fact.frame)
           return
         }
+        case "ConnectionFailed": {
+          if (connections.has(fact.connection)) connectionErrors.set(fact.connection, fact.error)
+          return
+        }
         case "ConnectionClosed": {
           const connection = connections.get(fact.connection)
-          if (connection !== undefined) yield* endConnection(connection, new Target.NetworkConnectionClosed({}))
+          if (connection === undefined) return
+          const error = connectionErrors.get(fact.connection)
+          yield* endConnection(
+            connection,
+            error === undefined ? new Target.NetworkConnectionClosed({}) : new Target.NetworkConnectionFailed({ error })
+          )
           return
         }
         case "DownloadStarted": {
@@ -1048,6 +1068,7 @@ export const make = Effect.fnUntraced(function*(options: {
             context,
             url: fact.url,
             suggestedFilename: fact.suggestedFilename,
+            directory: context.downloads,
             state: yield* cell<Model.DownloadState>({
               status: { _tag: "InProgress", received: 0, total: Option.none() },
               path: Option.none()

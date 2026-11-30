@@ -200,6 +200,77 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
           assert.strictEqual(error.reason._tag, "UserContextRemoved")
         }), timeout)
 
+      it.effect("names a download's page, and the path of its file", () =>
+        Effect.gen(function*() {
+          if (yield* refused("downloads", (page) => Download.next(page))) return
+          const { url } = yield* fixture(() => `<a href="/download" download>Export</a>`)
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url)
+            const fromPage = yield* Download.next(page)
+            yield* page.getByText("Export").click()
+            const first = yield* fromPage
+            assert.isTrue(first.page === page)
+            const written = yield* first.path
+            assert.strictEqual(fs.readFileSync(written, "utf8"), "hello, download")
+            const fromContext = yield* Download.next(page.context)
+            yield* page.getByText("Export").click()
+            const second = yield* fromContext
+            assert.isTrue(second.page === page)
+            assert.notStrictEqual(yield* second.path, written)
+          }))
+        }), timeout)
+
+      it.effect("deletes a download's file, and refuses to read it after", () =>
+        Effect.gen(function*() {
+          if (yield* refused("downloads", (page) => Download.next(page))) return
+          const { url } = yield* fixture(() => `<a href="/download" download>Export</a>`)
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url)
+            const download = yield* Download.next(page)
+            yield* page.getByText("Export").click()
+            const file = yield* download
+            const written = yield* file.path
+            yield* file.delete
+            assert.isFalse(fs.existsSync(written))
+            yield* file.delete
+            const deleted = (error: unknown) => {
+              assert(Download.isDownloadError(error), String(error))
+              assert.strictEqual(error.reason._tag, "DownloadDeleted")
+            }
+            deleted(yield* file.saveAs(path.join(temporary(), "deleted.txt")).pipe(Effect.flip))
+            deleted(yield* file.path.pipe(Effect.flip))
+            deleted(yield* Stream.runDrain(file.stream).pipe(Effect.flip))
+          }))
+        }), timeout)
+
+      it.effect(
+        "keeps a download in a caller-owned directory after its context closes, until it is deleted",
+        () =>
+          Effect.gen(function*() {
+            if (yield* refused("downloads", (page) => Download.next(page))) return
+            const { url } = yield* fixture(() => `<a href="/download" download>Export</a>`)
+            const directory = yield* Effect.acquireRelease(
+              Effect.sync(temporary),
+              (directory) => Effect.sync(() => fs.rmSync(directory, { recursive: true, force: true }))
+            )
+            const { file, written } = yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* Browser.newPage({ downloads: { directory } })
+              yield* page.goto(url)
+              const download = yield* Download.next(page)
+              yield* page.getByText("Export").click()
+              const file = yield* download
+              return { file, written: yield* file.path }
+            }))
+            assert.isTrue(fs.existsSync(written))
+            assert.strictEqual(yield* file.path, written)
+            yield* file.delete
+            assert.isFalse(fs.existsSync(written))
+          }),
+        timeout
+      )
+
       it.effect(
         "cancels a download where the backend can, and reports progress where it does",
         () =>
@@ -608,6 +679,159 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
             } else assert.isTrue(Option.isNone(error.location), "Firefox names no script for a syntax error")
           }))
         }), timeout)
+
+      it.effect(
+        "clears a page's console and exception history, leaving its context's, later events and a stream",
+        () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture(() => "<p>clearing</p>")
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              yield* page.goto(url)
+              const messages = yield* ConsoleMessage.stream(page, { text: /^clearing / })
+              const collected = yield* messages.pipe(Stream.take(2), Stream.runCollect, Effect.forkScoped)
+              const thrown = yield* UncaughtException.next(page, { message: "clearing before" })
+              yield* page.evaluateInMainWorld(() =>
+                globalThis.eval(
+                  `console.log("clearing before"); setTimeout(() => { throw new Error("clearing before") })`
+                )
+              )
+              yield* thrown
+              yield* ConsoleMessage.clearHistory(page)
+              yield* UncaughtException.clearHistory(page)
+              const cleared = yield* ConsoleMessage.history(page)
+              assert.deepStrictEqual([cleared.entries.length, cleared.dropped], [0, 0])
+              const clearedErrors = yield* UncaughtException.history(page)
+              assert.deepStrictEqual([clearedErrors.entries.length, clearedErrors.dropped], [0, 0])
+              // The context keeps its own log
+              const kept = yield* ConsoleMessage.history(page.context, { text: "clearing before" })
+              assert.strictEqual(kept.entries.length, 1)
+              const keptErrors = yield* UncaughtException.history(page.context, { message: "clearing before" })
+              assert.strictEqual(keptErrors.entries.length, 1)
+              yield* page.evaluateInMainWorld(() => globalThis.eval(`console.log("clearing after")`))
+              const after = yield* ConsoleMessage.history(page)
+              assert.deepStrictEqual(after.entries.map((message) => message.text), ["clearing after"])
+              const streamed = yield* Fiber.join(collected)
+              assert.deepStrictEqual(Array.from(streamed, (message) => message.text), [
+                "clearing before",
+                "clearing after"
+              ])
+            }))
+          }),
+        timeout
+      )
+
+      it.effect(
+        "reads only what the current document logged and threw, on a page and on its context",
+        () =>
+          Effect.gen(function*() {
+            const logs = (label: string) =>
+              `<p>${label}</p><script>console.log("since ${label}"); setTimeout(() => { throw new Error("since ${label}") })</script>`
+            const first = yield* fixture(() => logs("first"))
+            const second = yield* fixture(() => logs("second"))
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              for (const [{ url }, label] of [[first, "first"], [second, "second"]] as const) {
+                const logged = yield* ConsoleMessage.next(page, { text: `since ${label}` })
+                const thrown = yield* UncaughtException.next(page, { message: `since ${label}` })
+                yield* page.goto(url)
+                yield* logged
+                yield* thrown
+              }
+              const since = { sinceNavigation: true }
+              for (const target of [page, page.context]) {
+                const all = yield* ConsoleMessage.history(target, { text: /^since / })
+                assert.deepStrictEqual(all.entries.map((message) => message.text), ["since first", "since second"])
+                const messages = yield* ConsoleMessage.history(target, { text: /^since / }, since)
+                assert.deepStrictEqual(messages.entries.map((message) => message.text), ["since second"])
+                assert.strictEqual(messages.dropped, 0)
+                const errors = yield* UncaughtException.history(target, { message: /^since / }, since)
+                assert.deepStrictEqual(errors.entries.map((error) => error.message), ["since second"])
+                assert.strictEqual(errors.dropped, 0)
+              }
+            }))
+          }),
+        timeout
+      )
+
+      it.effect("keeps what a document logged across its same-document navigations", () =>
+        Effect.gen(function*() {
+          const { url } = yield* fixture(() => `<p>same document</p><script>console.log("same before")</script>`)
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            const logged = yield* ConsoleMessage.next(page, { text: "same before" })
+            yield* page.goto(url)
+            yield* logged
+            yield* page.evaluateInMainWorld(() =>
+              globalThis.eval(
+                `history.pushState(null, "", "#moved"); location.hash = "again"; console.log("same after")`
+              )
+            )
+            const messages = yield* ConsoleMessage.history(page, { text: /^same / }, { sinceNavigation: true })
+            assert.deepStrictEqual(messages.entries.map((message) => message.text), ["same before", "same after"])
+          }))
+        }), timeout)
+
+      it.effect(
+        "forgets context drops from earlier documents of multiple pages",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() => "<p>quiet document</p>")
+            const context = yield* Browser.newContext({ eventLog: 1 })
+            const first = yield* context.newPage
+            const second = yield* context.newPage
+            for (const page of [first, second, second]) {
+              const thrown = yield* UncaughtException.next(page, { message: "old document" })
+              yield* page.evaluateInMainWorld(() => {
+                console.log("old document")
+                setTimeout(() => {
+                  throw new Error("old document")
+                })
+              })
+              yield* thrown
+            }
+            assert.strictEqual((yield* ConsoleMessage.history(context)).dropped, 2)
+            assert.strictEqual((yield* UncaughtException.history(context)).dropped, 2)
+            yield* first.goto(url)
+            yield* second.goto(url)
+            const messages = yield* ConsoleMessage.history(context, undefined, { sinceNavigation: true })
+            const errors = yield* UncaughtException.history(context, undefined, { sinceNavigation: true })
+            assert.deepStrictEqual([messages.entries, errors.entries], [[], []])
+            assert.deepStrictEqual([messages.dropped, errors.dropped], [0, 0])
+          })),
+        timeout
+      )
+
+      it.effect(
+        "cuts console history on reload and cross-document back and forward",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const first = yield* fixture(() => "<p>first document</p>")
+            const second = yield* fixture(() => "<p>second document</p>")
+            const page = yield* SharedContext.newPage
+            yield* page.goto(first.url)
+            const check = Effect.fnUntraced(function*(label: string, navigate: Effect.Effect<unknown, unknown>) {
+              yield* page.evaluateInMainWorld((text) => console.log(text), label)
+              yield* navigate
+              const history = yield* ConsoleMessage.history(page, { text: label }, {
+                sinceNavigation: true
+              })
+              assert.deepStrictEqual(history.entries, [])
+            })
+            yield* check("before reload", page.reload())
+            yield* page.goto(second.url)
+            if (!(yield* supports("navigation.traverse"))) {
+              assert.deepInclude(refusal(yield* Effect.exit(page.back())), {
+                _tag: "Unsupported",
+                capability: "navigation.traverse"
+              })
+              return
+            }
+            yield* check("before back", page.back())
+            yield* check("before forward", page.forward())
+          })),
+        timeout
+      )
 
       // ── PageNavigation ──
 
@@ -1380,6 +1604,32 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
             assert.strictEqual((yield* socket.closed)._tag, "NetworkConnectionClosed")
           }))
         }), timeout)
+
+      it.effect(
+        "ends a WebSocket whose handshake the server refuses as failed, where the backend can",
+        () =>
+          Effect.gen(function*() {
+            if (name === "Firefox") return
+            const { url } = yield* fixture(() =>
+              button("Open", "window.socket = new WebSocket('ws://' + location.host + '/ws-refused')")
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              const opened = yield* NetworkConnection.next(page, { kind: "webSocket" })
+              yield* page.getByText("Open").click()
+              const socket = yield* opened
+              const reason = yield* socket.closed
+              assert(reason._tag === "NetworkConnectionFailed", reason._tag)
+              // The browser's own message: Chromium names the status, WebKit only the refusal
+              assert.match(
+                reason.error,
+                name === "Chromium" ? /response code: 400/ : /did not accept the WebSocket handshake/
+              )
+            }))
+          }),
+        timeout
+      )
 
       it.effect("reports an EventSource's messages where the backend can", () =>
         Effect.gen(function*() {

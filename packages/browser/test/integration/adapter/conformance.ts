@@ -1870,7 +1870,8 @@ export const conformance = (backend: Backend) =>
                     clip: Option.none(),
                     fullPage,
                     scale: "device",
-                    omitBackground: false
+                    omitBackground: false,
+                    clipScale: 1
                   })
                   const view = new DataView(png.buffer, png.byteOffset, png.byteLength)
                   assert.deepStrictEqual(
@@ -1965,7 +1966,8 @@ export const conformance = (backend: Backend) =>
                 quality: Option.none(),
                 fullPage: false,
                 scale: "device" as const,
-                omitBackground: false
+                omitBackground: false,
+                clipScale: 1
               }
               const viewport = yield* world.adapter.screenshot(page, { ...options, clip: Option.none() })
               const clipped = yield* world.adapter.screenshot(page, { ...options, clip: Option.some(region) })
@@ -2020,6 +2022,7 @@ export const conformance = (backend: Backend) =>
                 fullPage: false,
                 scale: "device",
                 omitBackground: false,
+                clipScale: 1,
                 clip: Option.some({ x: 50, y, width: 100, height: 120 })
               })
               const pixels = yield* evaluate(
@@ -2057,7 +2060,8 @@ export const conformance = (backend: Backend) =>
               clip: Option.none(),
               fullPage: false,
               scale: "device",
-              omitBackground: false
+              omitBackground: false,
+              clipScale: 1
             })
             assert.deepStrictEqual([...png.subarray(1, 4)], [0x50, 0x4e, 0x47])
             const capabilities = yield* SubscriptionRef.get(world.adapter.capabilities)
