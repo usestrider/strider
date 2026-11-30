@@ -475,6 +475,9 @@ interface Page extends ReadonlyPage {
     // { url }: a <link rel="stylesheet">; { source } | { path }: a <style>; returns once it has loaded
   emulate(settings: Emulation.Emulation): Effect<Declaration.Registration, Declaration.DeclarationError | TargetGone | Timeout, Scope>
   readonly activate: Effect<void, PageError | TargetGone | Timeout> // bring to front; rendering-based waits need it
+  readonly collectGarbage: Effect<void, PageError | TargetGone | Timeout>
+    // a full collection in every frame's heap; Firefox needs dom.testing.testutils.enabled, which its launches set,
+    // and is Unsupported without it
   close(): Effect<void, PageError | TargetGone | Timeout>   // owned teardown: no beforeunload
   close(options: { readonly runBeforeUnload: boolean }): Effect<void, PageError | TargetGone | Timeout>
     // the prompt is decided as any dialog is; a handler's stay fails with CloseCanceled, the page usable;

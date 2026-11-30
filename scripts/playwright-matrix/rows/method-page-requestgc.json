@@ -3,9 +3,15 @@
   "upstream": [
     "method:Page.requestGC"
   ],
-  "status": "missing",
-  "api": [],
-  "notes": "No corresponding Page operation/event. Generic main-world evaluation is available, but does not implement this named contract and its waiting/lifetime guarantees.",
+  "status": "has",
+  "api": [
+    {
+      "module": "Page",
+      "symbol": "Page.collectGarbage",
+      "url": "/docs/api/browser/Page#Page.collectGarbage"
+    }
+  ],
+  "notes": "Named for what it does. Chromium also collects in each out-of-process frame, where Playwright collects only in the main frame's process. An attached Firefox needs dom.testing.testutils.enabled, which Strider's Firefox launches set; without it the call is Unsupported.",
   "capabilities": [],
   "audit": {
     "sources": [
