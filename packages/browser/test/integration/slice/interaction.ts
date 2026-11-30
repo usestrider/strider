@@ -1670,11 +1670,9 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
               return target.top >= clip.bottom
             })
             assert.strictEqual(clipped, true)
-            const error = yield* page.locator("#go").click().pipe(
-              Deadline.within("1 second"),
-              Effect.match({ onFailure: (error) => error, onSuccess: () => undefined })
-            )
-            assert(Deadline.isTimeout(error), String(error))
+            // The viewport check alone: the pointer check would find the clipped target covered and scroll it to
+            // other alignments. Without it, the click lands on what is at the point, and nothing scrolls
+            yield* page.locator("#go").click({ checks: { receivesPointer: false } }).pipe(Deadline.within("1 second"))
             assert.strictEqual(yield* page.evaluateInMainWorld(() => document.getElementById("s")!.scrollTop), before)
             assert.strictEqual(yield* page.locator("#out").readText, "")
           })), timeout)
