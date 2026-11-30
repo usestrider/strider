@@ -11,9 +11,11 @@ import * as Option from "effect/Option"
 import { TestClock } from "effect/testing"
 import { vi } from "vitest"
 import * as Adapter from "../src/internal/adapter.ts"
+import * as Kit from "../src/internal/adapterKit.ts"
 import * as BrowserImpl from "../src/internal/browser.ts"
 import * as BrowserClock from "../src/internal/browserClock.ts"
 import * as Fake from "../src/internal/fake.ts"
+import * as Protocol from "../src/protocol/Protocol.ts"
 
 /** The fake browser playing `timeline`, its sink kept in `sinks` so a test can report what Strider didn't do. */
 const withSink = (
@@ -154,6 +156,45 @@ describe("DialogClose", () => {
             })
           )
         }
+      })))
+    )
+  })
+
+  it.effect("does not name the fallback policy when WebKit reports Gone after rejecting the handler", () => {
+    const sinks: Array<Adapter.Sink> = []
+    let attempts = 0
+    return Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      yield* Dialog.handle(page, Dialog.acceptAll)
+      const opened = yield* Dialog.next(page)
+      const closed = yield* DialogClose.next(page)
+      yield* TestClock.adjust("20 millis")
+      assert.strictEqual(attempts, 2)
+      yield* sinks[0]!({
+        _tag: "PromptClosed",
+        prompt: (yield* opened).id,
+        outcome: { _tag: "Unknown" }
+      })
+      assert.deepStrictEqual((yield* closed).decidedBy, { _tag: "Outside" })
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(withSink("-dialog(confirm)", sinks, () => ({
+        // WebKitDialogs.test.ts exercises the adapter that produces this sequence before its next dialog poll.
+        resolve: (id) =>
+          Effect.fail(
+            ++attempts === 1
+              ? Kit.protocolError(
+                new Protocol.ProtocolError({
+                  reason: new Protocol.Rejected({
+                    method: "Automation.acceptCurrentJavaScriptDialog",
+                    reason: "Unrecognized",
+                    code: -32000,
+                    description: "NoJavaScriptDialog"
+                  })
+                })
+              )
+              : Kit.ended({ _tag: "Obligation", id })
+          )
       })))
     )
   })
