@@ -180,6 +180,8 @@ export type ObligationEntry =
     readonly phase: Phase
     /** The headers it was sent with, which a new body's `Content-Length` replaces one of. */
     readonly headers: ReadonlyArray<Network.Header>
+    /** For a later hop of a redirect chain: the header change an earlier hop's continue made, which it carries. */
+    readonly carried: Kit.HeaderChange | undefined
   }
   | {
     readonly _tag: "Prompt"
@@ -277,6 +279,11 @@ export interface State extends Kit.Ending {
   readonly downloadsById: Map<Download.Id, DownloadEntry>
   readonly handles: Map<Adapter.HandleId, HandleEntry>
   readonly intercepts: Map<Adapter.RegistrationId, InterceptEntry>
+  /**
+   * The header change a route's continue made to a request, with the intercept that pauses each later hop of its
+   * redirect chain, wherever it goes, so the hop carries the change; until the request finishes or fails.
+   */
+  readonly carried: Map<Network.Request, { change: Kit.HeaderChange; intercept: Network.Intercept | undefined }>
   /** Body collections' data collectors. */
   readonly collectors: Map<Adapter.RegistrationId, Network.Collector>
   /** A request data collector for each intercept with a request phase, so a route can read a body. */
@@ -361,6 +368,7 @@ export const make = (options: {
     downloadsById: new Map(),
     handles: new Map(),
     intercepts: new Map(),
+    carried: new Map(),
     collectors: new Map(),
     requestCollectors: new Map(),
     granted: new Map(),

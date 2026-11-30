@@ -18,6 +18,7 @@ import * as Kit from "../adapterKit.ts"
 import * as Declarations from "../declarations.ts"
 import * as Proxy from "../proxy.ts"
 import * as Urls from "../urls.ts"
+import { carryIntercepts } from "./declare.ts"
 import { failReasons, fetchHeaders, postData, resourceTypes } from "./mapping.ts"
 import {
   credentialsScope,
@@ -36,13 +37,16 @@ const pausedRequest = (
   request: Network.Request,
   resourceType: string,
   entry: RequestEntry | undefined,
-  target: TargetEntry
+  target: TargetEntry,
+  carried?: Kit.HeaderChange
 ) =>
   new NetworkRequest.NetworkRequest({
     hop,
     method: Kit.methodOf(request.method),
     url: Urls.reported(request.url),
-    headers: Kit.headersOf(request.headers),
+    headers: Kit.headersOf(
+      carried === undefined ? request.headers : Kit.applyHeaderChange(carried, Kit.headersOf(request.headers))
+    ),
     resourceType: entry?.resourceType ?? resourceTypes[resourceType] ?? "other",
     initiator: entry?.frame !== undefined
       ? { _tag: "Document", navigable: entry.frame.id, navigation: Option.fromUndefinedOr(entry.navigation?.id) }
@@ -51,6 +55,10 @@ const pausedRequest = (
       : { _tag: "Unattributed" },
     at: Adapter.now()
   })
+
+/** A hop's headers with the change it carries, as `Fetch.continueRequest` takes them. */
+const carriedHeaders = (change: Kit.HeaderChange, headers: Network.Headers) =>
+  Object.entries(Kit.applyHeaderChange(change, Kit.headersOf(headers))).map(([name, value]) => ({ name, value }))
 
 // ── Events ────────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -109,11 +117,22 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         (phase === "request" ? intercepts.request : intercepts.response).some((pattern) =>
           Declarations.glob(pattern).test(params.request.url)
         )
+      // A later hop of a chain whose headers a continue changed carries the change, applied to the headers the
+      // browser gives this hop
+      const carriedEntry = phase === "request" && params.networkId !== undefined
+        ? state.carried.get(params.networkId)
+        : undefined
+      const carried = carriedEntry?.target === target ? carriedEntry.change : undefined
       if (!wanted) {
         const on = Protocol.on(target.session)
         state.buffer.later(
           phase === "request"
-            ? Fetch.continueRequest({ requestId: params.requestId }).pipe(on)
+            ? Fetch.continueRequest({
+              requestId: params.requestId,
+              ...(carried === undefined ? {} : {
+                headers: carriedHeaders(carried, params.request.headers)
+              })
+            }).pipe(on)
             : Fetch.continueResponse({ requestId: params.requestId }).pipe(on)
         )
         return
@@ -128,7 +147,9 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         attribution,
         body: postData(params.request),
         networkId: params.networkId,
-        hasBody: params.request.hasPostData === true
+        hasBody: params.request.hasPostData === true,
+        headers: Kit.headersOf(params.request.headers),
+        carried
       })
       const hop = request?.hop ?? state.ids.hop(state.ids.request(), 0)
       state.buffer.emit({
@@ -136,7 +157,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         obligation,
         subject: {
           _tag: "PausedRequest",
-          request: pausedRequest(hop, params.request, params.resourceType, request, target),
+          request: pausedRequest(hop, params.request, params.resourceType, request, target, carried),
           phase,
           response: params.responseStatusCode === undefined
             ? Option.none()
@@ -216,7 +237,9 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         attribution: undefined,
         body: postData(params.request),
         networkId: undefined,
-        hasBody: params.request.hasPostData === true
+        hasBody: params.request.hasPostData === true,
+        headers: Kit.headersOf(params.request.headers),
+        carried: undefined
       })
       const hop = state.ids.hop(state.ids.request(), 0)
       state.buffer.emit({
@@ -333,17 +356,29 @@ const decide = (
   switch (decision._tag) {
     case "Continue": {
       const overrides = Option.getOrUndefined(decision.overrides)
-      return obligation.phase === "response" && overrides === undefined
-        ? Fetch.continueResponse({ requestId }).pipe(on)
-        : Fetch.continueRequest({
-          requestId,
-          ...(overrides?.url === undefined ? {} : { url: overrides.url }),
-          ...(overrides?.method === undefined ? {} : { method: overrides.method }),
-          ...(overrides?.headers === undefined
-            ? {}
-            : { headers: Object.entries(overrides.headers).map(([name, value]) => ({ name, value })) }),
-          ...(overrides?.body === undefined ? {} : { postData: Kit.encodeBase64(overrides.body) })
-        }).pipe(on)
+      if (obligation.phase === "response" && overrides === undefined) {
+        return Fetch.continueResponse({ requestId }).pipe(on)
+      }
+      // The route saw the hop with the change it carries, so new headers include it; without them, it still goes
+      const headers = overrides?.headers ??
+        (obligation.carried === undefined ? undefined : Kit.applyHeaderChange(obligation.carried, obligation.headers))
+      const send = Fetch.continueRequest({
+        requestId,
+        ...(overrides?.url === undefined ? {} : { url: overrides.url }),
+        ...(overrides?.method === undefined ? {} : { method: overrides.method }),
+        ...(headers === undefined
+          ? {}
+          : { headers: Object.entries(headers).map(([name, value]) => ({ name, value })) }),
+        ...(overrides?.body === undefined ? {} : { postData: Kit.encodeBase64(overrides.body) })
+      }).pipe(on)
+      const change = obligation.phase === "request" && headers !== undefined
+        ? Kit.composeHeaderChanges(obligation.carried, Kit.headerChange(headers, obligation.headers))
+        : undefined
+      if (change === undefined || obligation.networkId === undefined) return send
+      // Each later hop of the chain carries the change, so every request pauses until the chain ends, whatever
+      // its URL: a pattern can't say which URL a redirect goes to
+      state.carried.set(obligation.networkId, { target: obligation.target, change })
+      return carryIntercepts(state, obligation.target).pipe(Effect.andThen(send))
     }
     case "ContinueResponse":
       return Fetch.continueResponse({

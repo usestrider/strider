@@ -583,6 +583,52 @@ export const bodyBytes = (
 /** A URL as the browser writes it, so `http://a` and `http://a/` compare equal; anything else as it is. */
 export const normalize = (url: string): string => URL.parse(url)?.href ?? url
 
+/**
+ * What a continue changed in a request's headers: the names it set, with their values, and the names it removed,
+ * all lower case. A redirect's later hops carry the change, applied to the headers the browser gives each hop, so
+ * the browser's own redirect rules, such as dropping the body's headers when a POST becomes a GET, still hold.
+ */
+export interface HeaderChange {
+  readonly set: Readonly<Record<string, string>>
+  readonly removed: ReadonlyArray<string>
+}
+
+const lowered = (headers: Readonly<Record<string, string>>) =>
+  Object.fromEntries(Object.entries(headers).map(([name, value]) => [name.toLowerCase(), value]))
+
+/** The change from `paused` to `sent`, or `undefined` when there is none. */
+export const headerChange = (
+  sent: Readonly<Record<string, string>>,
+  paused: Readonly<Record<string, string>>
+): HeaderChange | undefined => {
+  // The length belongs to each hop's own body, which the browser sets
+  const { "content-length": _sentLength, ...after } = lowered(sent)
+  const { "content-length": _pausedLength, ...before } = lowered(paused)
+  const set = Object.fromEntries(Object.entries(after).filter(([name, value]) => before[name] !== value))
+  const removed = Object.keys(before).filter((name) => !(name in after))
+  return Object.keys(set).length === 0 && removed.length === 0 ? undefined : { set, removed }
+}
+
+/** `first`, then `then` on top of it. */
+export const composeHeaderChanges = (first: HeaderChange | undefined, then: HeaderChange | undefined) =>
+  first === undefined || then === undefined ? first ?? then : {
+    set: {
+      ...Object.fromEntries(Object.entries(first.set).filter(([name]) => !then.removed.includes(name))),
+      ...then.set
+    },
+    removed: [...new Set([...first.removed.filter((name) => !(name in then.set)), ...then.removed])]
+  }
+
+/** `headers` with `change` applied, lower case. */
+export const applyHeaderChange = (
+  change: HeaderChange,
+  headers: Readonly<Record<string, string>>
+): Record<string, string> => {
+  const result = lowered(headers)
+  for (const name of change.removed) delete result[name]
+  return { ...result, ...change.set }
+}
+
 /** Headers from a protocol's record of them, each value as a string. */
 export const headersOf = (headers: unknown): Headers.Headers => {
   const record: Record<string, string> = {}

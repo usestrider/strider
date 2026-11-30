@@ -479,7 +479,8 @@ const applyIntercepts = Effect.fnUntraced(function*(
   const intercepts = state.registry.intercepts(placement(page))
   const proxyAuth = page.context.proxy?.credentials !== undefined
   const challenges = state.registry.challenges(placement(page))
-  const key = JSON.stringify({ intercepts, challenges, proxyAuth })
+  const carrying = [...state.carried.values()].some((entry) => entry.target === target)
+  const key = JSON.stringify({ intercepts, challenges, proxyAuth, carrying })
   if (key === target.intercepts) return
   // A challenge is asked about only for a request intercepted as it starts: an auth pattern pauses there too, and
   // the request goes on at once unless a request-phase intercept wants it. Where challenges are paused, every
@@ -490,7 +491,7 @@ const applyIntercepts = Effect.fnUntraced(function*(
       urlPattern,
       requestStage: "Request" as const
     })),
-    ...(proxyAuth ? [{ urlPattern: "*", requestStage: "Request" as const }] : []),
+    ...(proxyAuth || carrying ? [{ urlPattern: "*", requestStage: "Request" as const }] : []),
     ...(challenges
       ? [{ urlPattern: "*", resourceType: "Document" as const, requestStage: "Request" as const }]
       : []),
@@ -507,6 +508,16 @@ const applyIntercepts = Effect.fnUntraced(function*(
   }).pipe(on)
   target.intercepts = key
 })
+
+/**
+ * Pauses every request on `target` while a redirect chain there carries a continue's header change, so each later
+ * hop can carry it whatever its URL, and goes back to the declared patterns once none does. Only a page that changed
+ * a request's headers pays for it, and only while that request is in flight.
+ */
+export const carryIntercepts = (state: State, target: TargetEntry) =>
+  target.kind === "worker" || target.page === undefined
+    ? Effect.void
+    : withOverrides(target, applyIntercepts(state, target, target.page))
 
 // Chromium keeps a response's body on its own, until the page moves on: where bodies are collected, it keeps them in
 // the browser, past the next navigation (QUIRKS.md, Q160)
