@@ -28,6 +28,7 @@ import {
   Subscription,
   Target,
   UncaughtException,
+  Url,
   Watchable
 } from "@usestrider/browser"
 import * as Cause from "effect/Cause"
@@ -48,7 +49,7 @@ import * as os from "node:os"
 import * as path from "node:path"
 import * as Handles from "../../../src/internal/handles.ts"
 import { site } from "../adapter/harness.ts"
-import { supports } from "./capabilities.ts"
+import { fullySupports, supports } from "./capabilities.ts"
 import { navigationFailure } from "./navigationFailure.ts"
 import * as SharedContext from "./sharedContext.ts"
 
@@ -384,7 +385,7 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
         "reports console messages to their page and context, from the page and its worker",
         () =>
           Effect.gen(function*() {
-            const { url } = yield* fixture(() =>
+            const { origin, url } = yield* fixture(() =>
               `<script>function log() { console.error("bad thing") }</script>${button("Log", "log()")}${
                 button("Work", "window.worker = new Worker('/worker.js')")
               }`
@@ -401,10 +402,33 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
               const location = Option.getOrThrow(message.location)
               assert.strictEqual(location.line, 1, "1-based, on the page's one line")
               assert.isAbove(location.column, 1)
+              // The stack starts at the call, in the function that made it, and the location is its top frame's
+              const [top, caller] = message.stackTrace
+              assert.isDefined(caller, "the click handler that called log()")
+              assert.deepInclude(top, { functionName: "log", url: Option.some(yield* page.url), line: 1 })
+              assert.deepStrictEqual(
+                Option.some({ ...location }),
+                Option.map(top!.url, (url) => ({
+                  url,
+                  line: top!.line,
+                  column: top!.column,
+                  scriptId: top!.scriptId
+                }))
+              )
+              assert.strictEqual(Option.isSome(location.scriptId), yield* fullySupports("console.scriptIds"))
+              assert.deepStrictEqual(
+                message.frame,
+                (yield* supports("console.frame")) ? Option.some((yield* page.frames).id) : Option.none()
+              )
               yield* page.getByText("Work").click()
               const worker = yield* fromWorker
               // Firefox attributes a dedicated worker's console to its page (its `console` capability)
               assert.strictEqual(worker.origin._tag, name === "Firefox" ? "Page" : "Worker")
+              assert.deepInclude(worker.stackTrace[0], {
+                url: Option.some(Url.Url.make(`${origin}/worker.js`)),
+                line: 1
+              })
+              assert.isTrue(Option.isNone(worker.frame), "a worker is no frame, even when its origin names its page")
               const history = yield* ConsoleMessage.history(page.context)
               const encoded = Schema.encodeUnknownSync(Subscription.History(ConsoleMessage.ConsoleMessage))(history)
               assert.deepStrictEqual(
@@ -415,6 +439,54 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
           }),
         timeout
       )
+
+      it.effect(
+        "gives an evaluated script's frames no URL, and their script ids where the backend has them",
+        () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture(() => "<p>evaluated</p>")
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              yield* page.goto(url)
+              const logged = yield* ConsoleMessage.next(page, { text: "evaluated" })
+              yield* page.evaluateInMainWorld(() => globalThis.eval("console.log('evaluated')"))
+              const message = yield* logged
+              const top = message.stackTrace[0]
+              assert.isDefined(top)
+              assert.isTrue(Option.isNone(top.url), "an evaluated script has no URL")
+              assert.isTrue(Option.isNone(message.location), "nor a location")
+              assert.strictEqual(Option.isSome(top.scriptId), yield* fullySupports("console.scriptIds"))
+            }))
+          }),
+        timeout
+      )
+
+      it.effect("names the frame whose document wrote a message", () =>
+        Effect.gen(function*() {
+          const { origin, url } = yield* fixture(() => "<p>parent</p>")
+          const child = fixtureUrl(origin, `<script>console.log("from the frame")</script>`)
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url)
+            const logged = yield* ConsoleMessage.next(page, { text: "from the frame" })
+            yield* page.evaluateInMainWorld((src: string) =>
+              new Promise<void>((resolve) => {
+                const iframe = document.createElement("iframe")
+                iframe.onload = () => resolve()
+                iframe.src = src
+                document.body.append(iframe)
+              }), child)
+            const tree = yield* page.frames
+            const iframe = tree.children[0]
+            assert.isDefined(iframe)
+            const message = yield* logged
+            assert.deepStrictEqual(message.origin, { _tag: "Page", page: page.id })
+            // A backend that cannot identify the writer may omit it, but must never name a different frame.
+            if ((yield* fullySupports("console.frame")) || Option.isSome(message.frame)) {
+              assert.deepStrictEqual(message.frame, Option.some(iframe.id))
+            }
+          }))
+        }), timeout)
 
       it.effect(
         "keeps ready console subscriptions across document replacement and releases their scope",
@@ -488,7 +560,8 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
         () =>
           Effect.gen(function*() {
             const { url } = yield* fixture(() =>
-              button("Throw", "setTimeout(() => { throw new TypeError('thrown here') })") +
+              `<script>function fail() { throw new TypeError("thrown here") }</script>` +
+              button("Throw", "setTimeout(fail)") +
               button("Reject", "Promise.reject(new Error('rejected here'))") +
               button("Raw", "setTimeout(() => { throw 'a string' })")
             )
@@ -503,6 +576,9 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
               yield* page.getByText("Raw").click()
               const error = yield* thrown
               assert.strictEqual(error.name, "TypeError")
+              // Where it was thrown: in fail(), on the page's one line
+              assert.deepInclude(error.stackTrace[0], { functionName: "fail", line: 1 })
+              assert.deepInclude(Option.getOrThrow(error.location), { url: yield* page.url, line: 1 })
               assert.strictEqual(error.kind, name === "Firefox" ? "unknown" : "thrown")
               const rejection = yield* rejected
               assert.strictEqual(rejection.kind, name === "Firefox" ? "unknown" : "unhandledRejection")
@@ -515,6 +591,23 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
           }),
         timeout
       )
+
+      it.effect("locates a syntax error at its script's line", () =>
+        Effect.gen(function*() {
+          const { url } = yield* fixture(() => "<p>broken</p>\n<script>\nlet = ;\n</script>")
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            const failed = yield* UncaughtException.next(page)
+            yield* page.goto(url)
+            const error = yield* failed
+            assert.strictEqual(error.name, "SyntaxError")
+            // Chromium sends it with no stack, and stock WebKit with one frame where it failed
+            assert.isAtMost(error.stackTrace.length, 1)
+            if (yield* fullySupports("exceptions.location")) {
+              assert.deepInclude(Option.getOrThrow(error.location), { url: yield* page.url, line: 3 })
+            } else assert.isTrue(Option.isNone(error.location), "Firefox names no script for a syntax error")
+          }))
+        }), timeout)
 
       // ── PageNavigation ──
 

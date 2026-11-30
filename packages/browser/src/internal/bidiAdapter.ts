@@ -137,6 +137,13 @@ export const capabilities = (info: Browser.Info, ownership: Adapter.ConnectOptio
       entry("console.method", "partial", [
         "`console.groupEnd` and `console.clear` write no message, since Firefox sends none for them"
       ]),
+      entry("console.scriptIds", "unsupported", [
+        "a stack frame and a location have no script id, since Firefox's stack frames name none"
+      ]),
+      entry("console.frame", "partial", [
+        "a frame's messages name no frame while it has a dedicated worker running, since Firefox sends the worker's " +
+        "messages as its owner's"
+      ]),
       entry("prompts", "supported"),
       entry("prompts.kind", "supported"),
       entry("navigation.sameDocument", "supported"),
@@ -215,6 +222,10 @@ export const capabilities = (info: Browser.Info, ownership: Adapter.ConnectOptio
       entry("workers.service", "unsupported", ["Firefox reports service workers, but not whose context they are in"]),
       entry("workers.evaluate", "unsupported", ["Firefox can't evaluate in a worker realm"]),
       entry("exceptions.kind", "partial", ["an unhandled rejection is reported as a throw, so its kind is unknown"]),
+      entry("exceptions.location", "partial", [
+        "a script that doesn't parse has no location, since Firefox sends its syntax error with no stack and names no " +
+        "script"
+      ]),
       entry("network.servedBy", "partial", [
         "a cache and a service worker look alike: both are cacheOrServiceWorker (Firefox's fromCache)"
       ]),
