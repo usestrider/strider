@@ -36,15 +36,13 @@ export const consoleMethodReads: Readonly<
 }
 
 /**
- * The message each backend reports for a `beforeunload` prompt that `goto` opens, which is the browser's own text and
- * not the page's: Chromium reports none, and Firefox a fixed one. `null` where no dialog is reported: stock WebKit
- * leaves the page without one.
+ * The message each backend that names a dialog's kind reports for a `beforeunload` prompt, which is the browser's own
+ * text and not the page's: Chromium reports none, and Firefox a fixed one.
  */
-export const beforeUnloadMessage: Readonly<Record<string, string | null>> = {
+export const beforeUnloadMessage: Readonly<Record<string, string>> = {
   Chromium: "",
   "Chromium attached": "",
-  Firefox: "This page is asking you to confirm that you want to leave — information you’ve entered may not be saved.",
-  WebKit: null
+  Firefox: "This page is asking you to confirm that you want to leave — information you’ve entered may not be saved."
 }
 
 /** Native upload metadata supplied by the pinned browsers, independently of transferred File construction. */

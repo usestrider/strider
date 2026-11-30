@@ -608,6 +608,8 @@ export const tooling = (name: string, backend: Layer.Layer<Browser.Browser, unkn
         "reports a beforeunload dialog with the browser's message when goto leaves the page",
         () =>
           Effect.gen(function*() {
+            // A browser that doesn't name a dialog's kind reports no `BeforeUnload`
+            if (!(yield* supports("prompts.kind"))) return
             const url = yield* fixture(
               `<button>Edit</button><script>window.addEventListener("beforeunload", (e) => { e.preventDefault(); e.returnValue = "Unsaved changes" })</script>`
             )
@@ -627,10 +629,6 @@ export const tooling = (name: string, backend: Layer.Layer<Browser.Browser, unkn
               yield* page.getByText("Left").pipe(Expect.toBeVisible)
               const message = beforeUnloadMessage[name]
               assert.isDefined(message, `${name} has an expected beforeunload message`)
-              if (message === null) {
-                assert.deepStrictEqual(seen, [])
-                return
-              }
               yield* leaving.handled.waitFor((count) => count === 1)
               assert.deepStrictEqual(seen.map((dialog) => [dialog._tag, dialog.message]), [["BeforeUnload", message]])
             }))
