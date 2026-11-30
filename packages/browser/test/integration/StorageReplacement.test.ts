@@ -309,6 +309,55 @@ for (const [name, backend] of backends) {
         60000
       )
       it.effect(
+        "refuses private files for an insecure origin before creating a context",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const context = yield* Browser.newContext()
+            const { runtime } = Handles.target(context).behind
+            const create = vi.spyOn(runtime.model.adapter, "createUserContext")
+            yield* Effect.addFinalizer(() => Effect.sync(() => create.mockRestore()))
+            const state = new StorageState.StorageState({
+              cookies: [],
+              origins: [{
+                origin: Url.Origin.make("http://opfs.example"),
+                partition: { _tag: "Unpartitioned" },
+                localStorage: [],
+                indexedDb: [],
+                opfs: [{ _tag: "File", path: "saved", data: Redacted.make(new Uint8Array([1])) }]
+              }]
+            })
+            const error = yield* Browser.newContext({ storageState: state }).pipe(Effect.flip)
+            assert.equal(create.mock.calls.length, 0)
+            assert(error._tag === "UserContextError" && error.reason._tag === "Unsupported")
+          })),
+        60000
+      )
+      it.effect(
+        "refuses private files for an insecure origin before clearing existing storage",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const served = yield* tlsSite
+            const context = yield* Browser.newContext({ acceptInsecureCerts: true, storageStateTracking: true })
+            const page = yield* context.newPage
+            yield* page.goto(served.origin, { waitUntil: "load" })
+            yield* page.evaluateInMainWorld(() => localStorage.setItem("kept", "before"))
+            const state = new StorageState.StorageState({
+              cookies: [],
+              origins: [{
+                origin: Url.Origin.make("http://opfs.example"),
+                partition: { _tag: "Unpartitioned" },
+                localStorage: [],
+                indexedDb: [],
+                opfs: [{ _tag: "File", path: "saved", data: Redacted.make(new Uint8Array([1])) }]
+              }]
+            })
+            const error = yield* context.setStorageState(state).pipe(Effect.flip)
+            assert.equal(yield* page.evaluateInMainWorld(() => localStorage.getItem("kept")), "before")
+            assert(error._tag === "UserContextError" && error.reason._tag === "Unsupported")
+          })),
+        60000
+      )
+      it.effect(
         "carries origin-private files through export, a new context, and replacement",
         () =>
           Effect.scoped(Effect.gen(function*() {
