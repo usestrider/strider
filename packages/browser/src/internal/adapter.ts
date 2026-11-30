@@ -1018,12 +1018,13 @@ export const protocolError = (error: Protocol.ProtocolError): AdapterError =>
   })
 
 /**
- * Whether the browser refused a time zone override's zone. Strider checks a zone against its own table first, so
- * this is one the browser's time zone data doesn't have, such as a name newer than it.
+ * Whether the browser refused a time zone override's zone as invalid: Chromium's "Invalid timezone id" and
+ * Firefox's `invalid argument`. Strider checks a zone against its own table first, so this is one the browser's
+ * time zone data doesn't have, such as a name newer than it. Any other failure of the command stays a protocol
+ * failure.
  */
 const refusedTimeZone = (reason: Protocol.ProtocolError["reason"]): reason is Protocol.Rejected =>
-  reason._tag === "Rejected" &&
-  (reason.reason === "InvalidArgument" || reason.reason === "Unrecognized") &&
+  reason._tag === "Rejected" && reason.reason === "InvalidArgument" &&
   (reason.method === "Emulation.setTimezoneOverride" || reason.method === "emulation.setTimezoneOverride")
 
 // ── The contract ──────────────────────────────────────────────────────────────────────────────────────────
