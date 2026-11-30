@@ -1,6 +1,7 @@
 /** Response bodies read as a stream of chunks through the public API. */
 import { assert, describe, layer } from "@effect/vitest"
 import { type Browser, NetworkResponse, type Page } from "@usestrider/browser"
+import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
@@ -125,6 +126,63 @@ export const responseStreams = (name: string, backend: Layer.Layer<Browser.Brows
             served.release("/held")
             assert.strictEqual(decode(yield* Fiber.join(all)), "firstlast")
             assert.strictEqual(yield* read(page), "firstlast")
+          }),
+        timeout
+      )
+
+      it.effect(
+        "keeps every byte when decoded collection starts during a body stream",
+        () =>
+          Effect.gen(function*() {
+            if (!(yield* supports("network.bodyChunks"))) return
+            const { page, served } = yield* open()
+            const next = yield* NetworkResponse.next(page, { url: "**/held", body: "stream" })
+            yield* request(page, "/held")
+            const response = yield* next
+            const first = yield* Deferred.make<void>()
+            const all = yield* response.body.pipe(
+              Stream.tap(() => Deferred.succeed(first, undefined)),
+              Stream.runCollect,
+              Effect.forkScoped
+            )
+            yield* Deferred.await(first).pipe(Effect.timeout("5 seconds"))
+            yield* Effect.asVoid(NetworkResponse.next(page, { url: "**/whole", body: (message) => message.text }))
+            served.release("/held")
+            assert.strictEqual(decode(yield* Fiber.join(all).pipe(Effect.timeout("5 seconds"))), "firstlast")
+            assert.strictEqual(yield* read(page), "firstlast")
+          }),
+        timeout
+      )
+
+      it.effect(
+        "keeps every byte for two streamed subscriptions to the same response",
+        () =>
+          Effect.gen(function*() {
+            if (!(yield* supports("network.bodyChunks"))) return
+            const { page, served } = yield* open()
+            const one = yield* NetworkResponse.next(page, { url: "**/held", body: "stream" })
+            const two = yield* NetworkResponse.next(page, { url: "**/held", body: "stream" })
+            yield* request(page, "/held")
+            const first = yield* Deferred.make<void>()
+            const second = yield* Deferred.make<void>()
+            const a = yield* (yield* one).body.pipe(
+              Stream.tap(() => Deferred.succeed(first, undefined)),
+              Stream.runCollect,
+              Effect.forkScoped
+            )
+            yield* Deferred.await(first).pipe(Effect.timeout("5 seconds"))
+            const b = yield* (yield* two).body.pipe(
+              Stream.tap(() => Deferred.succeed(second, undefined)),
+              Stream.runCollect,
+              Effect.forkScoped
+            )
+            yield* Deferred.await(second).pipe(
+              Effect.raceFirst(Fiber.join(b).pipe(Effect.asVoid)),
+              Effect.timeout("5 seconds")
+            )
+            served.release("/held")
+            assert.strictEqual(decode(yield* Fiber.join(a).pipe(Effect.timeout("5 seconds"))), "firstlast")
+            assert.strictEqual(decode(yield* Fiber.join(b).pipe(Effect.timeout("5 seconds"))), "firstlast")
           }),
         timeout
       )
