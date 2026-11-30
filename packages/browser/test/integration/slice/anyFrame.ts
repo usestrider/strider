@@ -346,8 +346,8 @@ export const anyFrame = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer
           const { origin } = yield* site
           const page = yield* newPage
           // Stock WebKit can stop rendering a page whose frame is still loading if the top document's last update runs
-          // before parsing ends. This page arrives in one piece, so its paragraph's over 200 visible characters are
-          // counted when its renderer attaches, and the page qualifies to render before parsing ends
+          // before parsing ends. This short paragraph fits in WebKitGTK's initial input buffer, so all 240 non-whitespace
+          // characters are counted when its renderer attaches, making the page qualify to render before parsing ends
           const text = `<p>${"Checkout ".repeat(30)}</p>`
           yield* page.goto(
             fixtureUrl(origin, `${text}<iframe src="${origin}/pending-page"></iframe>${frame(origin, button("Pay"))}`),
