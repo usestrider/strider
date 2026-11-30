@@ -4578,18 +4578,25 @@ export function engine(render: (root: SnapNode) => string) {
 
   /**
    * A snapshot's walk, with the document's `aria-owns` ownership read once. An element has one owner, the first in
-   * tree order to name it; an element can't own itself or any element above it in the tree, its owners' included.
+   * tree order to name it; an element can't own itself or any element above it, by its flat-tree parents, its owners,
+   * or any mix of the two. Owners are found by reading every element: no DOM API lists a document's open shadow roots
+   * without walking it, so an `[aria-owns]` query per root would walk the document anyway.
    */
   const walkOf = (interactivity: boolean, depth: number | null): Walk => {
     const owns = new Map<Element, Array<Element>>()
     const owners = new Map<Element, Element>()
+    // Above along either edge: an element's flat-tree parent and its owner both contain it
     const above = (element: Element, target: Element): boolean => {
-      for (
-        let current: Element | null = element;
-        current !== null;
-        current = owners.get(current) ?? flatParent(current)
-      ) {
+      const seen = new Set<Element>()
+      const pending: Array<Element> = [element]
+      for (let current = pending.pop(); current !== undefined; current = pending.pop()) {
         if (current === target) return true
+        if (seen.has(current)) continue
+        seen.add(current)
+        const parent = flatParent(current)
+        if (parent !== null) pending.push(parent)
+        const owner = owners.get(current)
+        if (owner !== undefined) pending.push(owner)
       }
       return false
     }

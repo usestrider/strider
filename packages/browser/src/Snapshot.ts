@@ -11,8 +11,9 @@
  * dialog is kept even inside an inert subtree.
  *
  * An element another names in `aria-owns` appears under its owner, after the owner's own children, and not where
- * it is in the document. When several elements name it, the first in the document owns it. An element can't own
- * itself or an element that contains it, and an owned element stays out when where it is hides it.
+ * it is in the document. When several elements name it, the first in the document owns it. An id names an element
+ * in the owner's own document or shadow root. An element can't own itself or an element above it, by its parents,
+ * its owners, or any mix of the two, and an owned element stays out when where it is hides it.
  *
  * The tree is data, so it can be encoded for the CLI, an MCP result, or a trace. `ref(id)` returns a locator for a
  * node, bound to the page the snapshot came from and with that page's access.

@@ -1039,8 +1039,9 @@ export interface ReadonlyLocator
    *
    * **Gotchas**
    *
-   * The subtree follows `aria-owns`: it includes the elements the match and its descendants own, wherever they are
-   * in the document, and leaves out an element inside it that an element outside it owns.
+   * The subtree follows `aria-owns`: it includes the elements the match and its descendants own, anywhere in the
+   * owner's own document or shadow root, where `aria-owns` ids resolve, and leaves out an element inside it that an
+   * element outside it owns.
    *
    * **Example** (Describing the cart to an agent)
    *
