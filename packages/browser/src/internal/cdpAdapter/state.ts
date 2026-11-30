@@ -100,6 +100,11 @@ export interface TargetEntry {
   /** For a dedicated worker: the frame whose document started it, as its target's `parentFrameId` names it. */
   readonly ownerFrameId?: string | undefined
   /**
+   * For a dedicated worker: the target whose session it was attached through, its page's or an out-of-process
+   * frame's, which is the session Chromium pauses its requests on.
+   */
+  readonly attachedBy?: TargetEntry | undefined
+  /**
    * For a dedicated worker attached waiting for the debugger: done once its script has loaded, or it has ended.
    * Evaluations in its realm wait on it (`Evaluation.evaluate`).
    */
@@ -664,7 +669,8 @@ export const requestPausedAs = (state: State, target: TargetEntry, fetchId: stri
 
 /**
  * The pause attribution waiting for a request `target` sends with `Network` id `networkId`: under its own key, or,
- * for a dedicated worker, under its page's, where Chromium pauses its requests before the worker's Network event.
+ * for a dedicated worker, under the key of the target it was attached through, its page's or an out-of-process
+ * frame's, where Chromium pauses its requests before the worker's Network event; its page's when that is unknown.
  */
 export const pendingAttributionOf = (
   state: State,
@@ -674,10 +680,11 @@ export const pendingAttributionOf = (
   const key = requestKey(target, networkId)
   const own = state.pendingAttribution.get(key)
   if (own !== undefined) return { key, attribution: own }
-  if (target.kind !== "worker" || target.page === undefined) return undefined
-  const pageKey = requestKey(target.page.target, networkId)
-  const paused = state.pendingAttribution.get(pageKey)
-  return paused === undefined ? undefined : { key: pageKey, attribution: paused }
+  const pausedOn = target.kind === "worker" ? target.attachedBy ?? target.page?.target : undefined
+  if (pausedOn === undefined) return undefined
+  const pausedKey = requestKey(pausedOn, networkId)
+  const paused = state.pendingAttribution.get(pausedKey)
+  return paused === undefined ? undefined : { key: pausedKey, attribution: paused }
 }
 
 /** Where a page sits, for the declarations registry. */
