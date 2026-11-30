@@ -552,6 +552,116 @@ describe("CDP request attribution snapshots", () => {
       }).pipe(Effect.scoped))
   }
 
+  for (const redirect of [false, true]) {
+    it.effect(`keeps a worker cause when its ${redirect ? "redirect" : "first"} pause precedes Network on another session`, () =>
+      Effect.gen(function*() {
+        const { state, target, page, facts } = yield* withPage()
+        const parent: State.TargetEntry = { ...target, page }
+        const worker: State.TargetEntry = {
+          ...target,
+          page,
+          kind: "worker",
+          ownerFrameId: "T1",
+          session: { ...session, key: "worker" as Protocol.SessionKey }
+        }
+        state.targets.set(worker.session, worker)
+        worker.realm = Tree.addRealm(state, {
+          uniqueId: "worker-realm",
+          contextId: 1,
+          target: worker,
+          frame: undefined,
+          world: { _tag: "Main" },
+          origin
+        })
+        state.registry.add({ _tag: "Page", page: page.id }, {
+          _tag: "Intercept",
+          patterns: ["*"],
+          phases: ["request", "auth"]
+        }, state.ids.registration())
+        const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
+        const initial = { ...sent(`${origin}/auth`), frameId: undefined }
+        if (redirect) {
+          handlers.apply("Network.requestWillBeSent", initial, { state, target: worker })
+          handlers.apply("Fetch.requestPaused", {
+            requestId: "F0",
+            networkId: "R1",
+            frameId: "T1",
+            resourceType: "Fetch",
+            request: initial.request
+          }, { state, target: parent })
+        }
+        const request = redirect
+          ? {
+            ...sent(`${origin}/redirected-auth`, { from: "/auth", location: "/redirected-auth" }),
+            frameId: undefined
+          }
+          : initial
+        handlers.apply("Fetch.requestPaused", {
+          requestId: "F1",
+          networkId: "R1",
+          frameId: "T1",
+          resourceType: "Fetch",
+          request: request.request,
+          ...(redirect ? { redirectedRequestId: "F0" } : {})
+        }, { state, target: parent })
+        handlers.apply("Network.requestWillBeSent", request, { state, target: worker })
+        handlers.apply("Fetch.authRequired", {
+          requestId: "F1",
+          frameId: "T1",
+          resourceType: "Fetch",
+          request: request.request,
+          authChallenge: { source: "Server", origin, scheme: "basic", realm: "website" }
+        }, { state, target: parent })
+        yield* state.buffer.flush
+        const published = facts.filter((fact) => fact._tag === "RequestSent").at(-1)!
+        assert(published._tag === "RequestSent")
+        const auth = facts.flatMap((fact) =>
+          fact._tag === "ObligationOpened" && fact.subject._tag === "PausedRequest" && fact.subject.phase === "auth"
+            ? [fact.subject.request] :
+            []
+        )[0]!
+        assert.deepStrictEqual(published.request.cause, Option.some<Request.Cause>({ _tag: "Script", stackTrace: [] }))
+        assert.deepStrictEqual(
+          auth.cause,
+          published.request.cause,
+          "the worker's Network event has already supplied the cause"
+        )
+        assert.strictEqual(auth.hop, published.request.hop)
+        assert.deepStrictEqual(auth.initiator, published.request.initiator)
+      }).pipe(Effect.scoped))
+  }
+
+  for (const identity of ["Network", "Fetch"] as const) {
+    it.effect(`does not resolve a worker's ${identity} id against a sibling worker`, () =>
+      Effect.gen(function*() {
+        const { state, target, page } = yield* withPage()
+        const worker = (key: string): State.TargetEntry => ({
+          ...target,
+          kind: "worker",
+          page,
+          session: { ...session, key: key as Protocol.SessionKey }
+        })
+        const first = worker("worker-one")
+        const second = worker("worker-two")
+        state.targets.set(first.session, first)
+        state.targets.set(second.session, second)
+        const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
+        const request = { ...sent(`${origin}/auth`), frameId: undefined }
+        handlers.apply("Network.requestWillBeSent", request, { state, target: first })
+        handlers.apply("Fetch.requestPaused", {
+          requestId: "F1",
+          networkId: "R1",
+          frameId: "T1",
+          resourceType: "Fetch",
+          request: request.request
+        }, { state, target: first })
+        const found = identity === "Network"
+          ? State.requestOfPause(state, second, "R1")
+          : State.requestPausedAs(state, second, "F1")
+        assert.isUndefined(found, "only a parent-page pause may search its dedicated workers")
+      }).pipe(Effect.scoped))
+  }
+
   it.effect("gives a worker's paused request the same owner frame as its sent event", () =>
     Effect.gen(function*() {
       const { state, target, page, facts } = yield* withPage()
