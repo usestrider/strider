@@ -185,6 +185,7 @@ export const appliesInRound = (action: Action): boolean =>
 /** A one-shot read of the one match. */
 export type Read =
   | { readonly _tag: "Text" }
+  | { readonly _tag: "InnerText" }
   | { readonly _tag: "Value" }
   | { readonly _tag: "Html" }
   | { readonly _tag: "Attribute"; readonly name: string }
@@ -4032,6 +4033,12 @@ export function engine(render: (root: SnapNode) => string) {
     switch (request.read._tag) {
       case "Text":
         return { _tag: "Read", value: textOf(element) }
+      case "InnerText":
+        // The HTML elements are those in the HTML namespace, in any realm; the page's `HTMLElement` global can be
+        // replaced, and an adopted element's constructor belongs to another realm.
+        return dom.namespaceURI(element) === "http://www.w3.org/1999/xhtml"
+          ? { _tag: "Read", value: dom.innerText(element as HTMLElement) }
+          : wrong("an HTML element")
       case "Value": {
         const value = valueOf(element)
         return value === null ? wrong("an input, a textarea, or a select") : { _tag: "Read", value }
