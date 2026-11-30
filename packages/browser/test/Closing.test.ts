@@ -5,7 +5,7 @@
  * under a budget of its own, warns, and never cuts the removal short.
  */
 import { assert, describe, it } from "@effect/vitest"
-import { Browser, Deadline, Dialog } from "@usestrider/browser"
+import { AutoResolution, Browser, Deadline, Dialog, DialogClose } from "@usestrider/browser"
 import * as Clock from "effect/Clock"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
@@ -112,6 +112,43 @@ describe("Page.close", () => {
       }))))
     }))
 
+  it.effect("reports a beforeunload accepted by the dismiss policy while closing", () =>
+    Effect.gen(function*() {
+      const obligation = "O-close-policy" as Adapter.ObligationId
+      const prompt = "P-close-policy" as Dialogs.PromptId
+      let closingPage: Parameters<Adapter.AdapterConnection["closePage"]>[0]
+      yield* Effect.scoped(Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        const closed = yield* DialogClose.next(page.context)
+        const automatic = yield* AutoResolution.next(page.context)
+        yield* page.close({ runBeforeUnload: true })
+        const close = yield* closed
+        assert.strictEqual(close.dialog._tag, "BeforeUnload")
+        assert.deepStrictEqual(close.outcome, { _tag: "Accepted", text: Option.none() })
+        assert.deepStrictEqual(close.decidedBy, { _tag: "Policy", policy: (yield* automatic).policy })
+      })).pipe(Effect.provide(layer((fake, sink) => ({
+        closePage: (page, options) => {
+          closingPage = page
+          return options.runBeforeUnload
+            ? sink({
+              _tag: "ObligationOpened",
+              obligation,
+              subject: { _tag: "Prompt", prompt, page, kind: "beforeunload", message: "", defaultValue: "" }
+            })
+            : fake.closePage(page, options)
+        },
+        resolve: (decided, decision) =>
+          decided === obligation
+            ? Effect.gen(function*() {
+              assert.strictEqual(decision._tag, "Accept")
+              yield* sink({ _tag: "PromptClosed", prompt, outcome: { _tag: "Accepted", text: Option.none() } })
+              yield* sink({ _tag: "ObligationEnded", obligation, reason: "resolved", evidence: "test: resolve" })
+              yield* fake.closePage(closingPage, { runBeforeUnload: false })
+            })
+            : fake.resolve(decided, decision)
+      }))))
+    }))
+
   it.effect("fails with CloseCanceled once a handler stays, though the browser's reply waits on the prompt", () =>
     Effect.gen(function*() {
       const obligation = "O-test" as Adapter.ObligationId
@@ -119,9 +156,14 @@ describe("Page.close", () => {
       yield* Effect.scoped(Effect.gen(function*() {
         const page = yield* Browser.newPage()
         yield* Dialog.handle(page, Dialog.dismissAll)
+        const closed = yield* DialogClose.next(page.context)
         const error = yield* page.close({ runBeforeUnload: true }).pipe(Effect.flip)
         assert(error._tag === "PageError", String(error))
         assert.strictEqual(error.reason._tag, "CloseCanceled")
+        const close = yield* closed
+        assert.strictEqual(close.dialog._tag, "BeforeUnload")
+        assert.deepStrictEqual(close.outcome, { _tag: "Dismissed" })
+        assert.deepStrictEqual(close.decidedBy, { _tag: "Handler" })
         assert.strictEqual((yield* page.status)._tag, "Open")
       })).pipe(Effect.provide(layer((fake, sink) => ({
         // Asked to run beforeunload, the page prompts, and the reply never comes, as a browser's whose reply waits on

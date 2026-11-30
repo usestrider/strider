@@ -3,19 +3,24 @@
  * something outside Strider, with the outcome the browser reported, on the page and on its context.
  */
 import { assert, describe, it } from "@effect/vitest"
-import { Browser, Dialog, DialogClose } from "@usestrider/browser"
+import { AutoResolution, Browser, Dialog, DialogClose } from "@usestrider/browser"
 import * as Clock from "effect/Clock"
 import * as Effect from "effect/Effect"
 import * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
 import { TestClock } from "effect/testing"
-import type * as Adapter from "../src/internal/adapter.ts"
+import { vi } from "vitest"
+import * as Adapter from "../src/internal/adapter.ts"
 import * as BrowserImpl from "../src/internal/browser.ts"
 import * as BrowserClock from "../src/internal/browserClock.ts"
 import * as Fake from "../src/internal/fake.ts"
 
 /** The fake browser playing `timeline`, its sink kept in `sinks` so a test can report what Strider didn't do. */
-const withSink = (timeline: string, sinks: Array<Adapter.Sink>): Layer.Layer<Browser.Browser> =>
+const withSink = (
+  timeline: string,
+  sinks: Array<Adapter.Sink>,
+  replace: (fake: Adapter.AdapterConnection) => Partial<Adapter.AdapterConnection> = () => ({})
+): Layer.Layer<Browser.Browser> =>
   Layer.unwrap(Clock.clockWith((clock) =>
     Effect.sync(() =>
       Layer.provideMerge(
@@ -24,7 +29,7 @@ const withSink = (timeline: string, sinks: Array<Adapter.Sink>): Layer.Layer<Bro
           return Fake.connect(Fake.parse(timeline), {
             info: new Browser.Info(Fake.info),
             capabilities: new Browser.CapabilitySet({ entries: Fake.capabilities })
-          })(sink)
+          })(sink).pipe(Effect.map((fake) => ({ ...fake, ...replace(fake) })))
         }),
         Layer.succeed(BrowserClock.CurrentClock, BrowserClock.fromClock(clock))
       )
@@ -95,4 +100,98 @@ describe("DialogClose", () => {
       assert.deepStrictEqual(close.decidedBy, { _tag: "Outside" })
     }).pipe(Effect.scoped, Effect.provide(withSink("-dialog(alert)", sinks)))
   })
+
+  it.effect("names the policy after the browser refuses a handler's decision", () => {
+    let attempts = 0
+    return Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      yield* Dialog.handle(page, Dialog.acceptAll)
+      const closed = yield* DialogClose.next(page)
+      const automatic = yield* AutoResolution.next(page)
+      yield* TestClock.adjust("20 millis")
+      const close = yield* closed
+      assert.deepStrictEqual(close.outcome, { _tag: "Dismissed" })
+      assert.deepStrictEqual(close.decidedBy, { _tag: "Policy", policy: (yield* automatic).policy })
+      assert.strictEqual(attempts, 2)
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(withSink("-dialog(confirm)", [], (fake) => ({
+        resolve: (obligation, decision) =>
+          ++attempts === 1
+            ? Effect.fail(
+              new Adapter.AdapterError({
+                reason: { _tag: "Unsupported", capability: "accept", hint: "decision refused" }
+              })
+            )
+            : fake.resolve(obligation, decision)
+      })))
+    )
+  })
+
+  it.effect("does not attribute an outside close to a policy decision the browser refused", () => {
+    const sinks: Array<Adapter.Sink> = []
+    let attempts = 0
+    return Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      const opened = yield* Dialog.next(page)
+      const closed = yield* DialogClose.next(page)
+      yield* TestClock.adjust("20 millis")
+      assert.strictEqual(attempts, 1)
+      yield* sinks[0]!({
+        _tag: "PromptClosed",
+        prompt: (yield* opened).id,
+        outcome: { _tag: "Accepted", text: Option.none() }
+      })
+      assert.deepStrictEqual((yield* closed).decidedBy, { _tag: "Outside" })
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(withSink("-dialog(confirm)", sinks, () => ({
+        resolve: () => {
+          attempts++
+          return Effect.fail(
+            new Adapter.AdapterError({
+              reason: { _tag: "Unsupported", capability: "dismiss", hint: "decision refused" }
+            })
+          )
+        }
+      })))
+    )
+  })
+
+  it.effect("forgets open prompts and their deciders when the page ends", () =>
+    Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      yield* Dialog.handle(page, Dialog.acceptAll)
+      const opened = yield* Dialog.next(page)
+      // Observe retention directly: ended pages intentionally emit no DialogClose, so the event API cannot
+      // distinguish a released prompt from one still retained in the browser's private maps.
+      const retained: Array<Map<unknown, unknown>> = []
+      const original = Map.prototype.set
+      const spy = vi.spyOn(Map.prototype, "set").mockImplementation(function(
+        this: Map<unknown, unknown>,
+        key: unknown,
+        value: unknown
+      ) {
+        if (
+          typeof value === "object" && value !== null && "_tag" in value &&
+          (value._tag === "Handler" ||
+            (value._tag === "Prompt" && "prompt" in value && value.prompt === key))
+        ) {
+          retained.push(this)
+        }
+        return original.call(this, key, value)
+      })
+      yield* TestClock.adjust("20 millis").pipe(Effect.ensuring(Effect.sync(() => spy.mockRestore())))
+      const dialog = yield* opened
+      const maps = retained.filter((map) => map.has(dialog.id))
+      assert.strictEqual(maps.length, 2)
+      yield* page.close()
+      assert.deepStrictEqual(maps.map((map) => map.has(dialog.id)), [false, false])
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(withSink("-dialog(confirm)", [], () => ({
+        // The command's reply arrives, but the page ends before a PromptClosed fact does.
+        resolve: () => Effect.void
+      })))
+    ))
 })
