@@ -18,20 +18,34 @@ import * as https from "node:https"
 import type * as net from "node:net"
 import * as os from "node:os"
 import * as path from "node:path"
-import { supports } from "./capabilities.ts"
+import { status, supports } from "./capabilities.ts"
 
 const timeout = 60_000
 
 /** The options a backend's launch samples, as its capability table names them. */
-export type Sampled = "bypassCSP" | "interception.auth" | "downloads" | "acceptInsecureCerts"
+export type Sampled =
+  | "bypassCSP"
+  | "interception.auth"
+  | "downloads"
+  | "acceptInsecureCerts"
+  | "userContexts.proxy.credentials"
 
-const sampledOptions: ReadonlyArray<Sampled> = ["bypassCSP", "interception.auth", "downloads", "acceptInsecureCerts"]
+const sampledOptions: ReadonlyArray<Sampled> = [
+  "bypassCSP",
+  "interception.auth",
+  "downloads",
+  "acceptInsecureCerts",
+  "userContexts.proxy.credentials"
+]
 
 class Site extends Context.Service<Site, {
   readonly origin: string
   readonly secure: string
   readonly downloads: string
   readonly sampled: ReadonlyArray<Sampled>
+  readonly proxyServer: string
+  /** The URLs the launch's proxy was asked for, in order. */
+  readonly proxied: ReadonlyArray<string>
 }>()("slice/launchedDefaultContext/Site") {}
 
 const listen = <S extends net.Server>(server: S) =>
@@ -80,6 +94,25 @@ const secure = listen(https.createServer({ key: certificate("server-key.pem"), c
   response.end(page("secure"))
 }))
 
+/**
+ * A forward proxy that answers every request itself, recording the URL it was asked for. With `credentials`, it asks
+ * for them first, as a proxy does, and records only requests that carry them.
+ */
+const proxy = (proxied: Array<string>, credentials: boolean) =>
+  listen(http.createServer((request, response) => {
+    if (
+      credentials &&
+      request.headers["proxy-authorization"] !== `Basic ${Buffer.from("proxy:secret").toString("base64")}`
+    ) {
+      response.writeHead(407, { "content-type": "text/html", "proxy-authenticate": `Basic realm="proxy"` })
+      response.end(page("proxy unauthorized"))
+      return
+    }
+    proxied.push(request.url ?? "")
+    response.writeHead(200, { "content-type": "text/html" })
+    response.end(page("proxied"))
+  }))
+
 const title = (page: Page.Page) => page.evaluateInMainWorld(() => document.title)
 
 /** The title of `url` in `page`, or undefined if it didn't load. */
@@ -98,7 +131,7 @@ export const launchedDefaultContext = (
   sampled: ReadonlyArray<Sampled>
 ) =>
   describe(`${name} launched default context options`, () => {
-    const options = (origin: string, downloads: string): UserContext.Options => ({
+    const options = (origin: string, downloads: string, proxyPort: number): UserContext.Options => ({
       // Every backend has this one, which Strider applies itself
       testIdAttribute: "data-qa",
       // And this one: relative URLs resolve against it
@@ -108,7 +141,15 @@ export const launchedDefaultContext = (
         ? { httpCredentials: { origin, username: "strider", password: Redacted.make("secret") } }
         : {}),
       ...(sampled.includes("downloads") ? { downloads: { directory: downloads } } : {}),
-      ...(sampled.includes("acceptInsecureCerts") ? { acceptInsecureCerts: true } : {})
+      ...(sampled.includes("acceptInsecureCerts") ? { acceptInsecureCerts: true } : {}),
+      // Every launched backend takes a proxy; loopback, where the sites listen, stays direct
+      proxy: {
+        server: `http://127.0.0.1:${proxyPort}`,
+        bypass: ["bypassed.test"],
+        ...(sampled.includes("userContexts.proxy.credentials")
+          ? { credentials: { username: "proxy", password: Redacted.make("secret") } }
+          : {})
+      }
     })
     const backend = Layer.unwrap(Effect.gen(function*() {
       const origin = `http://127.0.0.1:${yield* plain}`
@@ -117,9 +158,18 @@ export const launchedDefaultContext = (
         Effect.sync(() => fs.mkdtempSync(path.join(os.tmpdir(), "strider-launch-downloads-"))),
         (directory) => Effect.sync(() => fs.rmSync(directory, { recursive: true, force: true }))
       )
+      const proxied: Array<string> = []
+      const proxyPort = yield* proxy(proxied, sampled.includes("userContexts.proxy.credentials"))
       return Layer.merge(
-        launch(options(origin, downloads)),
-        Layer.succeed(Site)({ origin, secure: secureOrigin, downloads, sampled })
+        launch(options(origin, downloads, proxyPort)),
+        Layer.succeed(Site)({
+          origin,
+          secure: secureOrigin,
+          downloads,
+          sampled,
+          proxied,
+          proxyServer: `http://127.0.0.1:${proxyPort}`
+        })
       )
     }))
 
@@ -197,13 +247,67 @@ export const launchedDefaultContext = (
             "hello, download"
           )
         }).pipe(Effect.scoped), timeout)
+
+      it.effect("sends the default context's requests through the launch's proxy, and no other context's", () =>
+        Effect.gen(function*() {
+          const site = yield* Site
+          const context = yield* (yield* Browser.Browser).defaultContext.control
+          const [startup] = yield* context.pages.waitFor((pages) =>
+            pages.length > 0
+          )
+          const opened = yield* context.newPage
+          for (const each of [startup!, opened]) {
+            const before = site.proxied.length
+            assert.strictEqual(yield* load(each, "http://proxied.test/"), "proxied")
+            assert.include(site.proxied.slice(before), "http://proxied.test/")
+            // A bypassed host and loopback go direct: the first has no address, and the second is the site
+            assert.isUndefined(yield* load(each, "http://bypassed.test/"))
+            assert.strictEqual(yield* load(each, `${site.origin}/`), "hello")
+          }
+          // A context created without a proxy goes direct, as it would in a browser launched without one
+          const other = yield* Browser.newPage()
+          const before = site.proxied.length
+          assert.isUndefined(yield* load(other, "http://proxied.test/"))
+          assert.strictEqual(yield* load(other, `${site.origin}/`), "hello")
+          assert.deepStrictEqual(site.proxied.slice(before), [])
+          assert.notInclude(site.proxied.join(" "), "bypassed.test")
+          assert.notInclude(site.proxied.join(" "), "127.0.0.1")
+        }).pipe(Effect.scoped), timeout)
+
+      it.effect("retains the launch proxy's credential binding for later contexts", () =>
+        Effect.gen(function*() {
+          if ((yield* status("userContexts.proxy.credentials")) !== "partial") {
+            return
+          }
+          const site = yield* Site
+          for (const password of ["different-proxy-password", undefined]) {
+            const error = yield* Browser.newContext({
+              proxy: {
+                server: site.proxyServer,
+                ...(password === undefined ? {} : {
+                  credentials: { username: "proxy", password: Redacted.make(password) }
+                })
+              }
+            }).pipe(Effect.flip)
+            assert(UserContext.isUserContextError(error) && error.reason._tag === "Unsupported")
+            assert.strictEqual(error.reason.capability, "userContexts.proxy.credentials.isolation")
+          }
+          // Matching credentials remain usable after the conflicting creations were refused.
+          const page = yield* Browser.newPage({
+            proxy: {
+              server: site.proxyServer,
+              credentials: { username: "proxy", password: Redacted.make("secret") }
+            }
+          })
+          assert.strictEqual(yield* load(page, "http://proxied.test/"), "proxied")
+        }).pipe(Effect.scoped), timeout)
     })
 
     it.effect("refuses a creation-only option the backend can't set at launch", () =>
       Effect.gen(function*() {
-        const error = yield* Layer.build(launch({ proxy: { server: "http://127.0.0.1:9" } })).pipe(Effect.flip)
+        const error = yield* Layer.build(launch({ requestTiming: true })).pipe(Effect.flip)
         assert(UserContext.isUserContextError(error), String(error))
         assert.strictEqual(error.reason._tag, "Unsupported")
-        assert.deepInclude(error.reason, { capability: "userContexts.proxy" })
+        assert.deepInclude(error.reason, { capability: "network.timing" })
       }).pipe(Effect.scoped), timeout)
   })

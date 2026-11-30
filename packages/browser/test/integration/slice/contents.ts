@@ -42,6 +42,7 @@ import * as Runtime from "../../../src/internal/runtime.ts"
 import * as Protocol from "../../../src/protocol/Protocol.ts"
 import { pngRegion } from "../../pngRegion.ts"
 import { site } from "../adapter/harness.ts"
+import { animations } from "./animations.ts"
 import { consoleMethodReads, fullySupports, status, supports } from "./capabilities.ts"
 import { consoleCalls } from "./consoleCalls.ts"
 import { overlays } from "./overlays.ts"
@@ -156,6 +157,7 @@ export const contents = (
       scriptTags(name, it)
       consoleCalls(name, it)
       overlays(it)
+      animations(it)
 
       it.effect("preserves viewport assertions while a locator handler is registered", () =>
         Effect.gen(function*() {
@@ -3577,6 +3579,18 @@ export const contents = (
             } else {
               // A backend that writes PNG only says so: stock WebKit's `snapshotRect`
               assert.deepInclude((reasonOf(jpeg) as unknown as Page.PageError).reason, {
+                _tag: "Unsupported",
+                capability: "screenshot.format"
+              })
+            }
+            const webp = yield* Effect.exit(page.screenshot({ format: "webp", quality: 50 }))
+            if (yield* fullySupports("screenshot.format")) {
+              assert(Exit.isSuccess(webp), String(webp))
+              // RIFF, a length, then WEBP
+              assert.strictEqual(new TextDecoder().decode(webp.value.subarray(0, 4)), "RIFF")
+              assert.strictEqual(new TextDecoder().decode(webp.value.subarray(8, 12)), "WEBP")
+            } else {
+              assert.deepInclude((reasonOf(webp) as unknown as Page.PageError).reason, {
                 _tag: "Unsupported",
                 capability: "screenshot.format"
               })

@@ -3838,7 +3838,7 @@ const initScriptPage = Effect.fnUntraced(function*() {
   const browser = yield* makeBrowser
   const ready = yield* Deferred.make<void>()
   const live = new Map<string, string>()
-  const holding = new Set<string>()
+  const holding = new Map<string, number>()
   const held = yield* Queue.unbounded<Effect.Effect<void>>()
   const rejected: Array<string> = []
   let nextIdentifier = 0
@@ -3881,9 +3881,12 @@ const initScriptPage = Effect.fnUntraced(function*() {
   yield* Effect.gen(function*() {
     while (true) {
       const command = yield* browser.next
-      const reply = browser.receive({ id: command.id, sessionId: command.sessionId, ...answer(command) })
-      if (holding.has(command.method)) {
-        holding.delete(command.method)
+      const answered = answer(command)
+      const reply = browser.receive({ id: command.id, sessionId: command.sessionId, ...answered })
+      const holds = holding.get(command.method) ?? 0
+      if (holds > 0) {
+        if (holds === 1) holding.delete(command.method)
+        else holding.set(command.method, holds - 1)
         yield* Queue.offer(held, reply)
         continue
       }
@@ -3916,8 +3919,12 @@ const initScriptPage = Effect.fnUntraced(function*() {
     live,
     /** The identifiers whose removal was rejected because Chromium no longer had them. */
     rejected,
-    /** Holds the reply to the next command of this method; the returned effect waits for it and returns the reply. */
-    hold: (method: string) => Effect.sync(() => holding.add(method)).pipe(Effect.as(Queue.take(held)))
+    /**
+     * Holds the reply to one more command of this method; the returned effect waits for the next held reply, in the
+     * order the commands arrived, and returns it.
+     */
+    hold: (method: string) =>
+      Effect.sync(() => holding.set(method, (holding.get(method) ?? 0) + 1)).pipe(Effect.as(Queue.take(held)))
   }
 })
 
@@ -3941,29 +3948,37 @@ describe("Chromium init-script writes cut short by a deadline", () => {
       assert.deepStrictEqual(h.rejected, [], "a script was removed twice")
     }).pipe(onTestClock))
 
+  // The replacing declaration's caller gives its commands 10 ms. That write's removal gets no reply in time, so the
+  // declaration fails, and its release rewrites the scripts under the same caller's timeout: it asks for the removal
+  // again, and that reply is held too. Holding both leaves no reply to race the real 10 ms timer.
   it.effect("keeps the next declaration working after a remove whose reply also misses CommandTimeout", () =>
     Effect.gen(function*() {
       const h = yield* initScriptPage()
       yield* h.page.addInitScript({ source: "self.first = true" })
       const remove = yield* h.hold("Page.removeScriptToEvaluateOnNewDocument")
+      const reask = yield* h.hold("Page.removeScriptToEvaluateOnNewDocument")
       const replacing = yield* Effect.forkScoped(
         h.page.addInitScript({ source: "self.second = true" }).pipe(
           Protocol.withCommandTimeout("10 millis"),
           Effect.exit
         )
       )
-      const reply = yield* remove
-      // Wait for the independent write's real command timer, not the operation's test clock.
+      const removed = yield* remove
+      const rejectedLate = yield* reask
+      // Wait for the independent writes' real command timers, not the operation's test clock.
       assert(Exit.isFailure(yield* Fiber.join(replacing)))
       // Chromium removed the script; its reply comes after the command wait ended.
-      yield* reply
+      yield* removed
       yield* TestClock.adjust("0 millis")
       const next = yield* Effect.exit(h.page.addInitScript({ source: "self.third = true" }))
       assert(Exit.isSuccess(next), `the next declaration failed: ${Exit.isFailure(next) ? String(next.cause) : ""}`)
-      // Nothing told Strider the removal took effect, so the next write asked again, and Chromium's answer settled it.
-      assert.deepStrictEqual(h.rejected, ["script-1"], "the unanswered removal was not asked again exactly once")
+      // Chromium's rejection of the release's re-ask came after its command wait ended too, so the removal was still
+      // unconfirmed; the next declaration asked once more, and that answer settled it.
+      yield* rejectedLate
+      yield* TestClock.adjust("0 millis")
+      assert.deepStrictEqual(h.rejected, ["script-1", "script-1"], "the unanswered removal was not settled")
       yield* h.page.addInitScript({ source: "self.fourth = true" })
-      assert.deepStrictEqual(h.rejected, ["script-1"], "a settled removal was sent again")
+      assert.deepStrictEqual(h.rejected, ["script-1", "script-1"], "a settled removal was sent again")
     }).pipe(onTestClock))
 
   it.effect("removes on release the script an add whose reply came after the deadline installed", () =>

@@ -9,5 +9,5 @@ launchedDefaultContext(
   "Chromium",
   (defaultContext) =>
     Chromium.layer({ executablePath: chromium.executable, defaultContext }).pipe(Layer.provide(NodeServices.layer)),
-  ["bypassCSP", "interception.auth", "downloads", "acceptInsecureCerts"]
+  ["bypassCSP", "interception.auth", "downloads", "acceptInsecureCerts", "userContexts.proxy.credentials"]
 )

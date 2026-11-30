@@ -1004,6 +1004,11 @@ export interface ConnectOptions {
   readonly ownership: "launched" | "attached"
   /** Whether the default context accepts insecure certificates, as a launch sets for the connection's life. */
   readonly acceptInsecureCerts?: boolean | undefined
+  /**
+   * The default context's proxy, which a launch set for the whole browser. Its credentials answer the proxy's
+   * challenges in the default context, and a context created without a proxy of its own goes direct.
+   */
+  readonly proxy?: ProxyOptions | undefined
 }
 
 /** One connected backend: what L1 asks of it. */
