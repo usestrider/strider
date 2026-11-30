@@ -331,6 +331,23 @@ describe("Recordings", () => {
       assert.isTrue(fs.existsSync(path.join(root, file)))
     }).pipe(Effect.provide(NodeServices.layer)))
 
+  it.effect("refuses resourcesDir that is a symlink outside the HAR directory", () =>
+    Effect.gen(function*() {
+      const root = directory()
+      const outside = directory()
+      const resources = path.join(root, "bodies")
+      fs.symlinkSync(outside, resources, "dir")
+      yield* Effect.scoped(Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        const har = yield* Har.record(page, { content: "attach", resourcesDir: resources })
+        yield* TestClock.adjust("20 millis")
+        yield* har.entries.waitFor((count) => count === 1)
+        const error = yield* Effect.flip(har.exportHar(path.join(root, "cart.har")))
+        assert.strictEqual(error.reason._tag, "WriteFailed")
+        assert.deepStrictEqual(fs.readdirSync(outside), [])
+      })).pipe(Effect.provide(Browser.layerTest("--resp(cart)--")))
+    }).pipe(Effect.provide(NodeServices.layer)))
+
   it.effect("refuses resourcesDir unless bodies are attached", () =>
     Effect.gen(function*() {
       for (const content of ["embed", "omit"] as const) {

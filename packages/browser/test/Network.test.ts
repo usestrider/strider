@@ -394,6 +394,53 @@ describe("Route.fromHar", () => {
       assert.include(missing.message, "gone.bin")
     }).pipe(Effect.provide(NodeServices.layer)))
 
+  it.effect("refuses a plain HAR body reached through a symlink outside its directory", () =>
+    Effect.gen(function*() {
+      fs.mkdirSync(path.join(directory, "linked"), { recursive: true })
+      write("private.txt", "private")
+      fs.symlinkSync(path.join(directory, "private.txt"), path.join(directory, "linked", "body.txt"))
+      const each = entry("GET", "https://shop.example.com/", { status: 200 })
+      const file = write(
+        "linked/log.har",
+        harOf([{
+          ...each,
+          response: { ...each.response, content: { size: 7, mimeType: "text/plain", _file: "body.txt" } }
+        }])
+      )
+      const error = yield* Effect.flip(Route.fromHar(file))
+      assert.strictEqual(error.reason._tag, "InvalidInput")
+      assert.include(error.message, "body.txt")
+    }).pipe(Effect.provide(NodeServices.layer)))
+
+  it.effect("reads attached bodies when the HAR path starts with parent directory segments", () =>
+    Effect.gen(function*() {
+      write("relative-body.txt", "body")
+      const each = entry("GET", "https://shop.example.com/", { status: 200 })
+      const file = write(
+        "relative.har",
+        harOf([{
+          ...each,
+          response: { ...each.response, content: { size: 4, mimeType: "text/plain", _file: "relative-body.txt" } }
+        }])
+      )
+      const handler = yield* Route.fromHar(path.relative(process.cwd(), file))
+      assert.strictEqual(bodyText(fulfilled(yield* handler(paused("GET", "https://shop.example.com/")))), "body")
+    }).pipe(Effect.provide(NodeServices.layer)))
+
+  it.effect("does not score an absent request header as a matching empty value", () =>
+    Effect.gen(function*() {
+      const url = "https://shop.example.com/empty-header"
+      const each = entry("GET", url, { status: 200, text: "empty header" })
+      const handler = yield* Route.fromHar(write(
+        "empty-header.har",
+        harOf([
+          { ...each, request: { ...each.request, headers: [{ name: "x-empty", value: "" }] } },
+          entry("GET", url, { status: 200, text: "latest" })
+        ])
+      ))
+      assert.strictEqual(bodyText(fulfilled(yield* handler(paused("GET", url)))), "latest")
+    }).pipe(Effect.provide(NodeServices.layer)))
+
   it.effect("tells entries apart by request headers: the most matching pairs win, a tie the latest", () =>
     Effect.gen(function*() {
       const url = "https://shop.example.com/api/item"
