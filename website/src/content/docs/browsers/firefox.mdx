@@ -40,7 +40,8 @@ const AdasFirefox = Firefox.layer({
   `(hover: hover)` and `(pointer: fine)`, as it does with a mouse.
 - Every launch also writes `dom.testing.testutils.enabled`, whatever the launch profile, which gives each window the
   `TestUtils` global that [`page.collectGarbage`](/docs/api/browser/Page#Page.collectGarbage) calls. A page's own
-  scripts can see it too.
+  scripts can see it too, and a page that removes it, in any of its frames, makes `collectGarbage` fail with
+  `Unsupported`.
 - No endpoint within 30 seconds fails the layer with [`ConnectionFailed`](/docs/api/browser/Browser#ConnectionFailed), or
   [`ProcessExited`](/docs/api/browser/Browser#ProcessExited) if Firefox exited.
 - On Firefox, a launch profile is the preferences it writes to the profile's `user.js`; its Chromium switches are

@@ -476,8 +476,9 @@ interface Page extends ReadonlyPage {
   emulate(settings: Emulation.Emulation): Effect<Declaration.Registration, Declaration.DeclarationError | TargetGone | Timeout, Scope>
   readonly activate: Effect<void, PageError | TargetGone | Timeout> // bring to front; rendering-based waits need it
   readonly collectGarbage: Effect<void, PageError | TargetGone | Timeout>
-    // a full collection in every frame's heap; Firefox needs dom.testing.testutils.enabled, which its launches set,
-    // and is Unsupported without it
+    // a full collection in every frame's heap; on Firefox, each frame calls its TestUtils global, which
+    // dom.testing.testutils.enabled gives and Strider's launches set: Unsupported where a frame lacks it, the pref
+    // unset or the page's script having removed it
   close(): Effect<void, PageError | TargetGone | Timeout>   // owned teardown: no beforeunload
   close(options: { readonly runBeforeUnload: boolean }): Effect<void, PageError | TargetGone | Timeout>
     // the prompt is decided as any dialog is; a handler's stay fails with CloseCanceled, the page usable;
