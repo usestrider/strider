@@ -23,6 +23,7 @@ import * as Hex from "effect/encoding/Hex"
 import * as Exit from "effect/Exit"
 import * as Inspectable from "effect/Inspectable"
 import * as Option from "effect/Option"
+import * as Predicate from "effect/Predicate"
 import * as Queue from "effect/Queue"
 import * as Schema from "effect/Schema"
 import * as Scope from "effect/Scope"
@@ -207,7 +208,16 @@ const expectationMessage = (error: Expect.ExpectationFailed, preset: Diagnostics
   const valueText = (value: unknown) =>
     hidden
       ? "REDACTED"
-      : observedText(url && typeof value === "string" ? Spans.redactUrl(value, preset) : value)
+      : observedText(
+        !url
+          ? value
+          : typeof value === "string"
+          ? Spans.redactUrl(value, preset)
+          // A URL expectation that waits for a load state observes the URL with its document's readiness
+          : Predicate.hasProperty(value, "url") && typeof value.url === "string"
+          ? { ...value, url: Spans.redactUrl(value.url, preset) }
+          : value
+      )
   let condition = error.condition
   if (hidden && kind !== "SourceTitle") {
     condition = kind === "Value"
@@ -215,14 +225,18 @@ const expectationMessage = (error: Expect.ExpectationFailed, preset: Diagnostics
       : "to have the title REDACTED"
   } else if (kind === "URL" && preset === "strict") {
     // String matchers are JSON-quoted by the expectation. A regexp isn't a URL and can't be safely parsed.
+    // The load state a URL expectation waits for names no part of the URL, so it is kept.
+    const loadState = / once its document is (?:interactive|loaded)$/.exec(condition)?.[0] ?? ""
     let expected = "REDACTED"
     try {
-      const raw: unknown = JSON.parse(condition.slice("to have the URL ".length))
+      const raw: unknown = JSON.parse(
+        condition.slice("to have the URL ".length, condition.length - loadState.length)
+      )
       if (typeof raw === "string") expected = JSON.stringify(Spans.redactUrl(raw, preset))
     } catch {
       // Keep the URL redactor's refusal for input that isn't a whole URL.
     }
-    condition = `to have the URL ${expected}`
+    condition = `to have the URL ${expected}${loadState}`
   }
   const lines = [`Expected ${error.subject} ${condition}`]
   if (error.handlerFailure !== undefined) lines.push(error.handlerFailure.message)

@@ -15,6 +15,7 @@ import * as Diagnostics from "../Diagnostics.ts"
 import * as Expect from "../Expect.ts"
 import * as Locator from "../Locator.ts"
 import type * as Page from "../Page.ts"
+import type * as PageNavigation from "../PageNavigation.ts"
 import * as Reason from "../Reason.ts"
 import * as Target from "../Target.ts"
 import type * as Watchable from "../Watchable.ts"
@@ -33,6 +34,7 @@ import type * as Model from "./model.ts"
 import * as Operation from "./operation.ts"
 import * as Runtime from "./runtime.ts"
 import { describeSteps } from "./steps.ts"
+import * as Watchables from "./watchable.ts"
 
 export const show = (expected: string | RegExp) =>
   typeof expected === "string" ? JSON.stringify(expected) : String(expected)
@@ -623,23 +625,62 @@ export const toHaveURL = (page: Page.ReadonlyPage, expected: string | RegExp, op
 /** The options of `toHaveURL`. */
 export interface URLOptions {
   readonly ignoreCase?: boolean | undefined
+  readonly waitUntil?: PageNavigation.LoadState | undefined
 }
 
-/** The unchanged model-only URL watcher used by ordinary dispatch and suppressed callbacks. */
+/** The readiness a document must have reached for `waitUntil`; `undefined` for `"commit"`, which needs none. */
+const readinessFor = (waitUntil: PageNavigation.LoadState | undefined): "interactive" | "complete" | undefined =>
+  waitUntil === "domContentLoaded" ? "interactive" : waitUntil === "load" ? "complete" : undefined
+
+/** What the URL condition says: the URL, its case, and the readiness its document must reach. */
+const urlCondition = (expected: string | RegExp, options: URLOptions | undefined) => {
+  const readiness = readinessFor(options?.waitUntil)
+  return `to have the URL ${show(expected)}${caseShown(options?.ignoreCase)}${
+    readiness === undefined ? "" : ` once its document is ${readiness === "complete" ? "loaded" : readiness}`
+  }`
+}
+
+/** The page's URL with its current document's readiness, as a URL expectation that waits for a load state sees it. */
+interface URLReadiness {
+  readonly url: string
+  readonly readiness: "loading" | "interactive" | "complete"
+}
+
+/** The model-only URL watcher used by ordinary dispatch and suppressed callbacks. */
 export const watchURL = (page: Page.ReadonlyPage, expected: string | RegExp, options?: URLOptions | undefined) => {
   const url = casedMatcher(expected, true, options?.ignoreCase)
+  const matches = (actual: string) =>
+    url._tag === "RegExp"
+      ? new RegExp(url.source, url.flags).test(actual)
+      : url.ignoreCase === true
+      ? actual.toLowerCase() === url.value.toLowerCase()
+      : actual === url.value
+  const condition = urlCondition(expected, options)
+  const attributes = { "browser.page.id": page.id }
+  const readiness = readinessFor(options?.waitUntil)
+  if (readiness === undefined) return watching(page.url, matches, "toHaveURL", `page ${page.id}`, condition, attributes)
+  // The URL and its document's readiness change together in the page's status, so each change is judged as one:
+  // a document replaced while waiting starts again at `loading`
+  const { entry } = Handles.page(page)
+  const status = Watchables.make({
+    ref: entry.state,
+    project: ({ status }: Model.PageState): Option.Option<URLReadiness> =>
+      status._tag === "Open"
+        ? Option.some({ url: status.url, readiness: status.document.readiness })
+        : Option.none(),
+    ended: ({ status }: Model.PageState) => status._tag === "Closed" ? Option.some(status.reason) : Option.none(),
+    target: { _tag: "Page", id: page.id },
+    operation: "Expect.toHaveURL"
+  })
   return watching(
-    page.url,
-    (actual: string) =>
-      url._tag === "RegExp"
-        ? new RegExp(url.source, url.flags).test(actual)
-        : url.ignoreCase === true
-        ? actual.toLowerCase() === url.value.toLowerCase()
-        : actual === url.value,
+    status,
+    (actual: URLReadiness) =>
+      matches(actual.url) &&
+      (readiness === "interactive" ? actual.readiness !== "loading" : actual.readiness === readiness),
     "toHaveURL",
     `page ${page.id}`,
-    `to have the URL ${show(expected)}${caseShown(options?.ignoreCase)}`,
-    { "browser.page.id": page.id }
+    condition,
+    attributes
   )
 }
 
@@ -654,16 +695,18 @@ export const handlerURL = (
   ) => Effect.Effect<Engine.Response, Execution.Failure>
 ) => {
   const { entry, runtime } = Handles.page(page)
+  const readiness = readinessFor(options?.waitUntil)
   const expectation: Engine.CooperativeURLRequest["expectation"] = {
     _tag: "URL",
-    expected: casedMatcher(expected, true, options?.ignoreCase)
+    expected: casedMatcher(expected, true, options?.ignoreCase),
+    ...(readiness === undefined ? {} : { readiness })
   }
   // Reading the URL is an observe operation, including on a formerly borrowed handle.
   return expectUsing(
     { runtime, page: entry, grant: Option.none(), steps: [], description: `page ${page.id}` },
     expectation,
     "toHaveURL",
-    `to have the URL ${show(expected)}${caseShown(options?.ignoreCase)}`,
+    urlCondition(expected, options),
     (cap, record) => execute({ op: "expect", steps: [], expectation, cap }, record)
   )
 }

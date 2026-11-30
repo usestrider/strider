@@ -5593,7 +5593,12 @@ export const missing = "\u0000missing"
 
 /** A check that may be driven by the opted-in host handshake. */
 export type CooperativeURLRequest = Omit<Extract<Request, { readonly op: "expect" }>, "expectation"> & {
-  readonly expectation: { readonly _tag: "URL"; readonly expected: TextMatcher }
+  readonly expectation: {
+    readonly _tag: "URL"
+    readonly expected: TextMatcher
+    /** The readiness the document must have reached too; the URL alone when left out. */
+    readonly readiness?: "interactive" | "complete"
+  }
 }
 export type CooperativeRequest = Extract<Request, { readonly op: "act" | "expect" }> | CooperativeURLRequest
 
@@ -5782,7 +5787,7 @@ function cooperativeEngine(helpers: ReturnType<ReturnType<typeof engine>["cooper
       let done = false
       let frame: number | undefined
       let observer: MutationObserver | undefined
-      const events = ["input", "change", "focusin", "focusout", "hashchange", "popstate"]
+      const events = ["input", "change", "focusin", "focusout", "hashchange", "popstate", "readystatechange"]
       const finish = (ready: boolean) => {
         if (done) return
         done = true
@@ -5968,7 +5973,15 @@ function cooperativeEngine(helpers: ReturnType<ReturnType<typeof engine>["cooper
           return check(session)
         }
         const result = expectation._tag === "URL"
-          ? { passed: helpers.matchesValue(expectation.expected, location.href), observed: location.href }
+          ? expectation.readiness === undefined
+            ? { passed: helpers.matchesValue(expectation.expected, location.href), observed: location.href }
+            : {
+              passed: helpers.matchesValue(expectation.expected, location.href) &&
+                (expectation.readiness === "interactive"
+                  ? document.readyState !== "loading"
+                  : document.readyState === "complete"),
+              observed: { url: location.href, readiness: document.readyState }
+            }
           : helpers.evaluate(session.request.steps, expectation)
         session.observed = result.observed
         if (result.passed || singleSample(session.request)) {
