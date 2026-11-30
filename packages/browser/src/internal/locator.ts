@@ -282,8 +282,12 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
     this.label = label
   }
 
+  get description(): Option.Option<string> {
+    return this.label
+  }
+
   /** How the locator reads in code, or its label. */
-  get description(): string {
+  get displayName(): string {
     return Option.getOrElse(this.label, () => `page.${describeSteps(this.steps)}`)
   }
 
@@ -506,7 +510,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       })
     })).pipe(
       Operation.named(operation, {
-        attributes: { "browser.page.id": this.owner.page.id, "browser.locator": this.description }
+        attributes: { "browser.page.id": this.owner.page.id, "browser.locator": this.displayName }
       })
     )
   }
@@ -567,7 +571,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       }
       return new LocatorImpl(this.owner, steps)
     }).pipe(Operation.named(operation, {
-      attributes: { "browser.page.id": this.owner.page.id, "browser.locator": this.description }
+      attributes: { "browser.page.id": this.owner.page.id, "browser.locator": this.displayName }
     }))
   }
   get readText() {
@@ -616,7 +620,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       }
       return yield* this.unmatched(operation, taken.response, id)
     }).pipe(Operation.named(operation, {
-      attributes: { "browser.page.id": this.owner.page.id, "browser.locator": this.description }
+      attributes: { "browser.page.id": this.owner.page.id, "browser.locator": this.displayName }
     }))
   }
 
@@ -664,7 +668,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       }
       return yield* this.callOnMatch(operation, found, fn, args, result, world, record, then)
     }).pipe(Operation.named(operation, {
-      attributes: { "browser.page.id": this.owner.page.id, "browser.locator": this.description }
+      attributes: { "browser.page.id": this.owner.page.id, "browser.locator": this.displayName }
     }))
   }
 
@@ -837,7 +841,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         return yield* Tags.insert<A>(owner.runtime, realm, owner.page, tag, record)
       }).pipe(Effect.mapError(Tags.fail(record, (reason) => this.error(operation, reason, id))))
     }).pipe(Operation.named(operation, {
-      attributes: { "browser.page.id": this.owner.page.id, "browser.locator": this.description }
+      attributes: { "browser.page.id": this.owner.page.id, "browser.locator": this.displayName }
     }))
   }
 
@@ -904,7 +908,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       ))
       return value as JSHandle.Serialized<B>
     }).pipe(Operation.named(operation, {
-      attributes: { "browser.page.id": this.owner.page.id, "browser.locator": this.description }
+      attributes: { "browser.page.id": this.owner.page.id, "browser.locator": this.displayName }
     }))
   }
 
@@ -1149,7 +1153,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
     }).pipe(
       Effect.raceFirst(Runtime.pageEnded(owner.page)),
       Operation.named(operation, {
-        attributes: { "browser.page.id": owner.page.id, "browser.locator": this.description }
+        attributes: { "browser.page.id": owner.page.id, "browser.locator": this.displayName }
       }),
       Effect.provideService(Recorders.CurrentSubject, Option.some({ steps: this.steps, secret: false }))
     )
@@ -1265,7 +1269,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       }
     ).pipe(
       Effect.annotateSpans({
-        "browser.locator.target": to.description,
+        "browser.locator.target": to.displayName,
         "browser.drag.steps": steps,
         "browser.drag.html": html
       })
@@ -1385,7 +1389,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
               ? Effect.succeed(found)
               : Effect.fail(this.error(
                 operation,
-                new Locator.NoMatch({ hint: `${locator.description} matched no one element as the drag began` }),
+                new Locator.NoMatch({ hint: `${locator.displayName} matched no one element as the drag began` }),
                 id
               ))
           )
@@ -1496,7 +1500,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
   ) {
     return new Locator.LocatorError({
       operation,
-      locator: this.description,
+      locator: this.displayName,
       reason,
       diagnostics: Operation.diagnostics(id, { dispatch })
     })
@@ -1510,7 +1514,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       new Locator.StrictViolation({
         count: response.count,
         candidates: response.candidates,
-        suggestions: visible === 1 ? [`${this.description}.filter({ visible: true })`] : [],
+        suggestions: visible === 1 ? [`${this.displayName}.filter({ visible: true })`] : [],
         hint: response.frames !== undefined && visible !== 1
           ? `${response.count} elements match${where}, and a search across frames needs one frame; narrow the locator, or enter its frame with frame()`
           : visible === 1
@@ -1663,7 +1667,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       }
       return yield* answer(response, id)
     }).pipe(Operation.named(operation, {
-      attributes: { "browser.page.id": this.owner.page.id, "browser.locator": this.description }
+      attributes: { "browser.page.id": this.owner.page.id, "browser.locator": this.displayName }
     }))
   }
 
@@ -1771,7 +1775,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         ))
       }
     }).pipe(Operation.named(operation, {
-      attributes: { "browser.page.id": this.owner.page.id, "browser.locator": this.description }
+      attributes: { "browser.page.id": this.owner.page.id, "browser.locator": this.displayName }
     }))
   }
 
@@ -2372,7 +2376,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           if (annotate !== undefined && !annotated && options?.trial !== true && annotatedActions.has(operation)) {
             annotated = true
             yield* annotate({
-              title: `${operation.slice("Locator.".length)} ${this.description}`,
+              title: `${operation.slice("Locator.".length)} ${this.displayName}`,
               point: first.value.response.point,
               box: this.boundingBox.pipe(
                 Effect.map(Option.map((box) => ({ x: box.x, y: box.y, width: box.width, height: box.height }))),
@@ -2436,7 +2440,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       Effect.raceFirst(Runtime.pageEnded(owner.page)),
       Operation.named(operation, {
         attributes: {
-          "browser.locator": this.description,
+          "browser.locator": this.displayName,
           "browser.page.id": owner.page.id,
           ...(options?.checks === undefined ? {} : { "browser.action.checks": JSON.stringify(options.checks) }),
           ...(extra.redacted === true ? { "browser.action.redacted": true } : {})
@@ -2463,10 +2467,10 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
     return pipeArguments(this, arguments)
   }
   override toString() {
-    return `Locator(${this.description})`
+    return `Locator(${this.displayName})`
   }
   toJSON() {
-    return { _id: "Locator", page: this.owner.page.id, locator: this.description }
+    return { _id: "Locator", page: this.owner.page.id, locator: this.displayName }
   }
 }
 

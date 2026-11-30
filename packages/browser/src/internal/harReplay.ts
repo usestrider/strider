@@ -4,10 +4,12 @@
  * - **Reading.** The file is read once, as the handler is made: a HAR, or the zip `content: "attach"` writes,
  *   told apart by the zip's signature, never by the file's extension. It is decoded with the schema an export
  *   writes with (`harLog.ts`), so one that isn't HAR 1.2 fails as the handler is made. Bodies come from an
- *   entry's `text`, base64 where its `encoding` (a response's) or `_encoding` (a request's) says so, or the zip
- *   file its `_file` names.
- * - **Matching.** An entry matches a request by method and URL, and by body where both have one; the latest
- *   matching entry wins, as a later recording of the same request is the newer answer.
+ *   entry's `text`, base64 where its `encoding` (a response's) or `_encoding` (a request's) says so, or the file
+ *   its `_file` names: in the zip, or for a plain HAR beside it, relative to its directory. A plain HAR's files
+ *   are all read as the handler is made, and one outside its directory, or one that can't be read, fails it then.
+ * - **Matching.** An entry matches a request by method and URL, and by body where both have one. Among those, the
+ *   one whose recorded request headers the request sent most of wins (names in any case, values exact), and of
+ *   those the latest, as a later recording of the same request is the newer answer.
  * - **Answering.** A matched entry's response is fulfilled as recorded: a redirect as a redirect, which the
  *   browser follows to the next request. A response's body is replayed decoded, so the headers that describe
  *   an encoding or a length go, and a `Set-Cookie` whose value an export redacted goes with them. An entry that
@@ -28,6 +30,7 @@ import * as Reason from "../Reason.ts"
 import type * as Route from "../Route.ts"
 import * as HarLog from "./harLog.ts"
 import * as Operation from "./operation.ts"
+import * as Paths from "./paths.ts"
 import * as RouteDecision from "./routeDecision.ts"
 
 /** Settings for `Route.fromHar`. */
@@ -68,8 +71,45 @@ const read = Effect.fnUntraced(function*(path: string) {
       new Reason.InvalidInput({ input: "path", expected: "a HAR 1.2 log", hint: `${path}: ${error.message}` })
     )
   )
+  if (har === bytes) {
+    // A plain HAR's files are beside it, named relative to its directory, and never outside it: neither by
+    // their names nor by a symbolic link on the way, so containment is checked on the real paths. It holds for
+    // the directory as it is now: `FileSystem` can't open a file without following links, so a link swapped in
+    // between the check and the read is followed
+    const readFailed = (name: string) => (error: { readonly message: string }) =>
+      new Har.ReadFailed({ path, hint: `${name}: ${error.message}`, cause: error })
+    const directory = yield* fs.realPath(Paths.dirname(path)).pipe(Effect.mapError(readFailed(Paths.dirname(path))))
+    const named = new Set(log.log.entries.flatMap((entry) => [
+      ...(entry.request.postData?._file === undefined ? [] : [entry.request.postData._file]),
+      ...(entry.response.content._file === undefined ? [] : [entry.response.content._file])
+    ]))
+    const outside = (name: string) =>
+      new Reason.InvalidInput({
+        input: "path",
+        expected: "a HAR whose _file names are inside its directory",
+        hint: `${path} names ${name}, outside ${directory}`
+      })
+    for (const name of named) {
+      const inside = Paths.within(directory, name)
+      if (inside === undefined || inside === "") return yield* Effect.fail(outside(name))
+      const real = yield* fs.realPath(`${directory}/${inside}`).pipe(Effect.mapError(readFailed(name)))
+      const really = Paths.within(directory, real)
+      if (really === undefined || really === "") return yield* Effect.fail(outside(name))
+      files.set(name, yield* fs.readFile(real).pipe(Effect.mapError(readFailed(name))))
+    }
+  }
   return { entries: log.log.entries, files }
 })
+
+/**
+ * How many of an entry's recorded request headers the request sent alike: names in any case, values exact. A
+ * header the request didn't send matches nothing, an empty recorded value included.
+ */
+const sharedHeaders = (entry: HarLog.Entry, sent: Readonly<Record<string, string | undefined>>) =>
+  entry.request.headers.filter(({ name, value }) => {
+    const values = sent[name.toLowerCase()]
+    return values !== undefined && values.split("\n").includes(value)
+  }).length
 
 /** A body as an entry holds it: its text, decoded where it says it is base64, or the file it names. */
 const bodyOf = (
@@ -119,7 +159,7 @@ export const fromHar = (
     const { entries, files } = yield* read(path).pipe(
       Effect.mapError((error) =>
         new Har.HarError({
-          reason: error._tag === "InvalidInput"
+          reason: error._tag === "InvalidInput" || error._tag === "ReadFailed"
             ? error
             : new Har.ReadFailed({ path, hint: error.message, cause: error }),
           diagnostics: Operation.diagnostics(id)
@@ -145,7 +185,16 @@ export const fromHar = (
             )
           }
         }
-        const entry = matching.at(-1)
+        // The most request headers in common wins, and among those the latest
+        let entry: HarLog.Entry | undefined
+        let best = -1
+        for (const candidate of matching) {
+          const shared = sharedHeaders(candidate, intercepted.request.headers)
+          if (shared >= best) {
+            entry = candidate
+            best = shared
+          }
+        }
         if (entry === undefined) return notFound
         // A request that failed without a response is replayed as a failure
         if (entry.response.status <= 0) return RouteDecision.make({ _tag: "Abort", reason: "failed" })
