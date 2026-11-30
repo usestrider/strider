@@ -2,7 +2,7 @@
  * Windows kept for reuse. A page Strider opened has a window of its own; when it closes, the window is kept with a
  * blank tab in the default user context, and the next page, in any user context, opens as a tab in front of it.
  * Building a window costs Firefox's main process far more than a tab, and BiDi's commands wait on that process. The
- * blank tabs are the adapter's own: they never reach the model, its events or a rebuild from the tree. In the default
+ * blank tabs are the adapter's own: they never reach the model, its events, or a rebuild from the tree. In the default
  * user context, they outlive the context whose page closed, so its idle window serves the next context's pages.
  */
 import * as Deferred from "effect/Deferred"
@@ -16,11 +16,20 @@ export const maxIdle = 2
 /** The user context the blank tabs open in, which no page's removal closes. */
 export const blankUserContext = "default"
 
+/** A context held back as a possible blank tab. */
+export interface Parked {
+  readonly info: BrowsingContext.Info
+  readonly adopted: boolean
+}
+
 export interface Windows {
   /** Blank tab creations not yet answered: a default-context blank top-level context seen meanwhile is held back. */
   pending: number
-  /** Contexts held back while a blank tab's creation was unanswered, folded once it answers if they aren't it. */
-  readonly parked: Array<BrowsingContext.Info>
+  /**
+   * Contexts held back while a blank tab's creation was unanswered, folded once it answers if they aren't it, with
+   * whether a rebuild from the tree found them.
+   */
+  readonly parked: Array<Parked>
   /** The blank tabs, by BiDi context. */
   readonly blanks: Set<string>
   /** Idle windows, by their blank tab, oldest first. */
@@ -59,9 +68,30 @@ export const of = (state: State): Windows => {
 export const hidden = (state: State, context: string): boolean => all.get(state)?.blanks.has(context) ?? false
 
 /** Whether a new context could be a blank tab still being created: top-level, blank, unopened, in the default context. */
-export const mayBeBlank = (state: State, info: BrowsingContext.Info): boolean =>
+const mayBeBlank = (state: State, info: BrowsingContext.Info): boolean =>
   of(state).pending > 0 && (info.parent === null || info.parent === undefined) && info.originalOpener === null &&
   info.userContext === blankUserContext && info.url === "about:blank"
+
+/**
+ * Holds back a context the adapter learns of, by its creation event or a rebuild from the tree, when it could be a
+ * blank tab whose creation hasn't answered, and says whether it did. The creation's reply settles it: the blank tab
+ * is dropped, and any other context is folded then.
+ */
+export const hold = (state: State, info: BrowsingContext.Info, adopted: boolean): boolean => {
+  if (state.navigables.has(info.context)) return false
+  const windows = of(state)
+  if (windows.parked.some((parked) => parked.info.context === info.context)) return true
+  if (!mayBeBlank(state, info)) return false
+  windows.parked.push({ info, adopted })
+  return true
+}
+
+/** Drops a held-back context that ended before a blank tab's creation answered. */
+export const unpark = (state: State, context: string) => {
+  const windows = of(state)
+  const at = windows.parked.findIndex((parked) => parked.info.context === context)
+  if (at !== -1) windows.parked.splice(at, 1)
+}
 
 /** Closes a blank tab, and with it its window, when nothing else is in it. A failure leaves it for the browser's end. */
 export const close = (state: State, blank: string) =>

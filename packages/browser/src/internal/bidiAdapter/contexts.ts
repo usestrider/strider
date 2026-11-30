@@ -43,10 +43,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     .on(BrowsingContext.contextCreated, (params, { state }) => {
       if (Windows.hidden(state, params.context)) return
       // It may be a blank tab whose creation hasn't answered: held until it does
-      if (!state.navigables.has(params.context) && Windows.mayBeBlank(state, params)) {
-        Windows.of(state).parked.push(params)
-        return
-      }
+      if (Windows.hold(state, params, state.adopting)) return
       const known = state.navigables.has(params.context)
       const navigable = addNavigable(state, params, state.adopting)
       // A page the session's cache setting doesn't suit, as one in a context without routes while another
@@ -62,7 +59,10 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         return
       }
       const navigable = state.navigables.get(params.context)
-      if (navigable === undefined) return
+      if (navigable === undefined) {
+        Windows.unpark(state, params.context)
+        return
+      }
       if (windows.pages.has(params.context)) {
         const blank = windows.pages.get(params.context)
         windows.pages.delete(params.context)
@@ -416,9 +416,9 @@ const openBlank = (state: State, page: BrowsingContext.BrowsingContext) =>
         Deferred.doneUnsafe(answered, Effect.void)
         windows.pending--
         if (windows.pending > 0) return
-        for (const info of windows.parked.splice(0)) {
+        for (const { adopted, info } of windows.parked.splice(0)) {
           if (windows.blanks.has(info.context)) continue
-          const navigable = addNavigable(state, info, state.adopting)
+          const navigable = addNavigable(state, info, adopted)
           if (navigable !== undefined && navigable.parent === undefined) state.buffer.later(applyCache(state))
         }
       }))
@@ -448,8 +448,11 @@ export const createPage = Effect.fnUntraced(function*(state: State, id: UserCont
   // The context was announced before the reply; it is folded once this returns
   yield* state.root().drainObserved
   // Held back as a possible blank tab of a close under way, it is the page's: the reply says so
-  const at = windows.parked.findIndex((info) => info.context === created.context)
-  if (at !== -1) addNavigable(state, windows.parked.splice(at, 1)[0]!, state.adopting)
+  const at = windows.parked.findIndex((parked) => parked.info.context === created.context)
+  if (at !== -1) {
+    const { adopted, info } = windows.parked.splice(at, 1)[0]!
+    addNavigable(state, info, adopted)
+  }
   const navigable = state.navigables.get(created.context)
   if (navigable === undefined) {
     return yield* Effect.fail(Kit.gone({ _tag: "Browser" }, new L1Target.Vanished({})))

@@ -386,6 +386,8 @@ export const reconcile = (state: State, tree: BrowsingContext.GetTreeResult) => 
   const seen = new Set<string>()
   const visit = (info: BrowsingContext.Info) => {
     seen.add(info.context)
+    // A possible blank tab whose creation hasn't answered is held back as its creation event would be
+    if (Windows.hold(state, info, true)) return
     addNavigable(state, info, true)
     for (const child of info.children ?? []) visit(child)
   }
