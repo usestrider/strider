@@ -238,6 +238,12 @@ export const history = (
  * `Deadline.DefaultBudget`, read when `handle` is called, to decide each chooser. `handled` counts the choosers it
  * has decided.
  *
+ * Each decision is an operation named `FileChooser.handle`, with a span on the page that carries whether the
+ * chooser takes several files (`browser.file_chooser.multiple`) and, once decided, the decision
+ * (`browser.handler.decision`). A trace of the page records it as a step of its own after the action that opened
+ * the chooser, not inside the span `handle` was called in, and the operations the handler runs as its steps. A
+ * decision that fails or runs out of time is a failed step.
+ *
  * **Gotchas**
  *
  * - A handler that fails, is interrupted, or runs out of time leaves the chooser canceled, reported as an

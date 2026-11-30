@@ -4,7 +4,8 @@
  *
  * - **Steps.** Each library operation on the target is a step, through the span helper: its name, its
  *   attributes as params, its duration and its error. A span of the caller's that encloses one is a step too, so
- *   the trace nests as the program did; it spans the operations recorded inside it.
+ *   the trace nests as the program did; it spans the operations recorded inside it. A dialog or file chooser
+ *   handler's decision is a top-level step of its own (`handlers.ts`), after the action that opened it.
  * - **Events.** Console messages, uncaught exceptions as `pageError`s, a screenshot after each action and page expectation, and
  *   screencast frames, native or polled, or on Firefox its video of each page.
  * - **DOM snapshots** (`capture.ts`): every frame of the action's page captured before and after each
