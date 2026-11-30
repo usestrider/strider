@@ -5,9 +5,11 @@
 import { assert, describe, it } from "@effect/vitest"
 import { AutoResolution, Browser, Dialog, DialogClose } from "@usestrider/browser"
 import * as Clock from "effect/Clock"
+import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
+import * as Semaphore from "effect/Semaphore"
 import { TestClock } from "effect/testing"
 import { vi } from "vitest"
 import * as Adapter from "../src/internal/adapter.ts"
@@ -15,6 +17,8 @@ import * as Kit from "../src/internal/adapterKit.ts"
 import * as BrowserImpl from "../src/internal/browser.ts"
 import * as BrowserClock from "../src/internal/browserClock.ts"
 import * as Fake from "../src/internal/fake.ts"
+import * as WebKitObligations from "../src/internal/webkitAdapter/obligations.ts"
+import type * as WebKitState from "../src/internal/webkitAdapter/state.ts"
 import * as Protocol from "../src/protocol/Protocol.ts"
 
 /** The fake browser playing `timeline`, its sink kept in `sinks` so a test can report what Strider didn't do. */
@@ -235,4 +239,64 @@ describe("DialogClose", () => {
         resolve: () => Effect.void
       })))
     ))
+
+  it.effect("names Outside when the WebKit rejection itself reports the close", () => {
+    const sinks: Array<Adapter.Sink> = []
+    return Effect.gen(function*() {
+      const openedPrompt = yield* Deferred.make<Dialog.Dialog>()
+      const ids = Kit.makeIds()
+      const buffer = yield* Kit.makeFactBuffer((fact) =>
+        fact._tag === "PromptClosed"
+          ? Deferred.await(openedPrompt).pipe(Effect.flatMap((dialog) => sinks[0]!({ ...fact, prompt: dialog.id })))
+          : Effect.void
+      )
+      buffer.connect({ run: (effect: Effect.Effect<void>) => effect } as never)
+      const adapterPage = {
+        id: ids.navigable(),
+        context: { id: ids.userContext(), browserContextId: "context" },
+        ended: false,
+        dialog: undefined
+      } as unknown as WebKitState.PageEntry
+      const state = {
+        ids,
+        buffer,
+        obligations: new Map(),
+        pairing: Semaphore.makeUnsafe(1),
+        pageHandles: new Map([[adapterPage, "handle"]]),
+        automation: {
+          process: () => ({
+            automation: {
+              send: (command: Protocol.Command<string, unknown, unknown>) =>
+                Effect.fail(
+                  new Protocol.ProtocolError({
+                    reason: new Protocol.Rejected({
+                      method: command.method,
+                      reason: "Unrecognized",
+                      code: -32000,
+                      description: "NoJavaScriptDialog"
+                    })
+                  })
+                )
+            }
+          })
+        }
+      } as unknown as WebKitState.State
+      WebKitObligations.promptOpened(state, adapterPage, "unknown", "Sure?", "")
+      const obligation = adapterPage.dialog!
+      yield* Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        yield* Dialog.handle(page, Dialog.acceptAll)
+        const opened = yield* Dialog.next(page)
+        const closed = yield* DialogClose.next(page)
+        yield* TestClock.adjust("20 millis")
+        yield* Deferred.succeed(openedPrompt, yield* opened)
+        const close = yield* closed
+        assert.deepStrictEqual(close.outcome, { _tag: "Unknown" })
+        assert.deepStrictEqual(close.decidedBy, { _tag: "Outside" })
+      }).pipe(Effect.provide(withSink("-dialog(confirm)", sinks, () => ({
+        // Use the real adapter's rejection path, including its close delivery before resolve fails.
+        resolve: (_id, decision) => WebKitObligations.resolve(state, obligation, decision)
+      }))))
+    }).pipe(Effect.scoped)
+  })
 })

@@ -2,6 +2,7 @@
 import { assert, describe, it } from "@effect/vitest"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
+import * as Fiber from "effect/Fiber"
 import * as Option from "effect/Option"
 import * as Semaphore from "effect/Semaphore"
 import type * as Adapter from "../src/internal/adapter.ts"
@@ -139,5 +140,52 @@ describe("WebKit dialog outcomes", () => {
       assert(closed?._tag === "PromptClosed")
       assert.deepStrictEqual(closed.outcome, { _tag: "Unknown" })
       assert.notStrictEqual(page.dialog, first)
+    }).pipe(Effect.scoped))
+
+  it.effect("does not close a replacement dialog when the previous answer succeeds late", () =>
+    Effect.gen(function*() {
+      const facts: Array<Adapter.Fact> = []
+      const ids = Kit.makeIds()
+      const buffer = yield* Kit.makeFactBuffer((fact) => Effect.sync(() => void facts.push(fact)))
+      buffer.connect({ run: (effect: Effect.Effect<void>) => effect } as never)
+      const page = {
+        id: ids.navigable(),
+        context: { id: ids.userContext(), browserContextId: "context" },
+        ended: false,
+        dialog: undefined
+      } as unknown as State.PageEntry
+      const sent = yield* Deferred.make<void>()
+      const reply = yield* Deferred.make<void>()
+      const state = {
+        ids,
+        buffer,
+        obligations: new Map(),
+        pairing: Semaphore.makeUnsafe(1),
+        pageHandles: new Map([[page, "handle"]]),
+        automation: {
+          process: () => ({
+            automation: {
+              send: () => Deferred.succeed(sent, undefined).pipe(Effect.andThen(Deferred.await(reply)))
+            }
+          })
+        }
+      } as unknown as State.State
+      Obligations.promptOpened(state, page, "unknown", "First", "")
+      yield* buffer.flush
+      const first = page.dialog!
+      const answering = yield* Obligations.resolve(state, first, {
+        _tag: "Accept",
+        promptText: Option.none()
+      }).pipe(Effect.forkScoped)
+      yield* Deferred.await(sent)
+      // The poll observes the first close before the answer's reply arrives. The next dialog is then reported.
+      yield* buffer.run(() => Obligations.promptClosed(state, page, "webkit:Automation.isShowingJavaScriptDialog"))
+      yield* buffer.run(() => Obligations.promptOpened(state, page, "unknown", "Second", ""))
+      const second = page.dialog!
+      yield* Deferred.succeed(reply, undefined)
+      yield* Fiber.join(answering)
+      assert.strictEqual(page.dialog, second)
+      assert.isTrue(state.obligations.has(second))
+      assert.strictEqual(facts.filter((fact) => fact._tag === "PromptClosed").length, 1)
     }).pipe(Effect.scoped))
 })
