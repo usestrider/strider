@@ -45,6 +45,11 @@ export const screenshot = Effect.fnUntraced(function*(
       Kit.unsupported("screenshot.cssScale", "stock WebKit's snapshotRect captures device pixels")
     )
   }
+  if (options.clipScale !== 1) {
+    return yield* Effect.fail(
+      Kit.unsupported("screenshot.clipScale", "stock WebKit's snapshotRect captures a clip at its size")
+    )
+  }
   if (options.omitBackground) {
     return yield* Effect.fail(
       Kit.unsupported("screenshot.omitBackground", "stock WebKit's inspector has no background override")
@@ -108,7 +113,8 @@ export const video = Effect.fnUntraced(function*(
               fullPage: false,
               clip: Option.none(),
               scale: "device",
-              omitBackground: false
+              omitBackground: false,
+              clipScale: 1
             }).pipe(Effect.catch(Effect.fnUntraced(function*(error) {
               // Pending commands fail before the fold publishes session termination. Only wait for
               // the page's reason when its proxy session has already been removed, not for a target

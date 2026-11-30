@@ -19,6 +19,7 @@ import type * as ProtocolClient from "../protocolClient.ts"
 import * as Sizes from "../requestSizes.ts"
 import * as Timing from "../requestTiming.ts"
 import * as Urls from "../urls.ts"
+import { carryIntercepts } from "./declare.ts"
 import { postData, resourceTypes } from "./mapping.ts"
 import { emitResponse, release, servedBy } from "./responses.ts"
 import {
@@ -169,6 +170,14 @@ export const eventScopes = (state: State): NonNullable<ProtocolClient.Fold["even
   ])
 
 // ── Events ────────────────────────────────────────────────────────────────────────────────────────────────
+
+/** A request's chain carries no header change once it ends, and its target pauses only what it declared again. */
+const dropCarried = (state: State, networkId: string) => {
+  const carried = state.carried.get(networkId)
+  if (carried === undefined) return
+  state.carried.delete(networkId)
+  state.buffer.later(carryIntercepts(state, carried.target).pipe(Effect.ignore))
+}
 
 export const register = (handlers: Kit.Handlers<Event>) =>
   handlers
@@ -345,6 +354,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     })
     .on(Network.loadingFinished, (params, { state, target }) => {
       if (target === undefined) return
+      dropCarried(state, params.requestId)
       state.pendingAttribution.delete(requestKey(target, params.requestId))
       state.credentialsAttempted.get(credentialsScope(target))?.delete(params.requestId)
       state.answeredLocally.delete(requestKey(target, params.requestId))
@@ -380,6 +390,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     })
     .on(Network.loadingFailed, (params, { state, target }) => {
       if (target === undefined) return
+      dropCarried(state, params.requestId)
       state.pendingAttribution.delete(requestKey(target, params.requestId))
       state.credentialsAttempted.get(credentialsScope(target))?.delete(params.requestId)
       state.answeredLocally.delete(requestKey(target, params.requestId))

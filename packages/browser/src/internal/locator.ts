@@ -940,14 +940,25 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
     return this.pointer(
       "Locator.click",
       options,
-      (state, point) => Input.click(state, point, options?.button ?? "left", 1, options?.modifiers ?? [])
+      (state, point) =>
+        Input.click(
+          state,
+          point,
+          options?.button ?? "left",
+          options?.clickCount ?? 1,
+          options?.modifiers ?? [],
+          options?.steps ?? 1
+        ),
+      { button: options?.button }
     )
   }
-  dblclick(options?: Locator.ClickOptions) {
+  dblclick(options?: Locator.DblclickOptions) {
     return this.pointer(
       "Locator.dblclick",
       options,
-      (state, point) => Input.click(state, point, options?.button ?? "left", 2, options?.modifiers ?? [])
+      (state, point) =>
+        Input.click(state, point, options?.button ?? "left", 2, options?.modifiers ?? [], options?.steps ?? 1),
+      { button: options?.button }
     )
   }
   tap(options?: Locator.PointerOptions) {
@@ -1844,6 +1855,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         }
       ) => Effect.Effect<"gesture" | "done", Locator.LocatorError | Target.TargetGone | Deadline.Timeout>
       readonly position?: Mouse.Point | undefined
+      readonly button?: Mouse.Button | undefined
     } = {}
   ) {
     const owner = this.owner
@@ -1867,6 +1879,9 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           }
           if (Input.anyModifier(state, options?.modifiers ?? [])) {
             yield* this.requires(operation, "input.pointerModifiers", record.id)
+          }
+          if (extra.button === "back" || extra.button === "forward") {
+            yield* this.requires(operation, "input.sideButtons", record.id)
           }
           let target: { readonly x: number; readonly y: number; readonly frame?: Target.NavigableId } | undefined
           if (extra.target !== undefined) {

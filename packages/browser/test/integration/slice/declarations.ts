@@ -38,7 +38,14 @@ import type * as net from "node:net"
 import * as os from "node:os"
 import * as path from "node:path"
 import { site, tlsSite } from "../adapter/harness.ts"
-import { cachesFetches, responseRouteInFlight, status, supports, workerFetchesBypassCache } from "./capabilities.ts"
+import {
+  cachesFetches,
+  fullySupports,
+  responseRouteInFlight,
+  status,
+  supports,
+  workerFetchesBypassCache
+} from "./capabilities.ts"
 import * as SharedContext from "./sharedContext.ts"
 
 const timeout = 60_000
@@ -785,6 +792,102 @@ export const declarations = (
           }))
         }), timeout)
 
+      /**
+       * Runs `code` in a page whose route on `/redirect-to` continues with `change`, and reads what the redirect's
+       * target, the site's echo, saw. Where only a redirect's first hop pauses, the change can't reach a later hop,
+       * so the case checks only that the request arrived.
+       */
+      const redirected = Effect.fnUntraced(function*(
+        change: (request: HttpClientRequest.HttpClientRequest) => HttpClientRequest.HttpClientRequest,
+        code: string,
+        expected: ReadonlyArray<unknown>,
+        from?: string
+      ) {
+        const origin = from ?? (yield* site).origin
+        yield* Effect.scoped(Effect.gen(function*() {
+          const page = yield* SharedContext.newPage
+          const routed = yield* page.route(`${origin}/redirect-to**`, () =>
+            Route.continueWith(change))
+          const result = (yield* run(page, origin, code)) as ReadonlyArray<unknown>
+          assert.strictEqual(yield* routed.hits, 1)
+          if (yield* fullySupports("interception.redirects")) {
+            assert.deepStrictEqual(result, expected)
+          } else {
+            assert.strictEqual(result[0], expected[0])
+          }
+        }))
+      })
+
+      it.effect("carries a header a continue sets to the redirect's target", () =>
+        redirected(
+          HttpClientRequest.setHeader("x-set", "1"),
+          `const echo = await fetch('/redirect-to?to=/echo').then((r) => r.json());
+           return [echo.url, echo.headers['x-set'] ?? null]`,
+          ["/echo", "1"]
+        ), timeout)
+
+      it.effect("carries a later route restoring the original header through the next redirect", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            const seen: Array<string | undefined> = []
+            yield* page.route(`${origin}/redirect-to**`, (intercepted) => {
+              const later = new URL(intercepted.request.url).searchParams.has("later")
+              seen.push(intercepted.request.headers["x-chain"])
+              return Route.continueWith(HttpClientRequest.setHeader("x-chain", later ? "original" : "changed"))
+            })
+            const next = `/redirect-to?later=1&to=/echo`
+            const result = yield* run(
+              page,
+              origin,
+              `return fetch('/redirect-to?to=${encodeURIComponent(next)}', {
+              headers: { 'x-chain': 'original' }
+            }).then((r) => r.json()).then((r) => r.headers['x-chain'])`
+            )
+            if (yield* fullySupports("interception.redirects")) {
+              assert.deepStrictEqual(seen, ["original", "changed"])
+              assert.strictEqual(result, "original")
+            }
+          }))
+        }), timeout)
+
+      it.effect("keeps a header a continue removes off the redirect's target", () =>
+        redirected(
+          HttpClientRequest.removeHeader("x-removed"),
+          `const echo = await fetch('/redirect-to?to=/echo', { headers: { 'x-removed': '1' } }).then((r) => r.json());
+           return [echo.url, echo.headers['x-removed'] ?? null]`,
+          ["/echo", null]
+        ), timeout)
+
+      it.effect("carries a set header, but not the body's headers, when a redirect turns a POST into a GET", () =>
+        redirected(
+          HttpClientRequest.setHeader("x-set", "1"),
+          `const echo = await fetch('/redirect-to?status=303&to=/echo', { method: 'POST', headers: { 'content-type': 'text/plain' }, body: 'hello' }).then((r) => r.json());
+           return [echo.url, echo.method, echo.headers['x-set'] ?? null, echo.headers['content-type'] ?? null, echo.body]`,
+          ["/echo", "GET", "1", null, ""]
+        ), timeout)
+
+      it.effect("carries a header a continue sets to a cross-origin redirect's target", () =>
+        Effect.gen(function*() {
+          const { crossSite, origin } = yield* site
+          const code = `const echo = await fetch('/redirect-to?to=${
+            encodeURIComponent(`${crossSite}/echo`)
+          }').then((r) => r.json());
+             return [echo.url, echo.headers.host, echo.headers['x-set'] ?? null, echo.headers.origin ?? null]`
+          // The hop keeps the Origin the browser sends it without a route
+          const unrouted = (yield* Effect.scoped(
+            Effect.flatMap(SharedContext.newPage, (page) =>
+              run(page, origin, code))
+          )) as ReadonlyArray<unknown>
+          yield* redirected(
+            HttpClientRequest.setHeader("x-set", "1"),
+            code,
+            ["/echo", new URL(crossSite).host, "1", unrouted[3]],
+            origin
+          )
+        }), timeout)
+
       it.effect("ends a changed request's chain with a fulfill, an abort, a failure, or the default", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
@@ -1244,8 +1347,10 @@ export const declarations = (
                 password: Redacted.make("secret")
               }
             })
-            yield* canceled.context.route("**", () => Route.fallthrough, { phase: "auth" })
-            const cancel = yield* canceled.route("**", () => Route.continue, { phase: "auth" })
+            yield* canceled.context.route("**", () =>
+              Route.fallthrough, { phase: "auth" })
+            const cancel = yield* canceled.route("**", () =>
+              Route.continue, { phase: "auth" })
             yield* canceled.goto(`${origin}/auth`)
             yield* canceled.getByText("who are you?").pipe(Expect.toBeVisible)
             yield* cancel.remove
@@ -1350,13 +1455,16 @@ export const declarations = (
                   }
                 })
                 server.once("error", reject)
-                server.listen(0, "127.0.0.1", () => resolve(server))
+                server.listen(0, "127.0.0.1", () =>
+                  resolve(server))
               })
             ),
             (server) =>
               Effect.promise(() =>
                 new Promise<void>((resolve) => {
-                  server.close(() => resolve())
+                  server.close(() =>
+                    resolve()
+                  )
                   server.closeAllConnections()
                 })
               )

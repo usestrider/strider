@@ -1278,19 +1278,71 @@ export interface PointerOptions extends ActionOptions {
 }
 
 /**
- * Settings for `click` and `dblclick`.
+ * Settings for `dblclick`.
+ *
+ * **Example** (Opening a file with a double click after a gradual move)
+ *
+ * ```ts import.meta.vitest
+ * import { Page } from "@usestrider/browser"
+ * import { Effect } from "effect"
+ *
+ * const openFile = Effect.fn("openFile")(function*(page: Page.Page) {
+ *   yield* page.getByRole("gridcell", { name: "report.pdf" }).dblclick({
+ *     button: "left",
+ *     steps: 10
+ *   })
+ * })
+ * ```
  *
  * @stability unstable
  * @category models
  * @since 0.1.0
  */
-export interface ClickOptions extends PointerOptions {
+export interface DblclickOptions extends PointerOptions {
   /**
    * The button to click.
    *
    * @default "left"
    */
   readonly button?: Mouse.Button | undefined
+  /**
+   * How many move events to send on the way from the pointer's position, the last of them at the point, before the
+   * first press.
+   *
+   * @default 1
+   */
+  readonly steps?: number | undefined
+}
+
+/**
+ * Settings for `click`.
+ *
+ * **Example** (Selecting a line of a code block with a triple click)
+ *
+ * ```ts import.meta.vitest
+ * import { Page } from "@usestrider/browser"
+ * import { Effect } from "effect"
+ *
+ * const selectLine = Effect.fn("selectLine")(function*(page: Page.Page) {
+ *   yield* page.locator("pre code").first.click({
+ *     clickCount: 3,
+ *     position: { x: 8, y: 30 }
+ *   })
+ * })
+ * ```
+ *
+ * @stability unstable
+ * @category models
+ * @since 0.1.0
+ */
+export interface ClickOptions extends DblclickOptions {
+  /**
+   * Clicks in a row at the same point, the n-th press counting n: 2 is a double click, and 3 a triple click, which
+   * selects a paragraph.
+   *
+   * @default 1
+   */
+  readonly clickCount?: number | undefined
 }
 
 /**
@@ -1566,7 +1618,11 @@ export interface Locator extends ReadonlyLocator {
    * **Details**
    *
    * - The click is a move to the action point, then a press and a release, carrying the keys and buttons the page
-   *   holds.
+   *   holds. With `steps`, the move is that many moves from the pointer's position; with `clickCount`, it is that
+   *   many presses and releases, the n-th counting n, so 3 is a triple click.
+   * - The `"back"` and `"forward"` buttons reach the page as `MouseEvent.button` 3 and 4. Chromium then goes back or
+   *   forward in the page's history, as with a real mouse, unless a `mouseup` listener cancels the event. On a
+   *   backend without `input.sideButtons`, a click with either fails with `Unsupported` before anything is sent.
    * - The gesture is guarded: the first of its pointer, mouse, touch, and click events must land in the element that
    *   receives the pointer for it: its nearest enclosing `button`, `[role=button]`, `a`, or `[role=link]`, found
    *   through shadow roots and slots, or else the element itself, which an `input`, `textarea`, `select`, or
@@ -1596,6 +1652,17 @@ export interface Locator extends ReadonlyLocator {
    * })
    * ```
    *
+   * **Example** (Selecting a paragraph with a triple click)
+   *
+   * ```ts import.meta.vitest
+   * import { Page } from "@usestrider/browser"
+   * import { Effect } from "effect"
+   *
+   * const selectIntro = Effect.fn("selectIntro")(function*(page: Page.Page) {
+   *   yield* page.locator("article p").first.click({ clickCount: 3 })
+   * })
+   * ```
+   *
    * @default checks.rendered: true; wait for a drawn frame
    */
   click(options?: ClickOptions | undefined): ActionEffect
@@ -1616,7 +1683,7 @@ export interface Locator extends ReadonlyLocator {
    *
    * @default checks.rendered: true; wait for a drawn frame
    */
-  dblclick(options?: ClickOptions | undefined): ActionEffect
+  dblclick(options?: DblclickOptions | undefined): ActionEffect
   /**
    * Taps the one match: a touch start and end at the action point, with the same checks and guard as `click`.
    *

@@ -370,6 +370,8 @@ export interface PageEntry {
    * gesture holding `input`, the one state the fold doesn't write (CONCEPTS.md §5).
    */
   readonly inputState: Input.State
+  /** Where its main frame last committed a new document, among the events the fold publishes. */
+  readonly navigated: Events.Navigated
   readonly events: PageEvents
   /**
    * The id of the page, or of the frame, the backend says opened this one, which can name a page or frame the model

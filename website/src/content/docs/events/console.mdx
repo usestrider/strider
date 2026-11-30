@@ -72,6 +72,47 @@ const errorDelay = Effect.fn("errorDelay")(function*(page: Page.Page) {
 })
 ```
 
+## The current document's messages
+
+`history` reads every message the log still holds, from every document the page has shown. With
+`sinceNavigation`, it reads only what came after the page last loaded a new document; a navigation within the
+document, to a fragment or through `history.pushState`, doesn't count. On a context, each message is measured against
+its own page:
+
+```ts
+import { ConsoleMessage, Page } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const checkoutErrors = Effect.fn("checkoutErrors")(function*(page: Page.Page) {
+  yield* page.goto("https://app.example.com/checkout")
+  const messages = yield* ConsoleMessage.history(
+    page,
+    { level: "error" },
+    { sinceNavigation: true }
+  )
+  return messages.entries.map((message) => message.text)
+})
+```
+
+`clearHistory` empties the log instead, so a later `history` holds only what comes after, and `dropped` starts again
+from 0. It empties only the log of the page or context it's given, and a `next` or `stream` already subscribed still
+sees every message:
+
+```ts
+import { ConsoleMessage, Page } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const loggedBySave = Effect.fn("loggedBySave")(function*(page: Page.Page) {
+  yield* ConsoleMessage.clearHistory(page)
+  yield* page.getByRole("button", { name: "Save" }).click()
+  const messages = yield* ConsoleMessage.history(page)
+  return messages.entries.map((message) => message.text)
+})
+```
+
+[Uncaught exceptions](/docs/api/browser/UncaughtException) have the same `sinceNavigation` setting and
+`clearHistory`.
+
 ## Where a message came from
 
 A message's `stackTrace` is the stack the page wrote it from, the innermost
