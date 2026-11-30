@@ -1155,30 +1155,40 @@ export const layer = <E, R>(
 /**
  * The layer a backend's launch builds: `layer`, whose default context takes `defaultContext` for the connection's
  * life. An option only creating a context sets is refused before the browser starts, unless the launch has set it
- * and taken it out.
+ * and taken it out. A proxy is the launch's to set: it's validated, checked against what the backend's launch can
+ * apply (`refuseProxy`), and handed to `connect`.
  */
 export const layerLaunched = <E, R>(
   backend: string,
   defaultContext: UserContext.Options | undefined,
-  connect: (sink: Adapter.Sink) => Effect.Effect<Adapter.AdapterConnection, E, R>
+  refuseProxy: (proxy: Adapter.ProxyOptions) => Reason.Unsupported | undefined,
+  connect: (sink: Adapter.Sink, proxy: Adapter.ProxyOptions | undefined) => Effect.Effect<
+    Adapter.AdapterConnection,
+    E,
+    R
+  >
 ): Layer.Layer<
   Browser.Browser,
   E | UserContext.UserContextError | Deadline.Timeout,
   Exclude<R, Scope.Scope>
 > =>
   Layer.effect(BrowserService.Browser)(Effect.gen(function*() {
-    const refused = creationOnly(defaultContext, backend)
-    if (refused !== undefined) {
-      return yield* Effect.flatMap(
-        Operation.record,
-        ({ id }) => Effect.fail(contextError("Browser.launch", refused, id))
-      )
+    const { proxy: requested, ...rest } = defaultContext ?? {}
+    const refuse = (reason: UserContext.UserContextErrorReason) =>
+      Effect.flatMap(Operation.record, ({ id }) => Effect.fail(contextError("Browser.launch", reason, id)))
         .pipe(Operation.named("Browser.launch"))
+    const refused = creationOnly(rest, backend)
+    if (refused !== undefined) return yield* refuse(refused)
+    let proxy: Adapter.ProxyOptions | undefined
+    if (requested !== undefined) {
+      proxy = yield* Proxy.normalize(requested, backend).pipe(Effect.catch(refuse))
+      const unsupported = refuseProxy(proxy)
+      if (unsupported !== undefined) return yield* refuse(unsupported)
     }
-    const { browser, scope } = yield* build(connect)
+    const { browser, scope } = yield* build((sink) => connect(sink, proxy))
     if (defaultContext !== undefined) {
       // In the browser's scope, which closes as the layer's does
-      yield* configureDefault.get(browser)!(defaultContext).pipe(Scope.provide(scope))
+      yield* configureDefault.get(browser)!(rest).pipe(Scope.provide(scope))
     }
     return browser
   }))

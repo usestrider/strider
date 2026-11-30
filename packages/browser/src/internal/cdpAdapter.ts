@@ -355,6 +355,9 @@ export const connect: (
     )
     // Each of its pages gets the certificate override, which ends with the connection, as a launched browser does
     if (options.acceptInsecureCerts === true) defaultEntry.ignoreCertificateErrors = true
+    // The launch's proxy is the browser's, whose challenges the default context's pages answer
+    defaultEntry.proxy = options.proxy
+    state.launchProxy = options.proxy !== undefined
     state.contexts.set(state.defaultContext, defaultEntry)
     if (defaultEntry.browserContextId !== undefined) {
       state.contextsByCdp.set(defaultEntry.browserContextId, defaultEntry)

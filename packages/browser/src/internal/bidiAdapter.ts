@@ -24,6 +24,7 @@ import type * as Scope from "effect/Scope"
 import * as SubscriptionRef from "effect/SubscriptionRef"
 import * as BidiBrowser from "../bidi-protocol/Browser.ts"
 import * as BrowsingContext from "../bidi-protocol/BrowsingContext.ts"
+import * as BidiNetwork from "../bidi-protocol/Network.ts"
 import * as Session from "../bidi-protocol/Session.ts"
 import * as Browser from "../Browser.ts"
 import * as Protocol from "../protocol/Protocol.ts"
@@ -48,6 +49,7 @@ import * as BrowserClock from "./browserClock.ts"
 import * as Declarations from "./declarations.ts"
 import * as Launch from "./launch.ts"
 import * as ProtocolClient from "./protocolClient.ts"
+import * as Proxy from "./proxy.ts"
 
 // ── Capabilities ──────────────────────────────────────────────────────────────────────────────────────────
 
@@ -384,6 +386,8 @@ export const connect: (
           alwaysMatch: {
             // The session's setting is its default context's; a context it creates states its own
             ...(options.acceptInsecureCerts === true ? { acceptInsecureCerts: true } : {}),
+            // The session's proxy is the whole browser's, which a launch gives its default context
+            ...(options.proxy === undefined ? {} : { proxy: Contexts.bidiProxy(options.proxy) }),
             // A session's prompt settings are the whole browser's: an attached one leaves the user's file choosers
             // alone
             unhandledPromptBehavior: {
@@ -409,6 +413,24 @@ export const connect: (
       on,
       Effect.catch(failConnect)
     )
+    if (options.proxy !== undefined) {
+      const entry = state.contexts.get(state.defaultContext)!
+      entry.proxy = options.proxy
+      // Firefox caches a proxy's credentials for the browser, so a context created for the same endpoint keeps them
+      state.proxyBindings.set(Proxy.endpoint(options.proxy), {
+        credentials: options.proxy.credentials,
+        pending: 0,
+        retained: true
+      })
+      if (options.proxy.credentials !== undefined) {
+        const { intercept } = yield* BidiNetwork.addIntercept({ phases: ["authRequired"] }).pipe(
+          on,
+          Effect.catch(failConnect)
+        )
+        entry.proxyIntercept = intercept
+        entry.proxyAttempts = new Set()
+      }
+    }
     // An attached browser's contexts, empty ones too, are asked for alongside its tree: no event announces them, and
     // a launched browser's fresh profile has none
     const [{ tree }, userContexts] = yield* Effect.all([

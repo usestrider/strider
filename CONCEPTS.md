@@ -479,7 +479,9 @@ reports `data:` ones; a navigation to one commits with no response, as one to `a
 
 A new context may carry a normalized proxy endpoint (an `http`, `https`, `socks5`, or `socks4` scheme with a host and
 port), a bypass host list (default empty), and optional credentials with a Redacted password. An omitted proxy
-leaves browser settings untouched. A SOCKS proxy resolves destination names itself; SOCKS4 means SOCKS4a, so
+leaves browser settings untouched, except a launch's: a launch's default context proxy is the browser's (Chromium's
+command line, the Firefox session's capability, stock WebKit's first process), which Chromium and Firefox would give
+every new context, so one created without a proxy is set to connect directly. A SOCKS proxy resolves destination names itself; SOCKS4 means SOCKS4a, so
 Chromium, whose SOCKS4 resolves names locally, refuses it. CDP and BiDi set the endpoint per user context; BiDi has no
 TLS connection to a proxy, so only CDP takes `https`. Launched stock WebKit sets proxy environment variables on that
 context's process, overriding inherited ones without changing the parent environment: `http_proxy` and

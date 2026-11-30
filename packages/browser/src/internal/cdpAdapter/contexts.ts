@@ -17,6 +17,7 @@ import type * as UserContext from "../../UserContext.ts"
 import type * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import * as BrowserClock from "../browserClock.ts"
+import * as ChromiumLauncher from "../chromiumLauncher.ts"
 import * as Operation from "../operation.ts"
 import * as ProtocolClient from "../protocolClient.ts"
 import * as Proxy from "../proxy.ts"
@@ -115,11 +116,8 @@ export const createUserContext = Effect.fnUntraced(function*(state: State, optio
       )
     )
   }
-  if (Option.isSome(options.proxy) && options.proxy.value.scheme === "socks4") {
-    return yield* Effect.fail(
-      Kit.unsupported("userContexts.proxy.socks4", "Chromium's SOCKS4 resolves names locally; use socks5://")
-    )
-  }
+  const refused = Option.isSome(options.proxy) ? ChromiumLauncher.refuseProxy(options.proxy.value) : undefined
+  if (refused !== undefined) return yield* Effect.fail(Kit.unsupported(refused.capability, refused.hint))
   const { browserContextId } = yield* Kit.protocol(
     Target.createBrowserContext({
       disposeOnDetach: !options.reclaimable,
@@ -128,6 +126,9 @@ export const createUserContext = Effect.fnUntraced(function*(state: State, optio
         : certificateProxy !== undefined
         // HTTPS and WebSocket over TLS only, loopback included, so local sites get the certificate too
         ? { proxyServer: `https=127.0.0.1:${certificateProxy}`, proxyBypassList: "<-loopback>" }
+        // A context without a proxy would take the one a launch gave the browser
+        : state.launchProxy
+        ? { proxyServer: "direct://" }
         : {})
     }).pipe(Protocol.on(state.root()))
   )
