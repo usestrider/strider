@@ -1,5 +1,9 @@
-/** Main-world constructor shim. This function is serialized; it must not close over host code. */
-export const install = () => {
+/**
+ * Main-world constructor shim. This function is serialized; it must not close over host code. Given a handoff
+ * secret, constructing the shim's `WebSocket` with that secret returns the holder once, so a later preload script
+ * of the same document that holds the secret too can share it without anything on the page global.
+ */
+export const install = (handoff?: string) => {
   const global = globalThis as any
   const Native = global.WebSocket
   const debug = global.console.debug.bind(global.console)
@@ -144,6 +148,10 @@ export const install = () => {
     terminalWait: (() => void) | undefined
     constructor(input: string | URL, protocols?: string | Array<string>) {
       super()
+      if (handoff !== undefined && input === handoff) {
+        handoff = undefined
+        return holder as any
+      }
       setState(this, { route: undefined, native: undefined, queues: { page: pool(), server: pool() } })
       const url = new global.URL(String(input), global.location.href)
       if (url.protocol === "http:") url.protocol = "ws:"
@@ -468,6 +476,22 @@ export const source = (
   ${holder}.add(${JSON.stringify(name)},${JSON.stringify(token)},${JSON.stringify(pattern)},${
     JSON.stringify(transport)
   },${rank});`
+
+/**
+ * What a preload script that runs first declares its holder with: a shim that gives its holder to the one later
+ * script holding the same secret.
+ */
+export const offer = (secret: string) => `let ${holder} = (${install.toString()})(${JSON.stringify(secret)});`
+
+/**
+ * What a preload script that runs second declares its holder with: the earlier script's, asked of the constructor it
+ * installed, or none, so the script's routes install a shim of their own. A secret that isn't a URL makes the
+ * browser's own constructor throw without connecting.
+ */
+export const accept = (secret: string) =>
+  `let ${holder} = (() => { try { const found = new globalThis.WebSocket(${
+    JSON.stringify(secret)
+  }); return typeof found?.dispatch === "function" ? found : undefined } catch { return undefined } })();`
 
 export const command = (token: string, value: unknown) =>
   `(holder) => holder.dispatch(${JSON.stringify(token)},${JSON.stringify(value)})`

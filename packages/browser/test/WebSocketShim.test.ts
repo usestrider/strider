@@ -1,6 +1,6 @@
 import { assert, describe, it } from "@effect/vitest"
 import * as vm from "node:vm"
-import { install } from "../src/internal/webSocketShim.ts"
+import { accept, install, offer } from "../src/internal/webSocketShim.ts"
 
 class Closed extends Event {
   readonly code: number
@@ -99,6 +99,40 @@ describe("WebSocket shim admission and conversion", () => {
     holder.add("bridge", "newer page", "ws://example.com/**", "console", 1)
     vm.runInContext(`new WebSocket("ws://example.com/socket")`, context)
     assert.deepStrictEqual(created, ["page", "other", "newer page"])
+  })
+
+  it("hands a shim's holder to one later script with its secret, and leaves nothing on the global", () => {
+    const context = vm.createContext({
+      URL,
+      EventTarget,
+      Event,
+      DOMException,
+      WebSocket: class Native {
+        constructor() {
+          throw new DOMException("Invalid WebSocket URL", "SyntaxError")
+        }
+      },
+      Blob,
+      location: { href: "http://example.com/" },
+      console: { debug() {} },
+      queueMicrotask
+    })
+    const before = vm.runInContext("Object.getOwnPropertyNames(globalThis)", context) as Array<string>
+    const shared = vm.runInContext(
+      `(() => {
+        const first = (() => { ${offer("strider-handoff:secret")} return __strider_webSocketRouting__ })();
+        const wrong = (() => { ${accept("strider-handoff:guess")} return __strider_webSocketRouting__ })();
+        const second = (() => { ${accept("strider-handoff:secret")} return __strider_webSocketRouting__ })();
+        const again = (() => { ${accept("strider-handoff:secret")} return __strider_webSocketRouting__ })();
+        return { wrong: wrong === undefined, same: first === second, once: again === undefined }
+      })()`,
+      context
+    )
+    const after = vm.runInContext("Object.getOwnPropertyNames(globalThis)", context) as Array<string>
+    assert.deepStrictEqual(
+      { ...shared, added: after.filter((name) => !before.includes(name)) },
+      { wrong: true, same: true, once: true, added: [] }
+    )
   })
 
   it("does not publish the captured holder on the page global", async () => {

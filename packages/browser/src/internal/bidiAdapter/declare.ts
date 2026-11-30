@@ -21,6 +21,7 @@ import * as DeclarationCleanup from "../declarationCleanup.ts"
 import * as Declarations from "../declarations.ts"
 import * as Operation from "../operation.ts"
 import * as ProtocolClient from "../protocolClient.ts"
+import * as Shim from "../webSocketShim.ts"
 import * as Cleanup from "./cleanup.ts"
 import * as HostBridge from "./hostBridge.ts"
 import { bidiHeaders, coveringPattern } from "./mapping.ts"
@@ -72,10 +73,11 @@ const removePreloads = Effect.fnUntraced(function*(state: State, scripts: State[
 
 /**
  * Registers WebSocket routing's preload scripts, one for each scope, with the routes of that scope. A document
- * shares one routing holder among them, so the host reaches every route through it: where a page has routes of
- * its own and its context has routes too, the page's script runs first and leaves its holder under a name only
- * these two scripts know, and the context's script takes it and deletes the name before any script of the
- * document runs.
+ * shares one routing holder among them, so the host reaches every route through it. Where a page has routes of its
+ * own and its context has routes too, the page's script runs first, and its shim hands its holder to whoever
+ * constructs its `WebSocket` with a secret that only the two scripts' sources hold, once; the context's script does
+ * so and adds its routes to that holder. Nothing is left on the page global, and a page without routes of its own
+ * gives the context's script nothing, so it installs a shim of its own.
  */
 const addRoutingScripts = Effect.fnUntraced(function*(
   state: State,
@@ -98,20 +100,14 @@ const addRoutingScripts = Effect.fnUntraced(function*(
   const routedContexts = new Set(
     [...groups.values()].flatMap(([first]) => first!.scope._tag === "UserContext" ? [first!.scope.context] : [])
   )
-  const handoffs = new Map<string, string>()
-  const handoff = (context: string) => {
-    let name = handoffs.get(context)
-    if (name === undefined) {
-      name = `__strider_ws_holder_${crypto.randomUUID().replaceAll("-", "")}`
-      handoffs.set(context, name)
+  // One secret for each context whose pages' scripts hand over their holders: not a URL, so a browser's own
+  // constructor given it throws
+  const secrets = new Map<string, string>()
+  for (const [first] of groups.values()) {
+    const context = contextOf(first!.scope)
+    if (first!.scope._tag === "Page" && context !== undefined && routedContexts.has(context)) {
+      if (!secrets.has(context)) secrets.set(context, `strider-handoff:${crypto.randomUUID()}`)
     }
-    return name
-  }
-  const pageHandoffs = new Set<string>()
-  for (const [, routes] of groups) {
-    const scope = routes[0]!.scope
-    const context = contextOf(scope)
-    if (scope._tag === "Page" && context !== undefined && routedContexts.has(context)) pageHandoffs.add(context)
   }
   // Pages first: a document runs preload scripts in the order they were added
   const ordered = [...groups.values()].sort((a, b) =>
@@ -120,20 +116,18 @@ const addRoutingScripts = Effect.fnUntraced(function*(
   for (const routes of ordered) {
     const scope = routes[0]!.scope
     const context = contextOf(scope)
-    const shared = context !== undefined && pageHandoffs.has(context) ? JSON.stringify(handoff(context)) : undefined
+    const secret = context === undefined ? undefined : secrets.get(context)
     const bridges = routes.map((route) => route.declaration.hostBridge!)
     const bindings = bridges.map((bridge, index) => `globalThis[${JSON.stringify(bridge.name)}] = sends[${index}];`)
       .join("\n")
     const body = routes.map((route) => route.declaration.source).join("\n")
-    const prologue = shared !== undefined && scope._tag !== "Page"
-      ? `let __strider_webSocketRouting__ = Object.getOwnPropertyDescriptor(globalThis, ${shared})?.value; ` +
-        `delete globalThis[${shared}];`
-      : "let __strider_webSocketRouting__;"
-    const epilogue = shared !== undefined && scope._tag === "Page"
-      ? `Object.defineProperty(globalThis, ${shared}, { value: __strider_webSocketRouting__, configurable: true });`
-      : ""
+    const prologue = secret === undefined
+      ? `let ${Shim.holder};`
+      : scope._tag === "Page"
+      ? Shim.offer(secret)
+      : Shim.accept(secret)
     const { script } = yield* state.send(Script.addPreloadScript({
-      functionDeclaration: `(...sends) => { ${prologue} ${bindings} ${body} ${epilogue} }`,
+      functionDeclaration: `(...sends) => { ${prologue} ${bindings} ${body} }`,
       arguments: bridges.map(HostBridge.channel),
       ...scopeParams(state, scope)
     }))
