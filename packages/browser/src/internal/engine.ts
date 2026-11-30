@@ -535,6 +535,23 @@ const Point = Schema.Struct({ x: Schema.Number, y: Schema.Number })
  * What the engine answers, decoded from the JSON it returns: where the engine shares the page's world, as on stock
  * WebKit, a page's script can answer in its place, so nothing it says is taken on trust.
  */
+/** A matcher `normalize` generates: always the exact string. */
+const ExactMatcher = Schema.TaggedStruct("String", { value: Schema.String, exact: Schema.Literal(true) })
+
+/** The steps `normalize` generates: one query, or CSS and a position. */
+type NormalizedStep = typeof NormalizedStep.Type
+const NormalizedStep = Schema.Union([
+  Schema.TaggedStruct("TestId", { matcher: ExactMatcher, attribute: Schema.String }),
+  Schema.TaggedStruct("Role", { role: Schema.String, name: Schema.NullOr(ExactMatcher), includeHidden: Schema.Boolean }),
+  Schema.TaggedStruct("Label", { matcher: ExactMatcher }),
+  Schema.TaggedStruct("Placeholder", { matcher: ExactMatcher }),
+  Schema.TaggedStruct("AltText", { matcher: ExactMatcher }),
+  Schema.TaggedStruct("Title", { matcher: ExactMatcher }),
+  Schema.TaggedStruct("Text", { matcher: ExactMatcher }),
+  Schema.TaggedStruct("Css", { selector: Schema.String }),
+  Schema.TaggedStruct("Nth", { index: Schema.Number })
+])
+
 export const Response = Schema.Union([
   Schema.TaggedStruct("Validation", { lines: Schema.Array(Schema.String) }),
   Schema.TaggedStruct("Count", { count: Schema.Number }),
@@ -587,7 +604,7 @@ export const Response = Schema.Union([
   }),
   Schema.TaggedStruct("Read", { value: Schema.NullOr(Schema.Union([Schema.String, Schema.Boolean])) }),
   /** The steps that find the one match, and only it, in its document: `normalize`'s answer. */
-  Schema.TaggedStruct("Normalized", { steps: Schema.Array(Schema.Unknown) }),
+  Schema.TaggedStruct("Normalized", { steps: Schema.Array(NormalizedStep) }),
   Schema.TaggedStruct("NoMatch", {}),
   Schema.TaggedStruct("Expected", {
     passed: Schema.Boolean,
@@ -2544,15 +2561,16 @@ export function engine(render: (root: SnapNode) => string) {
           })
           break
         }
+        // Both operands start where this chain started: the document, or the match a `Chain` runs from
         case "And": {
-          const other = new Set(resolve(step.other))
+          const other = new Set(resolve(step.other, from))
           current = current.filter((element) => element instanceof Element && other.has(element))
           break
         }
         case "Or":
           current = treeOrder([
             ...current.filter((scope): scope is Element => scope instanceof Element),
-            ...resolve(step.other)
+            ...resolve(step.other, from)
           ])
           break
         case "Chain": {
@@ -4781,7 +4799,7 @@ export function engine(render: (root: SnapNode) => string) {
     if (found.length > 1) return strict(found)
     const target = found[0]
     if (target === undefined) return { _tag: "NoMatch" }
-    const exact = (value: string): TextMatcher => ({ _tag: "String", value, exact: true })
+    const exact = (value: string) => ({ _tag: "String", value, exact: true }) as const
     const only = (steps: ReadonlyArray<Step>) => {
       const matched = resolve(steps)
       return matched.length === 1 && matched[0] === target
@@ -4791,7 +4809,7 @@ export function engine(render: (root: SnapNode) => string) {
       const value = dom.getAttribute(target, name)
       return value === null || collapse(value) === "" ? null : value
     }
-    const candidates = function*(): Generator<ReadonlyArray<Step>> {
+    const candidates = function*(): Generator<ReadonlyArray<NormalizedStep>> {
       const testId = dom.getAttribute(target, request.testIdAttribute)
       if (testId !== null && testId !== "") {
         yield [{ _tag: "TestId", matcher: exact(testId), attribute: request.testIdAttribute }]

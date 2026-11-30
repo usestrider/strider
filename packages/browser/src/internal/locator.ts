@@ -533,7 +533,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       })
       const named = (response: Engine.Response) =>
         response._tag === "Normalized"
-          ? Effect.succeed(response.steps as ReadonlyArray<Engine.Step>)
+          ? Effect.succeed<ReadonlyArray<Engine.Step>>(response.steps)
           : response._tag === "NoMatch"
           ? Effect.fail(this.error(
             operation,
