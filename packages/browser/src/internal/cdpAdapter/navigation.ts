@@ -217,15 +217,21 @@ export const navigate = Effect.fnUntraced(function*(
   options: Adapter.NavigateOptions
 ) {
   const frame = yield* frameById(state, navigable)
-  // A `Referer` among the extra headers would be sent beside the referrer, so the two are refused together
+  // Extra headers that set `Referer` own it: Chromium would send theirs beside a referrer, and send it untrimmed
+  // against a policy, cancelling the navigation, so either option is refused before anything is sent
   const headers = state.registry.overrides(placement(frame.page)).get("ExtraHeaders")
-  if (Option.isSome(options.referrer) && headers?._tag === "ExtraHeaders" && "referer" in headers.headers) {
+  const given = Option.isSome(options.referrer)
+    ? "referer"
+    : Option.isSome(options.referrerPolicy)
+    ? "referrerPolicy"
+    : undefined
+  if (given !== undefined && headers?._tag === "ExtraHeaders" && "referer" in headers.headers) {
     return yield* Effect.fail(
       new Adapter.AdapterError({
         reason: new Reason.InvalidInput({
-          input: "referer",
-          expected: "a referer the page's extra headers don't also set",
-          hint: "the page's extra headers set Referer; remove it from them, or leave out referer"
+          input: given,
+          expected: `no ${given} while the page's extra headers set Referer`,
+          hint: `the page's extra headers set Referer; remove it from them, or leave out ${given}`
         })
       })
     )

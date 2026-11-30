@@ -225,7 +225,6 @@ export interface Driven<E> {
     | undefined
 }
 
-/** Waits for a navigation the adapter started, then for `waitUntil` on the document it committed. */
 /** What `goto`'s options ask of the adapter's navigation, or why its referer isn't one. */
 export const navigateOptions = (
   options: Page.GotoOptions | undefined
@@ -244,6 +243,7 @@ export const navigateOptions = (
   }
 }
 
+/** Waits for a navigation the adapter started, then for `waitUntil` on the document it committed. */
 export const navigateIn = <E>(
   target: Driven<E>,
   operation: string,
