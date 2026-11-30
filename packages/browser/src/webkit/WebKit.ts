@@ -213,15 +213,27 @@ export const layer = (
   Browser.BrowserError | UserContext.UserContextError | Deadline.Timeout,
   ChildProcessSpawner.ChildProcessSpawner | FileSystem.FileSystem | SocketConnector.SocketConnector
 > =>
-  BrowserImpl.layerLaunched("WebKit", LaunchSettings.launchedDefaultContext(options), (sink) =>
-    Effect.gen(function*() {
-      const video = yield* WebKitVideo.settings(options.video)
-      // The default context's process accepts insecure certificates from its session's start
-      const group = yield* WebKitAutomation.start(LaunchSettings.settings(options), {
-        acceptInsecureCerts: options.defaultContext?.acceptInsecureCerts
+  BrowserImpl.layerLaunched(
+    "WebKit",
+    LaunchSettings.launchedDefaultContext(options),
+    WebKitAutomation.refuseProxy,
+    (sink, proxy) =>
+      Effect.gen(function*() {
+        const video = yield* WebKitVideo.settings(options.video)
+        // The default context's process accepts insecure certificates from its session's start, and takes the
+        // proxy from its environment; every other context is a process of its own
+        const group = yield* WebKitAutomation.start(LaunchSettings.settings(options), {
+          acceptInsecureCerts: options.defaultContext?.acceptInsecureCerts,
+          proxy
+        })
+        return yield* WebKitAdapter.connect(group.transport, {
+          sink,
+          ownership: "launched",
+          automation: group,
+          video
+        })
       })
-      return yield* WebKitAdapter.connect(group.transport, { sink, ownership: "launched", automation: group, video })
-    }))
+  )
 
 /**
  * Launches the MiniBrowser as `layer` does, requiring Linux and readable child procfs, with options read from

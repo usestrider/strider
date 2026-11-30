@@ -37,6 +37,11 @@ export interface Site {
   readonly served: ReadonlyArray<Served>
   /** Completes once the site has been asked for `path`, its query included, now or earlier. */
   readonly requested: (path: string) => Effect.Effect<void>
+  /**
+   * Holds the site's answers to `path`, its query included, until the effect it returns releases them, or the
+   * scope closes.
+   */
+  readonly hold: (path: string) => Effect.Effect<Effect.Effect<void>, never, Scope.Scope>
 }
 
 type Route = (request: http.IncomingMessage, response: http.ServerResponse, site: Site) => void
@@ -375,6 +380,19 @@ export const site: Effect.Effect<Site, never, Scope.Scope> = Effect.acquireRelea
         waiting.add(waiter)
         return Effect.sync(() => waiting.delete(waiter))
       })
+    const held = new Map<string, Array<() => void>>()
+    const hold = (path: string) =>
+      Effect.acquireRelease(
+        Effect.sync(() => {
+          held.set(path, [])
+          return Effect.sync(() => {
+            const answers = held.get(path)
+            held.delete(path)
+            for (const answer of answers ?? []) answer()
+          })
+        }),
+        (release) => release
+      )
     let siteRef: Site
     const server = http.createServer((request, response) => {
       const url = new URL(request.url ?? "/", "http://site")
@@ -386,9 +404,14 @@ export const site: Effect.Effect<Site, never, Scope.Scope> = Effect.acquireRelea
           waiter.resume()
         }
       }
-      const route = routes[url.pathname]
-      if (route !== undefined) return route(request, response, siteRef)
-      html(response, `<title>${url.pathname}</title><p>${url.pathname}</p>`)
+      const answer = () => {
+        const route = routes[url.pathname]
+        if (route !== undefined) return route(request, response, siteRef)
+        html(response, `<title>${url.pathname}</title><p>${url.pathname}</p>`)
+      }
+      const answers = held.get(path)
+      if (answers !== undefined) return void answers.push(answer)
+      answer()
     })
     // closeAllConnections() doesn't reach upgraded sockets, so the release destroys them itself
     const upgraded = new Set<net.Socket>()
@@ -399,7 +422,7 @@ export const site: Effect.Effect<Site, never, Scope.Scope> = Effect.acquireRelea
     })
     server.listen(0, "127.0.0.1", () => {
       const { port } = server.address() as net.AddressInfo
-      siteRef = { origin: `http://127.0.0.1:${port}`, crossSite: `http://localhost:${port}`, served, requested }
+      siteRef = { origin: `http://127.0.0.1:${port}`, crossSite: `http://localhost:${port}`, served, requested, hold }
       resume(Effect.succeed({ server, upgraded, site: siteRef }))
     })
   }),

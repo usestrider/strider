@@ -42,6 +42,7 @@ import * as Runtime from "../../../src/internal/runtime.ts"
 import * as Protocol from "../../../src/protocol/Protocol.ts"
 import { pngRegion } from "../../pngRegion.ts"
 import { site } from "../adapter/harness.ts"
+import { animations } from "./animations.ts"
 import { consoleMethodReads, fullySupports, status, supports } from "./capabilities.ts"
 import { consoleCalls } from "./consoleCalls.ts"
 import { overlays } from "./overlays.ts"
@@ -156,6 +157,7 @@ export const contents = (
       scriptTags(name, it)
       consoleCalls(name, it)
       overlays(it)
+      animations(it)
 
       it.effect("preserves viewport assertions while a locator handler is registered", () =>
         Effect.gen(function*() {
