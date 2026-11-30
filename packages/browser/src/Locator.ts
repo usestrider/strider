@@ -587,6 +587,40 @@ export interface ReadonlyLocator
    */
   readonly page: Page.ReadonlyPage
   /**
+   * An ordinary locator for the one element this locator matches now, built from the queries a person would
+   * write, so a snapshot's ref, or a long chain, becomes a locator that keeps finding the element after the page
+   * renders it again.
+   *
+   * **Details**
+   *
+   * The locator is generated in the element's document and checked there to match that element alone. It uses
+   * the first of these that does: `getByTestId`, `getByRole` with the accessible name, `getByLabel`,
+   * `getByPlaceholder`, `getByAltText`, `getByTitle`, `getByText`, each matching exactly, then CSS from the
+   * element's id or `name` attribute, then its tag and `nth`. An element in a frame gets each iframe's locator, in
+   * the document that holds it, joined by `frame`, so cross-origin frames work the same.
+   *
+   * **Gotchas**
+   *
+   * It resolves the element now and never waits: no match fails with `NoMatch`, several with `StrictViolation`,
+   * and a ref the page no longer holds with `StaleRef`. The locator names the element as the page is now; one
+   * that falls back to a position finds whatever element is in that place later.
+   *
+   * **Example** (Turning a snapshot's ref into a locator)
+   *
+   * ```ts import.meta.vitest
+   * import { Page, Snapshot } from "@usestrider/browser"
+   * import { Effect } from "effect"
+   *
+   * const lasting = Effect.fn("lasting")(
+   *   function*(page: Page.ReadonlyPage, ref: Snapshot.RefId) {
+   *     const snapshot = yield* page.snapshot()
+   *     return yield* snapshot.ref(ref).normalize
+   *   }
+   * )
+   * ```
+   */
+  readonly normalize: Effect.Effect<ReadonlyLocator, LocatorError | Target.TargetGone | Deadline.Timeout>
+  /**
    * Enters an iframe inside this locator's matches, found by `iframe`'s query.
    *
    * **Gotchas**
@@ -1365,6 +1399,7 @@ export interface Locator extends ReadonlyLocator {
   locator(other: ReadonlyLocator): Locator
   within(other: ReadonlyLocator): Locator
   readonly page: Page.Page
+  readonly normalize: Effect.Effect<Locator, LocatorError | Target.TargetGone | Deadline.Timeout>
   frame(iframe: ReadonlyLocator): FrameLocator
   filter(options: FilterOptions): Locator
   and(other: ReadonlyLocator): Locator
@@ -2217,6 +2252,33 @@ export interface ReadonlyFrameLocator extends Queries<ReadonlyLocator> {
  * @since 0.1.0
  */
 export interface ReadonlyAnyFrameLocator extends Queries<ReadonlyLocator> {
+  locator(selector: string | XPath): ReadonlyLocator
+  /**
+   * The elements `other` finds in the one document of the search its query matches in.
+   *
+   * **Details**
+   *
+   * `other` may be built from the page or from this search: the frames and the search it shares with this one are
+   * left out.
+   *
+   * **Gotchas**
+   *
+   * A locator from another page or frame, or a snapshot's ref, is a mistake in the program, so it throws at once
+   * instead of failing as an effect.
+   *
+   * **Example** (Finding the page's pay button in whichever frame has it)
+   *
+   * ```ts import.meta.vitest
+   * import { Page } from "@usestrider/browser"
+   * import { Effect } from "effect"
+   *
+   * const pay = Effect.fn("pay")(function*(page: Page.Page) {
+   *   const button = page.getByRole("button", { name: "Pay" })
+   *   yield* page.anyFrame.locator(button).click()
+   * })
+   * ```
+   */
+  locator(other: ReadonlyLocator): ReadonlyLocator
   /**
    * Enters the frame an iframe this search found holds. The entered frame's own subframes aren't searched; use
    * its `anyFrame` for that.
@@ -2255,6 +2317,7 @@ export interface ReadonlyAnyFrameLocator extends Queries<ReadonlyLocator> {
  * @since 0.1.0
  */
 export interface AnyFrameLocator extends ReadonlyAnyFrameLocator {
+  locator(other: ReadonlyLocator): Locator
   getByRole(role: AriaRole.AriaRole, options?: RoleOptions | undefined): Locator
   getByText(text: string | RegExp, options?: TextOptions | undefined): Locator
   getByLabel(text: string | RegExp, options?: TextOptions | undefined): Locator

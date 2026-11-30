@@ -416,6 +416,12 @@ export type Request =
    */
   | { readonly op: "insert"; readonly text: string; readonly beforeInput: boolean }
   | { readonly op: "read"; readonly steps: ReadonlyArray<Step>; readonly read: Read }
+  /**
+   * The one match, named by the first of the queries a person would write that finds only it in this document:
+   * its test id by `testIdAttribute`, role and name, label, placeholder, alt text, title, text, then CSS from its id
+   * or `name`, then its tag and position.
+   */
+  | { readonly op: "normalize"; readonly steps: ReadonlyArray<Step>; readonly testIdAttribute: string }
   | {
     readonly op: "expect"
     readonly steps: ReadonlyArray<Step>
@@ -580,6 +586,8 @@ export const Response = Schema.Union([
     held: Schema.optionalKey(Schema.Boolean)
   }),
   Schema.TaggedStruct("Read", { value: Schema.NullOr(Schema.Union([Schema.String, Schema.Boolean])) }),
+  /** The steps that find the one match, and only it, in its document: `normalize`'s answer. */
+  Schema.TaggedStruct("Normalized", { steps: Schema.Array(Schema.Unknown) }),
   Schema.TaggedStruct("NoMatch", {}),
   Schema.TaggedStruct("Expected", {
     passed: Schema.Boolean,
@@ -4767,6 +4775,56 @@ export function engine(render: (root: SnapNode) => string) {
     return { _tag: "Read", value: doctype + (copy as Element).outerHTML }
   }
 
+  /** The queries a person would write for `target`, in order of preference, the first that finds only it. */
+  const normalize = (request: Extract<Request, { op: "normalize" }>): Response => {
+    const found = resolve(request.steps)
+    if (found.length > 1) return strict(found)
+    const target = found[0]
+    if (target === undefined) return { _tag: "NoMatch" }
+    const exact = (value: string): TextMatcher => ({ _tag: "String", value, exact: true })
+    const only = (steps: ReadonlyArray<Step>) => {
+      const matched = resolve(steps)
+      return matched.length === 1 && matched[0] === target
+    }
+    const tag = dom.localName(target)
+    const attribute = (name: string) => {
+      const value = dom.getAttribute(target, name)
+      return value === null || collapse(value) === "" ? null : value
+    }
+    const candidates = function*(): Generator<ReadonlyArray<Step>> {
+      const testId = dom.getAttribute(target, request.testIdAttribute)
+      if (testId !== null && testId !== "") {
+        yield [{ _tag: "TestId", matcher: exact(testId), attribute: request.testIdAttribute }]
+      }
+      const role = roleOf(target)
+      if (role !== null && role !== "generic" && role !== "none" && role !== "presentation") {
+        const name = collapse(accessibleName(target, false))
+        yield [{ _tag: "Role", role, name: name === "" ? null : exact(name), includeHidden: false }]
+      }
+      const label = labelTexts(target).find((text) => text !== "")
+      if (label !== undefined) yield [{ _tag: "Label", matcher: exact(label) }]
+      for (const [name, _tag] of [["placeholder", "Placeholder"], ["alt", "AltText"], ["title", "Title"]] as const) {
+        const value = attribute(name)
+        if (value !== null) yield [{ _tag, matcher: exact(collapse(value)) }]
+      }
+      const text = textOf(target)
+      if (text !== "" && text.length <= 80) yield [{ _tag: "Text", matcher: exact(text) }]
+      const id = dom.id(target)
+      if (id !== "") {
+        yield [{ _tag: "Css", selector: /^[A-Za-z_][\w-]*$/.test(id) ? `#${id}` : `[id=${JSON.stringify(id)}]` }]
+      }
+      const name = attribute("name")
+      if (name !== null) yield [{ _tag: "Css", selector: `${tag}[name=${JSON.stringify(name)}]` }]
+      const index = resolve([{ _tag: "Css", selector: tag }]).indexOf(target)
+      if (index >= 0) yield [{ _tag: "Css", selector: tag }, { _tag: "Nth", index }]
+    }
+    for (const steps of candidates()) if (only(steps)) return { _tag: "Normalized", steps }
+    return {
+      _tag: "Final",
+      final: { _tag: "WrongElement", expected: "an element a query can find", element: describe(target) }
+    }
+  }
+
   // Every match's count and how many are visible, and the first ten described
   const strict = (found: ReadonlyArray<Element>): Response => ({
     _tag: "Strict",
@@ -4994,6 +5052,8 @@ export function engine(render: (root: SnapNode) => string) {
           return JSON.stringify({ _tag: "Guarded", blocked: disarm() } satisfies Response)
         case "read":
           return JSON.stringify(read(request))
+        case "normalize":
+          return JSON.stringify(normalize(request))
         case "expectStop":
           viewportRounds?.get(request.token)?.()
           return JSON.stringify({ _tag: "Expected", passed: false, observed: null, changed: false } satisfies Response)

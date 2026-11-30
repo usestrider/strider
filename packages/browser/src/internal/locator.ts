@@ -515,6 +515,50 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
     return Effect.map(this.count, (count) => Array.from({ length: count }, (_, index) => this.nth(index)))
   }
 
+  get normalize() {
+    const operation = "Locator.normalize"
+    return Effect.gen({ self: this }, function*() {
+      yield* Access.check(this.owner.grant)
+      const record = yield* Operation.record
+      const { id } = record
+      const { runtime, page } = this.owner
+      const failed = (failure: Runtime.SendFailure) =>
+        failure._tag === "Deadline"
+          ? record.timeout(Option.fromUndefinedOr(failure.hint))
+          : this.sendFailure(operation, failure, record)
+      const request = (steps: ReadonlyArray<Engine.Step>): Engine.Request => ({
+        op: "normalize",
+        steps,
+        testIdAttribute: testIdAttribute(this.owner)
+      })
+      const named = (response: Engine.Response) =>
+        response._tag === "Normalized"
+          ? Effect.succeed(response.steps as ReadonlyArray<Engine.Step>)
+          : response._tag === "NoMatch"
+          ? Effect.fail(this.error(
+            operation,
+            new Locator.NoMatch({ hint: "normalize never waits; Expect waits for what it expects" }),
+            id
+          ))
+          : this.unmatched(operation, response, id)
+      const answer = yield* Runtime.sendRouted(runtime, page, request(this.steps), id, record.budget.at).pipe(
+        Effect.mapError(failed)
+      )
+      let steps = yield* named(answer.response)
+      // Each iframe on the way, named in the document it is in, innermost first: each document is asked in its own
+      // realm, so a cross-origin frame's iframe is named by its parent
+      for (const hop of [...answer.routed.hops].reverse()) {
+        const response = yield* Runtime.sendToDocument(runtime, page, hop.document, request(hop.steps), id).pipe(
+          Effect.mapError(failed)
+        )
+        const iframe = yield* named(Option.getOrElse(response, (): Engine.Response => ({ _tag: "NoMatch" })))
+        steps = [...iframe, { _tag: "Frame" }, ...steps]
+      }
+      return new LocatorImpl(this.owner, steps)
+    }).pipe(Operation.named(operation, {
+      attributes: { "browser.page.id": this.owner.page.id, "browser.locator": this.description }
+    }))
+  }
   get readText() {
     return this.readOne("Locator.readText", { _tag: "Text" }, (value) => value as string)
   }
@@ -2395,6 +2439,13 @@ export const anyFrameLocator = (owner: Owner, within: ReadonlyArray<Engine.Step>
   const make = (each: ReadonlyArray<Engine.Step>) => new LocatorImpl(owner, each)
   return {
     ...queries(inside, make, () => testIdAttribute(owner)),
+    locator: (selector: string | Locator.XPath | Locator.ReadonlyLocator) => {
+      if (!Locator.isLocator(selector)) return make([...inside, selectorStep(selector)])
+      if (!(selector instanceof LocatorImpl) || selector.owner.page.id !== owner.page.id) {
+        throw new Error("AnyFrameLocator.locator: the other locator belongs to another page")
+      }
+      return make([...inside, ...relativeTo(inside, selector, "AnyFrameLocator.locator")])
+    },
     frame: (iframe) => {
       if (!(iframe instanceof LocatorImpl) || iframe.owner.page.id !== owner.page.id) {
         throw new Error("AnyFrameLocator.frame: the iframe's locator belongs to another page")
