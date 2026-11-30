@@ -163,6 +163,26 @@ const selected = page.getByRole("tab", { selected: true })
 const enabled = page.getByRole("button", { name: "Save", disabled: false })
 ```
 
+## Role descriptions
+
+An element's accessible description is the extra text assistive technology reads after its name: the text of the
+elements `aria-describedby` names, else `aria-description`, else a `title` that isn't the name. `description`
+narrows a role query by it, matching as a name does; `exact` applies to both:
+
+```ts
+import { Page } from "@usestrider/browser"
+
+declare const page: Page.Page
+
+// <button aria-describedby="hint">Delete</button><span id="hint">Removes the draft</span>
+const remove = page.getByRole("button", { name: "Delete", description: "draft" })
+const exactly = page.getByRole("button", {
+  description: "Removes the draft",
+  exact: true
+})
+const pattern = page.getByRole("button", { description: /^Removes/ })
+```
+
 Native controls use their native states; ARIA controls use the corresponding ARIA attributes. Disabled state is
 inherited, including disabled fieldsets. Options inherit native disabled state from optgroups and fieldsets,
 but not selects. For options and optgroups, these filters can differ from enabled reads and action checks,
