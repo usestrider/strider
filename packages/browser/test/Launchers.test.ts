@@ -2214,24 +2214,37 @@ describe("Launch profile location and environment", () => {
         assert.strictEqual(yield* Launch.profileDirectory({ userDataDir: "/kept" }, "strider-chromium-"), "/kept")
       }))
 
-    const environmentOf = Effect.fnUntraced(function*(options: Parameters<typeof Launch.spawn>[3]) {
-      const launched = yield* Launch.spawn(
-        process.execPath,
-        ["-e", "process.stderr.write(`env ${JSON.stringify(process.env)}\\n`)"],
-        "/tmp",
-        options
-      )
+    const printEnvironment = ["-e", "process.stderr.write(`env ${JSON.stringify(process.env)}\\n`)"]
+
+    /** The environment a process started through `spawn` sees: Node's, or what runs `Node` after `prefix`. */
+    const environmentOf = Effect.fnUntraced(function*(
+      options: Parameters<typeof Launch.spawn>[3],
+      prefix: ReadonlyArray<string> = []
+    ) {
+      const [executable, ...args] = [...prefix, process.execPath, ...printEnvironment]
+      const launched = yield* Launch.spawn(executable!, args, "/tmp", options)
       const line = yield* launched.stderrLine(/^env (.*)$/)
       return JSON.parse(Option.getOrThrow(line)[1]!) as Record<string, string>
     })
 
-    it.effect("preserves an empty environment with either core dump setting", () =>
-      Effect.gen(function*() {
-        for (const coreDumps of [true, false]) {
-          const environment = yield* environmentOf({ environment: {}, coreDumps })
-          assert.deepStrictEqual(environment, {}, `coreDumps: ${coreDumps}`)
-        }
-      }))
+    it.effect.skipIf(process.platform === "win32")(
+      "passes an empty environment as it is with core dumps, and with what /bin/sh sets for itself without",
+      () =>
+        Effect.gen(function*() {
+          assert.deepStrictEqual(yield* environmentOf({ environment: {}, coreDumps: true }), {})
+          // What this host's /bin/sh sets for itself, given nothing, before it execs a program
+          const shell = yield* environmentOf({ environment: {}, coreDumps: true }, [
+            "/bin/sh",
+            "-c",
+            "exec \"$@\"",
+            "sh"
+          ])
+          assert.deepStrictEqual(yield* environmentOf({ environment: {}, coreDumps: false }), shell)
+          // None of it is the launching process's: a variable the shell doesn't set never arrives
+          const replaced = yield* environmentOf({ environment: { TZ: "Asia/Tokyo" }, coreDumps: false })
+          assert.deepStrictEqual(replaced, { ...shell, TZ: "Asia/Tokyo" })
+        })
+    )
 
     it.effect("starts the process with the environment given in place of its own, under what the launch sets", () =>
       Effect.gen(function*() {
