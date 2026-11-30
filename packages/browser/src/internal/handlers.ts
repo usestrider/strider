@@ -204,7 +204,8 @@ export const register = <S, P, D, E, R>(
             context
           )
         )
-        // The operation ends at its deadline, so this waits no longer
+        // The operation times the decision out at its deadline, but this waits for its fiber to end, which a handler
+        // that masks interruption, or cleanup that can't be interrupted, can hold past the deadline
         const exit = yield* Fiber.await(fiber)
         if (Exit.isFailure(exit)) {
           yield* report(`${described}: it failed, so ${options.fallback} decides`, exit.cause)
