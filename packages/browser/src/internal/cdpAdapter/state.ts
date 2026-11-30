@@ -604,26 +604,36 @@ export const frameOf = (state: State, frameId: string | undefined) =>
 
 /**
  * What started a request, for its sent event and its paused snapshots alike: the document of the frame it names;
- * else its target's worker realm, with the frame that started a dedicated worker; else `fallback`, the frame a
+ * else the worker realm of the target it was sent on, which a pause on its page's session isn't, with the frame that started a dedicated worker; else `fallback`, the frame a
  * pause names before the request's own event has; else nothing.
  */
 export const requestInitiator = (
   state: State,
   target: TargetEntry,
-  request: { readonly frame: FrameEntry | undefined; readonly navigation: NavigationEntry | undefined } | undefined,
-  fallback: { readonly id: L1Target.NavigableId } | undefined
-): NetworkRequest.Initiator =>
-  request?.frame !== undefined
-    ? { _tag: "Document", navigable: request.frame.id, navigation: Option.fromUndefinedOr(request.navigation?.id) }
-    : target.realm !== undefined
-    ? {
-      _tag: "Worker",
-      realm: target.realm.id,
-      navigable: Option.fromUndefinedOr(frameOf(state, target.ownerFrameId)?.id)
+  request:
+    | {
+      readonly target?: TargetEntry | undefined
+      readonly frame: FrameEntry | undefined
+      readonly navigation: NavigationEntry | undefined
     }
-    : fallback !== undefined
+    | undefined,
+  fallback: { readonly id: L1Target.NavigableId } | undefined
+): NetworkRequest.Initiator => {
+  if (request?.frame !== undefined) {
+    return { _tag: "Document", navigable: request.frame.id, navigation: Option.fromUndefinedOr(request.navigation?.id) }
+  }
+  const sentOn = request?.target ?? target
+  if (sentOn.realm !== undefined) {
+    return {
+      _tag: "Worker",
+      realm: sentOn.realm.id,
+      navigable: Option.fromUndefinedOr(frameOf(state, sentOn.ownerFrameId)?.id)
+    }
+  }
+  return fallback !== undefined
     ? { _tag: "Document", navigable: fallback.id, navigation: Option.none() }
     : { _tag: "Unattributed" }
+}
 
 /** Whether a pause on `target` can be of `request`: its own, or its page's dedicated workers'. */
 const pausable = (target: TargetEntry, request: RequestEntry) =>

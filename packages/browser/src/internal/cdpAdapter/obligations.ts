@@ -433,11 +433,9 @@ const decide = (
       return Fetch.failRequest({ requestId, errorReason: failReasons[decision.error] }).pipe(on)
     case "ProvideCredentials": {
       if (decision.once === true) {
-        const direct = [...state.requests.values()].find((entry) =>
-          entry.target === obligation.target && entry.attribution.fetchId === requestId
-        )
+        const direct = requestPausedAs(state, obligation.target, requestId)
         // Dedicated-worker Network events can arrive on the worker session while Fetch pauses arrive
-        // on its parent page. The existing pending attribution supplies their native Network id.
+        // on its parent page. Before its Network event, the pending attribution supplies the native Network id.
         const pending = direct === undefined ?
           [...state.pendingAttribution].find(([, entry]) =>
             entry.target === obligation.target && entry.fetchId === requestId
