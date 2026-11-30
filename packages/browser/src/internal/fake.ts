@@ -451,6 +451,7 @@ export const connect = (
       }),
       screenshot: () => unsupported("screenshot", "nothing is painted"),
       pdf: () => unsupported("pdf", "nothing is painted"),
+      pdfStream: () => unsupported("pdf", "nothing is painted"),
       accessibilityTree: () => unsupported("capability.axTree"),
       screencast: () => unsupported("capability.screencast", "nothing is painted"),
       video: () => unsupported("capability.video", "nothing is painted"),

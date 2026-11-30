@@ -5,6 +5,7 @@
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Option from "effect/Option"
+import * as Stream from "effect/Stream"
 import * as BrowsingContext from "../../bidi-protocol/BrowsingContext.ts"
 import * as Script from "../../bidi-protocol/Script.ts"
 import type * as L1Target from "../../Target.ts"
@@ -70,6 +71,19 @@ export const pdf = Effect.fnUntraced(function*(state: State, id: L1Target.Naviga
   if (options.preferCssPageSize) {
     return yield* Effect.fail(Kit.unsupported("pdf.preferCssPageSize", "WebDriver BiDi prints at the size it is given"))
   }
+  if (options.outline) {
+    return yield* Effect.fail(Kit.unsupported("pdf.outline", "WebDriver BiDi prints no document outline"))
+  }
+  if (options.tagged) {
+    return yield* Effect.fail(Kit.unsupported("pdf.tagged", "WebDriver BiDi prints no tagged PDF"))
+  }
+  if (options.waitForFonts) {
+    yield* Kit.protocol(state.send(Script.evaluate({
+      expression: "document.fonts.ready.then(() => {})",
+      target: { context: navigable.bidi, sandbox: "__strider_utility__" },
+      awaitPromise: true
+    })))
+  }
   const cm = (inches: number) => inches * 2.54
   const { data } = yield* Kit.protocol(state.send(BrowsingContext.print({
     context: navigable.bidi,
@@ -87,6 +101,10 @@ export const pdf = Effect.fnUntraced(function*(state: State, id: L1Target.Naviga
   })))
   return yield* Kit.decodeBase64(data, "browsingContext.print")
 })
+
+/** WebDriver BiDi prints a document whole, so its stream is that one chunk. */
+export const pdfStream = (state: State, id: L1Target.NavigableId, options: Adapter.PdfOptions) =>
+  Effect.map(pdf(state, id, options), (bytes) => Stream.succeed(bytes))
 
 /**
  * A WebM file Firefox writes in the given directory or else where the context downloads to, either shared with the

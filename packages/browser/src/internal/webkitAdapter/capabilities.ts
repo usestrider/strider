@@ -142,6 +142,8 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
       entry("pdf", "unsupported", [noPdf]),
       entry("pdf.headerFooter", "unsupported", [noPdf]),
       entry("pdf.preferCssPageSize", "unsupported", [noPdf]),
+      entry("pdf.tagged", "unsupported", [noPdf]),
+      entry("pdf.outline", "unsupported", [noPdf]),
       entry("evaluation.userActivation", "supported"),
       entry("webSocketFrames", "supported"),
       entry("networkConnections", "partial", ["no EventSource connections: WebKit reports only their request"]),

@@ -496,6 +496,7 @@ export const make = (owner: PageOwner): Page.Page => {
       ),
     screenshot: (options) => Captures.screenshot(runtime, entry, options),
     pdf: (options) => Captures.pdf(runtime, entry, options),
+    pdfStream: (options) => Captures.pdfStream(runtime, entry, options),
     localStorage: Storage.originStorage(runtime, entry, "local"),
     sessionStorage: Storage.originStorage(runtime, entry, "session"),
     evaluate: <Args extends ReadonlyArray<unknown>, A>(fn: (...args: Args) => A | Promise<A>, ...args: Args) =>

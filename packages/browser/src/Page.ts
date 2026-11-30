@@ -24,6 +24,7 @@ import type * as Pipeable from "effect/Pipeable"
 import * as Predicate from "effect/Predicate"
 import * as Schema from "effect/Schema"
 import type * as Scope from "effect/Scope"
+import type * as Stream from "effect/Stream"
 import type * as AriaRole from "./AriaRole.ts"
 import type * as Binding from "./Binding.ts"
 import type * as BrowserWorker from "./BrowserWorker.ts"
@@ -497,6 +498,29 @@ export interface PdfOptions {
    * @default none
    */
   readonly footer?: string | undefined
+  /**
+   * Print a tagged PDF, whose structure (headings, paragraphs, lists, tables, and images' text alternatives) screen
+   * readers and other assistive technology can read. `Unsupported` over WebDriver BiDi (`pdf.tagged`).
+   *
+   * @default false
+   */
+  readonly tagged?: boolean | undefined
+  /**
+   * Print an outline of the document's headings, which a PDF reader shows as bookmarks. The outline is built from
+   * the PDF's tags, so it needs `tagged: true`; without it, `outline: true` fails with `InvalidInput`. `Unsupported`
+   * over WebDriver BiDi (`pdf.outline`).
+   *
+   * @default false
+   */
+  readonly outline?: boolean | undefined
+  /**
+   * Wait, under the deadline in force, until the page's fonts have finished loading (`document.fonts.ready`), so text
+   * isn't printed in a fallback font. `false` prints at once, except on Firefox, whose own print waits for a font
+   * still loading.
+   *
+   * @default true
+   */
+  readonly waitForFonts?: boolean | undefined
 }
 
 /**
@@ -976,6 +1000,33 @@ export interface ReadonlyPage extends ObservedPage, Locator.Queries<Locator.Read
    * ```
    */
   pdf(options?: PdfOptions | undefined): Effect.Effect<Uint8Array, PageError | Target.TargetGone | Deadline.Timeout>
+  /**
+   * The page printed as PDF, as a stream of its bytes, for a document too large to hold in memory at once. It takes
+   * `pdf`'s options. The print runs under the deadline in force; the chunks are read as the stream is pulled, and
+   * what the browser holds of the document is released when the stream ends, fails, or is interrupted.
+   * `Unsupported` on WebKit, which has no print-to-PDF (`pdf`).
+   *
+   * **Gotchas**
+   *
+   * WebDriver BiDi has no streamed print: on Firefox the stream emits the whole document as one chunk.
+   *
+   * **Example** (Writing a report to a file as it prints)
+   *
+   * ```ts import.meta.vitest
+   * import { Page } from "@usestrider/browser"
+   * import { Effect, FileSystem, Stream } from "effect"
+   *
+   * const saveReport = Effect.fn("saveReport")(function*(page: Page.ReadonlyPage) {
+   *   const fs = yield* FileSystem.FileSystem
+   *   yield* page.pdfStream({ paper: "a4", tagged: true }).pipe(
+   *     Stream.run(fs.sink("./report.pdf"))
+   *   )
+   * })
+   * ```
+   */
+  pdfStream(
+    options?: PdfOptions | undefined
+  ): Stream.Stream<Uint8Array, PageError | Target.TargetGone | Deadline.Timeout>
   /**
    * The current origin's `localStorage`, readable.
    */

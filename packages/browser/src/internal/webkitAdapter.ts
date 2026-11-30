@@ -205,6 +205,7 @@ export const connect: (
       declare: (scope, declaration) => Declare.declare(state, scope, declaration),
       screenshot: (page, options) => Capture.screenshot(state, page, options),
       pdf: refuse("pdf", "WebKit has no print-to-PDF"),
+      pdfStream: refuse("pdf", "WebKit has no print-to-PDF"),
       accessibilityTree: refuse("capability.axTree", "WebKit reads accessibility one node at a time"),
       screencast: refuse("capability.screencast", "stock WebKit's inspector has no Screencast domain"),
       video: (id, output) => Capture.video(state, id, options.video, writer, output),
