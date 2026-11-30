@@ -252,7 +252,18 @@ export class NetworkRequest extends Schema.Class<NetworkRequest>("@usestrider/br
   at: MonotonicInstant.MonotonicInstant
 }) {
   [Redactable.symbolRedactable](context: Context.Context<never>): unknown {
-    return Redaction.withUrl("NetworkRequest", this, context)
+    const preset = Context.get(context, Diagnostics.CurrentPreset)
+    const url = (value: Url.Url) => Redaction.url(value, preset)
+    return {
+      ...Redaction.withUrl("NetworkRequest", this, context),
+      // The document and scripts that started it carry URLs too
+      cause: Option.map(this.cause, (cause): unknown =>
+        cause._tag === "Parser"
+          ? { ...cause, url: Option.map(cause.url, url) }
+          : cause._tag === "Script"
+          ? { ...cause, stackTrace: cause.stackTrace.map((frame) => ({ ...frame, url: Option.map(frame.url, url) })) }
+          : cause)
+    }
   }
 }
 
