@@ -58,6 +58,7 @@ import * as Handles from "./handles.ts"
 import * as InitScripts from "./initScripts.ts"
 import * as LocatorImpl from "./locator.ts"
 import * as LocatorHandlers from "./locatorHandlers.ts"
+import type * as LocatorOwner from "./locatorOwner.ts"
 import type * as Model from "./model.ts"
 import * as Navigated from "./navigated.ts"
 import * as Navigation from "./navigation.ts"
@@ -388,7 +389,9 @@ export const make = (owner: PageOwner): Page.Page => {
   const { runtime, entry } = owner
   const model = runtime.model
   const adapter = model.adapter
-  const queries = LocatorImpl.pageQueries({ runtime, page: entry, grant: owner.grant })
+  /** What the page's locators belong to: this page, and the handle their `page` returns. */
+  const locatorOwner: LocatorOwner.Owner = { runtime, page: entry, grant: owner.grant, handle: () => handle }
+  const queries = LocatorImpl.pageQueries(locatorOwner)
   /** Where the page's declarations apply. */
   const declared: Adapter.DeclarationScope = { _tag: "Page", page: entry.id }
 
@@ -422,11 +425,11 @@ export const make = (owner: PageOwner): Page.Page => {
   const page: Page.Page = {
     ...observeMembers(owner),
     ...queries,
-    frame: (iframe) => LocatorImpl.pageFrame({ runtime, page: entry, grant: owner.grant }, iframe),
+    frame: (iframe) => LocatorImpl.pageFrame(locatorOwner, iframe),
     get anyFrame() {
-      return LocatorImpl.anyFrameLocator({ runtime, page: entry, grant: owner.grant }, [])
+      return LocatorImpl.anyFrameLocator(locatorOwner, [])
     },
-    frameById: (id) => FrameImpl.byId({ runtime, page: entry, grant: owner.grant }, id),
+    frameById: (id) => FrameImpl.byId(locatorOwner, id),
     get viewportSize() {
       return Effect.gen(function*() {
         const record = yield* Operation.record
@@ -474,10 +477,9 @@ export const make = (owner: PageOwner): Page.Page => {
     snapshot: (options) =>
       Effect.gen(function*() {
         const record = yield* Operation.record
-        const snapshotOwner = { runtime, page: entry, grant: owner.grant }
         const taken = yield* Snapshots.take(
-          snapshotOwner,
-          LocatorImpl.locatorOn(snapshotOwner),
+          locatorOwner,
+          LocatorImpl.locatorOn(locatorOwner),
           null,
           options,
           record.id,
@@ -789,8 +791,7 @@ export const make = (owner: PageOwner): Page.Page => {
         (options?.phase ?? "request") as P,
         options?.times
       )) as Page.Page["route"],
-    addLocatorHandler: (locator, handler, options) =>
-      LocatorHandlers.add({ runtime, page: entry, grant: owner.grant }, locator, handler, options),
+    addLocatorHandler: (locator, handler, options) => LocatorHandlers.add(locatorOwner, locator, handler, options),
     exposeBinding: (name, schemas, handler) =>
       Bindings.expose(runtime, entry.contextEntry, entry, name, schemas, handler),
     addInitScript: (script, options) =>
@@ -840,6 +841,18 @@ export const make = (owner: PageOwner): Page.Page => {
         })
       )
     }).pipe(Operation.named("Page.activate", { attributes: { "browser.page.id": entry.id } })),
+    collectGarbage: Effect.gen(function*() {
+      const { id } = yield* Operation.record
+      yield* adapter.collectGarbage(entry.id).pipe(
+        Effect.catch((error): Effect.Effect<never, Page.PageError | Target.TargetGone | Deadline.Timeout> => {
+          const mapped = Operation.fromAdapter(error, id, runtime.backend)
+          // A Firefox started without the pref that gives its windows `TestUtils` can't collect
+          return mapped._tag === "Reason"
+            ? Effect.fail(pageError("Page.collectGarbage", mapped.reason, id))
+            : Effect.fail(mapped.error)
+        })
+      )
+    }).pipe(Operation.named("Page.collectGarbage", { attributes: { "browser.page.id": entry.id } })),
     close: ((options?: { readonly runBeforeUnload: boolean }) => {
       const runBeforeUnload = options?.runBeforeUnload === true
       return Effect.gen(function*() {

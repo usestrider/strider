@@ -191,6 +191,7 @@ export const connect: (
       activatePage: refuse("emulation.focus", "stock WebKit's inspector has no Emulation domain"),
       navigate: (id, url, options) => Navigation.navigateByScript(state, id, url, options),
       reload: (id, options) => Navigation.reload(state, id, options),
+      collectGarbage: (id) => Navigation.collectGarbage(state, id),
       traverse: refuse(
         "navigation.traverse",
         "stock WebKit's inspector reports a traversal under the old document's URL, with no realm (QUIRKS.md, Q215)"

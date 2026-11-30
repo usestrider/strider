@@ -1722,6 +1722,50 @@ export interface Page extends ReadonlyPage {
    */
   readonly activate: Effect.Effect<void, PageError | Target.TargetGone | Deadline.Timeout>
   /**
+   * Runs a full garbage collection in every frame of the page, returning once it has.
+   *
+   * **When to use**
+   *
+   * Use to check that something the page dropped, such as a removed element, is no longer reachable: hold it through
+   * a `WeakRef`, drop it, collect, and read the reference again.
+   *
+   * **Details**
+   *
+   * Chromium collects in the page's process and in each process that holds one of its frames; stock WebKit collects
+   * in the page's process, which holds every frame. Firefox has no protocol command for it, so the page calls
+   * `TestUtils.gc()` in each frame, a global that Firefox gives its windows only with the pref
+   * `dom.testing.testutils.enabled`. Every Firefox Strider launches sets it, so the page's own scripts can see
+   * `TestUtils` there.
+   *
+   * **Gotchas**
+   *
+   * On Firefox, fails with `Unsupported` (`page.collectGarbage`) when a frame of the page has no `TestUtils`
+   * global: the browser was started without that pref, as one Strider attached to may be, or the page's own script
+   * removed it. A `WeakRef` keeps its target until the script that read it last has finished, so drop the
+   * object and read the reference in separate evaluations.
+   *
+   * **Example** (Checking that a closed dialog leaves nothing behind)
+   *
+   * ```ts import.meta.vitest
+   * import { Page } from "@usestrider/browser"
+   * import { Effect } from "effect"
+   *
+   * const dialogIsReleased = Effect.fn("dialogIsReleased")(function*(page: Page.Page) {
+   *   yield* page.evaluateInMainWorld(() => {
+   *     const dialog = document.querySelector("dialog")
+   *     if (dialog) Object.assign(globalThis, { released: new WeakRef(dialog) })
+   *   })
+   *   yield* page.getByRole("button", { name: "Close" }).click()
+   *   yield* page.collectGarbage
+   *   return yield* page.evaluateInMainWorld(() => {
+   *     const released = Reflect.get(globalThis, "released") as WeakRef<object> | undefined
+   *     return released?.deref() === undefined
+   *   })
+   * })
+   * ```
+   */
+  readonly collectGarbage: Effect.Effect<void, PageError | Target.TargetGone | Deadline.Timeout>
+  /**
    * Closes the page without running `beforeunload`, so no prompt opens.
    *
    * **Details**
