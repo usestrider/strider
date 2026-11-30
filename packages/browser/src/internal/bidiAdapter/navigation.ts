@@ -11,6 +11,7 @@ import * as Script from "../../bidi-protocol/Script.ts"
 import type * as PageNavigation from "../../PageNavigation.ts"
 import type * as Protocol from "../../protocol/Protocol.ts"
 import type * as L1Target from "../../Target.ts"
+import type * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import * as ProtocolClient from "../protocolClient.ts"
 import * as Urls from "../urls.ts"
@@ -416,11 +417,16 @@ export const navigate = Effect.fnUntraced(function*(
   state: State,
   id: L1Target.NavigableId,
   url: string,
-  options: { readonly referrer: Option.Option<string> }
+  options: Adapter.NavigateOptions
 ) {
   const navigable = yield* navigableById(state, id)
   if (Option.isSome(options.referrer)) {
     return yield* Effect.fail(Kit.unsupported("navigation.referrer", "WebDriver BiDi's navigate takes no referrer"))
+  }
+  if (Option.isSome(options.referrerPolicy)) {
+    return yield* Effect.fail(
+      Kit.unsupported("navigation.referrerPolicy", "WebDriver BiDi's navigate takes no referrer policy")
+    )
   }
   cancelRestoration(navigable)
   const navigation = Kit.expect(state.ids, navigable.expected, url)

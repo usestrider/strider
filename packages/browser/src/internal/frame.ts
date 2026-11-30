@@ -7,7 +7,7 @@ import * as Effect from "effect/Effect"
 import * as Option from "effect/Option"
 import * as Stream from "effect/Stream"
 import * as SubscriptionRef from "effect/SubscriptionRef"
-import type * as Deadline from "../Deadline.ts"
+import * as Deadline from "../Deadline.ts"
 import type * as Diagnostics from "../Diagnostics.ts"
 import * as Frame from "../Frame.ts"
 import type * as JSHandle from "../JSHandle.ts"
@@ -258,6 +258,10 @@ export const make = (owner: Owner): Frame.Frame => {
         Operation.idNow()
       ))
     }
+    const navigation = PageImpl.navigateOptions(options)
+    if (navigation instanceof Reason.InvalidInput) {
+      return Effect.fail(frameError(operation, navigation, Operation.idNow()))
+    }
     const href = parsed.href
     const waitUntil = options?.waitUntil ?? "commit"
     // A child frame's readiness is only waited for where the browser reports it
@@ -285,8 +289,11 @@ export const make = (owner: Owner): Frame.Frame => {
       operation,
       Option.some(Urls.reported(href)),
       (id) =>
-        Effect.map(model.adapter.navigate(frame, href, { referrer: Option.none() }), Option.some).pipe(
+        Effect.map(model.adapter.navigate(frame, href, navigation), Option.some).pipe(
           Effect.mapError((error) => {
+            if (!Deadline.isTimeout(error) && error.reason._tag === "InvalidInput") {
+              return frameError(operation, error.reason, id)
+            }
             const mapped = Operation.fromAdapter(error, id, runtime.backend)
             return mapped._tag !== "Reason" ? mapped.error : frameError(operation, mapped.reason, id)
           })
