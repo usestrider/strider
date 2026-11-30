@@ -272,6 +272,7 @@ export const capabilities = (info: Browser.Info, ownership: Adapter.ConnectOptio
       entry("pdf.tagged", "unsupported", ["WebDriver BiDi prints no tagged PDF"]),
       entry("pdf.outline", "unsupported", ["WebDriver BiDi prints no document outline"]),
       entry("cookies.partitioned", "unsupported", ["Firefox doesn't say which partition a cookie is in"]),
+      entry("cookies.nameless", "unsupported", ["Firefox's storage.setCookie refuses a cookie with an empty name"]),
       entry("snapshot.clickListeners", "unsupported", ["WebDriver BiDi can't list event listeners"]),
       entry("capability.virtualAuthenticator", "unsupported", [
         "Firefox implements authenticators through classic WebDriver, not this BiDi transport"

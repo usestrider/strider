@@ -118,6 +118,7 @@ export const groups: ReadonlyArray<{ readonly label: string; readonly names: Rea
       "interception.redirects": "Pausing every redirect hop",
       cookies: "Cookies",
       "cookies.partitioned": "Partitioned cookies",
+      "cookies.nameless": "Cookies with an empty name",
       "storageState.partitioned": "Partitioned storage in a saved storage state",
       permissions: "Permission grants",
       "permissions.anyOrigin": "Granting to every origin at once"

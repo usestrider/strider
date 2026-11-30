@@ -273,11 +273,14 @@ export const storageReplacement = (name: string, backend: Layer.Layer<Browser.Br
             const { origin, served } = yield* site
             const context = yield* Browser.newContext()
             yield* context.cookies.set({ name: "named", value: "1", scope: { url: origin } })
-            yield* context.cookies.set({ name: "", value: "unnamed", scope: { url: origin } })
-            assert.deepStrictEqual(
-              (yield* context.cookies.list).map((cookie) => [cookie.name, Redacted.value(cookie.value)]).sort(),
-              [["", "unnamed"], ["named", "1"]]
-            )
+            const set = context.cookies.set({ name: "", value: "unnamed", scope: { url: origin } })
+            if (!(yield* supports("cookies.nameless"))) {
+              const error = yield* Effect.flip(set)
+              if (error._tag !== "CookieJarError") return yield* Effect.die(error)
+              assert.equal(error.reason._tag, "Unsupported")
+              return
+            }
+            yield* set
             const page = yield* context.newPage
             const path = "/fixture?html=nameless"
             yield* page.goto(`${origin}${path}`, { waitUntil: "load" })
@@ -285,6 +288,11 @@ export const storageReplacement = (name: string, backend: Layer.Layer<Browser.Br
             assert.deepStrictEqual(sent?.split("; ").sort(), ["named=1", "unnamed"])
             const read = yield* page.evaluateInMainWorld(() => document.cookie)
             assert.deepStrictEqual(read.split("; ").sort(), ["named=1", "unnamed"])
+            // Stock WebKit lists a context's cookies through its pages' documents, so the list waits for one
+            assert.deepStrictEqual(
+              (yield* context.cookies.list).map((cookie) => [cookie.name, Redacted.value(cookie.value)]).sort(),
+              [["", "unnamed"], ["named", "1"]]
+            )
             yield* context.cookies.remove({ name: "" })
             assert.deepStrictEqual((yield* context.cookies.list).map((cookie) => cookie.name), ["named"])
             assert.strictEqual(yield* page.evaluateInMainWorld(() => document.cookie), "named=1")

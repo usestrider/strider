@@ -190,6 +190,7 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
         "a context's list is the cookies its pages' documents and resources are sent"
       ]),
       entry("cookies.partitioned", "unsupported", ["WebKit doesn't report partitioned cookies"]),
+      entry("cookies.nameless", "supported"),
       entry("storageState.opfs", "unsupported", [
         "the MiniBrowser has no navigator.storage, so no origin-private file system"
       ]),

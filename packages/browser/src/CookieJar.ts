@@ -124,6 +124,10 @@ export class Cookie extends Schema.Class<Cookie>("@usestrider/browser/CookieJar/
  * @since 0.1.0
  */
 export interface Input {
+  /**
+   * The cookie's name, without whitespace, `;`, `=`, or `,`. It may be empty: a browser sends a cookie with an empty
+   * name as its value alone (`value`, not `=value`), and `remove({ name: "" })` removes it.
+   */
   readonly name: Name | string
   readonly value: string | Redacted.Redacted<string>
   /**
@@ -286,6 +290,12 @@ export interface CookieJar {
   ): Effect.Effect<ReadonlyArray<Cookie>, CookieJarError | Target.TargetGone | Deadline.Timeout>
   /**
    * Sets a cookie. A change, not a declaration: it isn't undone when a scope closes.
+   *
+   * **Gotchas**
+   *
+   * A cookie with an empty name is set, and sent as its value alone, on Chromium and WebKit; Firefox refuses it as
+   * `Unsupported` (`cookies.nameless`). A cookie whose name and value are both empty is `InvalidInput`, since a
+   * browser ignores one.
    *
    * **Example** (Turning on a beta flag)
    *

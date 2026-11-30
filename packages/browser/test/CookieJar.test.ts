@@ -255,6 +255,7 @@ describe("CookieJar nameless cookies", () => {
     Effect.scoped(Effect.gen(function*() {
       const { cookies } = yield* Browser.newContext()
       const error = yield* Effect.flip(cookies.set({ name: "", value: "", scope: { url: "https://example.test/" } }))
+      if (error._tag !== "CookieJarError") return yield* Effect.die(error)
       assert.strictEqual(error.reason._tag, "InvalidInput")
       assert.deepStrictEqual(yield* cookies.list, [])
     })).pipe(Effect.provide(Browser.layerTest(""))))
