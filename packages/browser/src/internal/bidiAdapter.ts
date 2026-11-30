@@ -72,6 +72,7 @@ export const capabilities = (info: Browser.Info, ownership: Adapter.ConnectOptio
       entry("network.sizes.responseBody", "partial"),
       entry("network.sizes.encoded", "supported"),
       entry("network.sizes.decoded", "unsupported"),
+      entry("network.bodyChunks", "unsupported", ["a streamed body is read whole once it has loaded"]),
       entry("network.timing.redirect", "supported"),
       entry("network.timing", "partial", [
         "context-creation opt-in; bounded original-instance observations with live owners",

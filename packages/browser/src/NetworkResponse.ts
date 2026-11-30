@@ -245,6 +245,30 @@ export interface CapturedResponse<B> extends NetworkResponse, HttpIncomingMessag
 }
 
 /**
+ * A response delivered as it arrives, with its body to read as a stream of byte chunks.
+ *
+ * **Details**
+ *
+ * `body` gives the bytes received so far, then each chunk as it arrives, and ends when the response has loaded.
+ * Chromium reports chunks as they arrive; Firefox and WebKit report none, so their stream gives the whole body as
+ * one chunk once it has loaded (`Browser.capabilities`, `network.bodyChunks`). It fails with `BodyUnavailable`:
+ * `failed` when the load fails, `evicted` when the browser no longer holds the body, `overLimit` over `BodyLimit`,
+ * and `redirect` for a redirect hop. No deadline bounds it, so a body that never ends, such as an event stream's,
+ * can be read as it comes. Ending the stream early stops reading it.
+ *
+ * **Gotchas**
+ *
+ * The body is readable while the subscription's scope is open; it isn't kept once that scope closes.
+ *
+ * @stability unstable
+ * @category models
+ * @since 0.1.0
+ */
+export interface StreamedResponse extends NetworkResponse {
+  readonly body: Stream.Stream<Uint8Array, ResponseError>
+}
+
+/**
  * A function that reads a collected body, such as Effect's `HttpIncomingMessage.schemaBodyJson(schema)` or one
  * reading `.text` or `.arrayBuffer`.
  *
@@ -410,6 +434,18 @@ export const next: {
     Scope.Scope | DR | PR
   >
   <PE = never, PR = never>(
+    target: Page.ReadonlyPage | UserContext.UserContext,
+    filter: Filter & {
+      readonly url: Url.Pattern | string
+      readonly body: "stream"
+    },
+    where?: Subscription.Where<StreamedResponse, PE, PR> | undefined
+  ): Effect.Effect<
+    Effect.Effect<StreamedResponse, PE | ResponseError | Target.TargetGone | Deadline.Timeout>,
+    Subscription.SubscriptionError | Target.TargetGone | Deadline.Timeout,
+    Scope.Scope | PR
+  >
+  <PE = never, PR = never>(
     target: Page.ObservedPage | UserContext.ObservedUserContext,
     filter: Filter & { readonly url: Url.Pattern | string },
     where?: Subscription.Where<NetworkResponse, PE, PR> | undefined
@@ -464,6 +500,15 @@ export const stream: {
     Stream.Stream<CapturedResponse<B>, DE | PE | ResponseError | Subscription.EventOverflow | Target.TargetGone>,
     Subscription.SubscriptionError | Target.TargetGone | Deadline.Timeout,
     Scope.Scope | DR | PR
+  >
+  <PE = never, PR = never>(
+    target: Page.ReadonlyPage | UserContext.UserContext,
+    filter: Filter & { readonly body: "stream" },
+    where?: Subscription.Where<StreamedResponse, PE, PR> | undefined
+  ): Effect.Effect<
+    Stream.Stream<StreamedResponse, PE | Subscription.EventOverflow | Target.TargetGone>,
+    Subscription.SubscriptionError | Target.TargetGone | Deadline.Timeout,
+    Scope.Scope | PR
   >
   <PE = never, PR = never>(
     target: Page.ObservedPage | UserContext.ObservedUserContext,

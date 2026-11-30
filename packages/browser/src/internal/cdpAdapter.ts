@@ -75,6 +75,7 @@ export const capabilities = (
       entry("network.sizes.responseBody", "unsupported"),
       entry("network.sizes.encoded", "unsupported"),
       entry("network.sizes.decoded", "supported"),
+      entry("network.bodyChunks", "unsupported", ["a streamed body is read whole once it has loaded"]),
       entry("network.timing.redirect", "supported"),
       entry("network.timing", "partial", [
         "context-creation opt-in; bounded original-instance observations with live owners",
