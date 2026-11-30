@@ -1527,7 +1527,9 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
               )
               if (mode === "viewport disabled" || mode === "overlay") {
                 assert(Deadline.isTimeout(error), String(error))
-                assert.deepStrictEqual(yield* scrolls(), before)
+                // A covered target is scrolled to other alignments only while the inViewport check is on
+                if (mode === "overlay") assert.notDeepEqual(yield* scrolls(), before)
+                else assert.deepStrictEqual(yield* scrolls(), before)
                 assert.strictEqual(yield* page.locator("#out").readText, "")
               } else {
                 assert.strictEqual(error, undefined, String(error))
@@ -1555,6 +1557,65 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             })),
           timeout
         )
+      }
+
+      // A covered target in view is scrolled with the next alignment of a cycle (end, center, start), instantly,
+      // and checked again; with the inViewport check off nothing scrolls
+      for (const mode of ["header", "strip", "everything", "viewport disabled"] as const) {
+        it.effect(`scrolls a covered target to another alignment: ${mode}`, () =>
+          Effect.scoped(Effect.gen(function*() {
+            const cover = mode === "strip"
+              ? "left:0;right:0;top:0;bottom:60px"
+              : mode === "everything"
+              ? "inset:0"
+              : "left:0;right:0;top:0;height:100px"
+            const { url } = yield* fixture(() =>
+              `<!doctype html><style>html{${
+                mode === "strip" ? "scroll-behavior:smooth" : ""
+              }}body{margin:0;height:3000px}#cover{position:fixed;z-index:1;${cover};background:#ccc}#go{position:absolute;left:20px;top:1000px;width:100px;height:40px}</style><div id="cover"></div><button id="go">Go</button><output id="out"></output><script>go.onclick=e=>out.textContent=String(e.isTrusted)</script>`
+            )
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            // The target is in view, under the cover: at 40 px, or at 300 px for the strip's
+            yield* page.evaluateInMainWorld((top: number) =>
+              new Promise<void>((resolve) => {
+                scrollTo({ top, behavior: "instant" })
+                requestAnimationFrame(() =>
+                  requestAnimationFrame(() => {
+                    const seen: Array<number> = []
+                    ;(window as unknown as { seen: Array<number> }).seen = seen
+                    addEventListener("scroll", () => seen.push(scrollY))
+                    resolve()
+                  })
+                )
+              }), mode === "strip" ? 700 : 960)
+            const seen = page.evaluateInMainWorld(() => (window as unknown as { seen: Array<number> }).seen)
+            const error = yield* page.locator("#go").click({
+              checks: { inViewport: mode !== "viewport disabled" }
+            }).pipe(
+              Deadline.within("1 second"),
+              Effect.match({ onFailure: (error) => error, onSuccess: () => undefined })
+            )
+            if (mode === "header" || mode === "strip") {
+              assert.strictEqual(error, undefined, String(error))
+              assert.strictEqual(yield* page.locator("#out").readText, "true")
+              // Instant, despite the page's smooth scrolling: one scroll, and a second at most
+              if (mode === "strip") assert.isAtMost((yield* seen).length, 2, JSON.stringify(yield* seen))
+              return
+            }
+            assert(Deadline.isTimeout(error), String(error))
+            assert(
+              error.history.some((entry) => (entry.value as { _tag: string })._tag === "Covered"),
+              JSON.stringify(error.history)
+            )
+            assert.strictEqual(yield* page.locator("#out").readText, "")
+            if (mode === "everything") {
+              assert.isAtLeast(new Set(yield* seen).size, 3, JSON.stringify(yield* seen))
+            } else {
+              assert.deepStrictEqual(yield* seen, [])
+              assert.strictEqual(yield* page.evaluateInMainWorld(() => scrollY), 960)
+            }
+          })), timeout)
       }
 
       it.effect(
