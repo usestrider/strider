@@ -341,11 +341,17 @@ export interface ResponseChange {
  * Only what the change altered is sent to the browser, so adding a header doesn't send the body again. At the
  * `response` phase, the change sets the status or headers, and the body stays as the server sent it.
  *
+ * A header the change sets or removes carries to each later hop of the request's redirects, applied to the headers
+ * the browser sends that hop, so a POST that a 303 turns into a GET still drops its body's headers. A route that
+ * matches a later hop sees the change and decides on top of it. While a request carries a change, its page pauses
+ * every request until that request finishes.
+ *
  * **Gotchas**
  *
  * A change the backend can't apply fails the decision with `Unsupported`, and the default applies: Firefox
  * can't send a request to a new URL (`interception.continueUrl`), and WebKit can't change a response it paused
- * (`interception.responseHeaders`).
+ * (`interception.responseHeaders`). WebKit pauses only a redirect's first hop, so a header change reaches only that
+ * hop (`interception.redirects`).
  *
  * **Example** (Adding a header to API calls)
  *

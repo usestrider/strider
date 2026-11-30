@@ -1743,6 +1743,19 @@ boundary from status, Location, or elapsed time was rejected because it can inve
 were rejected for unbounded retention; another opt-in cache or injected fetch wrapper was rejected because it
 would add tracking without supplying the missing native request identity or terminal signal.
 
+## Carried header changes
+
+A header change a route's continue makes is carried to each later hop of the request's redirect chain as a change,
+the names set and the names removed, measured from the paused hop's headers, and applied to the headers the browser
+gives each later hop. The browser's own redirect rules then still hold: a POST a 303 turns into a GET drops its
+body's headers, and the change doesn't bring them back. A redirect can go anywhere, so while a chain carries a change
+its page pauses every request at the request stage, and goes back to its routes' patterns once each such request has
+finished or failed, following [Pay for what you use](#pay-for-what-you-use): a page pays only while a request it
+changed is in flight. A later hop a route matches is shown with the change, and the route decides on top of it.
+Pausing every request whenever a page has a route, as Playwright does, was rejected: it charges each request of a
+page with one narrow route a round trip. Re-applying the whole header map was rejected because it restores the
+headers a redirect drops. Stock WebKit pauses only a redirect's first hop, so there the change reaches only that hop.
+
 ## Context HTTP credentials
 
 Context HTTP credentials supply one default pair with an optional origin restriction; auth routes select different
