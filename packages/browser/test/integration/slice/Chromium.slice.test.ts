@@ -26,6 +26,7 @@ import { requestTiming } from "./requestTiming.ts"
 import { responseSecurityCases } from "./responseSecurity.ts"
 import { responseStreams } from "./responseStreams.ts"
 import { screenshotBaselines } from "./screenshotBaselines.ts"
+import { serviceWorkers } from "./serviceWorkers.ts"
 import { sharedContextChecks } from "./sharedContextChecks.ts"
 import { slice } from "./slice.ts"
 import { stalledReadProbes } from "./stalledReadProbes.ts"
@@ -75,4 +76,5 @@ bindings("Chromium", backend)
 clientCertificates("Chromium", backend)
 screenshotBaselines("Chromium", backend)
 responseSecurityCases("Chromium", backend)
+serviceWorkers("Chromium", backend)
 baseUrl("Chromium", backend)

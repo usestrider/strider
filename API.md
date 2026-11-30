@@ -873,9 +873,11 @@ interface JSHandle<A = unknown> extends Pipeable, Inspectable {   // a value in 
 declare const toBeVisible: Matcher<Locator.ReadonlyLocator>   // Matcher<S> = (subject: S) => Effect<void, ExpectationFailed | TargetGone | Timeout>
 declare const toBeAttached: Matcher<Locator.ReadonlyLocator> // exactly one match, including hidden elements
 declare const toBeDetached: Matcher<Locator.ReadonlyLocator> // zero matches; multiple matches retry
-// toBeHidden (passes when the element is missing), toBeEnabled, toBeDisabled, toBeChecked, toBeFocused, toBeEditable, toBeEmpty (raw input/textarea value, otherwise trimmed textContent)
+// toBeHidden (passes when the element is missing), toBeEnabled, toBeDisabled, toBeFocused, toBeEditable, toBeEmpty (raw input/textarea value, otherwise trimmed textContent)
 // with arguments: dual
 //   locator.pipe(Expect.toHaveText("1 item"))   or   Expect.toHaveText(locator, "1 item")
+declare const toBeChecked: DualMatcher<Locator.ReadonlyLocator, [options?: CheckedOptions | undefined]> // default: checked
+type CheckedOptions = { readonly checked?: boolean | undefined; readonly indeterminate?: false | undefined } | { readonly checked?: undefined; readonly indeterminate: true } // indeterminate: the mixed state; checked and unchecked read what isChecked reads
 declare const toBeInViewport: DualMatcher<Locator.ReadonlyLocator, [options?: { ratio?: number; inViewport?: boolean }]> // defaults: ratio 0, inViewport true
 declare const toHaveText: DualMatcher<Locator.ReadonlyLocator, [expected: string | RegExp | ReadonlyArray<string | RegExp>, options?: TextOptions | undefined]>
 declare const toHaveAccessibleName: DualMatcher<Locator.ReadonlyLocator, [expected: string | RegExp, options?: { readonly ignoreCase?: boolean | undefined } | undefined]>

@@ -207,7 +207,8 @@ export type Expectation =
   | { readonly _tag: "Hidden" }
   | { readonly _tag: "Enabled" }
   | { readonly _tag: "Disabled" }
-  | { readonly _tag: "Checked" }
+  /** The one match is checked, unchecked, or, with `"indeterminate"`, in its mixed state. */
+  | { readonly _tag: "Checked"; readonly expected: "checked" | "unchecked" | "indeterminate" }
   | { readonly _tag: "Focused" }
   | { readonly _tag: "Editable" }
   | { readonly _tag: "Empty" }
@@ -4142,10 +4143,19 @@ export function engine(render: (root: SnapNode) => string) {
       case "Disabled":
         return { passed: !enabledControl(element), observed: enabledControl(element) ? "enabled" : "disabled" }
       case "Checked": {
-        const checked = checkedOf(element)
+        // Checked and unchecked read what isChecked reads; a mixed state is observed as indeterminate either way
+        const { checked, state } = checkedState(element)
         return {
-          passed: checked === true,
-          observed: checked === null ? "not checkable" : checked ? "checked" : "unchecked"
+          passed: expectation.expected === "indeterminate"
+            ? state === "mixed"
+            : checked === (expectation.expected === "checked"),
+          observed: checked === null
+            ? "not checkable"
+            : state === "mixed"
+            ? "indeterminate"
+            : checked
+            ? "checked"
+            : "unchecked"
         }
       }
       case "Focused": {
