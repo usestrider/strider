@@ -259,8 +259,11 @@ export interface RequestEntry {
   readonly navigation: NavigationEntry | undefined
   /** Completes when the last hop finishes loading, or fails with the browser's error text. */
   readonly finished: Deferred.Deferred<void, string>
-  /** Where `Network.dataReceived`'s chunks go while its body is streamed (`Network.streamResourceContent`). */
-  chunks?: ((data: string) => void) | undefined
+  /**
+   * Where `Network.dataReceived`'s chunks go while its body is streamed (`Network.streamResourceContent`): one
+   * listener per reader, each removed when its reader ends.
+   */
+  chunks?: Set<(data: string) => void> | undefined
   /** Bytes `Network.dataReceived` reported without them, on a page whose bodies are streamed. */
   receivedBytes?: number | undefined
   /** `Network.requestServedFromCache` came for the current hop: `responseReceived` doesn't say so. */

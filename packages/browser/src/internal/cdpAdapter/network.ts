@@ -323,8 +323,9 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     .on(Network.dataReceived, (params, { state, target }) => {
       if (target === undefined) return
       const request = state.requests.get(requestKey(target, params.requestId))
-      if (request !== undefined && params.data !== undefined) request.chunks?.(params.data)
-      else if (request?.frame !== undefined && state.bodyStreams.has(request.frame.page)) {
+      if (request !== undefined && params.data !== undefined) {
+        for (const listener of request.chunks ?? []) listener(params.data)
+      } else if (request?.frame !== undefined && state.bodyStreams.has(request.frame.page)) {
         request.receivedBytes = (request.receivedBytes ?? 0) + params.dataLength
       }
       if ((target.page ?? target.frame?.page)?.context.requestSizes === undefined) return
@@ -523,11 +524,21 @@ export const responseBodyChunks = (
     // Chunks that come before the command's reply follow what it buffered
     const early: Array<string> = []
     const decode = (data: string) => Uint8Array.from(atob(data), (char) => char.charCodeAt(0))
-    request.chunks = (data) => early.push(data)
+    // This reader's own listener: it buffers what comes before the reply, then offers to the queue
+    let listener = (data: string) => {
+      early.push(data)
+    }
+    const listen = (data: string) => listener(data)
+    const listeners = request.chunks ??= new Set()
+    listeners.add(listen)
+    const unlisten = () => {
+      listeners.delete(listen)
+      if (listeners.size === 0 && request.chunks === listeners) request.chunks = undefined
+    }
     state.streaming.set(session, (state.streaming.get(session) ?? 0) + 1)
     yield* Effect.addFinalizer(() =>
       Effect.sync(() => {
-        request.chunks = undefined
+        unlisten()
         const count = (state.streaming.get(session) ?? 1) - 1
         if (count === 0) state.streaming.delete(session)
         else state.streaming.set(session, count)
@@ -540,12 +551,14 @@ export const responseBodyChunks = (
     // Chromium buffers what came before only where it keeps bodies in the renderer: where they're also kept to
     // outlast a navigation (`Network.configureDurableMessages`), it doesn't, and the body is read whole at its end
     if (buffered.length < (request.receivedBytes ?? 0)) {
-      request.chunks = undefined
+      unlisten()
       return Stream.fromEffect(responseBody(state, hop))
     }
     Queue.offerUnsafe(queue, buffered)
     for (const data of early) Queue.offerUnsafe(queue, decode(data))
-    request.chunks = (data) => Queue.offerUnsafe(queue, decode(data))
+    listener = (data) => {
+      Queue.offerUnsafe(queue, decode(data))
+    }
     yield* Deferred.await(request.finished).pipe(
       Effect.matchEffect({
         onSuccess: () => Effect.sync(() => Queue.endUnsafe(queue)),

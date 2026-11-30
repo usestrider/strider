@@ -336,16 +336,28 @@ const delivery = <B, DE, DR>(
 const streamedDelivery = (
   runtime: Runtime.Runtime,
   grant: Option.Option<Access.Grant>,
-  limit: number
+  limit: number,
+  released: Deferred.Deferred<void>
 ): Events.Delivery<Model.ResponseEvent, NetworkResponse.StreamedResponse, Target.TargetGone> => ({
   deliver: (event) =>
     Effect.as(
       Access.check(grant),
       new Streamed(
         event.response,
-        runtime.model.adapter.responseBodyChunks === undefined
+        (runtime.model.adapter.responseBodyChunks === undefined
           ? Stream.fromEffect(bodyBytes(runtime, event, limit, Option.none()))
-          : bodyChunks(runtime, runtime.model.adapter.responseBodyChunks, event, limit)
+          : bodyChunks(runtime, runtime.model.adapter.responseBodyChunks, event, limit)).pipe(
+            // The body is kept for the subscription: once its scope closes, or its access is released, a read is
+            // refused and one under way ends
+            Stream.interruptWhen(Effect.andThen(
+              Deferred.await(released),
+              Effect.fail(unavailable(
+                event.response.url,
+                "evicted",
+                "The subscription's scope has closed, and its bodies are kept only while it is open"
+              ))
+            ))
+          )
       )
     ),
   unfinished: ({ response }) => `A response from ${response.url} matched, but wasn't delivered`
@@ -402,6 +414,8 @@ export const next = (
         Effect.gen(function*() {
           const limit = ByteSize.toNumberUnsafe(yield* NetworkResponse.BodyLimit)
           yield* collect(found, "NetworkResponse.next", limit, decoder === "stream")
+          const released = yield* Deferred.make<void>()
+          yield* Scope.addFinalizer(yield* Effect.scope, Deferred.succeed(released, undefined))
           const context = yield* Effect.context<unknown>()
           return yield* Events.next(
             kind("NetworkResponse.next") as unknown as Events.Kind<
@@ -412,7 +426,7 @@ export const next = (
             accepts,
             where,
             (decoder === "stream"
-              ? streamedDelivery(found.behind.runtime, found.behind.grant, limit)
+              ? streamedDelivery(found.behind.runtime, found.behind.grant, limit, released)
               : delivery(
                 found.behind.runtime,
                 found.behind.grant,
@@ -447,6 +461,10 @@ export const stream = (
           const limit = ByteSize.toNumberUnsafe(yield* NetworkResponse.BodyLimit)
           const budget = yield* Deadline.DefaultBudget
           yield* collect(found, "NetworkResponse.stream", limit, decoder === "stream")
+          // Body reads run in the consumer's fiber, which closing the subscription's scope doesn't reach. That scope
+          // closes with the caller's or when the grant is released.
+          const released = yield* Deferred.make<void>()
+          yield* Scope.addFinalizer(yield* Effect.scope, Deferred.succeed(released, undefined))
           const context = yield* Effect.context<unknown>()
           const events = yield* Events.stream(
             kind("NetworkResponse.stream") as unknown as Events.Kind<
@@ -457,7 +475,7 @@ export const stream = (
             accepts,
             where,
             (decoder === "stream"
-              ? streamedDelivery(found.behind.runtime, found.behind.grant, limit)
+              ? streamedDelivery(found.behind.runtime, found.behind.grant, limit, released)
               : delivery(
                 found.behind.runtime,
                 found.behind.grant,
@@ -471,10 +489,6 @@ export const stream = (
                 unknown
               >
           )
-          // Body reads run in the consumer's fiber, which closing the subscription's scope doesn't reach. That scope
-          // closes with the caller's or when the grant is released.
-          const released = yield* Deferred.make<void>()
-          yield* Scope.addFinalizer(yield* Effect.scope, Deferred.succeed(released, undefined))
           return events.pipe(Stream.interruptWhen(Deferred.await(released)))
         })
       )
