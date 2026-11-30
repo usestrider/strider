@@ -192,8 +192,26 @@ export const FrameTree: Schema.Codec<FrameTree, FrameTreeEncoded> = Schema.Struc
  *
  * **Details**
  *
- * `quality` exists only for JPEG: `{ format: "jpeg", quality: 80 }`. Settings that change the page during the
- * capture need control access: `ControlScreenshotOptions`.
+ * `quality` exists only for JPEG and WebP, as an integer from 0 through 100: `{ format: "webp", quality: 80 }`. Any
+ * other quality, or a format other than `"png"`, `"jpeg"`, or `"webp"`, fails the capture with `InvalidInput`.
+ * Stock WebKit captures PNG only, and refuses JPEG and WebP as `Unsupported`. Settings that change the page during
+ * the capture need control access: `ControlScreenshotOptions`.
+ *
+ * **Example** (Capturing the full page as WebP)
+ *
+ * ```ts import.meta.vitest
+ * import { Page } from "@usestrider/browser"
+ * import { Effect } from "effect"
+ *
+ * const captureWebp = Effect.fn("captureWebp")(function*(page: Page.ReadonlyPage) {
+ *   const options: Page.ScreenshotOptions = {
+ *     area: "fullPage",
+ *     format: "webp",
+ *     quality: 80
+ *   }
+ *   return yield* page.screenshot(options)
+ * })
+ * ```
  *
  * @stability unstable
  * @category models
@@ -338,7 +356,24 @@ export type ControlScreenshotOptions = ScreenshotOptions & {
 }
 
 /**
- * A screenshot's image format: PNG, or JPEG with a quality from 0 to 100.
+ * A screenshot's image format: PNG, or JPEG or WebP with a quality, an integer from 0 through 100.
+ *
+ * **Details**
+ *
+ * PNG is lossless and takes no quality. JPEG and WebP are lossy and need one: a higher quality keeps more detail in a
+ * larger image. Stock WebKit captures PNG only, and refuses JPEG and WebP as `Unsupported`.
+ *
+ * **Example** (Capturing the viewport as WebP)
+ *
+ * ```ts import.meta.vitest
+ * import { Page } from "@usestrider/browser"
+ * import { Effect } from "effect"
+ *
+ * const captureWebp = Effect.fn("captureWebp")(function*(page: Page.ReadonlyPage) {
+ *   const format: Page.ScreenshotFormat = { format: "webp", quality: 75 }
+ *   return yield* page.screenshot(format)
+ * })
+ * ```
  *
  * @stability unstable
  * @category models
@@ -355,9 +390,22 @@ export type ScreenshotFormat =
     readonly quality?: undefined
   }
   | {
+    /**
+     * JPEG, lossy, with a quality.
+     */
     readonly format: "jpeg"
     /**
-     * The JPEG quality, from 0 to 100.
+     * The JPEG quality, an integer from 0 through 100.
+     */
+    readonly quality: number
+  }
+  | {
+    /**
+     * WebP, lossy, with a quality.
+     */
+    readonly format: "webp"
+    /**
+     * The WebP quality, an integer from 0 through 100.
      */
     readonly quality: number
   }

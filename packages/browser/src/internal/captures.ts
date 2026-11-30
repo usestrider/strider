@@ -285,9 +285,20 @@ export const screenshot = (
     const budget = record.budget
     const quality = options?.quality
     const validQuality = quality !== undefined && Number.isInteger(quality) && quality >= 0 && quality <= 100
-    if (format === "jpeg" && !validQuality) {
+    if (format !== "png" && format !== "jpeg" && format !== "webp") {
       return yield* Effect.fail(
-        invalid(operation, id, "quality", "a JPEG quality from 0 to 100", `${quality} isn't one`)
+        invalid(operation, id, "format", "\"png\", \"jpeg\", or \"webp\"", `${String(format)} isn't one`)
+      )
+    }
+    if (format !== "png" && !validQuality) {
+      return yield* Effect.fail(
+        invalid(
+          operation,
+          id,
+          "quality",
+          `a ${format === "jpeg" ? "JPEG" : "WebP"} quality, an integer from 0 through 100`,
+          `${quality} isn't one`
+        )
       )
     }
     const prepared = Effect.gen(function*() {
@@ -332,7 +343,7 @@ export const screenshot = (
     const shoot = Effect.fnUntraced(function*(clip: Option.Option<Box>) {
       const captureOptions: Adapter.ScreenshotOptions = {
         format,
-        quality: format === "jpeg" && quality !== undefined ? Option.some(quality) : Option.none(),
+        quality: format !== "png" && quality !== undefined ? Option.some(quality) : Option.none(),
         clip,
         fullPage: area === "fullPage",
         scale: options?.scale ?? "device",

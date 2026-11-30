@@ -12,13 +12,14 @@
       "url": "/docs/api/browser/Page#ScreenshotOptions"
     }
   ],
-  "notes": "Full-page, clip and element capture use area; quality sits beside format: \"jpeg\".",
+  "notes": "Full-page, clip and element capture use area; quality sits beside format: \"jpeg\" and format: \"webp\".",
   "capabilities": [
     "screenshot.format"
   ],
   "requirements": [],
   "gaps": [
-    "option-page-screenshot-type-value-jpeg-on-stock-webkit"
+    "option-page-screenshot-type-value-jpeg-on-stock-webkit",
+    "option-page-screenshot-type-value-webp-on-stock-webkit"
   ],
   "valueCoverage": [
     {
@@ -27,7 +28,8 @@
     },
     {
       "value": "webp",
-      "status": "has"
+      "status": "missing",
+      "gap": "option-page-screenshot-type-value-webp-on-stock-webkit"
     },
     {
       "value": "jpeg",
