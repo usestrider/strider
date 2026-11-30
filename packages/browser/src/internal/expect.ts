@@ -206,7 +206,7 @@ export const expectLocator = (
 ) =>
   Effect.suspend(() => {
     if (!Locator.isLocator(subject)) return Effect.die(new Error("Expect: not a locator of this library"))
-    const { description, owner, steps } = subject as LocatorImpl
+    const { displayName: description, owner, steps } = subject as LocatorImpl
     return expectIn(
       { runtime: owner.runtime, page: owner.page, grant: owner.grant, steps, description },
       expectation,
@@ -928,7 +928,7 @@ export const toSatisfy = (locator: Locator.ReadonlyLocator, fn: Function, args: 
   Effect.suspend(() => {
     if (!Locator.isLocator(locator)) return Effect.die(new Error("Expect: not a locator of this library"))
     const impl = locator as LocatorImpl
-    const { description, owner, steps } = impl
+    const { displayName: description, owner, steps } = impl
     const subject: InPage = { runtime: owner.runtime, page: owner.page, grant: owner.grant, steps, description }
     const operation = "Expect.toSatisfy"
     const condition = "to satisfy the page function"
@@ -1157,7 +1157,7 @@ export const toHaveJSProperty = (
       const failed = (handlerFailure?: Reason.LocatorHandlerFailed) =>
         failure(
           id,
-          subject.description,
+          subject.displayName,
           condition,
           started,
           history,
@@ -1236,7 +1236,7 @@ export const toHaveJSProperty = (
     }).pipe(Operation.named("Expect.toHaveJSProperty", {
       attributes: {
         "browser.page.id": subject.owner.page.id,
-        "browser.subject": subject.description,
+        "browser.subject": subject.displayName,
         "browser.property": path
       }
     }))
