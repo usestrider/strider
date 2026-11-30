@@ -55,6 +55,25 @@ export const resolve = (
   })
 }
 
+/**
+ * A path as the file system has it, its symbolic links followed: the real path of the part of it that exists,
+ * with the rest, not yet created, after it. Without Effect's `FileSystem`, the path as it is.
+ */
+export const canonical = (runtime: Runtime.Runtime, path: string): Effect.Effect<string> =>
+  Option.match(runtime.fileSystem, {
+    onNone: () => Effect.succeed(path),
+    onSome: (fs) => {
+      const real = (at: string): Effect.Effect<string> =>
+        fs.realPath(at).pipe(Effect.catch(() => {
+          const parent = dirname(at)
+          if (parent === at) return Effect.succeed(at)
+          const name = at.slice(parent.length).replace(/^[\\/]+/, "")
+          return Effect.map(real(parent), (head) => `${head.replace(/[\\/]+$/, "")}/${name}`)
+        }))
+      return real(path)
+    }
+  })
+
 /** Writes a file, creating the directories on the way to it. */
 export const write = (
   runtime: Runtime.Runtime,

@@ -72,38 +72,42 @@ const read = Effect.fnUntraced(function*(path: string) {
     )
   )
   if (har === bytes) {
-    // A plain HAR's files are beside it, named relative to its directory, and never outside it
-    const directory = Paths.dirname(path)
+    // A plain HAR's files are beside it, named relative to its directory, and never outside it: neither by
+    // their names nor by a symbolic link on the way, so containment is checked on the real paths
+    const readFailed = (name: string) => (error: { readonly message: string }) =>
+      new Har.ReadFailed({ path, hint: `${name}: ${error.message}`, cause: error })
+    const directory = yield* fs.realPath(Paths.dirname(path)).pipe(Effect.mapError(readFailed(Paths.dirname(path))))
     const named = new Set(log.log.entries.flatMap((entry) => [
       ...(entry.request.postData?._file === undefined ? [] : [entry.request.postData._file]),
       ...(entry.response.content._file === undefined ? [] : [entry.response.content._file])
     ]))
+    const outside = (name: string) =>
+      new Reason.InvalidInput({
+        input: "path",
+        expected: "a HAR whose _file names are inside its directory",
+        hint: `${path} names ${name}, outside ${directory}`
+      })
     for (const name of named) {
       const inside = Paths.within(directory, name)
-      if (inside === undefined || inside === "") {
-        return yield* Effect.fail(
-          new Reason.InvalidInput({
-            input: "path",
-            expected: "a HAR whose _file names are inside its directory",
-            hint: `${path} names ${name}, outside ${directory}`
-          })
-        )
-      }
-      files.set(
-        name,
-        yield* fs.readFile(`${directory}/${inside}`).pipe(
-          Effect.mapError((error) => new Har.ReadFailed({ path, hint: `${name}: ${error.message}`, cause: error }))
-        )
-      )
+      if (inside === undefined || inside === "") return yield* Effect.fail(outside(name))
+      const real = yield* fs.realPath(`${directory}/${inside}`).pipe(Effect.mapError(readFailed(name)))
+      const really = Paths.within(directory, real)
+      if (really === undefined || really === "") return yield* Effect.fail(outside(name))
+      files.set(name, yield* fs.readFile(real).pipe(Effect.mapError(readFailed(name))))
     }
   }
   return { entries: log.log.entries, files }
 })
 
-/** How many of an entry's recorded request headers the request sent alike: names in any case, values exact. */
+/**
+ * How many of an entry's recorded request headers the request sent alike: names in any case, values exact. A
+ * header the request didn't send matches nothing, an empty recorded value included.
+ */
 const sharedHeaders = (entry: HarLog.Entry, sent: Readonly<Record<string, string | undefined>>) =>
-  entry.request.headers.filter(({ name, value }) => (sent[name.toLowerCase()] ?? "").split("\n").includes(value))
-    .length
+  entry.request.headers.filter(({ name, value }) => {
+    const values = sent[name.toLowerCase()]
+    return values !== undefined && values.split("\n").includes(value)
+  }).length
 
 /** A body as an entry holds it: its text, decoded where it says it is base64, or the file it names. */
 const bodyOf = (

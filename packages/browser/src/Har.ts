@@ -326,11 +326,19 @@ export const record = (
             ? undefined
             : yield* Recordings.resolve(runtime, options.resourcesDir)
           const relative = resources === undefined ? undefined : Paths.within(Paths.dirname(resolved), resources)
-          if (resources !== undefined && relative === undefined) {
-            return yield* Effect.fail<Recordings.WriteFailure>({
-              path: resolved,
-              hint: `resourcesDir ${resources} is outside the HAR's directory, where replay reads its files`
-            })
+          // Checked on the real paths too, so a symbolic link can't lead the bodies out of it
+          const home = yield* Recordings.canonical(runtime, Paths.dirname(resolved))
+          const escapes = (target: string, real: string): Recordings.WriteFailure => ({
+            path: resolved,
+            hint: `${target} is outside the HAR's directory${
+              real === target ? "" : `, at ${real}`
+            }, where replay reads its files`
+          })
+          if (resources !== undefined) {
+            const real = yield* Recordings.canonical(runtime, resources)
+            if (relative === undefined || Paths.within(home, real) === undefined) {
+              return yield* Effect.fail(escapes(`resourcesDir ${resources}`, real))
+            }
           }
           const { log, files } = HarImpl.logOf(
             recorder.entries,
@@ -353,12 +361,19 @@ export const record = (
             }))
           )
           if (resources !== undefined) {
-            yield* Effect.forEach(
-              files,
-              (file) =>
-                Recordings.write(runtime, `${Paths.dirname(resolved)}/${file.path}` as FilePath.Local, file.content),
-              { discard: true }
-            )
+            // A body file that is already there may be a link out of the directory
+            const targets = yield* Effect.forEach(files, (file) => {
+              const target = `${Paths.dirname(resolved)}/${file.path}`
+              return Effect.flatMap(Recordings.canonical(runtime, target), (real) => {
+                const inside = Paths.within(home, real)
+                return inside === undefined || inside === ""
+                  ? Effect.fail(escapes(target, real))
+                  : Effect.succeed({ path: real as FilePath.Local, content: file.content })
+              })
+            })
+            yield* Effect.forEach(targets, (file) => Recordings.write(runtime, file.path, file.content), {
+              discard: true
+            })
             return yield* Recordings.write(runtime, resolved, new TextEncoder().encode(text))
           }
           const bytes = options.content === "attach"
