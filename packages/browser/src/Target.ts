@@ -308,7 +308,23 @@ export class NetworkConnectionClosed
  * **Details**
  *
  * `error` is the browser's own text, such as Chromium's `"Error during WebSocket handshake: Unexpected response
- * code: 400"`. A socket that closes without an error ends `NetworkConnectionClosed` instead.
+ * code: 400"`. A socket that closes without an error ends `NetworkConnectionClosed` instead. A page, context or
+ * browser that ends before the socket's own close gives its reason instead, such as `PageClosed`, even after an
+ * error.
+ *
+ * **Example** (Reading why a WebSocket failed)
+ *
+ * ```ts import.meta.vitest
+ * import type { NetworkConnection } from "@usestrider/browser"
+ * import { Effect } from "effect"
+ *
+ * const failure = Effect.fn("failure")(
+ *   function*(socket: NetworkConnection.NetworkConnection) {
+ *     const reason = yield* socket.closed
+ *     return reason._tag === "NetworkConnectionFailed" ? reason.error : undefined
+ *   }
+ * )
+ * ```
  *
  * @stability unstable
  * @category reasons
@@ -433,7 +449,8 @@ export class Vanished extends Schema.Error<Vanished>("@usestrider/browser/Target
  * - Documents and realms: `DocumentReplaced`, `DocumentEvicted`, `DocumentDestroyed`, `DocumentUnloaded`,
  *   `RealmDestroyed`. A realm that ends with its page carries the page's reason instead, such as `PageClosed`.
  * - Connections: `NetworkConnectionClosed`, for a WebSocket or EventSource the page or the server closed, and
- *   `NetworkConnectionFailed`, for a WebSocket that ended on an error, with the browser's message.
+ *   `NetworkConnectionFailed`, for a WebSocket that ended on an error, with the browser's message. A connection
+ *   whose page, context or browser ends first takes that reason instead.
  *   (`ConnectionLost` is the browser's connection.)
  *
  * **Example** (Telling why a target ended)

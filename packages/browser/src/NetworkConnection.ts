@@ -147,7 +147,8 @@ export interface NetworkConnection extends Pipeable.Pipeable, Inspectable.Inspec
   /**
    * Waits as long as the connection is open, then gives the reason it ended: `NetworkConnectionClosed` when the
    * page or the server closed it, and `NetworkConnectionFailed` when it ended on an error, such as a handshake the
-   * server refused, with the browser's message.
+   * server refused, with the browser's message. A page, context or browser that ends before the connection's own
+   * close gives its own reason, such as `PageClosed`, even after an error.
    *
    * **Details**
    *

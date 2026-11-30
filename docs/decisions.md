@@ -2143,6 +2143,7 @@ leaves the caller to know that fonts load late and to wait for them by hand.
 
 A WebSocket that fails, as when the server refuses its handshake, ends with `NetworkConnectionFailed`, holding the
 browser's message, as the reason its `closed` gives; one that closes without an error ends `NetworkConnectionClosed`.
+Both are the socket's own close: a page, context or browser that ends first gives its own reason, even after an error.
 Chromium and stock WebKit report the error just before the close, so the error is how the connection ended, and a
 reason on the handle can't be missed by a caller who waits after it happened. Rejected: a separate stream of socket
 errors, as Playwright's `socketerror` event, which would report the end twice and lose an error that arrived before
