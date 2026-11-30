@@ -238,3 +238,24 @@ describe("CookieJar filter isolation", () => {
       assert.strictEqual((yield* cookies.list).length, 1)
     })).pipe(Effect.provide(Browser.layerTest(""))))
 })
+
+describe("CookieJar nameless cookies", () => {
+  it.effect("sets, lists and removes a cookie with an empty name, leaving a named one", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const { cookies } = yield* Browser.newContext()
+      yield* cookies.set({ name: "", value: "unnamed", scope: { url: "https://example.test/" } })
+      yield* cookies.set({ name: "named", value: "1", scope: { url: "https://example.test/" } })
+      const listed = yield* cookies.list
+      assert.deepStrictEqual(listed.map((cookie) => cookie.name).sort(), ["", "named"])
+      yield* cookies.remove({ name: "" })
+      assert.deepStrictEqual((yield* cookies.list).map((cookie) => cookie.name), ["named"])
+    })).pipe(Effect.provide(Browser.layerTest(""))))
+
+  it.effect("refuses a cookie whose name and value are both empty", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const { cookies } = yield* Browser.newContext()
+      const error = yield* Effect.flip(cookies.set({ name: "", value: "", scope: { url: "https://example.test/" } }))
+      assert.strictEqual(error.reason._tag, "InvalidInput")
+      assert.deepStrictEqual(yield* cookies.list, [])
+    })).pipe(Effect.provide(Browser.layerTest(""))))
+})
