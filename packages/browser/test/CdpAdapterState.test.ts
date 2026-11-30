@@ -662,6 +662,70 @@ describe("CDP request attribution snapshots", () => {
       }).pipe(Effect.scoped))
   }
 
+  it.effect("keeps a worker cause when an out-of-process frame's pause precedes the worker's Network event", () =>
+    Effect.gen(function*() {
+      const { state, target, page, facts } = yield* withPage()
+      const frame: State.TargetEntry = {
+        ...target,
+        page,
+        kind: "iframe",
+        targetId: "T2",
+        session: { ...session, key: "frame" as Protocol.SessionKey }
+      }
+      state.targets.set(frame.session, frame)
+      const worker: State.TargetEntry = {
+        ...target,
+        page,
+        kind: "worker",
+        ownerFrameId: "T1",
+        attachedBy: frame,
+        session: { ...session, key: "worker" as Protocol.SessionKey }
+      }
+      state.targets.set(worker.session, worker)
+      worker.realm = Tree.addRealm(state, {
+        uniqueId: "worker-realm",
+        contextId: 1,
+        target: worker,
+        frame: undefined,
+        world: { _tag: "Main" },
+        origin
+      })
+      state.registry.add({ _tag: "Page", page: page.id }, {
+        _tag: "Intercept",
+        patterns: ["*"],
+        phases: ["request", "auth"]
+      }, state.ids.registration())
+      const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
+      const request = { ...sent(`${origin}/auth`), frameId: undefined }
+      handlers.apply("Fetch.requestPaused", {
+        requestId: "F1",
+        networkId: "R1",
+        frameId: "T1",
+        resourceType: "Fetch",
+        request: request.request
+      }, { state, target: frame })
+      handlers.apply("Network.requestWillBeSent", request, { state, target: worker })
+      handlers.apply("Fetch.authRequired", {
+        requestId: "F1",
+        frameId: "T1",
+        resourceType: "Fetch",
+        request: request.request,
+        authChallenge: { source: "Server", origin, scheme: "basic", realm: "website" }
+      }, { state, target: frame })
+      yield* state.buffer.flush
+      const published = facts.filter((fact) => fact._tag === "RequestSent").at(-1)!
+      assert(published._tag === "RequestSent")
+      const auth = facts.flatMap((fact) =>
+        fact._tag === "ObligationOpened" && fact.subject._tag === "PausedRequest" && fact.subject.phase === "auth"
+          ? [fact.subject.request] :
+          []
+      )[0]!
+      assert.deepStrictEqual(published.request.cause, Option.some<Request.Cause>({ _tag: "Script", stackTrace: [] }))
+      assert.deepStrictEqual(auth.cause, published.request.cause, "the worker's Network event supplied the cause")
+      assert.strictEqual(auth.hop, published.request.hop)
+      assert.deepStrictEqual(auth.initiator, published.request.initiator)
+    }).pipe(Effect.scoped))
+
   it.effect("gives a worker's paused request the same owner frame as its sent event", () =>
     Effect.gen(function*() {
       const { state, target, page, facts } = yield* withPage()
