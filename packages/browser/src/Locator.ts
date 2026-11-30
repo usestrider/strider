@@ -226,8 +226,32 @@ export interface RoleOptions {
    */
   readonly name?: string | RegExp | undefined
   /**
-   * Match `name` exactly and case-sensitively. Whitespace is still collapsed on both sides, so a non-breaking space in
-   * a name matches a space.
+   * The accessible description, from the first of these that applies: the elements `aria-describedby` names;
+   * `aria-description`; a table's caption or a button, submit, or reset input's `value`, when that didn't give the
+   * name; a `summary` element's content, when `aria-label` or `aria-labelledby` gave the name; and the `title`, when
+   * it isn't the name. It's the description `Expect.toHaveAccessibleDescription` reads. A string matches as a
+   * case-insensitive substring unless `exact` is set; a `RegExp` is used as given. Both sides have their whitespace
+   * collapsed first. With `includeHidden`, a hidden element's description is computed too, hidden content included.
+   *
+   * **Example** (Filter by description)
+   *
+   * ```ts import.meta.vitest
+   * import { Page } from "@usestrider/browser"
+   *
+   * declare const page: Page.Page
+   *
+   * const target = page.getByRole("button", {
+   *   name: "Delete",
+   *   description: "Removes the draft"
+   * })
+   * ```
+   *
+   * @default any description
+   */
+  readonly description?: string | RegExp | undefined
+  /**
+   * Match `name` and `description`, when each is a string, exactly and case-sensitively. Whitespace is still
+   * collapsed on both sides, so a non-breaking space matches a space.
    *
    * @default false
    */
@@ -271,7 +295,7 @@ export interface TextOptions {
  */
 export interface Queries<L> {
   /**
-   * Elements with this ARIA role, and optionally this accessible name.
+   * Elements with this ARIA role, and optionally this accessible name and description.
    *
    * **Details**
    *

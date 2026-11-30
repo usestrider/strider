@@ -6949,6 +6949,86 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
       )
 
       it.effect(
+        "matches roles by accessible description, with exact covering name and description",
+        () =>
+          Effect.gen(function*() {
+            // aria-describedby (whitespace collapsed), aria-description, the title fallback, and a hidden element.
+            const { url } = yield* fixture(() =>
+              `<span id="hint">Removes   the\n draft</span><button aria-describedby="hint">Delete</button><button aria-description="Removes the file">Delete file</button><button title="Archives the draft">Archive</button><button hidden aria-description="Secret">Hidden</button><button>Plain</button>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url)
+              const button = (options: Locator.RoleOptions) => page.getByRole("button", options)
+              yield* button({ description: "the DRAFT" }).pipe(Expect.toHaveText(["Delete", "Archive"]))
+              yield* button({ description: "removes  the draft" }).pipe(Expect.toHaveText(["Delete"]))
+              yield* button({ description: "Removes the draft", exact: true }).pipe(Expect.toHaveText(["Delete"]))
+              yield* button({ description: "removes the draft", exact: true }).pipe(Expect.toHaveCount(0))
+              // exact covers the description even when the name is a RegExp, and the name when both are strings.
+              yield* button({ name: /Delete/, description: "Removes", exact: true }).pipe(Expect.toHaveCount(0))
+              yield* button({ name: "delete", description: "Removes the file", exact: true }).pipe(
+                Expect.toHaveCount(0)
+              )
+              yield* button({ description: /^Removes the (draft|file)$/ }).pipe(
+                Expect.toHaveText(["Delete", "Delete file"])
+              )
+              yield* button({ description: /removes/ }).pipe(Expect.toHaveCount(0))
+              yield* button({ name: "Delete", description: "file" }).pipe(Expect.toHaveText(["Delete file"]))
+              yield* button({ name: "Archive", description: "file" }).pipe(Expect.toHaveCount(0))
+              yield* button({ description: "Secret" }).pipe(Expect.toHaveCount(0))
+              yield* button({ description: "Secret", includeHidden: true }).pipe(Expect.toHaveText(["Hidden"]))
+            }))
+          }),
+        timeout
+      )
+
+      it.effect(
+        "keeps hidden accessible description fallbacks separate from the name",
+        () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<button hidden title="Tooltip"></button><table hidden><caption>Caption</caption></table>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              const counts = yield* Effect.all([
+                page.getByRole("button", { name: "Tooltip", description: "Tooltip", includeHidden: true }).count,
+                page.getByRole("table", { name: "Caption", description: "Caption", includeHidden: true }).count
+              ], { concurrency: 1 })
+              assert.deepStrictEqual(counts, [0, 0])
+            }))
+          }),
+        timeout
+      )
+
+      it.effect(
+        "keeps accessible description name sources separate across includeHidden modes",
+        () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture(() => `<button title="Tooltip"><span hidden>Hidden name</span></button>`)
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              const visibleName = page.getByRole("button", { name: "Tooltip", exact: true })
+              const hiddenDescription = page.getByRole("button", {
+                name: "Hidden name",
+                description: "Tooltip",
+                exact: true,
+                includeHidden: true
+              })
+              const counts = yield* Effect.all([
+                hiddenDescription.count,
+                visibleName.and(hiddenDescription).count,
+                hiddenDescription.and(visibleName).count
+              ], { concurrency: 1 })
+              assert.deepStrictEqual(counts, [1, 1, 1])
+            }))
+          }),
+        timeout
+      )
+
+      it.effect(
         "expects accessible error messages only while the element is invalid",
         () =>
           Effect.gen(function*() {

@@ -20,6 +20,7 @@ const timeline = (holdSecond: Effect.Effect<void> = Effect.void) => {
   const registered = new Set<string>()
   let next = 0
   const adapter = {
+    info: { product: "Fake", protocol: "fake" },
     declare: Effect.fnUntraced(function*(_scope: Adapter.DeclarationScope, declaration: Adapter.Declaration) {
       yield* Effect.yieldNow
       if (next === 1) yield* holdSecond
