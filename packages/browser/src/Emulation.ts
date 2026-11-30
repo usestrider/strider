@@ -257,7 +257,7 @@ export interface Geolocation {
  *   window, at a device scale of 1 and not mobile. It refuses `javaScript: "disabled"`
  *   (`emulation.javaScript.disabled`): with scripts off, it gives the page no script context, so nothing can read or
  *   act on it. Attached, it can emulate nothing.
- * - Firefox and WebKit block service workers only in a new context's options.
+ * - Firefox blocks service workers only in a new context's options; WebKit can't block them.
  * - Chromium can emulate every field.
  *
  * **Example** (Sending headers for a context's life)
@@ -327,13 +327,28 @@ export interface Emulation {
    * Whether service workers serve the scope's pages. Under `"block"`, a document loaded in scope can't register
    * one: `navigator.serviceWorker.register` rejects with a `SecurityError`, in its frames of other origins too, and
    * its requests and navigations go to the network. A document already loaded when it's declared keeps registering
-   * until it navigates. `"allow"` declares nothing, so it doesn't lift a block a wider scope holds.
+   * until it navigates, and one loaded while it was in force keeps the refusal after its scope closes, until it
+   * navigates. `"allow"` declares nothing, so it doesn't lift a block a wider scope holds.
    *
    * **Gotchas**
    *
    * Chromium also sends the scope's requests past a worker already registered, so it can be declared at any time
-   * (`emulation.serviceWorkers.existing`). Firefox and WebKit can't: they accept it only in the options of a new
-   * context, where no worker can exist yet, and refuse it anywhere else with `Unsupported`.
+   * (`emulation.serviceWorkers.existing`). Firefox can't: it accepts the block only in the options of a new
+   * context, where no worker can exist yet, and refuses it anywhere else with `Unsupported`. WebKit refuses it
+   * everywhere (`emulation.serviceWorkers`), since a popup there doesn't get the context's settings and could register.
+   *
+   * **Example** (Keeping a context's pages off service workers)
+   *
+   * ```ts import.meta.vitest
+   * import { Browser } from "@usestrider/browser"
+   * import { Effect } from "effect"
+   *
+   * const networkOnly = Effect.fn("networkOnly")(function*() {
+   *   const page = yield* Browser.newPage({ emulation: { serviceWorkers: "block" } })
+   *   yield* page.goto("https://example.com")
+   *   return page
+   * })
+   * ```
    *
    * @default "allow"
    */

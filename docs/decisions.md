@@ -2114,6 +2114,8 @@ where service workers aren't allowed, so a page's own error path runs. Rejected:
 resolves to nothing without registering, which a page then takes for a registration that never comes.
 Only Chromium can send requests past a worker already registered (`Network.setBypassServiceWorker`); WebDriver BiDi
 and stock WebKit's inspector have nothing for it, and their cache-bypass commands leave the worker answering. So on
-Firefox and WebKit the block is accepted only in a new context's options, where no worker can exist yet, and refused
-at run time and on a context not newly created. Rejected: accepting it everywhere and documenting that an earlier
-worker still answers, since a declaration that was accepted would then not do what it says.
+Firefox the block is accepted only in a new context's options, where no worker can exist yet, and refused at run time
+and on a context not newly created. Stock WebKit refuses it everywhere, since a popup there gets none of its context's
+init scripts, so the popup, or an opener borrowing its `register`, could register. Rejected: accepting it everywhere
+and documenting that an earlier worker still answers, since a declaration that was accepted would then not do what it
+says.

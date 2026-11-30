@@ -12,7 +12,7 @@
       "url": "/docs/api/browser/Emulation#Emulation"
     }
   ],
-  "notes": "Set emulation.serviceWorkers in context or page creation options; under \"block\" registration rejects with a SecurityError rather than resolving, and requests reach the network. Chromium also accepts it at run time.",
+  "notes": "Set emulation.serviceWorkers in context or page creation options; under \"block\" registration rejects with a SecurityError rather than resolving, and requests reach the network. Chromium also accepts it at run time; WebKit refuses it, since its popups miss the context's init scripts.",
   "capabilities": [
     "emulation.serviceWorkers"
   ],

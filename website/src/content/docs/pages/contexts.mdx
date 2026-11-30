@@ -273,6 +273,44 @@ const locationRefused = Effect.fn("locationRefused")(function*(page: Page.Page) 
 })
 ```
 
+## Blocking service workers
+
+`serviceWorkers: "block"` keeps a context's pages off service workers: `navigator.serviceWorker.register` rejects
+with a `SecurityError` in every document loaded under it, frames of other origins included, so requests and
+navigations go to the network. Given when the context is created, it holds before any page loads:
+
+```ts
+import { Browser, Expect } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const freshFromTheNetwork = Effect.fn("freshFromTheNetwork")(function*() {
+  const page = yield* Browser.newPage({ emulation: { serviceWorkers: "block" } })
+  yield* page.goto("https://shop.example.com")
+  yield* page.getByText("Offline mode unavailable").pipe(Expect.toBeVisible)
+})
+```
+
+On Chromium, `emulate` can block them later too, for a context or a page, and its requests then go past a worker
+already registered until the scope closes. A document already loaded when it's declared keeps its own `register`
+until it navigates, so reload to start under the block:
+
+```ts
+import { Page } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const pricesFromServer = Effect.fn("pricesFromServer")(function*(page: Page.Page) {
+  yield* Effect.scoped(Effect.gen(function*() {
+    yield* page.emulate({ serviceWorkers: "block" })
+    yield* page.reload()
+    yield* page.getByRole("button", { name: "Refresh prices" }).click()
+  }))
+})
+```
+
+Firefox can't send requests past a worker already registered, so it accepts the block only in a new context's
+options, where none can exist yet, and `emulate` fails with `Unsupported`. WebKit refuses it everywhere, a new
+context's options included: a popup there doesn't get its context's settings, so it could still register one.
+
 ## Logging in once
 
 Storage state is a context's cookies, and the `localStorage` and IndexedDB of each origin it has open.
