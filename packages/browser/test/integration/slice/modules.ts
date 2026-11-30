@@ -667,21 +667,25 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
 
       // ── Referer ──
 
-      it.effect("sends goto's referer with the document, whatever the page it leaves allows", () =>
-        Effect.scoped(Effect.gen(function*() {
-          const served = yield* site
-          const referer = `${served.origin}/from?page=1`
-          const page = yield* SharedContext.newPage
-          yield* page.goto(`${served.origin}/no-referrer?html=leaving`, { waitUntil: "load" })
-          const sent = yield* Effect.exit(page.goto(`${served.origin}/fixture?html=referred`, { referer }))
-          if (!(yield* supports("navigation.referrer"))) {
-            return assert.deepInclude(refusal(sent), { _tag: "Unsupported", capability: "navigation.referrer" })
-          }
-          assert(Exit.isSuccess(sent), String(sent))
-          const request = served.served.find((each) => each.path === "/fixture?html=referred")
-          assert.strictEqual(request?.headers.referer, referer)
-          assert.strictEqual(yield* page.evaluateInMainWorld(() => document.referrer), referer)
-        })), timeout)
+      it.effect(
+        "sends goto's referer with the document, whatever the page it leaves allows",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const served = yield* site
+            const referer = `${served.origin}/from?page=1`
+            const page = yield* SharedContext.newPage
+            yield* page.goto(`${served.origin}/no-referrer?html=leaving`, { waitUntil: "load" })
+            const sent = yield* Effect.exit(page.goto(`${served.origin}/fixture?html=referred`, { referer }))
+            if (!(yield* supports("navigation.referrer"))) {
+              return assert.deepInclude(refusal(sent), { _tag: "Unsupported", capability: "navigation.referrer" })
+            }
+            assert(Exit.isSuccess(sent), String(sent))
+            const request = served.served.find((each) => each.path === "/fixture?html=referred")
+            assert.strictEqual(request?.headers.referer, referer)
+            assert.strictEqual(yield* page.evaluateInMainWorld(() => document.referrer), referer)
+          })),
+        timeout
+      )
 
       it.effect("applies goto's referrer policy to its referer", () =>
         Effect.scoped(Effect.gen(function*() {
@@ -703,25 +707,29 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
           assert.strictEqual(yield* page.evaluateInMainWorld(() => document.referrer), "")
         })), timeout)
 
-      it.effect("refuses a referer that isn't an absolute URL, or that the page's extra headers set", () =>
-        Effect.scoped(Effect.gen(function*() {
-          const served = yield* site
-          const page = yield* SharedContext.newPage
-          const target = `${served.origin}/fixture?html=never`
-          const relative = refusal(yield* Effect.exit(page.goto(target, { referer: "/from" })))
-          assert.deepInclude(relative, { _tag: "InvalidInput", input: "referer" })
-          if (yield* supports("emulation.extraHTTPHeaders")) {
-            yield* page.emulate({ extraHTTPHeaders: { REFERER: `${served.origin}/header` } })
-            const owned = refusal(yield* Effect.exit(page.goto(target, { referer: `${served.origin}/option` })))
-            assert.deepInclude(
-              owned,
-              (yield* supports("navigation.referrer"))
-                ? { _tag: "InvalidInput", input: "referer" }
-                : { _tag: "Unsupported", capability: "navigation.referrer" }
-            )
-          }
-          assert.isFalse(served.served.some((each) => each.path === "/fixture?html=never"))
-        })), timeout)
+      it.effect(
+        "refuses a referer that isn't an absolute URL, or that the page's extra headers set",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const served = yield* site
+            const page = yield* SharedContext.newPage
+            const target = `${served.origin}/fixture?html=never`
+            const relative = refusal(yield* Effect.exit(page.goto(target, { referer: "/from" })))
+            assert.deepInclude(relative, { _tag: "InvalidInput", input: "referer" })
+            if (yield* supports("emulation.extraHTTPHeaders")) {
+              yield* page.emulate({ extraHTTPHeaders: { REFERER: `${served.origin}/header` } })
+              const owned = refusal(yield* Effect.exit(page.goto(target, { referer: `${served.origin}/option` })))
+              assert.deepInclude(
+                owned,
+                (yield* supports("navigation.referrer"))
+                  ? { _tag: "InvalidInput", input: "referer" }
+                  : { _tag: "Unsupported", capability: "navigation.referrer" }
+              )
+            }
+            assert.isFalse(served.served.some((each) => each.path === "/fixture?html=never"))
+          })),
+        timeout
+      )
 
       it.effect("reports a frame's own navigations when asked, each naming its frame", () =>
         Effect.gen(function*() {

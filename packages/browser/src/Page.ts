@@ -473,7 +473,41 @@ export interface GotoOptions {
    * @default none
    */
   readonly accept?: ReadonlyArray<"download" | "noContent"> | undefined
+  /**
+   * The absolute URL the navigation's request names as its `Referer`, which the new document reads as
+   * `document.referrer`; a URL that isn't absolute fails with `InvalidInput`. It applies whatever the policy of
+   * the page being left, and fails with `InvalidInput` while the page's extra headers set `Referer` themselves.
+   * `Unsupported` over WebDriver BiDi and on stock WebKit (`navigation.referrer`).
+   *
+   * @default none
+   */
+  readonly referer?: Url.Url | string | undefined
+  /**
+   * The referrer policy applied to `referer`, in the `Referrer-Policy` header's spellings: `"no-referrer"` sends
+   * none, and `"origin"` sends its origin only. `Unsupported` over WebDriver BiDi and on stock WebKit
+   * (`navigation.referrerPolicy`).
+   *
+   * @default none
+   */
+  readonly referrerPolicy?: ReferrerPolicy | undefined
 }
+
+/**
+ * A referrer policy, as the `Referrer-Policy` header spells it.
+ *
+ * @stability unstable
+ * @category models
+ * @since 0.1.0
+ */
+export type ReferrerPolicy =
+  | "no-referrer"
+  | "no-referrer-when-downgrade"
+  | "origin"
+  | "origin-when-cross-origin"
+  | "same-origin"
+  | "strict-origin"
+  | "strict-origin-when-cross-origin"
+  | "unsafe-url"
 
 /**
  * Settings for `reload`.

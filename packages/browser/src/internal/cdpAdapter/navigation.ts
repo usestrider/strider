@@ -9,13 +9,16 @@
 import * as Effect from "effect/Effect"
 import * as Option from "effect/Option"
 import * as Page from "../../cdp/Page.ts"
+import type * as L2Page from "../../Page.ts"
 import type * as PageNavigation from "../../PageNavigation.ts"
 import * as Protocol from "../../protocol/Protocol.ts"
+import * as Reason from "../../Reason.ts"
 import * as L1Target from "../../Target.ts"
+import * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import * as Urls from "../urls.ts"
 import { frameUrl, initiatedAs, isSameDocument } from "./mapping.ts"
-import { type Event, frameById, frameOf, pageOf, type State } from "./state.ts"
+import { type Event, frameById, frameOf, pageOf, placement, type State } from "./state.ts"
 import { addFrame, commit, endNavigation, removeFrame, startNavigation } from "./tree.ts"
 
 // ── Events ────────────────────────────────────────────────────────────────────────────────────────────────
@@ -195,19 +198,47 @@ export const whileSwapping = <A>(effect: Effect.Effect<A, Protocol.ProtocolError
     times: 10_000
   }))
 
+/** CDP's names for the `Referrer-Policy` header's policies. */
+const referrerPolicies: Record<L2Page.ReferrerPolicy, Page.ReferrerPolicy> = {
+  "no-referrer": "noReferrer",
+  "no-referrer-when-downgrade": "noReferrerWhenDowngrade",
+  origin: "origin",
+  "origin-when-cross-origin": "originWhenCrossOrigin",
+  "same-origin": "sameOrigin",
+  "strict-origin": "strictOrigin",
+  "strict-origin-when-cross-origin": "strictOriginWhenCrossOrigin",
+  "unsafe-url": "unsafeUrl"
+}
+
 export const navigate = Effect.fnUntraced(function*(
   state: State,
   navigable: L1Target.NavigableId,
   url: string,
-  options: { readonly referrer: Option.Option<string> }
+  options: Adapter.NavigateOptions
 ) {
   const frame = yield* frameById(state, navigable)
+  // A `Referer` among the extra headers would be sent beside the referrer, so the two are refused together
+  const headers = state.registry.overrides(placement(frame.page)).get("ExtraHeaders")
+  if (Option.isSome(options.referrer) && headers?._tag === "ExtraHeaders" && "referer" in headers.headers) {
+    return yield* Effect.fail(
+      new Adapter.AdapterError({
+        reason: new Reason.InvalidInput({
+          input: "referer",
+          expected: "a referer the page's extra headers don't also set",
+          hint: "the page's extra headers set Referer; remove it from them, or leave out referer"
+        })
+      })
+    )
+  }
   const id = Kit.expect(state.ids, frame.expected, url)
   const reply = yield* Kit.protocol(
     Page.navigate({
       url,
       frameId: frame.frameId as Page.FrameId,
-      ...(Option.isSome(options.referrer) ? { referrer: options.referrer.value } : {})
+      ...(Option.isSome(options.referrer) ? { referrer: options.referrer.value } : {}),
+      ...(Option.isSome(options.referrerPolicy)
+        ? { referrerPolicy: referrerPolicies[options.referrerPolicy.value] }
+        : {})
     }).pipe(
       Protocol.on(frame.owner.session),
       Effect.map(Option.some),

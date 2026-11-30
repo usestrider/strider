@@ -139,6 +139,8 @@ export const capabilities = (info: Browser.Info, ownership: Adapter.ConnectOptio
       entry("prompts.kind", "supported"),
       entry("navigation.sameDocument", "supported"),
       entry("frames.readiness", "supported"),
+      entry("navigation.referrer", "unsupported", ["WebDriver BiDi's navigate takes no referrer"]),
+      entry("navigation.referrerPolicy", "unsupported", ["WebDriver BiDi's navigate takes no referrer policy"]),
       entry("navigation.traverse", "supported"),
       entry("frames.contentFrame", "supported"),
       entry("screenshot.format", "supported"),

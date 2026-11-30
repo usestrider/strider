@@ -454,13 +454,18 @@ export const navigateLaunched = Effect.fnUntraced(function*(
   state: State,
   navigable: L1Target.NavigableId,
   url: string,
-  options: { readonly referrer: Option.Option<string> }
+  options: Adapter.NavigateOptions
 ) {
   const frame = yield* frameById(state, navigable)
   if (frame.parent !== undefined) return yield* navigateByScript(state, navigable, url, options)
   if (Option.isSome(options.referrer)) {
     return yield* Effect.fail(
       Kit.unsupported("navigation.referrer", "stock WebKit's Automation navigates with no referrer of the caller's")
+    )
+  }
+  if (Option.isSome(options.referrerPolicy)) {
+    return yield* Effect.fail(
+      Kit.unsupported("navigation.referrerPolicy", "stock WebKit's Automation navigates with no policy of the caller's")
     )
   }
   yield* Deferred.await(frame.page.ready)
