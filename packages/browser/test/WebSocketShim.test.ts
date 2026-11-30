@@ -1,6 +1,6 @@
 import { assert, describe, it } from "@effect/vitest"
 import * as vm from "node:vm"
-import { accept, install, offer } from "../src/internal/webSocketShim.ts"
+import { install, join, retain } from "../src/internal/webSocketShim.ts"
 
 class Closed extends Event {
   readonly code: number
@@ -101,7 +101,7 @@ describe("WebSocket shim admission and conversion", () => {
     assert.deepStrictEqual(created, ["page", "other", "newer page"])
   })
 
-  it("hands a shim's holder to one later script with its secret, and leaves nothing on the global", () => {
+  it("shares one holder among the scripts with its secret, and leaves nothing on the global", () => {
     const context = vm.createContext({
       URL,
       EventTarget,
@@ -120,18 +120,19 @@ describe("WebSocket shim admission and conversion", () => {
     const before = vm.runInContext("Object.getOwnPropertyNames(globalThis)", context) as Array<string>
     const shared = vm.runInContext(
       `(() => {
-        const first = (() => { ${offer("strider-handoff:secret")} return __strider_webSocketRouting__ })();
-        const wrong = (() => { ${accept("strider-handoff:guess")} return __strider_webSocketRouting__ })();
-        const second = (() => { ${accept("strider-handoff:secret")} return __strider_webSocketRouting__ })();
-        const again = (() => { ${accept("strider-handoff:secret")} return __strider_webSocketRouting__ })();
-        return { wrong: wrong === undefined, same: first === second, once: again === undefined }
+        const first = (() => { ${join("strider-routing:secret")} return __strider_webSocketRouting__ })();
+        const second = (() => { ${join("strider-routing:secret")} return __strider_webSocketRouting__ })();
+        const third = (() => { ${join("strider-routing:secret")} return __strider_webSocketRouting__ })();
+        let wrong;
+        try { wrong = new WebSocket("strider-routing:guess") } catch (error) { wrong = error.name }
+        return { wrong, same: first === second && second === third }
       })()`,
       context
     )
     const after = vm.runInContext("Object.getOwnPropertyNames(globalThis)", context) as Array<string>
     assert.deepStrictEqual(
       { ...shared, added: after.filter((name) => !before.includes(name)) },
-      { wrong: true, same: true, once: true, added: [] }
+      { wrong: "SyntaxError", same: true, added: [] }
     )
   })
 
@@ -160,13 +161,58 @@ describe("WebSocket shim admission and conversion", () => {
       )
     // Reconciliation adds the replacement preloads before removing the previous ones. A document created
     // in that interval executes both revisions in registration order. The host retains its first capture.
-    const captured = run(offer("strider-handoff:old"), "page", 1)
-    run(accept("strider-handoff:old"), "context", 0)
-    run(offer("strider-handoff:new"), "page", 1)
-    run(accept("strider-handoff:new"), "context", 0)
+    const captured = run(join("strider-routing:session"), "page", 1)
+    run(join("strider-routing:session"), "context", 0)
+    run(join("strider-routing:session"), "page", 1)
+    run(join("strider-routing:session"), "context", 0)
     vm.runInContext("globalThis.ws = new WebSocket(\"ws://example.com/socket\")", context)
     await captured.dispatch("page", { id: "1", type: "open" })
     assert.strictEqual(vm.runInContext("ws.readyState", context), 1)
+  })
+
+  it("drops the routes an older revision's script added once a newer revision's script has run", () => {
+    const created: Array<string> = []
+    const context = vm.createContext({
+      URL,
+      EventTarget,
+      Event,
+      DOMException,
+      WebSocket: class Native {
+        constructor(url: string) {
+          if (!/^wss?:/.test(url)) throw new DOMException("Invalid WebSocket URL", "SyntaxError")
+          created.push("native")
+        }
+      },
+      Blob,
+      location: { href: "http://example.com/" },
+      console: {
+        debug: (object: { payload: string }) => {
+          const envelope = JSON.parse(object.payload)
+          if (envelope.type === "create") created.push(envelope.token)
+        }
+      },
+      queueMicrotask
+    })
+    const run = (tokens: Array<[string, string]>, live: Array<string>) =>
+      vm.runInContext(
+        `(() => {
+        ${join("strider-routing:session")}
+        ${
+          tokens.map(([token, pattern]) =>
+            `__strider_webSocketRouting__.add("bridge", ${JSON.stringify(token)}, ${
+              JSON.stringify(pattern)
+            }, "console", 0);`
+          ).join("\n")
+        }
+        ${retain(live)}
+      })()`,
+        context
+      )
+    // The older revision still has "removed", newer than "kept" and the only route of /only; the newer has "kept"
+    run([["kept", "ws://example.com/**"], ["removed", "ws://**"]], ["kept", "removed"])
+    run([["kept", "ws://example.com/**"]], ["kept"])
+    vm.runInContext(`new WebSocket("ws://example.com/socket"); new WebSocket("ws://other.com/only")`, context)
+    assert.deepStrictEqual(created, ["kept", "native"])
   })
 
   it("does not publish the captured holder on the page global", async () => {

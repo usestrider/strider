@@ -71,13 +71,17 @@ const removePreloads = Effect.fnUntraced(function*(state: State, scripts: State[
   return retained
 })
 
+/** The secret a session's routing preload scripts find a document's shim with, made once per session. */
+const secrets = new WeakMap<State, string>()
+
 /**
  * Registers WebSocket routing's preload scripts, one for each scope, with the routes of that scope. A document
- * shares one routing holder among them, so the host reaches every route through it. Where a page has routes of its
- * own and its context has routes too, the page's script runs first, and its shim hands its holder to whoever
- * constructs its `WebSocket` with a secret that only the two scripts' sources hold, once; the context's script does
- * so and adds its routes to that holder. Nothing is left on the page global, and a page without routes of its own
- * gives the context's script nothing, so it installs a shim of its own.
+ * shares one routing holder among them, so the host reaches every route through it, whatever order they run in and
+ * whichever registration they come from: a reconciliation adds the new scripts before it removes the old, so a
+ * document created in between runs both. Each script asks the constructor of a shim already in the document for its
+ * holder with a secret only the session's scripts hold, and installs a shim only if none answers; nothing is put on
+ * the page global. Each then removes from the holder the routes the host no longer had when it was registered, so an
+ * older script's run leaves none behind once the newer scripts have run.
  */
 const addRoutingScripts = Effect.fnUntraced(function*(
   state: State,
@@ -86,48 +90,33 @@ const addRoutingScripts = Effect.fnUntraced(function*(
   >,
   next: Array<State["preloads"][number]>
 ) {
+  let secret = secrets.get(state)
+  if (secret === undefined) {
+    secret = `strider-routing:${crypto.randomUUID()}`
+    secrets.set(state, secret)
+  }
   const groups = new Map<string, Array<(typeof entries)[number]>>()
   for (const entry of entries) {
     if (entry.declaration.hostBridge === undefined) continue
     const key = JSON.stringify(entry.scope)
     groups.set(key, [...groups.get(key) ?? [], entry])
   }
-  const contextOf = (scope: Adapter.DeclarationScope) => {
-    if (scope._tag !== "Page") return scope._tag === "UserContext" ? scope.context : undefined
-    const page = state.navigablesById.get(scope.page)
-    return page === undefined ? undefined : placement(page).context
-  }
-  const routedContexts = new Set(
-    [...groups.values()].flatMap(([first]) => first!.scope._tag === "UserContext" ? [first!.scope.context] : [])
+  const live = entries.flatMap((entry) =>
+    entry.declaration.hostBridge !== undefined && Shim.isRoute(entry.declaration.source)
+      ? [entry.declaration.hostBridge.token]
+      : []
   )
-  // One secret for each context whose pages' scripts hand over their holders: not a URL, so a browser's own
-  // constructor given it throws
-  const secrets = new Map<string, string>()
-  for (const [first] of groups.values()) {
-    const context = contextOf(first!.scope)
-    if (first!.scope._tag === "Page" && context !== undefined && routedContexts.has(context)) {
-      if (!secrets.has(context)) secrets.set(context, `strider-handoff:${crypto.randomUUID()}`)
-    }
-  }
-  // Pages first: a document runs preload scripts in the order they were added
-  const ordered = [...groups.values()].sort((a, b) =>
-    (a[0]!.scope._tag === "Page" ? 0 : 1) - (b[0]!.scope._tag === "Page" ? 0 : 1)
-  )
-  for (const routes of ordered) {
+  for (const routes of groups.values()) {
     const scope = routes[0]!.scope
-    const context = contextOf(scope)
-    const secret = context === undefined ? undefined : secrets.get(context)
+    const routing = routes.some((route) => Shim.isRoute(route.declaration.source))
     const bridges = routes.map((route) => route.declaration.hostBridge!)
     const bindings = bridges.map((bridge, index) => `globalThis[${JSON.stringify(bridge.name)}] = sends[${index}];`)
       .join("\n")
     const body = routes.map((route) => route.declaration.source).join("\n")
-    const prologue = secret === undefined
-      ? `let ${Shim.holder};`
-      : scope._tag === "Page"
-      ? Shim.offer(secret)
-      : Shim.accept(secret)
+    const prologue = routing ? Shim.join(secret) : `let ${Shim.holder};`
+    const epilogue = routing ? Shim.retain(live) : ""
     const { script } = yield* state.send(Script.addPreloadScript({
-      functionDeclaration: `(...sends) => { ${prologue} ${bindings} ${body} }`,
+      functionDeclaration: `(...sends) => { ${prologue} ${bindings} ${body} ${epilogue} }`,
       arguments: bridges.map(HostBridge.channel),
       ...scopeParams(state, scope)
     }))

@@ -1,9 +1,9 @@
 /**
- * Main-world constructor shim. This function is serialized; it must not close over host code. Given a handoff
- * secret, constructing the shim's `WebSocket` with that secret returns the holder once, so a later preload script
- * of the same document that holds the secret too can share it without anything on the page global.
+ * Main-world constructor shim. This function is serialized; it must not close over host code. Given a secret,
+ * constructing the shim's `WebSocket` with that secret returns the holder, so every preload script of the same
+ * document that holds the secret shares it, without anything on the page global.
  */
-export const install = (handoff?: string) => {
+export const install = (secret?: string) => {
   const global = globalThis as any
   const Native = global.WebSocket
   const debug = global.console.debug.bind(global.console)
@@ -121,7 +121,7 @@ export const install = (handoff?: string) => {
     readonly OPEN = 1
     readonly CLOSING = 2
     readonly CLOSED = 3
-    readonly id = `${++next}`
+    readonly id!: string
     readonly url!: string
     readonly protocols!: Array<string>
     _binaryType = "blob"
@@ -148,10 +148,8 @@ export const install = (handoff?: string) => {
     terminalWait: (() => void) | undefined
     constructor(input: string | URL, protocols?: string | Array<string>) {
       super()
-      if (handoff !== undefined && input === handoff) {
-        handoff = undefined
-        return holder as any
-      }
+      if (secret !== undefined && input === secret) return holder as any
+      this.id = `${++next}`
       setState(this, { route: undefined, native: undefined, queues: { page: pool(), server: pool() } })
       const url = new global.URL(String(input), global.location.href)
       if (url.protocol === "http:") url.protocol = "ws:"
@@ -443,6 +441,10 @@ export const install = (handoff?: string) => {
       }
       add(...args)
     },
+    /** Removes the routes the host no longer has, which an earlier revision's preload script added. */
+    retain: (tokens: Array<string>) => {
+      for (const route of [...routes]) if (!tokens.includes(route.token)) void dispatch(route.token, { type: "remove" })
+    },
     dispatch
   }
   Object.defineProperty(Mock, "name", { value: "WebSocket", configurable: true })
@@ -477,21 +479,23 @@ export const source = (
     JSON.stringify(transport)
   },${rank});`
 
-/**
- * What a preload script that runs first declares its holder with: a shim that gives its holder to the one later
- * script holding the same secret.
- */
-export const offer = (secret: string) => `let ${holder} = (${install.toString()})(${JSON.stringify(secret)});`
+/** Whether an init script's source is a route's, as `source` writes it. */
+export const isRoute = (script: string) => script.startsWith(`${holder} ??=`)
 
 /**
- * What a preload script that runs second declares its holder with: the earlier script's, asked of the constructor it
- * installed, or none, so the script's routes install a shim of their own. A secret that isn't a URL makes the
- * browser's own constructor throw without connecting.
+ * What a routing preload script declares its holder with: the one a shim already in the document answers to the
+ * secret with, or a new shim that answers to it. A secret that isn't a URL makes the browser's own constructor
+ * throw without connecting.
  */
-export const accept = (secret: string) =>
+export const join = (secret: string) =>
   `let ${holder} = (() => { try { const found = new globalThis.WebSocket(${
     JSON.stringify(secret)
-  }); return typeof found?.dispatch === "function" ? found : undefined } catch { return undefined } })();`
+  }); if (typeof found?.dispatch === "function") return found } catch {} return (${install.toString()})(${
+    JSON.stringify(secret)
+  }) })();`
+
+/** What a routing preload script ends with: only the routes the host has when it was registered stay. */
+export const retain = (tokens: ReadonlyArray<string>) => `${holder}.retain(${JSON.stringify(tokens)});`
 
 export const command = (token: string, value: unknown) =>
   `(holder) => holder.dispatch(${JSON.stringify(token)},${JSON.stringify(value)})`

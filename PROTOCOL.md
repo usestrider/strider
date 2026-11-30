@@ -426,10 +426,12 @@ Adapter responsibilities:
   - Init scripts form one bundle per world, environment phase first, broader scopes first, each script in its own `try`. A target's bundles change one application at a time, which reads the registry and holds the target until the browser has them, so declarations that overlap on a page apply in turn: on CDP, each bundle's earlier script is removed once and the identifier of its replacement recorded before the next application reads it; on WebKit, an older bootstrap script never lands after a newer one; BiDi's preload scripts are replaced one change at a time per connection.
   - Intercepts are the union of patterns per phase; `Fetch` is never disabled while a request is paused.
 - **Script WebSocket routing** adds private transport metadata to an environment init script only in the
-  requesting context or page. BiDi adds a preload per scope, a page's first; where a page and its context both
-  route, the page's shim returns its holder, once, to a construction of its `WebSocket` with a random secret only
-  the two preloads' sources hold, and the context's preload so adds its routes to that holder, so a document keeps
-  one holder and nothing is put on the page global. CDP installs Runtime bindings and realm-event subscriptions
+  requesting context or page. BiDi adds a preload per scope. Each asks the shim already in the document for its
+  holder by constructing its `WebSocket` with a random secret made once per session, which only the session's
+  routing preloads hold, and installs a shim only if none answers; so a document keeps one holder, whatever order
+  the preloads run in, and nothing is put on the page global. A reconciliation adds the new preloads before it
+  removes the old, so a document created in between runs both; each preload then removes the routes its
+  registration no longer had, and the newer ones, which run last, leave only the routes the host has. CDP installs Runtime bindings and realm-event subscriptions
   only on covered targets. Contexts share ordinary gate methods by prototype; a context or page registration
   replaces that context's gate methods while it lives, and each target's gate prepares only the bridges covering it.
   Native targets reuse a cached dispatch context with a shared ordinary table; an opted-in target's table skips
