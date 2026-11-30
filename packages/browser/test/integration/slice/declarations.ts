@@ -1945,6 +1945,38 @@ export const declarations = (
           }))
         }), timeout)
 
+      it.effect("emulates a time zone written as a UTC offset or as an IANA alias", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* Browser.newPage()
+            // Each zone, and the offset a date shows under it: ICU's GMT offset, ECMAScript's offset, and a link
+            // name that Intl.supportedValuesOf leaves out
+            const zones = [["GMT+10:00", "GMT+1000"], ["-12:34", "GMT-1234"], ["Asia/Calcutta", "GMT+0530"]] as const
+            const supported = yield* supports("emulation.timezone")
+            const outcome = Effect.fnUntraced(function*(timezone: string) {
+              const exit = yield* Effect.exit(Effect.scoped(Effect.gen(function*() {
+                yield* page.emulate({ timezone })
+                return yield* run(page, origin, "return String(new Date(1479579154987))")
+              })))
+              if (Exit.isSuccess(exit)) {
+                return String(exit.value).match(/GMT[+-]\d{4}/)?.[0] ?? String(exit.value)
+              }
+              const error = Cause.findErrorOption(exit.cause)
+              return Option.isSome(error) && Declaration.isDeclarationError(error.value)
+                ? error.value.reason._tag
+                : String(exit.cause)
+            })
+            const results: Record<string, string> = {}
+            const expected: Record<string, string> = {}
+            for (const [timezone, offset] of zones) {
+              results[timezone] = yield* outcome(timezone)
+              expected[timezone] = supported ? offset : "Unsupported"
+            }
+            assert.deepStrictEqual(results, expected)
+          }))
+        }), timeout)
+
       it.effect("emulates each field, or fails naming what the backend can't", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
