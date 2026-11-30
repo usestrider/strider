@@ -958,7 +958,7 @@ export const make = Effect.fnUntraced(function*(model: Model.Model) {
         : undefined
       // The options that are declarations, held for the context's life, before its first page
       if (options?.emulation !== undefined || options?.focus === "emulated" || options?.bypassCSP === true) {
-        const fields = Emulation.fields(options.emulation ?? {})
+        const fields = Emulation.fields(options.emulation ?? {}, !(mode !== undefined && "context" in mode))
         if (!Array.isArray(fields)) {
           return yield* Effect.fail(contextError(operation, fields as Reason.InvalidInput, id))
         }

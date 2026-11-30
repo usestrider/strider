@@ -270,7 +270,7 @@ type Readiness = { _tag: "Ready" } | { _tag: "NotReady"; predicate: Predicate; r
 type CloseReason =
   | BrowserClosed | BrowserCrashed | ConnectionLost | ModelUnavailable
   | UserContextRemoved | AccessReleased
-  | PageClosed /* by: command | script | userContextRemoved */ | PageCrashed
+  | PageClosed /* by: command | script | userContextRemoved; reason?: the text page.close was given */ | PageCrashed
   | ObligationEnded | DownloadEnded | HopEnded            // a dialog, file chooser or paused request; a download; a request hop
   | Vanished                                              // gone for a reason nothing reported
   | FrameDetached | DocumentReplaced | DocumentEvicted | DocumentDestroyed | DocumentUnloaded
@@ -563,7 +563,7 @@ later context cleanup; interceptor and request state do not.
   - **Streamed for a subscription**: `body: "stream"` declares a streamed collection and delivers the response when it arrives, its body a stream that reads, while the subscription's scope is open, the chunks the adapter reports (`responseBodyChunks`, where it has it) or else the whole body once its hop has ended. A streamed collection keeps bodies where chunks can be read from rather than where they outlast a navigation.
   - A `body` in a `next` or `stream` filter acquires collection before that call returns; BiDi needs a collector before the request starts.
   - Ordinary results are owned bytes. Large or streaming bodies use explicit caller-scoped leases.
-- **Service workers.** Interception may see a request twice or never. Bypassing service workers is a capability.
+- **Service workers.** Interception may see a request twice or never. Blocking them is the emulation field `serviceWorkers: "block"`: an environment init script makes `navigator.serviceWorker.register` reject with a `SecurityError` in every document loaded in scope, its frames of other origins included, so a fresh context never has a worker to answer it (`emulation.serviceWorkers`). Sending requests past a worker already registered is `emulation.serviceWorkers.existing`: Chromium sets `Network.setBypassServiceWorker` on each page target in scope, through the same placement as the context's other overrides. Firefox has no such means, so it accepts the block only in a new context's options and refuses it anywhere else. Stock WebKit refuses it everywhere: a popup there gets none of its context's init scripts, so the popup could register, and so could an opener that borrows the popup's `register`.
 - **Long-lived connections.** WebSocket and EventSource connections are modelled. Observing frames and mocking them are separate capabilities.
 
 ## 7. Declarations

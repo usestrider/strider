@@ -156,10 +156,10 @@ export interface PageEntry {
   closing: L1Target.CloseReason | undefined
   /**
    * A close that runs `beforeunload` was sent and its prompt, if any, hasn't refused it: the page's end is the
-   * command's, unless its context was removed, whose end stays its own. Kept apart from `closing`, since the page
-   * stays usable until the prompt is answered.
+   * command's, with its reason, unless its context was removed, whose end stays its own. Kept apart from `closing`,
+   * since the page stays usable until the prompt is answered.
    */
-  closeRequested: boolean
+  closeRequested: L1Target.PageClosed | undefined
   ended: boolean
 }
 
@@ -206,9 +206,7 @@ export interface RealmEntry extends Kit.RealmNode {
 export const closingReason = (state: State, page: PageEntry): L1Target.CloseReason | undefined =>
   page.closing ?? (page.context.removing
     ? new L1Target.PageClosed({ by: "userContextRemoved" })
-    : page.closeRequested
-    ? new L1Target.PageClosed({ by: "command" })
-    : state.browserEnd)
+    : page.closeRequested ?? state.browserEnd)
 
 /** Why a realm's page is closing, once a close command or its context's removal closes it. */
 export const closingOf = (state: State, realm: RealmEntry) => (): L1Target.CloseReason | undefined => {

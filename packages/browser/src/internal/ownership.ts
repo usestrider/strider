@@ -44,7 +44,7 @@ export interface Ownership {
    */
   readonly closeApart: (
     page: Target.NavigableId,
-    options: { readonly runBeforeUnload: boolean }
+    options: Adapter.ClosePage
   ) => Effect.Effect<Fiber.Fiber<void, Adapter.AdapterError>>
   /**
    * Closes a page its owner's scope released, unless it already closed, and waits for the page's end under the
