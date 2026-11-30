@@ -2225,6 +2225,14 @@ describe("Launch profile location and environment", () => {
       return JSON.parse(Option.getOrThrow(line)[1]!) as Record<string, string>
     })
 
+    it.effect("preserves an empty environment with either core dump setting", () =>
+      Effect.gen(function*() {
+        for (const coreDumps of [true, false]) {
+          const environment = yield* environmentOf({ environment: {}, coreDumps })
+          assert.deepStrictEqual(environment, {}, `coreDumps: ${coreDumps}`)
+        }
+      }))
+
     it.effect("starts the process with the environment given in place of its own, under what the launch sets", () =>
       Effect.gen(function*() {
         const replaced = yield* environmentOf({
