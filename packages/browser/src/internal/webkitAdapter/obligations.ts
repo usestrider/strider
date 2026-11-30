@@ -66,8 +66,12 @@ export const promptClosed = (state: State, page: PageEntry, evidence: string) =>
   state.buffer.emit({
     _tag: "PromptClosed",
     prompt: obligation.prompt,
-    accepted: obligation.answer?.accepted ?? false,
-    userText: obligation.answer?.userText ?? Option.none()
+    // A dialog Strider didn't answer, as one the user closed: WebKit doesn't say how it closed
+    outcome: obligation.answer === undefined
+      ? { _tag: "Unknown" }
+      : obligation.answer.accepted
+      ? { _tag: "Accepted", text: obligation.answer.userText }
+      : { _tag: "Dismissed" }
   })
   state.buffer.emit({ _tag: "ObligationEnded", obligation: id, reason: "resolved", evidence })
 }

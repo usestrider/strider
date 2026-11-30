@@ -138,7 +138,7 @@ describe("Page.close", () => {
           decided === obligation
             ? Effect.andThen(
               sink({ _tag: "ObligationEnded", obligation, reason: "resolved", evidence: "test: resolve" }),
-              sink({ _tag: "PromptClosed", prompt, accepted: false, userText: Option.none() })
+              sink({ _tag: "PromptClosed", prompt, outcome: { _tag: "Dismissed" } })
             )
             : fake.resolve(decided, decision)
       }))))
