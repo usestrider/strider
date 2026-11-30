@@ -15,6 +15,9 @@
   "notes": "Expect.toHaveURL's waitUntil: commit (the default, where Playwright's is load), domContentLoaded or load; networkidle is missing.",
   "capabilities": [],
   "requirements": [],
+  "gaps": [
+    "option-page-waitforurl-waituntil-value-networkidle"
+  ],
   "valueCoverage": [
     {
       "value": "commit",
@@ -30,7 +33,8 @@
     },
     {
       "value": "networkidle",
-      "status": "missing"
+      "status": "missing",
+      "gap": "option-page-waitforurl-waituntil-value-networkidle"
     }
   ]
 }
