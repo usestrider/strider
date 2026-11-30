@@ -60,7 +60,8 @@ export interface Descriptor extends Emulation.Emulation {
  * ```ts import.meta.vitest
  * import { Browser, Device } from "@usestrider/browser"
  *
- * const onDevice = (name: Device.Name) => Browser.newPage({ emulation: Device.descriptors[name] })
+ * const onDevice = (name: Device.Name) =>
+ *   Browser.newPage({ emulation: Device.descriptors[name] })
  *
  * const tablet = onDevice("iPad Mini landscape")
  * ```

@@ -10,6 +10,7 @@ import {
   Condition,
   Deadline,
   Declaration,
+  Device,
   Expect,
   Page,
   PageClock,
@@ -1941,6 +1942,35 @@ export const declarations = (
             assert.deepStrictEqual(
               yield* run(page, origin, "return [navigator.language, Intl.DateTimeFormat().resolvedOptions().timeZone]"),
               ["de-DE", "Asia/Tokyo"]
+            )
+          }))
+        }), timeout)
+
+      it.effect("gives a page a device's width, scale, user agent, and touch, or fails naming what it can't", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const device = Device.descriptors["Pixel 7"]
+            const created = Browser.newPage({ emulation: device })
+            // A device's fields are declared in this order, and the first the backend can't apply is named
+            for (const capability of ["emulation.viewport.mobile", "emulation.userAgent", "emulation.touch"]) {
+              if (yield* supports(capability)) {
+                continue
+              }
+              const error = yield* Effect.flip(created)
+              assert(Page.isPageError(error) && error.reason._tag === "Unsupported", String(error))
+              assert.strictEqual((error.reason as { capability: string }).capability, capability)
+              return
+            }
+            const page = yield* created
+            assert.deepStrictEqual(
+              yield* run(
+                page,
+                origin,
+                "return [innerWidth, devicePixelRatio, navigator.userAgent, navigator.maxTouchPoints]",
+                "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+              ),
+              [device.viewport.width, device.viewport.deviceScaleFactor, device.userAgent, 5]
             )
           }))
         }), timeout)
