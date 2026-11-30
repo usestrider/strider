@@ -702,6 +702,34 @@ export const refuseUnsupportedOpfs = (
     )
   })
 
+/**
+ * Fails with `Unsupported` where the state has a cookie with an empty name and the backend can't set one
+ * (`cookies.nameless`). Checked before anything is created or changed, so nothing is applied partly.
+ */
+export const refuseNamelessCookies = (
+  runtime: Runtime.Runtime,
+  state: StorageState.StorageState,
+  id: Diagnostics.OperationId,
+  operation: string
+) =>
+  Effect.flatMap(SubscriptionRef.get(runtime.model.adapter.capabilities), (capabilities) => {
+    const nameless = state.cookies.filter((cookie) => cookie.name === "")
+    if (nameless.length === 0) return Effect.void
+    const entry = capabilities.entries.find((each) => each.name === "cookies.nameless")
+    if (entry === undefined || entry.status !== "unsupported") return Effect.void
+    return Effect.fail(contextError(
+      new Reason.Unsupported({
+        capability: "cookies.nameless",
+        backend: runtime.backend,
+        hint: `${entry.limitations.join("; ") || `${runtime.backend} can't set a cookie with an empty name`}: ${
+          [...new Set(nameless.map((cookie) => `${cookie.domain}${cookie.path}`))].join(", ")
+        } has one`
+      }),
+      id,
+      operation
+    ))
+  })
+
 /** The data `writeOrigin` takes, from a saved origin. */
 const toRead = (origin: typeof StorageState.OriginState.Type): Read => ({
   local: origin.localStorage.map(([key, value]) => [key, Redacted.value(value)] as const),
@@ -1050,6 +1078,7 @@ export const replaceState = (
             ))
           }
           yield* refuseUnsupportedOpfs(runtime, state, id, operation)
+          yield* refuseNamelessCookies(runtime, state, id, operation)
           const partitions = yield* unsupportedPartitions(runtime, state)
           if (partitions.length > 0) {
             return yield* Effect.fail(

@@ -193,6 +193,36 @@ Pages in such a context connect to sites over HTTP/1.1, since the proxy doesn't 
 context's service workers don't accept the proxy's certificate, so their own HTTPS requests may fail; the same
 holds for a service worker's requests to an untrusted site under `acceptInsecureCerts`.
 
+## Emulating a device
+
+`Device.descriptors` holds named phones, tablets, and laptops, each with its viewport size, device scale, mobile
+flag, user agent, and touch. A descriptor is an `emulation` value, so a page takes it as it is, or spread with
+other settings:
+
+```ts
+import { Browser, Device } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const pixelInGerman = Effect.fn("pixelInGerman")(function*() {
+  const page = yield* Browser.newPage({
+    emulation: { ...Device.descriptors["Pixel 7"], locale: "de-DE" }
+  })
+  yield* page.goto("https://example.com")
+  yield* page.emulate(Device.descriptors["Pixel 7 landscape"])
+}, Effect.scoped)
+```
+
+The names are the ones Chrome DevTools' device toolbar shows, such as `"iPhone SE"`, `"Pixel 7"`, and
+`"Galaxy Z Fold 5"`, each with a `" landscape"` entry for the device turned on its side. The three laptops and
+`"Nest Hub Max"`, which DevTools lists in one orientation, have one entry under their plain name. Playwright's
+names, such as `"iPhone 6"`, aren't in the table, and a name that isn't fails to compile. Android user agents carry
+the Chrome version Strider is tested with, in the reduced form `Chrome/155.0.0.0`.
+
+Phones and tablets are mobile and have touch, which only Chromium emulates: Firefox and WebKit refuse them with
+`Unsupported`. WebKit also refuses a device scale other than 1, so `"Laptop with HiDPI screen"` applies on Chromium
+and Firefox, and `"Laptop with touch"` on Chromium only. `"Laptop with MDPI screen"` is the one entry every browser
+applies.
+
 ## A base URL
 
 `baseURL` is a URL the context resolves what its pages are given relative against, so a suite can name paths and
@@ -461,6 +491,9 @@ const lastVisit = Effect.fn("lastVisit")(function*(page: Page.Page) {
   the context's open pages were sent.
 - Cookie values are `Redacted`.
 - A set cookie stays when the scope closes.
+- A cookie's name may be empty (`name: ""`), and the browser sends it as its value alone. Firefox can't set one, so
+  [`set`](/docs/api/browser/CookieJar#CookieJar) fails there with `Unsupported`, and so do `newContext` and
+  `setStorageState` for a saved state that holds one, before they change anything.
 
 ## Replacing storage in a live context
 

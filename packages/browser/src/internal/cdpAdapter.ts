@@ -250,6 +250,7 @@ export const capabilities = (
       entry("pdf.tagged", "supported"),
       entry("pdf.outline", "supported"),
       entry("cookies.partitioned", "supported"),
+      entry("cookies.nameless", "supported"),
       entry("snapshot.clickListeners", "unsupported", [
         "Strider doesn't read them yet: it would take a command per element"
       ]),

@@ -78,7 +78,7 @@ export const Dialog = Schema.Union([
   Schema.TaggedStruct("Alert", { id: PromptId, message: Schema.String }),
   Schema.TaggedStruct("Confirm", { id: PromptId, message: Schema.String }),
   Schema.TaggedStruct("Prompt", { id: PromptId, message: Schema.String, defaultValue: Schema.String }),
-  Schema.TaggedStruct("BeforeUnload", { id: PromptId }),
+  Schema.TaggedStruct("BeforeUnload", { id: PromptId, message: Schema.String }),
   Schema.TaggedStruct("Unknown", { id: PromptId, message: Schema.String })
 ])
 
@@ -89,7 +89,9 @@ export const Dialog = Schema.Union([
  *
  * It is data, so a history of dialogs can be encoded with `Subscription.History`. `id` is the `PromptId` that
  * `Page.Status` shows while the dialog is open. `Unknown` is a dialog whose kind the browser doesn't report, as
- * WebKit doesn't. Seeing a dialog doesn't decide it; a handler does, and receives it as a `Pending` dialog.
+ * WebKit doesn't. A `BeforeUnload`'s `message` is the text the browser shows, which isn't the page's: Chromium
+ * reports none, so it is empty, and Firefox reports its own fixed text. Seeing a dialog doesn't decide it; a
+ * handler does, and receives it as a `Pending` dialog.
  *
  * @stability unstable
  * @category models
@@ -103,7 +105,8 @@ export type Dialog = typeof Dialog.Type
  * **Details**
  *
  * - `Prompt`: `accept` answers with `defaultValue`, and `respond(text)` with other text.
- * - `BeforeUnload`: asks whether to `leave` the page or `stay` on it.
+ * - `BeforeUnload`: asks whether to `leave` the page or `stay` on it. Its `message` is the browser's text, not
+ *   the page's: empty on Chromium.
  * - `Unknown`: a dialog whose kind the browser doesn't report, as WebKit doesn't. `accept` answers as its OK
  *   button would, a prompt with its default value; `dismiss` as its Cancel button. `respond(text)` answers a
  *   prompt with `text`; any other dialog refuses it, and the context's `dialogs` policy decides, as when a handler
@@ -259,9 +262,7 @@ export const stream = <PE = never, PR = never>(
  *
  * const dialogMessages = Effect.fn("dialogMessages")(function*(page: Page.ObservedPage) {
  *   const dialogs = yield* Dialog.history(page)
- *   return dialogs.entries.flatMap((dialog) =>
- *     dialog._tag === "BeforeUnload" ? [] : [dialog.message]
- *   )
+ *   return dialogs.entries.map((dialog) => dialog.message)
  * })
  * ```
  *

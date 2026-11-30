@@ -1339,8 +1339,9 @@ export interface VideoOptions {
 }
 
 /**
- * Cookies as a browser deletes them: each set again, in its own partition, with an empty value and an expiry at the
- * epoch's first second, which is in the past on a browser's wall clock.
+ * Cookies as a browser deletes them: each set again, in its own partition, with an expiry at the epoch's first
+ * second, which is in the past on a browser's wall clock. Each keeps its value: a cookie with an empty name and an
+ * empty value is one a browser refuses to set.
  */
 export const expired = (cookies: ReadonlyArray<Cookie>): ReadonlyArray<Cookie> =>
-  cookies.map((cookie) => ({ ...cookie, value: Redacted.make(""), expires: Option.some(1) }))
+  cookies.map((cookie) => ({ ...cookie, expires: Option.some(1) }))

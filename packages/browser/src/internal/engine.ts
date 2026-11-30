@@ -521,8 +521,11 @@ export type Request =
    * cancelled play again, and those that start are no longer stopped.
    */
   | { readonly op: "animationsResume"; readonly token: string }
-  /** The document's doctype and HTML. */
-  | { readonly op: "html" }
+  /**
+   * The document's doctype and HTML. With `includeShadow`, each open shadow root is serialized inside its host as
+   * declarative shadow DOM, a `<template shadowrootmode="open">` before the host's children.
+   */
+  | { readonly op: "html"; readonly includeShadow?: boolean | undefined }
   /** The part of the document the viewport shows, in the document's CSS pixels, scrollbars excluded. */
   | { readonly op: "viewport" }
   /** Draws the page's overlays as they now are, over the document, or removes them all when there are none. */
@@ -827,6 +830,14 @@ export function engine(render: (root: SnapNode) => string) {
     clientWidth: getter(Element.prototype, "clientWidth"),
     clientHeight: getter(Element.prototype, "clientHeight"),
     shadowRoot: getter(Element.prototype, "shadowRoot"),
+    attachShadow: method(Element.prototype, "attachShadow"),
+    getHTML: method(Element.prototype, "getHTML"),
+    appendChild: method(Node.prototype, "appendChild"),
+    removeChild: method(Node.prototype, "removeChild"),
+    templateContent: getter(HTMLTemplateElement.prototype, "content"),
+    implementation: getter(Document.prototype, "implementation"),
+    createHTMLDocument: method(DOMImplementation.prototype, "createHTMLDocument"),
+    importNode: method(Document.prototype, "importNode"),
     assignedSlot: getter(Element.prototype, "assignedSlot"),
     getAttribute: method(Element.prototype, "getAttribute"),
     hasAttribute: method(Element.prototype, "hasAttribute"),
@@ -861,8 +872,11 @@ export function engine(render: (root: SnapNode) => string) {
     createElement: method(Document.prototype, "createElement"),
     evaluate: method(Document.prototype, "evaluate"),
     snapshotLength: getter(XPathResult.prototype, "snapshotLength"),
-    snapshotItem: method(XPathResult.prototype, "snapshotItem")
+    snapshotItem: method(XPathResult.prototype, "snapshotItem"),
+    serializeToString: method(XMLSerializer.prototype, "serializeToString")
   }
+  /** The serializer the doctype is read with, made once as the engine loads. */
+  const xmlSerializer = new XMLSerializer()
   /** `document.evaluate`'s result type, read once, like the methods above, so a replaced `XPathResult` can't change it. */
   const ORDERED_NODE_SNAPSHOT_TYPE = XPathResult.ORDERED_NODE_SNAPSHOT_TYPE
   // The labelable elements, each with its own `labels` getter
@@ -5029,11 +5043,12 @@ export function engine(render: (root: SnapNode) => string) {
     }
   }
 
-  const html = (): Response => {
+  const html = (includeShadow: boolean): Response => {
     const type = dom.doctype(document)
-    const doctype = type === null ? "" : new XMLSerializer().serializeToString(type)
+    const doctype = type === null ? "" : dom.serializeToString(xmlSerializer, type)
     const root = dom.documentElement(document)
     if (root === null) return { _tag: "Read", value: doctype }
+    if (includeShadow) return { _tag: "Read", value: doctype + withShadow(root) }
     const hosts = [overlayHost, maskHost].filter((host): host is Element => host !== null && dom.contains(root, host))
     if (hosts.length === 0) return { _tag: "Read", value: doctype + dom.outerHTML(root) }
     // The library's hosts leave the page's HTML by node, wherever the page moved them: the document element is
@@ -5043,21 +5058,87 @@ export function engine(render: (root: SnapNode) => string) {
       const path: Array<number> = []
       for (let node: Node = host; node !== root;) {
         const parent = dom.parentNode(node)!
-        path.unshift(Array.prototype.indexOf.call(dom.childNodes(parent), node))
+        const siblings = dom.childNodes(parent)
+        let index = 0
+        while (siblings[index] !== node) index++
+        path.unshift(index)
         node = parent
       }
       return path
     })
-    const inert = document.implementation.createHTMLDocument("")
-    const copy = inert.importNode(root, true)
+    const inert = dom.createHTMLDocument(dom.implementation(document), "")
+    const copy = dom.importNode(inert, root, true) as Element
     // Every copy is found before any is removed, so one's removal doesn't move another's path
     const twins = paths.map((path) => {
       let twin: Node = copy
-      for (const index of path) twin = twin.childNodes[index]!
+      for (const index of path) twin = dom.childNodes(twin)[index]!
       return twin
     })
-    for (const twin of twins) twin.parentNode?.removeChild(twin)
-    return { _tag: "Read", value: doctype + (copy as Element).outerHTML }
+    for (const twin of twins) remove(twin)
+    return { _tag: "Read", value: doctype + dom.outerHTML(copy) }
+  }
+
+  /** Removes a node of a copy from its parent, if it has one. */
+  const remove = (node: Node): void => {
+    const parent = dom.parentNode(node)
+    if (parent !== null) dom.removeChild(parent, node)
+  }
+
+  /**
+   * `root`'s HTML with each open shadow root inside its host as declarative shadow DOM. The tree is copied into a
+   * document with no browsing context, as `html` copies it, and a copy keeps only the clonable shadow roots: walking
+   * the page's tree and the copy side by side, a template's contents included, each open root the copy lacks is
+   * attached again to its host's copy, with its mode and flags, and filled with copies of its children. The
+   * library's hosts are left out of the copy wherever they are, a shadow root included, and the page's tree is never
+   * touched.
+   */
+  const withShadow = (root: Element): string => {
+    const inert = dom.createHTMLDocument(dom.implementation(document), "")
+    const copy = dom.importNode(inert, root, true) as Element
+    const roots: Array<ShadowRoot> = []
+    const drawnTwins: Array<Node> = []
+    const walk = (node: Node, twin: Node): void => {
+      if (drawn(node)) {
+        drawnTwins.push(twin)
+        return
+      }
+      if (dom.nodeType(node) === Node.ELEMENT_NODE) {
+        const open = dom.shadowRoot(node as Element)
+        if (open !== null) {
+          // A clonable root was copied with its host; any other is attached to the copy and filled here
+          let twinRoot = dom.shadowRoot(twin as Element)
+          if (twinRoot === null) {
+            twinRoot = dom.attachShadow(twin as Element, {
+              mode: "open",
+              delegatesFocus: open.delegatesFocus,
+              slotAssignment: open.slotAssignment,
+              clonable: open.clonable,
+              serializable: open.serializable
+            })
+            for (const child of dom.childNodes(open)) dom.appendChild(twinRoot, dom.importNode(inert, child, true))
+          }
+          roots.push(twinRoot)
+          walk(open, twinRoot)
+        }
+        // A template's contents are a fragment of their own, not its children
+        if (
+          dom.localName(node as Element) === "template" &&
+          dom.namespaceURI(node as Element) === "http://www.w3.org/1999/xhtml"
+        ) {
+          walk(dom.templateContent(node as HTMLTemplateElement), dom.templateContent(twin as HTMLTemplateElement))
+        }
+      }
+      const children = dom.childNodes(node)
+      const twins = dom.childNodes(twin)
+      for (let index = 0; index < children.length; index++) walk(children[index]!, twins[index]!)
+    }
+    walk(root, copy)
+    // Every copy is found before any is removed, so one's removal doesn't misalign the walk
+    for (const twin of drawnTwins) remove(twin)
+    // `getHTML` serializes an element's children, so the copy is serialized from a parent of its own
+    const parent = dom.createElement(inert, "div")
+    dom.appendChild(parent, copy)
+    return dom.getHTML(parent, { shadowRoots: roots })
   }
 
   /** The queries a person would write for `target`, in order of preference, the first that finds only it. */
@@ -5501,7 +5582,7 @@ export function engine(render: (root: SnapNode) => string) {
         case "animationsResume":
           return JSON.stringify(resumeAnimations(request.token))
         case "html":
-          return JSON.stringify(html())
+          return JSON.stringify(html(request.includeShadow === true))
         case "viewport":
           return JSON.stringify(viewport())
         case "overlay":

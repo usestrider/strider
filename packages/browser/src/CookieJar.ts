@@ -3,7 +3,7 @@
  *
  * The jar is `context.cookies`. A `Cookie` is what a browser stores: Effect's cookie attributes, plus a partition
  * key and a priority. Cookie values are secrets, so they arrive `Redacted`; `toCookie` converts a cookie to
- * `effect/http`'s `Cookie`, unredacting its value.
+ * `effect/http`'s `Cookie`, unredacting its value, where its name is one `effect/http` can represent.
  *
  * @stability unstable
  * @since 0.1.0
@@ -14,6 +14,7 @@ import * as Cookies from "effect/http/Cookies"
 import * as Option from "effect/Option"
 import * as Predicate from "effect/Predicate"
 import * as Redacted from "effect/Redacted"
+import type * as Result from "effect/Result"
 import * as Schema from "effect/Schema"
 import type * as Deadline from "./Deadline.ts"
 import * as Diagnostics from "./Diagnostics.ts"
@@ -124,6 +125,10 @@ export class Cookie extends Schema.Class<Cookie>("@usestrider/browser/CookieJar/
  * @since 0.1.0
  */
 export interface Input {
+  /**
+   * The cookie's name, without whitespace, `;`, `=`, or `,`. It may be empty: a browser sends a cookie with an empty
+   * name as its value alone (`value`, not `=value`), and `remove({ name: "" })` removes it.
+   */
   readonly name: Name | string
   readonly value: string | Redacted.Redacted<string>
   /**
@@ -287,6 +292,12 @@ export interface CookieJar {
   /**
    * Sets a cookie. A change, not a declaration: it isn't undone when a scope closes.
    *
+   * **Gotchas**
+   *
+   * A cookie with an empty name is set, and sent as its value alone, on Chromium and WebKit; Firefox refuses it as
+   * `Unsupported` (`cookies.nameless`). A cookie whose name and value are both empty is `InvalidInput`, since a
+   * browser ignores one.
+   *
    * **Example** (Turning on a beta flag)
    *
    * ```ts import.meta.vitest
@@ -358,19 +369,27 @@ export interface CookieJar {
 }
 
 /**
- * Converts a browser cookie to `effect/http`'s `Cookie`, unredacting its value.
+ * Converts a browser cookie to `effect/http`'s `Cookie`, unredacting its value, or fails with the `CookiesError`
+ * `effect/http` gives for a cookie it can't represent.
+ *
+ * **Gotchas**
+ *
+ * Browsers store cookies whose names `effect/http` refuses, which allows only the HTTP token characters: an empty
+ * name, or one such as `cart[item]` or `a:b`, fails with the reason `InvalidCookieName`.
  *
  * **Example** (Calling an API with the page's session)
  *
  * ```ts import.meta.vitest
  * import { CookieJar, Page } from "@usestrider/browser"
- * import { Effect } from "effect"
+ * import { Array, Effect } from "effect"
  * import { Cookies, HttpClient, HttpClientRequest } from "effect/http"
  *
  * const fetchAccount = Effect.fn("fetchAccount")(function*(page: Page.Page) {
  *   const url = "https://app.example.com/api/account"
+ *   const listed = yield* page.context.cookies.listFor(url)
+ *   // Skips a cookie whose name effect/http can't represent
  *   const cookies = Cookies.fromIterable(
- *     (yield* page.context.cookies.listFor(url)).map(CookieJar.toCookie)
+ *     Array.filterMap(listed, (cookie) => CookieJar.toCookie(cookie))
  *   )
  *   const header = Cookies.toCookieHeader(cookies)
  *   return yield* HttpClient.execute(
@@ -383,8 +402,8 @@ export interface CookieJar {
  * @category converting
  * @since 0.1.0
  */
-export const toCookie = (cookie: Cookie): Cookies.Cookie =>
-  Cookies.makeCookieUnsafe(cookie.name, Redacted.value(cookie.value), {
+export const toCookie = (cookie: Cookie): Result.Result<Cookies.Cookie, Cookies.CookiesError> =>
+  Cookies.makeCookie(cookie.name, Redacted.value(cookie.value), {
     domain: cookie.domain,
     path: cookie.path,
     httpOnly: cookie.httpOnly,
