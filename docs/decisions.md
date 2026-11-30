@@ -37,7 +37,10 @@ principles produces it:
 - Lazy locators: a held element goes stale, a query doesn't.
 - Strictness: ambiguity fails at once instead of picking an element.
 - Actionability checks are named, adjustable per call, and reported in errors.
-- Retrying expectations: a retry has a name and is asked for in code.
+- Retrying expectations: a retry has a name and is asked for in code. When an expectation checks again is set one
+  way, `Expect.withChecks`: on a page's animation frames, on its DOM mutations, or at an interval (100 ms unless
+  set), rather than an interval setting with page strategies beside it, or a second wait that loops a function in
+  the page.
 - Contexts and storage state: isolation per user context is a spec concept, and export is deliberate.
 - Routes: an intercepted request gets exactly one decision.
 - Init scripts: declarations with stated timing.
@@ -1323,6 +1326,19 @@ teardown was rejected because the reproduced normal shutdown lost a recent write
 wait could hang scope closure, and a caller-configurable budget would add public configuration for a bounded
 internal cleanup policy. Attached browsers and failed connections retain their existing release behavior.
 
+## Only an explicit close ends an attached browser
+
+Closing the scope of a layer that connected to a running browser disconnects from it and never closes it, while
+`browser.close` ends the browser for every client, attached or launched: CDP's Browser.close, BiDi's browser.close,
+then a wait for a launched browser's exit, or else the connection's end. On a launched browser it is the layer's own
+graceful close run early, so the release then has nothing left to do. An attached browser is often someone else's,
+such as a developer's Chrome or a shared remote browser, so ending it as a side effect of a scope closing would
+surprise its other clients; closing it is an action the program asks for. Closing attached browsers on release was
+rejected for that reason, and a `close` that only disconnects an attached browser, as Playwright's does for
+`connectOverCDP`, was rejected because disconnecting is already what the scope does. Stock WebKit's inspector and
+Automation protocols have no command that ends the browser, so its capability table lists `browser.close` as
+unsupported rather than `close` doing nothing there.
+
 ## Chromium screencast ownership belongs to the session
 
 CDP's parameterless Page.stopScreencast stops the session's stream, not one acquisition. Pinned Chromium
@@ -1978,3 +1994,14 @@ which comes from Chromium's `Browser.grantPermissions` and lands differently on 
 no one stated over a set of names that differs by browser; and a `prompt` declaration of its own, left out to keep the
 API small: `prompt` is what a permission is when no declaration in force covers it, so returning to it is removing
 declarations, not adding one.
+
+## Codes name places, characters name what's typed
+
+A key name passed to `press` or `hold` may be a key value or character, which names what is typed wherever the
+layout has it, or a UI Events `code`, which names a place on the keyboard (`ControlRight`, `Numpad1`, `KeyW`), and the
+page gets what the context's layout types there. They answer different questions, as the DOM's own `key` and `code`
+do, so they aren't two spellings of one thing; where both name the same key, bare `Shift`, `Control`, `Alt`, and
+`Meta` are the left-hand keys, the same press as `ShiftLeft` and the rest. The numeric keypad types with Num Lock on,
+the usual default, so `Numpad1` types `1`. A backend that can't send a key refuses it as `Unsupported` through its
+capability table. A `{ location }` option on a key value (`press("Control", { location: "right" })`) was rejected:
+it can't name a letter key by place regardless of layout, and code that drives keys by `code` would need translating.

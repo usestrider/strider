@@ -14,6 +14,8 @@
  *
  * Whitespace is ignored, and anything else fails the layer's construction as a defect, naming where.
  */
+import * as Clock from "effect/Clock"
+import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Headers from "effect/http/Headers"
 import * as Option from "effect/Option"
@@ -23,6 +25,7 @@ import type * as Browser from "../Browser.ts"
 import * as NetworkRequest from "../NetworkRequest.ts"
 import * as NetworkResponse from "../NetworkResponse.ts"
 import type * as PageNavigation from "../PageNavigation.ts"
+import * as Transport from "../protocol/Transport.ts"
 import * as Target from "../Target.ts"
 import type * as UserContext from "../UserContext.ts"
 import * as Adapter from "./adapter.ts"
@@ -105,9 +108,23 @@ const entry = (
   limitations: [...limitations]
 })
 
+/**
+ * Whether two cookies are the same cookie: one per name, domain, path, and partition, a partition's absent cross-site
+ * bit read as false, as Chromium sets it.
+ */
+const sameCookie = (a: Adapter.Cookie, b: Adapter.Cookie) => {
+  const partition = (cookie: Adapter.Cookie) =>
+    Option.match(cookie.partitionKey, {
+      onNone: () => undefined,
+      onSome: (key) => `${key.topLevelSite} ${Option.getOrElse(key.crossSiteAncestor, () => false)}`
+    })
+  return a.name === b.name && a.domain === b.domain && a.path === b.path && partition(a) === partition(b)
+}
+
 /** What the fake can do, as `Browser.layerTest` makes its `CapabilitySet` of. */
 export const capabilities: ReadonlyArray<Browser.CapabilityEntry> = [
   entry("userContexts", "supported"),
+  entry("browser.close", "supported", ["ends the fake's connection"]),
   entry("prompts", "supported"),
   entry("prompts.kind", "supported"),
   entry("popups.opener", "supported"),
@@ -339,6 +356,7 @@ export const connect = (
           : Effect.succeed(page)
       })
 
+    const ended = yield* Deferred.make<Transport.ConnectionLost>()
     const adapter: Adapter.AdapterConnection = {
       ownership: "attached",
       info: describe.info,
@@ -347,7 +365,14 @@ export const connect = (
       closing: () => Effect.void,
       reportsDocumentOpen: false,
       defaultContext,
-      closed: Effect.never,
+      closed: Deferred.await(ended),
+      closeBrowser: () =>
+        Effect.asVoid(
+          Deferred.succeed(
+            ended,
+            new Transport.ConnectionLost({ initiator: "local", description: "The browser closed" })
+          )
+        ),
       createUserContext: Effect.fnUntraced(function*() {
         const context = ids.userContext()
         contexts.add(context)
@@ -429,13 +454,21 @@ export const connect = (
         unsupported("capability.virtualAuthenticator", "Native virtual authenticators require Chromium CDP"),
       cookies: (context) => Effect.succeed(cookies.get(context) ?? []),
       setCookies: (context, added) =>
+        // Expiry is read on Effect's clock, which the timeline runs on, so under `TestClock` it moves only as the test
+        // adjusts it; a cookie set to expire in the past is removed
+        Effect.map(Clock.currentTimeMillis, (millis) => {
+          const now = millis / 1000
+          cookies.set(context, [
+            ...(cookies.get(context) ?? []).filter((cookie) => !added.some((each) => sameCookie(each, cookie))),
+            ...added.filter((cookie) => Option.isNone(cookie.expires) || cookie.expires.value > now)
+          ])
+        }),
+      deleteCookies: (context, deleted) =>
         Effect.sync(() => {
-          const kept = (cookies.get(context) ?? []).filter((cookie) =>
-            !added.some((each) =>
-              each.name === cookie.name && each.domain === cookie.domain && each.path === cookie.path
-            )
+          cookies.set(
+            context,
+            (cookies.get(context) ?? []).filter((cookie) => !deleted.some((each) => sameCookie(each, cookie)))
           )
-          cookies.set(context, [...kept, ...added])
         }),
       clearCookies: (context) => Effect.sync(() => void cookies.delete(context)),
       grantPermissions: () => Effect.void,

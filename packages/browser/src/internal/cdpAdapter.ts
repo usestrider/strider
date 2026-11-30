@@ -23,7 +23,7 @@ import * as Target from "../cdp/Target.ts"
 import * as Protocol from "../protocol/Protocol.ts"
 import type * as Transport from "../protocol/Transport.ts"
 import * as VideoWriter from "../VideoWriter.ts"
-import type * as Adapter from "./adapter.ts"
+import * as Adapter from "./adapter.ts"
 import * as Kit from "./adapterKit.ts"
 import * as Capture from "./cdpAdapter/capture.ts"
 import * as Claims from "./cdpAdapter/claims.ts"
@@ -70,6 +70,7 @@ export const capabilities = (
         "context opt-in; native counts only; ambiguous cache and redirect evidence unavailable"
       ]),
       entry("network.sizes.request", "unsupported", ["no proven native sent-byte counts"]),
+      entry("browser.close", "supported"),
       entry("network.sizes.responseHeaders", "unsupported"),
       entry("network.sizes.responseBody", "unsupported"),
       entry("network.sizes.encoded", "unsupported"),
@@ -106,6 +107,8 @@ export const capabilities = (
       entry("pauseOnStart.frames", "supported"),
       entry("pauseOnStart.workers", "supported"),
       entry("input.keyboardLayout", "supported"),
+      entry("input.mediaKeys", "supported"),
+      entry("input.modifierSides", "supported"),
       entry("initScripts.workers", "supported", ["dedicated workers started after the script was declared"]),
       entry(
         "pauseOnStart.popups",
@@ -395,6 +398,12 @@ export const connect: (
       capabilities: capabilitySet,
       pauseScope: options.ownership === "launched" ? "browser" : "related",
       closing: Kit.closing(state),
+      closeBrowser: () =>
+        Kit.closeBrowser(
+          state,
+          BrowserCdp.close().pipe(Protocol.on(client.root)),
+          options.ownership === "launched" && options.exited !== undefined ? options.exited : client.closed
+        ),
       // `Page.documentOpened`
       reportsDocumentOpen: true,
       defaultContext: state.defaultContext,
@@ -435,6 +444,7 @@ export const connect: (
       updateAuthenticator: (ref, update) => WebAuthn.update(state, ref, update),
       cookies: (context) => Storage.cookies(state, context),
       setCookies: (context, list) => Storage.setCookies(state, context, list),
+      deleteCookies: (context, list) => Storage.setCookies(state, context, Adapter.expired(list)),
       clearCookies: (context) => Storage.clearCookies(state, context),
       grantPermissions: (context, origin, permissions, setting) =>
         Storage.grantPermissions(state, context, origin, permissions, setting),

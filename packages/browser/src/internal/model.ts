@@ -12,15 +12,17 @@
  * by the handler the fold chose when they opened, and a page's release (`ownership.ts`) waits for its close.
  */
 import type * as DateTime from "effect/DateTime"
-import type * as Deferred from "effect/Deferred"
+import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import type * as Fiber from "effect/Fiber"
 import type * as Headers from "effect/http/Headers"
+import type * as HttpClientRequest from "effect/http/HttpClientRequest"
 import * as Option from "effect/Option"
 import * as Scope from "effect/Scope"
 import type * as Semaphore from "effect/Semaphore"
 import type * as BrowserWorker from "../BrowserWorker.ts"
 import type * as ConsoleMessage from "../ConsoleMessage.ts"
+import * as Deadline from "../Deadline.ts"
 import type * as Declaration from "../Declaration.ts"
 import type * as Download from "../Download.ts"
 import type * as Keyboard from "../Keyboard.ts"
@@ -36,6 +38,7 @@ import type * as UncaughtException from "../UncaughtException.ts"
 import type * as Url from "../Url.ts"
 import type * as UserContext from "../UserContext.ts"
 import type * as Adapter from "./adapter.ts"
+import * as Kit from "./adapterKit.ts"
 import * as BoundedAdapter from "./boundedAdapter.ts"
 import * as ConsoleArguments from "./consoleArguments.ts"
 import type * as Events from "./events.ts"
@@ -124,11 +127,27 @@ export interface Handler<A> {
 /** A request paused for a decision. */
 export type PausedRequestEvent = Extract<Adapter.ObligationSubject, { readonly _tag: "PausedRequest" }>
 
+/**
+ * A paused request as the routes before changed it, with `Route.fallthroughWith`: what the routes below see, and
+ * what continuing it sends.
+ */
+export interface ChangedRequest {
+  /** The request, changed. */
+  readonly request: HttpClientRequest.HttpClientRequest
+  /** The request as the routes below see it. */
+  readonly seen: NetworkRequest.NetworkRequest
+  /** Its body, when a change set one: empty when a change cleared it. */
+  readonly body: Option.Option<Uint8Array>
+  /** Continuing it: only what changed from the request the browser paused. */
+  readonly decision: Adapter.Decision
+}
+
 /** What a route said about a paused request. */
 export type RouteAnswer =
   & (
     | { readonly _tag: "Decided"; readonly decision: Adapter.Decision }
-    | { readonly _tag: "Fallthrough" }
+    /** It passed the request on, changed if it says how. */
+    | { readonly _tag: "Fallthrough"; readonly changed?: ChangedRequest | undefined }
     /** It failed, was interrupted, ran out of time or returned what isn't a decision; it logged why. */
     | { readonly _tag: "Failed" }
   )
@@ -145,8 +164,12 @@ export type RouteAnswer =
 export interface RouteEntry {
   readonly phase: "request" | "response" | "auth"
   readonly matches: (url: string) => boolean
-  /** Asks the route, in its own scope, with its own budget. */
-  readonly ask: (obligation: Adapter.ObligationId, paused: PausedRequestEvent) => Effect.Effect<RouteAnswer>
+  /** Asks the route, in its own scope, with its own budget, about the request as the routes before it changed it. */
+  readonly ask: (
+    obligation: Adapter.ObligationId,
+    paused: PausedRequestEvent,
+    changed: ChangedRequest | undefined
+  ) => Effect.Effect<RouteAnswer>
 }
 
 /** A navigation of a page, when it ended. */
@@ -458,6 +481,15 @@ export interface Model {
   readonly scope: Scope.Scope
   /** The adapter, its calls bounded by the operation they run in (`boundedAdapter.ts`). */
   readonly adapter: BoundedAdapter.Bounded
+  /**
+   * Why the connection ended, once it has: `BrowserClosed` when the browser was closed, by `closeBrowser` or by its
+   * layer's scope, and `ConnectionLost` when the connection ended otherwise, as when the browser's process exits.
+   */
+  readonly ended: Effect.Effect<Target.CloseReason>
+  /** Whether the connection hasn't ended. */
+  readonly isConnected: Effect.Effect<boolean>
+  /** Ends the browser for every client (`AdapterConnection.closeBrowser`), and waits for the connection's end. */
+  readonly closeBrowser: Effect.Effect<void, Adapter.AdapterError | Deadline.Timeout>
   /** The console arguments kept for subscriptions to calls, and their claims. */
   readonly consoleArguments: ConsoleArguments.Table
 
@@ -559,7 +591,14 @@ export const make = Effect.fnUntraced(function*() {
   const fold = yield* Fold.make({ release: ownership.release, consoleArguments })
   // Runs after the browser's own finalizers, which close it, and after the watcher of its connection is gone: what
   // is still open, such as a context or page held past the browser's scope, ends with the browser
-  yield* Effect.addFinalizer(() => fold.loseConnection(new Target.BrowserClosed({})))
+  const ended = yield* Deferred.make<Target.CloseReason>()
+  /** Whether the browser is closing, so the connection's end says it was closed rather than lost. */
+  const ending: Kit.Ending = {}
+  yield* Effect.addFinalizer(() =>
+    Deferred.succeed(ended, new Target.BrowserClosed({})).pipe(
+      Effect.andThen(fold.loseConnection(new Target.BrowserClosed({})))
+    )
+  )
   yield* Obligations.run({ fold, connected: ownership.connected }).pipe(Effect.forkIn(modelScope))
 
   let attached: Adapter.AdapterConnection | undefined
@@ -578,7 +617,11 @@ export const make = Effect.fnUntraced(function*() {
       })
       yield* ownership.attach(connected, bounded.claims)
       yield* connected.closed.pipe(
-        Effect.andThen(fold.loseConnection(new Target.ConnectionLost({}))),
+        // A browser closing ends what is still open with it, as `BrowserClosed`; otherwise the connection was lost
+        Effect.andThen(Effect.suspend(() => {
+          const reason = Kit.closed(ending)
+          return Deferred.succeed(ended, reason).pipe(Effect.andThen(fold.loseConnection(reason)))
+        })),
         Effect.forkScoped
       )
       const release = (page: Target.NavigableId, by?: Scope.Scope) =>
@@ -589,6 +632,19 @@ export const make = Effect.fnUntraced(function*() {
       const model: Model = {
         scope: modelScope,
         adapter: bounded,
+        ended: Deferred.await(ended),
+        isConnected: Effect.map(Deferred.isDone(ended), (done) => !done),
+        closeBrowser: Effect.suspend(() => {
+          // A connection that has ended has no browser left to close, whatever the backend can do
+          if (Deferred.isDoneUnsafe(ended)) return Effect.void
+          Kit.requestClose(ending)
+          return bounded.closeBrowser().pipe(
+            Effect.tapError((error) =>
+              Deadline.isTimeout(error) ? Effect.void : Effect.sync(() => Kit.refuseClose(ending))
+            ),
+            Effect.andThen(Deferred.await(ended))
+          )
+        }),
         consoleArguments,
         pages: fold.pages,
         contexts: fold.contexts,
@@ -627,8 +683,10 @@ export const make = Effect.fnUntraced(function*() {
     })
 
   /** Marks the browser closing, for `BrowserClosed`: what ends from then on, as it shuts down, ends with it. */
-  const closing = Effect.suspend(() =>
-    attached === undefined ? Effect.void : attached.closing(new Target.BrowserClosed({}))
+  const closing = Kit.closing(ending)(new Target.BrowserClosed({})).pipe(
+    Effect.andThen(
+      Effect.suspend(() => attached === undefined ? Effect.void : attached.closing(new Target.BrowserClosed({})))
+    )
   )
   return { sink: fold.sink, attach, closing }
 })
