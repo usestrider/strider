@@ -3755,6 +3755,58 @@ export const contents = (
           }))
         }), timeout)
 
+      it.effect("snapshots place an element aria-owns names under its first owner", () =>
+        Effect.gen(function*() {
+          const page = yield* SharedContext.newPage
+          yield* page.setContent(
+            "<main><a href=\"about:blank\" aria-owns=\"input p\"><div role=\"region\">Link 1</div></a>" +
+              "<a href=\"about:blank\" aria-owns=\"input p\"><div role=\"region\">Link 2</div></a>" +
+              "<input id=\"input\" value=\"Value\"><p id=\"p\">Paragraph</p>" +
+              // An element can't own an ancestor
+              "<a href=\"about:blank\" id=\"parent\"><div role=\"region\" aria-owns=\"parent\">Hello</div></a>" +
+              // An owned element an ancestor hides stays hidden
+              "<div role=\"group\" aria-label=\"Notes\" aria-owns=\"secret shown\"></div>" +
+              "<div aria-hidden=\"true\"><p id=\"secret\">Secret</p></div><p id=\"shown\">Shown</p></main>"
+          )
+          const snapshot = yield* page.getByRole("main").snapshot({ sources: "aria" })
+          assert.strictEqual(
+            snapshot.text.replace(/ \[ref=e\d+\]/g, ""),
+            [
+              "- main:",
+              "  - link \"Link 1 Value Paragraph\":",
+              "    - region:",
+              "      - text: \"Link 1\"",
+              "    - textbox",
+              "    - paragraph:",
+              "      - text: \"Paragraph\"",
+              "  - link \"Link 2 Value Paragraph\":",
+              "    - region:",
+              "      - text: \"Link 2\"",
+              "  - link \"Hello\":",
+              "    - region:",
+              "      - text: \"Hello\"",
+              "  - group \"Notes\":",
+              "    - paragraph:",
+              "      - text: \"Shown\""
+            ].join("\n")
+          )
+          // Matching reads the same tree
+          yield* page.pipe(
+            Expect.toMatchAria(AriaPattern.anywhere(AriaPattern.including(
+              AriaPattern.node(
+                "link",
+                "Link 1 Value Paragraph",
+                AriaPattern.exactly(
+                  AriaPattern.node("region", "", AriaPattern.unchecked),
+                  AriaPattern.node("textbox", "", AriaPattern.unchecked),
+                  AriaPattern.node("paragraph", "", AriaPattern.unchecked)
+                )
+              )
+            ))),
+            Deadline.within("1 second")
+          )
+        }), timeout)
+
       it.effect("says what is near when nothing matches, and suggests close names", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
