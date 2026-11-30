@@ -353,8 +353,8 @@ const streamedDelivery = (
               Deferred.await(released),
               Effect.fail(unavailable(
                 event.response.url,
-                "evicted",
-                "The subscription's scope has closed, and its bodies are kept only while it is open"
+                "released",
+                "The subscription's scope has closed or its access was released, and its bodies are kept only while both last"
               ))
             ))
           )

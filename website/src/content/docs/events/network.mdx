@@ -129,7 +129,7 @@ const feedText = Effect.fn("feedText")(function*(page: Page.Page) {
 ```
 
 - The body is readable while the subscription's scope is open; a read after it closes, or after borrowed access is
-  released, fails with `BodyUnavailable`, `why: "evicted"`, and so does a read under way.
+  released, fails with `BodyUnavailable`, `why: "released"`, and so does a read under way.
 - No deadline bounds it, so a body that never ends, such as server-sent events, can be read as it comes. Ending the
   stream early stops reading it.
 - It fails with the same `BodyUnavailable` reasons as a decoded body.
