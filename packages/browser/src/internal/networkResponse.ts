@@ -224,6 +224,31 @@ const bodyError = (runtime: Runtime.Runtime, url: Url.Url, error: Adapter.Adapte
       `The browser no longer has it, as when the page has navigated away from it: ${error.message}`
     )
 
+/** A hop's body as the backend receives it, chunk by chunk, failing once more than `limit` bytes have come. */
+const bodyChunks = (
+  runtime: Runtime.Runtime,
+  chunks: NonNullable<Adapter.AdapterConnection["responseBodyChunks"]>,
+  { response }: Model.ResponseEvent,
+  limit: number
+): Stream.Stream<Uint8Array, NetworkResponse.ResponseError> => {
+  const url = response.url
+  if (response.status >= 300 && response.status < 400 && response.headers["location"] !== undefined) {
+    return Stream.fail(unavailable(url, "redirect", "A redirect hop has no body; its next hop has one"))
+  }
+  return Stream.suspend(() => {
+    let read = 0
+    return chunks(response.hop).pipe(
+      Stream.mapError((error) => bodyError(runtime, url, error)),
+      Stream.mapEffect((chunk) => {
+        read += chunk.length
+        return read > limit
+          ? Effect.fail(unavailable(url, "overLimit", `The body is over BodyLimit's ${limit} bytes`))
+          : Effect.succeed(chunk)
+      })
+    )
+  })
+}
+
 /**
  * A hop's body, once the hop ends: its bytes, or why there are none. `wait` bounds the wait for the hop's end, when it
  * is given.
@@ -304,8 +329,8 @@ const delivery = <B, DE, DR>(
 })
 
 /**
- * Delivers a response as it arrives, with its body as a stream: no backend reports chunks yet
- * (`network.bodyChunks`), so it is the whole body as one chunk once the hop ends. Reading it waits on nothing but
+ * Delivers a response as it arrives, with its body as a stream: the backend's chunks where it reports them
+ * (`network.bodyChunks`), otherwise the whole body as one chunk once the hop ends. Reading it waits on nothing but
  * the body, so no deadline bounds it.
  */
 const streamedDelivery = (
@@ -318,7 +343,9 @@ const streamedDelivery = (
       Access.check(grant),
       new Streamed(
         event.response,
-        Stream.fromEffect(bodyBytes(runtime, event, limit, Option.none()))
+        runtime.model.adapter.responseBodyChunks === undefined
+          ? Stream.fromEffect(bodyBytes(runtime, event, limit, Option.none()))
+          : bodyChunks(runtime, runtime.model.adapter.responseBodyChunks, event, limit)
       )
     ),
   unfinished: ({ response }) => `A response from ${response.url} matched, but wasn't delivered`
@@ -328,13 +355,19 @@ const streamedDelivery = (
 const collect = (
   found: ReturnType<typeof Handles.target>,
   operation: string,
-  limit: number
+  limit: number,
+  streamed = false
 ): Effect.Effect<void, Subscription.SubscriptionError | Deadline.Timeout, Scope.Scope> => {
   const { runtime, entry } = found.behind
   const scope: Adapter.DeclarationScope = found._tag === "Page"
     ? { _tag: "Page", page: (entry as Model.PageEntry).id }
     : { _tag: "UserContext", context: (entry as Model.ContextEntry).id }
-  return runtime.model.adapter.declare(scope, { _tag: "BodyCollection", bodies: ["response"], maxBytes: limit }).pipe(
+  return runtime.model.adapter.declare(scope, {
+    _tag: "BodyCollection",
+    bodies: ["response"],
+    maxBytes: limit,
+    ...(streamed ? { streamed: true as const } : {})
+  }).pipe(
     Effect.asVoid,
     Effect.mapError((error) => {
       const id = Operation.idNow()
@@ -368,7 +401,7 @@ export const next = (
         found.behind.grant,
         Effect.gen(function*() {
           const limit = ByteSize.toNumberUnsafe(yield* NetworkResponse.BodyLimit)
-          yield* collect(found, "NetworkResponse.next", limit)
+          yield* collect(found, "NetworkResponse.next", limit, decoder === "stream")
           const context = yield* Effect.context<unknown>()
           return yield* Events.next(
             kind("NetworkResponse.next") as unknown as Events.Kind<
@@ -413,7 +446,7 @@ export const stream = (
         Effect.gen(function*() {
           const limit = ByteSize.toNumberUnsafe(yield* NetworkResponse.BodyLimit)
           const budget = yield* Deadline.DefaultBudget
-          yield* collect(found, "NetworkResponse.stream", limit)
+          yield* collect(found, "NetworkResponse.stream", limit, decoder === "stream")
           const context = yield* Effect.context<unknown>()
           const events = yield* Events.stream(
             kind("NetworkResponse.stream") as unknown as Events.Kind<

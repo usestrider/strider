@@ -672,6 +672,11 @@ export type Declaration =
     readonly maxBytes: number
     /** Reserve native encoding overhead for decoded request-byte subscriptions; legacy collectors keep their encoded limit. */
     readonly decodedRequestBytes?: true | undefined
+    /**
+     * The response bodies are read as they arrive (`responseBodyChunks`), so the backend keeps them where chunks can
+     * be read from, rather than where they last longest.
+     */
+    readonly streamed?: true | undefined
   }
 
 /** A decision for an obligation. */
@@ -1229,6 +1234,12 @@ export interface AdapterConnection {
   ) => Effect.Effect<void, AdapterError>
   readonly resetPermissions: (context: UserContext.Id) => Effect.Effect<void, AdapterError>
   readonly responseBody: (hop: NetworkRequest.HopId) => Effect.Effect<Uint8Array, AdapterError>
+  /**
+   * A hop's body as the browser receives it: the bytes so far, then each chunk, ending when the hop has loaded. Only
+   * a backend that reports chunks has it (`network.bodyChunks`). It isn't bounded by an operation, since a body may
+   * never end.
+   */
+  readonly responseBodyChunks?: ((hop: NetworkRequest.HopId) => Stream.Stream<Uint8Array, AdapterError>) | undefined
   /**
    * The body a hop's request sent; `None` without one (Q164). Kept only where `BodyCollection` was
    * declared before the request started; `Unsupported` (`body.notCollected`, `body.redirect`) where it wasn't kept.

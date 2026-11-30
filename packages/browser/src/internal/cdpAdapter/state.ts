@@ -259,6 +259,10 @@ export interface RequestEntry {
   readonly navigation: NavigationEntry | undefined
   /** Completes when the last hop finishes loading, or fails with the browser's error text. */
   readonly finished: Deferred.Deferred<void, string>
+  /** Where `Network.dataReceived`'s chunks go while its body is streamed (`Network.streamResourceContent`). */
+  chunks?: ((data: string) => void) | undefined
+  /** Bytes `Network.dataReceived` reported without them, on a page whose bodies are streamed. */
+  receivedBytes?: number | undefined
   /** `Network.requestServedFromCache` came for the current hop: `responseReceived` doesn't say so. */
   servedFromCache: boolean
   /**
@@ -403,6 +407,10 @@ export interface State extends Kit.Ending {
   readonly retire: (key: string) => void
   /** A Fetch pause preceding its Network request shares this hop record until the request arrives or ends. */
   readonly pendingAttribution: Map<string, Attribution>
+  /** How many bodies each session is streaming, whose `Network.dataReceived` events are kept for them. */
+  readonly streaming: Map<ProtocolClient.Session, number>
+  /** The pages whose response bodies a collection streams, whose `Network.dataReceived` events are counted. */
+  readonly bodyStreams: Set<PageEntry>
   /**
    * The `Network` ids of request chains a context's credentials were sent for, by `credentialsScope`. A Fetch
    * pause names its chain before Network reports it, so the one attempt is counted from the first pause.
@@ -512,6 +520,8 @@ export const make = (options: {
       for (let hop = 0; hop <= request.redirects; hop++) hops.delete(state.ids.hop(request.id, hop))
     }),
     pendingAttribution: new Map(),
+    streaming: new Map(),
+    bodyStreams: new Set(),
     credentialsAttempted: new Map(),
     earlyHeaders: new Map(),
     answeredLocally: new Set(),

@@ -516,7 +516,9 @@ const keepBodies = (
   page: PageEntry,
   on: Send = (command) => command.pipe(Protocol.on(target.session), Effect.asVoid)
 ) => {
-  const limit = state.registry.bodyLimit(placement(page), "response")
+  if (state.registry.bodyStreams(placement(page))) state.bodyStreams.add(page)
+  else state.bodyStreams.delete(page)
+  const limit = state.registry.heldBodyLimit(placement(page))
   return Option.isNone(limit)
     ? Effect.void
     : Network.configureDurableMessages({

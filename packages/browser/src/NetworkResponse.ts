@@ -250,8 +250,9 @@ export interface CapturedResponse<B> extends NetworkResponse, HttpIncomingMessag
  * **Details**
  *
  * `body` gives the bytes received so far, then each chunk as it arrives, and ends when the response has loaded.
- * Chromium reports chunks as they arrive; Firefox and WebKit report none, so their stream gives the whole body as
- * one chunk once it has loaded (`Browser.capabilities`, `network.bodyChunks`). It fails with `BodyUnavailable`:
+ * Chromium reports chunks as they arrive, except on a page whose bodies a decoded subscription or a recording also
+ * keeps, where it gives the whole body as one chunk once it has loaded; Firefox and WebKit report none, so their
+ * stream always does (`Browser.capabilities`, `network.bodyChunks`). It fails with `BodyUnavailable`:
  * `failed` when the load fails, `evicted` when the browser no longer holds the body, `overLimit` over `BodyLimit`,
  * and `redirect` for a redirect hop. No deadline bounds it, so a body that never ends, such as an event stream's,
  * can be read as it comes. Ending the stream early stops reading it.
@@ -267,7 +268,10 @@ export interface CapturedResponse<B> extends NetworkResponse, HttpIncomingMessag
  * import { Effect, Stream } from "effect"
  *
  * const feedBytes = Effect.fn("feedBytes")(function*(page: Page.ReadonlyPage) {
- *   const arrived = yield* NetworkResponse.next(page, { url: "https://example.com/feed", body: "stream" })
+ *   const arrived = yield* NetworkResponse.next(page, {
+ *     url: "https://example.com/feed",
+ *     body: "stream"
+ *   })
  *   const response = yield* arrived
  *   return yield* response.body.pipe(
  *     Stream.runFold(() => 0, (total, chunk) => total + chunk.length)
