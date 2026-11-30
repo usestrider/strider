@@ -654,8 +654,23 @@ export const unsupportedPartitions = (runtime: Runtime.Runtime, state: StorageSt
   })
 
 /**
- * Fails with `Unsupported` where the backend has no private file system (`storageState.opfs`) and the state has
- * files for one. Checked before anything is created or changed, so nothing is applied partly.
+ * Whether an origin is potentially trustworthy, as the Secure Contexts spec defines it: HTTPS, or a loopback host.
+ * Only a document at one is a secure context, which a private file system needs.
+ */
+const trustworthy = (origin: string): boolean => {
+  const url = URL.parse(origin)
+  if (url === null) return false
+  if (url.protocol === "https:" || url.protocol === "wss:") return true
+  if (url.protocol !== "http:" && url.protocol !== "ws:") return false
+  const host = url.hostname.toLowerCase()
+  return host === "localhost" || host.endsWith(".localhost") || /^127\.\d+\.\d+\.\d+$/.test(host) ||
+    host === "[::1]"
+}
+
+/**
+ * Fails with `Unsupported` where the state has private files the backend can't write: where it has no private file
+ * system (`storageState.opfs`), or for an origin, or the top-level origin a partitioned one is written under, that
+ * can't be a secure context. Checked before anything is created or changed, so nothing is applied partly.
  */
 export const refuseUnsupportedOpfs = (
   runtime: Runtime.Runtime,
@@ -664,17 +679,26 @@ export const refuseUnsupportedOpfs = (
   operation: string
 ) =>
   Effect.flatMap(SubscriptionRef.get(runtime.model.adapter.capabilities), (capabilities) => {
+    const refuse = (hint: string) =>
+      Effect.fail(contextError(
+        new Reason.Unsupported({ capability: "storageState.opfs", backend: runtime.backend, hint }),
+        id,
+        operation
+      ))
+    const withFiles = state.origins.filter((origin) => (origin.opfs?.length ?? 0) > 0)
+    if (withFiles.length === 0) return Effect.void
     const entry = capabilities.entries.find((each) => each.name === "storageState.opfs")
-    const origins = state.origins.filter((origin) => (origin.opfs?.length ?? 0) > 0).map((origin) => origin.origin)
-    return entry?.status !== "unsupported" || origins.length === 0 ? Effect.void : Effect.fail(contextError(
-      new Reason.Unsupported({
-        capability: "storageState.opfs",
-        backend: runtime.backend,
-        hint: `${runtime.backend} has no origin-private file system to restore the files of ${origins.join(", ")}`
-      }),
-      id,
-      operation
-    ))
+    if (entry?.status === "unsupported") {
+      return refuse(
+        `${runtime.backend} has no origin-private file system to restore the files of ${
+          withFiles.map((origin) => origin.origin).join(", ")
+        }`
+      )
+    }
+    const insecure = [...new Set(withFiles.flatMap((origin) => chainOf(origin).filter((part) => !trustworthy(part))))]
+    return insecure.length === 0 ? Effect.void : refuse(
+      `Private files can be written only in a secure context: ${insecure.join(", ")} isn't HTTPS or a loopback host`
+    )
   })
 
 /** The data `writeOrigin` takes, from a saved origin. */
