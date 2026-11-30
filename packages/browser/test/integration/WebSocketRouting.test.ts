@@ -631,6 +631,50 @@ for (const [name, backend] of backends) {
           assert.strictEqual(yield* page.evaluateInMainWorld(() => WebSocket.name), "WebSocket")
         }), 60_000)
 
+      it.effect(
+        "prefers a page's routes over its context's, whatever order they were registered in",
+        () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            const fixture = `${origin}/fixture?html=${encodeURIComponent("<title>socket</title>")}`
+            const answer = (data: string) => (connection: WebSocketRoute.Connection) =>
+              connection.open({ fromPage: (_, endpoint) => endpoint.send({ _tag: "Text", data }) })
+            const context = {
+              implementation: "script" as const,
+              timing: name === "WebKit" ? "bestEffort" as const : "beforeAuthorScript" as const
+            }
+            const ask = (page: typeof first) =>
+              page.evaluateInMainWorld(() =>
+                new Promise<string>((resolve) => {
+                  const socket = new WebSocket("ws://example.invalid/socket")
+                  socket.onopen = () => socket.send("ping")
+                  socket.onmessage = (event) => {
+                    resolve(String(event.data))
+                    socket.close()
+                  }
+                  socket.onerror = () => resolve("socket error")
+                  setTimeout(() => resolve("no reply"), 5_000)
+                })
+              )
+            const first = yield* Browser.newPage()
+            yield* first.context.routeWebSocket("**/socket", answer("context before"), context)
+            // Registered before the page loads, with the default timing on every backend: it reaches no popup
+            const route = yield* first.routeWebSocket("**/socket", answer("page"), { implementation: "script" })
+            yield* first.context.routeWebSocket("**/socket", answer("context after"), context)
+            yield* first.goto(fixture)
+            const second = yield* first.context.newPage
+            yield* second.goto(fixture)
+            const routed = { page: yield* ask(first), other: yield* ask(second) }
+            yield* route.remove
+            assert.deepStrictEqual({ ...routed, removed: yield* ask(first) }, {
+              page: "page",
+              other: "context after",
+              removed: "context after"
+            })
+          }),
+        60_000
+      )
+
       it.effect("closes on handler failure and rejects native-reserved close codes", () =>
         Effect.gen(function*() {
           const page = yield* Browser.newPage()
