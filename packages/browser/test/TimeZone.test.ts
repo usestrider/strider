@@ -33,6 +33,11 @@ describe("TimeZone", () => {
     for (const name of firefox.timeZones) assert.strictEqual(TimeZone.bidi(parse(name)), name)
   })
 
+  it("resolves aliases to a primary name in the same country", () => {
+    assert.strictEqual(TimeZone.bidi(parse("Iceland")), "Atlantic/Reykjavik")
+    assert.strictEqual(TimeZone.bidi(parse("Pacific/Truk")), "Pacific/Chuuk")
+  })
+
   it("sends every other name as one Firefox lists", () => {
     const listed = new Set(firefox.timeZones)
     for (const name of [...TimeZones.primary, ...Object.keys(TimeZones.links)]) {
