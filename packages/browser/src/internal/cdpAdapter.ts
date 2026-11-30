@@ -234,6 +234,8 @@ export const capabilities = (
       entry("screenshot.omitBackground", "supported"),
       entry("pdf.headerFooter", "supported"),
       entry("pdf.preferCssPageSize", "supported"),
+      entry("pdf.tagged", "supported"),
+      entry("pdf.outline", "supported"),
       entry("cookies.partitioned", "supported"),
       entry("snapshot.clickListeners", "unsupported", [
         "Strider doesn't read them yet: it would take a command per element"
@@ -444,6 +446,7 @@ export const connect: (
       captureGuard: { run: (page, effect) => Capture.guard(state, page, effect) },
       screenshot: (page, options) => Capture.screenshot(state, page, options),
       pdf: (page, options) => Capture.pdf(state, page, options),
+      pdfStream: (page, options) => Capture.pdfStream(state, page, options),
       accessibilityTree: (page) => Capture.accessibilityTree(state, page),
       screencast: (page) => Capture.screencast(state, page),
       video: (page, options) => Capture.video(state, page, options, writer),

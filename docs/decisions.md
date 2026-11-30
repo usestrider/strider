@@ -2055,3 +2055,13 @@ Strider attaches to without the pref refuses the call as `Unsupported`, never as
 Firefox without garbage collection was rejected: a test that checks what a page leaves reachable would then run on two
 browsers of three. Setting the pref only in the `automation` profile was rejected too: a `stock` launch would lose
 the operation for a global it doesn't otherwise notice.
+
+## A PDF waits for the page's fonts by default
+
+`pdf` and `pdfStream` wait, under the operation's deadline, until the page's fonts have finished loading
+(`document.fonts.ready`) before printing, unless `waitForFonts: false`. A print taken while a web font is still
+loading lays its text out in a fallback font, which is rarely what a document meant, and the wait costs nothing on a
+page whose fonts have loaded; a font that never loads surfaces as the operation's `Timeout`, not a silently wrong
+document. The wait is Strider's own and the same on every backend that prints, though a browser's print may wait
+again on its own, as Firefox's does. Rejected: printing at once by default, as Playwright does, which
+leaves the caller to know that fonts load late and to wait for them by hand.
