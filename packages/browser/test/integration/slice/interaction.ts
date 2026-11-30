@@ -7164,6 +7164,19 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
         timeout
       )
 
+      it.effect("splits contained class names on non-ASCII whitespace", () =>
+        Effect.gen(function*() {
+          const { url } = yield* fixture(() => `<div class="foo bar"></div>`)
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* newPage
+            yield* page.goto(url)
+            yield* page.locator("div").pipe(
+              Expect.toContainClass("foo\u00a0bar"),
+              Deadline.within("500 millis")
+            )
+          }))
+        }), timeout)
+
       it.effect(
         "expects contained classes in any order, ordered class lists and added classes with failure evidence",
         () =>
