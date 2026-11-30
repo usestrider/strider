@@ -113,6 +113,42 @@ export const serviceWorkerBlocking = (name: string, backend: Layer.Layer<Browser
       )
 
       it.effect(
+        "cannot restore registration from a newly opened popup",
+        () =>
+          Effect.gen(function*() {
+            const origin = `http://127.0.0.1:${yield* serve}`
+            const page = yield* Browser.newPage({ emulation: { serviceWorkers: "block" } })
+            yield* page.goto(`${origin}/`, { waitUntil: "load" })
+            yield* page.evaluateInMainWorld(() => {
+              const button = document.createElement("button")
+              button.textContent = "Open popup"
+              button.onclick = () => {
+                const result = (async () => {
+                  const popup = window.open("about:blank")!
+                  try {
+                    const register = popup.navigator.serviceWorker.register
+                    await register.call(navigator.serviceWorker, "/sw.js")
+                    return "registered"
+                  } catch (error) {
+                    return `failed:${(error as Error).name}`
+                  } finally {
+                    popup.close()
+                  }
+                })()
+                ;(window as unknown as { result: Promise<string> }).result = result
+              }
+              document.body.append(button)
+            })
+            yield* page.getByRole("button", { name: "Open popup" }).click()
+            const outcome = yield* page.evaluateInMainWorld(() =>
+              (window as unknown as { result: Promise<string> }).result
+            )
+            assert.strictEqual(outcome, "failed:SecurityError")
+          }),
+        timeout
+      )
+
+      it.effect(
         "sends a page's requests past its worker while declared at run time, or refuses it",
         () =>
           Effect.gen(function*() {
