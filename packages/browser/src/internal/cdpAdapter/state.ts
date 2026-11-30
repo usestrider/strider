@@ -416,8 +416,11 @@ export interface State extends Kit.Ending {
   readonly pendingAttribution: Map<string, Attribution>
   /** How many bodies each session is streaming, whose `Network.dataReceived` events are kept for them. */
   readonly streaming: Map<ProtocolClient.Session, number>
-  /** The pages whose response bodies a collection streams, whose `Network.dataReceived` events are counted. */
-  readonly bodyStreams: Set<PageEntry>
+  /**
+   * The pages whose response bodies a collection streams, and the contexts whose service and shared workers' it
+   * does, whose `Network.dataReceived` events are counted (`streamOwner`).
+   */
+  readonly bodyStreams: Set<PageEntry | ContextEntry>
   /**
    * The `Network` ids of request chains a context's credentials were sent for, by `credentialsScope`. A Fetch
    * pause names its chain before Network reports it, so the one attempt is counted from the first pause.
@@ -599,6 +602,26 @@ export const frameOf = (state: State, frameId: string | undefined) =>
 
 /** Where a page sits, for the declarations registry. */
 export const placement = (page: PageEntry): Declarations.Placement => ({ page: page.id, context: page.context.id })
+
+/**
+ * Where a target's declarations are read: its page's, or for a service or shared worker, which has no page, its
+ * context's. A worker of no context Strider knows has none, and takes no declaration.
+ */
+export const placementOf = (state: State, target: TargetEntry): Declarations.Placement | undefined => {
+  if (target.page !== undefined) return placement(target.page)
+  const context = state.workerContexts.get(target)
+  return context === undefined ? undefined : { context: context.id }
+}
+
+/**
+ * Whose body-stream setting a target's responses follow: its page's, or for a service or shared worker, its
+ * context's (`bodyStreams`).
+ */
+export const streamOwner = (state: State, target: TargetEntry): PageEntry | ContextEntry | undefined =>
+  target.page ?? state.workerContexts.get(target)
+
+/** A service or shared worker: a worker with no page, whose declarations are its context's. */
+export const pageless = (target: TargetEntry) => target.kind === "service_worker" || target.kind === "shared_worker"
 
 /** Where a context's downloads go, if a declaration allows them to a directory. */
 export const downloadDirectory = (state: State, context: UserContext.Id) => {

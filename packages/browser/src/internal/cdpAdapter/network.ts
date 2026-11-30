@@ -27,10 +27,11 @@ import {
   type Event,
   type ExtraInfo,
   frameOf,
-  placement,
+  placementOf,
   type RequestEntry,
   requestKey,
   type State,
+  streamOwner,
   type TargetEntry
 } from "./state.ts"
 import { endNavigation } from "./tree.ts"
@@ -45,9 +46,8 @@ const notKept = (state: State, hop: NetworkRequest.HopId) =>
 
 /** A request's body is kept as its event carried it where a body collection covers the page and it fits. */
 const sentBody = (state: State, target: TargetEntry, request: Network.Request) => {
-  const limit = target.page === undefined
-    ? Option.none<number>()
-    : state.registry.bodyLimit(placement(target.page), "request")
+  const where = placementOf(state, target)
+  const limit = where === undefined ? Option.none<number>() : state.registry.bodyLimit(where, "request")
   return {
     hasBody: request.hasPostData === true,
     carried: Option.isNone(limit)
@@ -156,9 +156,15 @@ export const eventScopes = (state: State): NonNullable<ProtocolClient.Fold["even
   new Map([
     [Network.dataReceived.method, (session: ProtocolClient.Session) => {
       const target = state.targets.get(session)
-      const page = target?.page ?? target?.frame?.page
-      return target !== undefined && !target.ended &&
-        page !== undefined && !page.ended && !page.context.disposed &&
+      if (target === undefined || target.ended) return false
+      const page = target.page ?? target.frame?.page
+      // A service or shared worker's chunks are counted where its context streams bodies, or a reader streams one
+      if (page === undefined) {
+        const context = state.workerContexts.get(target)
+        return context !== undefined && !context.disposed &&
+          (state.bodyStreams.has(context) || state.streaming.has(session))
+      }
+      return !page.ended && !page.context.disposed &&
         (page.context.requestSizes !== undefined || state.bodyStreams.has(page) || state.streaming.has(session))
     }]
   ])
@@ -334,7 +340,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       const request = state.requests.get(requestKey(target, params.requestId))
       if (request !== undefined && params.data !== undefined) {
         for (const listener of request.chunks ?? []) listener(params.data)
-      } else if (request?.frame !== undefined && state.bodyStreams.has(request.frame.page)) {
+      } else if (request !== undefined && bodyStreamed(state, request)) {
         request.receivedBytes = (request.receivedBytes ?? 0) + params.dataLength
       }
       if ((target.page ?? target.frame?.page)?.context.requestSizes === undefined) return
@@ -514,6 +520,12 @@ export const responseBody = Effect.fnUntraced(function*(state: State, hop: Netwo
   return yield* Kit.bodyBytes(body, base64Encoded, "Network.getResponseBody")
 })
 
+/** Whether a request's response body is streamed: its frame's page's setting, or else its target's. */
+const bodyStreamed = (state: State, request: RequestEntry) => {
+  const owner = request.frame?.page ?? streamOwner(state, request.target)
+  return owner !== undefined && state.bodyStreams.has(owner)
+}
+
 /**
  * A hop's body as Chromium receives it: what it has buffered, then each `Network.dataReceived` chunk, until the
  * request finishes loading. A request that has already finished is read whole (`Network.getResponseBody`).
@@ -614,8 +626,8 @@ export const captureRequestBody = Effect.fnUntraced(
     limit: number
   ): Effect.fn.Return<Adapter.RequestBody, Adapter.AdapterError> {
     const request = yield* hopOf(state, snapshot.hop)
-    const page = request.target.page
-    if (page === undefined || Option.isNone(state.registry.bodyLimit(placement(page), "request"))) {
+    const where = placementOf(state, request.target)
+    if (where === undefined || Option.isNone(state.registry.bodyLimit(where, "request"))) {
       return { _tag: "Unavailable", why: "notCollected" }
     }
     const sent = request.sentBodies[state.ids.redirectsOf(snapshot.hop)]
