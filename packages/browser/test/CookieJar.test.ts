@@ -240,6 +240,17 @@ describe("CookieJar filter isolation", () => {
 })
 
 describe("CookieJar nameless cookies", () => {
+  it.effect("converts a listed nameless cookie to an HTTP cookie", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const { cookies } = yield* Browser.newContext()
+      yield* cookies.set({ name: "", value: "unnamed", scope: { url: "https://example.test/" } })
+      const listed = yield* cookies.listFor("https://example.test/")
+      assert.strictEqual(listed.length, 1)
+      const converted = CookieJar.toCookie(listed[0]!)
+      assert.strictEqual(converted.name, "")
+      assert.strictEqual(converted.value, "unnamed")
+    })).pipe(Effect.provide(Browser.layerTest(""))))
+
   it.effect("sets, lists and removes a cookie with an empty name, leaving a named one", () =>
     Effect.scoped(Effect.gen(function*() {
       const { cookies } = yield* Browser.newContext()
