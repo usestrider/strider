@@ -213,12 +213,15 @@ const pixelInGerman = Effect.fn("pixelInGerman")(function*() {
 ```
 
 The names are the ones Chrome DevTools' device toolbar shows, such as `"iPhone SE"`, `"Pixel 7"`, and
-`"Galaxy Z Fold 5"`, each with a `" landscape"` entry for the device turned on its side. Playwright's names, such as
-`"iPhone 6"`, aren't in the table, and a name that isn't fails to compile. Android user agents carry the Chrome
-version Strider is tested with, in the reduced form `Chrome/155.0.0.0`.
+`"Galaxy Z Fold 5"`, each with a `" landscape"` entry for the device turned on its side. The three laptops and
+`"Nest Hub Max"`, which DevTools lists in one orientation, have one entry under their plain name. Playwright's
+names, such as `"iPhone 6"`, aren't in the table, and a name that isn't fails to compile. Android user agents carry
+the Chrome version Strider is tested with, in the reduced form `Chrome/155.0.0.0`.
 
 Phones and tablets are mobile and have touch, which only Chromium emulates: Firefox and WebKit refuse them with
-`Unsupported`. A laptop without touch, such as `"Laptop with MDPI screen"`, applies on every browser.
+`Unsupported`. WebKit also refuses a device scale other than 1, so `"Laptop with HiDPI screen"` applies on Chromium
+and Firefox, and `"Laptop with touch"` on Chromium only. `"Laptop with MDPI screen"` is the one entry every browser
+applies.
 
 ## A base URL
 

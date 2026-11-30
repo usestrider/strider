@@ -2,8 +2,9 @@
  * Named devices, such as phones and tablets, each with the viewport, scale, user agent, and touch to emulate them.
  *
  * The table is Chrome DevTools' list of emulated devices, so names are the ones its device toolbar shows, such as
- * `"iPhone SE"` and `"Pixel 7"`, with `"iPhone SE landscape"` for a device turned on its side. A descriptor is an
- * `Emulation.Emulation`, so a context or page takes it as it is, or spread with other settings.
+ * `"iPhone SE"` and `"Pixel 7"`, with `"iPhone SE landscape"` for a device turned on its side. A device DevTools
+ * lists in one orientation only, the laptops and `"Nest Hub Max"`, has one entry, under its plain name. A
+ * descriptor is an `Emulation.Emulation`, so a context or page takes it as it is, or spread with other settings.
  *
  * @stability unstable
  * @since 0.1.0
@@ -20,6 +21,15 @@ import * as Generated from "./internal/deviceDescriptors.ts"
  * has a touch screen. Chrome's user agents carry the version of the Chromium Strider is tested with, in its reduced
  * form (`Chrome/155.0.0.0`). DevTools' screen size, user-agent client hints, safe-area insets, and a dual-screen
  * device's spanned mode aren't part of a descriptor.
+ *
+ * **Example** (Reading a device's size)
+ *
+ * ```ts import.meta.vitest
+ * import { Device } from "@usestrider/browser"
+ *
+ * const phone: Device.Descriptor = Device.descriptors["iPhone SE"]
+ * console.log(phone.viewport.width, phone.viewport.deviceScaleFactor) // 375 2
+ * ```
  *
  * @stability unstable
  * @category models
@@ -41,8 +51,19 @@ export interface Descriptor extends Emulation.Emulation {
  *
  * **Details**
  *
- * Names follow DevTools, not Playwright: `"iPhone SE"`, `"Pixel 7"`, and `"Galaxy Z Fold 5"`. A name not in the
- * table fails to compile.
+ * Names follow DevTools, not Playwright: `"iPhone SE"`, `"Pixel 7"`, and `"Galaxy Z Fold 5"`. Each device has a
+ * `" landscape"` entry too, except the laptops and `"Nest Hub Max"`, which DevTools lists in one orientation and
+ * which have one entry under their plain name. A name not in the table fails to compile.
+ *
+ * **Example** (Choosing a device by name)
+ *
+ * ```ts import.meta.vitest
+ * import { Browser, Device } from "@usestrider/browser"
+ *
+ * const onDevice = (name: Device.Name) => Browser.newPage({ emulation: Device.descriptors[name] })
+ *
+ * const tablet = onDevice("iPad Mini landscape")
+ * ```
  *
  * @stability unstable
  * @category models
@@ -60,10 +81,11 @@ export type Name = Generated.Name
  *
  * **Gotchas**
  *
- * Phones and tablets are mobile and have touch, which only Chromium can emulate: Firefox and WebKit refuse such a
- * descriptor with `Unsupported`, naming `emulation.viewport.mobile`, before applying anything. WebKit also emulates a
- * device scale of 1 only. A laptop without touch, such as `"Laptop with MDPI screen"`, is neither, and applies where
- * its scale does.
+ * Phones and tablets are mobile and have touch, which only Chromium can emulate: Firefox and stock WebKit refuse
+ * such a descriptor with `Unsupported`, naming `emulation.viewport.mobile`, before applying anything. Stock WebKit
+ * also emulates a device scale of 1 only, so it refuses `"Laptop with HiDPI screen"`, at scale 2, the same way, and
+ * Firefox and stock WebKit refuse `"Laptop with touch"` for its touch. `"Laptop with MDPI screen"` is the one entry
+ * every backend applies.
  *
  * **Example** (A phone, upright and turned)
  *
