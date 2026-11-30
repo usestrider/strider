@@ -111,6 +111,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       }
       if (attribution !== undefined) {
         attribution.fetchId = params.requestId
+        attribution.pausedOn = target
       }
       // Authentication intercepts every request so the browser asks about its challenges; a request no intercept
       // of this phase wants goes on at once
@@ -438,7 +439,7 @@ const decide = (
         // on its parent page. Before its Network event, the pending attribution supplies the native Network id.
         const pending = direct === undefined ?
           [...state.pendingAttribution].find(([, entry]) =>
-            entry.target === obligation.target && entry.fetchId === requestId
+            entry.pausedOn === obligation.target && entry.fetchId === requestId
           ) :
           undefined
         const networkId = direct?.requestId ?? pending?.[0].slice(requestKey(obligation.target, "").length)

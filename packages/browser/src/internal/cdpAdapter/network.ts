@@ -27,6 +27,7 @@ import {
   type Event,
   type ExtraInfo,
   frameOf,
+  pendingAttributionOf,
   placementOf,
   type RequestEntry,
   requestInitiator,
@@ -186,6 +187,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       if (target === undefined) return
       const key = requestKey(target, params.requestId)
       let request = state.requests.get(key)
+      // A pause of this hop that came first, on this session or, for a dedicated worker, on its page's
+      const pending = pendingAttributionOf(state, target, params.requestId)
       if (request === undefined && Urls.answeredLocally(params.request.url)) {
         // The browser answers it itself: no request, so the events that follow for its id find none
         state.pendingAttribution.delete(key)
@@ -205,7 +208,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         emitResponse(state, request, params.redirectResponse)
         state.buffer.emit({ _tag: "RequestFinished", hop: request.hop, ...Sizes.unknown, at: Adapter.now() })
         // The earlier hop's id stays, so a body read for it says it was a redirect (QUIRKS.md, Q39)
-        request.attribution = state.pendingAttribution.get(key) ?? { target, fulfilled: false }
+        request.attribution = pending?.attribution ?? { target, fulfilled: false }
         request.servedFromCache = false
         request.received = undefined
         request.requestHeaders = params.request.headers
@@ -234,7 +237,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           finished: Deferred.makeUnsafe(),
           servedFromCache: false,
           network: false,
-          attribution: state.pendingAttribution.get(key) ?? { target, fulfilled: false },
+          attribution: pending?.attribution ?? { target, fulfilled: false },
           resourceType: resourceTypes[params.type ?? "Other"] ?? "other",
           received: undefined,
           held: undefined,
@@ -267,6 +270,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         )
       }
       state.pendingAttribution.delete(key)
+      if (pending !== undefined) state.pendingAttribution.delete(pending.key)
       if (request.navigation !== undefined && (params.requestId as string) === (params.loaderId as string)) {
         request.navigation.documentHop = request.hop
       }

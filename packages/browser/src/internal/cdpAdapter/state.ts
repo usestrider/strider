@@ -246,6 +246,8 @@ export interface Attribution {
   readonly target: TargetEntry
   fulfilled: boolean
   fetchId?: string | undefined
+  /** The target whose session received the pause with `fetchId`: a dedicated worker's, or its page's. */
+  pausedOn?: TargetEntry | undefined
 }
 
 export interface RequestEntry {
@@ -635,18 +637,15 @@ export const requestInitiator = (
     : { _tag: "Unattributed" }
 }
 
-/** Whether a pause on `target` can be of `request`: its own, or its page's dedicated workers'. */
-const pausable = (target: TargetEntry, request: RequestEntry) =>
-  request.target === target ||
-  (request.target.kind === "worker" && target.page !== undefined && request.target.page === target.page)
-
 /**
- * The request a pause on `target` names by its `Network` id. Chromium pauses a dedicated worker's request on its
- * page's session, under the worker's `Network` id, which is unique within the page and its dedicated workers.
+ * The request a pause on `target` names by its `Network` id: the target's own; or, for a pause on a page's or
+ * frame's session, one of its page's dedicated workers'. Chromium pauses a dedicated worker's request on its
+ * page's session, under the worker's `Network` id. A pause on a worker resolves only on that worker. The first
+ * worker found to have the id answers.
  */
 export const requestOfPause = (state: State, target: TargetEntry, networkId: string): RequestEntry | undefined => {
   const own = state.requests.get(requestKey(target, networkId))
-  if (own !== undefined || target.page === undefined) return own
+  if (own !== undefined || target.kind === "worker" || target.page === undefined) return own
   for (const worker of state.targets.values()) {
     if (worker.kind !== "worker" || worker.page !== target.page) continue
     const request = state.requests.get(requestKey(worker, networkId))
@@ -658,9 +657,27 @@ export const requestOfPause = (state: State, target: TargetEntry, networkId: str
 /** The request whose current hop a pause with `Fetch` id `fetchId` on `target` was of. */
 export const requestPausedAs = (state: State, target: TargetEntry, fetchId: string): RequestEntry | undefined => {
   for (const request of state.requests.values()) {
-    if (request.attribution.fetchId === fetchId && pausable(target, request)) return request
+    if (request.attribution.fetchId === fetchId && request.attribution.pausedOn === target) return request
   }
   return undefined
+}
+
+/**
+ * The pause attribution waiting for a request `target` sends with `Network` id `networkId`: under its own key, or,
+ * for a dedicated worker, under its page's, where Chromium pauses its requests before the worker's Network event.
+ */
+export const pendingAttributionOf = (
+  state: State,
+  target: TargetEntry,
+  networkId: string
+): { readonly key: string; readonly attribution: Attribution } | undefined => {
+  const key = requestKey(target, networkId)
+  const own = state.pendingAttribution.get(key)
+  if (own !== undefined) return { key, attribution: own }
+  if (target.kind !== "worker" || target.page === undefined) return undefined
+  const pageKey = requestKey(target.page.target, networkId)
+  const paused = state.pendingAttribution.get(pageKey)
+  return paused === undefined ? undefined : { key: pageKey, attribution: paused }
 }
 
 /** Where a page sits, for the declarations registry. */
