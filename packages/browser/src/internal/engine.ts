@@ -485,8 +485,9 @@ export type Request =
   /**
    * Adopts a stylesheet of `css` into the document and each of its open shadow roots, for a capture: it stays
    * until `unstyle` with the same token. With `caret`, a focused element whose caret the stylesheet can't hide,
-   * such as one whose own inline declaration is `!important`, gets a transparent caret in its inline style too. A
-   * token already styled adds nothing.
+   * such as one whose own inline declaration is `!important`, gets a transparent caret in its inline style too,
+   * as does each element focused while any capture holds the caret hidden; those come back as they were when the
+   * last such capture is unstyled. A token already styled adds nothing.
    */
   | { readonly op: "style"; readonly css: string; readonly caret: boolean; readonly token: string }
   /** Removes the stylesheet `style` adopted with this token, and no other. */
@@ -1021,14 +1022,19 @@ export function engine(render: (root: SnapNode) => string) {
     {
       readonly sheet: CSSStyleSheet
       readonly roots: Array<DocumentOrShadowRoot>
-      /** The focused element whose inline caret color the capture set, and what it was before. */
-      readonly caret: {
-        readonly element: HTMLElement
-        readonly value: string
-        readonly priority: string
-        readonly attribute: boolean
-      } | null
+      /** Whether the capture holds the caret hidden. */
+      readonly caret: boolean
     }
+  >()
+  /**
+   * The page's one inline caret override, shared by every capture that hides the caret: the tokens holding it,
+   * and each element it made transparent, with its inline caret color, priority and `style` attribute before. It
+   * follows focus while held, and puts every element back when the last capture lets go.
+   */
+  const caretTokens = new Set<string>()
+  const caretSaved = new Map<
+    HTMLElement,
+    { readonly value: string; readonly priority: string; readonly attribute: boolean }
   >()
   const StyleSheet = CSSStyleSheet
   const styleDom = {
@@ -1058,22 +1064,40 @@ export function engine(render: (root: SnapNode) => string) {
   }
   /**
    * Makes the focused element's caret transparent in its inline style when the stylesheet couldn't, as an inline
-   * `!important` color or a stronger `!important` rule keeps it: what it was, to put back, or `null`.
+   * `!important` color or a stronger `!important` rule keeps it, recording what it was the first time.
    */
   const hideFocusedCaret = () => {
     const element = deepActiveElement()
-    if (!(element instanceof HTMLElement)) return null
+    if (!(element instanceof HTMLElement) || caretSaved.has(element)) return
     const color = getComputedStyle(element).caretColor
-    if (color === "transparent" || color === "rgba(0, 0, 0, 0)") return null
+    if (color === "transparent" || color === "rgba(0, 0, 0, 0)") return
     const declaration = styleDom.style(element)
-    const saved = {
-      element,
+    caretSaved.set(element, {
       value: styleDom.getPropertyValue(declaration, "caret-color"),
       priority: styleDom.getPropertyPriority(declaration, "caret-color"),
       attribute: dom.hasAttribute(element, "style")
-    }
+    })
     styleDom.setProperty(declaration, "caret-color", "transparent", "important")
-    return saved
+  }
+  // Focus moving inside a shadow root reaches the document too, as `focusin` is composed
+  const onFocusIn = () => hideFocusedCaret()
+  const holdCaret = (token: string) => {
+    if (caretTokens.size === 0) dom.addEventListener(document, "focusin", onFocusIn, true)
+    caretTokens.add(token)
+    hideFocusedCaret()
+  }
+  const releaseCaret = (token: string) => {
+    if (!caretTokens.delete(token) || caretTokens.size > 0) return
+    dom.removeEventListener(document, "focusin", onFocusIn, true)
+    // An element that left the document is put back too, so nothing of the capture's stays on it
+    for (const [element, saved] of caretSaved) {
+      const declaration = styleDom.style(element)
+      if (saved.value === "") styleDom.removeProperty(declaration, "caret-color")
+      else styleDom.setProperty(declaration, "caret-color", saved.value, saved.priority)
+      // An element that had no style attribute is left without one
+      if (!saved.attribute && declaration.length === 0) styleDom.removeAttribute(element, "style")
+    }
+    caretSaved.clear()
   }
   const style = (request: Extract<Request, { op: "style" }>): Response => {
     if (captureStyles.has(request.token)) return { _tag: "Styled" }
@@ -1088,25 +1112,20 @@ export function engine(render: (root: SnapNode) => string) {
       const adopted = styleDom.adopted(root)
       call(adopted.set!, root, [[...call(adopted.get!, root, []) as ReadonlyArray<CSSStyleSheet>, sheet]])
     }
-    captureStyles.set(request.token, { sheet, roots, caret: request.caret ? hideFocusedCaret() : null })
+    captureStyles.set(request.token, { sheet, roots, caret: request.caret })
+    if (request.caret) holdCaret(request.token)
     return { _tag: "Styled" }
   }
   const unstyle = (token: string): Response => {
     const entry = captureStyles.get(token)
+    if (entry === undefined) return { _tag: "Styled" }
     captureStyles.delete(token)
-    for (const root of entry?.roots ?? []) {
+    for (const root of entry.roots) {
       const adopted = styleDom.adopted(root)
       const sheets = call(adopted.get!, root, []) as ReadonlyArray<CSSStyleSheet>
-      call(adopted.set!, root, [sheets.filter((sheet) => sheet !== entry!.sheet)])
+      call(adopted.set!, root, [sheets.filter((sheet) => sheet !== entry.sheet)])
     }
-    const caret = entry?.caret ?? null
-    if (caret !== null) {
-      const declaration = styleDom.style(caret.element)
-      if (caret.value === "") styleDom.removeProperty(declaration, "caret-color")
-      else styleDom.setProperty(declaration, "caret-color", caret.value, caret.priority)
-      // An element that had no style attribute is left without one
-      if (!caret.attribute && declaration.length === 0) styleDom.removeAttribute(caret.element, "style")
-    }
+    if (entry.caret) releaseCaret(token)
     return { _tag: "Styled" }
   }
 
