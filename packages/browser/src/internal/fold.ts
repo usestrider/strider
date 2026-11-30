@@ -280,8 +280,9 @@ export const make = Effect.fnUntraced(function*(options: {
     pageChannel: (events: Model.PageEvents) => Events.Channel<A>,
     contextChannel: (events: Model.ContextEvents) => Events.Channel<A>
   ) => {
-    if (Option.isSome(owner.page)) Events.publish(pageChannel(owner.page.value.events), value)
-    if (Option.isSome(owner.context)) Events.publish(contextChannel(owner.context.value.events), value)
+    const navigated = Option.isSome(owner.page) ? owner.page.value.navigated : undefined
+    if (Option.isSome(owner.page)) Events.publish(pageChannel(owner.page.value.events), value, navigated)
+    if (Option.isSome(owner.context)) Events.publish(contextChannel(owner.context.value.events), value, navigated)
   }
 
   const publishLifecycle = (page: Model.PageEntry, event: PageLifecycle.PageLifecycle) =>
@@ -591,6 +592,7 @@ export const make = Effect.fnUntraced(function*(options: {
             closed: yield* Deferred.make<Target.CloseReason>(),
             input: yield* Semaphore.make(1),
             inputState: Input.make(),
+            navigated: Events.navigated(),
             events: {
               popup: Events.make(target, cap),
               dialog: Events.make(target, cap),
@@ -710,6 +712,8 @@ export const make = Effect.fnUntraced(function*(options: {
             })
             return
           }
+          // A new document in the page's main frame: what its page logs from here on is since its navigation
+          Events.navigate(page.navigated)
           yield* update(page.state, (state): Model.PageState => {
             const listener = page.contextEntry.storageSources
             if (listener !== undefined) committedStorage(listener, page, state, fact)

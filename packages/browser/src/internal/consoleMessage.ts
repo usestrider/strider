@@ -26,7 +26,7 @@ const accepts = (filter: ConsoleMessage.Filter | undefined) => {
   return (message: ConsoleMessage.ConsoleMessage) => level(message.level) && text(message.text)
 }
 
-export const { history, next, nextIn, stream } = EventModule.make<
+export const { clearHistory, history, next, nextIn, stream } = EventModule.make<
   Page.ObservedPage | UserContext.ObservedUserContext,
   ConsoleMessage.Filter,
   ConsoleMessage.ConsoleMessage,

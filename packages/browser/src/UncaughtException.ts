@@ -174,12 +174,92 @@ export const stream = <PE = never, PR = never>(
  * })
  * ```
  *
+ * **Example** (What the current document threw)
+ *
+ * ```ts import.meta.vitest
+ * import { Page, UncaughtException } from "@usestrider/browser"
+ * import { Effect } from "effect"
+ *
+ * const thrownHere = Effect.fn("thrownHere")(function*(page: Page.Page) {
+ *   yield* page.goto("https://example.com/checkout")
+ *   const errors = yield* UncaughtException.history(page, undefined, {
+ *     sinceNavigation: true
+ *   })
+ *   return errors.entries.map((error) => error.message)
+ * })
+ * ```
+ *
  * @stability unstable
  * @category getters
  * @since 0.1.0
  */
 export const history = (
   target: Page.ObservedPage | UserContext.ObservedUserContext,
-  filter?: Filter | undefined
+  filter?: Filter | undefined,
+  options?: HistoryOptions | undefined
 ): Effect.Effect<Subscription.History<UncaughtException>, Subscription.SubscriptionError> =>
-  UncaughtExceptionImpl.history(target, filter)
+  UncaughtExceptionImpl.history(target, filter, options)
+
+/**
+ * Settings for reading the uncaught exceptions in the event log.
+ *
+ * **Example** (Counting only the current document's)
+ *
+ * ```ts import.meta.vitest
+ * import { Page, UncaughtException } from "@usestrider/browser"
+ * import { Effect } from "effect"
+ *
+ * const freshErrors = Effect.fn("freshErrors")(function*(page: Page.ObservedPage) {
+ *   const options: UncaughtException.HistoryOptions = { sinceNavigation: true }
+ *   const errors = yield* UncaughtException.history(page, undefined, options)
+ *   return errors.entries.length
+ * })
+ * ```
+ *
+ * @stability unstable
+ * @category models
+ * @since 0.1.0
+ */
+export interface HistoryOptions {
+  /**
+   * Read only the uncaught exceptions that came after their page's main frame last loaded a new document. A navigation
+   * within the same document, such as to a fragment or through `history.pushState`, doesn't count. On a context,
+   * each one is measured against its own page's navigation, and one that belongs to no page, as a service
+   * worker's, is kept. `dropped` is 0 when everything the log dropped came before that navigation.
+   *
+   * @default false
+   */
+  readonly sinceNavigation?: boolean | undefined
+}
+
+/**
+ * Empties the event log of uncaught exceptions for a page or a context, so a later `history` reads only what comes after;
+ * never waits.
+ *
+ * **Details**
+ *
+ * It resets `dropped` to 0 too. It empties only the log of the target it is given: clearing a page's leaves its
+ * context's as it is, and clearing a context's leaves its pages'. Subscriptions from `next` and `stream`, and
+ * trace recordings, keep their own queues, so they still see every uncaught exception. Nothing is sent to the browser.
+ *
+ * **Example** (Only what a step throws)
+ *
+ * ```ts import.meta.vitest
+ * import { Page, UncaughtException } from "@usestrider/browser"
+ * import { Effect } from "effect"
+ *
+ * const thrownBySave = Effect.fn("thrownBySave")(function*(page: Page.Page) {
+ *   yield* UncaughtException.clearHistory(page)
+ *   yield* page.getByRole("button", { name: "Save" }).click()
+ *   const errors = yield* UncaughtException.history(page)
+ *   return errors.entries.map((error) => error.message)
+ * })
+ * ```
+ *
+ * @stability unstable
+ * @category mutations
+ * @since 0.1.0
+ */
+export const clearHistory = (
+  target: Page.ObservedPage | UserContext.ObservedUserContext
+): Effect.Effect<void, Subscription.SubscriptionError> => UncaughtExceptionImpl.clearHistory(target)
