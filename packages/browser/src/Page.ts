@@ -1892,8 +1892,9 @@ export interface Page extends ReadonlyPage {
    *
    * **Details**
    *
-   * - `reason` goes on the page's `PageClosed`, which `page.closed` reports and whose message quotes it, so every
-   *   operation the close interrupts, such as an expectation still waiting, fails saying why the page closed.
+   * - `reason` goes on the page's `PageClosed`, which `page.closed` reports and whose message quotes it. An
+   *   operation the close interrupts that fails with `TargetGone` carrying `PageClosed`, such as an expectation still
+   *   waiting, says why the page closed.
    * - The prompt is decided as any dialog is: by the page's `Dialog.handle`, or else by its context's `dialogs`
    *   policy. `"dismiss"` and `"accept"` both leave; under `"leaveOpen"` the prompt stays open and the close times
    *   out.

@@ -498,7 +498,8 @@ interface Page extends ReadonlyPage {
   }): Effect<void, PageError | TargetGone | Timeout>
     // the prompt is decided as any dialog is; a handler's stay fails with CloseCanceled, the page usable;
     // browsers prompt only once the user has interacted with the page; reason rides on the page's
-    // PageClosed{by: "command", reason}, whose message quotes it, so whatever the close interrupts says why
+    // PageClosed{by: "command", reason}, whose message quotes it, so an operation failing with TargetGone{PageClosed},
+    // such as a pending expectation, says why
 }
 
 // PageNavigation.LoadState = "commit" | "domContentLoaded" | "load": goto, reload, back and forward resolve at commit unless waitUntil asks for more

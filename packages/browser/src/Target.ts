@@ -309,7 +309,8 @@ export class NetworkConnectionClosed
  *
  * `by` says what closed it: `"command"` when `page.close` did, `"script"` when the page closed itself or the user
  * did, and `"userContextRemoved"` when its context was removed. `reason` is the text given to `page.close`, if any,
- * which the message quotes, so every operation the close interrupts says why the page closed.
+ * which the message quotes, so an operation that fails with `TargetGone` carrying it, such as an expectation still
+ * waiting as the page closed, says why.
  *
  * **Example** (Reading the reason a page was closed with)
  *

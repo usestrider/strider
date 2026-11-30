@@ -83,7 +83,8 @@ const dismiss = Effect.fn("dismiss")(function*(popup: Page.Page) {
 ```
 
 A page you close can say why. `page.close({ reason })` puts the text on the page's `PageClosed`, whose message quotes
-it, so whatever the close interrupts fails saying why:
+it, so an operation that fails with a `TargetGone` carrying that `PageClosed`, such as an expectation still waiting,
+says why:
 
 ```ts
 import { Expect, Page } from "@usestrider/browser"

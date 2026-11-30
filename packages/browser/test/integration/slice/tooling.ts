@@ -583,7 +583,9 @@ export const tooling = (name: string, backend: Layer.Layer<Browser.Browser, unkn
                 return
               }
               const staying = yield* Dialog.handle(page, Dialog.dismissAll)
-              const canceled = yield* page.close({ runBeforeUnload: true, reason: "First close refused" }).pipe(Effect.flip)
+              const canceled = yield* page.close({ runBeforeUnload: true, reason: "First close refused" }).pipe(
+                Effect.flip
+              )
               assert(canceled._tag === "PageError", String(canceled))
               assert.strictEqual(canceled.reason._tag, "CloseCanceled")
               yield* staying.handled.waitFor((count) => count === 1)
