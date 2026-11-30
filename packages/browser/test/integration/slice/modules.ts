@@ -17,6 +17,7 @@ import {
   Expect,
   FileChooser,
   FileInput,
+  Frame,
   NetworkConnection,
   NetworkRequest,
   NetworkResponse,
@@ -727,6 +728,81 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
               )
             }
             assert.isFalse(served.served.some((each) => each.path === "/fixture?html=never"))
+          })),
+        timeout
+      )
+
+      it.effect(
+        "checks inherited referer headers but permits a referrer policy alone",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            if (!(yield* supports("emulation.extraHTTPHeaders"))) return
+            const served = yield* site
+            const context = yield* Browser.newContext({
+              emulation: { extraHTTPHeaders: { rEfErEr: `${served.origin}/header` } }
+            })
+            const page = yield* context.newPage
+            const target = `${served.origin}/fixture?html=inherited-referer`
+            const conflict = refusal(yield* Effect.exit(page.goto(target, { referer: `${served.origin}/option` })))
+            assert.deepInclude(
+              conflict,
+              (yield* supports("navigation.referrer"))
+                ? { _tag: "InvalidInput", input: "referer" }
+                : { _tag: "Unsupported", capability: "navigation.referrer" }
+            )
+            assert.isFalse(served.served.some((each) => each.path === "/fixture?html=inherited-referer"))
+            yield* page.goto(`${served.origin}/fixture?html=header-with-default-policy`)
+            assert.strictEqual(
+              served.served.find((each) => each.path === "/fixture?html=header-with-default-policy")?.headers.referer,
+              `${served.origin}/header`
+            )
+            const policy = yield* Effect.exit(page.goto(target, { referrerPolicy: "origin" }))
+            if (!(yield* supports("navigation.referrerPolicy"))) {
+              return assert.deepInclude(refusal(policy), {
+                _tag: "Unsupported",
+                capability: "navigation.referrerPolicy"
+              })
+            }
+            assert(Exit.isSuccess(policy), String(policy))
+            assert.isTrue(served.served.some((each) => each.path === "/fixture?html=inherited-referer"))
+          })),
+        timeout
+      )
+
+      it.effect(
+        "applies a child frame's goto referer and maps its refusals",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const served = yield* site
+            const page = yield* SharedContext.newPage
+            yield* page.goto(fixtureUrl(served.origin, "<iframe src=\"/child\"></iframe>"), { waitUntil: "load" })
+            const frames = yield* page.frames
+            const child = frames.children[0]!
+            assert.isDefined(child)
+            const frame = yield* page.frameById(child.id)
+            const referer = `${served.origin}/frame-source?full=1`
+            const target = `${served.origin}/fixture?html=frame-referer`
+            const sent = yield* Effect.exit(frame.goto(target, { referer, referrerPolicy: "origin" }))
+            if (!(yield* supports("navigation.referrer"))) {
+              assert(Exit.isFailure(sent))
+              const error = Cause.squash(sent.cause)
+              assert(Frame.isFrameError(error), String(error))
+              assert.deepInclude(error.reason, { _tag: "Unsupported", capability: "navigation.referrer" })
+              return
+            }
+            assert(Exit.isSuccess(sent), String(sent))
+            assert.strictEqual(
+              served.served.find((each) => each.path === "/fixture?html=frame-referer")?.headers.referer,
+              `${served.origin}/`
+            )
+            assert.strictEqual(yield* frame.evaluateInMainWorld(() => document.referrer), `${served.origin}/`)
+            yield* page.emulate({ extraHTTPHeaders: { Referer: referer } })
+            const conflict = yield* Effect.exit(frame.goto(`${target}-conflict`, { referer }))
+            assert(Exit.isFailure(conflict))
+            const error = Cause.squash(conflict.cause)
+            assert(Frame.isFrameError(error), String(error))
+            assert.deepInclude(error.reason, { _tag: "InvalidInput", input: "referer" })
+            assert.isFalse(served.served.some((each) => each.path === "/fixture?html=frame-referer-conflict"))
           })),
         timeout
       )
