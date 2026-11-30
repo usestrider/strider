@@ -2175,6 +2175,74 @@ describe("Core dumps", () => {
   })
 })
 
+describe("Launch profile location and environment", () => {
+  layer(NodeServices.layer, { excludeTestServices: true })((it) => {
+    it.effect("fails with InvalidInput before starting, for a relative temporaryDirectory or one beside userDataDir", () =>
+      Effect.gen(function*() {
+        const fs = yield* FileSystem.FileSystem
+        const directory = yield* fs.makeTempDirectoryScoped({ prefix: "strider-test-" })
+        for (
+          const options of [
+            { temporaryDirectory: "profiles" },
+            { temporaryDirectory: directory, userDataDir: `${directory}/kept` }
+          ]
+        ) {
+          // An executable that exists, so the profile is what fails
+          const error = yield* ChromiumLauncher.launch({ executablePath: process.execPath, ...options }).pipe(
+            Effect.flip
+          )
+          assert(error.reason._tag === "InvalidInput")
+          assert.strictEqual(error.reason.input, "temporaryDirectory")
+          assert.deepStrictEqual(error.diagnostics.progress.map((step) => step.step), ["check the profile"])
+        }
+        // Nothing was made in it
+        assert.deepStrictEqual(yield* fs.readDirectory(directory), [])
+      }))
+
+    it.effect("makes the temporary profile in temporaryDirectory, and deletes it as the scope closes", () =>
+      Effect.gen(function*() {
+        const fs = yield* FileSystem.FileSystem
+        const directory = yield* fs.makeTempDirectoryScoped({ prefix: "strider-test-" })
+        const profile = yield* Effect.scoped(Effect.gen(function*() {
+          const profile = yield* Launch.profileDirectory({ temporaryDirectory: directory }, "strider-chromium-")
+          assert.isTrue(profile.startsWith(`${directory}/strider-chromium-`), profile)
+          assert.isTrue(yield* fs.exists(profile))
+          return profile
+        }))
+        assert.isFalse(yield* fs.exists(profile))
+        // A userDataDir is the caller's, and used as it is
+        assert.strictEqual(yield* Launch.profileDirectory({ userDataDir: "/kept" }, "strider-chromium-"), "/kept")
+      }))
+
+    const environmentOf = Effect.fnUntraced(function*(options: Parameters<typeof Launch.spawn>[3]) {
+      const launched = yield* Launch.spawn(
+        process.execPath,
+        ["-e", "process.stderr.write(`env ${JSON.stringify(process.env)}\\n`)"],
+        "/tmp",
+        options
+      )
+      const line = yield* launched.stderrLine(/^env (.*)$/)
+      return JSON.parse(Option.getOrThrow(line)[1]!) as Record<string, string>
+    })
+
+    it.effect("starts the process with the environment given in place of its own, under what the launch sets", () =>
+      Effect.gen(function*() {
+        const replaced = yield* environmentOf({
+          environment: { TZ: "Asia/Tokyo", LEFT_OUT: undefined },
+          env: { WEBKIT_INSPECTOR_SERVER: "127.0.0.1:1" }
+        })
+        // Nothing of the launching process's environment
+        assert.strictEqual(replaced["TZ"], "Asia/Tokyo")
+        assert.strictEqual(replaced["WEBKIT_INSPECTOR_SERVER"], "127.0.0.1:1")
+        assert.notProperty(replaced, "LEFT_OUT")
+        assert.notProperty(replaced, "PATH")
+        // Without one, it inherits the launching process's
+        const inherited = yield* environmentOf({})
+        assert.strictEqual(inherited["PATH"], process.env["PATH"])
+      }))
+  })
+})
+
 describe("Launch proxies", () => {
   const http: Adapter.ProxyOptions = { scheme: "http", server: "proxy.test:8080", bypass: ["skip.test", ".internal"] }
 
