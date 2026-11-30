@@ -6857,6 +6857,52 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
       )
 
       it.effect(
+        "keeps hidden accessible description fallbacks separate from the name",
+        () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<button hidden title="Tooltip"></button><table hidden><caption>Caption</caption></table>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url)
+              const counts = yield* Effect.all([
+                page.getByRole("button", { name: "Tooltip", description: "Tooltip", includeHidden: true }).count,
+                page.getByRole("table", { name: "Caption", description: "Caption", includeHidden: true }).count
+              ], { concurrency: 1 })
+              assert.deepStrictEqual(counts, [0, 0])
+            }))
+          }),
+        timeout
+      )
+
+      it.effect(
+        "keeps accessible description name sources separate across includeHidden modes",
+        () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture(() => `<button title="Tooltip"><span hidden>Hidden name</span></button>`)
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url)
+              const visibleName = page.getByRole("button", { name: "Tooltip", exact: true })
+              const hiddenDescription = page.getByRole("button", {
+                name: "Hidden name",
+                description: "Tooltip",
+                exact: true,
+                includeHidden: true
+              })
+              const counts = yield* Effect.all([
+                hiddenDescription.count,
+                visibleName.and(hiddenDescription).count,
+                hiddenDescription.and(visibleName).count
+              ], { concurrency: 1 })
+              assert.deepStrictEqual(counts, [1, 1, 1])
+            }))
+          }),
+        timeout
+      )
+
+      it.effect(
         "expects accessible error messages only while the element is invalid",
         () =>
           Effect.gen(function*() {
