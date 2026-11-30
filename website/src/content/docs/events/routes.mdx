@@ -139,7 +139,7 @@ const blockMedia = Effect.fn("blockMedia")(function*(page: Page.Page) {
 
 - The browser can't read a `RegExp` or a `URLPattern` object, so while such a route is registered every request
   pauses, and Strider tests it against the pattern. Each request waits for that round trip, matched or not. A
-  string pattern pauses fewer, though it can still pause some it doesn't match, such as the URLs under a
+  string pattern can pause fewer, though it can still pause some it doesn't match, such as the URLs under a
   `URLPattern` string's fixed start.
 - A `RegExp`'s `g` and `y` flags are dropped, so each URL is tested from its start.
 - Neither is joined to the context's [`baseURL`](/docs/pages/contexts#a-base-url), as a relative string pattern is.

@@ -305,7 +305,7 @@ export interface UserContext extends ObservedUserContext {
    * cache is used again once the last such route is removed; an `"auth"` route leaves it alone.
    *
    * A `RegExp` or a `URLPattern` object, which the browser can't read, pauses every request of the context while
-   * the route is registered, and Strider tests each. A string pattern pauses fewer, though it can still pause some
+   * the route is registered, and Strider tests each. A string pattern can pause fewer, though it can still pause some
    * it doesn't match, such as every URL under a `URLPattern` string's fixed start.
    *
    * **Gotchas**
