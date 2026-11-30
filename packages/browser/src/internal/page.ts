@@ -24,7 +24,7 @@ import * as Option from "effect/Option"
 import { pipeArguments } from "effect/Pipeable"
 import type * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
-import type * as Deadline from "../Deadline.ts"
+import * as Deadline from "../Deadline.ts"
 import type * as Diagnostics from "../Diagnostics.ts"
 import type * as JSHandle from "../JSHandle.ts"
 import type * as Locator from "../Locator.ts"
@@ -224,6 +224,24 @@ export interface Driven<E> {
       document: Option.Option<Target.DocumentId>
     ) => Effect.Effect<Target.TargetGone, Deadline.Timeout>)
     | undefined
+}
+
+/** What `goto`'s options ask of the adapter's navigation, or why its referer isn't one. */
+export const navigateOptions = (
+  options: Page.GotoOptions | undefined
+): Adapter.NavigateOptions | Reason.InvalidInput => {
+  const referer = options?.referer
+  if (referer !== undefined && !URL.canParse(referer)) {
+    return new Reason.InvalidInput({
+      input: "referer",
+      expected: "an absolute URL",
+      hint: `${JSON.stringify(referer)} doesn't parse as one`
+    })
+  }
+  return {
+    referrer: referer === undefined ? Option.none() : Option.some(new URL(referer).href),
+    referrerPolicy: Option.fromUndefinedOr(options?.referrerPolicy)
+  }
 }
 
 /** Waits for a navigation the adapter started, then for `waitUntil` on the document it committed. */
@@ -513,13 +531,21 @@ export const make = (owner: PageOwner): Page.Page => {
           Operation.idNow()
         ))
       }
+      const navigation = navigateOptions(options)
+      if (navigation instanceof Reason.InvalidInput) {
+        return Effect.fail(pageError("Page.goto", navigation, Operation.idNow()))
+      }
       return navigateIn(
         self,
         "Page.goto",
         Option.some(Urls.reported(parsed.href)),
         (id) =>
-          Effect.map(adapter.navigate(entry.id, parsed.href, { referrer: Option.none() }), Option.some).pipe(
-            Effect.mapError((error) => failure("Page.goto", id, error))
+          Effect.map(adapter.navigate(entry.id, parsed.href, navigation), Option.some).pipe(
+            Effect.mapError((error) =>
+              !Deadline.isTimeout(error) && error.reason._tag === "InvalidInput"
+                ? pageError("Page.goto", error.reason, id)
+                : failure("Page.goto", id, error)
+            )
           ),
         options?.waitUntil ?? "commit",
         options?.accept ?? []
@@ -747,7 +773,7 @@ export const make = (owner: PageOwner): Page.Page => {
         Clock.isInstalled(runtime.timelines, entry.contextEntry) ? Option.some("UserContext.clock") : Option.none()
     }, entry),
     route: (<E, R, P extends Route.Phase = "request">(
-      pattern: Url.Pattern | string,
+      pattern: Url.Filter,
       handler: Route.Handler<E, R, P>,
       options?: Route.Options<P>
     ) =>

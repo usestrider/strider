@@ -180,7 +180,8 @@ const LocatorTypeId = "~@usestrider/browser/Locator"
  * An HTML drag the page dispatches, run in the isolated world with the element and the
  * target: untrusted events sharing one `DataTransfer`, in the order HTML's drag-and-drop model fires them, with a
  * drop only where the `dragover` was canceled. Its points are the positions given, from each padding box, or the
- * centres; the target's events go to the element at its point when that is in the target. Returns what came of it.
+ * centres; the target's events go to the element at its point when that is in the target. Returns what came of it:
+ * `"unsupported"`, before anything is dispatched, when the document has no native `DataTransfer` or `DragEvent`.
  */
 const syntheticDrag = (
   source: Element,
@@ -188,7 +189,8 @@ const syntheticDrag = (
   from: { readonly x: number; readonly y: number } | null,
   to: { readonly x: number; readonly y: number } | null,
   keys: { readonly altKey: boolean; readonly ctrlKey: boolean; readonly metaKey: boolean; readonly shiftKey: boolean }
-): "dropped" | "refused" | "canceled" => {
+): "dropped" | "refused" | "canceled" | "unsupported" => {
+  if (typeof DataTransfer !== "function" || typeof DragEvent !== "function") return "unsupported"
   const pointIn = (element: Element, position: { readonly x: number; readonly y: number } | null) => {
     const box = element.getBoundingClientRect()
     return position === null
@@ -224,6 +226,11 @@ const syntheticDrag = (
   fire(source, "dragend", end)
   return accepted ? "dropped" : "refused"
 }
+
+const syntheticDragOutcome = Evaluation.fromRemoteLiteral(
+  ["dropped", "refused", "canceled", "unsupported"],
+  "Locator.dragTo"
+)
 
 /** How a snapshot of this owner's page makes the locator for a ref. */
 export const locatorOn = (owner: Owner): Locate => (steps, label) => new LocatorImpl(owner, steps, label)
@@ -1262,6 +1269,97 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
     )
   }
 
+  drop(payload: Locator.DropPayload, options?: Locator.DropOptions) {
+    const operation = "Locator.drop"
+    const files = payload.files === undefined
+      ? []
+      : Array.isArray(payload.files)
+      ? payload.files as ReadonlyArray<FileInput.FileInput>
+      : [payload.files as FileInput.FileInput]
+    const data = Object.entries(payload.data ?? {})
+    const owner = this.owner
+    return this.act(
+      operation,
+      options,
+      { ...pointerChecks, rendered: false, stable: false, receivesPointer: false },
+      { _tag: "Point", position: options?.position ?? null, guard: false },
+      (_ready, _io, record) =>
+        Effect.gen({ self: this }, function*() {
+          const id = record.id
+          const invalid = (expected: string, hint: string) =>
+            Effect.fail(this.error(operation, new Reason.InvalidInput({ input: "payload", expected, hint }), id))
+          if (files.length === 0 && data.length === 0) {
+            return yield* invalid("files or data to drop", "The payload has neither")
+          }
+          const sources = files.map(FileInputImpl.source)
+          if (sources.some((from) => from._tag === "Remote")) {
+            return yield* invalid(
+              "FileInput.bytes or FileInput.local files",
+              "A dropped file is read on this machine and built in the page, so a path on the browser's machine can't be dropped"
+            )
+          }
+          const made = yield* Effect.forEach(
+            sources,
+            (from) => FileInputImpl.transferred(owner.runtime, from as Exclude<typeof from, { _tag: "Remote" }>)
+          ).pipe(Effect.mapError((reason) => this.error(operation, reason, id)))
+          const budget = record.budget
+          const found = yield* Runtime.element(owner.runtime, owner.page, this.steps, id, budget.at).pipe(
+            Effect.mapError((failure) => this.sendFailure(operation, failure, record))
+          )
+          // The element went between the checks and now: check again
+          if (found._tag !== "Found") return { retry: { _tag: "NoMatch" } } as const
+          const outcome = yield* FileInputImpl.drop(owner.runtime, found.node, made, {
+            data,
+            position: options?.position === undefined ? null : { x: options.position.x, y: options.position.y },
+            dispatch: record,
+            page: Option.some(owner.page),
+            at: budget.at,
+            id
+          }).pipe(Effect.mapError((failure) =>
+            failure._tag === "Gone"
+              ? failure.error
+              : failure._tag === "Deadline"
+              ? record.timeout(
+                record.dispatch._tag === "MayHaveBeenSent"
+                  ? Option.some("The page didn't answer before the deadline; the drop's events may have been sent")
+                  : Option.none()
+              )
+              : this.error(operation, failure.reason, id, record.dispatch)
+          ))
+          if (outcome === "unsupported") {
+            record.markNotSent()
+            return yield* Effect.fail(this.unsupportedDrag(operation, id))
+          }
+          yield* Effect.annotateCurrentSpan("browser.drop.outcome", outcome)
+          if (outcome === "refused") {
+            return yield* Effect.fail(this.error(
+              operation,
+              new Locator.DropRefused({
+                hint: "No dragover handler called preventDefault, so the element got dragleave and no drop"
+              }),
+              id
+            ))
+          }
+          return "done" as const
+        })
+    ).pipe(
+      Effect.annotateSpans({ "browser.drop.files": files.length, "browser.drop.data": data.length })
+    )
+  }
+
+  /** A drag or drop the document can't make: it has no native `DataTransfer` or `DragEvent` constructor. */
+  private unsupportedDrag(operation: string, id: Diagnostics.OperationId) {
+    return this.error(
+      operation,
+      new Reason.Unsupported({
+        capability: "dom.eventConstructor",
+        backend: this.owner.runtime.backend,
+        hint: "The target document does not provide the native DataTransfer and DragEvent constructors"
+      }),
+      id
+    )
+  }
+
   /**
    * An HTML drag the page dispatches: the element and the target resolved now, in one
    * document, and the drag's events sent there from the isolated world, sharing one `DataTransfer`.
@@ -1333,7 +1431,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           at: budget.at,
           id
         })
-        return yield* Evaluation.fromRemote(result)
+        return yield* syntheticDragOutcome(result)
       }).pipe(Effect.mapError((failure) =>
         failure._tag === "Gone"
           ? failure.error
@@ -1343,8 +1441,12 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
               ? Option.some("The page didn't answer before the deadline; the drag's events may have been sent")
               : Option.none()
           )
-          : this.error(operation, failure.reason, id)
+          : this.error(operation, failure.reason, id, record.dispatch)
       ))
+      if (outcome === "unsupported") {
+        record.markNotSent()
+        return yield* Effect.fail(this.unsupportedDrag(operation, id))
+      }
       yield* Effect.annotateCurrentSpan("browser.drag.outcome", String(outcome))
       return "done" as const
     })

@@ -55,6 +55,11 @@ const routes: Record<string, Route> = {
   // Any page: its HTML is the `html` parameter
   "/fixture": (request, response) =>
     html(response, new URL(request.url ?? "/", "http://site").searchParams.get("html") ?? ""),
+  // Any page, as `/fixture`, under a referrer policy that sends no referrer
+  "/no-referrer": (request, response) => {
+    response.writeHead(200, { "content-type": "text/html; charset=utf-8", "referrer-policy": "no-referrer" })
+    response.end(new URL(request.url ?? "/", "http://site").searchParams.get("html") ?? "")
+  },
   // Any page, as `/fixture`, under a policy that forbids eval
   "/csp": (request, response) => {
     response.writeHead(200, {

@@ -139,6 +139,8 @@ export const capabilities = (
       entry("prompts.kind", "supported"),
       entry("navigation.sameDocument", "supported"),
       entry("frames.readiness", "supported"),
+      entry("navigation.referrer", "supported"),
+      entry("navigation.referrerPolicy", "supported"),
       entry("navigation.traverse", "supported"),
       entry("frames.contentFrame", "supported"),
       entry("screenshot.format", "supported"),

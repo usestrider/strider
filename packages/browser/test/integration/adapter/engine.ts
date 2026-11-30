@@ -43,7 +43,7 @@ const open = Effect.fnUntraced(function*(
   const navigation = yield* adapter.navigate(
     page,
     `${served.origin}/fixture?html=${encodeURIComponent(html)}`,
-    { referrer: Option.none() }
+    { referrer: Option.none(), referrerPolicy: Option.none() }
   )
   const ended = yield* facts.when("NavigationEnded", (fact) => fact.navigation === navigation)
   assert(ended.outcome._tag === "Committed")
@@ -3682,7 +3682,8 @@ document.getElementById("outer").attachShadow({ mode: "open" }).innerHTML =
               const opened = yield* open(backend, "<p>first</p>", undefined, origin)
               const second = yield* opened.adapter.createPage(opened.context)
               const navigation = yield* opened.adapter.navigate(second, `${crossSite}/fixture`, {
-                referrer: Option.none()
+                referrer: Option.none(),
+                referrerPolicy: Option.none()
               })
               const ended = yield* opened.facts.when("NavigationEnded", (fact) =>
                 fact.navigation === navigation)
@@ -3759,7 +3760,8 @@ document.getElementById("outer").attachShadow({ mode: "open" }).innerHTML =
                 )
                 if (source === "previous document") {
                   const navigation = yield* opened.adapter.navigate(opened.page, `${crossSite}/fixture`, {
-                    referrer: Option.none()
+                    referrer: Option.none(),
+                    referrerPolicy: Option.none()
                   })
                   const ended = yield* opened.facts.when("NavigationEnded", (fact) =>
                     fact.navigation === navigation)

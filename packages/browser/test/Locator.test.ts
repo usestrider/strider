@@ -1231,7 +1231,10 @@ const guardCleanup = Effect.fnUntraced(function*(disarm: "gone" | "missing", end
     yield* Fiber.join(pending)
     yield* Deferred.await(cleaned)
     if (ends) {
-      yield* connection!.navigate(page.id, "https://example.test/next", { referrer: Option.none() })
+      yield* connection!.navigate(page.id, "https://example.test/next", {
+        referrer: Option.none(),
+        referrerPolicy: Option.none()
+      })
     }
     // Past the cleanup's default budget when nothing ends the document
     yield* TestClock.adjust(ends ? "1 second" : "10 minutes")
@@ -1509,7 +1512,10 @@ it.effect("evaluateAll uses the committed document for an empty match set after 
       const page = yield* Browser.newPage()
       const { entry, runtime } = Handles.page(page)
       const previous = Option.getOrThrow(yield* runtime.model.documentOf(entry.id))
-      acquire = runtime.model.adapter.navigate(entry.id, "https://example.test/committed", { referrer: Option.none() })
+      acquire = runtime.model.adapter.navigate(entry.id, "https://example.test/committed", {
+        referrer: Option.none(),
+        referrerPolicy: Option.none()
+      })
         .pipe(Effect.asVoid, Effect.orDie)
       assert.strictEqual(yield* page.locator(".absent").evaluateAll((elements) => elements.length), 0)
       const committed = Option.getOrThrow(yield* runtime.model.documentOf(entry.id))
@@ -1557,7 +1563,8 @@ it.effect("evaluateAll does not move an empty snapshot to a document committed a
       const { entry, runtime } = Handles.page(page)
       const searched = Option.getOrThrow(yield* runtime.model.documentOf(entry.id))
       beforeReply = runtime.model.adapter.navigate(entry.id, "https://example.test/replacement", {
-        referrer: Option.none()
+        referrer: Option.none(),
+        referrerPolicy: Option.none()
       }).pipe(Effect.asVoid, Effect.orDie)
       yield* page.locator(".absent").evaluateAll((elements) => elements.length)
       const current = Option.getOrThrow(yield* runtime.model.documentOf(entry.id))
