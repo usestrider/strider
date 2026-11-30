@@ -517,6 +517,8 @@ type ControlScreenshotOptions = ScreenshotOptions & {   // Page.screenshot's: se
   readonly animations?: "allow" | "disabled" | undefined // default "allow"
   readonly mask?: ReadonlyArray<Locator.ReadonlyLocator> | undefined   // default []
   readonly maskColor?: string | undefined                // default "#FF00FF"
+  readonly caret?: "hide" | "initial" | undefined        // default "hide"
+  readonly style?: string | undefined                    // default none; CSS for every frame and open shadow root
 }
 type ScreenshotFormat =                                  // quality exists only for JPEG and WebP
   | { readonly format?: "png" | undefined }              // default "png"
