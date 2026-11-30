@@ -498,6 +498,43 @@ describe("Chromium claims", () => {
       )
 
       it.effect(
+        "keeps caller-owned downloads after a failed temporary-directory reclaim",
+        () =>
+          Effect.gen(function*() {
+            const browser = yield* launch
+            const { origin } = yield* serve
+            const fs = yield* FileSystem.FileSystem
+            const directory = yield* fs.makeTempDirectoryScoped()
+            const { file, written } = yield* Effect.scoped(Effect.gen(function*() {
+              const original = yield* api.UserContext.create({ reclaimable: true, downloads: { directory } })
+              const claim = yield* api.UserContext.claim(original)
+              const failed = yield* Effect.scoped(api.UserContext.reclaim(claim, {
+                emulation: { viewport: { width: -1, height: 100 } }
+              })).pipe(Effect.exit)
+              assert.isTrue(Exit.isFailure(failed), "the invalid viewport must reject reclaim")
+              const page = yield* original.newPage
+              yield* page.goto(`${origin}/defaults`, { waitUntil: "load" })
+              const pending = yield* Download.next(page)
+              yield* page.getByText("Export").click()
+              const file = yield* pending
+              return { file, written: yield* file.path }
+            })).pipe(Effect.provide(browser.connect))
+            assert.isTrue(written.startsWith(`${directory}/`), "rollback restores the caller's directory")
+            assert.isTrue(yield* fs.exists(written))
+            const afterClose = yield* Effect.exit(file.path)
+            yield* file.delete
+            assert.deepStrictEqual(
+              {
+                path: Exit.isSuccess(afterClose) ? afterClose.value : undefined,
+                fileExists: yield* fs.exists(written)
+              },
+              { path: written, fileExists: false }
+            )
+          }),
+        60_000
+      )
+
+      it.effect(
         "reclaims a killed client's context, reapplies settings, and owns context cleanup",
         () =>
           Effect.gen(function*() {
