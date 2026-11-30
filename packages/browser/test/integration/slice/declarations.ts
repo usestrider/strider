@@ -1951,18 +1951,19 @@ export const declarations = (
           const { origin } = yield* site
           yield* Effect.scoped(Effect.gen(function*() {
             const device = Device.descriptors["Pixel 7"]
-            const created = Browser.newPage({ emulation: device })
+            const page = yield* SharedContext.newPage
+            const emulated = page.emulate(device)
             // A device's fields are declared in this order, and the first the backend can't apply is named
             for (const capability of ["emulation.viewport.mobile", "emulation.userAgent", "emulation.touch"]) {
               if (yield* supports(capability)) {
                 continue
               }
-              const error = yield* Effect.flip(created)
-              assert(Page.isPageError(error) && error.reason._tag === "Unsupported", String(error))
+              const error = yield* Effect.flip(emulated)
+              assert(Declaration.isDeclarationError(error) && error.reason._tag === "Unsupported", String(error))
               assert.strictEqual((error.reason as { capability: string }).capability, capability)
               return
             }
-            const page = yield* created
+            yield* emulated
             assert.deepStrictEqual(
               yield* run(
                 page,
