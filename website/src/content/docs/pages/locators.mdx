@@ -267,6 +267,24 @@ const amounts = Effect.fn("amounts")(function*(page: Page.ReadonlyPage) {
 
 A locator's `page` is the page it was built from, for a helper handed only the locator.
 
+`normalize` turns a locator into the one a person would write for its match: the element's test id, its role and
+name, its label, and so on, down to CSS and a position, whichever finds that element alone. It's how a
+[snapshot](/docs/agents/snapshots)'s ref, which names one element until the page renders it again, becomes a locator
+that keeps finding it:
+
+```ts
+import { Page, Snapshot } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const saveButton = Effect.fn("saveButton")(
+  function*(page: Page.Page, ref: Snapshot.RefId) {
+    const snapshot = yield* page.snapshot()
+    const save = yield* snapshot.ref(ref).normalize // such as page.getByRole("button", { name: "Save", exact: true })
+    yield* save.click()
+  }
+)
+```
+
 ## Labels
 
 `describe` gives a locator a label, which errors and [traces](/docs/tools/recordings#traces) show in place of its

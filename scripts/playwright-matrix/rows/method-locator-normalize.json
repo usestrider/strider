@@ -3,9 +3,15 @@
   "upstream": [
     "method:Locator.normalize"
   ],
-  "status": "missing",
-  "api": [],
-  "notes": "No corresponding Locator operation. Generic element evaluation can read DOM properties, but does not implement this contract’s actionability, atomicity or handle semantics.",
+  "status": "has",
+  "api": [
+    {
+      "module": "Locator",
+      "symbol": "ReadonlyLocator.normalize",
+      "url": "/docs/api/browser/Locator#ReadonlyLocator.normalize"
+    }
+  ],
+  "notes": "A value rather than a method. The locator is generated in the element's document from user-facing queries and checked to match it alone.",
   "capabilities": [],
   "audit": {
     "sources": [
