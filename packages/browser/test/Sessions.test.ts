@@ -306,6 +306,30 @@ describe("strider start's launch flags", () => {
       assert.isFalse(plain?.headed)
     }))
 
+  it.effect("preserves literal browser arguments through MCP forwarding and test export", () =>
+    Effect.gen(function*() {
+      const args = ["--value=a=b=c", "a b", "a\"b", "", "`literal`", "${literal}", "a\\b"]
+      const plan = yield* Mcp.parse(
+        ["mcp", "--start", "--chromium", "/bin/chromium", ...args.map((arg) => `--browser-arg=${arg}`)],
+        7,
+        {}
+      ).pipe(Effect.provide(NodeServices.layer))
+      assert.strictEqual(plan?._tag, "Start")
+      if (plan?._tag !== "Start") return
+      const parsed = yield* startFlags(plan.start.slice(3))
+      assert.deepStrictEqual(parsed?.browserArgs, args)
+      if (parsed === undefined) return
+      const { browser } = yield* Daemon.browserOf(parsed)
+      assert.strictEqual(
+        Daemon.launchSpec(browser),
+        " · browser args --value=a=b=c \"a b\" \"a\\\"b\" \"\" `literal` ${literal} a\\b"
+      )
+      const { text } = ExportTest.render({ name: "shop", browser, secrets: {}, state: undefined, steps: [] })
+      const literal = text.match(/args: (\[.*\])/u)?.[1]
+      assert.isDefined(literal)
+      assert.deepStrictEqual(JSON.parse(literal!), args)
+    }))
+
   it.effect("refuses a spaced --browser-arg whose argument starts with --, which reads as a flag of its own", () =>
     Effect.gen(function*() {
       const refused = yield* Effect.flip(startFlags(["--chromium", "/bin/chromium", "--browser-arg", "--lang=fr"]))
