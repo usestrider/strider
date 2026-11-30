@@ -17,7 +17,8 @@ describe("Chromium device descriptors", () => {
         const device = Device.descriptors["Pixel 7"]
         const page = yield* Browser.newPage({ emulation: device })
         yield* page.goto(
-          "data:text/html,<meta name='viewport' content='width=device-width,initial-scale=1'><body>x</body>"
+          "data:text/html,<meta name='viewport' content='width=device-width,initial-scale=1'><body>x</body>",
+          { waitUntil: "load" }
         )
         const seen = yield* page.evaluateInMainWorld(() => ({
           width: innerWidth,
