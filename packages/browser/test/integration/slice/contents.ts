@@ -1099,6 +1099,24 @@ export const contents = (
           assert.strictEqual(yield* frame.locator("div").locator(frame.locator("input")).readValue, "inner")
         }), timeout)
 
+      it.effect("boolean locator operands start in the entered frame document", () =>
+        Effect.gen(function*() {
+          const { origin, crossSite } = yield* site
+          const page = yield* SharedContext.newPage
+          const child = fixtureUrl(crossSite, "<a>A</a><b>B</b><b>C</b>")
+          yield* page.goto(fixtureUrl(origin, `<a>Parent A</a><b>Parent B</b><iframe src="${child}"></iframe>`), {
+            waitUntil: "load"
+          })
+          const frame = page.frame(page.locator("iframe"))
+          const union = frame.locator("a").or(frame.locator("b"))
+          assert.deepStrictEqual(
+            yield* Effect.forEach(yield* union.all, (item) =>
+              item.readText),
+            ["A", "B", "C"]
+          )
+          assert.strictEqual(yield* frame.locator("b").and(frame.locator("b").first).readText, "B")
+        }), timeout)
+
       it.effect("a locator names the page it was built from, at the access it was built with", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
@@ -2268,9 +2286,7 @@ export const contents = (
             // A promise is held as itself, never waited for, and a thenable's `then` never runs
             for (const key of ["resolved", "pending"]) {
               assert.strictEqual(
-                yield* properties.get(key)!.evaluate((value) =>
-                  value instanceof Promise
-                ),
+                yield* properties.get(key)!.evaluate((value) => value instanceof Promise),
                 true
               )
             }
@@ -2319,7 +2335,8 @@ export const contents = (
             const worlds = yield* supports("isolatedWorlds")
             const crossed = reasonOf(
               yield* Effect.exit(page.evaluate(
-                (value: { answer: number }) => value.answer,
+                (value: { answer: number }) =>
+                  value.answer,
                 secret as unknown as {
                   answer: number
                 }
