@@ -542,7 +542,11 @@ const ExactMatcher = Schema.TaggedStruct("String", { value: Schema.String, exact
 type NormalizedStep = typeof NormalizedStep.Type
 const NormalizedStep = Schema.Union([
   Schema.TaggedStruct("TestId", { matcher: ExactMatcher, attribute: Schema.String }),
-  Schema.TaggedStruct("Role", { role: Schema.String, name: Schema.NullOr(ExactMatcher), includeHidden: Schema.Boolean }),
+  Schema.TaggedStruct("Role", {
+    role: Schema.String,
+    name: Schema.NullOr(ExactMatcher),
+    includeHidden: Schema.Boolean
+  }),
   Schema.TaggedStruct("Label", { matcher: ExactMatcher }),
   Schema.TaggedStruct("Placeholder", { matcher: ExactMatcher }),
   Schema.TaggedStruct("AltText", { matcher: ExactMatcher }),
