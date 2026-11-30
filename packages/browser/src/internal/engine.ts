@@ -55,6 +55,7 @@ export type Step =
     readonly _tag: "Role"
     readonly role: string
     readonly name: TextMatcher | null
+    readonly description: TextMatcher | null
     readonly includeHidden: boolean
     readonly level?: number | undefined
     readonly checked?: boolean | undefined
@@ -569,6 +570,7 @@ const NormalizedStep = Schema.Union([
   Schema.TaggedStruct("Role", {
     role: Schema.String,
     name: Schema.NullOr(ExactMatcher),
+    description: Schema.Null,
     includeHidden: Schema.Boolean
   }),
   Schema.TaggedStruct("Label", { matcher: ExactMatcher }),
@@ -2180,6 +2182,7 @@ export function engine(render: (root: SnapNode) => string) {
   const nameCache = new Map<Element, string>()
   const hiddenNameCache = new Map<Element, string>()
   const descriptionCache = new Map<Element, string>()
+  const hiddenDescriptionCache = new Map<Element, string>()
   /** An element's accessible name, as a flat string. With `includeHidden`, hidden descendants count too. */
   const accessibleName = (element: Element, includeHidden: boolean): string => {
     const cache = includeHidden ? hiddenNameCache : nameCache
@@ -2239,27 +2242,28 @@ export function engine(render: (root: SnapNode) => string) {
    * `aria-describedby` names, when any exists, even if their text is empty; else `aria-description`, when
    * present; else, when it didn't give the name, a table's caption or a button, submit or reset input's value;
    * else a summary element's content, when `aria-label` or `aria-labelledby` gave the name; else the title, when
-   * it isn't the name.
+   * it isn't the name. With `includeHidden`, a hidden element has its description too, and hidden content counts.
    */
-  const accessibleDescription = (element: Element): string => {
-    const cached = descriptionCache.get(element)
+  const accessibleDescription = (element: Element, includeHidden: boolean): string => {
+    const cache = includeHidden ? hiddenDescriptionCache : descriptionCache
+    const cached = cache.get(element)
     if (cached !== undefined) return cached
     const compute = (): string => {
-      if (hiddenFromAccessibility(element)) return ""
-      const referenced = referencedText(element, "aria-describedby", false)
+      if (!includeHidden && hiddenFromAccessibility(element)) return ""
+      const referenced = referencedText(element, "aria-describedby", includeHidden)
       if (referenced !== null) return referenced
       const attribute = dom.getAttribute(element, "aria-description")
       if (attribute !== null) return attribute
-      accessibleName(element, false)
+      accessibleName(element, includeHidden)
       const source = nameSources.get(element)
       // The host language's source, when the element has one and it didn't give the name, wins even when empty.
       if (source !== "native" && source !== "content") {
         if (element instanceof HTMLTableElement) {
           const caption = Array.from(dom.children(element)).find((child) => dom.localName(child) === "caption")
-          if (caption !== undefined) return nameOfElement(caption, referenceContext(caption, false))
+          if (caption !== undefined) return nameOfElement(caption, referenceContext(caption, includeHidden))
         } else if (dom.localName(element) === "summary") {
           if (source === "label") {
-            const context = referenceContext(element, false)
+            const context = referenceContext(element, includeHidden)
             context.visited.add(element)
             return contentOf(element, context)
           }
@@ -2270,7 +2274,7 @@ export function engine(render: (root: SnapNode) => string) {
       return source === "title" ? "" : dom.getAttribute(element, "title") ?? ""
     }
     const description = flatString(compute())
-    descriptionCache.set(element, description)
+    cache.set(element, description)
     return description
   }
 
@@ -2479,6 +2483,8 @@ export function engine(render: (root: SnapNode) => string) {
         return under.filter((element) =>
           roleOf(element) === step.role && (step.includeHidden || !hiddenFromAccessibility(element)) &&
           (step.name === null || matches(step.name, collapse(accessibleName(element, step.includeHidden)))) &&
+          (step.description === null ||
+            matches(step.description, collapse(accessibleDescription(element, step.includeHidden)))) &&
           (step.level === undefined || levelOf(element) === step.level) &&
           (step.checked === undefined || checkedState(element).state === step.checked) &&
           (step.pressed === undefined || pressedOf(element) === step.pressed) &&
@@ -4031,7 +4037,7 @@ export function engine(render: (root: SnapNode) => string) {
       case "AccessibleDescription":
       case "AccessibleErrorMessage": {
         const text = expectation._tag === "AccessibleDescription"
-          ? accessibleDescription(element)
+          ? accessibleDescription(element, false)
           : accessibleErrorMessage(element)
         const matches = accessibleTextMatches(text, expectation.expected, expectation.ignoreCase)
         return { passed: expectation.not ? !matches : matches, observed: text }
@@ -4489,6 +4495,7 @@ export function engine(render: (root: SnapNode) => string) {
     hiddenNameCache.clear()
     nameSources.clear()
     descriptionCache.clear()
+    hiddenDescriptionCache.clear()
     inertness = undefined
     inertAncestors.clear()
     insideModal.clear()
@@ -4874,7 +4881,13 @@ export function engine(render: (root: SnapNode) => string) {
       const role = roleOf(target)
       if (role !== null && role !== "generic" && role !== "none" && role !== "presentation") {
         const name = collapse(accessibleName(target, false))
-        yield [{ _tag: "Role", role, name: name === "" ? null : exact(name), includeHidden: false }]
+        yield [{
+          _tag: "Role",
+          role,
+          name: name === "" ? null : exact(name),
+          description: null,
+          includeHidden: false
+        }]
       }
       const label = labelTexts(target).find((text) => text !== "")
       if (label !== undefined) yield [{ _tag: "Label", matcher: exact(label) }]
@@ -5195,6 +5208,7 @@ export function engine(render: (root: SnapNode) => string) {
       hiddenNameCache.clear()
       nameSources.clear()
       descriptionCache.clear()
+      hiddenDescriptionCache.clear()
       inertness = undefined
       inertAncestors.clear()
       insideModal.clear()
