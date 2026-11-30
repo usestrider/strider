@@ -1275,6 +1275,8 @@ appears. Returned refs retain their normal stale-ref guarantees if a field is re
 Rejected: inventing an implicit textbox role, which would change ordinary role queries; naming the field
 "Password", which would replace or invent an accessible name; and including its value, even under local capture.
 
+<a id="launch-profile-replaces-ignored-defaults"></a>
+
 ## Configure a launch's default context at launch, borrowed and never owned
 
 A launch takes `defaultContext`, the options `newContext` takes, and applies them to the default context before the
