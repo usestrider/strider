@@ -95,7 +95,10 @@ type World = Effect.Success<typeof open>
 
 const realmOf = Effect.fnUntraced(function*(world: World, page: Target.NavigableId) {
   const served = yield* site
-  const navigation = yield* world.adapter.navigate(page, `${served.origin}/hello`, { referrer: Option.none() })
+  const navigation = yield* world.adapter.navigate(page, `${served.origin}/hello`, {
+    referrer: Option.none(),
+    referrerPolicy: Option.none()
+  })
   const ended = yield* world.facts.when("NavigationEnded", (fact) => fact.navigation === navigation)
   assert(ended.outcome._tag === "Committed")
   return yield* world.adapter.realm(ended.outcome.document, { _tag: "Main" })
@@ -399,7 +402,8 @@ describe("Firefox window reuse", () => {
             const a = yield* world.context()
             const page = yield* world.adapter.createPage(a)
             const navigation = yield* world.adapter.navigate(page, `${served.origin}/beforeunload`, {
-              referrer: Option.none()
+              referrer: Option.none(),
+              referrerPolicy: Option.none()
             })
             const ended = yield* world.facts.when("NavigationEnded", (fact) => fact.navigation === navigation)
             assert(ended.outcome._tag === "Committed")

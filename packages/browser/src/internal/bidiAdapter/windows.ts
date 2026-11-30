@@ -117,8 +117,8 @@ const mayBeBlank = (state: State, info: BrowsingContext.Info): boolean =>
  * Holds back a context the adapter learns of, by its creation event or a rebuild from the tree, when it could be a
  * blank tab whose creation hasn't answered, and says whether it did. It is held with the frames it was found with,
  * and a frame created in a held context is held in it. A context seen again while held, as by a rebuild after its
- * creation event, is refreshed from the newer view, keeping the frames held since. The creation's reply settles it: the blank tab is dropped, and
- * any other context is folded then, with its frames.
+ * creation event, is refreshed from the newer view, keeping the frames held since. The creation's reply settles it:
+ * the blank tab is dropped, and any other context is folded then, with its frames.
  */
 export const hold = (state: State, info: BrowsingContext.Info, adopted: boolean): boolean => {
   if (state.navigables.has(info.context)) return false
