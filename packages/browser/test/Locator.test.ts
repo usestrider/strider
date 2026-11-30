@@ -254,7 +254,7 @@ describe("Locator.description", () => {
       assert.isTrue(Option.isNone(described.first.description))
     }).pipe(Effect.scoped, Effect.provide(Browser.layerTest(""))))
 
-  it.effect("leaves errors and traces naming the label", () =>
+  it.effect("prints the label in String(locator)", () =>
     Effect.gen(function*() {
       const page = yield* Browser.newPage()
       assert.strictEqual(String(page.locator("#x").describe("the x")), "Locator(the x)")
