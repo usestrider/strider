@@ -6,6 +6,7 @@ import * as Option from "effect/Option"
 import { vi } from "vitest"
 import * as Adapter from "../src/internal/adapter.ts"
 import * as BrowserImpl from "../src/internal/browser.ts"
+import * as Evaluation from "../src/internal/evaluation.ts"
 import * as Execution from "../src/internal/execution.ts"
 import * as Fake from "../src/internal/fake.ts"
 import * as Runtime from "../src/internal/runtime.ts"
@@ -18,7 +19,9 @@ for (
     "unexpected bigint drop result",
     "unexpected opaque drop result",
     "unanswered data drop",
-    "unanswered file drop"
+    "unanswered file drop",
+    "unanswered data drop, at the operation's deadline",
+    "unanswered file drop, at the operation's deadline"
   ] as const
 ) {
   it.live(`Locator.drop: ${scenario}`, () => {
@@ -80,11 +83,26 @@ for (
           element.mockRestore()
         })
       )
+      // The drop's own wait for its reply and the operation's wait end at one instant, and either may end first.
+      // Here the drop's call is sent and never ends on its own, so the operation's wait always ends it.
+      if (scenario.endsWith("at the operation's deadline")) {
+        const call = Evaluation.call
+        const unbounded = vi.spyOn(Evaluation, "call").mockImplementation((runtime, options) =>
+          options.functionDeclaration.includes("function dropCollected")
+            ? Effect.suspend(() => {
+              dispatched++
+              options.dispatch?.markSent()
+              return Effect.never
+            })
+            : call(runtime, options)
+        )
+        yield* Effect.addFinalizer(() => Effect.sync(() => unbounded.mockRestore()))
+      }
       const page = yield* Browser.newPage()
       const action = scenario === "missing upload collector"
         ? page.locator("#zone").setInputFiles(FileInput.bytes("large.txt", "text/plain", new Uint8Array(65_537)))
         : page.locator("#zone").drop(
-          scenario === "unanswered data drop" || scenario.startsWith("unexpected")
+          scenario.startsWith("unanswered data drop") || scenario.startsWith("unexpected")
             ? { data: { "text/plain": "hello" } }
             : { files: FileInput.bytes("hello.txt", "text/plain", new TextEncoder().encode("hello")) }
         )
