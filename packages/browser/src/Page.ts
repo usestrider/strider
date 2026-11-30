@@ -198,6 +198,36 @@ export const FrameTree: Schema.Codec<FrameTree, FrameTreeEncoded> = Schema.Struc
  * Stock WebKit captures PNG only, and refuses JPEG and WebP as `Unsupported`. Settings that change the page during
  * the capture need control access: `ControlScreenshotOptions`.
  *
+ * Every capture hides the blinking caret of a focused field, so two captures of the same page give the same
+ * image. For its length, it adopts a stylesheet that makes the caret transparent into each frame's document and
+ * open shadow root, and removes it after. Only a page you control can keep the caret, with
+ * `ControlScreenshotOptions`' `caret: "initial"`.
+ *
+ * A clip or an element is captured beyond the viewport unless `beyondViewport` is `false`, which cuts it to the
+ * part the viewport shows: the image covers that part alone, and the clip's coordinates stay the page's. A clip's
+ * `scale` multiplies the image's pixels, after `scale: "css"` or `"device"` sets them.
+ *
+ * **Gotchas**
+ *
+ * Firefox and WebKit capture a clip at its size only, so a clip `scale` other than 1 fails there with
+ * `Unsupported` (`screenshot.clipScale`).
+ *
+ * **Example** (Capturing the visible part of a banner at twice its size)
+ *
+ * ```ts import.meta.vitest
+ * import { Page, Pixels } from "@usestrider/browser"
+ * import { Effect } from "effect"
+ *
+ * const captureBanner = Effect.fn("captureBanner")(function*(page: Page.ReadonlyPage) {
+ *   const [x, y] = [Pixels.Css.make(0), Pixels.Css.make(0)]
+ *   const [width, height] = [Pixels.Css.make(800), Pixels.Css.make(120)]
+ *   return yield* page.screenshot({
+ *     area: { clip: { x, y, width, height, scale: 2 } },
+ *     beyondViewport: false
+ *   })
+ * })
+ * ```
+ *
  * **Example** (Capturing the full page as WebP)
  *
  * ```ts import.meta.vitest
@@ -221,8 +251,8 @@ export const FrameTree: Schema.Codec<FrameTree, FrameTreeEncoded> = Schema.Struc
 export type ScreenshotOptions = ScreenshotFormat & {
   /**
    * What to capture: `"viewport"`, `"fullPage"`, `{ clip }`, a rectangle of the page in CSS pixels, or
-   * `{ element }`, the one element a locator matches. An element is captured beyond the viewport if needed, never
-   * by scrolling.
+   * `{ element }`, the one element a locator matches. A clip or an element is captured beyond the viewport if
+   * needed, unless `beyondViewport` is `false`, never by scrolling.
    *
    * @default "viewport"
    */
@@ -235,6 +265,14 @@ export type ScreenshotOptions = ScreenshotFormat & {
         readonly y: Pixels.Css
         readonly width: Pixels.Css
         readonly height: Pixels.Css
+        /**
+         * A multiplier of the image's pixels: a positive, finite number. Anything else fails the capture with
+         * `InvalidInput`, and a scale other than 1 is `Unsupported` on Firefox and WebKit
+         * (`screenshot.clipScale`).
+         *
+         * @default 1
+         */
+        readonly scale?: number | undefined
       }
       readonly element?: never
     }
@@ -252,11 +290,20 @@ export type ScreenshotOptions = ScreenshotFormat & {
    * @default false
    */
   readonly omitBackground?: boolean | undefined
+  /**
+   * Whether a clip or an element is captured beyond the viewport: `false` cuts it to the part the viewport shows.
+   * An area wholly out of view then fails the capture with `InvalidInput`, and so does `"fullPage"`. It changes
+   * nothing on `"viewport"`.
+   *
+   * @default true
+   */
+  readonly beyondViewport?: boolean | undefined
 }
 
 /**
  * Settings for `screenshot` on a page you control: `ScreenshotOptions`, and the settings that change the page while
- * it is captured: stopping its animations and hiding elements behind a box.
+ * it is captured: stopping its animations, hiding elements behind a box, whether the text caret shows, and CSS
+ * applied for the capture.
  *
  * **Details**
  *
@@ -267,12 +314,25 @@ export type ScreenshotOptions = ScreenshotFormat & {
  * matches nothing hides nothing and isn't an error. A `maskColor` that isn't a CSS color fails the capture with
  * `InvalidInput` before any box is drawn.
  *
+ * A capture hides the blinking caret of a focused field unless `caret` is `"initial"`, so two captures of the
+ * same page give the same image. A focused element whose own `!important` caret color the stylesheet can't
+ * override, or one focused during the capture, gets a transparent caret in its inline style, and its style is put
+ * back once no capture of the page is hiding the caret.
+ * `style` is a stylesheet applied to every frame's document and each open shadow root for the capture, before
+ * the element's box and the masks are measured: use it to hide what changes from run to run, such as a clock.
+ * CSS it can't parse is dropped, as the browser drops it, and `@import` rules are ignored.
+ *
  * **Gotchas**
  *
- * The boxes are drawn into the page for the capture, so a headed browser shows them for that long, and the page's
- * scripts can see the change. They are removed once it ends, however it ends, from each frame that answers within
- * 5 seconds: a frame that doesn't keeps its boxes, and the capture still returns its image or its error. They
- * don't cover what the browser draws above the page, such as an open `<dialog>` or popover.
+ * The boxes and the stylesheet are put into the page for the capture, so a headed browser shows them for that
+ * long, and the page's scripts can see the change: the stylesheet is in `adoptedStyleSheets`. They are removed
+ * once it ends, however it ends, from each frame that answers within 5 seconds: a frame that doesn't keeps them,
+ * and the capture still returns its image or its error. The boxes don't cover what the browser draws above the
+ * page, such as an open `<dialog>` or popover; the stylesheet applies there as anywhere. The stylesheet reaches
+ * the documents and open shadow roots there are when the capture starts: a shadow root attached during it
+ * doesn't take `style`, though its elements still inherit the hidden caret unless the root sets its own
+ * `caret-color`. A `ReadonlyPage`'s capture hides the caret the same way, since it is the same capture, but only
+ * a page you control can show it with `caret: "initial"`.
  *
  * **Example** (Hiding every avatar in black)
  *
@@ -287,6 +347,21 @@ export type ScreenshotOptions = ScreenshotFormat & {
  *     maskColor: "black"
  *   }
  *   return yield* page.screenshot(options)
+ * })
+ * ```
+ *
+ * **Example** (Hiding a clock and keeping the caret)
+ *
+ * ```ts import.meta.vitest
+ * import { Page } from "@usestrider/browser"
+ * import { Effect } from "effect"
+ *
+ * const captureEditor = Effect.fn("captureEditor")(function*(page: Page.Page) {
+ *   yield* page.getByRole("textbox", { name: "Message" }).focus()
+ *   return yield* page.screenshot({
+ *     style: "#clock { visibility: hidden }",
+ *     caret: "initial"
+ *   })
  * })
  * ```
  *
@@ -354,6 +429,20 @@ export type ControlScreenshotOptions = ScreenshotOptions & {
    * @default "#FF00FF"
    */
   readonly maskColor?: string | undefined
+  /**
+   * Whether a focused field's text caret shows: `"hide"` makes it transparent for the capture, and `"initial"`
+   * leaves it as the page draws it. Anything else fails the capture with `InvalidInput`.
+   *
+   * @default "hide"
+   */
+  readonly caret?: "hide" | "initial" | undefined
+  /**
+   * CSS applied to every frame and open shadow root of the page for the length of the capture: those there are
+   * when it starts, not a shadow root attached during it.
+   *
+   * @default undefined
+   */
+  readonly style?: string | undefined
 }
 
 /**
@@ -946,6 +1035,13 @@ export interface ReadonlyPage extends ObservedPage, Locator.Queries<Locator.Read
   ): Effect.Effect<Snapshot.Snapshot<Locator.ReadonlyLocator>, PageError | Target.TargetGone | Deadline.Timeout>
   /**
    * A screenshot; the viewport as PNG unless options say otherwise.
+   *
+   * **Details**
+   *
+   * The capture hides the blinking caret of a focused field: for its length, it adopts a stylesheet into each
+   * frame's document and open shadow root that makes the caret transparent, and removes it once the capture ends,
+   * from each frame that answers within 5 seconds. A headed browser shows the change for that long, and the
+   * page's scripts can see it.
    *
    * **Gotchas**
    *

@@ -813,6 +813,8 @@ export interface ScreenshotOptions {
   readonly fullPage: boolean
   /** One image pixel per CSS pixel, or per device pixel (`screenshot.cssScale`). */
   readonly scale: "css" | "device"
+  /** A multiplier of a clip's image pixels, over `scale`: 1 unless a clip is given (`screenshot.clipScale`). */
+  readonly clipScale: number
   /** The default white background made transparent (`screenshot.omitBackground`). */
   readonly omitBackground: boolean
 }

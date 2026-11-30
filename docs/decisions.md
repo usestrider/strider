@@ -2094,6 +2094,17 @@ the usual default, so `Numpad1` types `1`. A backend that can't send a key refus
 capability table. A `{ location }` option on a key value (`press("Control", { location: "right" })`) was rejected:
 it can't name a letter key by place regardless of layout, and code that drives keys by `code` would need translating.
 
+## A capture hides the caret by default
+
+`Page.screenshot` hides a focused field's text caret unless `caret` is `"initial"`, by adopting a stylesheet that makes
+`caret-color` transparent into every frame's document and open shadow root for the length of the capture, with the
+caller's `style` in the same stylesheet. Chromium paints the blinking caret into a capture, so without it two captures
+of the same page differ by whether the caret was on, and a screenshot baseline fails by timing. A `ReadonlyPage`'s
+capture is the same operation, since a subtype never changes what an inherited member does, so it hides the caret
+too, though only control can opt out. Rejected: showing the caret by default, as Puppeteer does, which leaves every
+capture of a focused field to chance on Chromium; and a `<style>` element per document, which `readHtml` and queries
+would see, where an adopted stylesheet adds no node.
+
 ## A plain HAR's files stay in its directory
 
 A plain HAR names its body files by `_file`, relative to its directory, and `Route.fromHar` reads only files whose

@@ -515,6 +515,8 @@ export type Request =
   | { readonly op: "animationsResume"; readonly token: string }
   /** The document's doctype and HTML. */
   | { readonly op: "html" }
+  /** The part of the document the viewport shows, in the document's CSS pixels, scrollbars excluded. */
+  | { readonly op: "viewport" }
   /** Draws the page's overlays as they now are, over the document, or removes them all when there are none. */
   | { readonly op: "overlay"; readonly overlays: ReadonlyArray<OverlayItem>; readonly hidden: boolean }
   /**
@@ -524,6 +526,16 @@ export type Request =
   | { readonly op: "mask"; readonly steps: ReadonlyArray<Step>; readonly color: string; readonly token: string }
   /** Removes the boxes `mask` drew with this token, and no others. */
   | { readonly op: "unmask"; readonly token: string }
+  /**
+   * Adopts a stylesheet of `css` into the document and each of its open shadow roots, for a capture: it stays
+   * until `unstyle` with the same token. With `caret`, a focused element whose caret the stylesheet can't hide,
+   * such as one whose own inline declaration is `!important`, gets a transparent caret in its inline style too,
+   * as does each element focused while any capture holds the caret hidden; those come back as they were when the
+   * last such capture is unstyled. A token already styled adds nothing.
+   */
+  | { readonly op: "style"; readonly css: string; readonly caret: boolean; readonly token: string }
+  /** Removes the stylesheet `style` adopted with this token, and no other. */
+  | { readonly op: "unstyle"; readonly token: string }
 
 /** One overlay: the caller's HTML, or a chapter's title card, fading out once it is `leaving`. */
 export type OverlayItem =
@@ -625,6 +637,8 @@ export const Response = Schema.Union([
   Schema.TaggedStruct("Masked", { count: Schema.Number }),
   /** A `mask` whose color isn't a CSS color: nothing was drawn. */
   Schema.TaggedStruct("InvalidColor", {}),
+  /** A `style` adopted, or an `unstyle` removed. */
+  Schema.TaggedStruct("Styled", {}),
   Schema.TaggedStruct("Inserted", { inserted: Schema.Boolean }),
   /** The focused element is the `index`th of the document's frames, in the order a `"iframe, frame"` query finds them. */
   Schema.TaggedStruct("InFrame", { index: Schema.Number }),
@@ -702,6 +716,9 @@ export const Response = Schema.Union([
   Schema.TaggedStruct("Rect", {
     rect: Schema.Struct({ x: Schema.Number, y: Schema.Number, width: Schema.Number, height: Schema.Number }),
     scroll: Point
+  }),
+  Schema.TaggedStruct("Viewport", {
+    rect: Schema.Struct({ x: Schema.Number, y: Schema.Number, width: Schema.Number, height: Schema.Number })
   }),
   Schema.TaggedStruct("StaleRef", { why: Stale })
 ])
@@ -1066,6 +1083,141 @@ export function engine(render: (root: SnapNode) => string) {
       maskHost = maskRoot = null
     }
     return { _tag: "Masked", count: 0 }
+  }
+
+  /**
+   * Each capture's stylesheet, by its token, and the roots it was adopted into. An adopted stylesheet adds no node,
+   * so the document's HTML and queries never see it.
+   */
+  const captureStyles = new Map<
+    string,
+    {
+      readonly sheet: CSSStyleSheet
+      readonly roots: Array<DocumentOrShadowRoot>
+      /** Whether the capture holds the caret hidden. */
+      readonly caret: boolean
+    }
+  >()
+  /**
+   * The page's one inline caret override, shared by every capture that hides the caret: the tokens holding it,
+   * and each element it made transparent, with its inline caret color, priority and `style` attribute before. It
+   * follows focus while held, and puts every element back when the last capture lets go.
+   */
+  const caretTokens = new Set<string>()
+  const caretSaved = new Map<
+    HTMLElement,
+    { readonly value: string; readonly priority: string; readonly attribute: boolean }
+  >()
+  const StyleSheet = CSSStyleSheet
+  const styleDom = {
+    replaceSync: method(CSSStyleSheet.prototype, "replaceSync"),
+    adopted: (root: DocumentOrShadowRoot) =>
+      Object.getOwnPropertyDescriptor(
+        root instanceof ShadowRoot ? ShadowRoot.prototype : Document.prototype,
+        "adoptedStyleSheets"
+      )!,
+    shadowActiveElement: getter(ShadowRoot.prototype, "activeElement"),
+    getPropertyValue: method(CSSStyleDeclaration.prototype, "getPropertyValue"),
+    getPropertyPriority: method(CSSStyleDeclaration.prototype, "getPropertyPriority"),
+    setProperty: method(CSSStyleDeclaration.prototype, "setProperty"),
+    removeProperty: method(CSSStyleDeclaration.prototype, "removeProperty"),
+    removeAttribute: method(Element.prototype, "removeAttribute"),
+    style: getter(HTMLElement.prototype, "style")
+  }
+  /**
+   * The focused element, inside the open shadow roots that hold it: the only one that paints a caret. Each open
+   * shadow root on the way is passed to `visit`.
+   */
+  const deepActiveElement = (visit?: (shadow: ShadowRoot) => void): Element | null => {
+    let element = dom.activeElement(document)
+    for (;;) {
+      const shadow = element === null ? null : dom.shadowRoot(element)
+      const inner = shadow === null ? null : styleDom.shadowActiveElement(shadow)
+      if (inner === null || inner === undefined) return element
+      visit?.(shadow!)
+      element = inner
+    }
+  }
+  /**
+   * Makes the focused element's caret transparent in its inline style when the stylesheet couldn't, as an inline
+   * `!important` color or a stronger `!important` rule keeps it, recording what it was the first time. It is
+   * applied again on every focus, as the page may have changed the inline color since.
+   */
+  const hideFocusedCaret = () => {
+    const element = deepActiveElement(followFocusIn)
+    if (!(element instanceof HTMLElement)) return
+    const color = getComputedStyle(element).caretColor
+    if (color === "transparent" || color === "rgba(0, 0, 0, 0)") return
+    const declaration = styleDom.style(element)
+    if (!caretSaved.has(element)) {
+      caretSaved.set(element, {
+        value: styleDom.getPropertyValue(declaration, "caret-color"),
+        priority: styleDom.getPropertyPriority(declaration, "caret-color"),
+        attribute: dom.hasAttribute(element, "style")
+      })
+    }
+    styleDom.setProperty(declaration, "caret-color", "transparent", "important")
+  }
+  /**
+   * The open shadow roots listened to while the caret is held, besides the document. Focus moving between two
+   * elements of one shadow root never leaves it, as `focusin`'s target and related target both retarget to the
+   * host, so each root focus is in or enters gets a listener of its own.
+   */
+  const caretRoots = new Set<ShadowRoot>()
+  const onFocusIn = () => hideFocusedCaret()
+  const followFocusIn = (shadow: ShadowRoot) => {
+    if (caretRoots.has(shadow)) return
+    caretRoots.add(shadow)
+    dom.addEventListener(shadow, "focusin", onFocusIn, true)
+  }
+  const holdCaret = (token: string) => {
+    if (caretTokens.size === 0) dom.addEventListener(document, "focusin", onFocusIn, true)
+    caretTokens.add(token)
+    hideFocusedCaret()
+  }
+  const releaseCaret = (token: string) => {
+    if (!caretTokens.delete(token) || caretTokens.size > 0) return
+    dom.removeEventListener(document, "focusin", onFocusIn, true)
+    for (const shadow of caretRoots) dom.removeEventListener(shadow, "focusin", onFocusIn, true)
+    caretRoots.clear()
+    // An element that left the document is put back too, so nothing of the capture's stays on it
+    for (const [element, saved] of caretSaved) {
+      const declaration = styleDom.style(element)
+      if (saved.value === "") styleDom.removeProperty(declaration, "caret-color")
+      else styleDom.setProperty(declaration, "caret-color", saved.value, saved.priority)
+      // An element that had no style attribute is left without one
+      if (!saved.attribute && declaration.length === 0) styleDom.removeAttribute(element, "style")
+    }
+    caretSaved.clear()
+  }
+  const style = (request: Extract<Request, { op: "style" }>): Response => {
+    if (captureStyles.has(request.token)) return { _tag: "Styled" }
+    const sheet = new StyleSheet()
+    styleDom.replaceSync(sheet, request.css)
+    const roots: Array<DocumentOrShadowRoot> = [document]
+    for (const element of elementsUnder(document)) {
+      const shadow = dom.shadowRoot(element)
+      if (shadow !== null) roots.push(shadow)
+    }
+    for (const root of roots) {
+      const adopted = styleDom.adopted(root)
+      call(adopted.set!, root, [[...call(adopted.get!, root, []) as ReadonlyArray<CSSStyleSheet>, sheet]])
+    }
+    captureStyles.set(request.token, { sheet, roots, caret: request.caret })
+    if (request.caret) holdCaret(request.token)
+    return { _tag: "Styled" }
+  }
+  const unstyle = (token: string): Response => {
+    const entry = captureStyles.get(token)
+    if (entry === undefined) return { _tag: "Styled" }
+    captureStyles.delete(token)
+    for (const root of entry.roots) {
+      const adopted = styleDom.adopted(root)
+      const sheets = call(adopted.get!, root, []) as ReadonlyArray<CSSStyleSheet>
+      call(adopted.set!, root, [sheets.filter((sheet) => sheet !== entry.sheet)])
+    }
+    if (entry.caret) releaseCaret(token)
+    return { _tag: "Styled" }
   }
 
   /**
@@ -4819,6 +4971,21 @@ export function engine(render: (root: SnapNode) => string) {
     }
   }
 
+  const viewport = (): Response => {
+    const visual = globalThis.visualViewport
+    return {
+      _tag: "Viewport",
+      rect: visual
+        ? { x: visual.pageLeft, y: visual.pageTop, width: visual.width, height: visual.height }
+        : {
+          x: scrollX,
+          y: scrollY,
+          width: document.documentElement.clientWidth,
+          height: document.documentElement.clientHeight
+        }
+    }
+  }
+
   const html = (): Response => {
     const type = dom.doctype(document)
     const doctype = type === null ? "" : new XMLSerializer().serializeToString(type)
@@ -5284,12 +5451,18 @@ export function engine(render: (root: SnapNode) => string) {
           return JSON.stringify(resumeAnimations(request.token))
         case "html":
           return JSON.stringify(html())
+        case "viewport":
+          return JSON.stringify(viewport())
         case "overlay":
           return JSON.stringify((drawOverlays ??= makeOverlays())(request))
         case "mask":
           return JSON.stringify(mask(request))
         case "unmask":
           return JSON.stringify(unmask(request.token))
+        case "style":
+          return JSON.stringify(style(request))
+        case "unstyle":
+          return JSON.stringify(unstyle(request.token))
         case "role":
           return JSON.stringify(
             {

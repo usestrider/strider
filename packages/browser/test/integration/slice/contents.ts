@@ -86,6 +86,17 @@ const cssRect = (rect: { x: number; y: number; width: number; height: number }) 
   height: Pixels.Css.make(rect.height)
 })
 
+/**
+ * A tall page scrolled 100 pixels down, with a green band along the viewport's bottom edge, red below it and out of
+ * view, and an element above the viewport.
+ */
+const viewportEdge = `<body style="margin:0;height:3000px;background:white">` +
+  `<div id="above" style="position:absolute;top:0;left:0;width:50px;height:50px;background:blue"></div>` +
+  `<div id="band" style="position:absolute;left:0;width:100px;height:30px;background:rgb(30,170,90)"></div>` +
+  `<div id="below" style="position:absolute;left:0;width:100px;height:100px;background:rgb(200,30,30)"></div>` +
+  `<script>const edge = 100 + document.documentElement.clientHeight; band.style.top = (edge - 30) + "px"; ` +
+  `below.style.top = edge + "px"; scrollTo(0, 100)</script></body>`
+
 /** A PNG's size, from its header. */
 const pngSize = (png: Uint8Array) => {
   const view = new DataView(png.buffer, png.byteOffset, png.byteLength)
@@ -3945,6 +3956,93 @@ export const contents = (
           }))
         }), timeout)
 
+      it.effect("cuts a clip to the part the viewport shows when it isn't to go beyond it", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            // Scrolled 100 down: a green band at the viewport's bottom edge, and red below it, out of view
+            yield* page.goto(
+              fixtureUrl(origin, `<!DOCTYPE html>${viewportEdge}`),
+              { waitUntil: "load" }
+            )
+            const { height, ratio, scrolled } = yield* page.evaluateInMainWorld(() => ({
+              height: document.documentElement.clientHeight,
+              ratio: devicePixelRatio,
+              scrolled: scrollY
+            }))
+            assert.strictEqual(scrolled, 100)
+            const png = yield* page.screenshot({
+              area: { clip: cssRect({ x: 0, y: 70 + height, width: 100, height: 130 }) },
+              beyondViewport: false
+            })
+            assert.deepStrictEqual(pngSize(png), { width: 100 * ratio, height: 30 * ratio })
+            const bottom = pngRegion(png, { x: 50 * ratio, y: 28 * ratio, width: 1, height: 1 })
+            assert.deepStrictEqual(bottom[0], [30, 170, 90, 255])
+            // On the viewport it changes nothing
+            const viewport = yield* page.screenshot({ beyondViewport: false })
+            assert.deepStrictEqual(pngSize(viewport), pngSize(yield* page.screenshot()))
+          }))
+        }), timeout)
+
+      it.effect("refuses an area wholly out of view, and a full page, when a capture isn't to go beyond it", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(fixtureUrl(origin, `<!DOCTYPE html>${viewportEdge}`), { waitUntil: "load" })
+            const inputOf = (exit: Exit.Exit<Uint8Array, Page.PageError | unknown>) => {
+              const reason = (reasonOf(exit) as unknown as Page.PageError | undefined)?.reason
+              return reason?._tag === "InvalidInput" ? reason.input : reason?._tag
+            }
+            const outOfView = yield* Effect.exit(
+              page.screenshot({
+                area: { clip: cssRect({ x: 0, y: 2500, width: 50, height: 50 }) },
+                beyondViewport: false
+              })
+            )
+            assert.strictEqual(inputOf(outOfView), "area")
+            const above = yield* Effect.exit(
+              page.screenshot({ area: { element: page.locator("#above") }, beyondViewport: false })
+            )
+            assert.strictEqual(inputOf(above), "area")
+            const fullPage = yield* Effect.exit(page.screenshot({ area: "fullPage", beyondViewport: false }))
+            assert.strictEqual(inputOf(fullPage), "beyondViewport")
+          }))
+        }), timeout)
+
+      it.effect("scales a clip's image where the backend can, and refuses a scale that isn't positive", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(fixtureUrl(origin, `<!DOCTYPE html><p>hi</p>`), { waitUntil: "load" })
+            const ratio = yield* page.evaluateInMainWorld(() =>
+              devicePixelRatio
+            )
+            const doubled = yield* Effect.exit(
+              page.screenshot({ area: { clip: { ...cssRect({ x: 0, y: 0, width: 20, height: 10 }), scale: 2 } } })
+            )
+            if (yield* supports("screenshot.clipScale")) {
+              assert.isTrue(Exit.isSuccess(doubled))
+              if (Exit.isSuccess(doubled)) {
+                assert.deepStrictEqual(pngSize(doubled.value), { width: 40 * ratio, height: 20 * ratio })
+              }
+            } else {
+              assert.deepInclude((reasonOf(doubled) as unknown as Page.PageError).reason, {
+                _tag: "Unsupported",
+                capability: "screenshot.clipScale"
+              })
+            }
+            const zero = reasonOf(
+              yield* Effect.exit(
+                page.screenshot({ area: { clip: { ...cssRect({ x: 0, y: 0, width: 20, height: 10 }), scale: 0 } } })
+              )
+            ) as unknown as Page.PageError
+            assert.deepInclude(zero.reason, { _tag: "InvalidInput", input: "area" })
+          }))
+        }), timeout)
+
       it.effect("removes screenshot masks when interrupted before the drawing reply arrives", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
@@ -3985,7 +4083,9 @@ export const contents = (
             assert.strictEqual(yield* page.locator(Locator.xpath("//strider-mask")).count, 0)
             yield* Fiber.interrupt(pending)
             assert.strictEqual(
-              yield* page.evaluateInMainWorld(() => document.querySelectorAll("strider-mask").length),
+              yield* page.evaluateInMainWorld(() =>
+                document.querySelectorAll("strider-mask").length
+              ),
               0
             )
           }))
@@ -4024,7 +4124,9 @@ export const contents = (
             )
             const pending = yield* page.screenshot({ mask: [target] }).pipe(
               Deadline.within("1 second"),
-              Effect.onExit(() => Deferred.succeed(ended, undefined)),
+              Effect.onExit(() =>
+                Deferred.succeed(ended, undefined)
+              ),
               Effect.forkChild
             )
             yield* Deferred.await(cleaning)
@@ -4168,6 +4270,326 @@ export const contents = (
           }))
         }), timeout)
 
+      it.effect("hides an inline important caret color during capture and restores it", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(fixtureUrl(origin, `<input id="field" style="caret-color:rgb(255,0,0) !important">`), {
+              waitUntil: "load"
+            })
+            const field = page.locator("#field")
+            yield* field.focus()
+            assert(field instanceof LocatorImpl)
+            const adapter = field.owner.runtime.model.adapter
+            const original = adapter.screenshot
+            const color = page.evaluateInMainWorld(() =>
+              getComputedStyle(document.querySelector("input")!).caretColor
+            )
+            let during = ""
+            const hook = vi.spyOn(adapter, "screenshot").mockImplementation((...args) =>
+              color.pipe(
+                Effect.orDie,
+                Effect.tap((value) =>
+                  Effect.sync(() => {
+                    during = value
+                  })
+                ),
+                Effect.andThen(original(...args))
+              )
+            )
+            yield* Effect.addFinalizer(() =>
+              Effect.sync(() =>
+                hook.mockRestore()
+              )
+            )
+            yield* page.screenshot()
+            assert.strictEqual(yield* color, "rgb(255, 0, 0)")
+            assert.strictEqual(during, "rgba(0, 0, 0, 0)")
+          }))
+        }), timeout)
+
+      it.effect("keeps an important caret hidden until overlapping captures both end", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(fixtureUrl(origin, `<input id="field" style="caret-color:red !important">`), {
+              waitUntil: "load"
+            })
+            const field = page.locator("#field")
+            yield* field.focus()
+            assert(field instanceof LocatorImpl)
+            const adapter = field.owner.runtime.model.adapter
+            const firstReady = yield* Deferred.make<void>()
+            const secondReady = yield* Deferred.make<void>()
+            let calls = 0
+            const hook = vi.spyOn(adapter, "screenshot").mockImplementation(() =>
+              Effect.suspend(() => {
+                const ready = ++calls === 1 ? firstReady : secondReady
+                return Deferred.succeed(ready, undefined).pipe(Effect.andThen(Effect.never))
+              })
+            )
+            yield* Effect.addFinalizer(() => Effect.sync(() => hook.mockRestore()))
+            const first = yield* page.screenshot().pipe(Effect.forkChild)
+            yield* Deferred.await(firstReady)
+            const second = yield* page.screenshot().pipe(Effect.forkChild)
+            yield* Deferred.await(secondReady)
+            yield* Fiber.interrupt(first)
+            const during = yield* page.evaluateInMainWorld(() =>
+              getComputedStyle(document.querySelector("input")!).caretColor
+            )
+            yield* Fiber.interrupt(second)
+            assert.strictEqual(
+              yield* page.evaluateInMainWorld(() => getComputedStyle(document.querySelector("input")!).caretColor),
+              "rgb(255, 0, 0)"
+            )
+            assert.strictEqual(during, "rgba(0, 0, 0, 0)")
+          }))
+        }), timeout)
+
+      it.effect("hides an important caret when focus changes during a capture", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(
+              fixtureUrl(
+                origin,
+                `<input id="first" style="caret-color:red !important"><input id="second" style="caret-color:blue !important">`
+              ),
+              { waitUntil: "load" }
+            )
+            const first = page.locator("#first")
+            yield* first.focus()
+            assert(first instanceof LocatorImpl)
+            const adapter = first.owner.runtime.model.adapter
+            const ready = yield* Deferred.make<void>()
+            const hook = vi.spyOn(adapter, "screenshot").mockImplementation(() =>
+              Deferred.succeed(ready, undefined).pipe(Effect.andThen(Effect.never))
+            )
+            yield* Effect.addFinalizer(() => Effect.sync(() => hook.mockRestore()))
+            const pending = yield* page.screenshot().pipe(Effect.forkChild)
+            yield* Deferred.await(ready)
+            yield* page.locator("#second").focus()
+            const during = yield* page.evaluateInMainWorld(() => getComputedStyle(document.activeElement!).caretColor)
+            yield* Fiber.interrupt(pending)
+            assert.deepStrictEqual(
+              yield* page.evaluateInMainWorld(() =>
+                Array.from(document.querySelectorAll("input"), (input) => getComputedStyle(input).caretColor)
+              ),
+              ["rgb(255, 0, 0)", "rgb(0, 0, 255)"]
+            )
+            assert.strictEqual(during, "rgba(0, 0, 0, 0)")
+          }))
+        }), timeout)
+
+      it.effect("hides an important caret when focus moves within one shadow root", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(
+              fixtureUrl(
+                origin,
+                `<input id="first" style="caret-color:red !important"><input id="second" style="caret-color:blue !important">`
+              ),
+              { waitUntil: "load" }
+            )
+            yield* page.evaluateInMainWorld(() => {
+              const root = document.body.attachShadow({ mode: "open" })
+              for (const input of document.querySelectorAll("input")) root.append(input)
+            })
+            const first = page.locator("#first")
+            yield* first.focus()
+            assert(first instanceof LocatorImpl)
+            const adapter = first.owner.runtime.model.adapter
+            const ready = yield* Deferred.make<void>()
+            const hook = vi.spyOn(adapter, "screenshot").mockImplementation(() =>
+              Deferred.succeed(ready, undefined).pipe(Effect.andThen(Effect.never))
+            )
+            yield* Effect.addFinalizer(() => Effect.sync(() => hook.mockRestore()))
+            const pending = yield* page.screenshot().pipe(Effect.forkChild)
+            yield* Deferred.await(ready)
+            yield* page.locator("#second").focus()
+            const during = yield* page.evaluateInMainWorld(() =>
+              getComputedStyle(document.body.shadowRoot!.activeElement!).caretColor
+            )
+            yield* Fiber.interrupt(pending)
+            assert.deepStrictEqual(
+              yield* page.evaluateInMainWorld(() =>
+                Array.from(
+                  document.body.shadowRoot!.querySelectorAll("input"),
+                  (input) => getComputedStyle(input).caretColor
+                )
+              ),
+              ["rgb(255, 0, 0)", "rgb(0, 0, 255)"]
+            )
+            assert.strictEqual(during, "rgba(0, 0, 0, 0)")
+          }))
+        }), timeout)
+
+      it.effect("hides an important caret on refocus after the page changes its inline color", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(
+              fixtureUrl(
+                origin,
+                `<input id="first" style="caret-color:red !important"><input id="second" style="caret-color:blue !important">`
+              ),
+              { waitUntil: "load" }
+            )
+            const first = page.locator("#first")
+            yield* first.focus()
+            assert(first instanceof LocatorImpl)
+            const adapter = first.owner.runtime.model.adapter
+            const ready = yield* Deferred.make<void>()
+            const hook = vi.spyOn(adapter, "screenshot").mockImplementation(() =>
+              Deferred.succeed(ready, undefined).pipe(Effect.andThen(Effect.never))
+            )
+            yield* Effect.addFinalizer(() => Effect.sync(() => hook.mockRestore()))
+            const pending = yield* page.screenshot().pipe(Effect.forkChild)
+            yield* Deferred.await(ready)
+            yield* page.locator("#second").focus()
+            yield* page.evaluateInMainWorld(() => {
+              document.querySelector<HTMLInputElement>("#first")!.style.setProperty("caret-color", "green", "important")
+            })
+            yield* first.focus()
+            const during = yield* page.evaluateInMainWorld(() => getComputedStyle(document.activeElement!).caretColor)
+            yield* Fiber.interrupt(pending)
+            assert.deepStrictEqual(
+              yield* page.evaluateInMainWorld(() =>
+                Array.from(document.querySelectorAll("input"), (input) => getComputedStyle(input).caretColor)
+              ),
+              ["rgb(255, 0, 0)", "rgb(0, 0, 255)"]
+            )
+            assert.strictEqual(during, "rgba(0, 0, 0, 0)")
+          }))
+        }), timeout)
+
+      it.effect("hides the caret by inheritance in a shadow root attached during the capture", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(fixtureUrl(origin, `<body><div id="host"></div></body>`), { waitUntil: "load" })
+            const host = page.locator("#host")
+            assert(host instanceof LocatorImpl)
+            const adapter = host.owner.runtime.model.adapter
+            const original = adapter.screenshot
+            let during = ""
+            // A component attaches its shadow tree after the capture's stylesheet went in: the stylesheet doesn't
+            // reach the new root, but its elements inherit the host's transparent caret
+            const hook = vi.spyOn(adapter, "screenshot").mockImplementation((...args) =>
+              page.evaluateInMainWorld(() => {
+                const root = document.querySelector("#host")!.attachShadow({ mode: "open" })
+                root.innerHTML = "<input>"
+                return getComputedStyle(root.querySelector("input")!).caretColor
+              }).pipe(
+                Effect.orDie,
+                Effect.tap((value) =>
+                  Effect.sync(() => {
+                    during = value
+                  })
+                ),
+                Effect.andThen(original(...args))
+              )
+            )
+            yield* Effect.addFinalizer(() =>
+              Effect.sync(() =>
+                hook.mockRestore()
+              )
+            )
+            yield* page.screenshot()
+            assert.strictEqual(during, "rgba(0, 0, 0, 0)")
+          }))
+        }), timeout)
+
+      it.effect("hides a focused field's caret in every capture by default", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(
+              fixtureUrl(
+                origin,
+                `<!DOCTYPE html><body style="margin:0;background:white"><div id="field" contenteditable style="margin:10px;width:80px;height:40px;font-size:32px;line-height:40px;outline:none;caret-color:rgb(255,0,0)"></div></body>`
+              ),
+              { waitUntil: "load" }
+            )
+            yield* page.locator("#field").focus()
+            const ratio = yield* page.evaluateInMainWorld(() =>
+              devicePixelRatio
+            )
+            // Each capture of the field's box, a blink apart, so a caret that shows in any of them is seen
+            for (let i = 0; i < 6; i++) {
+              const png = yield* page.screenshot()
+              const red = pngRegion(png, { x: 10 * ratio, y: 10 * ratio, width: 80 * ratio, height: 40 * ratio })
+                .filter(([r, g, b]) => r! > 200 && g! < 80 && b! < 80)
+              assert.strictEqual(red.length, 0, `capture ${i} shows the caret`)
+              yield* page.evaluateInMainWorld(() => new Promise<void>((resolve) => setTimeout(resolve, 150)))
+            }
+          }))
+        }), timeout)
+
+      it.effect("applies a capture's style in every frame for that capture alone", () =>
+        Effect.gen(function*() {
+          const { crossSite, origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(
+              fixtureUrl(
+                origin,
+                `<!DOCTYPE html><body style="margin:0;background:white"><iframe id="frame" style="display:block;margin-top:60px;border:0;width:200px;height:100px" src="${
+                  fixtureUrl(crossSite, `<!DOCTYPE html><body style="margin:0;background:white"><p>inner</p></body>`)
+                }"></iframe></body>`
+              ),
+              { waitUntil: "load" }
+            )
+            yield* page.frame(page.locator("#frame")).locator("p").pipe(Expect.toBeVisible)
+            const ratio = yield* page.evaluateInMainWorld(() => devicePixelRatio)
+            const at = (png: Uint8Array, x: number, y: number) =>
+              pngRegion(png, { x: x * ratio, y: y * ratio, width: 1, height: 1 })[0]
+            const styled = yield* page.screenshot({ style: "body { background: rgb(0,255,0) !important }" })
+            assert.deepStrictEqual(at(styled, 150, 20), [0, 255, 0, 255])
+            assert.deepStrictEqual(at(styled, 150, 140), [0, 255, 0, 255])
+            const after = yield* page.screenshot()
+            assert.deepStrictEqual(at(after, 150, 20), [255, 255, 255, 255])
+            assert.deepStrictEqual(at(after, 150, 140), [255, 255, 255, 255])
+          }))
+        }), timeout)
+
+      it.effect("leaves no stylesheet in a document or shadow root once a styled capture ends", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(
+              fixtureUrl(
+                origin,
+                `<!DOCTYPE html><body><div id="host"></div><iframe srcdoc="<p>child</p>"></iframe><script>document.getElementById("host").attachShadow({ mode: "open" }).innerHTML = "<input>"</script></body>`
+              ),
+              { waitUntil: "load" }
+            )
+            const sheets = page.evaluateInMainWorld(() => {
+              const host = document.getElementById("host")!
+              const child = document.querySelector("iframe")!.contentDocument!
+              return [
+                document.adoptedStyleSheets.length + document.styleSheets.length,
+                host.shadowRoot!.adoptedStyleSheets.length + host.shadowRoot!.styleSheets.length,
+                child.adoptedStyleSheets.length + child.styleSheets.length
+              ]
+            })
+            const before = yield* sheets
+            const html = yield* page.readHtml
+            yield* page.screenshot({ style: "p { color: red }" })
+            assert.deepStrictEqual(yield* sheets, before)
+            assert.strictEqual(yield* page.readHtml, html)
+          }))
+        }), timeout)
+
       it.effect("prints a PDF where the backend can, and reads the document's HTML", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
@@ -4228,7 +4650,8 @@ export const contents = (
             yield* page.goto(fixtureUrl(origin, `<!DOCTYPE html><title>Doc</title><h1>One</h1><p>a</p><h2>Two</h2>`), {
               waitUntil: "load"
             })
-            const text = (bytes: Uint8Array) => new TextDecoder("latin1").decode(bytes)
+            const text = (bytes: Uint8Array) =>
+              new TextDecoder("latin1").decode(bytes)
             const tagged = yield* Effect.exit(page.pdf({ tagged: true }))
             const outlined = yield* Effect.exit(page.pdf({ outline: true, tagged: true }))
             for (const [capability, exit] of [["pdf.tagged", tagged], ["pdf.outline", outlined]] as const) {
@@ -4432,7 +4855,9 @@ export const contents = (
             // Where a context's list is the cookies its pages are sent (QUIRKS.md, Q225), this page is sent all four
             yield* page.goto(`${origin}/app/page`)
             const names = Effect.map(jar.list, (cookies) =>
-              cookies.map((cookie) => cookie.name).sort())
+              cookies.map((cookie) =>
+                cookie.name
+              ).sort())
             assert.deepStrictEqual(yield* names, ["keep", "pref_a", "pref_b", "scoped"])
             yield* jar.remove({ name: /^pref_/g })
             assert.deepStrictEqual(yield* names, ["keep", "scoped"])
@@ -4854,9 +5279,7 @@ document.getElementById("form").addEventListener("submit", (event) => {
             )
             if (yield* supports("isolatedWorlds")) {
               assert.strictEqual(
-                yield* frame.evaluate(() =>
-                  Reflect.get(window, "innerGlobal") ?? null
-                ),
+                yield* frame.evaluate(() => Reflect.get(window, "innerGlobal") ?? null),
                 null
               )
               assert.strictEqual(

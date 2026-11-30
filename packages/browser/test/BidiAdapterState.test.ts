@@ -3965,7 +3965,8 @@ describe("BidiAdapter state", () => {
         clip: Option.none(),
         fullPage: false,
         scale: "device",
-        omitBackground: false
+        omitBackground: false,
+        clipScale: 1
       }).pipe(Effect.flip)
       assert.strictEqual(error.reason._tag, "Protocol")
     }))
