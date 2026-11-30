@@ -554,15 +554,82 @@ export const stream = <PE = never, PR = never>(
  * })
  * ```
  *
+ * **Example** (What the current document logged)
+ *
+ * ```ts import.meta.vitest
+ * import { ConsoleMessage, Page } from "@usestrider/browser"
+ * import { Effect } from "effect"
+ *
+ * const loggedHere = Effect.fn("loggedHere")(function*(page: Page.Page) {
+ *   yield* page.goto("https://example.com/checkout")
+ *   const messages = yield* ConsoleMessage.history(page, undefined, {
+ *     sinceNavigation: true
+ *   })
+ *   return messages.entries.map((message) => message.text)
+ * })
+ * ```
+ *
  * @stability unstable
  * @category getters
  * @since 0.1.0
  */
 export const history = (
   target: Page.ObservedPage | UserContext.ObservedUserContext,
-  filter?: Filter | undefined
+  filter?: Filter | undefined,
+  options?: HistoryOptions | undefined
 ): Effect.Effect<Subscription.History<ConsoleMessage>, Subscription.SubscriptionError> =>
-  ConsoleMessageImpl.history(target, filter)
+  ConsoleMessageImpl.history(target, filter, options)
+
+/**
+ * Settings for reading the console messages in the event log.
+ *
+ * @stability unstable
+ * @category models
+ * @since 0.1.0
+ */
+export interface HistoryOptions {
+  /**
+   * Read only the console messages that came after their page's main frame last loaded a new document. A navigation
+   * within the same document, such as to a fragment or through `history.pushState`, doesn't count. On a context,
+   * each one is measured against its own page's navigation, and one that belongs to no page, as a service
+   * worker's, is kept. `dropped` is 0 when everything the log dropped came before that navigation.
+   *
+   * @default false
+   */
+  readonly sinceNavigation?: boolean | undefined
+}
+
+/**
+ * Empties the event log of console messages for a page or a context, so a later `history` reads only what comes after;
+ * never waits.
+ *
+ * **Details**
+ *
+ * It resets `dropped` to 0 too. It empties only the log of the target it is given: clearing a page's leaves its
+ * context's as it is, and clearing a context's leaves its pages'. Subscriptions from `next` and `stream`, and
+ * trace recordings, keep their own queues, so they still see every console message. Nothing is sent to the browser.
+ *
+ * **Example** (Only what a step logs)
+ *
+ * ```ts import.meta.vitest
+ * import { ConsoleMessage, Page } from "@usestrider/browser"
+ * import { Effect } from "effect"
+ *
+ * const loggedBySave = Effect.fn("loggedBySave")(function*(page: Page.Page) {
+ *   yield* ConsoleMessage.clearHistory(page)
+ *   yield* page.getByRole("button", { name: "Save" }).click()
+ *   const messages = yield* ConsoleMessage.history(page)
+ *   return messages.entries.map((message) => message.text)
+ * })
+ * ```
+ *
+ * @stability unstable
+ * @category mutations
+ * @since 0.1.0
+ */
+export const clearHistory = (
+  target: Page.ObservedPage | UserContext.ObservedUserContext
+): Effect.Effect<void, Subscription.SubscriptionError> => ConsoleMessageImpl.clearHistory(target)
 
 /**
  * A console message with handles to the values the page passed the console.

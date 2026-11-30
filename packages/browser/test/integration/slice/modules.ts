@@ -609,69 +609,79 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
           }))
         }), timeout)
 
-      it.effect("clears a page's console and exception history, leaving its context's, later events and a stream", () =>
-        Effect.gen(function*() {
-          const { url } = yield* fixture(() => "<p>clearing</p>")
-          yield* Effect.scoped(Effect.gen(function*() {
-            const page = yield* SharedContext.newPage
-            yield* page.goto(url)
-            const messages = yield* ConsoleMessage.stream(page, { text: /^clearing / })
-            const collected = yield* messages.pipe(Stream.take(2), Stream.runCollect, Effect.forkScoped)
-            const thrown = yield* UncaughtException.next(page, { message: "clearing before" })
-            yield* page.evaluateInMainWorld(() =>
-              globalThis.eval(`console.log("clearing before"); setTimeout(() => { throw new Error("clearing before") })`)
-            )
-            yield* thrown
-            yield* ConsoleMessage.clearHistory(page)
-            yield* UncaughtException.clearHistory(page)
-            const cleared = yield* ConsoleMessage.history(page)
-            assert.deepStrictEqual([cleared.entries.length, cleared.dropped], [0, 0])
-            const clearedErrors = yield* UncaughtException.history(page)
-            assert.deepStrictEqual([clearedErrors.entries.length, clearedErrors.dropped], [0, 0])
-            // The context keeps its own log
-            const kept = yield* ConsoleMessage.history(page.context, { text: "clearing before" })
-            assert.strictEqual(kept.entries.length, 1)
-            const keptErrors = yield* UncaughtException.history(page.context, { message: "clearing before" })
-            assert.strictEqual(keptErrors.entries.length, 1)
-            yield* page.evaluateInMainWorld(() => globalThis.eval(`console.log("clearing after")`))
-            const after = yield* ConsoleMessage.history(page)
-            assert.deepStrictEqual(after.entries.map((message) => message.text), ["clearing after"])
-            const streamed = yield* Fiber.join(collected)
-            assert.deepStrictEqual(Array.from(streamed, (message) => message.text), [
-              "clearing before",
-              "clearing after"
-            ])
-          }))
-        }), timeout)
-
-      it.effect("reads only what the current document logged and threw, on a page and on its context", () =>
-        Effect.gen(function*() {
-          const logs = (label: string) =>
-            `<p>${label}</p><script>console.log("since ${label}"); setTimeout(() => { throw new Error("since ${label}") })</script>`
-          const first = yield* fixture(() => logs("first"))
-          const second = yield* fixture(() => logs("second"))
-          yield* Effect.scoped(Effect.gen(function*() {
-            const page = yield* SharedContext.newPage
-            for (const [{ url }, label] of [[first, "first"], [second, "second"]] as const) {
-              const logged = yield* ConsoleMessage.next(page, { text: `since ${label}` })
-              const thrown = yield* UncaughtException.next(page, { message: `since ${label}` })
+      it.effect(
+        "clears a page's console and exception history, leaving its context's, later events and a stream",
+        () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture(() => "<p>clearing</p>")
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
               yield* page.goto(url)
-              yield* logged
+              const messages = yield* ConsoleMessage.stream(page, { text: /^clearing / })
+              const collected = yield* messages.pipe(Stream.take(2), Stream.runCollect, Effect.forkScoped)
+              const thrown = yield* UncaughtException.next(page, { message: "clearing before" })
+              yield* page.evaluateInMainWorld(() =>
+                globalThis.eval(
+                  `console.log("clearing before"); setTimeout(() => { throw new Error("clearing before") })`
+                )
+              )
               yield* thrown
-            }
-            const since = { sinceNavigation: true }
-            for (const target of [page, page.context]) {
-              const all = yield* ConsoleMessage.history(target, { text: /^since / })
-              assert.deepStrictEqual(all.entries.map((message) => message.text), ["since first", "since second"])
-              const messages = yield* ConsoleMessage.history(target, { text: /^since / }, since)
-              assert.deepStrictEqual(messages.entries.map((message) => message.text), ["since second"])
-              assert.strictEqual(messages.dropped, 0)
-              const errors = yield* UncaughtException.history(target, { message: /^since / }, since)
-              assert.deepStrictEqual(errors.entries.map((error) => error.message), ["since second"])
-              assert.strictEqual(errors.dropped, 0)
-            }
-          }))
-        }), timeout)
+              yield* ConsoleMessage.clearHistory(page)
+              yield* UncaughtException.clearHistory(page)
+              const cleared = yield* ConsoleMessage.history(page)
+              assert.deepStrictEqual([cleared.entries.length, cleared.dropped], [0, 0])
+              const clearedErrors = yield* UncaughtException.history(page)
+              assert.deepStrictEqual([clearedErrors.entries.length, clearedErrors.dropped], [0, 0])
+              // The context keeps its own log
+              const kept = yield* ConsoleMessage.history(page.context, { text: "clearing before" })
+              assert.strictEqual(kept.entries.length, 1)
+              const keptErrors = yield* UncaughtException.history(page.context, { message: "clearing before" })
+              assert.strictEqual(keptErrors.entries.length, 1)
+              yield* page.evaluateInMainWorld(() => globalThis.eval(`console.log("clearing after")`))
+              const after = yield* ConsoleMessage.history(page)
+              assert.deepStrictEqual(after.entries.map((message) => message.text), ["clearing after"])
+              const streamed = yield* Fiber.join(collected)
+              assert.deepStrictEqual(Array.from(streamed, (message) => message.text), [
+                "clearing before",
+                "clearing after"
+              ])
+            }))
+          }),
+        timeout
+      )
+
+      it.effect(
+        "reads only what the current document logged and threw, on a page and on its context",
+        () =>
+          Effect.gen(function*() {
+            const logs = (label: string) =>
+              `<p>${label}</p><script>console.log("since ${label}"); setTimeout(() => { throw new Error("since ${label}") })</script>`
+            const first = yield* fixture(() => logs("first"))
+            const second = yield* fixture(() => logs("second"))
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              for (const [{ url }, label] of [[first, "first"], [second, "second"]] as const) {
+                const logged = yield* ConsoleMessage.next(page, { text: `since ${label}` })
+                const thrown = yield* UncaughtException.next(page, { message: `since ${label}` })
+                yield* page.goto(url)
+                yield* logged
+                yield* thrown
+              }
+              const since = { sinceNavigation: true }
+              for (const target of [page, page.context]) {
+                const all = yield* ConsoleMessage.history(target, { text: /^since / })
+                assert.deepStrictEqual(all.entries.map((message) => message.text), ["since first", "since second"])
+                const messages = yield* ConsoleMessage.history(target, { text: /^since / }, since)
+                assert.deepStrictEqual(messages.entries.map((message) => message.text), ["since second"])
+                assert.strictEqual(messages.dropped, 0)
+                const errors = yield* UncaughtException.history(target, { message: /^since / }, since)
+                assert.deepStrictEqual(errors.entries.map((error) => error.message), ["since second"])
+                assert.strictEqual(errors.dropped, 0)
+              }
+            }))
+          }),
+        timeout
+      )
 
       it.effect("keeps what a document logged across its same-document navigations", () =>
         Effect.gen(function*() {
@@ -682,7 +692,9 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
             yield* page.goto(url)
             yield* logged
             yield* page.evaluateInMainWorld(() =>
-              globalThis.eval(`history.pushState(null, "", "#moved"); location.hash = "again"; console.log("same after")`)
+              globalThis.eval(
+                `history.pushState(null, "", "#moved"); location.hash = "again"; console.log("same after")`
+              )
             )
             const messages = yield* ConsoleMessage.history(page, { text: /^same / }, { sinceNavigation: true })
             assert.deepStrictEqual(messages.entries.map((message) => message.text), ["same before", "same after"])

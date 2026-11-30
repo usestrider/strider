@@ -3,13 +3,19 @@
   "upstream": [
     "method:Page.clearPageErrors"
   ],
-  "status": "missing",
-  "api": [],
-  "notes": "No corresponding Page operation/event. Generic main-world evaluation is available, but does not implement this named contract and its waiting/lifetime guarantees.",
+  "status": "has",
+  "api": [
+    {
+      "module": "UncaughtException",
+      "symbol": "clearHistory",
+      "url": "/docs/api/browser/UncaughtException#clearHistory"
+    }
+  ],
+  "notes": "Empties Strider's own log for a page or a context; subscriptions and recordings keep theirs, and nothing is sent to the browser.",
   "capabilities": [],
   "audit": {
     "sources": [
-      "packages/browser/src/Page.ts"
+      "packages/browser/src/UncaughtException.ts"
     ],
     "scope": "Public declarations and implementation inspected; capability comparison preserves the notes on waiting, errors and identity."
   },

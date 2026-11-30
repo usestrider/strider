@@ -36,6 +36,29 @@ export interface Entry<A> {
   readonly value: A
   readonly at: MonotonicInstant.MonotonicInstant
   readonly sequence: number
+  /** Its place in the order of every channel's entries, which a `Navigated` mark is compared with. */
+  readonly order: number
+  /** The mark of the page it belongs to, if it belongs to one. */
+  readonly navigated: Navigated | undefined
+}
+
+/**
+ * Where a page's main frame last committed a new document, in the order of every channel's entries: the entries
+ * of the page whose `order` is at least `at` were folded after it. The fold moves it as the document commits.
+ */
+export interface Navigated {
+  at: number
+}
+
+/** The next entry's place in the order of every channel's entries. */
+let order = 0
+
+/** A mark at no navigation yet, which every entry of its page comes after. */
+export const navigated = (): Navigated => ({ at: 0 })
+
+/** Moves a page's mark to now: the entries folded from here on come after its navigation. */
+export const navigate = (mark: Navigated): void => {
+  mark.at = order
 }
 
 /**
@@ -76,6 +99,11 @@ export interface Channel<A> {
   readonly entries: Array<Entry<A>>
   /** Every entry the cap discarded. */
   dropped: number
+  /**
+   * The newest entry the cap discarded, and the page mark every discarded entry shares: `"mixed"` when they don't
+   * share one, so whether all of them came before their navigation is unknown.
+   */
+  lastDropped: { readonly order: number; readonly navigated: Navigated | undefined | "mixed" } | undefined
   /** The sequence number of the next entry. */
   published: number
   readonly subscribers: Set<Subscriber<A>>
@@ -87,6 +115,7 @@ export const make = <A>(target: Target.Description, cap: () => number): Channel<
   cap,
   entries: [],
   dropped: 0,
+  lastDropped: undefined,
   published: 0,
   subscribers: new Set(),
   end: Option.none()
@@ -126,19 +155,37 @@ export const collect = <A>(
   accepts: (entry: Entry<A>) => boolean
 ) => Effect.map(subscribe(channel, accepts, 64), (subscriber) => Queue.clear(subscriber.queue))
 
-/** Logs an event and offers it to the subscriptions it matches. Never blocks: the fold calls it. */
-export const publish = <A>(channel: Channel<A>, value: A): Entry<A> => {
-  const entry: Entry<A> = { value, at: now(), sequence: channel.published++ }
+const drop = <A>(channel: Channel<A>, entry: Entry<A>): void => {
+  channel.dropped++
+  const shared = channel.lastDropped === undefined || channel.lastDropped.navigated === entry.navigated
+    ? entry.navigated
+    : "mixed"
+  channel.lastDropped = { order: entry.order, navigated: shared }
+}
+
+/**
+ * Logs an event and offers it to the subscriptions it matches. Never blocks: the fold calls it. `navigated` is the
+ * mark of the page the event belongs to, for `history`'s `sinceNavigation`.
+ */
+export const publish = <A>(channel: Channel<A>, value: A, navigated?: Navigated | undefined): Entry<A> => {
+  const entry: Entry<A> = { value, at: now(), sequence: channel.published++, order: order++, navigated }
   if (Option.isSome(channel.end)) return entry
   const cap = channel.cap()
   if (cap > 0) channel.entries.push(entry)
-  else channel.dropped++
-  while (channel.entries.length > cap) {
-    channel.entries.shift()
-    channel.dropped++
-  }
+  else drop(channel, entry)
+  while (channel.entries.length > cap) drop(channel, channel.entries.shift()!)
   offer(channel, entry)
   return entry
+}
+
+/**
+ * Empties a channel's log and forgets what it dropped. Its subscriptions and recordings keep their own queues, so
+ * they are untouched.
+ */
+export const clear = <A>(channel: Channel<A>): void => {
+  channel.entries.length = 0
+  channel.dropped = 0
+  channel.lastDropped = undefined
 }
 
 /** Offers an entry again, after what filters read about it changed, to the subscriptions it now matches. */
@@ -405,13 +452,35 @@ export const stream = <A, B, PE, PR, DE = never>(
       : events.pipe(Stream.filterEffect((event) => Effect.provideContext(where(event), context)))
   })
 
-/** `history`: what the log retained that the filter accepts, oldest first, and everything it dropped. */
+/** Whether an entry was folded after its page's main frame last committed a new document; one of no page was. */
+const sinceNavigation = (entry: Entry<unknown>) => entry.navigated === undefined || entry.order >= entry.navigated.at
+
+/**
+ * `history`: what the log retained that the filter accepts, oldest first, and everything it dropped. With
+ * `sinceNavigation`, only the entries folded after their page's last navigation, and of what the log dropped only
+ * what may have come after it: none, when every dropped entry is known to have come before.
+ */
 export const history = <A, B>(
   kind: Kind<A, B>,
   channel: Channel<A>,
-  accepts: (entry: Entry<A>) => boolean
+  accepts: (entry: Entry<A>) => boolean,
+  options?: { readonly sinceNavigation?: boolean | undefined } | undefined
 ): Effect.Effect<Subscription.History<B>> =>
-  Effect.sync(() => ({
-    entries: channel.entries.filter(accepts).map((entry) => kind.deliver(entry.value)),
-    dropped: channel.dropped
-  }))
+  Effect.sync(() => {
+    if (options?.sinceNavigation !== true) {
+      return {
+        entries: channel.entries.filter(accepts).map((entry) => kind.deliver(entry.value)),
+        dropped: channel.dropped
+      }
+    }
+    const last = channel.lastDropped
+    // Every dropped entry came before the newest, so they all came before a navigation it came before
+    const before = last !== undefined && last.navigated !== "mixed" && last.navigated !== undefined &&
+      last.order < last.navigated.at
+    return {
+      entries: channel.entries.filter((entry) => sinceNavigation(entry) && accepts(entry)).map((entry) =>
+        kind.deliver(entry.value)
+      ),
+      dropped: before ? 0 : channel.dropped
+    }
+  })
