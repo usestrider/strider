@@ -19,6 +19,7 @@ describe("WebKit dialog outcomes", () => {
       const facts: Array<Adapter.Fact> = []
       const ids = Kit.makeIds()
       const buffer = yield* Kit.makeFactBuffer((fact) => Effect.sync(() => void facts.push(fact)))
+      buffer.connect({ run: (effect: Effect.Effect<void>) => effect } as never)
       const page = {
         id: ids.navigable(),
         context: { id: ids.userContext(), browserContextId: "context" },
@@ -61,10 +62,12 @@ describe("WebKit dialog outcomes", () => {
       // A fallback still refers to the original obligation, even if its close has already been reported.
       const fallback = yield* Obligations.resolve(state, obligation, { _tag: "Dismiss" }).pipe(Effect.flip)
       assert.strictEqual(fallback.reason._tag, "Gone")
-      // The next dialog poll sees the outside close; Automation never applied our answer.
+      // The rejection reported the outside close; the next dialog poll finds nothing more to close.
       Obligations.promptClosed(state, page, "webkit:Automation.isShowingJavaScriptDialog")
       yield* buffer.flush
-      const closed = facts.find((fact) => fact._tag === "PromptClosed")
+      const closes = facts.filter((fact) => fact._tag === "PromptClosed")
+      assert.strictEqual(closes.length, 1)
+      const closed = closes[0]
       assert(closed?._tag === "PromptClosed")
       assert.deepStrictEqual(closed.outcome, { _tag: "Unknown" })
     }).pipe(Effect.scoped))

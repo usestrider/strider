@@ -259,7 +259,7 @@ export const resolve = Effect.fnUntraced(function*(
         return yield* Effect.fail(Kit.unsupported(decision._tag, "A dialog is accepted or dismissed"))
       }
       // A dialog answered already, or closed, is over
-      if (obligation.page.dialog !== id || obligation.answer !== undefined || obligation.closedElsewhere === true) {
+      if (obligation.page.dialog !== id || obligation.answer !== undefined) {
         return yield* Effect.fail(Kit.ended({ _tag: "Obligation", id }))
       }
       const handle = yield* pageHandleOf(state, obligation.page)
@@ -277,8 +277,8 @@ export const resolve = Effect.fnUntraced(function*(
           Effect.mapError(() => Kit.unsupported("prompt.respond", "the dialog wasn't a prompt, so it takes no text"))
         )
       }
-      // Saved as it is sent, so a close the dialog poll sees before the reply reports it; one Automation rejects,
-      // as when the dialog closed some other way first, isn't the answer, and a later decision is still sent
+      // Saved as it is sent, so a close the dialog poll sees before the reply reports it; one Automation rejects
+      // isn't the answer, and after most rejections a later decision is still sent
       const answer = { accepted: decision._tag === "Accept", userText: Option.fromUndefinedOr(promptText) }
       obligation.answer = answer
       yield* (decision._tag === "Accept"
@@ -286,12 +286,16 @@ export const resolve = Effect.fnUntraced(function*(
         : Automation.dismissCurrentJavaScriptDialog({ browsingContextHandle: handle })).pipe(
           Protocol.on(process.automation),
           Effect.tapError((error) =>
-            Effect.sync(() => {
+            Effect.suspend(() => {
               if (obligation.answer === answer) obligation.answer = undefined
-              // No dialog is showing: it closed some other way, and the dialog poll reports that close
-              if (error.reason._tag === "Rejected" && error.reason.description === "NoJavaScriptDialog") {
-                obligation.closedElsewhere = true
-              }
+              // No dialog is showing, so this one closed some other way: it ends now, closed as `Unknown`, so a
+              // dialog the page opens before the next poll is reported as a new one
+              return error.reason._tag === "Rejected" && error.reason.description === "NoJavaScriptDialog" &&
+                  obligation.page.dialog === id
+                ? state.buffer.run(() =>
+                  promptClosed(state, obligation.page, "webkit:Automation.acceptCurrentJavaScriptDialog")
+                )
+                : Effect.void
             })
           ),
           Kit.protocol
