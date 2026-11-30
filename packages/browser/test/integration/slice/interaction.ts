@@ -7164,25 +7164,12 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
         timeout
       )
 
-      it.effect("splits contained class names on non-ASCII whitespace", () =>
-        Effect.gen(function*() {
-          const { url } = yield* fixture(() => `<div class="foo bar"></div>`)
-          yield* Effect.scoped(Effect.gen(function*() {
-            const page = yield* newPage
-            yield* page.goto(url)
-            yield* page.locator("div").pipe(
-              Expect.toContainClass("foo\u00a0bar"),
-              Deadline.within("500 millis")
-            )
-          }))
-        }), timeout)
-
       it.effect(
         "expects contained classes in any order, ordered class lists and added classes with failure evidence",
         () =>
           Effect.gen(function*() {
             const { url } = yield* fixture(() =>
-              `<div id="raw" class=" foo  bar baz "></div><div id="missing"></div><svg class="icon active"></svg><ul><li class="first item"></li><li class="second item"></li></ul>`
+              `<div id="raw" class=" foo  bar baz "></div><div id="missing"></div><div id="nbsp" class="foo\u00a0bar"></div><div id="ascii" class="foo bar"></div><svg class="icon active"></svg><ul><li class="first item"></li><li class="second item"></li></ul>`
             )
             yield* Effect.scoped(Effect.gen(function*() {
               const page = yield* newPage
@@ -7190,11 +7177,15 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
               yield* page.locator("#raw").pipe(Expect.toContainClass("  baz\tfoo "))
               yield* Expect.toContainClass(page.locator("#missing"), "")
               yield* page.locator("svg").pipe(Expect.toContainClass("active icon"))
+              // Class names split on ASCII whitespace only, as the class attribute does
+              yield* page.locator("#nbsp").pipe(Expect.toContainClass("foo\u00a0bar"))
               yield* page.locator("li").pipe(Expect.toContainClass(["first", "item second"]))
               yield* page.locator(".absent").pipe(Expect.toContainClass([]))
               for (
                 const [selector, expected, observed] of [
                   ["#raw", "foo ba", " foo  bar baz "],
+                  ["#nbsp", "foo", "foo\u00a0bar"],
+                  ["#ascii", "foo\u00a0bar", "foo bar"],
                   ["li", "item", { matches: 2 }],
                   ["li", ["second", "first"], ["first item", "second item"]],
                   ["li", ["item"], ["first item", "second item"]]
