@@ -241,6 +241,16 @@ A session's profile, downloads, and artifacts are in `$XDG_RUNTIME_DIR/strider/<
 `<OS temp directory>/strider-<uid>/<name>/` when the runtime directory is unset, deleted when it stops. A
 session idle for an hour stops itself; `start --idle "30 minutes"` changes that. Both `start` and `sessions` print the validated idle timeout with whitespace normalized to spaces, so you can copy it into `--idle` with quotes.
 
+A launched browser runs headless with its launch profile's arguments. `--browser-arg` adds one argument of your
+own, repeated for more, and `--headed` shows the window. Join an argument that starts with `-` to the flag with `=`:
+
+```sh
+strider start --name french --chromium /usr/bin/chromium --browser-arg=--accept-lang=fr --headed
+```
+
+Neither works with `--attach`: start that browser with its arguments yourself. An exported test launches with the same
+`args` and `headless: false`.
+
 Session roots and session directories must belong to your Unix user, have no group or other permissions, and
 cannot be symlinks. Ancestors must be owned by you or root and prevent replacement by other users; root-owned
 sticky directories such as /tmp are allowed. Trusted ancestor aliases, including macOS's /tmp and /var, are

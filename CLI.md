@@ -14,7 +14,11 @@ It adds no browser behavior of its own. Every command expands to one TypeScript 
 interface SessionSpec {                                   // what `strider start` was given; printed back in full
   readonly name: SessionName                              // [a-z0-9-], short enough for a Unix socket path
   readonly browser:                                       // exactly one of --chromium, --firefox, --webkit <path> or --attach <endpoint>
-    | { readonly _tag: "Launch"; readonly backend: "chromium" | "firefox" | "webkit"; readonly executablePath: FilePath.Local }
+    | {
+        readonly _tag: "Launch"; readonly backend: "chromium" | "firefox" | "webkit"; readonly executablePath: FilePath.Local
+        readonly args: ReadonlyArray<string>                // --browser-arg=--accept-lang=fr, repeated: Browser.LaunchOptions.args, in order
+        readonly headless: boolean                          // false with --headed; WebKit always shows its window
+      }
     | { readonly _tag: "Attach"; readonly backend: "chromium" | "bidi" | "webkit"; readonly endpoint: Url.Url }
   readonly viewport: Option<{ readonly width: number; readonly height: number }> // --viewport WIDTHxHEIGHT: CSS pixels for new pages
   readonly userDataDir: Option<FilePath.Local>            // None: profile/ in the session directory, deleted at stop
@@ -216,6 +220,7 @@ A page the segment opens itself belongs to the segment's scope, and closes with 
 - **Names are the ids.** They are unique, and starting a name that is taken fails instead of attaching. Handles belong to their session, so `p1` in one session has nothing to do with `p1` in another.
 - **Every page command names its page** with `--page`/`-p`. There is no current page and no fallback, even when the session has one page, for the same reason as sessions: an implicit selection is how agents act on the wrong tab (Stagehand followed focus; Chrome DevTools MCP raced on a global selected page). Pages take an optional `--name` when created, and the handle is that name or else `p1`. A page opened without one, such as a popup, is named later with `strider -s checkout -p p2 page name consent`, and every line after it calls the page `consent`, the digest's included.
 - **`start` names its browser:** exactly one of `--chromium <path>`, `--firefox <path>`, and `--webkit <path>`, absolute, or `--attach <endpoint>`. There is no default browser and nothing is looked up; the session's spec prints the path back, with the version the browser reports.
+- **A launched browser takes arguments and a window from `start`.** Each `--browser-arg` adds one argument to the browser's command line, after the launch profile's and in the order given, as `Browser.LaunchOptions.args` does. An argument that starts with `-` is joined to the flag with `=` (`--browser-arg=--accept-lang=fr`); given as the next word, the parser reads it as a flag of its own and refuses it. `--headed` shows the window (`headless: false`); stock WebKit always shows one. Both are refused with `--attach`, since an attached browser is already running. The ready line names them, `strider mcp --start` forwards them, and `strider export test` writes them into the exported layer. The CLI passes arguments as given and doesn't check them: one that changes what the launcher itself sets, such as `--user-data-dir` or `--remote-debugging-port`, is the launcher's to handle.
 - **`strider browsers` finds a path.** It lists the browsers on the machine, by backend, with their versions and where each path leads, and `--json` prints the same as data. It is one of the commands that need no session and no daemon, with `sessions` and `prune`.
 - **One context per session.** `--state` and `--fork` apply to it. Two logins at once, such as two users of a chat, are two sessions.
 - **One daemon and one browser per session.** Contexts share launch flags, the downloads directory, and OS focus (API.md, Testing), so separate browsers keep concurrent agents apart, and a crash ends one session.
@@ -272,7 +277,7 @@ A page the segment opens itself belongs to the segment's scope, and closes with 
 - **Segments use locators, not refs.** A ref only means something inside its session.
 
 **Export**
-- `strider export test` writes the session as a Vitest test. Refs become the role-and-name locators their snapshots suggest, secrets become config placeholders, `--state` becomes its path, `--fork` without an export `--state` destination and `--user-data-dir` a comment saying the test starts empty, failed commands are left out, and each `run` becomes a marked placeholder naming its file. Export lists those placeholders, because a segment only runs inside a session.
+- `strider export test` writes the session as a Vitest test. Refs become the role-and-name locators their snapshots suggest, secrets become config placeholders, `--browser-arg` and `--headed` become the layer's `args` and `headless: false`, `--state` becomes its path, `--fork` without an export `--state` destination and `--user-data-dir` a comment saying the test starts empty, failed commands are left out, and each `run` becomes a marked placeholder naming its file. Export lists those placeholders, because a segment only runs inside a session.
 
 **Client**
 - **`strider` forwards argv to the daemon as an `effect/rpc` call.** Every caller, the command, `strider mcp`, `strider sessions`, and `start --fork`, uses one RPC client, so the protocol is one typed group and Ctrl-C is the call's interruption. The daemon parses the command and holds the model. A forwarded command loads only the client, about 175 ms a command where the Effect-free client of revision 5.25 took about 45 ms (docs/decisions.md, Agents).
