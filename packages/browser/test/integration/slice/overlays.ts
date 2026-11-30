@@ -54,14 +54,14 @@ export const overlays = <R>(it: ReturnType<typeof SharedContext.guard<R>>) => {
   it.effect("excludes a moved overlay host from readHtml", () =>
     Effect.gen(function*() {
       const page = yield* opened("<p>page</p><strider-overlay id='page-owned'>Own</strider-overlay>")
-      const before = yield* page.readHtml
+      const before = yield* page.readHtml()
       const overlay = yield* page.capability(Capability.Overlay)
       yield* overlay.add(square)
       yield* page.evaluateInMainWorld(() => {
         document.body.appendChild(document.documentElement.lastElementChild!)
       })
       assert.strictEqual(yield* page.locator("strider-overlay").count, 1)
-      assert.strictEqual(yield* page.readHtml, before)
+      assert.strictEqual(yield* page.readHtml(), before)
     }))
 
   it.effect("readHtml preserves page markup identical to the overlay host", () =>
@@ -81,7 +81,24 @@ export const overlays = <R>(it: ReturnType<typeof SharedContext.guard<R>>) => {
           expected.outerHTML :
           new XMLSerializer().serializeToString(document.doctype) + expected.outerHTML
       })
-      assert.strictEqual(yield* page.readHtml, expected)
+      assert.strictEqual(yield* page.readHtml(), expected)
+    }))
+
+  it.effect("excludes the overlay host from readHtml with shadow roots, wherever the page moved it", () =>
+    Effect.gen(function*() {
+      const page = yield* opened("<div id='host'><p>light</p></div>")
+      yield* page.evaluateInMainWorld(() => {
+        document.getElementById("host")!.attachShadow({ mode: "open" }).innerHTML = "<span>shadow</span>"
+      })
+      const before = yield* page.readHtml({ includeShadow: true })
+      assert.include(before, `<div id="host"><template shadowrootmode="open"><span>shadow</span></template>`)
+      const overlay = yield* page.capability(Capability.Overlay)
+      yield* overlay.add(square)
+      assert.strictEqual(yield* page.readHtml({ includeShadow: true }), before)
+      yield* page.evaluateInMainWorld(() => {
+        document.getElementById("host")!.shadowRoot!.appendChild(document.documentElement.lastElementChild!)
+      })
+      assert.strictEqual(yield* page.readHtml({ includeShadow: true }), before)
     }))
 
   it.effect("a released overlay chapter cannot erase a later acquisition", () =>

@@ -4050,7 +4050,7 @@ export const contents = (
           yield* Effect.scoped(Effect.gen(function*() {
             const page = yield* SharedContext.newPage
             yield* page.goto(fixtureUrl(origin, `<div id="secret">private</div>`), { waitUntil: "load" })
-            const html = yield* page.readHtml
+            const html = yield* page.readHtml()
             const target = page.locator("#secret")
             assert(target instanceof LocatorImpl)
             const adapter = target.owner.runtime.model.adapter
@@ -4079,7 +4079,7 @@ export const contents = (
             )
             const pending = yield* page.screenshot({ mask: [target] }).pipe(Effect.forkChild)
             yield* Deferred.await(drawn)
-            assert.strictEqual(yield* page.readHtml, html)
+            assert.strictEqual(yield* page.readHtml(), html)
             assert.strictEqual(yield* page.locator("strider-mask").count, 0)
             assert.strictEqual(yield* page.locator(Locator.xpath("//strider-mask")).count, 0)
             yield* Fiber.interrupt(pending)
@@ -4178,7 +4178,7 @@ export const contents = (
               }
               return pixels[0]
             }
-            const html = yield* page.readHtml
+            const html = yield* page.readHtml()
             const masked = yield* page.screenshot({ mask: [page.locator(".card"), page.locator("#none")] })
             assert.deepStrictEqual(at(masked, 20, 20), [255, 0, 255, 255])
             assert.deepStrictEqual(at(masked, 20, 80), [255, 0, 255, 255])
@@ -4188,7 +4188,7 @@ export const contents = (
             assert.deepStrictEqual(at(colored, 20, 80), [30, 170, 90, 255])
             // A mask is gone once its capture ends: from the pixels, the HTML and the page's queries
             assert.deepStrictEqual(at(yield* page.screenshot(), 20, 20), [30, 170, 90, 255])
-            assert.strictEqual(yield* page.readHtml, html)
+            assert.strictEqual(yield* page.readHtml(), html)
             assert.strictEqual(
               yield* page.evaluateInMainWorld(() =>
                 document.documentElement.childElementCount
@@ -4584,10 +4584,10 @@ export const contents = (
               ]
             })
             const before = yield* sheets
-            const html = yield* page.readHtml
+            const html = yield* page.readHtml()
             yield* page.screenshot({ style: "p { color: red }" })
             assert.deepStrictEqual(yield* sheets, before)
-            assert.strictEqual(yield* page.readHtml, html)
+            assert.strictEqual(yield* page.readHtml(), html)
           }))
         }), timeout)
 
@@ -4599,7 +4599,7 @@ export const contents = (
             yield* page.goto(fixtureUrl(origin, `<!DOCTYPE html><title>Doc</title><h1>Printed</h1>`), {
               waitUntil: "load"
             })
-            const html = yield* page.readHtml
+            const html = yield* page.readHtml()
             assert.match(
               html,
               /^<!DOCTYPE html><html><head><title>Doc<\/title><\/head><body><h1>Printed<\/h1><\/body><\/html>$/
@@ -4640,6 +4640,39 @@ export const contents = (
             }
             const scale = reasonOf(yield* Effect.exit(page.pdf({ scale: 5 })))
             assert.strictEqual((scale as unknown as Page.PageError).reason._tag, "InvalidInput")
+          }))
+        }), timeout)
+
+      it.effect("reads the document's HTML with its open shadow roots as declarative shadow DOM", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(
+              fixtureUrl(origin, `<!DOCTYPE html><body><div id="host"><p>light</p></div><div id="closed"></div></body>`),
+              { waitUntil: "load" }
+            )
+            yield* page.evaluateInMainWorld(() => {
+              const root = document.getElementById("host")!.attachShadow({ mode: "open" })
+              root.innerHTML = `<span>outer</span><slot></slot><div id="inner"></div>`
+              root.getElementById("inner")!.attachShadow({ mode: "open" }).innerHTML = `<b>nested</b>`
+              document.getElementById("closed")!.attachShadow({ mode: "closed" }).innerHTML = `<i>hidden</i>`
+            })
+            assert.strictEqual(
+              yield* page.readHtml(),
+              `<!DOCTYPE html><html><head></head><body><div id="host"><p>light</p></div><div id="closed"></div></body></html>`
+            )
+            // A closed shadow root is out of the page's scripts' reach, so its host is serialized empty
+            assert.strictEqual(
+              yield* page.readHtml({ includeShadow: true }),
+              `<!DOCTYPE html><html><head></head><body><div id="host"><template shadowrootmode="open">` +
+                `<span>outer</span><slot></slot><div id="inner"><template shadowrootmode="open"><b>nested</b></template>` +
+                `</div></template><p>light</p></div><div id="closed"></div></body></html>`
+            )
+            assert.strictEqual(
+              yield* page.evaluateInMainWorld(() => document.getElementById("host")!.shadowRoot!.innerHTML),
+              `<span>outer</span><slot></slot><div id="inner"></div>`
+            )
           }))
         }), timeout)
 
