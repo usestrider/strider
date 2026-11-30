@@ -225,6 +225,10 @@ interface RequestSnapshot {
     | { _tag: "Document"; navigable: NavigableId; navigation: Option<NavigationId> }   // None: a subresource
     | { _tag: "Worker"; realm: RealmId; navigable: Option<NavigableId> }   // the frame that started a dedicated worker
     | { _tag: "Unattributed" }                           // e.g. a client-less service-worker fetch
+  readonly cause: Option<                               // how it started, as the browser reports it
+    | { _tag: "Parser"; url: Option<Url>; line: Option<number>; column: Option<number> }   // 1-based
+    | { _tag: "Script"; stackTrace: Array<StackFrame> }  // innermost first, 1-based
+    | { _tag: "Preflight" } | { _tag: "Other" }>
   readonly method: HttpMethod; readonly url: Url; readonly headers: Headers   // classified values are Redacted
   readonly resourceType: ResourceType
 }

@@ -172,6 +172,35 @@ const failedCalls = Effect.fn("failedCalls")(function*(page: Page.Page) {
 })
 ```
 
+## Where a request came from
+
+A request's `initiator` says what made it: a frame's document, a worker, or nothing the browser could name.
+`NetworkRequest.frame` reads the frame from it, which for a dedicated worker's request is the frame that started the
+worker. A request's `cause` says how it started: `Parser` where the page's markup named the resource, with where
+in the document; `Script`, with the stack it was started from; `Preflight` for a CORS preflight; or `Other`.
+
+```ts
+import { NetworkRequest, Page } from "@usestrider/browser"
+import { Effect, Option } from "effect"
+
+const whoFetched = Effect.fn("whoFetched")(function*(page: Page.Page) {
+  const fetched = yield* NetworkRequest.next(page, { url: "**/api/cart" })
+  yield* page.getByRole("button", { name: "Add to cart" }).click()
+  const request = yield* fetched
+  const caller = Option.flatMap(
+    request.cause,
+    (cause) =>
+      cause._tag === "Script"
+        ? Option.fromUndefinedOr(cause.stackTrace[0])
+        : Option.none()
+  )
+  return { frame: NetworkRequest.frame(request), caller }
+})
+```
+
+Firefox reports every request's cause as `Other`. Stock WebKit gives a `Parser` cause no column, and puts the native
+function a script called, such as `fetch`, first in its stack.
+
 ## Response sources
 
 A response's `servedBy` says what answered it, such as a cache or a service worker rather than the server, so you
