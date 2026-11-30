@@ -66,6 +66,23 @@ export interface Options {
    * A relative one is resolved as the export's path is, and it must be the HAR's directory or inside it, so
    * `Route.fromHar` can read the HAR back. Refused with any other `content`.
    *
+   * **Example** (Writing a HAR and its bodies into a fixtures directory)
+   *
+   * ```ts import.meta.vitest
+   * import { Har, Page } from "@usestrider/browser"
+   * import { Effect } from "effect"
+   *
+   * const recordFixture = Effect.fn("recordFixture")(function*(page: Page.Page) {
+   *   const har = yield* Har.record(page, {
+   *     content: "attach",
+   *     resourcesDir: "fixtures/cart-bodies"
+   *   })
+   *   yield* page.goto("https://shop.example.com/cart")
+   *   // fixtures/cart.har, its entries naming cart-bodies/<file> by _file
+   *   return yield* har.exportHar("fixtures/cart.har")
+   * })
+   * ```
+   *
    * @default none: the HAR and its bodies are one zip
    */
   readonly resourcesDir?: string | undefined

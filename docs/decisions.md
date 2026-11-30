@@ -2032,3 +2032,13 @@ do, so they aren't two spellings of one thing; where both name the same key, bar
 the usual default, so `Numpad1` types `1`. A backend that can't send a key refuses it as `Unsupported` through its
 capability table. A `{ location }` option on a key value (`press("Control", { location: "right" })`) was rejected:
 it can't name a letter key by place regardless of layout, and code that drives keys by `code` would need translating.
+
+## A plain HAR's files stay in its directory
+
+A plain HAR names its body files by `_file`, relative to its directory, and `Route.fromHar` reads only files whose
+real path, symbolic links followed, is inside that directory; one outside fails as the handler is made. So the export
+refuses a `resourcesDir`, or an existing body file, that is outside the HAR's directory, the same check on the same
+real paths: every HAR an export writes then replays. Checking only the path's text, as Playwright does, was rejected:
+a link inside the directory would let a HAR name any file the process can read, or let an export write anywhere.
+Allowing an outside `resourcesDir` with `..` or absolute `_file` names was rejected too, since replay would then
+have to read wherever a HAR points.
