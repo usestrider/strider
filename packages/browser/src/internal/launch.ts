@@ -195,34 +195,16 @@ const keptLimit = 64 * 1024
  * browser, with the same pid, file descriptors and signals. The executable and its arguments are the shell's
  * positional parameters, never part of its script. Windows has no limit to lower and no `sh`, so the browser
  * starts as it is.
- *
- * A shell exports variables of its own, such as `PWD` and `SHLVL`, to what it runs, so with an `environment` the
- * shell execs `/usr/bin/env -i` with that environment's variables as `NAME=VALUE` arguments, and `env` becomes the
- * browser with exactly those. The values are on `env`'s command line only until it execs the browser. An
- * executable whose path holds `=` would be read as a variable there.
  */
 export const command = (
   executable: string,
   args: ReadonlyArray<string>,
   coreDumps: boolean,
-  platform: string = process.platform,
-  environment?: Readonly<Record<string, string>> | undefined
+  platform: string = process.platform
 ): readonly [string, ReadonlyArray<string>] =>
   coreDumps || platform === "win32"
     ? [executable, args]
-    : environment === undefined
-    ? ["/bin/sh", ["-c", "ulimit -c 0; exec \"$@\"", "sh", executable, ...args]]
-    : [
-      "/bin/sh",
-      [
-        "-c",
-        "ulimit -c 0; exec /usr/bin/env -i -- \"$@\"",
-        "sh",
-        ...Object.entries(environment).map(([name, value]) => `${name}=${value}`),
-        executable,
-        ...args
-      ]
-    ]
+    : ["/bin/sh", ["-c", "ulimit -c 0; exec \"$@\"", "sh", executable, ...args]]
 
 /**
  * Closes a browser a layer launched, as the scope that connected to it closes: sends `close`, and waits up to five
@@ -273,21 +255,15 @@ export const spawn = Effect.fnUntraced(function*(
   const ledger = yield* Ledger.CurrentLedger
   let launched: Ledger.Item | undefined
   yield* Effect.addFinalizer(() => launched === undefined ? Effect.void : ledger.remove(launched))
-  // The whole environment, when one is given: the caller's, with what the launch needs over it
-  const environment = options.environment === undefined ? undefined : Object.fromEntries(
-    Object.entries({ ...options.environment, ...options.env }).filter((entry): entry is [string, string] =>
-      entry[1] !== undefined
-    )
-  )
-  const [file, fileArgs] = command(executable, args, options.coreDumps ?? false, process.platform, environment)
+  const [file, fileArgs] = command(executable, args, options.coreDumps ?? false)
   const handle = yield* ChildProcess.make(file, fileArgs, {
     additionalFds: options.additionalFds ?? {},
     stdin: "ignore",
     stdout: "ignore",
     stderr: "pipe",
     forceKillAfter: "5 seconds",
-    ...(environment !== undefined
-      ? { env: environment, extendEnv: false }
+    ...(options.environment !== undefined
+      ? { env: { ...options.environment, ...options.env }, extendEnv: false }
       : options.env === undefined
       ? {}
       : { env: options.env, extendEnv: true })
