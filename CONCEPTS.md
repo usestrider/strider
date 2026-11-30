@@ -41,7 +41,7 @@ Realms are siblings of documents, not children. The one exception that forces th
 | `Origin`, `Site` (`Url.Origin`, `Url.Site`) | scheme+host+port; registrable-domain site (partition keys) | derived from `Url` |
 | `HttpStatusCode` (`NetworkResponse.StatusCode`) | 100–599 | integer range |
 | `HeaderName` | case-normalized header name | token grammar |
-| `CookieName`, `CookieDomain` (`CookieJar.Name`, `CookieJar.Domain`) | cookie attributes | RFC 6265 grammar |
+| `CookieName`, `CookieDomain` (`CookieJar.Name`, `CookieJar.Domain`) | cookie attributes | branded strings, any a browser stores; `set` refuses whitespace, `;`, `=`, or `,` in a name, and an empty name only with an empty value |
 | `LocalPath`, `RemotePath` (`FilePath.Local`, `FilePath.Remote`) | a path on the driver's machine vs. on the browser's host | non-empty; never interchangeable |
 | `CssPixels`, `DevicePixels` (`Pixels.Css`, `Pixels.Device`) | layout units vs. device pixels (differ by device pixel ratio) | finite number |
 | `Locale`, `TimeZoneId` (`Emulation.Locale`, `Emulation.TimeZoneId`) | BCP 47 tag; IANA zone | `Intl` validation |

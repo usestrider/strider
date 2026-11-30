@@ -418,6 +418,9 @@ const lastVisit = Effect.fn("lastVisit")(function*(page: Page.Page) {
   the context's open pages were sent.
 - Cookie values are `Redacted`.
 - A set cookie stays when the scope closes.
+- A cookie's name may be empty (`name: ""`), and the browser sends it as its value alone. Firefox can't set one, so
+  [`set`](/docs/api/browser/CookieJar#CookieJar) fails there with `Unsupported`, and so do `newContext` and
+  `setStorageState` for a saved state that holds one, before they change anything.
 
 ## Replacing storage in a live context
 

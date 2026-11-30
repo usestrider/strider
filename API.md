@@ -1204,7 +1204,8 @@ interface CookieJar {
   remove(match: Match): Effect<void, CookieJarError | TargetGone | Timeout>                   // by name, domain, path (each exact or a RegExp) and partitionKey; each defaults to any, so {} removes every cookie
   readonly clear: Effect<void, CookieJarError | TargetGone | Timeout>
 }
-declare const toCookie: (cookie: Cookie) => Cookies.Cookie            // to effect/http's Cookie, unredacting the value explicitly
+// to effect/http's Cookie, unredacting the value explicitly; fails InvalidCookieName for a name outside the HTTP token grammar, such as "" or cart[item]
+declare const toCookie: (cookie: Cookie) => Result<Cookies.Cookie, Cookies.CookiesError>
 class Cookie extends Schema.Class<Cookie>("@usestrider/browser/CookieJar/Cookie")({   // Effect's cookie attributes plus what only browsers store
   name: Name, value: Schema.Redacted(Schema.String),     // values are classified
   domain: Domain, path: Schema.String,
