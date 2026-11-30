@@ -208,10 +208,10 @@ export const screenshot = Effect.fnUntraced(
 /** `Page.printToPDF`'s settings for a print, once the page's fonts have loaded if the options ask for that. */
 const printing = Effect.fnUntraced(function*(session: Protocol.ProtocolSession, options: Adapter.PdfOptions) {
   if (options.waitForFonts) {
+    // A page script that throws from `document.fonts` comes back as `exceptionDetails`, and the page prints without
+    // the wait, as `waitForFonts` documents
     yield* Kit.protocol(
-      Runtime.evaluate({ expression: "document.fonts.ready.then(() => {})", awaitPromise: true }).pipe(
-        Protocol.on(session)
-      )
+      Runtime.evaluate({ expression: Kit.fontsSettled, awaitPromise: true }).pipe(Protocol.on(session))
     )
   }
   return {

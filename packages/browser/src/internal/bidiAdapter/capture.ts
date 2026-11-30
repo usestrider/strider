@@ -78,8 +78,10 @@ export const pdf = Effect.fnUntraced(function*(state: State, id: L1Target.Naviga
     return yield* Effect.fail(Kit.unsupported("pdf.tagged", "WebDriver BiDi prints no tagged PDF"))
   }
   if (options.waitForFonts) {
+    // A page script that throws from `document.fonts` comes back as an exception result, and the page prints
+    // without the wait, as `waitForFonts` documents
     yield* Kit.protocol(state.send(Script.evaluate({
-      expression: "document.fonts.ready.then(() => {})",
+      expression: Kit.fontsSettled,
       target: { context: navigable.bidi, sandbox: "__strider_utility__" },
       awaitPromise: true
     })))
