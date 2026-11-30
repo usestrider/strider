@@ -260,6 +260,21 @@ export interface CapturedResponse<B> extends NetworkResponse, HttpIncomingMessag
  *
  * The body is readable while the subscription's scope is open; it isn't kept once that scope closes.
  *
+ * **Example** (Counting a feed's bytes as they arrive)
+ *
+ * ```ts import.meta.vitest
+ * import { NetworkResponse, Page } from "@usestrider/browser"
+ * import { Effect, Stream } from "effect"
+ *
+ * const feedBytes = Effect.fn("feedBytes")(function*(page: Page.ReadonlyPage) {
+ *   const arrived = yield* NetworkResponse.next(page, { url: "https://example.com/feed", body: "stream" })
+ *   const response = yield* arrived
+ *   return yield* response.body.pipe(
+ *     Stream.runFold(() => 0, (total, chunk) => total + chunk.length)
+ *   )
+ * })
+ * ```
+ *
  * @stability unstable
  * @category models
  * @since 0.1.0
@@ -369,7 +384,8 @@ export const withBodyLimit: {
  *
  * **Details**
  *
- * `url` is required. Without `body`, only the status and headers are delivered. With it, body collection is set
+ * `url` is required. Without `body`, only the status and headers are delivered. With `body: "stream"`, the response
+ * is delivered when it arrives, with its body as a stream (`StreamedResponse`). With a decoder, body collection is set
  * up before this returns, which needs inspect access (a `ReadonlyPage` or a `UserContext`), and a response
  * matches once its body has loaded and been decoded, within the deadline in force when `next` is called.
  * Collection also ends when borrowed inspect access is released; an expired grant fails with `TargetGone`.
@@ -461,7 +477,9 @@ export const next: {
  *
  * **Details**
  *
- * Each body has `Deadline.DefaultBudget`, as read when `stream` is called, to finish loading. One that doesn't,
+ * With `body: "stream"`, each response is delivered when it arrives, with its body as a stream
+ * (`StreamedResponse`), which no deadline bounds. With a decoder, each body has `Deadline.DefaultBudget`, as read
+ * when `stream` is called, to finish loading. One that doesn't,
  * such as an event stream's, fails the stream with `BodyUnavailable`, `why: "streaming"`.
  * Collection also ends when borrowed inspect access is released; an expired grant fails with `TargetGone`.
  * Firefox terminal responses with status 301, 302, 303, 307, or 308 without a `Location` header fail body collection
