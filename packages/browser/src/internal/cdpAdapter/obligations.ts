@@ -29,10 +29,12 @@ import {
   type RequestEntry,
   requestKey,
   type State,
-  type TargetEntry
+  type TargetEntry,
+  workerInitiator
 } from "./state.ts"
 
 const pausedRequest = (
+  state: State,
   hop: NetworkRequest.HopId,
   request: Network.Request,
   resourceType: string,
@@ -53,7 +55,7 @@ const pausedRequest = (
       : target.page !== undefined
       ? { _tag: "Document", navigable: target.page.id, navigation: Option.none() }
       : target.realm !== undefined
-      ? { _tag: "Worker", realm: target.realm.id }
+      ? workerInitiator(state, target, target.realm)
       : { _tag: "Unattributed" },
     at: Adapter.now()
   })
@@ -160,7 +162,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         obligation,
         subject: {
           _tag: "PausedRequest",
-          request: pausedRequest(hop, params.request, params.resourceType, request, target, carried),
+          request: pausedRequest(state, hop, params.request, params.resourceType, request, target, carried),
           phase,
           response: params.responseStatusCode === undefined
             ? Option.none()
@@ -250,7 +252,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         obligation,
         subject: {
           _tag: "PausedRequest",
-          request: pausedRequest(hop, params.request, params.resourceType, undefined, target),
+          request: pausedRequest(state, hop, params.request, params.resourceType, undefined, target),
           phase: "auth",
           response: Option.none(),
           authSource: params.authChallenge.source === "Server" ? "server" : "proxy",

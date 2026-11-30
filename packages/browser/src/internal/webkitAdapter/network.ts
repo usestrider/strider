@@ -248,7 +248,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
               navigation: Option.fromUndefinedOr(request.navigation?.id)
             }
             : request.worker?.realm !== undefined
-            ? { _tag: "Worker", realm: request.worker.realm.id }
+            // `Worker.workerCreated` names no frame, and the request named none
+            ? { _tag: "Worker", realm: request.worker.realm.id, navigable: Option.none() }
             : { _tag: "Unattributed" },
           at: Adapter.now()
         })

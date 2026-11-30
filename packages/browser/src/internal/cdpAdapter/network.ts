@@ -32,7 +32,8 @@ import {
   requestKey,
   type State,
   streamOwner,
-  type TargetEntry
+  type TargetEntry,
+  workerInitiator
 } from "./state.ts"
 import { endNavigation } from "./tree.ts"
 
@@ -284,7 +285,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
               navigation: Option.fromUndefinedOr(request.navigation?.id)
             }
             : target.realm !== undefined
-            ? { _tag: "Worker", realm: target.realm.id }
+            ? workerInitiator(state, target, target.realm)
             : { _tag: "Unattributed" },
           at: Adapter.now()
         })

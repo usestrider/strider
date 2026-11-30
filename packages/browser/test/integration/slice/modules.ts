@@ -1194,6 +1194,22 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
           }))
         }), timeout)
 
+      it.effect("names the frame that started a dedicated worker as its fetch's frame", () =>
+        Effect.gen(function*() {
+          const { origin, url } = yield* fixture((origin) =>
+            `<iframe src="${fixtureUrl(origin, `<script>new Worker("/fetching-worker.js")</script>`)}"></iframe>`
+          )
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            const fetched = yield* NetworkRequest.next(page, { url: `${origin}/json?from=worker` })
+            yield* page.goto(url)
+            const request = yield* fetched
+            const iframe = (yield* page.frames).children[0]
+            assert.isDefined(iframe)
+            assert.deepStrictEqual(NetworkRequest.frame(request), Option.some(iframe.id))
+          }))
+        }), timeout)
+
       it.effect("runs call sites 4 and 9: a response body, decoded and filtered", () =>
         Effect.gen(function*() {
           const { origin, url } = yield* fixture(() => button("Add to cart", "fetch('/cart', { method: 'POST' })"))

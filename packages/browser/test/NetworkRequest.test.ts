@@ -186,7 +186,7 @@ describe("NetworkRequest.failure", () => {
         })
         const request = sent(
           "owned",
-          terminal === "worker" ? { _tag: "Worker", realm } : {
+          terminal === "worker" ? { _tag: "Worker", realm, navigable: Option.none() } : {
             _tag: "Document",
             navigable: terminal === "frame" ? frameId : pageId,
             navigation: Option.none()

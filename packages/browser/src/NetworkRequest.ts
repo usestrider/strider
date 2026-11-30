@@ -5,8 +5,8 @@
  * encoded for export. Header values that carry credentials, such as cookies and authorization, are redacted.
  *
  * A request is reported when it's sent, to the page and context that made it: a frame's requests reach its page,
- * and a worker's reach its page or context. Firefox and WebKit attribute a dedicated worker's requests to its
- * page's document, as `initiator` shows.
+ * and a worker's reach its page or context. Firefox and WebKit attribute a dedicated worker's requests to the
+ * document that started the worker, as `initiator` shows, and `frame` reads the frame on every backend.
  *
  * `data:` and `blob:` URLs are never reported as requests, on any backend: the browser answers them without the
  * network.
@@ -114,7 +114,8 @@ export type ResourceType = typeof ResourceType.Type
  * **Details**
  *
  * - `Document`: a page or frame. `navigation` is set for a navigation request and `None` for a subresource.
- * - `Worker`: a worker's realm.
+ * - `Worker`: a worker's realm. `navigable` is the frame whose document started a dedicated worker, and `None`
+ *   for a shared or service worker, or where the browser doesn't say.
  * - `Unattributed`: nothing the browser could name, such as a service worker's fetch with no client.
  *
  * @stability unstable
@@ -127,7 +128,7 @@ export const Initiator = Schema.Union([
     // PageNavigation.Id's brand, declared here so the module graph stays acyclic
     navigation: Schema.Option(Schema.String.pipe(Schema.brand("~@usestrider/browser/PageNavigation/Id")))
   }),
-  Schema.TaggedStruct("Worker", { realm: Target.RealmId }),
+  Schema.TaggedStruct("Worker", { realm: Target.RealmId, navigable: Schema.Option(Target.NavigableId) }),
   Schema.TaggedStruct("Unattributed", {})
 ])
 
@@ -364,6 +365,36 @@ export const history = (
   filter?: Filter | undefined
 ): Effect.Effect<Subscription.History<NetworkRequest>, Subscription.SubscriptionError> =>
   NetworkRequestImpl.history(target, filter)
+
+/**
+ * The frame a request came from: the document's frame that sent it, or, for a dedicated worker's request, the
+ * frame whose document started the worker.
+ *
+ * **Details**
+ *
+ * - `None` for a shared or service worker's request, and for one the browser attributed to nothing.
+ * - The frame is the main frame for a page's own requests, so its id is the page's.
+ *
+ * **Example** (Telling a frame's requests from its page's)
+ *
+ * ```ts import.meta.vitest
+ * import { NetworkRequest, Page } from "@usestrider/browser"
+ * import { Option } from "effect"
+ *
+ * const fromFrame = (page: Page.Page, request: NetworkRequest.NetworkRequest) =>
+ *   Option.exists(NetworkRequest.frame(request), (frame) => frame !== page.id)
+ * ```
+ *
+ * @stability unstable
+ * @category getters
+ * @since 0.1.0
+ */
+export const frame = (request: NetworkRequest): Option.Option<Target.NavigableId> =>
+  request.initiator._tag === "Document"
+    ? Option.some(request.initiator.navigable)
+    : request.initiator._tag === "Worker"
+    ? request.initiator.navigable
+    : Option.none()
 
 /**
  * Converts a captured request to an `HttpClientRequest`, to replay it with Effect's `HttpClient`.

@@ -68,7 +68,7 @@ describe("Request header lifetime", () => {
             context: Option.some(context)
           }
         })
-        const sent = request(0, { _tag: "Worker", realm })
+        const sent = request(0, { _tag: "Worker", realm, navigable: Option.none() })
         yield* fold.sink({ _tag: "RequestSent", request: sent })
         const otherRealm = "other-worker" as Target.RealmId
         const otherContext = terminal === "worker removal" ? context : "other-context" as UserContext.Id
@@ -85,7 +85,7 @@ describe("Request header lifetime", () => {
             context: Option.some(otherContext)
           }
         })
-        const other = request(1, { _tag: "Worker", realm: otherRealm })
+        const other = request(1, { _tag: "Worker", realm: otherRealm, navigable: Option.none() })
         yield* fold.sink({ _tag: "RequestSent", request: other })
         const unrelated = Option.getOrThrow(fold.hop(other.hop))
         const hop = Option.getOrThrow(fold.hop(sent.hop))

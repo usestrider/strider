@@ -97,6 +97,8 @@ export interface TargetEntry {
   readonly url: string
   /** For a worker: its realm, once its context is created. */
   realm: RealmEntry | undefined
+  /** For a dedicated worker: the frame whose document started it, as its target's `parentFrameId` names it. */
+  readonly ownerFrameId?: string | undefined
   /**
    * For a dedicated worker attached waiting for the debugger: done once its script has loaded, or it has ended.
    * Evaluations in its realm wait on it (`Evaluation.evaluate`).
@@ -597,6 +599,13 @@ export const pageCredentialsScope = (page: PageEntry) => `page|${page.id}`
 
 export const frameOf = (state: State, frameId: string | undefined) =>
   frameId === undefined ? undefined : state.frames.get(frameId)
+
+/** A worker's request's initiator: its realm, and the frame that started it, for a dedicated worker. */
+export const workerInitiator = (state: State, worker: TargetEntry, realm: RealmEntry): NetworkRequest.Initiator => ({
+  _tag: "Worker",
+  realm: realm.id,
+  navigable: Option.fromUndefinedOr(frameOf(state, worker.ownerFrameId)?.id)
+})
 
 /** Where a page sits, for the declarations registry. */
 export const placement = (page: PageEntry): Declarations.Placement => ({ page: page.id, context: page.context.id })
