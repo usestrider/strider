@@ -662,7 +662,8 @@ const trustworthy = (origin: string): boolean => {
   if (url === null) return false
   if (url.protocol === "https:" || url.protocol === "wss:") return true
   if (url.protocol !== "http:" && url.protocol !== "ws:") return false
-  const host = url.hostname.toLowerCase()
+  // `localhost.` and `*.localhost.` are loopback too: a trailing dot names the same host
+  const host = url.hostname.toLowerCase().replace(/\.$/, "")
   return host === "localhost" || host.endsWith(".localhost") || /^127\.\d+\.\d+\.\d+$/.test(host) ||
     host === "[::1]"
 }
