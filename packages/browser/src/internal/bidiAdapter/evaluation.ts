@@ -169,6 +169,17 @@ const textOf = (entry: {
 // How Firefox's text begins for a thrown value that isn't an object
 const uncaughtValue = "uncaught exception: "
 
+/**
+ * The frame whose document wrote a console message from `realm`, its source. Firefox names a dedicated worker's
+ * messages by its owner's window realm, so a window realm that owns a live dedicated worker can't say which wrote
+ * one, and names none.
+ */
+const frameOf = (state: State, realm: RealmEntry): Option.Option<L1Target.NavigableId> =>
+  realm.navigable === undefined ||
+    Array.from(state.realms.values()).some((each) => each.owner === realm && !each.ended)
+    ? Option.none()
+    : Option.some(realm.navigable.id)
+
 /** The suffix Firefox gives the URL of code run by `eval`, `Function`, or the like. */
 const introduced = / line \d+ > \w+$/
 
@@ -210,10 +221,12 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         }
         return
       }
+      const owner = params.type === "dedicated-worker" ? state.realms.get(params.owners[0]) : undefined
       const realm: RealmEntry = {
         id: state.ids.realm(),
         bidi: params.realm,
         navigable: undefined,
+        owner,
         world: { _tag: "Main" },
         origin: params.origin,
         ended: false,
@@ -223,7 +236,6 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       state.realms.set(realm.bidi, realm)
       state.realmsById.set(realm.id, realm)
       // A dedicated worker belongs to its owner's page; BiDi names no context for shared and service workers
-      const owner = params.type === "dedicated-worker" ? state.realms.get(params.owners[0]) : undefined
       const page = owner === undefined ? undefined : owner.navigable?.page ?? state.workerPages.get(owner)
       if (page !== undefined) state.workerPages.set(realm, page)
       state.buffer.emit({
@@ -294,7 +306,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
             location,
             stackTrace,
             origin,
-            frame: Option.fromUndefinedOr(navigable?.id),
+            frame: frameOf(state, realm),
             // The browser's own messages come as `javascript` entries, which read as uncaught exceptions
             source: { _tag: "Page", method: Kit.consoleMethod("method" in params ? params.method : undefined) },
             timestamp: EpochTime.fromMillis(params.timestamp),

@@ -140,7 +140,10 @@ export const capabilities = (info: Browser.Info, ownership: Adapter.ConnectOptio
       entry("console.scriptIds", "unsupported", [
         "a stack frame and a location have no script id, since Firefox's stack frames name none"
       ]),
-      entry("console.frame", "supported"),
+      entry("console.frame", "partial", [
+        "a frame's messages name no frame while it has a dedicated worker running, since Firefox sends the worker's " +
+        "messages as its owner's"
+      ]),
       entry("prompts", "supported"),
       entry("prompts.kind", "supported"),
       entry("navigation.sameDocument", "supported"),

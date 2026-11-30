@@ -99,7 +99,9 @@ const consoleMessage = (
       origin: realm.document !== undefined
         ? { _tag: "Page", page: target.page.id }
         : { _tag: "Worker", realm: realm.id },
-      frame: Option.fromUndefinedOr(realm.document?.frame.id),
+      // A message names no frame or execution context, and the realm an object argument was made in needn't be the
+      // caller's, so the frame that wrote it is unknown
+      frame: Option.none(),
       source: sourceOf(message),
       timestamp: EpochTime.fromSeconds(timestamp),
       at: Adapter.now()

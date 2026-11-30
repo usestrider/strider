@@ -407,7 +407,10 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
                 }))
               )
               assert.strictEqual(Option.isSome(location.scriptId), yield* fullySupports("console.scriptIds"))
-              assert.deepStrictEqual(message.frame, Option.some((yield* page.frames).id))
+              assert.deepStrictEqual(
+                message.frame,
+                (yield* supports("console.frame")) ? Option.some((yield* page.frames).id) : Option.none()
+              )
               yield* page.getByText("Work").click()
               const worker = yield* fromWorker
               // Firefox attributes a dedicated worker's console to its page (its `console` capability)
