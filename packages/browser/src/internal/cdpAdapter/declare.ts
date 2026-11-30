@@ -29,6 +29,7 @@ import * as Cleanup from "../declarationCleanup.ts"
 import * as Declarations from "../declarations.ts"
 import * as Operation from "../operation.ts"
 import * as ProtocolClient from "../protocolClient.ts"
+import * as TimeZone from "../timeZone.ts"
 import * as HostBridge from "./hostBridge.ts"
 import { contextLock, downloadDirectory, forgetRetiredFrames } from "./state.ts"
 import {
@@ -181,6 +182,12 @@ const viewport = (
   }))
 }
 
+/** A time zone as written, which the declaration checked, in the form Chromium takes. */
+const zoneForCdp = (timeZone: string) => {
+  const zone = TimeZone.parse(timeZone)
+  return zone === undefined ? timeZone : TimeZone.cdp(zone)
+}
+
 const applyOverride = (
   state: State,
   target: TargetEntry,
@@ -251,7 +258,7 @@ const applyOverride = (
       // Applied together, above
       return Effect.void
     case "TimeZone":
-      return Emulation.setTimezoneOverride({ timezoneId: override.timeZone }).pipe(on)
+      return Emulation.setTimezoneOverride({ timezoneId: zoneForCdp(override.timeZone) }).pipe(on)
     case "Geolocation":
       return Option.match(override.position, {
         onNone: () => Emulation.setGeolocationOverride({}).pipe(on),

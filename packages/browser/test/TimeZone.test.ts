@@ -1,0 +1,61 @@
+/**
+ * The time zones Strider accepts, and the form each backend sends one in. Firefox's BiDi takes only the names its
+ * `Intl.supportedValuesOf("timeZone")` lists, captured once from the pinned Firefox
+ * (`fixtures/firefoxTimeZones.ts`), so every name Strider accepts must reach Firefox as one of them.
+ */
+import { assert, describe, it } from "@effect/vitest"
+import * as TimeZone from "../src/internal/timeZone.ts"
+import * as TimeZones from "../src/internal/timeZones.ts"
+import * as firefox from "./fixtures/firefoxTimeZones.ts"
+
+const parse = (input: string) => {
+  const zone = TimeZone.parse(input)
+  assert.isDefined(zone, input)
+  return zone!
+}
+
+describe("TimeZone", () => {
+  it("sends each name Firefox lists as written", () => {
+    for (const name of firefox.timeZones) assert.strictEqual(TimeZone.bidi(parse(name)), name)
+  })
+
+  it("sends every other name as one Firefox lists", () => {
+    const listed = new Set(firefox.timeZones)
+    for (const name of [...TimeZones.primary, ...Object.keys(TimeZones.links)]) {
+      assert.isTrue(listed.has(TimeZone.bidi(parse(name))), `${name} is sent as ${TimeZone.bidi(parse(name))}`)
+    }
+    assert.strictEqual(TimeZone.bidi(parse("Asia/Calcutta")), "Asia/Kolkata")
+    assert.strictEqual(TimeZone.bidi(parse("US/Pacific")), "America/Los_Angeles")
+    assert.strictEqual(TimeZone.bidi(parse("GMT")), "UTC")
+    assert.strictEqual(TimeZone.bidi(parse("Europe/Copenhagen")), "Europe/Copenhagen")
+  })
+
+  it("matches a name without regard to case, and sends it as the database spells it", () => {
+    assert.strictEqual(TimeZone.cdp(parse("asia/CALCUTTA")), "Asia/Calcutta")
+    assert.strictEqual(TimeZone.bidi(parse("asia/CALCUTTA")), "Asia/Kolkata")
+    assert.strictEqual(TimeZone.bidi(parse("utc")), "UTC")
+  })
+
+  it("sends an offset as GMT±HH:MM to CDP and ±HH:MM to BiDi", () => {
+    for (
+      const [input, cdp, bidi] of [
+        ["+10:00", "GMT+10:00", "+10:00"],
+        ["+1000", "GMT+10:00", "+10:00"],
+        ["+10", "GMT+10:00", "+10:00"],
+        ["-12:34", "GMT-12:34", "-12:34"],
+        ["GMT+10:00", "GMT+10:00", "+10:00"],
+        ["GMT-05:30", "GMT-05:30", "-05:30"],
+        ["-00:00", "GMT+00:00", "+00:00"],
+        ["+23:59", "GMT+23:59", "+23:59"]
+      ]
+    ) {
+      assert.deepStrictEqual([TimeZone.cdp(parse(input!)), TimeZone.bidi(parse(input!))], [cdp, bidi], input)
+    }
+  })
+
+  it("refuses what is neither a name nor an offset", () => {
+    for (const input of ["Mars/Olympus", "", "+24:00", "+10:60", "+1:00", "GMT+10", "GMT+1000", "+10:00:00", "IST"]) {
+      assert.isUndefined(TimeZone.parse(input), input)
+    }
+  })
+})

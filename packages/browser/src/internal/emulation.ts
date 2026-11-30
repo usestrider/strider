@@ -72,7 +72,11 @@ export const fields = (settings: Emulation.Emulation): ReadonlyArray<Field> | Re
   if (settings.timezone !== undefined) {
     const timeZone = Schema.decodeUnknownOption(Emulation.TimeZoneId)(settings.timezone)
     if (Option.isNone(timeZone)) {
-      return invalid("timezone", "an IANA time zone, such as Asia/Tokyo", `${settings.timezone} isn't one`)
+      return invalid(
+        "timezone",
+        "an IANA time zone, such as Asia/Tokyo, or a UTC offset, such as +10:00",
+        `${settings.timezone} isn't one`
+      )
     }
     list.push({ capability: "emulation.timezone", override: { _tag: "TimeZone", timeZone: timeZone.value } })
   }

@@ -35,7 +35,7 @@ import type * as PageNavigation from "../PageNavigation.ts"
 import type * as CdpConnection from "../protocol/CdpConnection.ts"
 import type * as Protocol from "../protocol/Protocol.ts"
 import type * as Transport from "../protocol/Transport.ts"
-import type * as Reason from "../Reason.ts"
+import * as Reason from "../Reason.ts"
 import type * as Route from "../Route.ts"
 import type * as Target from "../Target.ts"
 import type * as UncaughtException from "../UncaughtException.ts"
@@ -997,7 +997,8 @@ export const unsent = (error: AdapterError): AdapterError => new AdapterError({ 
 
 /**
  * An adapter error for a protocol failure. A command the browser doesn't implement is `Unsupported`, named by
- * its method, as every missing capability is; anything else is `Protocol`.
+ * its method, as every missing capability is; a time zone the browser refuses is `InvalidInput` naming
+ * `timezone`; anything else is `Protocol`.
  */
 export const protocolError = (error: Protocol.ProtocolError): AdapterError =>
   new AdapterError({
@@ -1007,8 +1008,23 @@ export const protocolError = (error: Protocol.ProtocolError): AdapterError =>
         capability: error.reason.method,
         hint: "This browser doesn't implement it"
       }
+      : refusedTimeZone(error.reason)
+      ? new Reason.InvalidInput({
+        input: "timezone",
+        expected: "a time zone this browser knows",
+        hint: `the browser refused it: ${error.reason.description}`
+      })
       : { _tag: "Protocol", error }
   })
+
+/**
+ * Whether the browser refused a time zone override's zone. Strider checks a zone against its own table first, so
+ * this is one the browser's time zone data doesn't have, such as a name newer than it.
+ */
+const refusedTimeZone = (reason: Protocol.ProtocolError["reason"]): reason is Protocol.Rejected =>
+  reason._tag === "Rejected" &&
+  (reason.reason === "InvalidArgument" || reason.reason === "Unrecognized") &&
+  (reason.method === "Emulation.setTimezoneOverride" || reason.method === "emulation.setTimezoneOverride")
 
 // ── The contract ──────────────────────────────────────────────────────────────────────────────────────────
 
