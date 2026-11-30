@@ -17,7 +17,7 @@
     "file": "docs/decisions.md",
     "anchor": "a-connections-failure-is-how-it-ends",
     "quote": "Rejected: a separate stream of socket errors, as Playwright's `socketerror` event",
-    "revision": "7dc0a3bc3ecdde4652e2daac52564fc71b45390a"
+    "revision": "4ef4b5704ca7cc17fb7e565ed619a89d11430a0a"
   },
   "audit": {
     "sources": [
