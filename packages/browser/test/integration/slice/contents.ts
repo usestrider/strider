@@ -4649,7 +4649,10 @@ export const contents = (
           yield* Effect.scoped(Effect.gen(function*() {
             const page = yield* SharedContext.newPage
             yield* page.goto(
-              fixtureUrl(origin, `<!DOCTYPE html><body><div id="host"><p>light</p></div><div id="closed"></div></body>`),
+              fixtureUrl(
+                origin,
+                `<!DOCTYPE html><body><div id="host"><p>light</p></div><div id="closed"></div></body>`
+              ),
               { waitUntil: "load" }
             )
             yield* page.evaluateInMainWorld(() => {
@@ -4670,7 +4673,9 @@ export const contents = (
                 `</div></template><p>light</p></div><div id="closed"></div></body></html>`
             )
             assert.strictEqual(
-              yield* page.evaluateInMainWorld(() => document.getElementById("host")!.shadowRoot!.innerHTML),
+              yield* page.evaluateInMainWorld(() =>
+                document.getElementById("host")!.shadowRoot!.innerHTML
+              ),
               `<span>outer</span><slot></slot><div id="inner"></div>`
             )
           }))
@@ -4831,7 +4836,9 @@ export const contents = (
             const converted = CookieJar.toCookie(token)
             assert(Result.isSuccess(converted))
             assert.strictEqual(converted.success.value, "secret")
-            const plain = all.find((cookie) => cookie.name === "plain")!
+            const plain = all.find((cookie) =>
+              cookie.name === "plain"
+            )!
             // A cookie that didn't say: WebKit reports Lax, the others nothing (QUIRKS.md)
             assert.deepStrictEqual(plain.sameSite, name === "WebKit" ? Option.some("lax") : Option.none())
             assert.strictEqual(Option.isSome(plain.priority), name === "Chromium")

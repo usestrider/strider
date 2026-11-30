@@ -752,6 +752,24 @@ export interface TraverseOptions {
 }
 
 /**
+ * Settings for `readHtml`.
+ *
+ * @stability unstable
+ * @category models
+ * @since 0.1.0
+ */
+export interface ReadHtmlOptions {
+  /**
+   * Include each open shadow root, inside its host, as declarative shadow DOM: a
+   * `<template shadowrootmode="open">` before the host's children. Closed shadow roots are out of the page's
+   * scripts' reach, and stay out of the HTML.
+   *
+   * @default false
+   */
+  readonly includeShadow?: boolean | undefined
+}
+
+/**
  * A page you can observe: its state and events, but no reads of its content.
  *
  * **Details**
@@ -998,7 +1016,12 @@ export interface ReadonlyPage extends ObservedPage, Locator.Queries<Locator.Read
    */
   readonly title: Effect.Effect<string, PageError | Target.TargetGone | Deadline.Timeout>
   /**
-   * The document's serialized HTML.
+   * The document's serialized HTML, its doctype first.
+   *
+   * **Details**
+   *
+   * Shadow roots aren't part of the document's HTML. With `includeShadow`, each open shadow root is serialized
+   * inside its host as a `<template shadowrootmode="open">`, which a browser parsing the HTML attaches again.
    *
    * **Example** (Saving the page's HTML)
    *
@@ -1008,11 +1031,28 @@ export interface ReadonlyPage extends ObservedPage, Locator.Queries<Locator.Read
    *
    * const saveHtml = Effect.fn("saveHtml")(function*(page: Page.ReadonlyPage) {
    *   const fs = yield* FileSystem.FileSystem
-   *   yield* fs.writeFileString("./cart.html", yield* page.readHtml)
+   *   yield* fs.writeFileString("./cart.html", yield* page.readHtml())
+   * })
+   * ```
+   *
+   * **Example** (Saving the page's HTML with its shadow roots)
+   *
+   * ```ts import.meta.vitest
+   * import { Page } from "@usestrider/browser"
+   * import { Effect, FileSystem } from "effect"
+   *
+   * const saveHtml = Effect.fn("saveHtml")(function*(page: Page.ReadonlyPage) {
+   *   const fs = yield* FileSystem.FileSystem
+   *   yield* fs.writeFileString(
+   *     "./cart.html",
+   *     yield* page.readHtml({ includeShadow: true })
+   *   )
    * })
    * ```
    */
-  readonly readHtml: Effect.Effect<string, PageError | Target.TargetGone | Deadline.Timeout>
+  readonly readHtml: (
+    options?: ReadHtmlOptions | undefined
+  ) => Effect.Effect<string, PageError | Target.TargetGone | Deadline.Timeout>
   /**
    * A snapshot of the page: the accessibility tree, with inferred interactivity unless `sources` is `"aria"`.
    *
