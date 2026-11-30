@@ -75,6 +75,21 @@ const headless = Chromium.layer({ executablePath: "/usr/bin/chromium" })
 const headed = Chromium.layer({ executablePath: "/usr/bin/chromium", headless: false })
 ```
 
+`env` replaces the browser's whole environment, so to leave out a variable, pass your own without it.
+`temporaryDirectory` must be an absolute path:
+
+```ts
+import { Chromium } from "@usestrider/browser/chromium"
+
+const { DISPLAY, ...env } = process.env
+
+const elsewhere = Chromium.layer({
+  executablePath: "/usr/bin/chromium",
+  env: { ...env, TZ: "Asia/Tokyo" },
+  temporaryDirectory: "/mnt/scratch"
+})
+```
+
 ## Paths from configuration
 
 `layerConfig` takes each option as a `Config`, so each machine reads its own browser path from its environment

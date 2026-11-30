@@ -511,6 +511,19 @@ export interface LaunchOptions {
    * `userDataDir` too, since that profile is never temporary. Downloads go to their own directory, which the
    * default context's `downloads` option sets.
    *
+   * **Example** (Making the temporary profile on a larger disk)
+   *
+   * ```ts import.meta.vitest
+   * import { NodeServices } from "@effect/platform-node"
+   * import { Chromium } from "@usestrider/browser/chromium"
+   * import { Layer } from "effect"
+   *
+   * const ChromiumLive = Chromium.layer({
+   *   executablePath: "/usr/bin/chromium",
+   *   temporaryDirectory: "/mnt/scratch"
+   * }).pipe(Layer.provide(NodeServices.layer))
+   * ```
+   *
    * @default the system's temporary directory
    */
   readonly temporaryDirectory?: FilePath.Local | string | undefined
