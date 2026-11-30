@@ -540,9 +540,10 @@ export interface LaunchOptions {
    *
    * **Gotchas**
    *
-   * Unless `coreDumps` is `true`, the browser starts through `/bin/sh`, which turns core dumps off, so it also gets
-   * the variables the shell sets for itself, such as `PWD` and `SHLVL`. Nothing else of the launching process's
-   * environment reaches it. With `coreDumps: true`, and on Windows, the browser gets exactly this environment.
+   * Off Windows, unless `coreDumps` is `true`, the browser starts through `/bin/sh`, which turns core dumps off, so
+   * it also gets the variables the shell sets for itself, such as `PWD` and `SHLVL`. Nothing else of the launching
+   * process's environment reaches it. With `coreDumps: true`, and on Windows, no shell variables are added: Chromium
+   * and Firefox get exactly this environment, and WebKit gets it with the variables listed above set over it.
    *
    * **Example** (Launching without a display, in another time zone)
    *
