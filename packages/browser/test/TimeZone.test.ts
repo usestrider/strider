@@ -4,8 +4,12 @@
  * (`fixtures/firefoxTimeZones.ts`), so every name Strider accepts must reach Firefox as one of them.
  */
 import { assert, describe, it } from "@effect/vitest"
+import * as Adapter from "../src/internal/adapter.ts"
+import * as CdpWire from "../src/internal/cdpWire.ts"
+import * as ProtocolClient from "../src/internal/protocolClient.ts"
 import * as TimeZone from "../src/internal/timeZone.ts"
 import * as TimeZones from "../src/internal/timeZones.ts"
+import * as Protocol from "../src/protocol/Protocol.ts"
 import * as firefox from "./fixtures/firefoxTimeZones.ts"
 
 const parse = (input: string) => {
@@ -15,6 +19,16 @@ const parse = (input: string) => {
 }
 
 describe("TimeZone", () => {
+  it("preserves a time zone override server failure as a protocol failure", () => {
+    const error = new Protocol.ProtocolError({
+      reason: ProtocolClient.classify(CdpWire.errors, "Emulation.setTimezoneOverride", {
+        code: -32000,
+        message: "Timezone override is already in effect"
+      })
+    })
+    assert.deepStrictEqual(Adapter.protocolError(error).reason, { _tag: "Protocol", error })
+  })
+
   it("sends each name Firefox lists as written", () => {
     for (const name of firefox.timeZones) assert.strictEqual(TimeZone.bidi(parse(name)), name)
   })
@@ -46,6 +60,7 @@ describe("TimeZone", () => {
         ["GMT+10:00", "GMT+10:00", "+10:00"],
         ["GMT-05:30", "GMT-05:30", "-05:30"],
         ["-00:00", "GMT+00:00", "+00:00"],
+        ["GMT-00:00", "GMT+00:00", "+00:00"],
         ["+23:59", "GMT+23:59", "+23:59"]
       ]
     ) {
