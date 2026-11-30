@@ -309,6 +309,41 @@ for (const [name, backend] of backends) {
         60000
       )
       it.effect(
+        "restores private files exported from localhost with a trailing dot",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const table = yield* (yield* Browser.Browser).capabilities
+            if (table.entries.find((entry) => entry.name === "storageState.opfs")?.status === "unsupported") return
+            const context = yield* Browser.newContext()
+            const page = yield* context.newPage
+            const origin = "http://localhost."
+            const document = () => Route.fulfill(HttpServerResponse.html("<title>private files</title>"))
+            yield* page.route(`${origin}/**`, document)
+            yield* page.goto(origin, { waitUntil: "load" })
+            assert.isTrue(yield* page.evaluateInMainWorld(() => isSecureContext))
+            yield* page.evaluateInMainWorld(async () => {
+              const root = await navigator.storage.getDirectory()
+              const writable = await (await root.getFileHandle("saved", { create: true })).createWritable()
+              await writable.write("kept")
+              await writable.close()
+            })
+            const state = yield* context.exportStorageState
+            assert.equal(state.origins.find((entry) => entry.origin === origin)?.opfs?.length, 1)
+            const restored = yield* Browser.newContext({ storageState: state })
+            const restoredPage = yield* restored.newPage
+            yield* restoredPage.route(`${origin}/**`, document)
+            yield* restoredPage.goto(origin, { waitUntil: "load" })
+            assert.equal(
+              yield* restoredPage.evaluateInMainWorld(async () => {
+                const root = await navigator.storage.getDirectory()
+                return (await (await root.getFileHandle("saved")).getFile()).text()
+              }),
+              "kept"
+            )
+          })),
+        60000
+      )
+      it.effect(
         "refuses private files for an insecure origin before creating a context",
         () =>
           Effect.scoped(Effect.gen(function*() {
