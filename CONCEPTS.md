@@ -223,7 +223,7 @@ interface RequestSnapshot {
   readonly hop: RequestHopId
   readonly initiator:                                   // replaces optional navigable + navigation
     | { _tag: "Document"; navigable: NavigableId; navigation: Option<NavigationId> }   // None: a subresource
-    | { _tag: "Worker"; realm: RealmId }
+    | { _tag: "Worker"; realm: RealmId; navigable: Option<NavigableId> }   // the frame that started a dedicated worker
     | { _tag: "Unattributed" }                           // e.g. a client-less service-worker fetch
   readonly method: HttpMethod; readonly url: Url; readonly headers: Headers   // classified values are Redacted
   readonly resourceType: ResourceType
