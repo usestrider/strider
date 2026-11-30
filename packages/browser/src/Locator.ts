@@ -880,9 +880,9 @@ export interface ReadonlyLocator
    *
    * **When to use**
    *
-   * Use when the text has to read as the page shows it: a `<br>` or a block's edge gives a line break, and text a
-   * style hides, such as with `display: none`, is left out. `readText` reads the text content instead, which every
-   * element has, with its whitespace collapsed.
+   * Use when the text has to read as the page shows it: a `<br>` or a block's edge gives a line break, and a
+   * descendant a style hides, such as with `display: none`, is left out. `readText` reads the text content
+   * instead, which every element has, with its whitespace collapsed.
    *
    * **Details**
    *
@@ -892,7 +892,9 @@ export interface ReadonlyLocator
    * **Gotchas**
    *
    * - The result depends on layout and styles, and line breaks and spacing can differ between browsers.
-   * - Only HTML elements have rendered text: an SVG or MathML element fails with `WrongElement`.
+   * - An element that isn't rendered itself, such as one with `display: none` or inside a hidden ancestor, reads
+   *   its text content instead, as the browser's `innerText` does.
+   * - Only HTML elements have `innerText`: an SVG or MathML element fails with `WrongElement`.
    *
    * **Example** (Reading an address as its lines)
    *

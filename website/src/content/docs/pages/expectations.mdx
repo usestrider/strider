@@ -499,6 +499,7 @@ const paymentFrame = Effect.fn("paymentFrame")(function*(page: Page.Page) {
 | Read                                  | Gives                                                            |
 | ------------------------------------- | ---------------------------------------------------------------- |
 | `readText`                            | the element's text: the text [`getByText`](/docs/pages/locators#matching-text) matches |
+| [`readInnerText`](/docs/api/browser/Locator#ReadonlyLocator.readInnerText) | an HTML element's `innerText`, as the page lays it out; `WrongElement` on SVG or MathML |
 | `readValue`                           | a form control's value                                           |
 | `readAttribute(name)`                 | an attribute, as an `Option`                                     |
 | `readHtml`                            | the element's `outerHTML`                                        |
