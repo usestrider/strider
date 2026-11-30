@@ -49,7 +49,9 @@ import type * as UserContext from "./UserContext.ts"
  *   const exceptions = yield* UncaughtException.history(page)
  *   return exceptions.entries
  *     .filter((exception) => exception.name === "SyntaxError")
- *     .map((exception) => Option.map(exception.location, ({ url, line }) => `${url}:${line}`))
+ *     .map((exception) =>
+ *       Option.map(exception.location, ({ url, line }) => `${url}:${line}`)
+ *     )
  * })
  * ```
  *

@@ -386,7 +386,10 @@ export type Source = typeof Source.Type
  *   const message = yield* yield* ConsoleMessage.next(page, { level: "error" })
  *   const mainFrame = yield* page.frames
  *   return {
- *     at: Option.map(message.location, ({ url, line, column }) => `${url}:${line}:${column}`),
+ *     at: Option.map(
+ *       message.location,
+ *       ({ url, line, column }) => `${url}:${line}:${column}`
+ *     ),
  *     fromMainFrame: Option.contains(message.frame, mainFrame.id)
  *   }
  * })

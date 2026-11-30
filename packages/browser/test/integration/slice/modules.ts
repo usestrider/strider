@@ -397,19 +397,25 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
               const [top, caller] = message.stackTrace
               assert.isDefined(caller, "the click handler that called log()")
               assert.deepInclude(top, { functionName: "log", url: Option.some(yield* page.url), line: 1 })
-              assert.deepStrictEqual(Option.some({ ...location }), Option.map(top!.url, (url) => ({
-                url,
-                line: top!.line,
-                column: top!.column,
-                scriptId: top!.scriptId
-              })))
+              assert.deepStrictEqual(
+                Option.some({ ...location }),
+                Option.map(top!.url, (url) => ({
+                  url,
+                  line: top!.line,
+                  column: top!.column,
+                  scriptId: top!.scriptId
+                }))
+              )
               assert.strictEqual(Option.isSome(location.scriptId), yield* fullySupports("console.scriptIds"))
               assert.deepStrictEqual(message.frame, Option.some((yield* page.frames).id))
               yield* page.getByText("Work").click()
               const worker = yield* fromWorker
               // Firefox attributes a dedicated worker's console to its page (its `console` capability)
               assert.strictEqual(worker.origin._tag, name === "Firefox" ? "Page" : "Worker")
-              assert.deepInclude(worker.stackTrace[0], { url: Option.some(Url.Url.make(`${origin}/worker.js`)), line: 1 })
+              assert.deepInclude(worker.stackTrace[0], {
+                url: Option.some(Url.Url.make(`${origin}/worker.js`)),
+                line: 1
+              })
               if (worker.origin._tag === "Worker") assert.isTrue(Option.isNone(worker.frame), "a worker is no frame")
               const history = yield* ConsoleMessage.history(page.context)
               const encoded = Schema.encodeUnknownSync(Subscription.History(ConsoleMessage.ConsoleMessage))(history)
@@ -422,22 +428,26 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
         timeout
       )
 
-      it.effect("gives an evaluated script's frames no URL, and their script ids where the backend has them", () =>
-        Effect.gen(function*() {
-          const { url } = yield* fixture(() => "<p>evaluated</p>")
-          yield* Effect.scoped(Effect.gen(function*() {
-            const page = yield* SharedContext.newPage
-            yield* page.goto(url)
-            const logged = yield* ConsoleMessage.next(page, { text: "evaluated" })
-            yield* page.evaluateInMainWorld(() => globalThis.eval("console.log('evaluated')"))
-            const message = yield* logged
-            const top = message.stackTrace[0]
-            assert.isDefined(top)
-            assert.isTrue(Option.isNone(top.url), "an evaluated script has no URL")
-            assert.isTrue(Option.isNone(message.location), "nor a location")
-            assert.strictEqual(Option.isSome(top.scriptId), yield* fullySupports("console.scriptIds"))
-          }))
-        }), timeout)
+      it.effect(
+        "gives an evaluated script's frames no URL, and their script ids where the backend has them",
+        () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture(() => "<p>evaluated</p>")
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              yield* page.goto(url)
+              const logged = yield* ConsoleMessage.next(page, { text: "evaluated" })
+              yield* page.evaluateInMainWorld(() => globalThis.eval("console.log('evaluated')"))
+              const message = yield* logged
+              const top = message.stackTrace[0]
+              assert.isDefined(top)
+              assert.isTrue(Option.isNone(top.url), "an evaluated script has no URL")
+              assert.isTrue(Option.isNone(message.location), "nor a location")
+              assert.strictEqual(Option.isSome(top.scriptId), yield* fullySupports("console.scriptIds"))
+            }))
+          }),
+        timeout
+      )
 
       it.effect("names the frame whose document wrote a message", () =>
         Effect.gen(function*() {
