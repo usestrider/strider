@@ -1037,6 +1037,11 @@ export interface ReadonlyLocator
   /**
    * A snapshot of the one match's subtree.
    *
+   * **Gotchas**
+   *
+   * The subtree follows `aria-owns`: it includes the elements the match and its descendants own, wherever they are
+   * in the document, and leaves out an element inside it that an element outside it owns.
+   *
    * **Example** (Describing the cart to an agent)
    *
    * ```ts import.meta.vitest

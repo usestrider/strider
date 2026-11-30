@@ -4102,7 +4102,7 @@ export function engine(render: (root: SnapNode) => string) {
       return { passed: expected(expectation.expected, title), observed: title }
     }
     if (expectation._tag === "Aria" && expectation.document) {
-      const root = documentNode({ interactivity: false, depth: null })
+      const root = documentNode(walkOf(false, null))
       const matches = matchPattern(expectation.pattern, root)
       return { passed: expectation.not ? !matches : matches, observed: render(root) }
     }
@@ -4269,7 +4269,7 @@ export function engine(render: (root: SnapNode) => string) {
         return { passed: expectation.not ? !matches : matches, observed: value }
       }
       case "Aria": {
-        const root = rootNode(element, { interactivity: false, depth: null })
+        const root = rootNode(element, walkOf(false, null))
         const matches = matchPattern(expectation.pattern, root)
         return { passed: expectation.not ? !matches : matches, observed: render(root) }
       }
@@ -4569,6 +4569,43 @@ export function engine(render: (root: SnapNode) => string) {
   interface Walk {
     readonly interactivity: boolean
     readonly depth: number | null
+    /** The elements each owner owns through `aria-owns`, in its order; an owned element appears only under its owner. */
+    readonly owns: Map<Element, Array<Element>>
+    readonly owned: Set<Element>
+    /** The elements the walk reached, so no element appears twice. */
+    readonly visited: Set<Element>
+  }
+
+  /**
+   * A snapshot's walk, with the document's `aria-owns` ownership read once. An element has one owner, the first in
+   * tree order to name it; an element can't own itself or any element above it in the tree, its owners' included.
+   */
+  const walkOf = (interactivity: boolean, depth: number | null): Walk => {
+    const owns = new Map<Element, Array<Element>>()
+    const owners = new Map<Element, Element>()
+    const above = (element: Element, target: Element): boolean => {
+      for (
+        let current: Element | null = element;
+        current !== null;
+        current = owners.get(current) ?? flatParent(current)
+      ) {
+        if (current === target) return true
+      }
+      return false
+    }
+    for (const owner of documentElements()) {
+      const ids = dom.getAttribute(owner, "aria-owns")
+      if (ids === null) continue
+      for (const id of ids.split(ID_SEPARATOR)) {
+        const target = id === "" ? null : byId(owner, id)
+        if (target === null || owners.has(target) || above(owner, target)) continue
+        owners.set(target, owner)
+        const list = owns.get(owner)
+        if (list === undefined) owns.set(owner, [target])
+        else list.push(target)
+      }
+    }
+    return { interactivity, depth, owns, owned: new Set(owners.keys()), visited: new Set() }
   }
 
   const statesOf = (element: Element, role: string | null): Array<string> => {
@@ -4772,12 +4809,15 @@ export function engine(render: (root: SnapNode) => string) {
       pending = ""
       if (text !== "") out.push(textNode(text))
     }
-    const visit = (node: Node, textShown: boolean) => {
+    const visit = (node: Node, textShown: boolean, owned = false) => {
       if (dom.nodeType(node) === 3) {
         if (textShown) pending += dom.textContent(node) ?? ""
         return
       }
       if (!(node instanceof Element) || SKIPPED.has(dom.localName(node)) || drawn(node)) return
+      // An owned element appears under its owner instead of where it is
+      if ((!owned && walk.owned.has(node)) || walk.visited.has(node)) return
+      walk.visited.add(node)
       if (dom.getAttribute(node, "aria-hidden") === "true") return
       if (inert(node)) {
         // An inert ancestor of the topmost modal dialog adds nothing of its own, but the dialog escapes it
@@ -4797,15 +4837,25 @@ export function engine(render: (root: SnapNode) => string) {
         if (shown) pending += cssContent(node, "::before") ?? ""
         for (const child of flatChildNodes(node)) visit(child, shown)
         if (shown) pending += cssContent(node, "::after") ?? ""
+        visitOwned(node)
         return
       }
       flush()
       out.push(made)
     }
+    // The elements an element owns through aria-owns follow its children, unless where they are hides them
+    const visitOwned = (owner: Element) => {
+      for (const owned of walk.owns.get(owner) ?? []) {
+        if (!hiddenFromAccessibility(owned)) visit(owned, true, true)
+      }
+    }
     // Pseudo-element content is part of the text, as it is of a name
     if (parent instanceof Element) pending += cssContent(parent, "::before") ?? ""
     for (const child of flatChildNodes(parent)) visit(child, true)
-    if (parent instanceof Element) pending += cssContent(parent, "::after") ?? ""
+    if (parent instanceof Element) {
+      pending += cssContent(parent, "::after") ?? ""
+      visitOwned(parent)
+    }
     flush()
     return out
   }
@@ -4897,7 +4947,7 @@ export function engine(render: (root: SnapNode) => string) {
 
   const snapshot = (request: Extract<Request, { op: "snapshot" }>): Response => {
     provenance = request.provenance === true
-    const walk: Walk = { interactivity: request.interactivity, depth: request.depth }
+    const walk = walkOf(request.interactivity, request.depth)
     if (request.steps === null) return { _tag: "Snapshot", root: documentNode(walk), generation }
     const found = resolve(request.steps)
     if (found.length > 1) return strict(found)
@@ -4990,7 +5040,7 @@ export function engine(render: (root: SnapNode) => string) {
         break
       }
     }
-    const nearest = anchor === null ? null : render(rootNode(anchor, { interactivity: false, depth: 2 }))
+    const nearest = anchor === null ? null : render(rootNode(anchor, walkOf(false, 2)))
     const suggestions: Array<{ role: string; name: string }> = []
     const last = steps.at(-1)
     if (last !== undefined && last._tag === "Role" && last.name !== null && last.name._tag === "String") {

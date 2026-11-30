@@ -10,6 +10,10 @@
  * opened with `showModal()` are open, everything outside the topmost one, the one last in the document. That
  * dialog is kept even inside an inert subtree.
  *
+ * An element another names in `aria-owns` appears under its owner, after the owner's own children, and not where
+ * it is in the document. When several elements name it, the first in the document owns it. An element can't own
+ * itself or an element that contains it, and an owned element stays out when where it is hides it.
+ *
  * The tree is data, so it can be encoded for the CLI, an MCP result, or a trace. `ref(id)` returns a locator for a
  * node, bound to the page the snapshot came from and with that page's access.
  *
