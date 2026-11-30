@@ -2166,6 +2166,8 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       // These actions happen in the round that applies them: once it is sent, the action may have happened, and
       // its answer says whether it did
       const inRound = Engine.appliesInRound(action)
+      // Where the cycle of scroll alignments for a covered target stands, carried from round to round
+      let alignment = 0
       const round = (cap: number, apply: boolean, stability?: string, final = false, sample = false) =>
         Effect.suspend(() => {
           return owner.page.execution.action(
@@ -2179,7 +2181,8 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
               action,
               apply,
               ...(sample ? { sample: true } : {}),
-              ...(stability === undefined ? {} : { stability })
+              ...(stability === undefined ? {} : { stability }),
+              ...(alignment === 0 ? {} : { alignment })
             },
             id,
             budget.at,
@@ -2250,6 +2253,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
             case "Final":
               return yield* Effect.fail(this.final(operation, response.final, id))
             case "NotReady":
+              if (response.alignment !== undefined) alignment = response.alignment
               for (const reason of response.history) record.observe(reason)
               // A round cut short before it checked anything adds nothing to what was seen
               return response.checked ? notReady(response.reason) : Option.none<Ready>()
