@@ -14,6 +14,7 @@ import {
   Expect,
   Page,
   PageClock,
+  Pixels,
   Popup,
   Route,
   UncaughtException,
@@ -1973,6 +1974,71 @@ export const declarations = (
               ),
               [device.viewport.width, device.viewport.deviceScaleFactor, device.userAgent, 5]
             )
+          }))
+        }), timeout)
+
+      it.effect("creates a context at a device scale factor, and refuses a scale it can't apply", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const capability = "emulation.viewport.deviceScaleFactor"
+            const viewport = { width: 320, height: 240, deviceScaleFactor: 2 }
+            if (!(yield* supports(capability))) {
+              const error = yield* Browser.newContext({ emulation: { viewport } }).pipe(Effect.flip)
+              assert(UserContext.isUserContextError(error) && error.reason._tag === "Unsupported", String(error))
+              assert.strictEqual(error.reason.capability, capability)
+              return
+            }
+            const page = yield* Browser.newPage({ emulation: { viewport } })
+            assert.deepStrictEqual(yield* run(page, origin, "return [innerWidth, devicePixelRatio]"), [320, 2])
+            // The image is in device pixels: two for each CSS pixel
+            const png = new DataView(
+              (yield* page.screenshot({
+                area: {
+                  clip: {
+                    x: Pixels.Css.make(0),
+                    y: Pixels.Css.make(0),
+                    width: Pixels.Css.make(100),
+                    height: Pixels.Css.make(100)
+                  }
+                }
+              })).buffer
+            )
+            assert.deepStrictEqual([png.getUint32(16), png.getUint32(20)], [200, 200])
+            // A later declaration keeps the context's scale, or changes it where the backend can
+            const rescaled = Effect.scoped(Effect.gen(function*() {
+              yield* page.emulate({ viewport: { width: 300, height: 200, deviceScaleFactor: 3 } })
+              return yield* run(page, origin, "return [innerWidth, devicePixelRatio]")
+            }))
+            if (yield* fullySupports(capability)) {
+              assert.deepStrictEqual(yield* rescaled, [300, 3])
+            } else {
+              const error = yield* Effect.flip(rescaled)
+              assert(Declaration.isDeclarationError(error) && error.reason._tag === "Unsupported", String(error))
+              assert.strictEqual((error.reason as { capability: string }).capability, capability)
+              yield* Effect.scoped(Effect.gen(function*() {
+                yield* page.emulate({ viewport: { width: 300, height: 200, deviceScaleFactor: 2 } })
+                assert.deepStrictEqual(yield* run(page, origin, "return [innerWidth, devicePixelRatio]"), [300, 2])
+              }))
+            }
+          }))
+        }), timeout)
+
+      it.effect("applies a fractional device scale factor, or refuses it", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const capability = "emulation.viewport.deviceScaleFactor"
+            const created = Browser.newPage({
+              emulation: { viewport: { width: 320, height: 240, deviceScaleFactor: 1.5 } }
+            })
+            if (yield* fullySupports(capability)) {
+              assert.deepStrictEqual(yield* run(yield* created, origin, "return devicePixelRatio"), 1.5)
+              return
+            }
+            const error = yield* Effect.flip(created)
+            assert(Page.isPageError(error) && error.reason._tag === "Unsupported", String(error))
+            assert.strictEqual(error.reason.capability, capability)
           }))
         }), timeout)
 
