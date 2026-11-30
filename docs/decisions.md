@@ -2109,13 +2109,12 @@ would see, where an adopted stylesheet adds no node.
 
 When a pointer action's ReceivesPointer check finds its target covered and the InViewport check is on, the engine
 scrolls the target with the next alignment of a fixed cycle, `end`, `center`, `start`, on both axes and instantly,
-and checks again on the next rendering update. The cycle's place is carried from one round of the action to the next,
+and checks again. The cycle's place is carried from one round of the action to the next,
 so a long wait goes through every alignment rather than starting over at `end`. A fixed or sticky header over a target
 the page was scrolled under is the case: the target is in view, so nothing else scrolls it, and waiting can't uncover
-it. It is a named step of the check, bounded by the action's deadline. The check waits for a rendering update after
-every unsuccessful sample, so at most one alignment is tried a frame; with stability on, the moved box also starts its
-observation over, which adds its frames, but with `stable: 0` the frame wait alone paces the cycle. With InViewport off
-nothing scrolls.
+it. It is a named step of the check, bounded by the action's deadline. Within a round, checks after the first sample wait
+for a rendering update, including when stability is disabled. With stability enabled, scrolling also restarts the box
+observation and adds its settling frames. With InViewport off nothing scrolls.
 
 This reverses the earlier rejection of scrolling a covered target because it moves the page for overlays, and that
 cost is real: a passing full-page overlay, such as a loading spinner, scrolls the page from alignment to alignment
