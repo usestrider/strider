@@ -484,7 +484,7 @@ Adapter responsibilities:
     | `navigatedWithinDocument` | `SameDocument{via}` |
     | `Page.navigate` replied `isDownload: true`, or `Browser.downloadWillBegin` for the frame and the navigation's URL while it is in flight | `Download` |
     | the document response was 204 or 205 and its request failed | `NoContent` |
-    | a new cross-document `frameStartedNavigating` on the same frame (the old one's request fails `ERR_ABORTED` just before, probe 4) | `Superseded{by}` |
+    | a new cross-document `frameStartedNavigating` on the same frame (the old one's request fails `ERR_ABORTED` just before, probe 4) | `Superseded{by}`; a `frameNavigated` for a loader never seen starting, such as a tab's startup navigation that started before the frame tree was read, is a navigation of its own that commits, and supersedes none: one started after it goes on and commits under its own loader (Chromium 155.0.8059.79) |
     | the document request failed with anything but `ERR_ABORTED`, or a routed request aborted | `Failed{errorDocument: None}`; an error page (`chrome-error://chromewebdata/`) that then commits under its loader id is that navigation's document (`createdBy: ErrorPage`), never a navigation of its own, and one that commits first makes it `Failed{errorDocument: Some}` |
     | the document request's latest hop failed `ERR_ABORTED` before any response, then `Page.frameStoppedLoading` for its frame | `Failed{error: "net::ERR_ABORTED", errorDocument: None}`, as for a URL whose scheme the browser won't load (`nosuchscheme:x`, `localhost:8080/`), a redirect to one, or `window.stop()` before the response |
     | `ERR_ABORTED` after a response, until the frame stops loading | pending until a download or a new navigation says what it was |
