@@ -31,6 +31,9 @@ describe("Chromium route activation", () => {
           ;(globalThis as any).__results = results
           let n = 0
           setInterval(() => {
+            // Keeps the main thread busy, so the browser's messages to the page wait in its queue beside the timer
+            const until = performance.now() + 3
+            while (performance.now() < until) { /* busy */ }
             const at = performance.timeOrigin + performance.now()
             fetch(`/json?n=${n++}`, { cache: "no-store" }).then((r) => r.text()).then(
               (text) => results.push({ at, text }),
