@@ -53,7 +53,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         )
         return
       }
-      // A navigation never seen starting began before the ones in flight, so its commit doesn't supersede them
+      // A commit with no document request seen, such as one sent before the network domain was enabled, is no
+      // evidence that it replaced the navigations in flight, nor that it is a command's
       const navigation = state.navigations.get(loader) ??
         startNavigation(state, frame, loader, f.url, "crossDocument", false, false)
       const document = commit(

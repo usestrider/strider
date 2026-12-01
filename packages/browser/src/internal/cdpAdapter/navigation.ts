@@ -99,8 +99,9 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         return
       }
       const restored = params.type === "BackForwardCacheRestore"
-      // A restore commits under the restored document's loader id, not the traversal's. A navigation never seen
-      // starting began before the ones in flight, so its commit doesn't supersede them
+      // A restore commits under the restored document's loader id, not the traversal's. A commit with no start
+      // seen, such as a tab's startup navigation that started before the frame tree was read, is no evidence that it
+      // replaced the navigations in flight, nor that it is a command's
       const navigation = state.navigations.get(f.loaderId) ??
         (restored ? [...frame.navigations.values()].find((pending) => pending.traversal) : undefined) ??
         startNavigation(state, frame, f.loaderId, url, "crossDocument", false, false)
