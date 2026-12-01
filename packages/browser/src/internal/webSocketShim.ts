@@ -22,12 +22,20 @@ export const install = (secret?: string) => {
       failed?: boolean
     }
   > = []
+  // Observers watch the sockets no route answers, reporting what the page sends and receives without changing it.
+  const observers: Array<{ name: string; token: string; transport: string; binding?: ((payload: string) => void) | undefined }> = []
+  const addListener = global.EventTarget.prototype.addEventListener
+  const nativeSend = Native.prototype?.send
+  const watchedState = new global.WeakMap()
+  const getWatched = global.WeakMap.prototype.get.bind(watchedState)
+  const setWatched = global.WeakMap.prototype.set.bind(watchedState)
   const sockets = new Map<string, Mock>()
   let next = 0
+  let watchedNext = 0
   let pendingConstructors = 0
   let active = true
   let sequence = 0
-  const emit = (route: typeof routes[number], message: any) => {
+  const emit = (route: { token: string; transport: string; binding?: ((payload: string) => void) | undefined }, message: any) => {
     const envelope = { token: route.token, sequence: ++sequence, ...message }
     if (route.transport === "console") debug({ __striderWebSocket: route.token, payload: stringify(envelope) })
     else route.binding?.(stringify(envelope))
@@ -51,14 +59,73 @@ export const install = (secret?: string) => {
     routes.push(route)
     emit(route, { type: "ready", id: "" })
   }
-  const size = (value: any) => {
+  const observe = (name: string, token: string, transport: string) => {
+    if (observers.some((observer) => observer.token === token)) return
+    const observer = { name, token, transport, binding: transport === "binding" ? global[name] : undefined }
+    if (observer.binding !== undefined && Object.getOwnPropertyDescriptor(global, name)?.configurable) {
+      delete global[name]
+    }
+    observers.push(observer)
+    if (nativeSend !== undefined && Native.prototype.send !== observedSend) Native.prototype.send = observedSend
+    emit(observer, { type: "ready", id: "" })
+  }
+  // Reports keep each socket's order, past the asynchronous reading of a Blob.
+  const report = (state: { chain: Promise<void> }, message: any) => {
+    state.chain = state.chain.then(async () => {
+      const resolved = typeof message === "function" ? await message() : message
+      for (const observer of observers) emit(observer, resolved)
+    }).catch(() => {})
+  }
+  const frame = (state: { id: string; chain: Promise<void> }, direction: "page" | "server", value: any) => {
+    const bytes = size(value, Infinity)
+    if (bytes > 1048576) {
+      report(state, { type: "socketMessage", id: state.id, direction, message: { _tag: "Omitted", size: bytes } })
+      return
+    }
+    // A copy, so the page changing a buffer after sending it doesn't change the report.
+    const snapshot = global.ArrayBuffer.isView(value)
+      ? new Uint8Array(new Uint8Array(value.buffer, value.byteOffset, value.byteLength))
+      : value instanceof global.ArrayBuffer
+      ? value.slice(0)
+      : value
+    report(state, async () => ({ type: "socketMessage", id: state.id, direction, message: await encode(snapshot) }))
+  }
+  const observedSend = function(this: any, value: any) {
+    const state = getWatched(this)
+    const open = this.readyState === 1
+    const result = nativeSend.call(this, value)
+    if (state !== undefined && open && observers.length > 0) frame(state, "page", value)
+    return result
+  }
+  const watch = (native: any, url: string, protocols: Array<string>) => {
+    const state = { id: `observed-${++watchedNext}`, chain: Promise.resolve() }
+    setWatched(native, state)
+    report(state, { type: "socketCreated", id: state.id, url, protocols })
+    addListener.call(native, "open", () => report(state, { type: "socketOpened", id: state.id, protocol: native.protocol }))
+    addListener.call(native, "message", (event: any) => frame(state, "server", event.data))
+    addListener.call(native, "error", () => report(state, { type: "socketError", id: state.id }))
+    addListener.call(
+      native,
+      "close",
+      (event: any) =>
+        report(state, {
+          type: "socketClosed",
+          id: state.id,
+          code: event.code,
+          reason: event.reason,
+          wasClean: event.wasClean
+        })
+    )
+    return native
+  }
+  const size = (value: any, limit = 1048576) => {
     if (typeof value === "string") {
       // Stop before allocating an encoded copy of a potentially unbounded string.
       let bytes = 0
       for (const c of value) {
         const n = c.codePointAt(0)!
         bytes += n <= 127 ? 1 : n <= 2047 ? 2 : n <= 65535 ? 3 : 4
-        if (bytes > 1048576) break
+        if (bytes > limit) break
       }
       return bytes
     }
@@ -162,7 +229,12 @@ export const install = (secret?: string) => {
       for (const each of routes) {
         if (each.match(url.href) && (route === undefined || each.rank >= route.rank)) route = each
       }
-      if (route === undefined) return new Native(input, protocols)
+      if (route === undefined) {
+        const native = new Native(input, protocols)
+        if (observers.length === 0) return native
+        const offered = protocols === undefined ? [] : typeof protocols === "string" ? [protocols] : [...protocols]
+        return watch(native, url.href, offered.map(String))
+      }
       if (url.href.length > 8192) throw new global.DOMException("Routing URL exceeds 8192 characters", "SyntaxError")
       const offered: Array<string> = []
       for (const protocol of protocols === undefined ? [] : typeof protocols === "string" ? [protocols] : protocols) {
@@ -328,6 +400,17 @@ export const install = (secret?: string) => {
   }
   const dispatch = async (token: string, command: any) => {
     if (command.type === "remove") {
+      const observerIndex = observers.findIndex((observer) => observer.token === token)
+      if (observerIndex >= 0) {
+        const removed = observers.splice(observerIndex, 1)[0]!
+        if (
+          removed.binding !== undefined && global[removed.name] === removed.binding &&
+          Object.getOwnPropertyDescriptor(global, removed.name)?.configurable
+        ) delete global[removed.name]
+        if (observers.length === 0 && nativeSend !== undefined) Native.prototype.send = nativeSend
+        if (routes.length === 0 && observers.length === 0) deactivate()
+        return
+      }
       const routeIndex = routes.findIndex((route) => route.token === token)
       if (routeIndex < 0) return
       const removed = routes.splice(routeIndex, 1)[0]!
@@ -344,13 +427,7 @@ export const install = (secret?: string) => {
         socket.closed(1000, "route removed", true, false)
         sockets.delete(socket.id)
       }
-      if (routes.length === 0) {
-        if (global.WebSocket === Mock) global.WebSocket = Native
-        if (nativeConstructor !== undefined) {
-          global.Object.defineProperty(Native.prototype, "constructor", nativeConstructor)
-        }
-        active = false
-      }
+      if (routes.length === 0 && observers.length === 0) deactivate()
       return
     }
     if (command.type === "faultRealm") {
@@ -428,22 +505,38 @@ export const install = (secret?: string) => {
       sockets.delete(socket.id)
     }
   }
+  const deactivate = () => {
+    if (global.WebSocket === Mock) global.WebSocket = Native
+    if (nativeConstructor !== undefined) {
+      global.Object.defineProperty(Native.prototype, "constructor", nativeConstructor)
+    }
+    active = false
+  }
+  const activate = () => {
+    if (active) return
+    active = true
+    global.WebSocket = Mock
+    global.Object.defineProperty(Native.prototype, "constructor", {
+      value: Mock,
+      configurable: true,
+      writable: true
+    })
+  }
   const holder = {
     add: (...args: [string, string, string, string, number]) => {
-      if (!active) {
-        active = true
-        global.WebSocket = Mock
-        global.Object.defineProperty(Native.prototype, "constructor", {
-          value: Mock,
-          configurable: true,
-          writable: true
-        })
-      }
+      activate()
       add(...args)
     },
-    /** Removes the routes the host no longer has, which an earlier revision's preload script added. */
+    /** Starts reporting the sockets no route answers to one more observer. */
+    observe: (...args: [string, string, string]) => {
+      activate()
+      observe(...args)
+    },
+    /** Removes the routes and observers the host no longer has, which an earlier revision's preload script added. */
     retain: (tokens: Array<string>) => {
-      for (const route of [...routes]) if (!tokens.includes(route.token)) void dispatch(route.token, { type: "remove" })
+      for (const each of [...routes, ...observers]) {
+        if (!tokens.includes(each.token)) void dispatch(each.token, { type: "remove" })
+      }
     },
     dispatch
   }
@@ -478,6 +571,16 @@ export const source = (
   ${holder}.add(${JSON.stringify(name)},${JSON.stringify(token)},${JSON.stringify(pattern)},${
     JSON.stringify(transport)
   },${rank});`
+
+/** An observation's preload script, as `source` writes a route's: it shares the realm's shim with every route. */
+export const observeSource = (name: string, token: string, transport: "binding" | "console", bidi = false) =>
+  `${holder} ??= (${install.toString()})();
+  ${
+    bidi ?
+      `globalThis[${JSON.stringify(name)}](${holder});` :
+      `console.debug(${JSON.stringify("__striderWebSocketCapture:" + token)}, ${holder});`
+  }
+  ${holder}.observe(${JSON.stringify(name)},${JSON.stringify(token)},${JSON.stringify(transport)});`
 
 /** Whether an init script's source is a route's, as `source` writes it. */
 export const isRoute = (script: string) => script.startsWith(`${holder} ??=`)
