@@ -16,9 +16,6 @@ import { navigableById, type State } from "./state.ts"
 export const screenshot = Effect.fnUntraced(
   function*(state: State, id: L1Target.NavigableId, options: Adapter.ScreenshotOptions) {
     const navigable = yield* navigableById(state, id)
-    if (options.scale === "css") {
-      return yield* Effect.fail(Kit.unsupported("screenshot.cssScale", "WebDriver BiDi captures device pixels only"))
-    }
     if (options.clipScale !== 1) {
       return yield* Effect.fail(Kit.unsupported("screenshot.clipScale", "WebDriver BiDi captures a clip at its size"))
     }
@@ -30,27 +27,34 @@ export const screenshot = Effect.fnUntraced(
     const clip = Option.getOrUndefined(options.clip)
     let origin: "document" | "viewport" = options.fullPage || clip !== undefined ? "document" : "viewport"
     let box = clip
-    if (clip !== undefined && !options.fullPage) {
-      // Firefox refuses a document clip beyond the root element's box, as on a short page in quirks mode, so a
-      // clip inside the viewport is taken from the viewport, offset by the scroll position (QUIRKS.md, Q114)
-      const view = yield* state.send(Script.evaluate({
-        expression: "JSON.stringify([scrollX, scrollY, innerWidth, innerHeight])",
+    const clipInView = clip !== undefined && !options.fullPage
+    const css = options.scale === "css"
+    const read = clipInView || css
+      ? Kit.protocol(state.send(Script.evaluate({
+        expression: "JSON.stringify([scrollX, scrollY, innerWidth, innerHeight, " +
+          "document.documentElement.scrollWidth, document.documentElement.scrollHeight])",
         target: { context: navigable.bidi, sandbox: "__strider_utility__" },
         awaitPromise: false
-      })).pipe(
+      }))).pipe(
         Effect.map((result) =>
           result.type === "success" && result.result.type === "string"
-            ? JSON.parse(result.result.value) as [number, number, number, number]
+            ? JSON.parse(result.result.value) as View
             : undefined
-        ),
-        Effect.orElseSucceed(() => undefined)
+        )
       )
-      if (view !== undefined) {
-        const [x, y, width, height] = view
-        if (clip.x >= x && clip.y >= y && clip.x + clip.width <= x + width && clip.y + clip.height <= y + height) {
-          origin = "viewport"
-          box = { ...clip, x: clip.x - x, y: clip.y - y }
-        }
+      : Effect.succeed(undefined)
+    // Only a CSS-pixel capture needs the sizes; a clip goes without them as a document clip
+    const view = css ? yield* read : yield* Effect.orElseSucceed(read, () => undefined)
+    if (css && view === undefined) {
+      return yield* Effect.fail(Kit.undecodable("script.evaluate", "the page's viewport and document sizes"))
+    }
+    if (clip !== undefined && clipInView && view !== undefined) {
+      // Firefox refuses a document clip beyond the root element's box, as on a short page in quirks mode, so a
+      // clip inside the viewport is taken from the viewport, offset by the scroll position (QUIRKS.md, Q114)
+      const [x, y, width, height] = view
+      if (clip.x >= x && clip.y >= y && clip.x + clip.width <= x + width && clip.y + clip.height <= y + height) {
+        origin = "viewport"
+        box = { ...clip, x: clip.x - x, y: clip.y - y }
       }
     }
     const { data } = yield* Kit.protocol(state.send(BrowsingContext.captureScreenshot({
@@ -60,11 +64,41 @@ export const screenshot = Effect.fnUntraced(
         type: `image/${options.format}`,
         ...(Option.isSome(options.quality) ? { quality: options.quality.value / 100 } : {})
       },
-      ...(box === undefined ? {} : { clip: { type: "box", ...box } })
+      ...(box === undefined ? {} : { clip: { type: "box", ...box } }),
+      ...(css && view !== undefined ? { imageSize: cssSize(view, origin, box) } : {})
     })))
     return yield* Kit.decodeBase64(data, "browsingContext.captureScreenshot")
   }
 )
+
+/** `[scrollX, scrollY, innerWidth, innerHeight, scrollWidth, scrollHeight]`, the root element's scroll size. */
+type View = readonly [number, number, number, number, number, number]
+
+/**
+ * The size of what a capture takes, in CSS pixels, as an image's largest size. Firefox paints at the device pixel
+ * ratio, scaled down to fit `imageSize`, so the area's own CSS size paints one image pixel per CSS pixel. The area is
+ * the one Firefox computes: the viewport, at its rounded inner size, or the root element's scroll size, cut to the
+ * clip.
+ */
+const cssSize = (
+  view: View,
+  origin: "document" | "viewport",
+  box: { readonly x: number; readonly y: number; readonly width: number; readonly height: number } | undefined
+): BrowsingContext.ImageSize => {
+  const [, , innerWidth, innerHeight, scrollWidth, scrollHeight] = view
+  const width = origin === "viewport" ? Math.round(innerWidth) : scrollWidth
+  const height = origin === "viewport" ? Math.round(innerHeight) : scrollHeight
+  const cut = box === undefined
+    ? { width, height }
+    : {
+      width: Math.min(width, box.x + box.width) - Math.max(0, box.x),
+      height: Math.min(height, box.y + box.height) - Math.max(0, box.y)
+    }
+  return {
+    maxWidth: Math.max(1, Math.ceil(cut.width)),
+    maxHeight: Math.max(1, Math.ceil(cut.height))
+  }
+}
 
 export const pdf = Effect.fnUntraced(function*(state: State, id: L1Target.NavigableId, options: Adapter.PdfOptions) {
   const navigable = yield* navigableById(state, id)
