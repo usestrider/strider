@@ -509,9 +509,12 @@ const writeIntercepts = Effect.fnUntraced(function*(
   // the worker's own session that reaches the browser later is answered but never applied, so the worker's requests
   // go past every route for its whole life (crbug.com/40154954, Chromium 155). Where a route could want a worker's
   // request, a frame's session pauses `Other` requests as they start, so the worker's script can be held until
-  // the worker's interception is in place (`Obligations`); any other `Other` request goes on at once
+  // the worker's interception is in place (`Obligations`); any other `Other` request goes on at once. Where a
+  // pattern already pauses every request as it starts, the script is paused anyway, and nothing is added
+  const everyRequest = proxyAuth || carrying ||
+    [...intercepts.request, ...intercepts.auth].some((pattern) => /^\*+$/.test(pattern))
   const holdsWorkerScripts = (target.kind === "page" || target.kind === "iframe") &&
-    intercepts.request.length > 0 && !proxyAuth && !carrying
+    intercepts.request.length > 0 && !everyRequest
   // A challenge is asked about only for a request intercepted as it starts: an auth pattern pauses there too, and
   // the request goes on at once unless a request-phase intercept wants it. Where challenges are paused, every
   // document is, a pause a page's load hardly notices; pausing every request would cost each of them a round trip
@@ -535,12 +538,22 @@ const writeIntercepts = Effect.fnUntraced(function*(
   // past the route, about once in forty under load, apparently while the interceptor was installed again; with
   // the pattern kept, never in 160 (QUIRKS.md, Q46 and Q103). A request paused still has its decision to come.
   const effective = patterns.length > 0 ? patterns : [{ urlPattern: nothing, requestStage: "Request" as const }]
+  // An `Other` pause can come from the added pattern as soon as the command is sent, before its reply, and is let
+  // through from then on; a write that fails leaves the patterns as they were
+  const previous = target.holdsWorkerScripts
+  if (holdsWorkerScripts) target.holdsWorkerScripts = true
   yield* Fetch.enable({
     patterns: effective,
     handleAuthRequests: intercepts.auth.length > 0 || challenges || proxyAuth
-  }).pipe(on)
+  }).pipe(
+    on,
+    Effect.onExit((exit) =>
+      Effect.sync(() => {
+        target.holdsWorkerScripts = Exit.isSuccess(exit) ? holdsWorkerScripts : previous
+      })
+    )
+  )
   target.intercepts = key
-  target.holdsWorkerScripts = holdsWorkerScripts
 })
 
 /**

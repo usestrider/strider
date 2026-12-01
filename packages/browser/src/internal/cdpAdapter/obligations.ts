@@ -71,7 +71,8 @@ const carriedHeaders = (change: Kit.HeaderChange, headers: Network.Headers) =>
  * if the worker's `Fetch.enable` was in place by then. A later one is answered as if applied but never is, so the
  * worker's requests would go past every route for its whole life (crbug.com/40154954, Chromium 155). The pause's
  * network id is the worker's target id, and the worker attaches before its script is fetched. The worker's
- * commands don't wait on the script, so the hold ends without a deadline.
+ * `Fetch.enable` is answered without waiting on the script, so the hold ends without a deadline; its other
+ * commands, such as `Runtime.enable`, are answered only once it runs, and the hold waits on none of them.
  */
 const heldFor = (state: State, target: TargetEntry, params: Fetch.RequestPausedParams) => {
   if (target.kind !== "page" && target.kind !== "iframe") return undefined
