@@ -2243,7 +2243,13 @@ export const conformance = (backend: Backend) =>
               return
             }
             yield* declared
-            yield* goto(world, page, `${world.site.origin}/hello`)
+            const { outcome } = yield* goto(world, page, `${world.site.origin}/hello`)
+            assert(outcome._tag === "Committed")
+            // The download starts only after the previous page has loaded
+            yield* world.facts.when(
+              "DocumentReadiness",
+              (fact) => fact.document === outcome.document && fact.readiness === "complete"
+            )
             yield* world.adapter.navigate(page, `${world.site.origin}/slow-download`, {
               referrer: Option.none(),
               referrerPolicy: Option.none()
