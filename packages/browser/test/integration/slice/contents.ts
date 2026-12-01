@@ -4425,6 +4425,58 @@ export const contents = (
           }))
         }), timeout)
 
+      it.effect(
+        "masks an element in a cross-site iframe whose document is busy when the mask is drawn and removed",
+        () =>
+          Effect.gen(function*() {
+            const { crossSite, origin } = yield* site
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              // The iframe's document keeps its main thread busy for a second from the task after anything is added
+              // to its root, as the mask's host is: the mask is in its DOM when the engine answers, but the iframe's
+              // renderer can't paint a frame with it until that task ends
+              const busy = `<script>new MutationObserver(() => { const channel = new MessageChannel(); ` +
+                `channel.port1.onmessage = () => { const end = performance.now() + 1000; ` +
+                `while (performance.now() < end); }; channel.port2.postMessage(0) })` +
+                `.observe(document.documentElement, { childList: true })</script>`
+              yield* page.goto(
+                fixtureUrl(
+                  origin,
+                  `<!DOCTYPE html><body style="margin:0;background:white"><iframe id="frame" style="display:block;border:0;width:200px;height:100px" src="${
+                    fixtureUrl(
+                      crossSite,
+                      `<!DOCTYPE html><body style="margin:0;background:white"><div id="inner" style="margin:20px;width:40px;height:40px;background:blue"></div>${busy}</body>`
+                    )
+                  }"></iframe></body>`
+                ),
+                { waitUntil: "load" }
+              )
+              const ratio = yield* page.evaluateInMainWorld(() =>
+                devicePixelRatio
+              )
+              const inner = page.frame(page.locator("#frame")).locator("#inner")
+              yield* inner.pipe(Expect.toBeVisible)
+              const framed = yield* page.screenshot({ mask: [inner] })
+              assert.deepStrictEqual(pngRegion(framed, { x: 30 * ratio, y: 30 * ratio, width: 1, height: 1 })[0], [
+                255,
+                0,
+                255,
+                255
+              ])
+              // Removing the mask keeps the iframe busy again, and a capture after the masked one, which draws nothing,
+              // shows it gone
+              const after = yield* page.screenshot({ caret: "initial" })
+              assert.deepStrictEqual(pngRegion(after, { x: 30 * ratio, y: 30 * ratio, width: 1, height: 1 })[0], [
+                0,
+                0,
+                255,
+                255
+              ])
+            }))
+          }),
+        timeout
+      )
+
       it.effect("removes only its own masks when masked captures overlap", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
@@ -4529,9 +4581,7 @@ export const contents = (
             )
             yield* Fiber.interrupt(second)
             assert.strictEqual(
-              yield* page.evaluateInMainWorld(() =>
-                getComputedStyle(document.querySelector("input")!).caretColor
-              ),
+              yield* page.evaluateInMainWorld(() => getComputedStyle(document.querySelector("input")!).caretColor),
               "rgb(255, 0, 0)"
             )
             assert.strictEqual(during, "rgba(0, 0, 0, 0)")
