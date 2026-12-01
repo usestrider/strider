@@ -44,7 +44,101 @@ const fixture = Effect.fnUntraced(function*(
   return { state, process, first, second, handles, scope }
 })
 
+// Execute commands and deliver their replies independently: receiving an activation reply is
+// not the instant the display gave that window focus. Replay every runnable choice to cover
+// all command/read/reply interleavings, including replies delayed past another confirmation.
+// The two-popup case has no remaining opener (it closed); both popups are still live.
+const focusOrderings = Effect.fnUntraced(function*(movesFocus: boolean, applying: boolean) {
+  const remaining: Array<ReadonlyArray<number>> = [[]]
+  const unsafe: Array<string> = []
+  let completed = 0
+  while (remaining.length > 0) {
+    const prefix = remaining.pop()!
+    yield* Effect.scoped(Effect.gen(function*() {
+      const pending: Array<{ label: string; run: () => void }> = []
+      const focused = new Set<string>(applying ? ["first"] : [])
+      const trace: Array<string> = []
+      const f = yield* fixture((command) =>
+        Effect.gen(function*() {
+          const reply = yield* Deferred.make<unknown>()
+          const handle = (command.params as { browsingContextHandle: string }).browsingContextHandle
+          const activating = command.method === "Automation.switchToBrowsingContext"
+          const label = `${activating ? "activate" : "read"} ${handle}`
+          pending.push({
+            label,
+            run: () => {
+              let result: unknown = {}
+              if (activating) {
+                if (movesFocus) focused.clear()
+                focused.add(handle)
+              } else {
+                result = { result: JSON.stringify(focused.has(handle)) }
+              }
+              pending.push({ label: `reply ${label}`, run: () => Deferred.doneUnsafe(reply, Effect.succeed(result)) })
+            }
+          })
+          return yield* Deferred.await(reply)
+        }), !applying)
+      f.first.setup = yield* Deferred.make<void, Adapter.AdapterError>()
+      f.second.setup = yield* Deferred.make<void, Adapter.AdapterError>()
+      if (applying) {
+        f.first.setup = undefined
+        f.state.pages.delete(f.second.id)
+      }
+      const first = yield* Effect.forkChild(Effect.exit(
+        applying
+          ? declare(f.state, f.scope, declaration)
+          : Focus.focusPage(f.state, f.first, f.handles[0]!, f.process).pipe(
+            Effect.ensuring(Deferred.succeed(f.first.setup!, undefined))
+          )
+      ))
+      yield* Effect.yieldNow
+      if (applying) f.state.pages.set(f.second.id, f.second)
+      const second = yield* Effect.forkChild(Effect.exit(
+        Focus.focusPage(f.state, f.second, f.handles[1]!, f.process).pipe(
+          Effect.ensuring(Deferred.succeed(f.second.setup!, undefined))
+        )
+      ))
+      yield* Effect.yieldNow
+      const choices: Array<number> = []
+      while (pending.length > 0) {
+        const depth = choices.length
+        const choice = prefix[depth] ?? 0
+        if (depth >= prefix.length) {
+          for (let alternative = 1; alternative < pending.length; alternative++) {
+            remaining.push([...choices, alternative])
+          }
+        }
+        choices.push(choice)
+        const next = pending.splice(choice, 1)[0]!
+        trace.push(next.label)
+        next.run()
+        yield* Effect.yieldNow
+      }
+      assert.isDefined(first.pollUnsafe(), "first setup must finish after all replies")
+      assert.isDefined(second.pollUnsafe(), "second setup must finish after all replies")
+      const results = [yield* Fiber.join(first), yield* Fiber.join(second)]
+      const refusals = results.filter((exit) => exit._tag === "Failure")
+      for (const refusal of refusals) {
+        assert.include(JSON.stringify(refusal), "window manager")
+        assert.include(JSON.stringify(refusal), "emulation.focus")
+      }
+      if (movesFocus ? refusals.length === 0 : refusals.length !== 0) unsafe.push(trace.join(" -> "))
+      completed++
+    }))
+  }
+  assert.isAbove(completed, 1)
+  assert.deepStrictEqual(unsafe, [], `${completed} orderings checked; ${unsafe.length} violated the focus contract`)
+})
+
 describe("WebKit focus confirmation", () => {
+  for (const applying of [false, true]) {
+    for (const movesFocus of [false, true]) {
+      it.effect(`checks every ordering of ${applying ? "applyFocus and a popup" : "two popups"} on a display that ${movesFocus ? "moves" : "keeps"} focus`, () =>
+        focusOrderings(movesFocus, applying))
+    }
+  }
+
   it.effect("closes a paired popup while its focus setup is still waiting for a reply", () =>
     Effect.gen(function*() {
       const focusing = yield* Deferred.make<void>()
@@ -206,6 +300,93 @@ describe("WebKit focus confirmation", () => {
       assert.isDefined(exit, "the popup's closing ends the wait, whatever its setup is doing")
       assert.strictEqual(exit!._tag, "Failure")
       assert.include(JSON.stringify(exit), "PageClosed")
+    }))
+
+  it.effect("ends a wait on paired setup when the page ends after initialization", () =>
+    Effect.gen(function*() {
+      const f = yield* fixture(() => Effect.never)
+      const popup = {
+        ...f.second,
+        setup: yield* Deferred.make<void, Adapter.AdapterError>(),
+        ready: yield* Deferred.make<void, Adapter.AdapterError>()
+      } as State.PageEntry
+      Object.assign(popup, { main: { id: popup.id, page: popup, children: new Set(), navigations: new Map() } })
+      const state = {
+        ...f.state,
+        pages: new Map([[popup.id, popup]]),
+        pageHandles: new Map([[popup, f.handles[1]!]]),
+        frames: new Map(),
+        navigables: new Map(),
+        endedPages: new Map(),
+        pagesByProxy: new Map(),
+        obligations: new Map(),
+        buffer: { emit: () => {}, later: () => {} }
+      } as unknown as State.State
+      const waiting = yield* Effect.forkChild(Focus.pageHandleOf(state, popup))
+      yield* Effect.yieldNow
+      assert.strictEqual(waiting.pollUnsafe(), undefined)
+      Tree.endPage(state, popup, new L1Target.PageClosed({ by: "command" }), "closed")
+      yield* Effect.yieldNow
+      const exit = waiting.pollUnsafe()
+      assert.isDefined(exit, "ending the page must settle its paired setup gate too")
+      assert.strictEqual(exit!._tag, "Failure")
+      assert.include(JSON.stringify(exit), "PageClosed")
+    }))
+
+  it.effect("settles paired setup when the fiber giving focus is interrupted", () =>
+    Effect.gen(function*() {
+      const focusing = yield* Deferred.make<void>()
+      const f = yield* fixture((command) => {
+        switch (command.method) {
+          case "Automation.getBrowsingContexts":
+            return Effect.succeed({ contexts: [{ handle: "second" }] })
+          case "Automation.evaluateJavaScriptFunction":
+            return Effect.succeed({ result: "1" })
+          case "Automation.switchToBrowsingContext":
+            return Deferred.succeed(focusing, undefined).pipe(Effect.andThen(Effect.never))
+          default:
+            return Effect.succeed({})
+        }
+      })
+      f.second.target = {
+        ended: false,
+        session: { send: () => Effect.succeed({ result: { value: 1 } }) }
+      } as unknown as State.TargetEntry
+      f.state.pageHandles.delete(f.second)
+      const state = { ...f.state, pairedHandles: new Set() } as State.State
+      const pairing = yield* Effect.forkChild(Focus.pageHandleOf(state, f.second))
+      yield* Deferred.await(focusing)
+      yield* Fiber.interrupt(pairing)
+      const exit = yield* Effect.exit(Focus.pairedSetup(f.second))
+      assert.strictEqual(exit._tag, "Failure")
+      assert.include(JSON.stringify(exit), "Vanished")
+    }))
+
+  it.effect("does not gate ordinary lookups outside an emulated context or when attached", () =>
+    Effect.gen(function*() {
+      const f = yield* fixture(() => Effect.never, false)
+      assert.strictEqual(yield* State.pageOf(f.state, f.first.id), f.first)
+      const attached = { ...f.state, automation: undefined } as State.State
+      assert.strictEqual(yield* State.pageOf(attached, f.first.id), f.first)
+      assert.isUndefined(f.first.initialization)
+      assert.isUndefined(f.first.setup)
+    }))
+
+  it.effect("ignores a page that ends while its focus read is pending", () =>
+    Effect.gen(function*() {
+      const reading = yield* Deferred.make<void>()
+      const reply = yield* Deferred.make<void>()
+      const f = yield* fixture(() =>
+        Deferred.succeed(reading, undefined).pipe(
+          Effect.andThen(Deferred.await(reply)),
+          Effect.as({ result: "false" })
+        )
+      )
+      const checking = yield* Effect.forkChild(Focus.confirmFocus(f.state, [f.first]))
+      yield* Deferred.await(reading)
+      f.first.ended = true
+      yield* Deferred.succeed(reply, undefined)
+      yield* Fiber.join(checking)
     }))
 
   it.effect("preserves an evaluation failure while checking another live page", () =>
