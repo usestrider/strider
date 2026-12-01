@@ -4885,7 +4885,10 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
               `<div id="host"></div><script>
                 const root = document.getElementById('host').attachShadow({mode: 'open'});
                 root.innerHTML = '<input id="d" type="file" webkitdirectory>';
-                root.addEventListener('change', event => event.stopImmediatePropagation(), true);
+                root.addEventListener('change', event => {
+                  window.changes = (window.changes ?? 0) + 1;
+                  event.stopImmediatePropagation();
+                }, true);
               </script>`
             )
             yield* Effect.scoped(Effect.gen(function*() {
@@ -4899,6 +4902,8 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                 2
               )
               assert.isTrue(Exit.isSuccess(result), "The shadow input holds its files, but setting them failed")
+              // The call returns once the page's own `change` listener has run, though `input` settled the wait
+              assert.strictEqual(yield* page.evaluateInMainWorld(() => (window as { changes?: number }).changes), 1)
             }))
           }),
         timeout

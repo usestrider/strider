@@ -714,23 +714,29 @@ export const setInputFiles = Effect.fnUntraced(
 )
 
 // Defines, once in a document's isolated world, `__striderFolderWatch(input)`: a promise that settles when the input
-// has taken a folder's files, or `null` when the input takes files rather than a folder. A trusted `change` or
-// `cancel` from the input settles it. The listener on the window captures, and is installed as the document is
-// created, before any page script runs: the first in the event's path, ahead of any page listener that could stop
-// it, and out of page script's reach, which sees neither this world's functions nor its `addEventListener`.
-// `document.open()` keeps the realm, and so the helper, but drops the window's listeners, so each wait adds the
-// window's listener again: the same listener is added at most once, so one still in place keeps its place first,
-// and one the document dropped comes back, behind any the page added since. Those events aren't composed, so for an
-// input in a shadow tree, which they don't leave, the wait listens on the tree's root as it's armed, behind any
-// listener the page added there first.
-const folderWatch = "{const g=globalThis;let s=g.__striderFolderWatch;if(s===undefined){const w=new Map();" +
+// has taken a folder's files, or `null` when the input takes files rather than a folder. A trusted `input`, `change`
+// or `cancel` from the input settles it, in a task of its own, so the page's own `input` and `change` listeners have
+// run by then. Chromium fires `input` and then `change` when the selection changed, and only `cancel` when it didn't,
+// as for the same files again. The listeners on the window capture, and are installed as the document is created,
+// before any page script runs: the first in the event's path, and out of page script's reach, which sees neither this
+// world's functions nor its `addEventListener`. `input` is composed, so it reaches the window from a shadow tree too,
+// through the host of a closed one. `document.open()` keeps the realm, and so the helper, but drops the window's
+// listeners, so each wait adds them again: the same listener is added at most once, so one still in place keeps its
+// place first, and one the document dropped comes back, behind any the page added since. `change` and `cancel` aren't
+// composed, so for an input in a shadow tree the wait also listens for `cancel` on the tree's root, as it's armed and
+// so behind any listener the page added there first; the root keeps that listener while any wait in it is armed.
+const folderWatch = "{const g=globalThis;let s=g.__striderFolderWatch;if(s===undefined){const w=new Set();" +
+  "const roots=new Map();const later=(f)=>{const c=new MessageChannel();c.port1.onmessage=()=>{c.port1.close();" +
+  "f()};c.port2.postMessage(null)};" +
+  "const hit=(p,i)=>{for(let n=i;n!==undefined;n=n.getRootNode().host)if(p.includes(n))return true;return false};" +
   "const settle=(e)=>{if(!e.isTrusted||w.size===0)return;const p=e.composedPath();" +
-  "for(const [i,d] of w)if(p.includes(i))d()};" +
-  "const on=(t)=>{t.addEventListener('change',settle,true);t.addEventListener('cancel',settle,true)};" +
-  "const off=(t)=>{t.removeEventListener('change',settle,true);t.removeEventListener('cancel',settle,true)};" +
-  "s=g.__striderFolderWatch=(i)=>{on(globalThis);if(!i.hasAttribute('webkitdirectory'))return null;" +
-  "const r=i.getRootNode();return new Promise((resolve)=>{const d=()=>{w.delete(i);if(r!==document)off(r);" +
-  "resolve()};w.set(i,d);if(r!==document)on(r)})};on(globalThis)}}"
+  "for(const x of w)if(hit(p,x.i))x.d()};" +
+  "const on=()=>{for(const t of ['input','change','cancel'])addEventListener(t,settle,true)};" +
+  "s=g.__striderFolderWatch=(i)=>{on();if(!i.hasAttribute('webkitdirectory'))return null;" +
+  "const r=i.getRootNode();const shadow=r!==document;return new Promise((resolve)=>{const x={i,d:()=>{" +
+  "if(!w.delete(x))return;if(shadow){const n=roots.get(r)-1;if(n===0){roots.delete(r);" +
+  "r.removeEventListener('cancel',settle,true)}else roots.set(r,n)}later(resolve)}};w.add(x);" +
+  "if(shadow){roots.set(r,(roots.get(r)??0)+1);r.addEventListener('cancel',settle,true)}})};on()}}"
 
 /** The script each page and frame target runs as its documents are created, in {@link utilityWorld}. */
 export const folderWatchScript = `${folderWatch};undefined`
@@ -743,11 +749,12 @@ let fileInputGroups = 0
  * Sets a file input's files, and returns once the input holds them. For an input that takes a folder
  * (`webkitdirectory`), Chromium answers `DOM.setFileInputFiles` as it starts listing the folder, and sets `files`
  * when the listing ends, then fires `input` and `change`, or `cancel` when the files are the ones it already held.
- * So a wait armed before the command, in {@link utilityWorld}, settles on that `change` or `cancel`, which its window
- * listener sees before the page's own listeners for an input in the document, unless `document.open()` replaced the
- * document or Strider attached after the page's listeners were added; for an input in a shadow tree, it listens
- * behind those on the tree's root (`folderWatch`). An input that takes files holds them by the
- * command's reply. Once the files are set, a document that went away while the folder was listed ends the wait.
+ * So a wait armed before the command, in {@link utilityWorld}, settles on that `input`, `change` or `cancel`, once the
+ * page's listeners for them have run. Its window listeners see them before the page's own, unless `document.open()`
+ * replaced the document or Strider attached after the page's listeners were added; a `cancel` from an input in a
+ * shadow tree it sees on the tree's root, behind any listener the page added there first (`folderWatch`). An event
+ * the page stops before the wait sees it leaves the wait to the call's deadline. An input that takes files holds
+ * them by the command's reply. Once the files are set, a document that went away while the folder was listed ends the wait.
  */
 export const setFileInputFiles = Effect.fnUntraced(
   function*(state: State, document: DocumentEntry, backendNodeId: number, files: ReadonlyArray<string>) {
