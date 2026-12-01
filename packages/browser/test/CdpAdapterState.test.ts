@@ -55,6 +55,7 @@ const session = { key: "S1", send: () => Effect.succeed({}) } as unknown as Prot
 const control: ProtocolClient.FoldControl = {
   sync: () => {},
   session: () => undefined,
+  received: () => undefined,
   run: (effect) => effect
 }
 
@@ -2898,6 +2899,8 @@ describe("CdpAdapter evaluation in a context destroyed by a frame swap", () => {
             limits: { events: 100, bytes: 100_000 },
             decoder: () => (params) => Effect.succeed(params),
             session: () => mock,
+            received: () => mock,
+            released: () => {},
             end: () => {},
             lost: () => false
           })
@@ -4008,7 +4011,8 @@ describe("CDP popup opener reservations", () => {
     const sessions = new Map<string, ProtocolClient.Session>()
     const localControl: ProtocolClient.FoldControl = {
       ...control,
-      session: (key) => sessions.get(key)
+      session: (key) => sessions.get(key),
+      received: (key) => sessions.get(key)
     }
     const facts: Array<Adapter.Fact> = []
     const buffer = yield* Kit.makeFactBuffer((fact) => Effect.sync(() => void facts.push(fact)))
