@@ -247,7 +247,7 @@ export const slice = (
             yield* page.goto(url, { waitUntil: "load" })
             // The reload is interrupted while the site holds its document's answer, so it is in flight
             yield* Effect.scoped(Effect.gen(function*() {
-              yield* served.hold(doc)
+              const release = yield* served.hold(doc)
               const reload = yield* Effect.forkChild(page.reload({ bypassCache: true, waitUntil: "load" }))
               yield* Effect.suspend(() =>
                 sent().length < 2 ? Effect.fail("not yet") : Effect.void
@@ -255,6 +255,7 @@ export const slice = (
                 Effect.retry(Schedule.spaced("10 millis"))
               )
               yield* Fiber.interrupt(reload)
+              yield* release
             }))
             yield* page.reload({ waitUntil: "load" })
             const last = sent().at(-1)!
