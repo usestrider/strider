@@ -4241,6 +4241,26 @@ export const contents = (
           assert.deepStrictEqual(sizes[1], sizes[0])
         }), timeout)
 
+      it.effect("captures a subpixel CSS clip at the viewport edge at device scale one", () =>
+        Effect.gen(function*() {
+          // The partial native CSS-scale path truncates clips with a minimum side of one CSS pixel.
+          if ((yield* status("screenshot.cssScale")) !== "partial" || !(yield* fullySupports("emulation.viewport"))) {
+            return
+          }
+          yield* Effect.scoped(Effect.gen(function*() {
+            const context = yield* Browser.newContext({
+              emulation: { viewport: { width: 400, height: 300, deviceScaleFactor: 1, mobile: false } }
+            })
+            const page = yield* context.newPage
+            const image = yield* page.screenshot({
+              area: { clip: cssRect({ x: 399.75, y: 20, width: 0.25, height: 10 }) },
+              scale: "css"
+            })
+            assert.deepStrictEqual(Array.from(image.subarray(0, 8)), [137, 80, 78, 71, 13, 10, 26, 10])
+            assert.deepStrictEqual(pngSize(image), { width: 1, height: 10 })
+          }))
+        }), timeout)
+
       it.effect("keeps CSS screenshot dimensions when the device scale is below one", () =>
         Effect.gen(function*() {
           if (!(yield* supports("screenshot.cssScale")) || !(yield* fullySupports("emulation.viewport"))) {
