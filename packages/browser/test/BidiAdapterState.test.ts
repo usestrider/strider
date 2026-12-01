@@ -5628,4 +5628,41 @@ describe("BiDi navigation of a page attached while it loads", () => {
       )
       assert.deepStrictEqual(ended.map((fact) => fact.outcome._tag), ["Committed"])
     }))
+
+  it.effect("does not take a pending command for an earlier commit to the same URL", () =>
+    Effect.gen(function*() {
+      const { facts, page, state } = yield* withPage({})
+      const handlers = Navigation.register(Kit.handlers<State.Event>())
+      const expected = Kit.expect(state.ids, page.expected, "http://later.example/")
+      handlers.apply("browsingContext.navigationCommitted", {
+        context: page.bidi,
+        navigation: "earlier",
+        url: "http://later.example/",
+        timestamp: 3
+      }, { state })
+      handlers.apply("browsingContext.navigationStarted", {
+        context: page.bidi,
+        navigation: "later",
+        url: "http://later.example/",
+        timestamp: 3.5
+      }, { state })
+      handlers.apply("browsingContext.navigationCommitted", {
+        context: page.bidi,
+        navigation: "later",
+        url: "http://later.example/",
+        timestamp: 4
+      }, { state })
+      yield* state.buffer.flush
+      const ended = facts.filter((fact): fact is Extract<Adapter.Fact, { _tag: "NavigationEnded" }> =>
+        fact._tag === "NavigationEnded" && fact.navigation === expected
+      )
+      assert.deepStrictEqual(ended.map((fact) => fact.outcome._tag), ["Committed"])
+      const outcome = ended[0]!.outcome
+      assert(outcome._tag === "Committed")
+      assert.strictEqual(
+        outcome.document,
+        page.document!.id,
+        "the command must commit its own document, not the earlier load of the same URL"
+      )
+    }))
 })
