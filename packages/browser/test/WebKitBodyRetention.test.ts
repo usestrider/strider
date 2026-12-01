@@ -134,7 +134,10 @@ const fixture = Effect.fnUntraced(function*(collect: boolean, via: "automation" 
         Navigation.navigateByScript(state, id, url, options)
         : Automation.navigateLaunched(state, id, url, options)
   } as Adapter.AdapterConnection)
-  const navigate = adapter.navigate(page.id, "https://example.test/second", { referrer: Option.none() }).pipe(
+  const navigate = adapter.navigate(page.id, "https://example.test/second", {
+    referrer: Option.none(),
+    referrerPolicy: Option.none()
+  }).pipe(
     Operation.named("Page.goto")
   )
   const fail = buffer.run(() =>

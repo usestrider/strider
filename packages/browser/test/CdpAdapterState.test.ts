@@ -99,7 +99,7 @@ const withPage = Effect.fnUntraced(function*(protocolSession = session, requestT
     ready: Deferred.makeUnsafe(),
     treeRead: Deferred.makeUnsafe(),
     closing: undefined,
-    closeRequested: false,
+    closeRequested: undefined,
     ended: false
   }
   // An initialized page: its initial sync has been applied
@@ -320,6 +320,46 @@ const play = Effect.fnUntraced(function*(order: ReadonlyArray<readonly [string, 
 })
 
 describe("CdpAdapter state", () => {
+  // As Firefox did on macOS (captured over BiDi): a popup's own first load, announced only after a goto was sent to it.
+  // Chromium announces starts through the same matching, so a start for another URL mustn't take the goto's id.
+  it.effect("leaves a command's navigation to its own URL when another URL's start arrives first", () =>
+    Effect.gen(function*() {
+      const { facts, state } = yield* withPage()
+      const frame = state.frames.get("T1")!
+      Tree.commit(
+        state,
+        frame,
+        { loaderId: "initial", url: "about:blank", origin: "://" },
+        () => ({ _tag: "InitialBlank" }),
+        undefined,
+        "test"
+      )
+      const url = "http://example.test/fixture?html=Arrived"
+      const reserved = Kit.expect(state.ids, frame.expected, url)
+      const first = Tree.startNavigation(state, frame, "slow", "http://example.test/slow-page", "crossDocument", false)
+      assert.notStrictEqual(first.id, reserved)
+      const own = Tree.startNavigation(state, frame, "goto", url, "crossDocument", false)
+      assert.strictEqual(own.id, reserved)
+      const document = Tree.commit(
+        state,
+        frame,
+        { loaderId: "goto", url, origin: "http://example.test" },
+        () => ({ _tag: "Navigation", navigation: own.id }),
+        own,
+        "test"
+      )
+      Tree.endNavigation(
+        state,
+        own,
+        { _tag: "Committed", document: document.id, response: Option.none() },
+        "test"
+      )
+      yield* state.buffer.flush
+      const ends = facts.filter((fact) => fact._tag === "NavigationEnded" && fact.navigation === reserved)
+      assert.deepStrictEqual(ends.map((fact) => fact._tag === "NavigationEnded" && fact.outcome._tag), ["Committed"])
+      assert.isEmpty(frame.expected.list)
+    }))
+
   it.effect("keeps mouse capture when an unrelated frame in the same session detaches", () =>
     Effect.gen(function*() {
       const { page, state, target } = yield* withPage()
@@ -2154,7 +2194,8 @@ describe("Chromium screenshot guard lifecycle", () => {
           clip: Option.none(),
           fullPage: false,
           scale: "device",
-          omitBackground: false
+          omitBackground: false,
+          clipScale: 1
         })
       ))
       yield* Deferred.await(receipt)
@@ -4037,4 +4078,69 @@ describe("CDP popup opener reservations", () => {
         assert.strictEqual(state.reservedIds.size, 0)
       })))
   }
+})
+
+describe("CDP carried header lifetime", () => {
+  it.effect("releases carried chains when their page ends without a loading event", () =>
+    Effect.gen(function*() {
+      const { state, page, target } = yield* withPage()
+      state.carried.set("in-flight", { target, change: { set: { "x-chain": "1" }, removed: [] } })
+      Tree.endPage(state, page, new Target.PageClosed({ by: "command" }), "cdp:Target.detachedFromTarget")
+      yield* state.buffer.flush
+      assert.strictEqual(state.carried.size, 0)
+    }))
+})
+
+describe("CDP response body chunks", () => {
+  for (const durable of [false, true]) {
+    it.effect(`orders chunks racing the command reply and releases the listener (durable: ${durable})`, () =>
+      Effect.gen(function*() {
+        const called = yield* Deferred.make<void>()
+        const reply = yield* Deferred.make<{ bufferedData: string }>()
+        const wire = {
+          ...session,
+          send: (command: { method: string }) =>
+            command.method === "Network.getResponseBody"
+              ? Effect.succeed({ body: "firstlast", base64Encoded: false })
+              : Deferred.succeed(called, undefined).pipe(Effect.andThen(Deferred.await(reply)))
+        } as unknown as ProtocolClient.Session
+        const { state, target, page } = yield* withPage(wire)
+        state.bodyStreams.add(page)
+        const handlers = Network.register(Kit.handlers<State.Event>())
+        const event = { state, target }
+        handlers.apply("Network.requestWillBeSent", sent(`${origin}/landed`), event)
+        const entry = [...state.requests.values()][0]!
+        handlers.apply("Network.dataReceived", { requestId: "R1", dataLength: 5, encodedDataLength: 5 }, event)
+        const reading = yield* Network.responseBodyChunks(state, entry.hop).pipe(Stream.runCollect, Effect.forkChild)
+        yield* Deferred.await(called)
+        handlers.apply("Network.dataReceived", {
+          requestId: "R1",
+          dataLength: 4,
+          encodedDataLength: 4,
+          data: btoa("last")
+        }, event)
+        yield* Deferred.succeed(reply, { bufferedData: durable ? "" : btoa("first") })
+        yield* Deferred.succeed(entry.finished, undefined)
+        const bytes = yield* Fiber.join(reading)
+        assert.strictEqual(bytes.map((chunk) => new TextDecoder().decode(chunk)).join(""), "firstlast")
+        assert.strictEqual(entry.chunks, undefined)
+        assert.strictEqual(state.streaming.size, 0)
+      }))
+  }
+
+  it.effect("removes its listener when the consumer takes only the first chunk", () =>
+    Effect.gen(function*() {
+      const wire = {
+        ...session,
+        send: () => Effect.succeed({ bufferedData: btoa("first") })
+      } as unknown as ProtocolClient.Session
+      const { state, target, page } = yield* withPage(wire)
+      state.bodyStreams.add(page)
+      const handlers = Network.register(Kit.handlers<State.Event>())
+      handlers.apply("Network.requestWillBeSent", sent(`${origin}/landed`), { state, target })
+      const entry = [...state.requests.values()][0]!
+      yield* Network.responseBodyChunks(state, entry.hop).pipe(Stream.runHead)
+      assert.strictEqual(entry.chunks, undefined)
+      assert.strictEqual(state.streaming.size, 0)
+    }))
 })

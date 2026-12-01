@@ -36,6 +36,10 @@ export interface Settings {
   readonly args?: ReadonlyArray<string> | undefined
   /** A profile directory the caller owns, never deleted; otherwise a temporary one. */
   readonly userDataDir?: string | undefined
+  /** Where the temporary profile is made; the system's temporary directory otherwise. */
+  readonly temporaryDirectory?: string | undefined
+  /** The browser's whole environment; the launching process's otherwise. */
+  readonly env?: Readonly<Record<string, string | undefined>> | undefined
   /** @default false */
   readonly coreDumps?: boolean | undefined
   /**
@@ -74,7 +78,11 @@ export const headlessPointerPrefs: Prefs = {
 
 /** The preferences a launch writes: the profile's, and when headless, its pointer's, unless the profile sets them. */
 export const prefsFor = (options: Settings): Prefs => {
-  const profile = { ...(options.profilePrefs ?? profilePrefs[options.profile ?? "automation"]), ...loopbackProxyPrefs }
+  const profile = {
+    ...(options.profilePrefs ?? profilePrefs[options.profile ?? "automation"]),
+    ...loopbackProxyPrefs,
+    ...testUtilsPrefs
+  }
   return options.headless ?? true ? { ...headlessPointerPrefs, ...profile } : profile
 }
 
@@ -83,6 +91,12 @@ export const prefsFor = (options: Settings): Prefs => {
  * other proxied context lists loopback in its bypass, so loopback stays direct there (`bidiAdapter/contexts.ts`).
  */
 export const loopbackProxyPrefs: Prefs = { "network.proxy.allow_hijacking_localhost": true }
+
+/**
+ * Gives each window the `TestUtils` global, whose `gc()` is how `Page.collectGarbage` collects garbage: WebDriver
+ * BiDi has no command for it. A page's own scripts can see the global too.
+ */
+export const testUtilsPrefs: Prefs = { "dom.testing.testutils.enabled": true }
 
 /** A `user.js` that sets preferences. */
 export const userJs = (prefs: Prefs): string =>
@@ -112,7 +126,7 @@ export const profileUserJs = (existing: string, prefs: Prefs): string => {
 export const launch = Effect.fnUntraced(function*(options: Options) {
   const fs = yield* FileSystem.FileSystem
   const path = yield* Launch.executable(options.executablePath)
-  const profile = yield* Launch.profileDirectory(options.userDataDir, "strider-firefox-")
+  const profile = yield* Launch.profileDirectory(options, "strider-firefox-")
   // A profile directory of the caller's keeps the preferences its user.js already sets
   const existing = options.userDataDir === undefined
     ? ""
@@ -131,7 +145,10 @@ export const launch = Effect.fnUntraced(function*(options: Options) {
       )
     )
   )
-  const launched = yield* Launch.spawn(path, args, profile, { coreDumps: options.coreDumps })
+  const launched = yield* Launch.spawn(path, args, profile, {
+    coreDumps: options.coreDumps,
+    environment: options.env
+  })
   const timeout = options.timeout ?? "30 seconds"
   const deadline = Launch.readinessDeadline(timeout)
   const listening = yield* launched.stderrLine(/WebDriver BiDi listening on (ws:\/\/\S+)/).pipe(

@@ -72,6 +72,83 @@ const errorDelay = Effect.fn("errorDelay")(function*(page: Page.Page) {
 })
 ```
 
+## The current document's messages
+
+`history` reads every message the log still holds, from every document the page has shown. With
+`sinceNavigation`, it reads only what came after the page last loaded a new document; a navigation within the
+document, to a fragment or through `history.pushState`, doesn't count. On a context, each message is measured against
+its own page:
+
+```ts
+import { ConsoleMessage, Page } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const checkoutErrors = Effect.fn("checkoutErrors")(function*(page: Page.Page) {
+  yield* page.goto("https://app.example.com/checkout")
+  const messages = yield* ConsoleMessage.history(
+    page,
+    { level: "error" },
+    { sinceNavigation: true }
+  )
+  return messages.entries.map((message) => message.text)
+})
+```
+
+`clearHistory` empties the log instead, so a later `history` holds only what comes after, and `dropped` starts again
+from 0. It empties only the log of the page or context it's given, and a `next` or `stream` already subscribed still
+sees every message:
+
+```ts
+import { ConsoleMessage, Page } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const loggedBySave = Effect.fn("loggedBySave")(function*(page: Page.Page) {
+  yield* ConsoleMessage.clearHistory(page)
+  yield* page.getByRole("button", { name: "Save" }).click()
+  const messages = yield* ConsoleMessage.history(page)
+  return messages.entries.map((message) => message.text)
+})
+```
+
+[Uncaught exceptions](/docs/api/browser/UncaughtException) have the same `sinceNavigation` setting and
+`clearHistory`.
+
+## Where a message came from
+
+A message's `stackTrace` is the stack the page wrote it from, the innermost
+[frame](/docs/api/browser/ConsoleMessage#StackFrame) first: each with its function's name, its script's URL, and the
+1-based line and column. `location` is the top frame's, and `frame` is the id of the frame whose document wrote the
+message, which compares with a [`Frame`](/docs/api/browser/Frame)'s `id`:
+
+```ts
+import { ConsoleMessage, Page } from "@usestrider/browser"
+import { Effect, Option } from "effect"
+
+const whereLogged = Effect.fn("whereLogged")(function*(page: Page.ObservedPage) {
+  const message = yield* yield* ConsoleMessage.next(page, { level: "error" })
+  const mainFrame = yield* page.frames
+  return {
+    at: Option.map(
+      message.location,
+      ({ url, line, column }) => `${url}:${line}:${column}`
+    ),
+    callers: message.stackTrace.map((frame) => frame.functionName || "<anonymous>"),
+    fromMainFrame: Option.contains(message.frame, mainFrame.id)
+  }
+})
+```
+
+Code run by `eval` that names no source URL has no URL, so its frames' `url` is `none`, and so is the message's
+`location`; a frame's `scriptId` tells such scripts apart, except on Firefox, which sends none (`console.scriptIds`).
+A line or column is `0` where the browser doesn't know it, as for the native `eval` frame WebKit reports. A worker's
+message has no `frame`, and on WebKit no message has one, since WebKit names no frame for a console message.
+Firefox sends a dedicated worker's messages as if its frame wrote them, so while a frame has a worker running, its
+messages have no `frame` there either (`console.frame`).
+
+An [uncaught exception](/docs/api/browser/UncaughtException) has a `stackTrace` and a `location` too. A script that
+doesn't parse throws a `SyntaxError` before any of it runs; its location is the script's URL and line, which Chromium
+and WebKit report, and Firefox doesn't (`exceptions.location`). WebKit reports no column for it, so the column is `0`.
+
 ## Text
 
 A message's `text` is the call's arguments with their format specifiers applied, each object as a preview of its

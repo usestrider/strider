@@ -12,6 +12,7 @@ import * as Option from "effect/Option"
 import { assertPinned, firefox } from "../browsers.ts"
 import { anyFrame } from "./anyFrame.ts"
 import { attaching, firefoxAttachable } from "./attaching.ts"
+import { baseUrl } from "./baseUrl.ts"
 import { clientCertificates } from "./clientCertificates.ts"
 import { contents } from "./contents.ts"
 import { deadlines } from "./deadlines.ts"
@@ -25,7 +26,10 @@ import { requestBodies } from "./requestBodies.ts"
 import { requestSizes } from "./requestSizes.ts"
 import { requestTiming } from "./requestTiming.ts"
 import { responseSecurityCases } from "./responseSecurity.ts"
+import { responseStreams } from "./responseStreams.ts"
 import { screenshotBaselines } from "./screenshotBaselines.ts"
+import { serviceWorkerBlocking } from "./serviceWorkerBlocking.ts"
+import { serviceWorkers } from "./serviceWorkers.ts"
 import { sharedContextChecks } from "./sharedContextChecks.ts"
 import { slice } from "./slice.ts"
 import { stalledReadProbes } from "./stalledReadProbes.ts"
@@ -75,6 +79,7 @@ requestTiming("Firefox", backend)
 
 storageReplacement("Firefox", backend)
 requestSizes("Firefox", backend)
+responseStreams("Firefox", backend)
 sharedContextChecks("Firefox", backend)
 
 stalledReadProbes("Firefox", backend)
@@ -84,3 +89,6 @@ bindings("Firefox", backend)
 clientCertificates("Firefox", backend)
 screenshotBaselines("Firefox", backend)
 responseSecurityCases("Firefox", backend)
+serviceWorkers("Firefox", backend)
+serviceWorkerBlocking("Firefox", backend)
+baseUrl("Firefox", backend)

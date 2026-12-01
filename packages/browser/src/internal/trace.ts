@@ -2,9 +2,12 @@
  * Trace recordings: a page's or context's operations as the steps of a Playwright trace,
  * format version 9 (research/playwright-trace-format.md), which trace.playwright.dev opens.
  *
+ * - **Header.** The `context-options` line states the emulation the target's context was created with, in
+ *   Playwright's names: `viewport`, `deviceScaleFactor`, `isMobile` and `userAgent`, each where it was declared.
  * - **Steps.** Each library operation on the target is a step, through the span helper: its name, its
  *   attributes as params, its duration and its error. A span of the caller's that encloses one is a step too, so
- *   the trace nests as the program did; it spans the operations recorded inside it.
+ *   the trace nests as the program did; it spans the operations recorded inside it. A dialog or file chooser
+ *   handler's decision is a top-level step of its own (`handlers.ts`), after the action that opened it.
  * - **Events.** Console messages, uncaught exceptions as `pageError`s, a screenshot after each action and page expectation, and
  *   screencast frames, native or polled, or on Firefox its video of each page.
  * - **DOM snapshots** (`capture.ts`): every frame of the action's page captured before and after each
@@ -271,7 +274,8 @@ const png: Adapter.ScreenshotOptions = {
   clip: Option.none(),
   fullPage: false,
   scale: "device",
-  omitBackground: false
+  omitBackground: false,
+  clipScale: 1
 }
 
 /** A line of `trace.network`: one HAR entry, which the trace viewer reads as a resource. */
@@ -350,6 +354,16 @@ const webmSize = (bytes: Uint8Array): { readonly width: number; readonly height:
   return size
 }
 
+/** A context's creation emulation, in the names a trace's `context-options` header gives it. */
+const contextOptions = (created: Model.CreatedEmulation | undefined): Record<string, unknown> => ({
+  ...(created?.viewport === undefined ? {} : {
+    viewport: { width: created.viewport.width, height: created.viewport.height },
+    deviceScaleFactor: created.viewport.deviceScaleFactor,
+    isMobile: created.viewport.mobile
+  }),
+  ...(created?.userAgent === undefined ? {} : { userAgent: created.userAgent })
+})
+
 /** Starts recording for the scope: a child scope of it, which `stop` closes. */
 export const start = Effect.fnUntraced(function*(
   runtime: Runtime.Runtime,
@@ -369,6 +383,11 @@ export const start = Effect.fnUntraced(function*(
   }
   const own = yield* Scope.fork(scope)
   const clock = Recordings.anchor()
+  // The header states the emulation its context was created with, which holds for the context's life
+  const context = target._tag === "UserContext"
+    ? target.entry
+    : runtime.model.contexts.getUnsafe().find((each) => each.id === target.entry.context)
+  const options = contextOptions(context?.created)
   const steps: Array<Step> = []
   const bySpan = new Map<string, string>()
   const shots: Array<Shot> = []
@@ -882,7 +901,7 @@ export const start = Effect.fnUntraced(function*(
         "unknown",
       wallTime: clock.wall,
       monotonicTime: Recordings.millis(clock.monotonic),
-      options: {},
+      options,
       ...(test === undefined ? {} : { title: test.id, striderTest: test })
     }
     const lines = [header, ...events.map((each) => each.event)].map((line) => JSON.stringify(line)).join("\n")

@@ -58,6 +58,13 @@ const sourceOf = (message: Console.ConsoleMessage): ConsoleMessage.Source =>
     category: Object.hasOwn(channelCategories, message.source) ? channelCategories[message.source]! : "other"
   }
 
+/** Where a message with no stack says it was written: its document's or script's URL, line, and column, 1-based. */
+const messageLocation = (message: Console.ConsoleMessage): Option.Option<ConsoleMessage.SourceLocation> =>
+  Option.map(
+    Urls.reportedOption(message.url ?? ""),
+    (url) => ({ url, line: message.line ?? 0, column: message.column ?? 0, scriptId: Option.none() })
+  )
+
 const consoleMessage = (
   state: State,
   message: Console.ConsoleMessage,
@@ -73,6 +80,7 @@ const consoleMessage = (
     realmOfObject(state, target, message.parameters?.find((parameter) => parameter.objectId !== undefined)?.objectId) ??
     mainRealmOf(target)
   if (realm === undefined) return
+  const stackTrace = Kit.stackFrames(message.stackTrace?.callFrames, 1)
   // Only where a subscriber asked for them does a message keep its arguments, each object as a handle
   const args = message.parameters !== undefined && state.registry.consoleArguments(placement(target.page))
     ? consoleArguments(state, realm, message.parameters)
@@ -86,13 +94,14 @@ const consoleMessage = (
       text: message.parameters !== undefined && message.parameters.length > 0
         ? ConsoleFormat.format(message.parameters.map(Kit.argumentOf))
         : message.text,
-      location: Option.map(
-        Urls.reportedOption(message.url ?? ""),
-        (url) => ({ url, line: message.line ?? 0, column: message.column ?? 0 })
-      ),
+      location: stackTrace.length > 0 ? Kit.topLocation(stackTrace) : messageLocation(message),
+      stackTrace,
       origin: realm.document !== undefined
         ? { _tag: "Page", page: target.page.id }
         : { _tag: "Worker", realm: realm.id },
+      // A message names no frame or execution context, and the realm an object argument was made in needn't be the
+      // caller's, so the frame that wrote it is unknown
+      frame: Option.none(),
       source: sourceOf(message),
       timestamp: EpochTime.fromSeconds(timestamp),
       at: Adapter.now()
@@ -112,6 +121,7 @@ const uncaught = (
   const colon = text.indexOf(": ")
   const realm = worker?.realm ?? mainRealmOf(target)
   const frames = message.stackTrace?.callFrames ?? []
+  const stackTrace = Kit.stackFrames(frames, 1)
   state.buffer.emit({
     _tag: "UncaughtException",
     realm: Option.fromUndefinedOr(realm?.id),
@@ -129,6 +139,8 @@ const uncaught = (
           )
         ].join("\n")
       ),
+      stackTrace,
+      location: stackTrace.length > 0 ? Kit.topLocation(stackTrace) : messageLocation(message),
       origin: worker?.realm !== undefined
         ? { _tag: "Worker", realm: worker.realm.id }
         : { _tag: "Page", page: target.page.id },

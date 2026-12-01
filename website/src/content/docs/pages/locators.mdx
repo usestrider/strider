@@ -173,6 +173,29 @@ with an empty scope or a missing frame: locator operations return `LocatorError`
 return `ExpectationFailed`. See
 [`RoleOptions`](/docs/api/browser/Locator#roleoptions) for the supported roles and state-reading details.
 
+## Role descriptions
+
+An element's accessible description is the extra text assistive technology reads after its name. It comes from
+the first of these that applies: the elements `aria-describedby` names; `aria-description`; a table's caption or a
+button input's `value`, when that didn't give the name; a `summary`'s content, when `aria-label` or
+`aria-labelledby` gave the name; and a `title` that isn't the name. It's the description
+[`Expect.toHaveAccessibleDescription`](/docs/api/browser/Expect#toHaveAccessibleDescription) reads. `description`
+narrows a role query by it, matching as a name does; `exact` applies to both:
+
+```ts
+import { Page } from "@usestrider/browser"
+
+declare const page: Page.Page
+
+// <button aria-describedby="hint">Delete</button><span id="hint">Removes the draft</span>
+const remove = page.getByRole("button", { name: "Delete", description: "draft" })
+const exactly = page.getByRole("button", {
+  description: "Removes the draft",
+  exact: true
+})
+const pattern = page.getByRole("button", { description: /^Removes/ })
+```
+
 ## Narrowing
 
 Narrowing searches one region, or keeps only the matches you mean, such as the header's link when the footer has
@@ -250,6 +273,51 @@ const openMessage = Effect.fn("openMessage")(function*(page: Page.Page, index: n
 
 Pick by position last: it breaks when the order changes.
 
+A locator can also run another locator's query inside each of its matches, with `locator(other)`. `within(other)`
+says the same the other way round: `cell.within(row)` is `row.locator(cell)`. A position in the inner locator counts
+within each match, so the second cell of every row is one locator:
+
+```ts
+import { Page } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const amounts = Effect.fn("amounts")(function*(page: Page.ReadonlyPage) {
+  const rows = page.getByRole("row")
+  const amount = page.getByRole("cell").nth(1).within(rows)
+  return yield* amount.count // one for each row with a second cell
+})
+```
+
+A locator's `page` is the page it was built from, for a helper handed only the locator:
+
+```ts
+import { Locator } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const pageOf = Effect.fn("pageOf")(function*(banner: Locator.ReadonlyLocator) {
+  return yield* banner.page.url // the URL of the page the banner is on
+})
+```
+
+`normalize` turns a locator into the one a person would write for its match: the element's test id, its role and
+name, its label, and so on, down to CSS and a position, whichever finds that element alone. It's how a
+[snapshot](/docs/agents/snapshots)'s ref, which names one element until the page renders it again, becomes a locator
+that can find it again. An element with nothing to name it by gets its tag and position, which find whatever is in
+that place later:
+
+```ts
+import { Page, Snapshot } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const saveButton = Effect.fn("saveButton")(
+  function*(page: Page.Page, ref: Snapshot.RefId) {
+    const snapshot = yield* page.snapshot()
+    const save = yield* snapshot.ref(ref).normalize // such as page.getByRole("button", { name: "Save", exact: true })
+    yield* save.click()
+  }
+)
+```
+
 ## Labels
 
 `describe` gives a locator a label, which errors and [traces](/docs/tools/recordings#traces) show in place of its
@@ -274,6 +342,17 @@ Locator.readText cart badge: Nothing matched (A read never waits; Expect waits f
 A label names that locator only: one built from it, such as `badge.first` or `badge.filter({ visible: true })`, is
 named by its queries again, so call `describe` last.
 
+`description` reads the label back, as an `Option`: `None` on a locator with no label of its own, such as one built
+from a labeled locator.
+
+```ts
+import { Locator } from "@usestrider/browser"
+import { Option } from "effect"
+
+const nameOf = (locator: Locator.ReadonlyLocator) =>
+  Option.getOrElse(locator.description, () => String(locator))
+```
+
 ## Frames
 
 A query searches one document, and an iframe, such as an embedded payment form, holds its own. `page.frame` takes a
@@ -292,6 +371,8 @@ const payByCard = Effect.fn("payByCard")(function*(page: Page.Page) {
 
 It finds the iframe again on every attempt, so a frame that reloads or arrives late is waited for like any
 element. Cross-site frames work the same, and frames nest: `payment.frame(payment.locator("iframe"))`.
+A frame locator's `locator(other)` runs a page locator, or one built from the same frame locator, in the iframe's
+document, as in `payment.locator(page.getByLabel("Email"))`.
 
 When you don't know which iframe holds an element, `page.anyFrame` searches the page's document and every frame
 under it, and acts in the one frame where the chain matches. A chain that matches in more than one frame fails

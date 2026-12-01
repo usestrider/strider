@@ -260,6 +260,34 @@ describe("strider", () => {
       }
     })), timeout)
 
+  it.live("launches its browser with the arguments --browser-arg adds", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const env = environment()
+      const run = (...args: ReadonlyArray<string>) => strider(env, "-s", "french", ...args)
+      const started = yield* strider(
+        env,
+        "start",
+        "--name",
+        "french",
+        "--chromium",
+        chromium.executable,
+        "--browser-arg=--accept-lang=fr"
+      )
+      assert.strictEqual(started.code, 0, started.err)
+      try {
+        assert.include(started.out, " · browser args --accept-lang=fr · ")
+        assert.strictEqual((yield* run("page", "new", "--name", "main", "about:blank")).code, 0)
+        const language = yield* run("-p", "main", "--json", "eval", "navigator.language")
+        assert.strictEqual(language.code, 0, language.err)
+        assert.strictEqual(JSON.parse(language.out).value, "fr")
+        const exported = path.join(env.XDG_RUNTIME_DIR, "french.ts")
+        assert.strictEqual((yield* run("export", "test", exported)).code, 0)
+        assert.include(fs.readFileSync(exported, "utf8"), `args: ["--accept-lang=fr"]`)
+      } finally {
+        yield* run("stop")
+      }
+    })), timeout)
+
   it.live(
     "eval accepts function files ending in a semicolon, after load-phase input errors",
     () =>

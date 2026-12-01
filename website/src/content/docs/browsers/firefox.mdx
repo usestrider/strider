@@ -38,6 +38,10 @@ const AdasFirefox = Firefox.layer({
 - Headless Firefox has no pointing device, so a headless launch also writes `ui.primaryPointerCapabilities` and
   `ui.allPointerCapabilities` as 6, whatever the launch profile, unless the profile sets them: a page matches
   `(hover: hover)` and `(pointer: fine)`, as it does with a mouse.
+- Every launch also writes `dom.testing.testutils.enabled`, whatever the launch profile, which gives each window the
+  `TestUtils` global that [`page.collectGarbage`](/docs/api/browser/Page#Page.collectGarbage) calls. A page's own
+  scripts can see it too, and a page that removes it, in any of its frames, makes `collectGarbage` fail with
+  `Unsupported`.
 - No endpoint within 30 seconds fails the layer with [`ConnectionFailed`](/docs/api/browser/Browser#ConnectionFailed), or
   [`ProcessExited`](/docs/api/browser/Browser#ProcessExited) if Firefox exited.
 - On Firefox, a launch profile is the preferences it writes to the profile's `user.js`; its Chromium switches are
@@ -56,7 +60,9 @@ const AdasFirefox = Firefox.layer({
 ## Pages as windows
 
 Firefox renders a background tab about once a second, too seldom for an action to wait on. So each page Strider
-opens is its own window, and the default profile opens popups as windows too.
+opens is its own window, and the default profile opens popups as windows too. When a page closes, Strider keeps its
+window for the next page you create, in any context, since building a window costs Firefox far more than a tab. A
+headed Firefox can show up to two of these kept windows, blank, until the browser closes.
 
 A tab of an attached Firefox, or a popup under `LaunchProfile.stock`, is still a tab: call `yield* page.activate`
 before acting on it, as [Attaching](#attaching) shows. [`focus: "emulated"`](/docs/tools/testing#concurrent-pages) isn't available on Firefox, and nor is `bypassCSP`, since Firefox doesn't implement it.
@@ -104,7 +110,9 @@ const archiveFirst = Effect.fn("archiveFirst")(
   outlives its connection, so a program that dies without ending it leaves Firefox refusing clients until it
   restarts; for a browser the `strider` CLI started, [`strider prune --yes`](/docs/agents/cli#managing-sessions)
   stops it.
-- Strider's preferences don't apply: the JSON viewer stays on, and tabs are tabs.
+- Strider's preferences don't apply: the JSON viewer stays on, and tabs are tabs. Without
+  `dom.testing.testutils.enabled`, [`page.collectGarbage`](/docs/api/browser/Page#Page.collectGarbage) fails with
+  `Unsupported`.
 - File choosers are left to the browser: the setting that answers them is browser-wide.
 - [`Capability.Video`](#differences) isn't available: Firefox writes the file on its own machine.
 
@@ -147,6 +155,17 @@ counts it as ready. A real click is still stopped, since its first event lands o
 
 **An unhandled rejection is reported as a throw,** so [`UncaughtException`](/docs/events/events#history)'s `kind` is `"unknown"`.
 
+**A syntax error has no location.** Firefox sends a script that doesn't parse with no stack and names no script, so
+its [`UncaughtException`](/docs/events/console#where-a-message-came-from)'s `location` is `none`. The capability
+`exceptions.location` is `partial` here.
+
+**A frame with a worker running names no frame on its messages.** Firefox sends a dedicated worker's console
+messages as its owner frame's, so while a frame has one running, a message from either has
+[`frame`](/docs/events/console#where-a-message-came-from) `none`. The capability `console.frame` is `partial` here.
+
+**Stack frames have no script id,** since Firefox sends none, so a console message's or an exception's frames and
+location have `scriptId` `none`. The capability `console.scriptIds` is `unsupported` here.
+
 **[`servedBy`](/docs/events/network#response-sources) is `"cacheOrServiceWorker"`** for both: Firefox can't tell them apart. A script reused from the memory
 cache shows up as a request.
 
@@ -170,7 +189,9 @@ Firefox's own.
 **HTML drag and drop needs [`html: "synthetic"`](/docs/pages/actions#dragging):** Firefox starts a native drag but never drops it.
 
 **Input into a cross-site frame goes to the frame's document,** since Firefox doesn't route page coordinates into
-it. A drag between documents goes to the first one alone: while a button pressed in a cross-site frame is held, a
+it. Strider also moves the pointer of each document above the frame onto its `iframe` as it enters, and moves the
+frame's to its right edge as it leaves, so every document it crosses, frames nested in frames included, fires its
+`mouseover`, `mouseout`, `mouseenter`, and `mouseleave`. A drag between documents goes to the first one alone: while a button pressed in a cross-site frame is held, a
 [`page.mouse`](/docs/pages/actions#the-keyboard-and-the-mouse) move outside the frame isn't sent, and the release is sent at the
 pointer's last point inside it.
 
@@ -179,7 +200,7 @@ pointer's last point inside it.
 `Unsupported`, and the request continues as it was.
 
 **Video, not frames.** [`Capability.Video`](/docs/api/browser/Capability#Video) records a WebM file into the context's downloads
-directory; [`Capability.Screencast`](/docs/api/browser/Capability#Screencast) isn't available. A trace's
+directory, or to the [`path`](/docs/tools/video#size-frame-rate-and-path) you give it; [`Capability.Screencast`](/docs/api/browser/Capability#Screencast) isn't available. A trace's
 [`screencast: "native"`](/docs/tools/recordings#traces) uses the video. Firefox needs no
 [`VideoWriter`](/docs/tools/video#what-each-browser-needs), unlike Chromium. To record one around a step, take the
 capability for that scope with `page.capability`:

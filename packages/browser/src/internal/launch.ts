@@ -120,15 +120,53 @@ export const executable = Effect.fnUntraced(function*(executablePath: string | u
   )
 })
 
-/** A profile directory: the caller's, or a temporary one deleted after the browser exits. */
-export const profileDirectory = Effect.fnUntraced(function*(userDataDir: string | undefined, prefix: string) {
+/** Where a launch's profile lives: a directory the caller keeps, or where its temporary one is made. */
+export interface ProfileLocation {
+  readonly userDataDir?: string | undefined
+  readonly temporaryDirectory?: string | undefined
+}
+
+/**
+ * Checks where a launch's profile lives before anything starts: `temporaryDirectory` must be an absolute path, and
+ * names where a temporary profile is made, so it can't be given with `userDataDir`, which is never temporary.
+ */
+export const checkProfileLocation = (location: ProfileLocation) => {
+  const { temporaryDirectory, userDataDir } = location
+  if (temporaryDirectory === undefined) return Effect.void
+  if (userDataDir !== undefined) {
+    return invalidInput({
+      input: "temporaryDirectory",
+      expected: "no temporaryDirectory when userDataDir is set",
+      hint:
+        "temporaryDirectory is where a temporary profile is made, and a userDataDir is a profile you keep, never temporary; set one of them"
+    }, "check the profile")
+  }
+  if (typeof temporaryDirectory !== "string" || !isAbsolute(temporaryDirectory)) {
+    return invalidInput({
+      input: "temporaryDirectory",
+      expected: "an absolute path to a directory",
+      hint: `${JSON.stringify(temporaryDirectory)} isn't absolute, so it would depend on the working directory`
+    }, "check the profile")
+  }
+  return Effect.void
+}
+
+/**
+ * A profile directory: the caller's, or a temporary one, made in `temporaryDirectory` or the system's temporary
+ * directory, and deleted after the browser exits.
+ */
+export const profileDirectory = Effect.fnUntraced(function*(location: ProfileLocation, prefix: string) {
+  yield* checkProfileLocation(location)
   const fs = yield* FileSystem.FileSystem
-  if (userDataDir !== undefined) return userDataDir
+  if (location.userDataDir !== undefined) return location.userDataDir
   // In the ledger while it exists: the finalizer that forgets it runs after the one that removes it
   const ledger = yield* Ledger.CurrentLedger
   let made: string | undefined
   yield* Effect.addFinalizer(() => made === undefined ? Effect.void : ledger.remove({ _tag: "Directory", path: made }))
-  const directory = yield* fs.makeTempDirectoryScoped({ prefix }).pipe(
+  const directory = yield* fs.makeTempDirectoryScoped({
+    prefix,
+    ...(location.temporaryDirectory === undefined ? {} : { directory: location.temporaryDirectory })
+  }).pipe(
     Effect.catch((error) =>
       fail(
         new Browser.ConnectionFailed({
@@ -206,6 +244,9 @@ export const spawn = Effect.fnUntraced(function*(
   userDataDir: string,
   options: {
     readonly additionalFds?: ChildProcess.CommandOptions["additionalFds"]
+    /** The process's whole environment, replacing the launching process's; otherwise it inherits that one. */
+    readonly environment?: Readonly<Record<string, string | undefined>> | undefined
+    /** Variables the launch needs, set over the environment. */
     readonly env?: Readonly<Record<string, string>> | undefined
     readonly coreDumps?: boolean | undefined
   }
@@ -221,7 +262,11 @@ export const spawn = Effect.fnUntraced(function*(
     stdout: "ignore",
     stderr: "pipe",
     forceKillAfter: "5 seconds",
-    ...(options.env === undefined ? {} : { env: options.env, extendEnv: true })
+    ...(options.environment !== undefined
+      ? { env: { ...options.environment, ...options.env }, extendEnv: false }
+      : options.env === undefined
+      ? {}
+      : { env: options.env, extendEnv: true })
   }).pipe(
     Effect.catch((error) =>
       fail(

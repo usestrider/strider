@@ -4,9 +4,21 @@
     "method:BrowserType.launch"
   ],
   "option": "ignoreDefaultArgs",
-  "status": "missing",
-  "api": [],
-  "notes": "No corresponding public option; the parent row does not imply option parity.",
+  "status": "different",
+  "api": [
+    {
+      "module": "LaunchProfile",
+      "symbol": "LaunchProfile",
+      "url": "/docs/api/browser/LaunchProfile#LaunchProfile"
+    }
+  ],
+  "notes": "Every flag a launch adds is in its LaunchProfile; launch with LaunchProfile.stock, or a profile with some arguments filtered out.",
   "capabilities": [],
+  "decision": {
+    "file": "docs/decisions.md",
+    "anchor": "launch-profile-replaces-ignored-defaults",
+    "quote": "A separate `ignoreDefaultArgs` was rejected too: the launch profile already states every flag a launch adds, so `LaunchProfile.stock`, or a profile with some arguments filtered out, says the same.",
+    "revision": "bb8d268af52c3e4763628d3309b0e81423803785"
+  },
   "requirements": []
 }
