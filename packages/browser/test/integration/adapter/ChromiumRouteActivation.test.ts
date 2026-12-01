@@ -1,0 +1,65 @@
+/**
+ * A route declared on a live Chromium page is in force when its declaration returns, for the requests the page
+ * starts on its own: a timer in the page keeps fetching while routes come and go, and every request it started after
+ * a declaration returned must reach that route.
+ */
+import * as NodeServices from "@effect/platform-node/NodeServices"
+import { assert, describe, layer } from "@effect/vitest"
+import { Browser, Route } from "@usestrider/browser"
+import { Chromium } from "@usestrider/browser/chromium"
+import * as Effect from "effect/Effect"
+import * as HttpServerResponse from "effect/http/HttpServerResponse"
+import * as Layer from "effect/Layer"
+import { assertPinned, chromium } from "../browsers.ts"
+import { site } from "./harness.ts"
+
+const backend = Chromium.layer({ executablePath: chromium.executable }).pipe(Layer.provide(NodeServices.layer))
+
+// The page's own clock and Node's share the system's wall clock; each stamps with sub-millisecond precision
+const now = () => performance.timeOrigin + performance.now()
+
+describe("Chromium route activation", () => {
+  layer(backend, { excludeTestServices: true, timeout: 60_000 })((it) => {
+    it.effect("routes every request a page's timer starts after the route is declared, 30 samples", () =>
+      Effect.scoped(Effect.gen(function*() {
+        assertPinned("Chromium", (yield* Browser.Browser).info.version, chromium.version)
+        const { origin } = yield* site
+        const page = yield* Browser.newPage()
+        yield* page.goto(`${origin}/hello`)
+        yield* page.evaluateInMainWorld(() => {
+          const results: Array<{ at: number; text: string }> = []
+          ;(globalThis as any).__results = results
+          let n = 0
+          setInterval(() => {
+            const at = performance.timeOrigin + performance.now()
+            fetch(`/json?n=${n++}`, { cache: "no-store" }).then((r) => r.text()).then(
+              (text) => results.push({ at, text }),
+              (error) => results.push({ at, text: `failed: ${error}` })
+            )
+          }, 2)
+        })
+        for (let sample = 0; sample < 30; sample++) {
+          const declared = yield* Effect.scoped(Effect.gen(function*() {
+            yield* page.route(`${origin}/json*`, () => Route.fulfill(HttpServerResponse.text("routed")))
+            const declared = now()
+            // Long enough for the timer to start several requests under the route
+            yield* Effect.sleep("30 millis")
+            return declared
+          }))
+          const removed = now()
+          yield* Effect.sleep("30 millis")
+          const results = yield* page.evaluateInMainWorld(() => (globalThis as any).__results.splice(0))
+          const missed = (results as Array<{ at: number; text: string }>).filter((result) =>
+            result.at > declared && result.at < removed - 5 && result.text !== "routed"
+          )
+          assert.deepStrictEqual(missed, [], `sample ${sample}: requests started after the route was declared`)
+          assert.isTrue(
+            (results as Array<{ at: number; text: string }>).some((result) =>
+              result.at > declared && result.at < removed - 5
+            ),
+            `sample ${sample}: no request started under the route`
+          )
+        }
+      })))
+  })
+})
