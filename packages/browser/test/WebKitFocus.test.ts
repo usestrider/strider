@@ -127,7 +127,9 @@ const focusOrderings = Effect.fnUntraced(function*(movesFocus: boolean, applying
       completed++
     }))
   }
-  assert.isAbove(completed, 1)
+  // Focus is given and confirmed one page at a time per context, so each command waits for the one before it to
+  // reply, and an ordering may be the only one
+  assert.isAtLeast(completed, 1)
   assert.deepStrictEqual(unsafe, [], `${completed} orderings checked; ${unsafe.length} violated the focus contract`)
 })
 
