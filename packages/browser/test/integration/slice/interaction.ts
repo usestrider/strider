@@ -37,6 +37,7 @@ import * as os from "node:os"
 import * as path from "node:path"
 import * as Adapter from "../../../src/internal/adapter.ts"
 import * as BoundedAdapter from "../../../src/internal/boundedAdapter.ts"
+import { folderWatchScript } from "../../../src/internal/cdpAdapter/input.ts"
 import * as Engine from "../../../src/internal/engine.ts"
 import { LocatorImpl } from "../../../src/internal/locator.ts"
 import * as InternalOperation from "../../../src/internal/operation.ts"
@@ -4931,6 +4932,85 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                 [`${name}/sub/b.txt`, 2]
               ])
               assert.isTrue(Exit.isSuccess(result), "The replacement input holds its files, but setting them failed")
+            }))
+          }),
+        timeout
+      )
+
+      it.effect(
+        "keeps folder waits in one shadow root until each input finishes",
+        () =>
+          Effect.gen(function*() {
+            if (!(yield* supports("upload.folders"))) return
+            const folder = yield* folderOnDisk
+            const { url } = yield* fixture(() =>
+              `<div id="host"></div><script>
+                host.attachShadow({mode: 'open'}).innerHTML =
+                  '<input id="a" type="file" webkitdirectory><input id="b" type="file" webkitdirectory>';
+                window.folderEvents = [];
+                for (const type of ['input','change','cancel']) host.shadowRoot.addEventListener(type, event => folderEvents.push([event.type,event.target.id]));
+              </script>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url)
+              yield* page.locator("#a").setInputFiles(FileInput.local(folder))
+              yield* page.locator("#b").setInputFiles(FileInput.local(folder))
+              yield* page.evaluateInMainWorld(() => {
+                Reflect.set(window, "folderEvents", [])
+              })
+              // Exercise the production watch with overlapping waits, independently of the locator input permit.
+              // Completion still comes from Chromium's native events, not synthetic events or timers.
+              yield* page.evaluate((source) => {
+                globalThis.eval(source)
+                const watch = Reflect.get(globalThis, "__striderFolderWatch") as (input: Element) => Promise<void>
+                const root = document.getElementById("host")!.shadowRoot!
+                const state = { a: 0, b: 0, first: Promise.resolve(), second: Promise.resolve() }
+                state.first = Promise.all([
+                  watch(root.querySelector("#a")!).then(() => state.a++),
+                  watch(root.querySelector("#a")!).then(() => state.a++)
+                ]).then(() => {})
+                state.second = watch(root.querySelector("#b")!).then(() => {
+                  state.b++
+                })
+                Reflect.set(globalThis, "folderWaitReview", state)
+              }, folderWatchScript)
+              yield* page.locator("#a").setInputFiles(FileInput.local(folder))
+              assert.deepStrictEqual(yield* page.evaluateInMainWorld(() => Reflect.get(window, "folderEvents")), [
+                ["input", "a"],
+                ["change", "a"]
+              ])
+              assert.deepStrictEqual(
+                yield* page.evaluate(async () => {
+                  const state = Reflect.get(globalThis, "folderWaitReview") as {
+                    a: number
+                    b: number
+                    first: Promise<void>
+                  }
+                  await state.first
+                  return [state.a, state.b]
+                }),
+                [2, 0]
+              )
+              yield* page.locator("#b").setInputFiles(FileInput.local(folder))
+              assert.deepStrictEqual(
+                yield* page.evaluate(async () => {
+                  const state = Reflect.get(globalThis, "folderWaitReview") as {
+                    a: number
+                    b: number
+                    second: Promise<void>
+                  }
+                  await state.second
+                  return [state.a, state.b]
+                }),
+                [2, 1]
+              )
+              assert.deepStrictEqual(yield* page.evaluateInMainWorld(() => Reflect.get(window, "folderEvents")), [
+                ["input", "a"],
+                ["change", "a"],
+                ["input", "b"],
+                ["change", "b"]
+              ])
             }))
           }),
         timeout

@@ -26,6 +26,51 @@ const document = "upload-document" as Target.DocumentId
 const node: Adapter.NodeBinding = { document, binding: "upload-input" }
 const routed: Runtime.Routed = { document, hops: [] }
 
+it.live("bounds a native folder chooser's completion wait by its handler deadline", () =>
+  Effect.scoped(Effect.gen(function*() {
+    let send!: Adapter.Sink
+    const entered = yield* Deferred.make<void>()
+    const interrupted = yield* Deferred.make<void>()
+    const connection = BrowserImpl.layer((sink) => {
+      send = sink
+      return Fake.connect([], {
+        info: new Browser.Info(Fake.info),
+        capabilities: new Browser.CapabilitySet({
+          entries: Fake.capabilities.map((entry) =>
+            entry.name === "fileChooser" ? { ...entry, status: "supported", limitations: [] } : entry
+          )
+        })
+      })(sink).pipe(Effect.map((adapter): Adapter.AdapterConnection => ({
+        ...adapter,
+        ownership: "launched",
+        resolve: (_obligation, decision) =>
+          decision._tag === "SetFiles"
+            ? Effect.andThen(Deferred.succeed(entered, undefined), Effect.never).pipe(
+              Effect.onInterrupt(() => Deferred.succeed(interrupted, undefined))
+            )
+            : Effect.void
+      })))
+    })
+    yield* Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      yield* FileChooser.handle(page, FileChooser.choose(FileInput.remote(FilePath.Remote.make("/browser/folder"))))
+        .pipe(Deadline.withDefaultBudget("200 millis"))
+      yield* send({
+        _tag: "ObligationOpened",
+        obligation: "folder-chooser" as Adapter.ObligationId,
+        subject: {
+          _tag: "FileChooser",
+          navigable: Handles.page(page).entry.id,
+          multiple: true,
+          element: Option.some(node)
+        }
+      })
+      assert.isTrue(Option.isSome(yield* Deferred.await(entered).pipe(Effect.timeoutOption("3 seconds"))))
+      const stopped = yield* Deferred.await(interrupted).pipe(Effect.timeoutOption("3 seconds"))
+      assert.isTrue(Option.isSome(stopped), "Native folder completion outlived the handler's 200ms deadline")
+    }).pipe(Effect.provide(connection))
+  })).pipe(Effect.provide(NodeServices.layer)))
+
 describe("FileInput across a connection", () => {
   for (const ownership of ["launched", "attached"] as const) {
     for (const operation of ["Locator.setInputFiles", "FileChooser.choose"] as const) {
