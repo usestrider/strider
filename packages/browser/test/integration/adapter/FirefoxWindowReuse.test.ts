@@ -407,6 +407,9 @@ describe("Firefox window reuse", () => {
             })
             const ended = yield* world.facts.when("NavigationEnded", (fact) => fact.navigation === navigation)
             assert(ended.outcome._tag === "Committed")
+            // The page's inline script adds the beforeunload listener the close below runs into
+            yield* world.facts.when("DocumentReadiness", (fact) =>
+              fact.document === ended.outcome.document && fact.readiness === "complete")
             const realm = yield* world.adapter.realm(ended.outcome.document, { _tag: "Main" })
             yield* evaluate(world.adapter, realm, "() => document.title", true)
             const userContext = yield* userContextOf(world)
