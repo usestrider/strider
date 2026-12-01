@@ -233,37 +233,45 @@ export const closeGracefully: (
 )
 
 /**
- * Whether anything in the process group `pid` leads is left to signal, after sending it `signal`. A group that is
- * gone, or holds only processes that can't be signaled, such as zombies on macOS, has nothing left.
+ * Sends `signal` to the process group `pid` leads: `"sent"` if something in it got it, `"gone"` if nothing is
+ * left to signal, because the group is gone or holds only processes that can't be signaled, such as zombies on
+ * macOS, and `"unknown"` for any other failure.
  */
-const signalGroup = (pid: number, signal: NodeJS.Signals | 0): boolean => {
+const signalGroup = (pid: number, signal: NodeJS.Signals | 0): "sent" | "gone" | "unknown" => {
   try {
     process.kill(-pid, signal)
-    return true
-  } catch {
-    return false
+    return "sent"
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code
+    return code === "ESRCH" || code === "EPERM" ? "gone" : "unknown"
   }
 }
 
 /**
- * Once the browser itself has exited, ends what is left of its process group, such as Chromium's zygotes, which
- * outlive it by about a millisecond. The child-process release that runs next signals the group of a process that
- * exited too, but then checks every 10 ms whether it has emptied, so every close would wait up to 10 ms for
- * processes already gone. Signaling the group here and checking it at 1 ms, backing off to 10 ms, lets the release
- * find the group empty at its first check. The wait is bounded by five seconds on the browser's clock, the same
- * budget after which the release kills the group. A browser still running is left to the release, which signals it
- * and kills it after `forceKillAfter`.
+ * Once the browser itself has exited cleanly, ends what is left of its process group, such as Chromium's zygotes,
+ * which outlive it by about a millisecond. The child-process release that runs next signals the group of a process
+ * that exited too, but then checks every 10 ms whether it has emptied, so every close would wait up to 10 ms for
+ * processes already gone. This signals the group and checks it at 1 ms, backing off to 10 ms. Once it has seen the
+ * group gone, it unreferences the handle, which makes the release skip the group: a group id that is gone may be
+ * reused by an unrelated group, which must never be signaled. A group not seen gone within five seconds on the
+ * browser's clock is left to the release, which then signals it and kills it after its own `forceKillAfter`, so a
+ * group that won't empty takes this five seconds more. A browser still running, one that exited with an error or
+ * by a signal, and Windows are left to the release as they were.
  */
 const emptyGroup: (handle: ChildProcessSpawner.ChildProcessHandle) => Effect.Effect<void> = Effect.fnUntraced(
   function*(handle: ChildProcessSpawner.ChildProcessHandle) {
     if (process.platform === "win32" || (yield* handle.isRunning)) return
+    const code = yield* Effect.option(handle.exitCode)
+    if (Option.getOrUndefined(code) !== 0) return
     const pid = Number(handle.pid)
-    if (!signalGroup(pid, "SIGTERM")) return
+    let result = signalGroup(pid, "SIGTERM")
     let interval = 1
-    while (signalGroup(pid, 0)) {
+    while (result === "sent") {
       yield* BrowserClock.sleep(interval)
       interval = Math.min(interval * 2, 10)
+      result = signalGroup(pid, 0)
     }
+    if (result === "gone") yield* Effect.asVoid(handle.unref)
   },
   (effect) => effect.pipe(BrowserClock.timeoutOption(5000), Effect.ignore)
 )
@@ -272,7 +280,7 @@ const emptyGroup: (handle: ChildProcessSpawner.ChildProcessHandle) => Effect.Eff
  * Starts the browser in the scope. Closing the scope terminates it, killing it after `forceKillAfter` if it
  * hasn't exited. This raw process release sends a signal immediately; a connected Chromium or Firefox layer first
  * asks the browser to close and waits for it to exit (`closeGracefully`), with its own five-second budget. A
- * browser that has exited by then has what is left of its process group ended first (`emptyGroup`). Core dumps are
+ * browser that has exited cleanly by then has what is left of its process group ended first (`emptyGroup`). Core dumps are
  * off unless `coreDumps` is true (see `command`).
  */
 export const spawn = Effect.fnUntraced(function*(
