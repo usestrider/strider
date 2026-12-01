@@ -914,6 +914,11 @@ export interface UserContextOptions {
    * keeps them rendering.
    */
   readonly focusEmulated?: boolean | undefined
+  /**
+   * The device scale factor the context's viewport is declared with as it's created, for a backend that can set one
+   * only as a context starts.
+   */
+  readonly deviceScaleFactor?: number | undefined
   readonly proxy: Option.Option<ProxyOptions>
   /** The loopback port of the context's client certificate proxy, which its HTTPS traffic must go through. */
   readonly certificateProxy?: Option.Option<number> | undefined
