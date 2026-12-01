@@ -162,6 +162,10 @@ export interface Recording extends Declaration.Registration {
  * - `domSnapshots` adds a snapshot of each frame of the page before and after each action and navigation, which
  *   the viewer renders with the recorded network and the action's target highlighted.
  * - Times come from Strider's clock, never Effect's, so a trace made under `TestClock` still has a timeline.
+ * - The trace's header states the viewport, device scale factor, mobile flag, and user agent the context was
+ *   created with (`UserContext.Options.emulation`), or its page's context was; a setting it wasn't created with is
+ *   left out. Its extra HTTP headers, credentials, and cookies are never written, nor emulation applied later with
+ *   `emulate`, whose calls are steps.
  * - `exportTrace` writes a zip that trace.playwright.dev opens, with params redacted under
  *   `Diagnostics.CurrentPreset`. Under the strict preset, snapshots also redact password inputs and fields filled
  *   with `Redacted` text.
