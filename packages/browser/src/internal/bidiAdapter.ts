@@ -288,7 +288,13 @@ export const capabilities = (info: Browser.Info, ownership: Adapter.ConnectOptio
       entry("pdf.preferCssPageSize", "unsupported", ["WebDriver BiDi prints at the size it is given"]),
       entry("pdf.tagged", "unsupported", ["WebDriver BiDi prints no tagged PDF"]),
       entry("pdf.outline", "unsupported", ["WebDriver BiDi prints no document outline"]),
-      entry("cookies.partitioned", "unsupported", ["Firefox doesn't say which partition a cookie is in"]),
+      entry("cookies.partitioned", "supported", ["set and removed in the partition of a top-level site"]),
+      entry("cookies.partitioned.reported", "unsupported", [
+        "Firefox's cookie list doesn't say which partition a cookie is in"
+      ]),
+      entry("cookies.partitioned.crossSiteAncestor", "unsupported", [
+        "Firefox's partitions are named by their top-level site alone, with no cross-site ancestor"
+      ]),
       entry("cookies.nameless", "unsupported", ["Firefox's storage.setCookie refuses a cookie with an empty name"]),
       entry("snapshot.clickListeners", "unsupported", ["WebDriver BiDi can't list event listeners"]),
       entry("capability.virtualAuthenticator", "unsupported", [
@@ -570,9 +576,9 @@ export const connect: (
         Effect.fail(
           Kit.unsupported("capability.virtualAuthenticator", "Native virtual authenticators require Chromium CDP")
         ),
-      cookies: (context) => Storage.cookies(state, context),
+      cookies: (context, within) => Storage.cookies(state, context, within),
       setCookies: (context, list) => Storage.setCookies(state, context, list),
-      deleteCookies: (context, list) => Storage.setCookies(state, context, Adapter.expired(list)),
+      deleteCookies: (context, list) => Storage.deleteCookies(state, context, list),
       clearCookies: (context) => Storage.clearCookies(state, context),
       grantPermissions: (context, origin, permissions, setting) =>
         Storage.grantPermissions(state, context, origin, permissions, setting),

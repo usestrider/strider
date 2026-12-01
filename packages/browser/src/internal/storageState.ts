@@ -637,17 +637,23 @@ const opfsEntry = (source: Source, id: Diagnostics.OperationId) =>
 const seedPath = "/__strider_storage_state__"
 
 /**
- * The partitions a backend can't set: those of partitioned cookies where `cookies.partitioned` is unsupported.
- * Checked before the context is created, so nothing is applied partly.
+ * The partitions a backend can't set: those of partitioned cookies where `cookies.partitioned` is unsupported, and
+ * those with a cross-site ancestor where `cookies.partitioned.crossSiteAncestor` is. Checked before the context is
+ * created, so nothing is applied partly.
  */
 export const unsupportedPartitions = (runtime: Runtime.Runtime, state: StorageState.StorageState) =>
   Effect.map(SubscriptionRef.get(runtime.model.adapter.capabilities), (capabilities) => {
-    const entry = capabilities.entries.find((each) => each.name === "cookies.partitioned")
-    if (entry === undefined || entry.status !== "unsupported") return []
+    const lacks = (name: string) =>
+      capabilities.entries.some((each) => each.name === name && each.status === "unsupported")
+    const partitions = lacks("cookies.partitioned")
+    const ancestors = lacks("cookies.partitioned.crossSiteAncestor")
     return [
       ...new Set(
         state.cookies.flatMap((cookie) =>
-          cookie.partitionKey._tag === "Partitioned" ? [cookie.partitionKey.topLevelSite] : []
+          cookie.partitionKey._tag === "Partitioned" &&
+            (partitions || (ancestors && Option.getOrElse(cookie.partitionKey.crossSiteAncestor, () => false)))
+            ? [cookie.partitionKey.topLevelSite]
+            : []
         )
       )
     ]

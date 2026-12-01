@@ -263,7 +263,9 @@ export const cookieJar = (
       const { id } = yield* Operation.record
       const cookie = fromInput(input)
       if (cookie instanceof Reason.InvalidInput) return yield* Effect.fail(cookieError("CookieJar.set", cookie, id))
-      if (Option.isSome(cookie.partitionKey)) yield* requirePartitions(runtime, "CookieJar.set", id)
+      if (Option.isSome(cookie.partitionKey)) {
+        yield* requirePartitions(runtime, "CookieJar.set", id, cookie.partitionKey.value.crossSiteAncestor)
+      }
       if (cookie.name === "") {
         yield* requireCookies(runtime, "cookies.nameless", "can't set a cookie with an empty name", "CookieJar.set", id)
       }
@@ -271,16 +273,34 @@ export const cookieJar = (
     }),
     remove: Operation.fn("CookieJar.remove", attributes)(function*(match: CookieJar.Match) {
       const { id } = yield* Operation.record
-      // Where a backend can't say which partition a cookie is in, no partition can be matched, not even none
-      if (match.partitionKey !== undefined) yield* requirePartitions(runtime, "CookieJar.remove", id)
-      const matching = (yield* adapter.cookies(context).pipe(
-        Effect.mapError(cookieFailure(runtime, "CookieJar.remove", id))
-      )).filter((cookie) =>
+      const wanted = match.partitionKey
+      let within: string | undefined
+      if (wanted !== undefined) {
+        yield* requirePartitions(
+          runtime,
+          "CookieJar.remove",
+          id,
+          wanted._tag === "Partitioned" ? wanted.crossSiteAncestor : Option.none()
+        )
+        // Where the backend's list doesn't say which partition a cookie is in, it lists one partition instead, so
+        // no cookie can be matched as unpartitioned
+        if (!(yield* reportsPartitions(runtime))) {
+          if (wanted._tag === "Unpartitioned") yield* requireReported(runtime, "CookieJar.remove", id)
+          else within = wanted.topLevelSite
+        }
+      }
+      const fields = (cookie: Adapter.Cookie) =>
         matches(match.name, cookie.name, (name) => cookie.name === name) &&
         matches(match.domain, cookie.domain, (domain) => cookie.domain === domain || cookie.domain === `.${domain}`) &&
-        matches(match.path, cookie.path, (path) => cookie.path === path) &&
-        (match.partitionKey === undefined || samePartition(match.partitionKey, cookie.partitionKey))
-      )
+        matches(match.path, cookie.path, (path) => cookie.path === path)
+      const listed = (yield* adapter.cookies(context, within).pipe(
+        Effect.mapError(cookieFailure(runtime, "CookieJar.remove", id))
+      )).filter(fields)
+      // A cookie in that list with no partition may be the top-level site's own: removing it could be wrong either way
+      if (within !== undefined && listed.some((cookie) => Option.isNone(cookie.partitionKey))) {
+        yield* requireReported(runtime, "CookieJar.remove", id)
+      }
+      const matching = listed.filter((cookie) => wanted === undefined || samePartition(wanted, cookie.partitionKey))
       if (matching.length === 0) return
       yield* adapter.deleteCookies(context, matching).pipe(
         Effect.mapError(cookieFailure(runtime, "CookieJar.remove", id))
@@ -316,9 +336,49 @@ const requireCookies = (
     ))
   })
 
-/** Fails with `Unsupported` where the backend can't set a partitioned cookie (`cookies.partitioned`). */
-const requirePartitions = (runtime: Runtime.Runtime, operation: string, id: Diagnostics.OperationId) =>
-  requireCookies(runtime, "cookies.partitioned", "can't set a partitioned cookie", operation, id)
+/**
+ * Fails with `Unsupported` where the backend can't set a partitioned cookie (`cookies.partitioned`), or one whose
+ * partition has a cross-site ancestor (`cookies.partitioned.crossSiteAncestor`).
+ */
+const requirePartitions = (
+  runtime: Runtime.Runtime,
+  operation: string,
+  id: Diagnostics.OperationId,
+  crossSiteAncestor: Option.Option<boolean>
+) =>
+  requireCookies(runtime, "cookies.partitioned", "can't set a partitioned cookie", operation, id).pipe(
+    Effect.andThen(
+      Option.getOrElse(crossSiteAncestor, () => false)
+        ? requireCookies(
+          runtime,
+          "cookies.partitioned.crossSiteAncestor",
+          "can't set a partition with a cross-site ancestor",
+          operation,
+          id
+        )
+        : Effect.void
+    )
+  )
+
+/** Whether the backend's cookie list says which partition each cookie is in (`cookies.partitioned.reported`). */
+const reportsPartitions = (runtime: Runtime.Runtime) =>
+  Effect.map(
+    SubscriptionRef.get(runtime.model.adapter.capabilities),
+    (capabilities) =>
+      capabilities.entries.every((entry) =>
+        entry.name !== "cookies.partitioned.reported" || entry.status !== "unsupported"
+      )
+  )
+
+/** Fails with `Unsupported` where the backend's cookie list doesn't say which partition a cookie is in. */
+const requireReported = (runtime: Runtime.Runtime, operation: string, id: Diagnostics.OperationId) =>
+  requireCookies(
+    runtime,
+    "cookies.partitioned.reported",
+    "doesn't say which partition a listed cookie is in",
+    operation,
+    id
+  )
 
 // ── Origin storage ────────────────────────────────────────────────────────────────────────────────────────
 
