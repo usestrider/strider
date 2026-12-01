@@ -3,6 +3,7 @@ import { Browser, Target } from "@usestrider/browser"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
+import * as Option from "effect/Option"
 import * as Events from "../src/internal/events.ts"
 import * as Handles from "../src/internal/handles.ts"
 import type * as Model from "../src/internal/model.ts"
@@ -130,5 +131,59 @@ it.effect("keeps browser-only subscribers alive when a script lifecycle report i
       )
       yield* Deferred.await(drained)
       assert.isTrue(Exit.isSuccess(yield* Effect.exit(browser)))
+    })
+  ))
+
+it.effect("keeps lifecycle loss visible to later subscribers when the host refuses its report", () =>
+  harness((getBridge) =>
+    Effect.gen(function*() {
+      const context = yield* Browser.newContext()
+      yield* context.observeWebSockets({ implementation: "script" })
+      const entry = Handles.target(context).behind.entry as Model.ContextEntry
+      const connections = yield* Events.collect(entry.events.connection, () => true)
+      const bridge = getBridge()
+      const realm = Target.RealmId.make("observation-realm")
+      const started = yield* Deferred.make<void>()
+      const unblock = yield* Deferred.make<void>()
+      const drained = yield* Deferred.make<void>()
+      const ready = JSON.stringify({ type: "ready", id: "" })
+      assert.isTrue(
+        bridge.receive(
+          realm,
+          Deferred.succeed(started, undefined).pipe(Effect.andThen(Deferred.await(unblock)), Effect.as(ready)),
+          { _tag: "Worker", realm },
+          { isAlive: () => true }
+        )
+      )
+      yield* Deferred.await(started)
+      for (let index = 1; index < 4096; index++) {
+        assert.isTrue(bridge.receive(realm, Effect.succeed(ready), { _tag: "Worker", realm }, { isAlive: () => true }))
+      }
+      assert.isFalse(
+        bridge.receive(
+          realm,
+          Effect.succeed(JSON.stringify({ type: "observerOverflow", id: "observed-1025" })),
+          { _tag: "Worker", realm },
+          { isAlive: () => true }
+        )
+      )
+      yield* Deferred.succeed(unblock, undefined)
+      // Wait until the bounded backlog has drained, then append a FIFO sentinel after the failure.
+      yield* Effect.yieldNow
+      while (
+        !bridge.receive(realm, Effect.succeed(ready), { _tag: "Worker", realm }, {
+          isAlive: () => true,
+          release: Deferred.succeed(drained, undefined).pipe(Effect.asVoid)
+        })
+      ) yield* Effect.yieldNow
+      yield* Deferred.await(drained)
+      assert.isTrue(Exit.isFailure(yield* Effect.exit(connections)))
+      // This is the script's only notice that it has stopped this observer permanently.
+      // Refusing that notice must not let a later subscription silently wait for reports.
+      const later = yield* Events.collect(entry.events.connection, (connection) =>
+        connection.value.observedBy === "script")
+      const result = yield* Effect.exit(later)
+      assert.isTrue(Exit.isFailure(result))
+      assert.strictEqual(Option.getOrThrow(Exit.findErrorOption(result))._tag, "EventOverflow")
     })
   ))
