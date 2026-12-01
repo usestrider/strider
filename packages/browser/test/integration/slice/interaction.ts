@@ -4813,27 +4813,59 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           }))
         }), timeout)
 
+      /** A folder holding `a.txt` and `sub/b.txt`, removed with the scope. */
+      const folderOnDisk = Effect.gen(function*() {
+        const folder = fs.mkdtempSync(path.join(os.tmpdir(), "strider-folder-"))
+        yield* Effect.addFinalizer(() => Effect.sync(() => fs.rmSync(folder, { recursive: true, force: true })))
+        fs.writeFileSync(path.join(folder, "a.txt"), "a")
+        fs.mkdirSync(path.join(folder, "sub"))
+        fs.writeFileSync(path.join(folder, "sub", "b.txt"), "bb")
+        return folder
+      })
+      const chosenFiles = () =>
+        [...(document.getElementById("d") as HTMLInputElement).files!]
+          .map((file) => [file.webkitRelativePath, file.size] as const)
+          .sort(([a], [b]) => a.localeCompare(b))
+
       it.effect(
         "sets a folder on a directory input: the files under it, with their paths from the folder",
         () =>
           Effect.gen(function*() {
-            const folder = fs.mkdtempSync(path.join(os.tmpdir(), "strider-folder-"))
-            yield* Effect.addFinalizer(() => Effect.sync(() => fs.rmSync(folder, { recursive: true, force: true })))
-            fs.writeFileSync(path.join(folder, "a.txt"), "a")
-            fs.mkdirSync(path.join(folder, "sub"))
-            fs.writeFileSync(path.join(folder, "sub", "b.txt"), "bb")
+            if (!(yield* supports("upload.folders"))) return
+            const folder = yield* folderOnDisk
             const { url } = yield* fixture(() => `<input id="d" type="file" webkitdirectory>`)
             yield* Effect.scoped(Effect.gen(function*() {
               const page = yield* newPage
               yield* page.goto(url)
               yield* page.locator("#d").setInputFiles(FileInput.local(folder))
-              const chosen = yield* page.evaluateInMainWorld(() =>
-                [...(document.getElementById("d") as HTMLInputElement).files!]
-                  .map((file) => [file.webkitRelativePath, file.size] as const)
-                  .sort(([a], [b]) => a.localeCompare(b))
-              )
               const name = path.basename(folder)
-              assert.deepStrictEqual(chosen, [[`${name}/a.txt`, 1], [`${name}/sub/b.txt`, 2]])
+              assert.deepStrictEqual(yield* page.evaluateInMainWorld(chosenFiles), [
+                [`${name}/a.txt`, 1],
+                [`${name}/sub/b.txt`, 2]
+              ])
+            }))
+          }),
+        timeout
+      )
+
+      it.effect(
+        "refuses a folder where the browser can't take one, before the input changes",
+        () =>
+          Effect.gen(function*() {
+            if (yield* supports("upload.folders")) return
+            const folder = yield* folderOnDisk
+            const { url } = yield* fixture(() => `<input id="d" type="file" webkitdirectory>`)
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url)
+              const refused = yield* page.locator("#d").setInputFiles(FileInput.local(folder)).pipe(Effect.flip)
+              assert(
+                Locator.isLocatorError(refused) && refused.reason._tag === "Unsupported" &&
+                  refused.reason.capability === "upload.folders",
+                String(refused)
+              )
+              // Stock WebKit's Automation set a folder as one empty, unnamed file
+              assert.deepStrictEqual(yield* page.evaluateInMainWorld(chosenFiles), [])
             }))
           }),
         timeout
