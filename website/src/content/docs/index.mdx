@@ -236,7 +236,8 @@ strider -s login stop
 
 The saved file contains plaintext credentials; keep it private at an explicit home-directory path.
 
-Start each task from that file while the saved login is valid. Each session gets its own copy of the cookies, localStorage, and IndexedDB,
+Start each task from that file while the saved login is valid. Each session gets its own copy of the cookies, localStorage,
+IndexedDB, and origin-private files,
 so multiple agents can work concurrently without sharing browser tabs. An agent checking orders starts its own session:
 
 ```sh

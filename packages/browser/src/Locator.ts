@@ -226,8 +226,32 @@ export interface RoleOptions {
    */
   readonly name?: string | RegExp | undefined
   /**
-   * Match `name` exactly and case-sensitively. Whitespace is still collapsed on both sides, so a non-breaking space in
-   * a name matches a space.
+   * The accessible description, from the first of these that applies: the elements `aria-describedby` names;
+   * `aria-description`; a table's caption or a button, submit, or reset input's `value`, when that didn't give the
+   * name; a `summary` element's content, when `aria-label` or `aria-labelledby` gave the name; and the `title`, when
+   * it isn't the name. It's the description `Expect.toHaveAccessibleDescription` reads. A string matches as a
+   * case-insensitive substring unless `exact` is set; a `RegExp` is used as given. Both sides have their whitespace
+   * collapsed first. With `includeHidden`, a hidden element's description is computed too, hidden content included.
+   *
+   * **Example** (Filter by description)
+   *
+   * ```ts import.meta.vitest
+   * import { Page } from "@usestrider/browser"
+   *
+   * declare const page: Page.Page
+   *
+   * const target = page.getByRole("button", {
+   *   name: "Delete",
+   *   description: "Removes the draft"
+   * })
+   * ```
+   *
+   * @default any description
+   */
+  readonly description?: string | RegExp | undefined
+  /**
+   * Match `name` and `description`, when each is a string, exactly and case-sensitively. Whitespace is still
+   * collapsed on both sides, so a non-breaking space matches a space.
    *
    * @default false
    */
@@ -271,7 +295,7 @@ export interface TextOptions {
  */
 export interface Queries<L> {
   /**
-   * Elements with this ARIA role, and optionally this accessible name.
+   * Elements with this ARIA role, and optionally this accessible name and description.
    *
    * **Details**
    *
@@ -810,7 +834,7 @@ export interface ReadonlyLocator
   readonly count: Effect.Effect<number, LocatorError | Target.TargetGone | Deadline.Timeout>
   /**
    * The text of the one match, as `getByText` sees it: its text content with whitespace collapsed, not
-   * `innerText`.
+   * `innerText`, which `readInnerText` reads.
    *
    * **Example** (Reading the order total)
    *
@@ -851,6 +875,40 @@ export interface ReadonlyLocator
    */
   readonly boundingBox: Effect.Effect<Option.Option<BoundingBox>, LocatorError | Target.TargetGone | Deadline.Timeout>
 
+  /**
+   * The rendered text of the one match (`innerText`), as the browser lays it out.
+   *
+   * **When to use**
+   *
+   * Use when the text has to read as the page shows it: a `<br>` or a block's edge gives a line break, and a
+   * descendant a style hides, such as with `display: none`, is left out. `readText` reads the text content
+   * instead, which every element has, with its whitespace collapsed.
+   *
+   * **Details**
+   *
+   * Reads immediately, without waiting, and returns the browser's `innerText` without trimming or collapsing it.
+   * Missing and multiple matches fail with `NoMatch` and `StrictViolation`.
+   *
+   * **Gotchas**
+   *
+   * - The result depends on layout and styles, and line breaks and spacing can differ between browsers.
+   * - An element that isn't rendered itself, such as one with `display: none` or inside a hidden ancestor, reads
+   *   its text content instead, as the browser's `innerText` does.
+   * - Only HTML elements have `innerText`: an SVG or MathML element fails with `WrongElement`.
+   *
+   * **Example** (Reading an address as its lines)
+   *
+   * ```ts import.meta.vitest
+   * import { Page } from "@usestrider/browser"
+   * import { Effect } from "effect"
+   *
+   * const addressLines = Effect.fn("addressLines")(function*(page: Page.ReadonlyPage) {
+   *   const text = yield* page.locator("address").readInnerText
+   *   return text.split("\n")
+   * })
+   * ```
+   */
+  readonly readInnerText: Effect.Effect<string, LocatorError | Target.TargetGone | Deadline.Timeout>
   /**
    * The value of the one matching form control.
    *
@@ -1013,6 +1071,12 @@ export interface ReadonlyLocator
   /**
    * A snapshot of the one match's subtree.
    *
+   * **Gotchas**
+   *
+   * The subtree follows `aria-owns`: it includes the elements the match and its descendants own, anywhere in the
+   * owner's own document or shadow root, where `aria-owns` ids resolve, and leaves out an element inside it that an
+   * element outside it owns.
+   *
    * **Example** (Describing the cart to an agent)
    *
    * ```ts import.meta.vitest
@@ -1091,9 +1155,11 @@ export interface ReadonlyLocator
  * **Details**
  *
  * With `inViewport` enabled, an action scrolls when no viewport fragment remains or an ancestor scroller
- * wholly clips the target, including scrollers in parent documents. Non-scrollable clipping and overlay
- * coverage alone do not scroll. Disabling `receivesPointer` preserves
- * this scrolling; disabling `inViewport` prevents it. Explicit positions remain padding-box offsets.
+ * wholly clips the target, including scrollers in parent documents. Non-scrollable clipping alone does not scroll.
+ * A pointer action whose target is in view but covered, as by a fixed header, scrolls it with the next alignment
+ * of `end`, `center`, `start`, instantly, and checks again; a cover no alignment escapes fails with `Covered` at the
+ * deadline, and a parent document's element over an iframe scrolls nothing. Disabling `receivesPointer` preserves
+ * the scrolling for clipping; disabling `inViewport` prevents both. Explicit positions remain padding-box offsets.
  *
  * Each action documents which checks it runs. An override is recorded in the action's span. `stable` waits for
  * the element's box to stay the same for 2 animation frames, or as many as `{ frames }` says, and a timeout says

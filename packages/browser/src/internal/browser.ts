@@ -724,6 +724,8 @@ export const make = Effect.fnUntraced(function*(model: Model.Model) {
       let previous: UserContext.UserContext | undefined
       // A partition the backend can't set fails the context before it exists: nothing is applied partly
       if (options?.storageState !== undefined) {
+        yield* StorageStates.refuseUnsupportedOpfs(runtime, options.storageState, id, operation)
+        yield* StorageStates.refuseNamelessCookies(runtime, options.storageState, id, operation)
         const partitions = yield* StorageStates.unsupportedPartitions(runtime, options.storageState)
         if (partitions.length > 0) {
           return yield* Effect.fail(contextError(
@@ -943,9 +945,20 @@ export const make = Effect.fnUntraced(function*(model: Model.Model) {
         }).pipe(Effect.catch(failed))
         yield* Effect.annotateCurrentSpan("browser.context.downloads", downloads.value)
       }
+      // This setup's directory replaces an earlier setup's, as a reclaim's does; its downloads keep their own.
+      // A reclaim that fails before it commits rolls its declarations back, and the earlier directory with them
+      const priorDownloads = entry.downloads
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => {
+          if (!committed()) entry.downloads = priorDownloads
+        })
+      )
+      entry.downloads = asked !== "deny" && Option.isSome(downloads)
+        ? { path: downloads.value, temporary: asked === "temporary" }
+        : undefined
       // The options that are declarations, held for the context's life, before its first page
       if (options?.emulation !== undefined || options?.focus === "emulated" || options?.bypassCSP === true) {
-        const fields = Emulation.fields(options.emulation ?? {})
+        const fields = Emulation.fields(options.emulation ?? {}, !(mode !== undefined && "context" in mode))
         if (!Array.isArray(fields)) {
           return yield* Effect.fail(contextError(operation, fields as Reason.InvalidInput, id))
         }
@@ -967,6 +980,14 @@ export const make = Effect.fnUntraced(function*(model: Model.Model) {
             : contextError(operation, asContextReason(Target.isTargetGone(error) ? error : error.reason), id)
         ))
       }
+      // What a trace's header states of it; a reclaim that fails before it commits restores the earlier setup's
+      const priorCreated = entry.created
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => {
+          if (!committed()) entry.created = priorCreated
+        })
+      )
+      entry.created = Emulation.created(options?.emulation)
       // Added after every declaration the context holds for its life, so it runs before their releases
       yield* Effect.addFinalizer(() =>
         Effect.sync(() => {

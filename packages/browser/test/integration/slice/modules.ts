@@ -200,6 +200,77 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
           assert.strictEqual(error.reason._tag, "UserContextRemoved")
         }), timeout)
 
+      it.effect("names a download's page, and the path of its file", () =>
+        Effect.gen(function*() {
+          if (yield* refused("downloads", (page) => Download.next(page))) return
+          const { url } = yield* fixture(() => `<a href="/download" download>Export</a>`)
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url)
+            const fromPage = yield* Download.next(page)
+            yield* page.getByText("Export").click()
+            const first = yield* fromPage
+            assert.isTrue(first.page === page)
+            const written = yield* first.path
+            assert.strictEqual(fs.readFileSync(written, "utf8"), "hello, download")
+            const fromContext = yield* Download.next(page.context)
+            yield* page.getByText("Export").click()
+            const second = yield* fromContext
+            assert.isTrue(second.page === page)
+            assert.notStrictEqual(yield* second.path, written)
+          }))
+        }), timeout)
+
+      it.effect("deletes a download's file, and refuses to read it after", () =>
+        Effect.gen(function*() {
+          if (yield* refused("downloads", (page) => Download.next(page))) return
+          const { url } = yield* fixture(() => `<a href="/download" download>Export</a>`)
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url)
+            const download = yield* Download.next(page)
+            yield* page.getByText("Export").click()
+            const file = yield* download
+            const written = yield* file.path
+            yield* file.delete
+            assert.isFalse(fs.existsSync(written))
+            yield* file.delete
+            const deleted = (error: unknown) => {
+              assert(Download.isDownloadError(error), String(error))
+              assert.strictEqual(error.reason._tag, "DownloadDeleted")
+            }
+            deleted(yield* file.saveAs(path.join(temporary(), "deleted.txt")).pipe(Effect.flip))
+            deleted(yield* file.path.pipe(Effect.flip))
+            deleted(yield* Stream.runDrain(file.stream).pipe(Effect.flip))
+          }))
+        }), timeout)
+
+      it.effect(
+        "keeps a download in a caller-owned directory after its context closes, until it is deleted",
+        () =>
+          Effect.gen(function*() {
+            if (yield* refused("downloads", (page) => Download.next(page))) return
+            const { url } = yield* fixture(() => `<a href="/download" download>Export</a>`)
+            const directory = yield* Effect.acquireRelease(
+              Effect.sync(temporary),
+              (directory) => Effect.sync(() => fs.rmSync(directory, { recursive: true, force: true }))
+            )
+            const { file, written } = yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* Browser.newPage({ downloads: { directory } })
+              yield* page.goto(url)
+              const download = yield* Download.next(page)
+              yield* page.getByText("Export").click()
+              const file = yield* download
+              return { file, written: yield* file.path }
+            }))
+            assert.isTrue(fs.existsSync(written))
+            assert.strictEqual(yield* file.path, written)
+            yield* file.delete
+            assert.isFalse(fs.existsSync(written))
+          }),
+        timeout
+      )
+
       it.effect(
         "cancels a download where the backend can, and reports progress where it does",
         () =>
@@ -1533,6 +1604,32 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
             assert.strictEqual((yield* socket.closed)._tag, "NetworkConnectionClosed")
           }))
         }), timeout)
+
+      it.effect(
+        "ends a WebSocket whose handshake the server refuses as failed, where the backend can",
+        () =>
+          Effect.gen(function*() {
+            if (name === "Firefox") return
+            const { url } = yield* fixture(() =>
+              button("Open", "window.socket = new WebSocket('ws://' + location.host + '/ws-refused')")
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              const opened = yield* NetworkConnection.next(page, { kind: "webSocket" })
+              yield* page.getByText("Open").click()
+              const socket = yield* opened
+              const reason = yield* socket.closed
+              assert(reason._tag === "NetworkConnectionFailed", reason._tag)
+              // The browser's own message: Chromium names the status, WebKit only the refusal
+              assert.match(
+                reason.error,
+                name === "Chromium" ? /response code: 400/ : /did not accept the WebSocket handshake/
+              )
+            }))
+          }),
+        timeout
+      )
 
       it.effect("reports an EventSource's messages where the backend can", () =>
         Effect.gen(function*() {

@@ -33,8 +33,8 @@ describe("Engine.decodeResponse", () => {
       const matcher = { _tag: "String", value: "Save", exact: true } as const
       const candidates: Array<Extract<Engine.Response, { _tag: "Normalized" }>["steps"]> = [
         [{ _tag: "TestId", matcher, attribute: "data-testid" }],
-        [{ _tag: "Role", role: "button", name: matcher, includeHidden: false }],
-        [{ _tag: "Role", role: "button", name: null, includeHidden: false }],
+        [{ _tag: "Role", role: "button", name: matcher, description: null, includeHidden: false }],
+        [{ _tag: "Role", role: "button", name: null, description: null, includeHidden: false }],
         ...(["Label", "Placeholder", "AltText", "Title", "Text"] as const).map((_tag) => [{ _tag, matcher }]),
         [{ _tag: "Css", selector: "#save" }],
         [{ _tag: "Css", selector: "b" }, { _tag: "Nth", index: 1 }]

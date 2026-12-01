@@ -70,7 +70,7 @@ const defaultSettings: Model.ContextSettings = {
 /** How a target's end ends its event streams: normally when it was closed, or with `TargetGone` otherwise. */
 const endOf = (reason: Target.CloseReason): Events.End => ({
   normal: reason._tag === "PageClosed" || reason._tag === "UserContextRemoved" ||
-    reason._tag === "NetworkConnectionClosed",
+    reason._tag === "NetworkConnectionClosed" || reason._tag === "NetworkConnectionFailed",
   reason
 })
 
@@ -98,6 +98,8 @@ export interface Fold {
   readonly documentOf: (navigable: Target.NavigableId) => Effect.Effect<Option.Option<Target.DocumentId>>
   readonly response: (hop: NetworkRequest.HopId) => Option.Option<NetworkResponse.NetworkResponse>
   readonly hop: (hop: NetworkRequest.HopId) => Option.Option<Model.HopEntry>
+  /** See `Model.Model["issuedHop"]`. */
+  readonly issuedHop: (hop: NetworkRequest.HopId) => Option.Option<Deferred.Deferred<Model.IssuedHop>>
   readonly lost: Deferred.Deferred<void>
 
   // Commands
@@ -128,6 +130,11 @@ export interface Fold {
   readonly autoResolved: (owner: Model.Owner, event: Model.AutoResolutionEvent) => Effect.Effect<void>
   /** Publishes a handler's decision for a dialog, which the browser applied, on the page's channel. */
   readonly handledPrompt: (page: Model.PageEntry, event: Model.HandledPromptEvent) => Effect.Effect<void>
+  /**
+   * Records who is deciding an open dialog, before the decision is sent, so its close names them; `undefined` when
+   * nothing will, so a close names something outside Strider.
+   */
+  readonly deciding: (prompt: Dialog.PromptId, decider: Model.DialogDecider | undefined) => Effect.Effect<void>
   /**
    * Ends everything the browser held, with `reason`: when its connection is lost, or once it has closed. Does
    * nothing once something has ended it.
@@ -231,12 +238,25 @@ export const make = Effect.fnUntraced(function*(options: {
     if (Option.isSome(hop.context)) hop.context.value.sizes?.delete(hop.request.hop)
     Deferred.doneUnsafe(hop.sentKnown, Effect.void)
   })
+  // Hops the adapter named before their request event, until the event comes or the adapter withdraws them
+  const issued = new Map<NetworkRequest.HopId, Deferred.Deferred<Model.IssuedHop>>()
+  const settleIssued = (hop: NetworkRequest.HopId, settled: Model.IssuedHop) => {
+    const waiting = issued.get(hop)
+    if (waiting === undefined) return
+    issued.delete(hop)
+    Deferred.doneUnsafe(waiting, Effect.succeed(settled))
+  }
   const realmDocuments = new Map<Target.RealmId, Target.DocumentId>()
   const realmOwners = new Map<Target.RealmId, Model.Owner>()
   const workers = new Map<Target.RealmId, Model.WorkerEntry>()
   const downloads = new Map<Download.Id, Model.DownloadEntry>()
   const connections = new Map<NetworkConnection.Id, Model.ConnectionEntry>()
-  const prompts = new Map<Dialog.PromptId, Target.NavigableId>()
+  /** The error each connection reported, which its close then ends it with. */
+  const connectionErrors = new Map<NetworkConnection.Id, string>()
+  const prompts = new Map<Dialog.PromptId, Model.PromptEvent>()
+  // Who is deciding each open dialog, recorded before the decision is sent, since a browser can report the close
+  // before it answers the command that sent it
+  const deciders = new Map<Dialog.PromptId, Model.DialogDecider>()
   // Popups whose URL is still unknown, until their first navigation starts
   const popupUrls = new Map<
     Target.NavigableId,
@@ -367,6 +387,7 @@ export const make = Effect.fnUntraced(function*(options: {
 
   const endConnection = Effect.fnUntraced(function*(connection: Model.ConnectionEntry, reason: Target.CloseReason) {
     if (!connections.delete(connection.id)) return
+    connectionErrors.delete(connection.id)
     Events.end(connection.frames, endOf(reason))
     yield* Deferred.succeed(connection.closed, reason)
   })
@@ -399,6 +420,12 @@ export const make = Effect.fnUntraced(function*(options: {
     }
     yield* update(pageList, (list) => list.filter((each) => each !== page))
     popupUrls.delete(page.id)
+    // A dialog open as its page ends reports no close, so its records go with the page
+    for (const [id, prompt] of prompts) {
+      if (prompt.page !== page.id) continue
+      prompts.delete(id)
+      deciders.delete(id)
+    }
     const closing = new Set<Target.NavigableId>([page.id])
     for (const [frame, owner] of frames) {
       if (owner !== page) continue
@@ -458,6 +485,7 @@ export const make = Effect.fnUntraced(function*(options: {
       closed: yield* Deferred.make<Target.CloseReason>(),
       events: {
         autoResolution: Events.make(target, cap),
+        dialogClose: Events.make(target, cap),
         navigation: Events.make(target, cap),
         lifecycle: Events.make(target, cap),
         request: Events.make(target, cap),
@@ -597,6 +625,7 @@ export const make = Effect.fnUntraced(function*(options: {
               popup: Events.make(target, cap),
               dialog: Events.make(target, cap),
               handledDialog: Events.make(target, cap),
+              dialogClose: Events.make(target, cap),
               fileChooser: Events.make(target, cap),
               autoResolution: Events.make(target, cap),
               navigation: Events.make(target, cap),
@@ -884,6 +913,21 @@ export const make = Effect.fnUntraced(function*(options: {
             context: owner.context
           })
           publish(owner, fact.request, (events) => events.request, (events) => events.request)
+          const kept = hops.get(fact.request.hop)
+          if (Option.isSome(kept)) settleIssued(fact.request.hop, { _tag: "Reported", hop: kept.value })
+          return
+        }
+        case "HopIssued": {
+          if (Option.isSome(hops.get(fact.hop)) || issued.has(fact.hop) || Deferred.isDoneUnsafe(lost)) return
+          issued.set(fact.hop, Deferred.makeUnsafe<Model.IssuedHop>())
+          // Bounded as the hops are: past it, the oldest is given up, and its lookups find it gone
+          if (issued.size > maxHops) {
+            settleIssued(issued.keys().next().value!, { _tag: "Withdrawn", targetClosed: false })
+          }
+          return
+        }
+        case "HopWithdrawn": {
+          settleIssued(fact.hop, { _tag: "Withdrawn", targetClosed: fact.targetClosed })
           return
         }
         case "HopTiming": {
@@ -1021,9 +1065,18 @@ export const make = Effect.fnUntraced(function*(options: {
           if (connection !== undefined) Events.publish(connection.frames, fact.frame)
           return
         }
+        case "ConnectionFailed": {
+          if (connections.has(fact.connection)) connectionErrors.set(fact.connection, fact.error)
+          return
+        }
         case "ConnectionClosed": {
           const connection = connections.get(fact.connection)
-          if (connection !== undefined) yield* endConnection(connection, new Target.NetworkConnectionClosed({}))
+          if (connection === undefined) return
+          const error = connectionErrors.get(fact.connection)
+          yield* endConnection(
+            connection,
+            error === undefined ? new Target.NetworkConnectionClosed({}) : new Target.NetworkConnectionFailed({ error })
+          )
           return
         }
         case "DownloadStarted": {
@@ -1036,6 +1089,7 @@ export const make = Effect.fnUntraced(function*(options: {
             context,
             url: fact.url,
             suggestedFilename: fact.suggestedFilename,
+            directory: context.downloads,
             state: yield* cell<Model.DownloadState>({
               status: { _tag: "InProgress", received: 0, total: Option.none() },
               path: Option.none()
@@ -1113,7 +1167,7 @@ export const make = Effect.fnUntraced(function*(options: {
             return
           }
           const prompt = fact.subject
-          prompts.set(prompt.prompt, prompt.page)
+          prompts.set(prompt.prompt, prompt)
           const page = Option.fromNullishOr(pages.get(prompt.page))
           if (Option.isSome(page)) {
             Events.publish(page.value.events.dialog, prompt)
@@ -1140,10 +1194,20 @@ export const make = Effect.fnUntraced(function*(options: {
           return
         }
         case "PromptClosed": {
-          const id = prompts.get(fact.prompt)
+          const prompt = prompts.get(fact.prompt)
+          const decidedBy = fact.outside === true
+            ? { _tag: "Outside" as const }
+            : deciders.get(fact.prompt) ?? { _tag: "Outside" }
           prompts.delete(fact.prompt)
-          const page = id === undefined ? undefined : pages.get(id)
-          if (page !== undefined) {
+          deciders.delete(fact.prompt)
+          const page = prompt === undefined ? undefined : pages.get(prompt.page)
+          if (prompt !== undefined && page !== undefined) {
+            publish(
+              ownerOfPage(Option.some(page)),
+              { prompt, outcome: fact.outcome, decidedBy, at: Adapter.now() },
+              (events) => events.dialogClose,
+              (events) => events.dialogClose
+            )
             yield* update(page.state, (state) => ({ ...state, dialog: Option.none() }))
             yield* updateOpen(page, (open) => ({ ...open, prompt: Option.none(), undecided: Option.none() }))
           }
@@ -1156,6 +1220,7 @@ export const make = Effect.fnUntraced(function*(options: {
 
   const loseConnection = Effect.fnUntraced(function*(reason: Target.CloseReason) {
     if (Deferred.isDoneUnsafe(lost)) return
+    for (const hop of Array.from(issued.keys())) settleIssued(hop, { _tag: "Withdrawn", targetClosed: true })
     for (const page of Array.from(pages.values())) yield* endPage(page, reason)
     for (const document of Array.from(documents.keys())) yield* endDocument(document, reason)
     for (const worker of Array.from(workers.values())) yield* endWorker(worker, reason)
@@ -1228,6 +1293,7 @@ export const make = Effect.fnUntraced(function*(options: {
     documentOf,
     response: (hop) => responses.get(hop),
     hop: (hop) => hops.get(hop),
+    issuedHop: (hop) => Option.fromUndefinedOr(issued.get(hop)),
     lost,
     context: (id, isDefault, created) => apply(ensureContext(id, isDefault, created)),
     configure: (context, settings) => apply(update(context.state, (state) => ({ ...state, settings }))),
@@ -1262,6 +1328,11 @@ export const make = Effect.fnUntraced(function*(options: {
         Effect.sync(() => publish(owner, event, (events) => events.autoResolution, (events) => events.autoResolution))
       ),
     handledPrompt: (page, event) => apply(Effect.sync(() => Events.publish(page.events.handledDialog, event))),
+    deciding: (prompt, decider) =>
+      apply(Effect.sync(() => {
+        if (decider === undefined) deciders.delete(prompt)
+        else if (prompts.has(prompt)) deciders.set(prompt, decider)
+      })),
     loseConnection: (reason) => apply(loseConnection(reason))
   }
   return self

@@ -299,6 +299,9 @@ export const applyKind = (
     case "CpuThrottling":
       // Refused when declared
       return Effect.void
+    case "ServiceWorkersBypassed":
+      // Firefox can't send requests past a worker; declared only in a new context's options, where none exists yet
+      return Effect.void
   }
 }
 

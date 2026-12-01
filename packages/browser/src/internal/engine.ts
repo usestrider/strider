@@ -55,6 +55,7 @@ export type Step =
     readonly _tag: "Role"
     readonly role: string
     readonly name: TextMatcher | null
+    readonly description: TextMatcher | null
     readonly includeHidden: boolean
     readonly level?: number | undefined
     readonly checked?: boolean | undefined
@@ -184,6 +185,7 @@ export const appliesInRound = (action: Action): boolean =>
 /** A one-shot read of the one match. */
 export type Read =
   | { readonly _tag: "Text" }
+  | { readonly _tag: "InnerText" }
   | { readonly _tag: "Value" }
   | { readonly _tag: "Html" }
   | { readonly _tag: "Attribute"; readonly name: string }
@@ -409,6 +411,12 @@ export type Request =
     readonly apply: boolean
     /** Capture stability for immediate revalidation, or consume the returned token. Expires at the next frame. */
     readonly stability?: string
+    /**
+     * Where the cycle of scroll alignments for a covered target stands, as an earlier round of the action
+     * answered it (`NotReady.alignment`).
+     * @default 0
+     */
+    readonly alignment?: number
   }
   /** Removes the guard an action armed, and says whether it stopped the gesture. */
   | { readonly op: "disarm" }
@@ -513,8 +521,11 @@ export type Request =
    * cancelled play again, and those that start are no longer stopped.
    */
   | { readonly op: "animationsResume"; readonly token: string }
-  /** The document's doctype and HTML. */
-  | { readonly op: "html" }
+  /**
+   * The document's doctype and HTML. With `includeShadow`, each open shadow root is serialized inside its host as
+   * declarative shadow DOM, a `<template shadowrootmode="open">` before the host's children.
+   */
+  | { readonly op: "html"; readonly includeShadow?: boolean | undefined }
   /** The part of the document the viewport shows, in the document's CSS pixels, scrollbars excluded. */
   | { readonly op: "viewport" }
   /** Draws the page's overlays as they now are, over the document, or removes them all when there are none. */
@@ -581,6 +592,7 @@ const NormalizedStep = Schema.Union([
   Schema.TaggedStruct("Role", {
     role: Schema.String,
     name: Schema.NullOr(ExactMatcher),
+    description: Schema.Null,
     includeHidden: Schema.Boolean
   }),
   Schema.TaggedStruct("Label", { matcher: ExactMatcher }),
@@ -619,6 +631,8 @@ export const Response = Schema.Union([
     /** Each reason seen this round, de-duplicated in order. */
     history: Schema.Array(NotReady),
     scrolled: Schema.Boolean,
+    /** Where the cycle of scroll alignments for a covered target stands, for the action's next round. */
+    alignment: Schema.optionalKey(Schema.Number),
     /**
      * Whether the round recorded reportable evidence in history. An incomplete stability baseline adds none,
      * even with rendered disabled; an observed blocker or established instability does.
@@ -816,6 +830,14 @@ export function engine(render: (root: SnapNode) => string) {
     clientWidth: getter(Element.prototype, "clientWidth"),
     clientHeight: getter(Element.prototype, "clientHeight"),
     shadowRoot: getter(Element.prototype, "shadowRoot"),
+    attachShadow: method(Element.prototype, "attachShadow"),
+    getHTML: method(Element.prototype, "getHTML"),
+    appendChild: method(Node.prototype, "appendChild"),
+    removeChild: method(Node.prototype, "removeChild"),
+    templateContent: getter(HTMLTemplateElement.prototype, "content"),
+    implementation: getter(Document.prototype, "implementation"),
+    createHTMLDocument: method(DOMImplementation.prototype, "createHTMLDocument"),
+    importNode: method(Document.prototype, "importNode"),
     assignedSlot: getter(Element.prototype, "assignedSlot"),
     getAttribute: method(Element.prototype, "getAttribute"),
     hasAttribute: method(Element.prototype, "hasAttribute"),
@@ -850,8 +872,11 @@ export function engine(render: (root: SnapNode) => string) {
     createElement: method(Document.prototype, "createElement"),
     evaluate: method(Document.prototype, "evaluate"),
     snapshotLength: getter(XPathResult.prototype, "snapshotLength"),
-    snapshotItem: method(XPathResult.prototype, "snapshotItem")
+    snapshotItem: method(XPathResult.prototype, "snapshotItem"),
+    serializeToString: method(XMLSerializer.prototype, "serializeToString")
   }
+  /** The serializer the doctype is read with, made once as the engine loads. */
+  const xmlSerializer = new XMLSerializer()
   /** `document.evaluate`'s result type, read once, like the methods above, so a replaced `XPathResult` can't change it. */
   const ORDERED_NODE_SNAPSHOT_TYPE = XPathResult.ORDERED_NODE_SNAPSHOT_TYPE
   // The labelable elements, each with its own `labels` getter
@@ -1947,10 +1972,11 @@ export function engine(render: (root: SnapNode) => string) {
   // Accessible names (accname 1.2)
   /**
    * Where an element's own name came from, of the sources its description could otherwise come from, or `label`
-   * for `aria-label` or `aria-labelledby`.
+   * for `aria-label` or `aria-labelledby`, kept apart for names that count hidden content, as the names are.
    */
   type NameSource = "label" | "native" | "content" | "title"
   const nameSources = new Map<Element, NameSource>()
+  const hiddenNameSources = new Map<Element, NameSource>()
 
   interface NameContext {
     readonly visited: Set<Element>
@@ -2149,12 +2175,14 @@ export function engine(render: (root: SnapNode) => string) {
   /**
    * Records which of the sources HTML-AAM also reads for a description gave the root its own name, however the
    * computation reached it, as through an `aria-labelledby` that names the root itself. Another element's
-   * sources only contribute, and aren't recorded, and neither is a name that counts hidden content, which no
-   * description reads. An `aria-labelledby` that names the root keeps the source its traversal of the root found.
+   * sources only contribute, and aren't recorded. A name that counts hidden content records into its own map,
+   * which the description that counts hidden content reads. An `aria-labelledby` that names the root keeps the
+   * source its traversal of the root found.
    */
   const nameSource = (context: NameContext, element: Element, source: NameSource): void => {
-    if (element !== nameRoot || context.includeHidden) return
-    if (source !== "label" || !nameSources.has(element)) nameSources.set(element, source)
+    if (element !== nameRoot) return
+    const sources = context.includeHidden ? hiddenNameSources : nameSources
+    if (source !== "label" || !sources.has(element)) sources.set(element, source)
   }
 
   /**
@@ -2332,6 +2360,7 @@ export function engine(render: (root: SnapNode) => string) {
   const nameCache = new Map<Element, string>()
   const hiddenNameCache = new Map<Element, string>()
   const descriptionCache = new Map<Element, string>()
+  const hiddenDescriptionCache = new Map<Element, string>()
   /** An element's accessible name, as a flat string. With `includeHidden`, hidden descendants count too. */
   const accessibleName = (element: Element, includeHidden: boolean): string => {
     const cache = includeHidden ? hiddenNameCache : nameCache
@@ -2391,27 +2420,28 @@ export function engine(render: (root: SnapNode) => string) {
    * `aria-describedby` names, when any exists, even if their text is empty; else `aria-description`, when
    * present; else, when it didn't give the name, a table's caption or a button, submit or reset input's value;
    * else a summary element's content, when `aria-label` or `aria-labelledby` gave the name; else the title, when
-   * it isn't the name.
+   * it isn't the name. With `includeHidden`, a hidden element has its description too, and hidden content counts.
    */
-  const accessibleDescription = (element: Element): string => {
-    const cached = descriptionCache.get(element)
+  const accessibleDescription = (element: Element, includeHidden: boolean): string => {
+    const cache = includeHidden ? hiddenDescriptionCache : descriptionCache
+    const cached = cache.get(element)
     if (cached !== undefined) return cached
     const compute = (): string => {
-      if (hiddenFromAccessibility(element)) return ""
-      const referenced = referencedText(element, "aria-describedby", false)
+      if (!includeHidden && hiddenFromAccessibility(element)) return ""
+      const referenced = referencedText(element, "aria-describedby", includeHidden)
       if (referenced !== null) return referenced
       const attribute = dom.getAttribute(element, "aria-description")
       if (attribute !== null) return attribute
-      accessibleName(element, false)
-      const source = nameSources.get(element)
+      accessibleName(element, includeHidden)
+      const source = (includeHidden ? hiddenNameSources : nameSources).get(element)
       // The host language's source, when the element has one and it didn't give the name, wins even when empty.
       if (source !== "native" && source !== "content") {
         if (element instanceof HTMLTableElement) {
           const caption = Array.from(dom.children(element)).find((child) => dom.localName(child) === "caption")
-          if (caption !== undefined) return nameOfElement(caption, referenceContext(caption, false))
+          if (caption !== undefined) return nameOfElement(caption, referenceContext(caption, includeHidden))
         } else if (dom.localName(element) === "summary") {
           if (source === "label") {
-            const context = referenceContext(element, false)
+            const context = referenceContext(element, includeHidden)
             context.visited.add(element)
             return contentOf(element, context)
           }
@@ -2422,7 +2452,7 @@ export function engine(render: (root: SnapNode) => string) {
       return source === "title" ? "" : dom.getAttribute(element, "title") ?? ""
     }
     const description = flatString(compute())
-    descriptionCache.set(element, description)
+    cache.set(element, description)
     return description
   }
 
@@ -2631,6 +2661,8 @@ export function engine(render: (root: SnapNode) => string) {
         return under.filter((element) =>
           roleOf(element) === step.role && (step.includeHidden || !hiddenFromAccessibility(element)) &&
           (step.name === null || matches(step.name, collapse(accessibleName(element, step.includeHidden)))) &&
+          (step.description === null ||
+            matches(step.description, collapse(accessibleDescription(element, step.includeHidden)))) &&
           (step.level === undefined || levelOf(element) === step.level) &&
           (step.checked === undefined || checkedState(element).state === step.checked) &&
           (step.pressed === undefined || pressedOf(element) === step.pressed) &&
@@ -3226,6 +3258,18 @@ export function engine(render: (root: SnapNode) => string) {
     })
   }
 
+  /**
+   * A covered target in view is scrolled with the next of these alignments, both axes, and checked again on the next
+   * rendering update. `nearest` is left out: it doesn't move an element already in view.
+   */
+  const coverAlignments = ["end", "center", "start"] as const
+  // It leaves `scrolled`, which says the target was scrolled into view, and allows that scroll once a round
+  const scrollAside = (element: Element, state: { alignment: number }) => {
+    const alignment = coverAlignments[state.alignment % coverAlignments.length]!
+    dom.scrollIntoView(element, { block: alignment, inline: alignment, behavior: "instant" })
+    state.alignment = (state.alignment + 1) % coverAlignments.length
+  }
+
   /** Keep integer-coordinate backends inside the fragment whenever it contains an integer point. */
   const fragmentCenter = (min: number, max: number): number => {
     const center = (min + max) / 2
@@ -3572,6 +3616,7 @@ export function engine(render: (root: SnapNode) => string) {
       seen: new Set<string>(),
       last: { _tag: "NoMatch" } as NotReady,
       scrolled: false,
+      alignment: request.alignment ?? 0,
       frames: 0,
       sampled: false,
       tracked: null as Element | null,
@@ -3595,6 +3640,7 @@ export function engine(render: (root: SnapNode) => string) {
     reason: state.last,
     history: state.history,
     scrolled: state.scrolled,
+    alignment: state.alignment,
     // Sampling a stability baseline is progress, not failure evidence. Only noteAction records evidence.
     checked: state.history.length > 0
   })
@@ -3712,7 +3758,10 @@ export function engine(render: (root: SnapNode) => string) {
         if (point === null) reason = { _tag: "OutsideViewport" }
         else if (checks.receivesPointer) {
           const hit = hitTarget(point.x, point.y)
-          if (hit === null || !flatContains(pointerRecipient(element), hit)) reason = missed(element, hit)
+          if (hit === null || !flatContains(pointerRecipient(element), hit)) {
+            reason = missed(element, hit)
+            if (reason._tag === "Covered" && checks.inViewport) scrollAside(element, state)
+          }
         }
       }
       if (reason === null && element !== undefined && action._tag === "Select") {
@@ -3984,6 +4033,12 @@ export function engine(render: (root: SnapNode) => string) {
     switch (request.read._tag) {
       case "Text":
         return { _tag: "Read", value: textOf(element) }
+      case "InnerText":
+        // The HTML elements are those in the HTML namespace, in any realm; the page's `HTMLElement` global can be
+        // replaced, and an adopted element's constructor belongs to another realm.
+        return dom.namespaceURI(element) === "http://www.w3.org/1999/xhtml"
+          ? { _tag: "Read", value: dom.innerText(element as HTMLElement) }
+          : wrong("an HTML element")
       case "Value": {
         const value = valueOf(element)
         return value === null ? wrong("an input, a textarea, or a select") : { _tag: "Read", value }
@@ -4054,7 +4109,7 @@ export function engine(render: (root: SnapNode) => string) {
       return { passed: expected(expectation.expected, title), observed: title }
     }
     if (expectation._tag === "Aria" && expectation.document) {
-      const root = documentNode({ interactivity: false, depth: null })
+      const root = documentNode(walkOf(false, null))
       const matches = matchPattern(expectation.pattern, root)
       return { passed: expectation.not ? !matches : matches, observed: render(root) }
     }
@@ -4183,7 +4238,7 @@ export function engine(render: (root: SnapNode) => string) {
       case "AccessibleDescription":
       case "AccessibleErrorMessage": {
         const text = expectation._tag === "AccessibleDescription"
-          ? accessibleDescription(element)
+          ? accessibleDescription(element, false)
           : accessibleErrorMessage(element)
         const matches = accessibleTextMatches(text, expectation.expected, expectation.ignoreCase)
         return { passed: expectation.not ? !matches : matches, observed: text }
@@ -4221,7 +4276,7 @@ export function engine(render: (root: SnapNode) => string) {
         return { passed: expectation.not ? !matches : matches, observed: value }
       }
       case "Aria": {
-        const root = rootNode(element, { interactivity: false, depth: null })
+        const root = rootNode(element, walkOf(false, null))
         const matches = matchPattern(expectation.pattern, root)
         return { passed: expectation.not ? !matches : matches, observed: render(root) }
       }
@@ -4521,6 +4576,50 @@ export function engine(render: (root: SnapNode) => string) {
   interface Walk {
     readonly interactivity: boolean
     readonly depth: number | null
+    /** The elements each owner owns through `aria-owns`, in its order; an owned element appears only under its owner. */
+    readonly owns: Map<Element, Array<Element>>
+    readonly owned: Set<Element>
+    /** The elements the walk reached, so no element appears twice. */
+    readonly visited: Set<Element>
+  }
+
+  /**
+   * A snapshot's walk, with the document's `aria-owns` ownership read once. An element has one owner, the first in
+   * tree order to name it; an element can't own itself or any element above it, by its flat-tree parents, its owners,
+   * or any mix of the two. Owners are found by reading every element: no DOM API lists a document's open shadow roots
+   * without walking it, so an `[aria-owns]` query per root would walk the document anyway.
+   */
+  const walkOf = (interactivity: boolean, depth: number | null): Walk => {
+    const owns = new Map<Element, Array<Element>>()
+    const owners = new Map<Element, Element>()
+    // Above along either edge: an element's flat-tree parent and its owner both contain it
+    const above = (element: Element, target: Element): boolean => {
+      const seen = new Set<Element>()
+      const pending: Array<Element> = [element]
+      for (let current = pending.pop(); current !== undefined; current = pending.pop()) {
+        if (current === target) return true
+        if (seen.has(current)) continue
+        seen.add(current)
+        const parent = flatParent(current)
+        if (parent !== null) pending.push(parent)
+        const owner = owners.get(current)
+        if (owner !== undefined) pending.push(owner)
+      }
+      return false
+    }
+    for (const owner of documentElements()) {
+      const ids = dom.getAttribute(owner, "aria-owns")
+      if (ids === null) continue
+      for (const id of ids.split(ID_SEPARATOR)) {
+        const target = id === "" ? null : byId(owner, id)
+        if (target === null || owners.has(target) || above(owner, target)) continue
+        owners.set(target, owner)
+        const list = owns.get(owner)
+        if (list === undefined) owns.set(owner, [target])
+        else list.push(target)
+      }
+    }
+    return { interactivity, depth, owns, owned: new Set(owners.keys()), visited: new Set() }
   }
 
   const statesOf = (element: Element, role: string | null): Array<string> => {
@@ -4640,7 +4739,9 @@ export function engine(render: (root: SnapNode) => string) {
     nameCache.clear()
     hiddenNameCache.clear()
     nameSources.clear()
+    hiddenNameSources.clear()
     descriptionCache.clear()
+    hiddenDescriptionCache.clear()
     inertness = undefined
     inertAncestors.clear()
     insideModal.clear()
@@ -4722,12 +4823,15 @@ export function engine(render: (root: SnapNode) => string) {
       pending = ""
       if (text !== "") out.push(textNode(text))
     }
-    const visit = (node: Node, textShown: boolean) => {
+    const visit = (node: Node, textShown: boolean, owned = false) => {
       if (dom.nodeType(node) === 3) {
         if (textShown) pending += dom.textContent(node) ?? ""
         return
       }
       if (!(node instanceof Element) || SKIPPED.has(dom.localName(node)) || drawn(node)) return
+      // An owned element appears under its owner instead of where it is
+      if ((!owned && walk.owned.has(node)) || walk.visited.has(node)) return
+      walk.visited.add(node)
       if (dom.getAttribute(node, "aria-hidden") === "true") return
       if (inert(node)) {
         // An inert ancestor of the topmost modal dialog adds nothing of its own, but the dialog escapes it
@@ -4747,15 +4851,25 @@ export function engine(render: (root: SnapNode) => string) {
         if (shown) pending += cssContent(node, "::before") ?? ""
         for (const child of flatChildNodes(node)) visit(child, shown)
         if (shown) pending += cssContent(node, "::after") ?? ""
+        visitOwned(node)
         return
       }
       flush()
       out.push(made)
     }
+    // The elements an element owns through aria-owns follow its children, unless where they are hides them
+    const visitOwned = (owner: Element) => {
+      for (const owned of walk.owns.get(owner) ?? []) {
+        if (!hiddenFromAccessibility(owned)) visit(owned, true, true)
+      }
+    }
     // Pseudo-element content is part of the text, as it is of a name
     if (parent instanceof Element) pending += cssContent(parent, "::before") ?? ""
     for (const child of flatChildNodes(parent)) visit(child, true)
-    if (parent instanceof Element) pending += cssContent(parent, "::after") ?? ""
+    if (parent instanceof Element) {
+      pending += cssContent(parent, "::after") ?? ""
+      visitOwned(parent)
+    }
     flush()
     return out
   }
@@ -4847,7 +4961,7 @@ export function engine(render: (root: SnapNode) => string) {
 
   const snapshot = (request: Extract<Request, { op: "snapshot" }>): Response => {
     provenance = request.provenance === true
-    const walk: Walk = { interactivity: request.interactivity, depth: request.depth }
+    const walk = walkOf(request.interactivity, request.depth)
     if (request.steps === null) return { _tag: "Snapshot", root: documentNode(walk), generation }
     const found = resolve(request.steps)
     if (found.length > 1) return strict(found)
@@ -4940,7 +5054,7 @@ export function engine(render: (root: SnapNode) => string) {
         break
       }
     }
-    const nearest = anchor === null ? null : render(rootNode(anchor, { interactivity: false, depth: 2 }))
+    const nearest = anchor === null ? null : render(rootNode(anchor, walkOf(false, 2)))
     const suggestions: Array<{ role: string; name: string }> = []
     const last = steps.at(-1)
     if (last !== undefined && last._tag === "Role" && last.name !== null && last.name._tag === "String") {
@@ -4986,11 +5100,12 @@ export function engine(render: (root: SnapNode) => string) {
     }
   }
 
-  const html = (): Response => {
+  const html = (includeShadow: boolean): Response => {
     const type = dom.doctype(document)
-    const doctype = type === null ? "" : new XMLSerializer().serializeToString(type)
+    const doctype = type === null ? "" : dom.serializeToString(xmlSerializer, type)
     const root = dom.documentElement(document)
     if (root === null) return { _tag: "Read", value: doctype }
+    if (includeShadow) return { _tag: "Read", value: doctype + withShadow(root) }
     const hosts = [overlayHost, maskHost].filter((host): host is Element => host !== null && dom.contains(root, host))
     if (hosts.length === 0) return { _tag: "Read", value: doctype + dom.outerHTML(root) }
     // The library's hosts leave the page's HTML by node, wherever the page moved them: the document element is
@@ -5000,21 +5115,87 @@ export function engine(render: (root: SnapNode) => string) {
       const path: Array<number> = []
       for (let node: Node = host; node !== root;) {
         const parent = dom.parentNode(node)!
-        path.unshift(Array.prototype.indexOf.call(dom.childNodes(parent), node))
+        const siblings = dom.childNodes(parent)
+        let index = 0
+        while (siblings[index] !== node) index++
+        path.unshift(index)
         node = parent
       }
       return path
     })
-    const inert = document.implementation.createHTMLDocument("")
-    const copy = inert.importNode(root, true)
+    const inert = dom.createHTMLDocument(dom.implementation(document), "")
+    const copy = dom.importNode(inert, root, true) as Element
     // Every copy is found before any is removed, so one's removal doesn't move another's path
     const twins = paths.map((path) => {
       let twin: Node = copy
-      for (const index of path) twin = twin.childNodes[index]!
+      for (const index of path) twin = dom.childNodes(twin)[index]!
       return twin
     })
-    for (const twin of twins) twin.parentNode?.removeChild(twin)
-    return { _tag: "Read", value: doctype + (copy as Element).outerHTML }
+    for (const twin of twins) remove(twin)
+    return { _tag: "Read", value: doctype + dom.outerHTML(copy) }
+  }
+
+  /** Removes a node of a copy from its parent, if it has one. */
+  const remove = (node: Node): void => {
+    const parent = dom.parentNode(node)
+    if (parent !== null) dom.removeChild(parent, node)
+  }
+
+  /**
+   * `root`'s HTML with each open shadow root inside its host as declarative shadow DOM. The tree is copied into a
+   * document with no browsing context, as `html` copies it, and a copy keeps only the clonable shadow roots: walking
+   * the page's tree and the copy side by side, a template's contents included, each open root the copy lacks is
+   * attached again to its host's copy, with its mode and flags, and filled with copies of its children. The
+   * library's hosts are left out of the copy wherever they are, a shadow root included, and the page's tree is never
+   * touched.
+   */
+  const withShadow = (root: Element): string => {
+    const inert = dom.createHTMLDocument(dom.implementation(document), "")
+    const copy = dom.importNode(inert, root, true) as Element
+    const roots: Array<ShadowRoot> = []
+    const drawnTwins: Array<Node> = []
+    const walk = (node: Node, twin: Node): void => {
+      if (drawn(node)) {
+        drawnTwins.push(twin)
+        return
+      }
+      if (dom.nodeType(node) === Node.ELEMENT_NODE) {
+        const open = dom.shadowRoot(node as Element)
+        if (open !== null) {
+          // A clonable root was copied with its host; any other is attached to the copy and filled here
+          let twinRoot = dom.shadowRoot(twin as Element)
+          if (twinRoot === null) {
+            twinRoot = dom.attachShadow(twin as Element, {
+              mode: "open",
+              delegatesFocus: open.delegatesFocus,
+              slotAssignment: open.slotAssignment,
+              clonable: open.clonable,
+              serializable: open.serializable
+            })
+            for (const child of dom.childNodes(open)) dom.appendChild(twinRoot, dom.importNode(inert, child, true))
+          }
+          roots.push(twinRoot)
+          walk(open, twinRoot)
+        }
+        // A template's contents are a fragment of their own, not its children
+        if (
+          dom.localName(node as Element) === "template" &&
+          dom.namespaceURI(node as Element) === "http://www.w3.org/1999/xhtml"
+        ) {
+          walk(dom.templateContent(node as HTMLTemplateElement), dom.templateContent(twin as HTMLTemplateElement))
+        }
+      }
+      const children = dom.childNodes(node)
+      const twins = dom.childNodes(twin)
+      for (let index = 0; index < children.length; index++) walk(children[index]!, twins[index]!)
+    }
+    walk(root, copy)
+    // Every copy is found before any is removed, so one's removal doesn't misalign the walk
+    for (const twin of drawnTwins) remove(twin)
+    // `getHTML` serializes an element's children, so the copy is serialized from a parent of its own
+    const parent = dom.createElement(inert, "div")
+    dom.appendChild(parent, copy)
+    return dom.getHTML(parent, { shadowRoots: roots })
   }
 
   /** The queries a person would write for `target`, in order of preference, the first that finds only it. */
@@ -5041,7 +5222,13 @@ export function engine(render: (root: SnapNode) => string) {
       const role = roleOf(target)
       if (role !== null && role !== "generic" && role !== "none" && role !== "presentation") {
         const name = collapse(accessibleName(target, false))
-        yield [{ _tag: "Role", role, name: name === "" ? null : exact(name), includeHidden: false }]
+        yield [{
+          _tag: "Role",
+          role,
+          name: name === "" ? null : exact(name),
+          description: null,
+          includeHidden: false
+        }]
       }
       const label = labelTexts(target).find((text) => text !== "")
       if (label !== undefined) yield [{ _tag: "Label", matcher: exact(label) }]
@@ -5361,7 +5548,9 @@ export function engine(render: (root: SnapNode) => string) {
       nameCache.clear()
       hiddenNameCache.clear()
       nameSources.clear()
+      hiddenNameSources.clear()
       descriptionCache.clear()
+      hiddenDescriptionCache.clear()
       inertness = undefined
       inertAncestors.clear()
       insideModal.clear()
@@ -5450,7 +5639,7 @@ export function engine(render: (root: SnapNode) => string) {
         case "animationsResume":
           return JSON.stringify(resumeAnimations(request.token))
         case "html":
-          return JSON.stringify(html())
+          return JSON.stringify(html(request.includeShadow === true))
         case "viewport":
           return JSON.stringify(viewport())
         case "overlay":

@@ -1,8 +1,16 @@
 {
-  "status": "missing",
-  "api": [],
-  "notes": "No corresponding public option for this contract.",
-  "capabilities": [],
+  "status": "has",
+  "api": [
+    {
+      "module": "Page",
+      "symbol": "Page.close",
+      "url": "/docs/api/browser/Page#Page.close"
+    }
+  ],
+  "notes": "close({ runBeforeUnload: true }) runs the page's beforeunload handlers; a prompt answered with stay fails the close with CloseCanceled and keeps the page open. Unsupported on WebKit, whose Automation closes a page without asking it.",
+  "capabilities": [
+    "close.runBeforeUnload"
+  ],
   "id": "option-page-close-runbeforeunload",
   "upstream": [
     "method:Page.close"

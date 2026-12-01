@@ -118,6 +118,7 @@ export const groups: ReadonlyArray<{ readonly label: string; readonly names: Rea
       "interception.redirects": "Pausing every redirect hop",
       cookies: "Cookies",
       "cookies.partitioned": "Partitioned cookies",
+      "cookies.nameless": "Cookies with an empty name",
       "storageState.partitioned": "Partitioned storage in a saved storage state",
       permissions: "Permission grants",
       "permissions.anyOrigin": "Granting to every origin at once"
@@ -139,6 +140,8 @@ export const groups: ReadonlyArray<{ readonly label: string; readonly names: Rea
       "emulation.cpuSlowdown": "CPU slowdown",
       "emulation.javaScript": "Turning JavaScript on",
       "emulation.javaScript.disabled": "Turning JavaScript off",
+      "emulation.serviceWorkers": "Blocking service workers in a new context",
+      "emulation.serviceWorkers.existing": "Blocking service workers already registered",
       "emulation.touch": "Touch",
       "emulation.focus": "Focus, `focus: \"emulated\"`"
     }

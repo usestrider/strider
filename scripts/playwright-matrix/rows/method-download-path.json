@@ -3,10 +3,18 @@
   "upstream": [
     "method:Download.path"
   ],
-  "status": "missing",
-  "api": [],
-  "notes": "Download exposes bytes, status, completion, saveAs and cancellation. It does not expose this file-path, deletion or originating Page operation.",
-  "capabilities": [],
+  "status": "has",
+  "api": [
+    {
+      "module": "Download",
+      "symbol": "Download.path",
+      "url": "/docs/api/browser/Download#Download.path"
+    }
+  ],
+  "notes": "Waits for completion. A context's default temporary directory is removed with the context, after which path fails TargetGone; a caller-owned directory keeps the file until delete.",
+  "capabilities": [
+    "downloads"
+  ],
   "audit": {
     "sources": [
       "packages/browser/src/Download.ts"

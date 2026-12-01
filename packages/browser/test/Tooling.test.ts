@@ -258,6 +258,19 @@ describe("Browser.layerTest", () => {
       assert.deepStrictEqual(yield* page.closed, new Target.PageCrashed({}))
     })).pipe(Effect.provide(Browser.layerTest("-dialog(confirm)-popup-crash"))))
 
+  it.effect("reports a beforeunload dialog with its message", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      const handler = yield* Dialog.handle(page, Dialog.acceptAll)
+      yield* TestClock.adjust("10 millis")
+      assert.strictEqual(yield* handler.handled, 1)
+      const [dialog] = (yield* Dialog.history(page)).entries
+      assert.deepStrictEqual(dialog && { _tag: dialog._tag, message: dialog.message }, {
+        _tag: "BeforeUnload",
+        message: ""
+      })
+    })).pipe(Effect.provide(Browser.layerTest("-dialog(beforeunload)"))))
+
   it.effect("has no DOM: the engine is unsupported", () =>
     Effect.scoped(Effect.gen(function*() {
       const page = yield* Browser.newPage()
@@ -848,6 +861,38 @@ describe("Recordings", () => {
       assert.strictEqual(failed.error.name, "PageError")
       const groupEnd = events.find((event) => event.type === "after" && event.callId === group.callId)
       assert.isAtLeast(groupEnd.endTime, group.startTime)
+    }).pipe(Effect.provide(NodeServices.layer)))
+
+  it.effect("records the emulation a context was created with in the trace's header, without its headers", () =>
+    Effect.gen(function*() {
+      const emulated = path.join(directory(), "test-results", "emulated.zip")
+      const plain = path.join(directory(), "test-results", "plain.zip")
+      yield* Effect.scoped(Effect.gen(function*() {
+        const context = yield* Browser.newContext({
+          emulation: {
+            viewport: { width: 500, height: 600, deviceScaleFactor: 2, mobile: false },
+            userAgent: "custom-ua",
+            extraHTTPHeaders: { "x-secret": "secret-header" }
+          }
+        })
+        const page = yield* context.newPage
+        const trace = yield* Trace.record(page)
+        yield* trace.exportTrace(emulated)
+        const other = yield* Browser.newContext()
+        const recorded = yield* Trace.record(other)
+        yield* recorded.exportTrace(plain)
+      })).pipe(Effect.provide(Browser.layerTest("")))
+      const files = yield* unzip(emulated)
+      const header = JSON.parse(files.get("trace.trace")!.split("\n")[0]!)
+      assert.deepStrictEqual(header.options, {
+        viewport: { width: 500, height: 600 },
+        deviceScaleFactor: 2,
+        isMobile: false,
+        userAgent: "custom-ua"
+      })
+      for (const [name, content] of files) assert.notInclude(content, "secret-header", name)
+      const other = JSON.parse((yield* unzip(plain)).get("trace.trace")!.split("\n")[0]!)
+      assert.deepStrictEqual(other.options, {})
     }).pipe(Effect.provide(NodeServices.layer)))
 })
 

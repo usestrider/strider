@@ -152,6 +152,7 @@ export const capabilities = (
       entry("navigation.traverse", "supported"),
       entry("frames.contentFrame", "supported"),
       entry("screenshot.format", "supported"),
+      entry("storageState.opfs", "supported"),
       entry("storageState.closedFileHistory", "unsupported", [
         "file storage and file-top child partitions survive page closure; replacement refuses for the context lifetime"
       ]),
@@ -234,6 +235,10 @@ export const capabilities = (
       entry("emulation.javaScript", "supported"),
       entry("emulation.javaScript.disabled", "supported", ["a document already loaded keeps running its scripts"]),
       entry("emulation.extraHTTPHeaders", "supported"),
+      entry("emulation.serviceWorkers", "supported", [
+        "a document already loaded can still register until it navigates"
+      ]),
+      entry("emulation.serviceWorkers.existing", "supported"),
       entry("emulation.touch", "supported", ["touch event handlers appear at the next document"]),
       entry("emulation.focus", "supported"),
       entry("bypassCSP", "supported"),
@@ -245,6 +250,7 @@ export const capabilities = (
       entry("pdf.tagged", "supported"),
       entry("pdf.outline", "supported"),
       entry("cookies.partitioned", "supported"),
+      entry("cookies.nameless", "supported"),
       entry("snapshot.clickListeners", "unsupported", [
         "Strider doesn't read them yet: it would take a command per element"
       ]),

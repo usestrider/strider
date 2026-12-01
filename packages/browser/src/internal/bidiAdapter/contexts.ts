@@ -482,11 +482,12 @@ export const createPage = Effect.fnUntraced(function*(state: State, id: UserCont
 })
 
 export const closePage = Effect.fnUntraced(
-  function*(state: State, id: L1Target.NavigableId, options: { readonly runBeforeUnload: boolean }) {
+  function*(state: State, id: L1Target.NavigableId, options: Adapter.ClosePage) {
     const navigable = yield* navigableById(state, id)
-    const closing = options.runBeforeUnload ? undefined : new L1Target.PageClosed({ by: "command" })
+    const reason = new L1Target.PageClosed({ by: "command", reason: options.reason })
+    const closing = options.runBeforeUnload ? undefined : reason
     if (closing !== undefined) navigable.closing = closing
-    else navigable.closeRequested = true
+    else navigable.closeRequested = reason
     const windows = Windows.of(state)
     // A page alone in a window Strider opened leaves the window idle for the next page, kept by a blank tab, unless
     // Strider is disconnecting
@@ -509,7 +510,7 @@ export const closePage = Effect.fnUntraced(
           ),
           Effect.onError((cause) =>
             Effect.gen(function*() {
-              if (closing === undefined) navigable.closeRequested = false
+              if (closing === undefined) navigable.closeRequested = undefined
               if (navigable.closing !== closing) return
               navigable.closing = undefined
               if (Option.exists(Cause.findErrorOption(cause), Cleanup.sessionEnded)) return

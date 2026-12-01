@@ -15,6 +15,7 @@ import * as Fiber from "effect/Fiber"
 import * as HttpServerResponse from "effect/http/HttpServerResponse"
 import * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
+import * as Redacted from "effect/Redacted"
 import * as Stream from "effect/Stream"
 import * as net from "node:net"
 import { site } from "./adapter/harness.ts"
@@ -238,8 +239,14 @@ describe("Stock WebKit, attached through its remote inspector", () => {
             )
             const context = yield* browser.defaultContext.control
             yield* context.cookies.set({ name: "who", value: "me", scope: { url: origin } })
+            // A cookie with an empty name is sent as its value alone, and removed by its empty name
+            yield* context.cookies.set({ name: "", value: "unnamed", scope: { url: origin } })
             const cookies = yield* context.cookies.list
             assert.isTrue(cookies.some((cookie) => cookie.name === "who"))
+            assert.isTrue(cookies.some((cookie) => cookie.name === "" && Redacted.value(cookie.value) === "unnamed"))
+            assert.include((yield* tab.evaluateInMainWorld(() => document.cookie)).split("; "), "unnamed")
+            yield* context.cookies.remove({ name: "" })
+            assert.deepStrictEqual((yield* context.cookies.list).map((cookie) => cookie.name), ["who"])
             yield* tab.evaluateInMainWorld(() => localStorage.setItem("kept", "yes"))
             assert.deepStrictEqual(yield* tab.localStorage.entries, [["kept", "yes"]])
             const full = yield* tab.screenshot({ area: "fullPage" })

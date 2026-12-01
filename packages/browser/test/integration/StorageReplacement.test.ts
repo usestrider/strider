@@ -1,13 +1,16 @@
-/** Origin-private file replacement and live-handle behavior on each pinned backend. */
+/** Origin-private file export, restore and replacement, and live-handle behavior, on each pinned backend. */
 import * as NodeServices from "@effect/platform-node/NodeServices"
 import * as NodeSocket from "@effect/platform-node/NodeSocket"
 import { assert, describe, layer } from "@effect/vitest"
-import { Browser, StorageState } from "@usestrider/browser"
+import { Browser, type Page, Route, StorageState, Url } from "@usestrider/browser"
 import { Chromium } from "@usestrider/browser/chromium"
 import { Firefox } from "@usestrider/browser/firefox"
 import { WebKit } from "@usestrider/browser/webkit"
 import * as Effect from "effect/Effect"
+import * as HttpServerResponse from "effect/http/HttpServerResponse"
 import * as Layer from "effect/Layer"
+import * as Redacted from "effect/Redacted"
+import * as Schema from "effect/Schema"
 import { createHash } from "node:crypto"
 import * as fs from "node:fs"
 import * as http from "node:http"
@@ -302,6 +305,254 @@ for (const [name, backend] of backends) {
             const isolated = yield* other.newPage
             yield* isolated.goto(served.origin, { waitUntil: "load" })
             assert.isNull(yield* isolated.evaluateInMainWorld(() => localStorage.getItem("closed-origin")))
+          })),
+        60000
+      )
+      it.effect(
+        "restores private files exported from localhost with a trailing dot",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const table = yield* (yield* Browser.Browser).capabilities
+            if (table.entries.find((entry) => entry.name === "storageState.opfs")?.status === "unsupported") return
+            const context = yield* Browser.newContext()
+            const page = yield* context.newPage
+            const origin = "http://localhost."
+            const document = () => Route.fulfill(HttpServerResponse.html("<title>private files</title>"))
+            yield* page.route(`${origin}/**`, document)
+            yield* page.goto(origin, { waitUntil: "load" })
+            assert.isTrue(yield* page.evaluateInMainWorld(() => isSecureContext))
+            yield* page.evaluateInMainWorld(async () => {
+              const root = await navigator.storage.getDirectory()
+              const writable = await (await root.getFileHandle("saved", { create: true })).createWritable()
+              await writable.write("kept")
+              await writable.close()
+            })
+            const state = yield* context.exportStorageState
+            assert.equal(state.origins.find((entry) => entry.origin === origin)?.opfs?.length, 1)
+            const restored = yield* Browser.newContext({ storageState: state })
+            const restoredPage = yield* restored.newPage
+            yield* restoredPage.route(`${origin}/**`, document)
+            yield* restoredPage.goto(origin, { waitUntil: "load" })
+            assert.equal(
+              yield* restoredPage.evaluateInMainWorld(async () => {
+                const root = await navigator.storage.getDirectory()
+                return (await (await root.getFileHandle("saved")).getFile()).text()
+              }),
+              "kept"
+            )
+          })),
+        60000
+      )
+      it.effect(
+        "refuses private files for an insecure origin before creating a context",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const context = yield* Browser.newContext()
+            const { runtime } = Handles.target(context).behind
+            const create = vi.spyOn(runtime.model.adapter, "createUserContext")
+            yield* Effect.addFinalizer(() => Effect.sync(() => create.mockRestore()))
+            const state = new StorageState.StorageState({
+              cookies: [],
+              origins: [{
+                origin: Url.Origin.make("http://opfs.example"),
+                partition: { _tag: "Unpartitioned" },
+                localStorage: [],
+                indexedDb: [],
+                opfs: [{ _tag: "File", path: "saved", data: Redacted.make(new Uint8Array([1])) }]
+              }]
+            })
+            const error = yield* Browser.newContext({ storageState: state }).pipe(Effect.flip)
+            assert.equal(create.mock.calls.length, 0)
+            assert(error._tag === "UserContextError" && error.reason._tag === "Unsupported")
+          })),
+        60000
+      )
+      it.effect(
+        "refuses private files for an insecure origin before clearing existing storage",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const served = yield* tlsSite
+            const context = yield* Browser.newContext({ acceptInsecureCerts: true, storageStateTracking: true })
+            const page = yield* context.newPage
+            yield* page.goto(served.origin, { waitUntil: "load" })
+            yield* page.evaluateInMainWorld(() => localStorage.setItem("kept", "before"))
+            const state = new StorageState.StorageState({
+              cookies: [],
+              origins: [{
+                origin: Url.Origin.make("http://opfs.example"),
+                partition: { _tag: "Unpartitioned" },
+                localStorage: [],
+                indexedDb: [],
+                opfs: [{ _tag: "File", path: "saved", data: Redacted.make(new Uint8Array([1])) }]
+              }]
+            })
+            const error = yield* context.setStorageState(state).pipe(Effect.flip)
+            assert.equal(yield* page.evaluateInMainWorld(() => localStorage.getItem("kept")), "before")
+            assert(error._tag === "UserContextError" && error.reason._tag === "Unsupported")
+          })),
+        60000
+      )
+      it.effect(
+        "carries origin-private files through export, a new context, and replacement",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const table = yield* (yield* Browser.Browser).capabilities
+            const capability = table.entries.find((entry) => entry.name === "storageState.opfs")
+            assert.isDefined(capability)
+            const served = yield* (name === "Chromium" ? site : tlsSite)
+            const origin = new URL(served.origin).origin
+            const options = name === "Chromium" ? {} : { acceptInsecureCerts: true }
+            if (capability.status === "unsupported") {
+              const state = new StorageState.StorageState({
+                cookies: [],
+                origins: [{
+                  origin: Url.Origin.make(origin),
+                  partition: { _tag: "Unpartitioned" },
+                  localStorage: [],
+                  indexedDb: [],
+                  opfs: [{ _tag: "File", path: "kept.txt", data: Redacted.make(new Uint8Array([1])) }]
+                }]
+              })
+              const created = yield* Browser.newContext({ ...options, storageState: state }).pipe(Effect.flip)
+              assert(created._tag === "UserContextError" && created.reason._tag === "Unsupported")
+              assert.equal(created.reason.capability, "storageState.opfs")
+              const context = yield* Browser.newContext({ ...options, storageStateTracking: true })
+              const replaced = yield* context.setStorageState(state).pipe(Effect.flip)
+              assert(replaced._tag === "UserContextError" && replaced.reason._tag === "Unsupported")
+              assert.equal(replaced.reason.capability, "storageState.opfs")
+              return
+            }
+            // A cross-site frame's files are its top-level site's partition
+            const frameOrigin = name === "Chromium" ? origin.replace("127.0.0.1", "localhost") : undefined
+            const framed = Effect.fnUntraced(function*(page: Page.Page, script: string) {
+              yield* page.route(
+                `${frameOrigin}/opfs-frame`,
+                () =>
+                  Route.fulfill(
+                    HttpServerResponse.text(`<!DOCTYPE html><script>${script}</script>`, { contentType: "text/html" })
+                  )
+              )
+              return yield* page.evaluateInMainWorld(
+                (src) =>
+                  new Promise<string>((resolve) => {
+                    addEventListener("message", (event) => resolve(String(event.data)), { once: true })
+                    const frame = document.createElement("iframe")
+                    frame.src = src
+                    document.body.append(frame)
+                  }),
+                `${frameOrigin}/opfs-frame`
+              )
+            })
+            const context = yield* Browser.newContext(options)
+            const page = yield* context.newPage
+            yield* page.goto(served.origin, { waitUntil: "load" })
+            yield* page.evaluateInMainWorld(async () => {
+              const root = await navigator.storage.getDirectory()
+              const nested = await root.getDirectoryHandle("a", { create: true })
+              await nested.getDirectoryHandle("empty", { create: true })
+              const deeper = await nested.getDirectoryHandle("b", { create: true })
+              for (
+                const [handle, data] of [
+                  [await deeper.getFileHandle("text.txt", { create: true }), "hello"],
+                  [await root.getFileHandle("bin", { create: true }), new Uint8Array([0, 1, 2, 255])]
+                ] as const
+              ) {
+                const writable = await handle.createWritable()
+                await writable.write(data)
+                await writable.close()
+              }
+            })
+            if (frameOrigin !== undefined) {
+              const written = yield* framed(
+                page,
+                `navigator.storage.getDirectory().then((root) => root.getFileHandle("framed", { create: true }))` +
+                  `.then((file) => file.createWritable()).then(async (writable) => {` +
+                  `await writable.write("partitioned"); await writable.close(); parent.postMessage("written", "*") })`
+              )
+              assert.equal(written, "written")
+            }
+            const state = yield* context.exportStorageState
+            const listed = (entries: (typeof StorageState.OriginState.Type)["opfs"]) =>
+              entries?.map((entry) =>
+                entry._tag === "File"
+                  ? [entry.path, Buffer.from(Redacted.value(entry.data)).toString("hex")]
+                  : [entry.path]
+              )
+            const own = state.origins.find((each) => each.origin === origin && each.partition._tag === "Unpartitioned")
+            assert.deepEqual(listed(own?.opfs), [
+              ["a"],
+              ["a/b"],
+              ["a/b/text.txt", Buffer.from("hello").toString("hex")],
+              ["a/empty"],
+              ["bin", "000102ff"]
+            ])
+            if (frameOrigin !== undefined) {
+              const partitioned = state.origins.find((each) => each.origin === frameOrigin)
+              assert.equal(partitioned?.partition._tag, "Partitioned")
+              assert.deepEqual(listed(partitioned?.opfs), [["framed", Buffer.from("partitioned").toString("hex")]])
+            }
+            const json = yield* Schema.encodeEffect(StorageState.Json)(state)
+            const saved = yield* Schema.decodeEffect(StorageState.Json)(json)
+            const readBack = (target: Page.Page) =>
+              target.evaluateInMainWorld(async () => {
+                const found: Array<string> = []
+                const walk = async (directory: FileSystemDirectoryHandle, prefix: string): Promise<void> => {
+                  const names: Array<string> = []
+                  for await (const key of (directory as any).keys()) names.push(key)
+                  for (const key of names.sort()) {
+                    const handle = await directory.getDirectoryHandle(key).catch(() => undefined)
+                    if (handle !== undefined) {
+                      found.push(`${prefix}${key}/`)
+                      await walk(handle, `${prefix}${key}/`)
+                    } else {
+                      const bytes = new Uint8Array(
+                        await (await (await directory.getFileHandle(key)).getFile()).arrayBuffer()
+                      )
+                      found.push(
+                        `${prefix}${key}=${Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("")}`
+                      )
+                    }
+                  }
+                }
+                await walk(await navigator.storage.getDirectory(), "")
+                return found
+              })
+            const expected = ["a/", "a/b/", "a/b/text.txt=68656c6c6f", "a/empty/", "bin=000102ff"]
+            const restored = yield* Browser.newContext({ ...options, storageState: saved })
+            const restoredPage = yield* restored.newPage
+            yield* restoredPage.goto(served.origin, { waitUntil: "load" })
+            assert.deepEqual(yield* readBack(restoredPage), expected)
+            const readFrame = `navigator.storage.getDirectory().then((root) => root.getFileHandle("framed"))` +
+              `.then((file) => file.getFile()).then((file) => file.text())` +
+              `.then((text) => parent.postMessage(text, "*"), (error) => parent.postMessage(error.name, "*"))`
+            if (frameOrigin !== undefined) assert.equal(yield* framed(restoredPage, readFrame), "partitioned")
+            const replaced = yield* Browser.newContext({ ...options, storageStateTracking: true })
+            const replacedPage = yield* replaced.newPage
+            yield* replacedPage.goto(served.origin, { waitUntil: "load" })
+            yield* replacedPage.evaluateInMainWorld(async () => {
+              await (await navigator.storage.getDirectory()).getFileHandle("stale", { create: true })
+            })
+            yield* replaced.setStorageState(saved)
+            assert.deepEqual(yield* readBack(replacedPage), expected)
+            // A file a worker holds a sync access handle to is read as it stands
+            assert.equal(
+              yield* page.evaluateInMainWorld(() =>
+                new Promise<string>((resolve) => {
+                  const source = `navigator.storage.getDirectory().then((root) => root.getFileHandle("bin"))` +
+                    `.then((file) => file.createSyncAccessHandle()).then((handle) => { self.held = handle;` +
+                    ` handle.write(new Uint8Array([9]), { at: 0 }); handle.flush(); postMessage("held") },` +
+                    ` (error) => postMessage(String(error)))`
+                  const worker = new Worker(URL.createObjectURL(new Blob([source], { type: "text/javascript" })))
+                  ;(globalThis as any).holder = worker
+                  worker.onmessage = (event) => resolve(String(event.data))
+                })
+              ),
+              "held"
+            )
+            const held = (yield* context.exportStorageState).origins.find((each) =>
+              each.origin === origin && each.partition._tag === "Unpartitioned"
+            )
+            assert.deepEqual(listed(held?.opfs)?.at(-1), ["bin", "090102ff"])
           })),
         60000
       )

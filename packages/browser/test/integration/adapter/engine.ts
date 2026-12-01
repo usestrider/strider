@@ -91,6 +91,7 @@ const role = (
   _tag: "Role",
   role: name,
   name: accessibleName,
+  description: null,
   includeHidden
 })
 const all: Engine.Checks = {

@@ -12,6 +12,7 @@ import {
   Condition,
   Deadline,
   Diagnostics,
+  Dialog,
   Expect,
   Har,
   NetworkRequest,
@@ -997,6 +998,78 @@ export const recordings = (name: string, backend: Layer.Layer<Browser.Browser, u
               line.snapshot.response.status === 200
             ))
           }),
+        timeout
+      )
+
+      it.effect(
+        "records the emulation its context was created with in a trace's header, and no secret",
+        () =>
+          Effect.gen(function*() {
+            // Stock WebKit sizes the window at a device scale of 1 and can't set the user agent
+            const deviceScaleFactor = (yield* fullySupports("emulation.viewport")) ? 2 : 1
+            const userAgent = (yield* supports("emulation.userAgent")) ? { userAgent: "custom-ua" } : {}
+            const out = path.join(directory(), "trace.zip")
+            yield* Effect.scoped(Effect.gen(function*() {
+              const context = yield* Browser.newContext({
+                emulation: {
+                  viewport: { width: 500, height: 600, deviceScaleFactor, mobile: false },
+                  ...userAgent,
+                  extraHTTPHeaders: { "x-secret": "secret-header" }
+                }
+              })
+              const page = yield* context.newPage
+              const trace = yield* Trace.record(page)
+              yield* trace.exportTrace(out)
+            }))
+            const files = yield* unzip(out)
+            assert.deepStrictEqual(lines(files.get("trace.trace"))[0].options, {
+              viewport: { width: 500, height: 600 },
+              deviceScaleFactor,
+              isMobile: false,
+              ...userAgent
+            })
+            for (const [name, content] of files) assert.notInclude(text(content), "secret-header", name)
+          }),
+        timeout
+      )
+
+      it.effect(
+        "records a dialog handler's decision as a top-level step after the action that opened the dialog",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            if (!(yield* supports("prompts"))) return
+            const kind = (yield* supports("prompts.kind")) ? "alert" : "unknown"
+            const page = yield* SharedContext.newPage
+            yield* page.goto(yield* fixture("<p>dialogs</p>"))
+            const trace = yield* Trace.record(page)
+            // Registered inside a span of the caller's, which the decision's step isn't nested in
+            yield* Dialog.handle(page, Dialog.acceptAll).pipe(Effect.withSpan("register"))
+            yield* page.evaluateInMainWorld(() => alert("accepted"))
+            yield* Effect.scoped(Effect.gen(function*() {
+              yield* Dialog.handle(page, () => Effect.fail("no answer"))
+              yield* page.evaluateInMainWorld(() => alert("left to the policy"))
+            }))
+            const out = path.join(directory(), "dialogs.zip")
+            yield* trace.exportTrace(out)
+            const events = lines((yield* unzip(out)).get("trace.trace"))
+            const steps = events.filter((event) => event.type === "before" && event.parentId === undefined)
+            assert.deepStrictEqual(steps.map((step) => step.title), [
+              "Page.evaluateInMainWorld",
+              "Dialog.handle",
+              "Page.evaluateInMainWorld",
+              "Dialog.handle"
+            ])
+            const decisions = steps.filter((step) => step.title === "Dialog.handle")
+            for (const decision of decisions) {
+              assert.strictEqual(decision.params["browser.page.id"], page.id)
+              assert.strictEqual(decision.params["browser.dialog.kind"], kind)
+            }
+            const ends = decisions.map((decision) =>
+              events.find((event) => event.type === "after" && event.callId === decision.callId)
+            )
+            assert.isUndefined(ends[0].error)
+            assert.strictEqual(ends[1].error?.message, "no answer")
+          })),
         timeout
       )
 

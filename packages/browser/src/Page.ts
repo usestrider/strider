@@ -752,6 +752,37 @@ export interface TraverseOptions {
 }
 
 /**
+ * Settings for `readHtml`.
+ *
+ * **Example** (Reading the page's HTML with its shadow roots)
+ *
+ * ```ts import.meta.vitest
+ * import { Page } from "@usestrider/browser"
+ * import { Effect } from "effect"
+ *
+ * const options: Page.ReadHtmlOptions = { includeShadow: true }
+ *
+ * const readWithShadow = Effect.fn("readWithShadow")(function*(page: Page.ReadonlyPage) {
+ *   return yield* page.readHtml(options)
+ * })
+ * ```
+ *
+ * @stability unstable
+ * @category models
+ * @since 0.1.0
+ */
+export interface ReadHtmlOptions {
+  /**
+   * Include each open shadow root, inside its host, as declarative shadow DOM: a
+   * `<template shadowrootmode="open">` before the host's children. Closed shadow roots are out of the page's
+   * scripts' reach, and stay out of the HTML.
+   *
+   * @default false
+   */
+  readonly includeShadow?: boolean | undefined
+}
+
+/**
  * A page you can observe: its state and events, but no reads of its content.
  *
  * **Details**
@@ -998,7 +1029,12 @@ export interface ReadonlyPage extends ObservedPage, Locator.Queries<Locator.Read
    */
   readonly title: Effect.Effect<string, PageError | Target.TargetGone | Deadline.Timeout>
   /**
-   * The document's serialized HTML.
+   * The document's serialized HTML, its doctype first.
+   *
+   * **Details**
+   *
+   * Shadow roots aren't part of the document's HTML. With `includeShadow`, each open shadow root is serialized
+   * inside its host as a `<template shadowrootmode="open">`, which a browser parsing the HTML attaches again.
    *
    * **Example** (Saving the page's HTML)
    *
@@ -1008,11 +1044,28 @@ export interface ReadonlyPage extends ObservedPage, Locator.Queries<Locator.Read
    *
    * const saveHtml = Effect.fn("saveHtml")(function*(page: Page.ReadonlyPage) {
    *   const fs = yield* FileSystem.FileSystem
-   *   yield* fs.writeFileString("./cart.html", yield* page.readHtml)
+   *   yield* fs.writeFileString("./cart.html", yield* page.readHtml())
+   * })
+   * ```
+   *
+   * **Example** (Saving the page's HTML with its shadow roots)
+   *
+   * ```ts import.meta.vitest
+   * import { Page } from "@usestrider/browser"
+   * import { Effect, FileSystem } from "effect"
+   *
+   * const saveHtml = Effect.fn("saveHtml")(function*(page: Page.ReadonlyPage) {
+   *   const fs = yield* FileSystem.FileSystem
+   *   yield* fs.writeFileString(
+   *     "./cart.html",
+   *     yield* page.readHtml({ includeShadow: true })
+   *   )
    * })
    * ```
    */
-  readonly readHtml: Effect.Effect<string, PageError | Target.TargetGone | Deadline.Timeout>
+  readonly readHtml: (
+    options?: ReadHtmlOptions | undefined
+  ) => Effect.Effect<string, PageError | Target.TargetGone | Deadline.Timeout>
   /**
    * A snapshot of the page: the accessibility tree, with inferred interactivity unless `sources` is `"aria"`.
    *
@@ -1887,10 +1940,14 @@ export interface Page extends ReadonlyPage {
    */
   close(): Effect.Effect<void, PageError | Target.TargetGone | Deadline.Timeout>
   /**
-   * Closes the page, running its `beforeunload` handlers first when `runBeforeUnload` is `true`.
+   * Closes the page, running its `beforeunload` handlers first when `runBeforeUnload` is `true`, and giving the
+   * close the `reason` it is made for.
    *
    * **Details**
    *
+   * - `reason` goes on the page's `PageClosed`, which `page.closed` reports and whose message quotes it. An
+   *   operation the close interrupts that fails with `TargetGone` carrying `PageClosed`, such as an expectation still
+   *   waiting, says why the page closed.
    * - The prompt is decided as any dialog is: by the page's `Dialog.handle`, or else by its context's `dialogs`
    *   policy. `"dismiss"` and `"accept"` both leave; under `"leaveOpen"` the prompt stays open and the close times
    *   out.
@@ -1913,9 +1970,37 @@ export interface Page extends ReadonlyPage {
    *   )
    * })
    * ```
+   *
+   * **Example** (Saying why a page closed)
+   *
+   * ```ts import.meta.vitest
+   * import { Expect, Page } from "@usestrider/browser"
+   * import { Effect, Fiber } from "effect"
+   *
+   * const closeWhileWaiting = Effect.fn("closeWhileWaiting")(function*(page: Page.Page) {
+   *   const waiting = yield* page.getByText("Order confirmed").pipe(
+   *     Expect.toBeVisible,
+   *     Effect.forkChild
+   *   )
+   *   yield* page.close({ reason: "The order was canceled" })
+   *   // Fails with TargetGone: Page gone: The page closed (by command: "The order was canceled"; Open a new page)
+   *   return yield* Effect.exit(Fiber.join(waiting))
+   * })
+   * ```
    */
   close(options: {
-    readonly runBeforeUnload: boolean
+    /**
+     * Run the page's `beforeunload` handlers first, which can open a prompt.
+     *
+     * @default false
+     */
+    readonly runBeforeUnload?: boolean | undefined
+    /**
+     * Why the page is closed: the text its `PageClosed` carries and its message quotes.
+     *
+     * @default undefined
+     */
+    readonly reason?: string | undefined
   }): Effect.Effect<void, PageError | Target.TargetGone | Deadline.Timeout>
 }
 

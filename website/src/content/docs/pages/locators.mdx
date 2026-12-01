@@ -173,6 +173,29 @@ with an empty scope or a missing frame: locator operations return `LocatorError`
 return `ExpectationFailed`. See
 [`RoleOptions`](/docs/api/browser/Locator#roleoptions) for the supported roles and state-reading details.
 
+## Role descriptions
+
+An element's accessible description is the extra text assistive technology reads after its name. It comes from
+the first of these that applies: the elements `aria-describedby` names; `aria-description`; a table's caption or a
+button input's `value`, when that didn't give the name; a `summary`'s content, when `aria-label` or
+`aria-labelledby` gave the name; and a `title` that isn't the name. It's the description
+[`Expect.toHaveAccessibleDescription`](/docs/api/browser/Expect#toHaveAccessibleDescription) reads. `description`
+narrows a role query by it, matching as a name does; `exact` applies to both:
+
+```ts
+import { Page } from "@usestrider/browser"
+
+declare const page: Page.Page
+
+// <button aria-describedby="hint">Delete</button><span id="hint">Removes the draft</span>
+const remove = page.getByRole("button", { name: "Delete", description: "draft" })
+const exactly = page.getByRole("button", {
+  description: "Removes the draft",
+  exact: true
+})
+const pattern = page.getByRole("button", { description: /^Removes/ })
+```
+
 ## Narrowing
 
 Narrowing searches one region, or keeps only the matches you mean, such as the header's link when the footer has

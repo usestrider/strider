@@ -178,6 +178,7 @@ const explain = (subject: InPage, id: Diagnostics.OperationId): Effect.Effect<Ex
               _tag: "Role",
               role: suggestion.role,
               name: { _tag: "String", value: suggestion.name, exact: true },
+              description: null,
               includeHidden: false
             }])
           }`

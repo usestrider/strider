@@ -16,20 +16,59 @@ import * as Emulation from "../Emulation.ts"
 import * as Reason from "../Reason.ts"
 import type * as Target from "../Target.ts"
 import type * as Adapter from "./adapter.ts"
+import type * as Model from "./model.ts"
 import * as Operation from "./operation.ts"
 import type * as Runtime from "./runtime.ts"
 import * as Spans from "./spans.ts"
 
-/** One field's override, with the capability it needs. */
+/** One field's override, with the capability it needs, and a script it installs in each document in scope. */
 interface Field {
   readonly capability: string
   readonly override: Adapter.Override
+  readonly script?: string | undefined
 }
+
+/**
+ * Makes `navigator.serviceWorker.register` reject as a browser does where service workers aren't allowed, before
+ * the document's own scripts run.
+ */
+const blockRegistration = `(() => {
+  if (typeof ServiceWorkerContainer !== "function") return;
+  Object.defineProperty(ServiceWorkerContainer.prototype, "register", {
+    configurable: true,
+    writable: true,
+    value: function register() {
+      return Promise.reject(new DOMException("Service workers are blocked in this context", "SecurityError"));
+    }
+  });
+})();`
 
 const media = (value: string) => value === "noPreference" ? "no-preference" : value
 
-/** The overrides an emulation declares, or why one of its values isn't valid. */
-export const fields = (settings: Emulation.Emulation): ReadonlyArray<Field> | Reason.InvalidInput => {
+/**
+ * What a context created with these settings keeps for a trace's header: its viewport, with the defaults `fields`
+ * applies, and its user agent; none where it declares neither. Nothing else, so no header value or credential.
+ */
+export const created = (settings: Emulation.Emulation | undefined): Model.CreatedEmulation | undefined => {
+  if (settings?.viewport === undefined && settings?.userAgent === undefined) return undefined
+  return {
+    ...(settings.viewport === undefined ? {} : {
+      viewport: {
+        width: settings.viewport.width,
+        height: settings.viewport.height,
+        deviceScaleFactor: settings.viewport.deviceScaleFactor ?? 1,
+        mobile: settings.viewport.mobile ?? false
+      }
+    }),
+    ...(settings.userAgent === undefined ? {} : { userAgent: settings.userAgent })
+  }
+}
+
+/**
+ * The overrides an emulation declares, or why one of its values isn't valid. `fresh` is whether they're a new
+ * context's, declared before it has a page, so no service worker can serve it yet.
+ */
+export const fields = (settings: Emulation.Emulation, fresh = false): ReadonlyArray<Field> | Reason.InvalidInput => {
   const list: Array<Field> = []
   const invalid = (input: string, expected: string, hint: string) => new Reason.InvalidInput({ input, expected, hint })
   if (settings.extraHTTPHeaders !== undefined) {
@@ -146,6 +185,14 @@ export const fields = (settings: Emulation.Emulation): ReadonlyArray<Field> | Re
       override: { _tag: "JavaScriptEnabled", enabled: settings.javaScript === "enabled" }
     })
   }
+  if (settings.serviceWorkers === "block") {
+    list.push({
+      // A worker already registered is reached only where the backend can send requests past it
+      capability: fresh ? "emulation.serviceWorkers" : "emulation.serviceWorkers.existing",
+      override: { _tag: "ServiceWorkersBypassed", bypassed: true },
+      script: blockRegistration
+    })
+  }
   if (settings.touch !== undefined) {
     list.push({
       capability: "emulation.touch",
@@ -195,10 +242,21 @@ export const declare = (
     const scope = yield* Scope.fork(yield* Effect.scope)
     yield* Effect.forEach(
       overrides,
-      (field) => adapter.declare(owner.scope, { _tag: "Override", override: field.override, retiring: owner.retiring }),
-      {
-        discard: true
-      }
+      (field) =>
+        adapter.declare(owner.scope, { _tag: "Override", override: field.override, retiring: owner.retiring }).pipe(
+          Effect.andThen(
+            field.script === undefined ? Effect.void : adapter.declare(owner.scope, {
+              _tag: "InitScript",
+              source: field.script,
+              world: { _tag: "Main" },
+              phase: "environment",
+              workers: false,
+              timing: "beforeAuthorScript",
+              after: []
+            })
+          )
+        ),
+      { discard: true }
     ).pipe(
       Scope.provide(scope),
       Effect.mapError((error) => {

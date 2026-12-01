@@ -11,10 +11,12 @@ import { Ledger } from "@usestrider/browser"
 import { Declaration, Reason } from "@usestrider/browser"
 import * as McpSchema from "effect/ai/McpSchema"
 import * as Tool from "effect/ai/Tool"
+import * as Command from "effect/cli/Command"
 import * as Context from "effect/Context"
 import * as Effect from "effect/Effect"
 import * as FileSystem from "effect/FileSystem"
 import * as Layer from "effect/Layer"
+import * as Option from "effect/Option"
 import * as Scope from "effect/Scope"
 import * as fs from "node:fs"
 import * as os from "node:os"
@@ -198,6 +200,37 @@ describe("strider mcp", () => {
           ]
         }
       )
+      // Each browser argument goes on joined with =, as one that starts with -- must be
+      assert.deepStrictEqual(
+        yield* parse(
+          [
+            "mcp",
+            "--start",
+            "--chromium",
+            "/bin/chromium",
+            "--browser-arg=--lang=fr",
+            "--browser-arg=--mute-audio",
+            "--headed"
+          ],
+          {}
+        ),
+        {
+          _tag: "Start",
+          session: "mcp-7",
+          start: [
+            "start",
+            "--name",
+            "mcp-7",
+            "--chromium",
+            "/bin/chromium",
+            "--browser-arg=--lang=fr",
+            "--browser-arg=--mute-audio",
+            "--headed",
+            "--owner-pid",
+            "7"
+          ]
+        }
+      )
       assert.deepStrictEqual(
         yield* parse(["mcp", "--start", "--keep", "--name", "kept", "--firefox", "/bin/firefox"], {}),
         {
@@ -245,6 +278,121 @@ describe("strider mcp", () => {
     }))
 })
 
+describe("strider start's launch flags", () => {
+  type StartFlags = Command.Command.Config.Infer<typeof Daemon.startFlags>
+  /** `start`'s flags as the daemon parses them, or the failure parsing them ended in. */
+  const startFlags = Effect.fnUntraced(function*(argv: ReadonlyArray<string>) {
+    let parsed: StartFlags | undefined
+    const start = Command.make("start", Daemon.startFlags, (flags) => Effect.sync(() => void (parsed = flags)))
+    yield* Command.runWith(Command.make("strider").pipe(Command.withSubcommands([start])), { version: "" })(
+      ["start", "--name", "shop", ...argv]
+    )
+    return parsed
+  }, Effect.provide(NodeServices.layer))
+
+  it.effect("parses each --browser-arg as one argument, in order, and --headed", () =>
+    Effect.gen(function*() {
+      const parsed = yield* startFlags([
+        "--chromium",
+        "/bin/chromium",
+        "--browser-arg=--lang=fr",
+        "--headed",
+        "--browser-arg=--window-size=800,600"
+      ])
+      assert.deepStrictEqual(parsed?.browserArgs, ["--lang=fr", "--window-size=800,600"])
+      assert.isTrue(parsed?.headed)
+      const plain = yield* startFlags(["--chromium", "/bin/chromium"])
+      assert.deepStrictEqual(plain?.browserArgs, [])
+      assert.isFalse(plain?.headed)
+    }))
+
+  it.effect("preserves literal browser arguments through MCP forwarding and test export", () =>
+    Effect.gen(function*() {
+      const args = ["--value=a=b=c", "a b", "a\"b", "", "`literal`", "${literal}", "a\\b"]
+      const plan = yield* Mcp.parse(
+        ["mcp", "--start", "--chromium", "/bin/chromium", ...args.map((arg) => `--browser-arg=${arg}`)],
+        7,
+        {}
+      ).pipe(Effect.provide(NodeServices.layer))
+      assert.strictEqual(plan?._tag, "Start")
+      if (plan?._tag !== "Start") return
+      const parsed = yield* startFlags(plan.start.slice(3))
+      assert.deepStrictEqual(parsed?.browserArgs, args)
+      if (parsed === undefined) return
+      const { browser } = yield* Daemon.browserOf(parsed)
+      assert.strictEqual(
+        Daemon.launchSpec(browser),
+        " · browser args --value=a=b=c \"a b\" \"a\\\"b\" \"\" `literal` ${literal} a\\b"
+      )
+      const { text } = ExportTest.render({ name: "shop", browser, secrets: {}, state: undefined, steps: [] })
+      const literal = text.match(/args: (\[.*\])/u)?.[1]
+      assert.isDefined(literal)
+      assert.deepStrictEqual(JSON.parse(literal!), args)
+    }))
+
+  it.effect("refuses a spaced --browser-arg whose argument starts with --, which reads as a flag of its own", () =>
+    Effect.gen(function*() {
+      const refused = yield* Effect.flip(startFlags(["--chromium", "/bin/chromium", "--browser-arg", "--lang=fr"]))
+      assert.strictEqual(refused._tag, "ShowHelp")
+      const errors = refused._tag === "ShowHelp" ? refused.errors : []
+      assert.deepStrictEqual(errors.map((error) => error._tag), ["InvalidValue", "UnrecognizedOption"])
+      assert.include(errors[0], { option: "browser-arg" })
+      assert.include(errors[1], { option: "--lang" })
+      // An argument that doesn't start with - may follow it
+      const spaced = yield* startFlags(["--chromium", "/bin/chromium", "--browser-arg", "about:blank"])
+      assert.deepStrictEqual(spaced?.browserArgs, ["about:blank"])
+    }))
+
+  it.effect("launches with the arguments and window it was given, and adds nothing when none were", () =>
+    Effect.gen(function*() {
+      const none = { chromium: Option.none(), firefox: Option.none(), webkit: Option.none(), attach: Option.none() }
+      const { browser } = yield* Daemon.browserOf({
+        ...none,
+        firefox: Option.some("/bin/firefox"),
+        browserArgs: ["--lang=fr"],
+        headed: true
+      })
+      assert.deepStrictEqual(browser, {
+        _tag: "Launch",
+        backend: "firefox",
+        executablePath: "/bin/firefox",
+        args: ["--lang=fr"],
+        headless: false
+      })
+      assert.strictEqual(Daemon.launchSpec(browser), " · headed · browser args --lang=fr")
+      const plain = yield* Daemon.browserOf({
+        ...none,
+        chromium: Option.some("/bin/chromium"),
+        browserArgs: [],
+        headed: false
+      })
+      const launched = { _tag: "Launch", backend: "chromium", executablePath: "/bin/chromium" } as const
+      assert.deepStrictEqual(plain.browser, launched)
+      assert.strictEqual(Daemon.launchSpec(plain.browser), "")
+      assert.strictEqual(
+        Daemon.launchSpec({ ...launched, args: ["--lang=fr", "--user-agent=a b", ""] }),
+        ` · browser args --lang=fr "--user-agent=a b" ""`
+      )
+    }))
+
+  it.effect("refuses --browser-arg and --headed with --attach, which launches nothing", () =>
+    Effect.gen(function*() {
+      const attach = {
+        chromium: Option.none(),
+        firefox: Option.none(),
+        webkit: Option.none(),
+        attach: Option.some("ws://127.0.0.1:9222/session")
+      }
+      for (const launch of [{ browserArgs: ["--lang=fr"], headed: false }, { browserArgs: [], headed: true }]) {
+        const refused = yield* Effect.flip(Daemon.browserOf({ ...attach, ...launch }))
+        assert.strictEqual(refused.error, "InvalidInput")
+        assert.include(refused.message, "--attach")
+      }
+      const { browser } = yield* Daemon.browserOf({ ...attach, browserArgs: [], headed: false })
+      assert.strictEqual(browser._tag, "Attach")
+    }))
+})
+
 describe("strider export test", () => {
   const launched = { _tag: "Launch", backend: "chromium", executablePath: "/usr/bin/chromium" } as const
   it("keeps startup sizing and replaces overrides across page renames", () => {
@@ -267,6 +415,19 @@ describe("strider export test", () => {
     assert.include(
       text,
       "const shopViewport = yield* shop.emulate({ viewport: { width: 640, height: 480 } })\n        yield* mainViewport.remove"
+    )
+  })
+  it("launches the exported test's browser with the session's arguments and window", () => {
+    const layerOf = (browser: ExportTest.Browser) =>
+      ExportTest.render({ name: "shop", browser, secrets: {}, state: undefined, steps: [] }).text
+    assert.include(layerOf(launched), `Chromium.layer({ executablePath: "/usr/bin/chromium" })`)
+    assert.include(
+      layerOf({ ...launched, args: ["--lang=fr", "--user-agent=\"a b\""], headless: false }),
+      `Chromium.layer({ executablePath: "/usr/bin/chromium", args: ["--lang=fr", "--user-agent=\\"a b\\""], headless: false })`
+    )
+    assert.include(
+      layerOf({ _tag: "Launch", backend: "webkit", executablePath: "/bin/MiniBrowser", headless: false }),
+      `WebKit.layer({ executablePath: "/bin/MiniBrowser", headless: false })`
     )
   })
   it("exports the detected WebKit attachment layer", () => {

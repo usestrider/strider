@@ -108,6 +108,7 @@ export const handle = <E, R>(
                 })
           )
         },
+        attributes: (chooser) => ({ "browser.file_chooser.multiple": chooser.multiple }),
         noun: () => "file chooser",
         operation: "FileChooser.handle.handled.waitFor",
         name: "FileChooser.handle",

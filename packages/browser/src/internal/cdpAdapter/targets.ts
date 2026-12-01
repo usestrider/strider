@@ -36,6 +36,7 @@ import {
   ContextEntry,
   credentialsScope,
   dispatchContext,
+  dropPending,
   type Event,
   type FrameEntry,
   type PageEntry,
@@ -121,7 +122,7 @@ const attached = (state: State, parent: TargetEntry | undefined, params: Target.
         ready: Deferred.makeUnsafe(),
         treeRead: Deferred.makeUnsafe(),
         closing: undefined,
-        closeRequested: false,
+        closeRequested: undefined,
         ended: false
       }
       const entry = { ...target, page }
@@ -204,7 +205,7 @@ export const ended = (state: State, session: ProtocolClient.Session, reason: Pro
   release(target)
   target.proxyAuth?.clear()
   for (const [key, pending] of state.pendingAttribution) {
-    if (pending.target === target) state.pendingAttribution.delete(key)
+    if (pending.target === target) dropPending(state, key, true)
   }
   if (target.page === undefined) state.credentialsAttempted.delete(credentialsScope(target))
   else {

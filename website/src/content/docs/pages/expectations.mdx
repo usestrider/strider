@@ -499,12 +499,13 @@ const paymentFrame = Effect.fn("paymentFrame")(function*(page: Page.Page) {
 | Read                                  | Gives                                                            |
 | ------------------------------------- | ---------------------------------------------------------------- |
 | `readText`                            | the element's text: the text [`getByText`](/docs/pages/locators#matching-text) matches |
+| [`readInnerText`](/docs/api/browser/Locator#ReadonlyLocator.readInnerText) | an HTML element's `innerText`, as the page lays it out; `WrongElement` on SVG or MathML |
 | `readValue`                           | a form control's value                                           |
 | `readAttribute(name)`                 | an attribute, as an `Option`                                     |
 | `readHtml`                            | the element's `outerHTML`                                        |
 | `isVisible`, `isEnabled`, `isEditable`, `isChecked` | what they say, now                                               |
 | `count`, `all`                        | how many elements match, and a locator for each                  |
-| `page.title`, `page.readHtml`         | the document's title, and its HTML                               |
+| `page.title`, `page.readHtml()`       | the document's title, and its HTML                               |
 
 `isEditable` reads the same state as `toBeEditable`: a text or settable input, textarea, or
 contenteditable element must be enabled and not read-only. Hidden or inert elements can still read true.

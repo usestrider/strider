@@ -3,6 +3,8 @@
  * ended, with the facts each change makes. Firefox creates a new document's realm before `navigationCommitted`, so
  * a replacement main realm and its sandboxes are held for the next commit, which excludes the old realms.
  */
+import * as Deferred from "effect/Deferred"
+import * as Effect from "effect/Effect"
 import * as Option from "effect/Option"
 import type * as BrowsingContext from "../../bidi-protocol/BrowsingContext.ts"
 import type * as PageNavigation from "../../PageNavigation.ts"
@@ -96,6 +98,8 @@ export const endNavigation = (
         )
       }
     }
+    const commandEnd = navigation.navigable.commandEnds.get(navigation.id)
+    if (commandEnd !== undefined) Deferred.doneUnsafe(commandEnd, Effect.void)
     navigation.starts.clear()
     navigation.staleLoad = undefined
     // Outstanding commands and their unresolved terminal correlations still need this identity.
@@ -330,7 +334,7 @@ export const addNavigable = (state: State, info: {
       return parent?.page ?? navigable
     },
     closing: undefined,
-    closeRequested: false,
+    closeRequested: undefined,
     document: undefined,
     pendingRealms: [],
     restoring: undefined,
@@ -338,6 +342,7 @@ export const addNavigable = (state: State, info: {
     traversalCommands: new Set(),
     expected: Kit.makeExpectations(),
     navigationCommands: new Set(),
+    commandEnds: new Map(),
     commandNavigations: new Map(),
     pendingTerminals: [],
     failedNavigation: undefined,

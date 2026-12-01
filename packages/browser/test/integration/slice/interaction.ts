@@ -1527,6 +1527,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
               )
               if (mode === "viewport disabled" || mode === "overlay") {
                 assert(Deadline.isTimeout(error), String(error))
+                // The overlay's target is at the top of both scrollers, where no alignment moves them
                 assert.deepStrictEqual(yield* scrolls(), before)
                 assert.strictEqual(yield* page.locator("#out").readText, "")
               } else {
@@ -1555,6 +1556,65 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             })),
           timeout
         )
+      }
+
+      // A covered target in view is scrolled with the next alignment of a cycle (end, center, start), instantly,
+      // and checked again; with the inViewport check off nothing scrolls
+      for (const mode of ["header", "strip", "everything", "viewport disabled"] as const) {
+        it.effect(`scrolls a covered target to another alignment: ${mode}`, () =>
+          Effect.scoped(Effect.gen(function*() {
+            const cover = mode === "strip"
+              ? "left:0;right:0;top:0;bottom:60px"
+              : mode === "everything"
+              ? "inset:0"
+              : "left:0;right:0;top:0;height:100px"
+            const { url } = yield* fixture(() =>
+              `<!doctype html><style>html{${
+                mode === "strip" ? "scroll-behavior:smooth" : ""
+              }}body{margin:0;height:3000px}#cover{position:fixed;z-index:1;${cover};background:#ccc}#go{position:absolute;left:20px;top:1000px;width:100px;height:40px}</style><div id="cover"></div><button id="go">Go</button><output id="out"></output><script>go.onclick=e=>out.textContent=String(e.isTrusted)</script>`
+            )
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            // The target is in view, under the cover: at 40 px, or at 300 px for the strip's
+            yield* page.evaluateInMainWorld((top: number) =>
+              new Promise<void>((resolve) => {
+                scrollTo({ top, behavior: "instant" })
+                requestAnimationFrame(() =>
+                  requestAnimationFrame(() => {
+                    const seen: Array<number> = []
+                    ;(window as unknown as { seen: Array<number> }).seen = seen
+                    addEventListener("scroll", () => seen.push(scrollY))
+                    resolve()
+                  })
+                )
+              }), mode === "strip" ? 700 : 960)
+            const seen = page.evaluateInMainWorld(() => (window as unknown as { seen: Array<number> }).seen)
+            const error = yield* page.locator("#go").click({
+              checks: { inViewport: mode !== "viewport disabled" }
+            }).pipe(
+              Deadline.within("1 second"),
+              Effect.match({ onFailure: (error) => error, onSuccess: () => undefined })
+            )
+            if (mode === "header" || mode === "strip") {
+              assert.strictEqual(error, undefined, String(error))
+              assert.strictEqual(yield* page.locator("#out").readText, "true")
+              // Instant, despite the page's smooth scrolling: one scroll, and a second at most
+              if (mode === "strip") assert.isAtMost((yield* seen).length, 2, JSON.stringify(yield* seen))
+              return
+            }
+            assert(Deadline.isTimeout(error), String(error))
+            assert(
+              error.history.some((entry) => (entry.value as { _tag: string })._tag === "Covered"),
+              JSON.stringify(error.history)
+            )
+            assert.strictEqual(yield* page.locator("#out").readText, "")
+            if (mode === "everything") {
+              assert.isAtLeast(new Set(yield* seen).size, 3, JSON.stringify(yield* seen))
+            } else {
+              assert.deepStrictEqual(yield* seen, [])
+              assert.strictEqual(yield* page.evaluateInMainWorld(() => scrollY), 960)
+            }
+          })), timeout)
       }
 
       it.effect(
@@ -1596,28 +1656,30 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
       )
 
       for (const clipping of ["overflow:clip", "contain:paint"] as const) {
-        it.effect(`does not scroll unrelated scrollers for ${clipping}`, () =>
-          Effect.scoped(Effect.gen(function*() {
-            const { url } = yield* fixture(() =>
-              `<!doctype html><style>body{margin:0}#s{position:absolute;left:20px;top:100px;width:240px;height:150px;overflow:auto}#clip{display:flow-root;margin-top:80px;width:200px;height:40px;${clipping}}#go{display:block;margin-top:120px;width:100px;height:24px}#tail{height:600px}</style><div id="s"><div id="clip"><a id="go" href="#">Go</a></div><div id="tail"></div></div><output id="out"></output><script>go.onclick=e=>{e.preventDefault();out.textContent=String(e.isTrusted)}</script>`
-            )
-            const page = yield* SharedContext.newPage
-            yield* page.goto(url, { waitUntil: "load" })
-            const before = yield* page.evaluateInMainWorld(() => document.getElementById("s")!.scrollTop)
-            const clipped = yield* page.evaluateInMainWorld(() => {
-              const target = document.getElementById("go")!.getBoundingClientRect()
-              const clip = document.getElementById("clip")!.getBoundingClientRect()
-              return target.top >= clip.bottom
-            })
-            assert.strictEqual(clipped, true)
-            const error = yield* page.locator("#go").click().pipe(
-              Deadline.within("1 second"),
-              Effect.match({ onFailure: (error) => error, onSuccess: () => undefined })
-            )
-            assert(Deadline.isTimeout(error), String(error))
-            assert.strictEqual(yield* page.evaluateInMainWorld(() => document.getElementById("s")!.scrollTop), before)
-            assert.strictEqual(yield* page.locator("#out").readText, "")
-          })), timeout)
+        it.effect(
+          `viewport check alone does not scroll unrelated scrollers for ${clipping}`,
+          () =>
+            Effect.scoped(Effect.gen(function*() {
+              const { url } = yield* fixture(() =>
+                `<!doctype html><style>body{margin:0}#s{position:absolute;left:20px;top:100px;width:240px;height:150px;overflow:auto}#clip{display:flow-root;margin-top:80px;width:200px;height:40px;${clipping}}#go{display:block;margin-top:120px;width:100px;height:24px}#tail{height:600px}</style><div id="s"><div id="clip"><a id="go" href="#">Go</a></div><div id="tail"></div></div><output id="out"></output><script>go.onclick=e=>{e.preventDefault();out.textContent=String(e.isTrusted)}</script>`
+              )
+              const page = yield* SharedContext.newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              const before = yield* page.evaluateInMainWorld(() => document.getElementById("s")!.scrollTop)
+              const clipped = yield* page.evaluateInMainWorld(() => {
+                const target = document.getElementById("go")!.getBoundingClientRect()
+                const clip = document.getElementById("clip")!.getBoundingClientRect()
+                return target.top >= clip.bottom
+              })
+              assert.strictEqual(clipped, true)
+              // The viewport check alone: the pointer check would find the clipped target covered and scroll it to
+              // other alignments. Without it, the click lands on what is at the point, and nothing scrolls
+              yield* page.locator("#go").click({ checks: { receivesPointer: false } }).pipe(Deadline.within("1 second"))
+              assert.strictEqual(yield* page.evaluateInMainWorld(() => document.getElementById("s")!.scrollTop), before)
+              assert.strictEqual(yield* page.locator("#out").readText, "")
+            })),
+          timeout
+        )
       }
 
       for (const viewport of [true, false]) {
@@ -6881,6 +6943,86 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                   error.history.length === 0 ? [] : [observed]
                 )
               }
+            }))
+          }),
+        timeout
+      )
+
+      it.effect(
+        "matches roles by accessible description, with exact covering name and description",
+        () =>
+          Effect.gen(function*() {
+            // aria-describedby (whitespace collapsed), aria-description, the title fallback, and a hidden element.
+            const { url } = yield* fixture(() =>
+              `<span id="hint">Removes   the\n draft</span><button aria-describedby="hint">Delete</button><button aria-description="Removes the file">Delete file</button><button title="Archives the draft">Archive</button><button hidden aria-description="Secret">Hidden</button><button>Plain</button>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url)
+              const button = (options: Locator.RoleOptions) => page.getByRole("button", options)
+              yield* button({ description: "the DRAFT" }).pipe(Expect.toHaveText(["Delete", "Archive"]))
+              yield* button({ description: "removes  the draft" }).pipe(Expect.toHaveText(["Delete"]))
+              yield* button({ description: "Removes the draft", exact: true }).pipe(Expect.toHaveText(["Delete"]))
+              yield* button({ description: "removes the draft", exact: true }).pipe(Expect.toHaveCount(0))
+              // exact covers the description even when the name is a RegExp, and the name when both are strings.
+              yield* button({ name: /Delete/, description: "Removes", exact: true }).pipe(Expect.toHaveCount(0))
+              yield* button({ name: "delete", description: "Removes the file", exact: true }).pipe(
+                Expect.toHaveCount(0)
+              )
+              yield* button({ description: /^Removes the (draft|file)$/ }).pipe(
+                Expect.toHaveText(["Delete", "Delete file"])
+              )
+              yield* button({ description: /removes/ }).pipe(Expect.toHaveCount(0))
+              yield* button({ name: "Delete", description: "file" }).pipe(Expect.toHaveText(["Delete file"]))
+              yield* button({ name: "Archive", description: "file" }).pipe(Expect.toHaveCount(0))
+              yield* button({ description: "Secret" }).pipe(Expect.toHaveCount(0))
+              yield* button({ description: "Secret", includeHidden: true }).pipe(Expect.toHaveText(["Hidden"]))
+            }))
+          }),
+        timeout
+      )
+
+      it.effect(
+        "keeps hidden accessible description fallbacks separate from the name",
+        () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<button hidden title="Tooltip"></button><table hidden><caption>Caption</caption></table>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              const counts = yield* Effect.all([
+                page.getByRole("button", { name: "Tooltip", description: "Tooltip", includeHidden: true }).count,
+                page.getByRole("table", { name: "Caption", description: "Caption", includeHidden: true }).count
+              ], { concurrency: 1 })
+              assert.deepStrictEqual(counts, [0, 0])
+            }))
+          }),
+        timeout
+      )
+
+      it.effect(
+        "keeps accessible description name sources separate across includeHidden modes",
+        () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture(() => `<button title="Tooltip"><span hidden>Hidden name</span></button>`)
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              const visibleName = page.getByRole("button", { name: "Tooltip", exact: true })
+              const hiddenDescription = page.getByRole("button", {
+                name: "Hidden name",
+                description: "Tooltip",
+                exact: true,
+                includeHidden: true
+              })
+              const counts = yield* Effect.all([
+                hiddenDescription.count,
+                visibleName.and(hiddenDescription).count,
+                hiddenDescription.and(visibleName).count
+              ], { concurrency: 1 })
+              assert.deepStrictEqual(counts, [1, 1, 1])
             }))
           }),
         timeout

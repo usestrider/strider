@@ -28,6 +28,7 @@ import { requestTiming } from "./requestTiming.ts"
 import { responseSecurityCases } from "./responseSecurity.ts"
 import { responseStreams } from "./responseStreams.ts"
 import { screenshotBaselines } from "./screenshotBaselines.ts"
+import { serviceWorkerBlocking } from "./serviceWorkerBlocking.ts"
 import { serviceWorkers } from "./serviceWorkers.ts"
 import { sharedContextChecks } from "./sharedContextChecks.ts"
 import { slice } from "./slice.ts"
@@ -89,4 +90,5 @@ clientCertificates("Firefox", backend)
 screenshotBaselines("Firefox", backend)
 responseSecurityCases("Firefox", backend)
 serviceWorkers("Firefox", backend)
+serviceWorkerBlocking("Firefox", backend)
 baseUrl("Firefox", backend)

@@ -80,7 +80,9 @@ and stock WebKit, and every member the API declares is built. One declared befor
   absorbed. `keyboards/source/` holds Unicode CLDR's keyboard layouts, which `pnpm codegen:keyboards` turns into
   `packages/browser/src/internal/keyboardLayouts.ts`. `timezones/source/` holds the IANA time zone database's
   names, which `pnpm codegen:timezones` turns into `packages/browser/src/internal/timeZones.ts`; a roll checks them
-  against the pinned Firefox's list (`packages/browser/test/TimeZone.test.ts`). Each `source/` keeps its license beside it; a new source
+  against the pinned Firefox's list (`packages/browser/test/TimeZone.test.ts`). `devices/source/` holds Chrome DevTools' device list
+  (`EmulatedDevices.ts`), which `pnpm codegen:devices` turns into `packages/browser/src/internal/deviceDescriptors.ts`,
+  with the pinned Chromium's version in its user agents, so a Chromium roll reruns it. Each `source/` keeps its license beside it; a new source
   whose output is published adds its notice to `packages/browser/THIRD_PARTY_NOTICES.md`, and a roll updates it.
 - `.github/workflows/`: CI. `checks.yml` runs `pnpm all`, `pnpm build` and `pnpm pack-check` on every pull
   request and every push to `main`, in the Nix environment's default shell; `integration.yml` runs the integration tests every night, and on demand for any branch, one run per branch at a time: a Linux job per browser and one for the other files, and one on macOS (optional on demand), keeping the log of a failed run; `docs.yml` deploys the site once a release publishes, from the commit it released, and on demand the latest release, a release tag or a `docs/*` branch (a docs hotfix: branch from the release tag, fix the guide there and on `main`, and the maintainer dispatches `docs.yml` with that branch as `ref`); `release.yml`, run by hand, publishes to npm

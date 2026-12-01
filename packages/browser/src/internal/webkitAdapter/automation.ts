@@ -412,7 +412,7 @@ export const createPageLaunched = Effect.fnUntraced(function*(state: State, id: 
 })
 
 export const closePageLaunched = Effect.fnUntraced(
-  function*(state: State, id: L1Target.NavigableId, options: { readonly runBeforeUnload: boolean }) {
+  function*(state: State, id: L1Target.NavigableId, options: Adapter.ClosePage) {
     const page = yield* pageOf(state, id)
     if (options.runBeforeUnload) {
       return yield* Effect.fail(
@@ -421,7 +421,7 @@ export const closePageLaunched = Effect.fnUntraced(
     }
     const handle = yield* pageHandleOf(state, page)
     const process = yield* processOfContext(state, page.context)
-    page.closing = new L1Target.PageClosed({ by: "command" })
+    page.closing = new L1Target.PageClosed({ by: "command", reason: options.reason })
     yield* automationOf(process, Automation.closeBrowsingContext({ handle }))
   }
 )
