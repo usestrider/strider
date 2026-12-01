@@ -30,7 +30,7 @@ export const launchedDefaultContext = (options: Browser.LaunchOptions) =>
     : { ...options.defaultContext, acceptInsecureCerts: undefined }
 
 /** A backend's `layerConfig`: its `layer`, with the options read from configuration. */
-export const fromConfig = <E, R>(
-  options: Config.Wrap<Browser.LaunchOptions>,
-  layer: (options: Browser.LaunchOptions) => Layer.Layer<Browser.Browser, E, R>
+export const fromConfig = <Options extends Browser.LaunchOptions, E, R>(
+  options: Config.Wrap<Options>,
+  layer: (options: Options) => Layer.Layer<Browser.Browser, E, R>
 ): Layer.Layer<Browser.Browser, E | Config.ConfigError, R> => Layer.unwrap(Effect.map(Config.unwrap(options), layer))

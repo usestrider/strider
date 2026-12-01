@@ -179,8 +179,12 @@ export interface Input {
  *
  * **Gotchas**
  *
- * Firefox and WebKit don't say which partition a cookie is in, so there `partitionKey` fails as `Unsupported`, even
- * `Unpartitioned`.
+ * WebKit can't remove by partition, so there `partitionKey` fails as `Unsupported` (`cookies.partitioned`), even
+ * `Unpartitioned`. Firefox's cookie list doesn't say which partition a cookie is in, and its list of one partition
+ * holds the top-level site's own unpartitioned cookies too. There `Unpartitioned` fails as `Unsupported`
+ * (`cookies.partitioned.reported`), and so does a `Partitioned` key when a cookie that matches may be the site's own:
+ * one whose domain shares its last two labels with the site's. A `crossSiteAncestor` of `true` fails there as
+ * `Unsupported` (`cookies.partitioned.crossSiteAncestor`).
  *
  * **Example** (Removing an embedded widget's cookies on one site)
  *
@@ -243,6 +247,10 @@ export interface Match {
  * On WebKit, `list` and `listFor` give only the cookies the context's open pages were sent, and `remove` and
  * `clear` remove only those (`cookies` is partial there).
  *
+ * Only Chromium says which partition a listed cookie is in (`cookies.partitioned.reported`); Firefox and WebKit list
+ * every cookie as `Unpartitioned`. Firefox lists every partition's cookies, so a partitioned cookie set there is
+ * listed, and a `remove` without a partition removes it.
+ *
  * @stability unstable
  * @category models
  * @since 0.1.0
@@ -297,6 +305,10 @@ export interface CookieJar {
    * A cookie with an empty name is set, and sent as its value alone, on Chromium and WebKit; Firefox refuses it as
    * `Unsupported` (`cookies.nameless`). A cookie whose name and value are both empty is `InvalidInput`, since a
    * browser ignores one.
+   *
+   * A partitioned cookie is `Unsupported` on WebKit (`cookies.partitioned`). Firefox sets one in its top-level site's
+   * partition, but lists it as `Unpartitioned`, and refuses a `crossSiteAncestor` of `true`
+   * (`cookies.partitioned.crossSiteAncestor`), since its partitions are named by the top-level site alone.
    *
    * **Example** (Turning on a beta flag)
    *
