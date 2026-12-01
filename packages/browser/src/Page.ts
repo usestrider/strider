@@ -55,6 +55,8 @@ import * as Target from "./Target.ts"
 import * as Url from "./Url.ts"
 import type * as UserContext from "./UserContext.ts"
 import type * as Watchable from "./Watchable.ts"
+import type * as WebSocketObservation from "./WebSocketObservation.ts"
+import type * as WebSocketRoute from "./WebSocketRoute.ts"
 
 const TypeId = "~@usestrider/browser/Page"
 
@@ -1643,6 +1645,97 @@ export interface Page extends ReadonlyPage {
     options?: Route.Options<P> | undefined
   ): Effect.Effect<Route.Registration, Route.RouteError | Target.TargetGone | Deadline.Timeout, Scope.Scope | R>
   /**
+   * Mocks or proxies future WebSocket constructions in this page and its frames for the caller's scope.
+   *
+   * **When to use**
+   *
+   * Use to give one page a socket of its own while the rest of its context keeps the context's routes.
+   *
+   * **Details**
+   *
+   * Takes the same pattern, handler and options as `UserContext.routeWebSocket`, and needs the same explicit script
+   * consent. It covers the page's open documents and its later ones, not its popups or the context's other pages.
+   * A page's routes come before its context's: a socket goes to the newest matching page route, and to the newest
+   * matching context route only when no page route matches, whichever was registered first. Removing a page route
+   * hands its sockets back to the context's routes. Since it reaches no popup, every backend arms the page's later
+   * documents before their own scripts, so the default timing works on WebKit and attached Chromium too.
+   *
+   * **Gotchas**
+   *
+   * Sockets already open, and constructors a script saved before the route was registered, stay native.
+   *
+   * **Example** (Mocking one page's socket)
+   *
+   * ```ts import.meta.vitest
+   * import { Page } from "@usestrider/browser"
+   * import { Effect } from "effect"
+   *
+   * const mockSocket = Effect.fn("mockSocket")(function*(page: Page.Page) {
+   *   yield* page.routeWebSocket(
+   *     "ws://example.invalid/socket",
+   *     (connection) =>
+   *       connection.open({ fromPage: (message, reply) => reply.send(message) }),
+   *     { implementation: "script" }
+   *   )
+   *   yield* page.goto("https://example.com")
+   * })
+   * ```
+   */
+  routeWebSocket<E, R>(
+    pattern: Url.Pattern | string,
+    handler: (connection: WebSocketRoute.Connection) => Effect.Effect<void, E, R>,
+    options: WebSocketRoute.Options
+  ): Effect.Effect<
+    WebSocketRoute.Registration,
+    WebSocketRoute.WebSocketRouteError | Target.TargetGone | Deadline.Timeout,
+    Scope.Scope | R
+  >
+  /**
+   * Watches this page's WebSockets through a page script for the caller's scope, so their messages and closes are
+   * reported as `NetworkConnection`s, on Firefox too.
+   *
+   * **Details**
+   *
+   * Takes the same options as `UserContext.observeWebSockets`, and needs the same explicit script consent. It covers
+   * the page's open documents, from now on, and its later ones, not its popups or the context's other pages. While
+   * it is in place, a `NetworkConnection` subscription on this page is accepted on Firefox. Since it reaches no
+   * popup, the default timing works on every backend.
+   *
+   * **Gotchas**
+   *
+   * The same as `UserContext.observeWebSockets`: sockets already open, saved constructors, `WebSocketStream`,
+   * shared and service workers, EventSource, and mocked sockets aren't reported, and frames are messages, not wire
+   * frames. Each socket's messages are held to 256, or 4 MiB, not yet taken, past which its `frames` fail with
+   * `EventOverflow`. In each document, socket creations, opens, errors and closes are held to 1024 not yet taken;
+   * past that, nothing more of the document is reported until it ends, and the `NetworkConnection` subscriptions on
+   * this page or its context whose `kind` and `observedBy` allow a script's WebSocket, whatever their `url`, fail
+   * with `EventOverflow`, as do those subscribed later, until the document ends. The registration's reports are held
+   * to 4096 waiting; past that, the document of a report refused is treated the same way, until it ends or the
+   * registration is removed.
+   * Removing it ends the connections it reported that are still open: their `frames` end, and `closed` gives
+   * `NetworkConnectionUnobserved`.
+   *
+   * **Example** (Counting the messages a page receives)
+   *
+   * ```ts import.meta.vitest
+   * import { NetworkConnection, Page } from "@usestrider/browser"
+   * import { Effect } from "effect"
+   *
+   * const watch = Effect.fn("watch")(function*(page: Page.Page) {
+   *   yield* page.observeWebSockets({ implementation: "script" })
+   *   yield* page.goto("https://example.com/chat")
+   *   return yield* NetworkConnection.history(page, { kind: "webSocket" })
+   * })
+   * ```
+   */
+  observeWebSockets(
+    options: WebSocketObservation.Options
+  ): Effect.Effect<
+    WebSocketObservation.Registration,
+    WebSocketObservation.WebSocketObservationError | Target.TargetGone | Deadline.Timeout,
+    Scope.Scope
+  >
+  /**
    * Dismisses an overlay before actionability checks and waiting assertion checks while this scope lives.
    *
    * **Details**
@@ -1760,8 +1853,9 @@ export interface Page extends ReadonlyPage {
    * **Details**
    *
    * The element is added from the page's main world, so the page's Content Security Policy applies: a script it
-   * refuses fails with `RefusedByPolicy`, and a URL that doesn't load with `ResourceFailed`. See `ScriptTag` for
-   * what the call waits for. The handle is the element, released with the scope.
+   * refuses fails with `RefusedByPolicy`, and a URL that doesn't load with `ResourceFailed`. Called right after
+   * `goto`, before the page's HTML has given the document a root element, it waits for the parser to add one. See
+   * `ScriptTag` for what the call waits for. The handle is the element, released with the scope.
    *
    * **Example** (Loading a library from a URL)
    *
@@ -1790,9 +1884,10 @@ export interface Page extends ReadonlyPage {
    * **Details**
    *
    * The element is added from the page's main world, so the page's Content Security Policy applies: a stylesheet
-   * it refuses fails with `RefusedByPolicy`, and a URL that doesn't load with `ResourceFailed`. See `StyleTag` for
-   * the forms and what the call waits for. The handle is the element, released with the scope; the element stays in
-   * the document.
+   * it refuses fails with `RefusedByPolicy`, and a URL that doesn't load with `ResourceFailed`. Called right after
+   * `goto`, before the page's HTML has given the document a root element, it waits for the parser to add one. See
+   * `StyleTag` for the forms and what the call waits for. The handle is the element, released with the scope; the
+   * element stays in the document.
    *
    * **Example** (Hiding a cookie banner before a screenshot)
    *

@@ -303,6 +303,43 @@ export class NetworkConnectionClosed
 }
 
 /**
+ * Reason for a WebSocket whose page-script observation was removed while the socket was still open.
+ *
+ * **Details**
+ *
+ * The socket itself may still be open: nothing more of it is reported, its `frames` end, and `closed` gives this
+ * reason rather than waiting for a close that the script no longer reports.
+ *
+ * **Example** (Telling a removed observation from a closed socket)
+ *
+ * ```ts import.meta.vitest
+ * import type { NetworkConnection } from "@usestrider/browser"
+ * import { Effect } from "effect"
+ *
+ * const stillOpen = Effect.fn("stillOpen")(
+ *   function*(socket: NetworkConnection.NetworkConnection) {
+ *     const reason = yield* socket.closed
+ *     return reason._tag === "NetworkConnectionUnobserved"
+ *   }
+ * )
+ * ```
+ *
+ * @stability unstable
+ * @category reasons
+ * @since 0.1.0
+ */
+export class NetworkConnectionUnobserved
+  extends Schema.Error<NetworkConnectionUnobserved>("@usestrider/browser/Target/NetworkConnectionUnobserved")({
+    _tag: Schema.tag("NetworkConnectionUnobserved"),
+    hint: hinted("Observe the page's WebSockets again before it opens the connection")
+  })
+{
+  override get message(): string {
+    return `The observation reporting the network connection was removed while it was open (${this.hint})`
+  }
+}
+
+/**
  * Reason for a WebSocket that ended on an error, such as a handshake the server refused, with the browser's message.
  *
  * **Details**
@@ -464,8 +501,9 @@ export class Vanished extends Schema.Error<Vanished>("@usestrider/browser/Target
  * - Documents and realms: `DocumentReplaced`, `DocumentEvicted`, `DocumentDestroyed`, `DocumentUnloaded`,
  *   `RealmDestroyed`. A realm that ends with its page carries the page's reason instead, such as `PageClosed`.
  * - Connections: `NetworkConnectionClosed`, for a WebSocket or EventSource the page or the server closed, and
- *   `NetworkConnectionFailed`, for a WebSocket that ended on an error, with the browser's message. A connection
- *   whose page, context or browser ends first takes that reason instead.
+ *   `NetworkConnectionFailed`, for a WebSocket that ended on an error, with the browser's message, and
+ *   `NetworkConnectionUnobserved`, for a WebSocket whose page-script observation was removed while it was open. A
+ *   connection whose page, context or browser ends first takes that reason instead.
  *   (`ConnectionLost` is the browser's connection.)
  *
  * **Example** (Telling why a target ended)
@@ -513,6 +551,7 @@ export const CloseReason = Schema.Union([
   RealmDestroyed,
   NetworkConnectionClosed,
   NetworkConnectionFailed,
+  NetworkConnectionUnobserved,
   Vanished
 ])
 

@@ -26,6 +26,7 @@ import * as Version from "../src/internal/version.ts"
 import * as NetworkConnection from "../src/NetworkConnection.ts"
 import * as NetworkRequest from "../src/NetworkRequest.ts"
 import * as NetworkResponse from "../src/NetworkResponse.ts"
+import type * as Target from "../src/Target.ts"
 
 describe("A URLPattern route's intercept", () => {
   it("covers the pattern's fixed prefix, written as a URL has it", () => {
@@ -66,11 +67,37 @@ const request = (method: NetworkRequest.NetworkRequest["method"], url: string, h
     url: url as NetworkRequest.NetworkRequest["url"],
     headers: Headers.fromInput(headers),
     resourceType: "fetch",
+    cause: Option.none(),
     initiator: { _tag: "Unattributed" },
     at: 0 as NetworkRequest.NetworkRequest["at"]
   })
 
 describe("A request in a log", () => {
+  for (const kind of ["Parser", "Script"] as const) {
+    it.effect(`redacts the ${kind} cause's URL under the strict preset`, () =>
+      Effect.gen(function*() {
+        const url =
+          request("GET", "https://user:secret-password@shop.example.com/source?token=secret-token#secret-fragment").url
+        const cause: NetworkRequest.Cause = kind === "Parser"
+          ? { _tag: "Parser", url: Option.some(url), line: Option.some(1), column: Option.some(1) }
+          : {
+            _tag: "Script",
+            stackTrace: [{ functionName: "fetch", url: Option.some(url), line: 1, column: 1, scriptId: Option.none() }]
+          }
+        const sent = new NetworkRequest.NetworkRequest({
+          ...request("GET", "https://shop.example.com/data"),
+          cause: Option.some(cause)
+        })
+        const strict = JSON.stringify(Inspectable.toJson(sent))
+        for (const secret of ["secret-password", "secret-token", "secret-fragment"]) assert.notInclude(strict, secret)
+        const local = yield* Effect.sync(() => JSON.stringify(Inspectable.toJson(sent))).pipe(
+          Diagnostics.withPreset("local")
+        )
+        assert.include(local, "secret-token")
+        assert.include(JSON.stringify(sent), "secret-token", "serialized data preserves the original URL")
+      }))
+  }
+
   it.effect("shows its URL as the preset in context does, and keeps it whole as data", () =>
     Effect.gen(function*() {
       const sent = request("GET", "https://user:pw@shop.example.com/search?q=shoes#top")
@@ -129,6 +156,7 @@ const recorded = (sent: NetworkRequest.NetworkRequest, body: Uint8Array | undefi
   body: Option.none(),
   requestBody: Option.some(Option.fromUndefinedOr(body)),
   frames: [],
+  observedBy: Option.none(),
   done: Deferred.makeUnsafe<void>()
 })
 
@@ -534,6 +562,7 @@ describe("A HAR an export writes", () => {
       body: Option.some(bodies.response),
       requestBody: Option.some(Option.some(bodies.request)),
       frames: [],
+      observedBy: Option.none(),
       done: Deferred.makeUnsafe<void>()
     }
   }
@@ -625,6 +654,25 @@ describe("A HAR an export writes", () => {
     assert.strictEqual(Version.version, version, "src/internal/version.ts is stale; run pnpm codegen")
     const { log } = Har.logOf([], clock, full([]), { name: "Chromium", version: "155" })
     assert.deepStrictEqual(log.log.creator, { name: "Strider", version })
+  })
+
+  it("names a dedicated worker's request's frame as its page and frame, where the browser says", () => {
+    const frame = "N3" as Target.NavigableId
+    const realm = "R9" as Target.RealmId
+    const worker = (navigable: Option.Option<Target.NavigableId>) =>
+      answered(
+        new NetworkRequest.NetworkRequest({
+          ...sent("GET", "https://shop.example.com/api", "text/plain", "Q1.0"),
+          initiator: { _tag: "Worker", realm, navigable }
+        }),
+        { status: 200, headers: {} },
+        { request: bytes(""), response: bytes("") }
+      )
+    const { log } = Har.logOf([worker(Option.some(frame))], clock, full([]), { name: "Chromium", version: "155" })
+    assert.deepInclude(log.log.entries[0], { pageref: frame, _frameref: frame })
+    assert.deepStrictEqual(log.log.pages?.map((page) => page.id), [frame])
+    const unnamed = entryOf(worker(Option.none()))
+    assert.isFalse("pageref" in unnamed || "_frameref" in unnamed, "no frame the browser didn't name")
   })
 
   it("writes 0 as the size of a request that sent no body, and -1 where its body wasn't read", () => {

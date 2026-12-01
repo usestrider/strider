@@ -36,6 +36,7 @@ const setup = Effect.fnUntraced(function*() {
       url: "https://example.com/repeated" as Url.Url,
       headers: Headers.empty,
       resourceType: "document",
+      cause: Option.none(),
       initiator: { _tag: "Document", navigable: id, navigation },
       at: 0 as NetworkRequest.NetworkRequest["at"]
     })

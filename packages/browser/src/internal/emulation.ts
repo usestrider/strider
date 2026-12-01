@@ -16,6 +16,7 @@ import * as Emulation from "../Emulation.ts"
 import * as Reason from "../Reason.ts"
 import type * as Target from "../Target.ts"
 import type * as Adapter from "./adapter.ts"
+import type * as Model from "./model.ts"
 import * as Operation from "./operation.ts"
 import type * as Runtime from "./runtime.ts"
 import * as Spans from "./spans.ts"
@@ -45,6 +46,25 @@ const blockRegistration = `(() => {
 const media = (value: string) => value === "noPreference" ? "no-preference" : value
 
 /**
+ * What a context created with these settings keeps for a trace's header: its viewport, with the defaults `fields`
+ * applies, and its user agent; none where it declares neither. Nothing else, so no header value or credential.
+ */
+export const created = (settings: Emulation.Emulation | undefined): Model.CreatedEmulation | undefined => {
+  if (settings?.viewport === undefined && settings?.userAgent === undefined) return undefined
+  return {
+    ...(settings.viewport === undefined ? {} : {
+      viewport: {
+        width: settings.viewport.width,
+        height: settings.viewport.height,
+        deviceScaleFactor: settings.viewport.deviceScaleFactor ?? 1,
+        mobile: settings.viewport.mobile ?? false
+      }
+    }),
+    ...(settings.userAgent === undefined ? {} : { userAgent: settings.userAgent })
+  }
+}
+
+/**
  * The overrides an emulation declares, or why one of its values isn't valid. `fresh` is whether they're a new
  * context's, declared before it has a page, so no service worker can serve it yet.
  */
@@ -70,9 +90,14 @@ export const fields = (settings: Emulation.Emulation, fresh = false): ReadonlyAr
       return invalid("viewport", "a width and height in whole CSS pixels", `${width}×${height} isn't one`)
     }
     const mobile = settings.viewport.mobile ?? false
+    const deviceScaleFactor = settings.viewport.deviceScaleFactor ?? 1
     list.push({
-      capability: mobile ? "emulation.viewport.mobile" : "emulation.viewport",
-      override: { _tag: "Viewport", width, height, deviceScaleFactor: settings.viewport.deviceScaleFactor ?? 1, mobile }
+      capability: mobile
+        ? "emulation.viewport.mobile"
+        : deviceScaleFactor !== 1
+        ? "emulation.viewport.deviceScaleFactor"
+        : "emulation.viewport",
+      override: { _tag: "Viewport", width, height, deviceScaleFactor, mobile }
     })
   }
   if (settings.userAgent !== undefined) {
@@ -91,7 +116,11 @@ export const fields = (settings: Emulation.Emulation, fresh = false): ReadonlyAr
   if (settings.timezone !== undefined) {
     const timeZone = Schema.decodeUnknownOption(Emulation.TimeZoneId)(settings.timezone)
     if (Option.isNone(timeZone)) {
-      return invalid("timezone", "an IANA time zone, such as Asia/Tokyo", `${settings.timezone} isn't one`)
+      return invalid(
+        "timezone",
+        "an IANA time zone, such as Asia/Tokyo, or a UTC offset, such as +10:00",
+        `${settings.timezone} isn't one`
+      )
     }
     list.push({ capability: "emulation.timezone", override: { _tag: "TimeZone", timeZone: timeZone.value } })
   }

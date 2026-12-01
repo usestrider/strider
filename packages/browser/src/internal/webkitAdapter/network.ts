@@ -209,6 +209,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           finished: Deferred.makeUnsafe(),
           fulfilled: false,
           resourceType: resourceTypes[params.type ?? "Other"] ?? "other",
+          cause: Kit.requestCause(params.initiator, params.initiator.stackTrace?.callFrames, 1),
           postData: [params.request.postData],
           requestHeaders: params.request.headers,
           kept: undefined
@@ -248,8 +249,10 @@ export const register = (handlers: Kit.Handlers<Event>) =>
               navigation: Option.fromUndefinedOr(request.navigation?.id)
             }
             : request.worker?.realm !== undefined
-            ? { _tag: "Worker", realm: request.worker.realm.id }
+            // `Worker.workerCreated` names no frame, and the request named none
+            ? { _tag: "Worker", realm: request.worker.realm.id, navigable: Option.none() }
             : { _tag: "Unattributed" },
+          cause: request.cause,
           at: Adapter.now()
         })
       })
@@ -322,6 +325,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         finished: Deferred.makeUnsafe(),
         fulfilled: false,
         resourceType: resourceTypes[resource.type] ?? "other",
+        cause: Kit.requestCause(params.initiator, params.initiator.stackTrace?.callFrames, 1),
         postData: [],
         requestHeaders: resource.response?.requestHeaders ?? ({} as Network.Headers),
         kept: undefined
@@ -339,6 +343,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           initiator: frame !== undefined
             ? { _tag: "Document", navigable: frame.id, navigation: Option.none() }
             : { _tag: "Unattributed" },
+          cause: request.cause,
           at: Adapter.now()
         })
       })

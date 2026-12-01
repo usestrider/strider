@@ -38,6 +38,11 @@ export interface Site {
   /** Completes once the site has been asked for `path`, its query included, now or earlier. */
   readonly requested: (path: string) => Effect.Effect<void>
   /**
+   * Sends the HTML of `/held-page?key=…` that has been held back since its headers were sent, and ends the
+   * response. The page must have been requested.
+   */
+  readonly release: (key: string) => Effect.Effect<void>
+  /**
    * Holds the site's answers to `path`, its query included, until the effect it returns releases them, or the
    * scope closes.
    */
@@ -161,6 +166,11 @@ const routes: Record<string, Route> = {
     response.writeHead(200, { "content-type": "text/javascript" })
     response.end(`console.log("from the worker"); postMessage("ready")`)
   },
+  // A dedicated worker that fetches `/json?from=worker` as it starts
+  "/fetching-worker.js": (_request, response) => {
+    response.writeHead(200, { "content-type": "text/javascript" })
+    response.end(`fetch("/json?from=worker").then(() => postMessage("fetched"))`)
+  },
   // A dedicated worker's script whose body the server holds back for a second after its headers. Chromium
   // attaches the worker, and reports its context, once the headers arrive, so the worker is handed out before
   // its script has loaded.
@@ -214,6 +224,15 @@ const routes: Record<string, Route> = {
         headers: request.headers,
         body: Buffer.concat(chunks).toString("utf8")
       }))
+    })
+  },
+  // The request as the site saw it, as a page: `#echo` holds its method, path, host and `body=` its body
+  "/echo-page": (request, response) => {
+    const chunks: Array<Buffer> = []
+    request.on("data", (chunk: Buffer) => chunks.push(chunk))
+    request.on("end", () => {
+      const seen = [request.method, request.url, request.headers.host, `body=${Buffer.concat(chunks).toString("utf8")}`]
+      html(response, `<pre id="echo">${seen.join(" ").replace(/[<&]/g, (c) => c === "<" ? "&lt;" : "&amp;")}</pre>`)
     })
   },
   // A redirect that keeps the method and body, to the echo
@@ -397,6 +416,8 @@ const upgrade = (request: http.IncomingMessage, socket: net.Socket) => {
     })
     return
   }
+  // Takes what the page sends without answering, for messages larger than the echo reads
+  if (request.url?.startsWith("/ws-sink")) return void socket.on("data", () => {})
   socket.on("data", (data: Buffer) => {
     const opcode = data[0]! & 0x0f
     if (opcode === 8) return socket.end()
@@ -418,6 +439,17 @@ export const site: Effect.Effect<Site, never, Scope.Scope> = Effect.acquireRelea
         const waiter = { path, resume: () => resume(Effect.void) }
         waiting.add(waiter)
         return Effect.sync(() => waiting.delete(waiter))
+      })
+    // `/held-page?key=…&html=…`: its headers, a doctype, and a comment at once, which leave the document without a
+    // root element, and its HTML only when the test releases the key. Chromium commits the navigation on the headers;
+    // WebKit only once enough of the body has arrived, which the comment's 4 KiB is; Firefox only once the body ends.
+    const heldPages = new Map<string, () => void>()
+    const release = (key: string) =>
+      Effect.sync(() => {
+        const send = heldPages.get(key)
+        if (send === undefined) throw new Error(`no held page for ${key}`)
+        heldPages.delete(key)
+        send()
       })
     const held = new Map<string, Array<() => void>>()
     const hold = (path: string) =>
@@ -443,6 +475,12 @@ export const site: Effect.Effect<Site, never, Scope.Scope> = Effect.acquireRelea
           waiter.resume()
         }
       }
+      if (url.pathname === "/held-page") {
+        response.writeHead(200, { "content-type": "text/html; charset=utf-8" })
+        response.write(`<!doctype html><!--${" ".repeat(4096)}-->`)
+        heldPages.set(url.searchParams.get("key") ?? "", () => response.end(url.searchParams.get("html") ?? ""))
+        return
+      }
       const answer = () => {
         const route = routes[url.pathname]
         if (route !== undefined) return route(request, response, siteRef)
@@ -461,7 +499,14 @@ export const site: Effect.Effect<Site, never, Scope.Scope> = Effect.acquireRelea
     })
     server.listen(0, "127.0.0.1", () => {
       const { port } = server.address() as net.AddressInfo
-      siteRef = { origin: `http://127.0.0.1:${port}`, crossSite: `http://localhost:${port}`, served, requested, hold }
+      siteRef = {
+        origin: `http://127.0.0.1:${port}`,
+        crossSite: `http://localhost:${port}`,
+        served,
+        requested,
+        release,
+        hold
+      }
       resume(Effect.succeed({ server, upgraded, site: siteRef }))
     })
   }),

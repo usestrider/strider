@@ -35,7 +35,11 @@ const scenario = (run: Effect.Effect<void>, read?: "missing" | "interrupt", page
       }
     } as Model.PageEntry
     const runtime = {
-      model: { page: () => Option.some(page), adapter: { info: { protocol: "cdp" } } },
+      model: {
+        page: () => Option.some(page),
+        contexts: { getUnsafe: () => [] },
+        adapter: { info: { protocol: "cdp" } }
+      },
       fileSystem: Option.some(FileSystem.makeNoop({
         readFile: (path) =>
           read === "interrupt"
