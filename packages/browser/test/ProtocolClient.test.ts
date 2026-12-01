@@ -866,6 +866,61 @@ describe("ProtocolClient", () => {
       assert.deepStrictEqual(folded, ["1", "2", "targetDestroyed"])
     }))
 
+  it.effect("releases a session from the fold lookup after its end notification", () =>
+    Effect.gen(function*() {
+      const browser = yield* makeBrowser
+      let control!: ProtocolClient.FoldControl
+      const key = "S1" as Protocol.SessionKey
+      const { fold } = makeFold({
+        ended: (session) =>
+          Effect.sync(() => {
+            if (session.key !== key) return
+            assert.strictEqual(control.session(key), session)
+            assert.strictEqual(control.received(key), undefined)
+          })
+      })
+      const client = yield* ProtocolClient.make(browser.transport, CdpWire.wire, {
+        fold: (value) => {
+          control = value
+          return fold(value)
+        }
+      })
+      const page = yield* attach(browser, client, "S1")
+      yield* browser.receive({ method: "Target.detachedFromTarget", params: { sessionId: "S1", targetId: "T-S1" } })
+      yield* page.ended
+      assert.strictEqual(control.session(key), undefined)
+      assert.strictEqual(control.received(key), undefined)
+      assert.strictEqual(client.session(key), undefined)
+    }))
+
+  it.effect("finds the new session for a reused key while the old session waits for its sync", () =>
+    Effect.gen(function*() {
+      const browser = yield* makeBrowser
+      const snapshot = yield* Deferred.make<void>()
+      const attached: Array<ProtocolClient.Session> = []
+      const client = yield* ProtocolClient.make(browser.transport, CdpWire.wire, {
+        fold: (control) => ({
+          events: new Map([[Target.attachedToTarget.method, Target.attachedToTarget]]),
+          apply: () =>
+            Effect.sync(() => {
+              const session = control.session("S1" as Protocol.SessionKey)!
+              attached.push(session)
+              control.sync(session, Deferred.await(snapshot).pipe(Effect.as({ through: 0, apply: Effect.void })))
+            }),
+          lost: () => Effect.void,
+          ended: () => Effect.void
+        })
+      })
+      const first = yield* attach(browser, client, "S1")
+      yield* browser.receive({ method: "Target.detachedFromTarget", params: { sessionId: "S1", targetId: "T-S1" } })
+      yield* browser.delivered
+      const second = yield* attach(browser, client, "S1")
+      assert.notStrictEqual(first, second)
+      assert.strictEqual(attached.length, 2)
+      assert.strictEqual(attached[0], first)
+      assert.strictEqual(attached[1], second)
+    }))
+
   it.effect("keeps held events in the model when two pending syncs complete after the end", () =>
     Effect.gen(function*() {
       const browser = yield* makeBrowser
