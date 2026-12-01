@@ -628,6 +628,8 @@ export interface Model {
    * it, as the adapter's connection facts are; nothing once the realm is gone.
    */
   readonly reportConnection: (realm: Target.RealmId, fact: ScriptConnectionFact) => Effect.Effect<void>
+  /** The page a realm belongs to, a worker's too, while the realm lasts; none for one it doesn't know. */
+  readonly realmPage: (realm: Target.RealmId) => Option.Option<PageEntry>
   /** Adds a permission grant in force to a context for the scope. */
   readonly grant: (context: ContextEntry, grant: GrantEntry) => Effect.Effect<void, never, Scope.Scope>
 
@@ -751,6 +753,7 @@ export const make = Effect.fnUntraced(function*() {
         handleChoosers: (page, handler) => fold.register(page, "chooserHandlers", handler),
         route: fold.route,
         reportConnection: fold.reportConnection,
+        realmPage: fold.realmPage,
         grant: fold.grant,
         own: fold.own,
         release,

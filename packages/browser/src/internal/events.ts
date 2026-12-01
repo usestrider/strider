@@ -116,6 +116,11 @@ export interface Channel<A> {
   published: number
   readonly subscribers: Set<Subscriber<A>>
   end: Option.Option<End>
+  /**
+   * What a source lost for good and will never report, by the source that lost it: a subscription made while one
+   * stands whose filter accepts it fails at once, as those it found did (`lose`).
+   */
+  readonly losses: Map<unknown, A>
 }
 
 export const make = <A>(target: Target.Description, cap: () => number): Channel<A> => ({
@@ -127,7 +132,8 @@ export const make = <A>(target: Target.Description, cap: () => number): Channel<
   droppedWithoutPage: 0,
   published: 0,
   subscribers: new Set(),
-  end: Option.none()
+  end: Option.none(),
+  losses: new Map()
 })
 
 const gone = (target: Target.Description, reason: Target.CloseReason) =>
@@ -210,21 +216,46 @@ export const revise = <A>(channel: Channel<A>, entry: Entry<A>): void => {
   if (Option.isNone(channel.end)) offer(channel, entry)
 }
 
-/**
- * Fails every subscription of a channel with `EventOverflow`, as a full buffer fails its own, for an event its source
- * lost: the channel goes on, and a later subscription sees what comes after.
- */
-export const overflow = <A>(channel: Channel<A>): void => {
-  for (const subscriber of channel.subscribers) {
-    channel.subscribers.delete(subscriber)
-    subscriber.settled?.()
-    Queue.failCauseUnsafe(
-      subscriber.queue,
-      Cause.fail(
-        new Subscription.EventOverflow({ bound: subscriber.bound, at: now(), diagnostics: Operation.diagnosticsNow() })
-      )
+const overflowed = <A>(subscriber: Subscriber<A>): void => {
+  subscriber.settled?.()
+  Queue.failCauseUnsafe(
+    subscriber.queue,
+    Cause.fail(
+      new Subscription.EventOverflow({ bound: subscriber.bound, at: now(), diagnostics: Operation.diagnosticsNow() })
     )
+  )
+}
+
+/** Whether a subscription's filter accepts an event its source lost, as though it had been published now. */
+const accepting = <A>(channel: Channel<A>, subscriber: Subscriber<A>, lost: A): boolean =>
+  subscriber.accepts({ value: lost, at: now(), sequence: channel.published, order, navigated: undefined })
+
+/**
+ * Fails the subscriptions of a channel with `EventOverflow`, as a full buffer fails its own, for an event its source
+ * lost: every one, or with `lost`, a stand-in for the event, those whose filter accepts it. The channel goes on, and
+ * a later subscription sees what comes after.
+ */
+export const overflow = <A>(channel: Channel<A>, lost?: A | undefined): void => {
+  for (const subscriber of channel.subscribers) {
+    if (lost !== undefined && !accepting(channel, subscriber, lost)) continue
+    channel.subscribers.delete(subscriber)
+    overflowed(subscriber)
   }
+}
+
+/**
+ * Overflows the subscriptions whose filter accepts `lost`, for events a source will never report again, and those
+ * made later too, until `regain` with the same key: the source's reports, as a document's page script, end.
+ */
+export const lose = <A>(channel: Channel<A>, key: unknown, lost: A): void => {
+  if (Option.isSome(channel.end)) return
+  channel.losses.set(key, lost)
+  overflow(channel, lost)
+}
+
+/** Forgets what `lose` recorded for a source, whose reports ended. */
+export const regain = <A>(channel: Channel<A>, key: unknown): void => {
+  channel.losses.delete(key)
 }
 
 /** Ends a channel with its target: streams end, or fail with `TargetGone`; waits fail with `TargetGone`. */
@@ -236,21 +267,21 @@ export const end = <A>(channel: Channel<A>, how: End): void => {
 }
 
 const close = <A>(channel: Channel<A>, subscriber: Subscriber<A>, how: End): void => {
-  subscriber.settled?.()
   if (how.overflowed === true) {
-    Queue.failCauseUnsafe(
-      subscriber.queue,
-      Cause.fail(
-        new Subscription.EventOverflow({ bound: subscriber.bound, at: now(), diagnostics: Operation.diagnosticsNow() })
-      )
-    )
-  } else if (subscriber.onEnd !== undefined && subscriber.onEnd(how, Queue.sizeUnsafe(subscriber.queue))) {
+    overflowed(subscriber)
+    return
+  }
+  subscriber.settled?.()
+  if (subscriber.onEnd !== undefined && subscriber.onEnd(how, Queue.sizeUnsafe(subscriber.queue))) {
     Queue.shutdownUnsafe(subscriber.queue)
   } else if (how.normal) Queue.endUnsafe(subscriber.queue)
   else Queue.failCauseUnsafe(subscriber.queue, Cause.fail(gone(channel.target, how.reason)))
 }
 
-/** Adds a subscription for the scope; a channel that already ended hands back one that ended with it. */
+/**
+ * Adds a subscription for the scope; a channel that already ended hands back one that ended with it, and one whose
+ * source lost an event its filter accepts, one that overflowed.
+ */
 const subscribe = <A>(
   channel: Channel<A>,
   accepts: (entry: Entry<A>) => boolean,
@@ -271,6 +302,11 @@ const subscribe = <A>(
     }
     if (Option.isSome(channel.end)) {
       close(channel, subscriber, channel.end.value)
+      return subscriber
+    }
+    for (const lost of channel.losses.values()) {
+      if (!accepting(channel, subscriber, lost)) continue
+      overflowed(subscriber)
       return subscriber
     }
     channel.subscribers.add(subscriber)

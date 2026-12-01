@@ -38,7 +38,8 @@ export const { history, next, stream } = EventModule.make<
       Effect.map((matches) => ({
         channel: found.behind.entry.events.connection,
         accepts: (entry) =>
-          Filters.urlMatches(matches, entry.value.url) && (wanted === undefined || entry.value.kind === wanted) &&
+          (WebSocketObservations.isLost(entry.value) || Filters.urlMatches(matches, entry.value.url)) &&
+          (wanted === undefined || entry.value.kind === wanted) &&
           (observedBy === undefined || entry.value.observedBy === observedBy),
         deliver: (entry) => runtime.connection(entry)
       }))

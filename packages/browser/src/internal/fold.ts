@@ -143,6 +143,8 @@ export interface Fold {
   readonly loseConnection: (reason: Target.CloseReason) => Effect.Effect<void>
   /** Folds a page script's report of a connection, attributed through its realm (`Model.reportConnection`). */
   readonly reportConnection: (realm: Target.RealmId, fact: Model.ScriptConnectionFact) => Effect.Effect<void>
+  /** The page a realm belongs to, a worker's too, while the realm lasts (`Model.realmPage`). */
+  readonly realmPage: (realm: Target.RealmId) => Option.Option<Model.PageEntry>
 }
 
 /** One input: a step of the fold, and who waits for it to be applied. */
@@ -1386,6 +1388,7 @@ export const make = Effect.fnUntraced(function*(options: {
         else if (prompts.has(prompt)) deciders.set(prompt, decider)
       })),
     reportConnection: (realm, fact) => apply(reportConnection(realm, fact)),
+    realmPage: (realm) => realmOwners.get(realm)?.page ?? Option.none(),
     loseConnection: (reason) => apply(loseConnection(reason))
   }
   return self

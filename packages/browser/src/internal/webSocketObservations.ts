@@ -102,6 +102,16 @@ export const toFact = (
   }
 }
 
+/**
+ * A stand-in for a connection a page script lost, which a subscription that could have taken it accepts: a WebSocket
+ * the script reported. Its URL, page and frame are unknown, so filters take it whatever URL they match (`isLost`),
+ * and read nothing else of it.
+ */
+const lostConnection = { kind: "webSocket", observedBy: "script" } as unknown as Model.ConnectionEntry
+
+/** Whether a connection is the stand-in for one a page script lost, which a filter takes whatever its URL. */
+export const isLost = (connection: Model.ConnectionEntry): boolean => connection === lostConnection
+
 /** How many message reports of a socket the host takes before it acknowledges them, well inside the script's 256. */
 const acknowledgeEvery = 64
 /** The reports of a socket's creation, open, error and close, which the script bounds by their own credit. */
@@ -124,7 +134,7 @@ type Item =
 /**
  * Watches the WebSockets of a context's pages, or of one page, for the scope: each socket no route answers becomes
  * a connection of its page and context, reported by the script. A connection the script stops reporting, past its
- * bound, or that is still open when the scope closes, fails its `frames` with `EventOverflow`.
+ * bound, fails its `frames` with `EventOverflow`; one still open when the scope closes ends as unobserved.
  */
 export const observe = (
   runtime: Runtime.Runtime,
@@ -187,16 +197,35 @@ export const observe = (
       })
     const report = (realm: Target.RealmId, fact: Model.ScriptConnectionFact) =>
       runtime.model.reportConnection(realm, fact)
+    /** The channels each realm's lost observer stands lost on, until the realm ends or the observation is removed. */
+    const losses = new Map<Target.RealmId, Array<Events.Channel<Model.ConnectionEntry>>>()
+    const regain = (realm: Target.RealmId) => {
+      for (const channel of losses.get(realm) ?? []) Events.regain(channel, `${token}:${realm}`)
+      losses.delete(realm)
+    }
     /**
-     * Ends what the script can no longer report of a realm's connections: their frames fail, their ends still come.
-     * A report it lost may have been a socket's creation, so the connections subscribed to where it watches fail
-     * too, rather than miss a connection unseen.
+     * Ends what the script can no longer report of a realm's connections: their frames fail. Their ends still come
+     * after a report the host lost, but after the observer is `lost`, only when the realm ends.
+     * A report it lost may have been a socket's creation, so the subscriptions of the realm's page and context that
+     * could have taken it fail too, rather than miss a connection unseen. Once its observer is `lost`, it reports
+     * nothing more of the realm, so those subscribed later fail too, until the realm ends.
      */
-    const overflow = (realm: Target.RealmId) =>
+    const overflow = (realm: Target.RealmId, lost = false) =>
       Effect.sync(() => {
-        Events.overflow(entry.events.connection)
-        const pages = page === undefined ? entry.state.getUnsafe().pages : [page]
-        for (const each of pages) Events.overflow(each.events.connection)
+        const owner = runtime.model.realmPage(realm)
+        const pages = Option.isSome(owner)
+          ? [owner.value]
+          : page === undefined
+          ? entry.state.getUnsafe().pages
+          : [page]
+        const channels = [entry.events.connection, ...pages.map((each) => each.events.connection)]
+        if (!lost) {
+          for (const channel of channels) Events.overflow(channel, lostConnection)
+          return
+        }
+        regain(realm)
+        losses.set(realm, channels)
+        for (const channel of channels) Events.lose(channel, `${token}:${realm}`, lostConnection)
       }).pipe(Effect.andThen(Effect.forEach(
         [...(open.get(realm)?.keys() ?? [])],
         (id) => report(realm, { _tag: "ConnectionOverflowed", connection: connectionId(token, realm, id) }),
@@ -205,7 +234,7 @@ export const observe = (
     /** Each realm's lifecycle reports taken and not yet acknowledged. */
     const lifecycles = new Map<Target.RealmId, number>()
     const fold = Effect.fnUntraced(function*(realm: Target.RealmId, value: Report) {
-      if (value.type === "observerOverflow") return yield* overflow(realm)
+      if (value.type === "observerOverflow") return yield* overflow(realm, true)
       if (lifecycleTypes.has(value.type)) {
         const taken = (lifecycles.get(realm) ?? 0) + 1
         lifecycles.set(realm, taken >= acknowledgeEvery ? 0 : taken)
@@ -239,6 +268,7 @@ export const observe = (
           const sockets = [...(open.get(item.realm)?.keys() ?? [])]
           open.delete(item.realm)
           lifecycles.delete(item.realm)
+          regain(item.realm)
           return Effect.forEach(
             sockets,
             (id) => report(item.realm, { _tag: "ConnectionClosed", connection: connectionId(token, item.realm, id) }),
@@ -332,6 +362,7 @@ export const observe = (
             ),
           { discard: true }
         )),
+        Effect.ensuring(Effect.sync(() => [...losses.keys()].forEach(regain))),
         Effect.ensuring(Scope.close(bridgeScope, Exit.void)),
         Effect.ensuring(Effect.suspend(() => Effect.forEach([...handles.keys()], release, { discard: true }))),
         Effect.ensuring(Scope.close(scope, Exit.void)),

@@ -51,6 +51,7 @@ import * as Operation from "./operation.ts"
 import * as Recordings from "./recordings.ts"
 import type * as Runtime from "./runtime.ts"
 import * as Version from "./version.ts"
+import * as WebSocketObservations from "./webSocketObservations.ts"
 
 /** One hop, as recorded: its request, the model's hop, and what the recording read as it ended. */
 export interface Recorded {
@@ -194,7 +195,7 @@ export const start = (
         target.events.connection,
         (entry) =>
           entry.value.kind === "webSocket" && entry.value.observedBy === settings.webSocketFrames &&
-          settings.matches(entry.value.url)
+          (WebSocketObservations.isLost(entry.value) || settings.matches(entry.value.url))
       ).pipe(Scope.provide(own))
       // Each handshake takes one connection's frames
       const claimed = new Set<Recorded>()
