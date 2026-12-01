@@ -207,7 +207,13 @@ export const slice = (
         Effect.gen(function*() {
           const served = yield* site
           const script = "/cached.js?reload-bypass"
-          const url = `${served.origin}/fixture?html=${encodeURIComponent(`<script src="${script}"></script>`)}`
+          const childScript = "/cached.js?reload-bypass-child"
+          const child = `/fixture?html=${encodeURIComponent(`<script src="${childScript}"></script>`)}`
+          const url = `${served.origin}/fixture?html=${
+            encodeURIComponent(
+              `<script src="${script}"></script><iframe src="${child.replaceAll("&", "&amp;")}"></iframe>`
+            )
+          }`
           const sent = (path: string) =>
             served.served.filter((request) =>
               request.path === path
@@ -223,6 +229,8 @@ export const slice = (
             assert.strictEqual(sent(doc)[1]!.headers["cache-control"], "no-cache")
             assert.strictEqual(sent(script).length, 2, "the cached script is fetched again")
             assert.strictEqual(sent(script)[1]!.headers["cache-control"], "no-cache")
+            assert.strictEqual(sent(childScript).length, 2, "the cached child script is fetched again")
+            assert.strictEqual(sent(childScript)[1]!.headers["cache-control"], "no-cache")
             // The bypass is the one reload's: the next one asks for the document as an ordinary reload does, where
             // the browser has an HTTP cache to ask
             yield* page.reload({ waitUntil: "load" })
