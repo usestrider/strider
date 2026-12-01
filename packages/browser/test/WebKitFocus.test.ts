@@ -77,6 +77,46 @@ describe("WebKit focus confirmation", () => {
       assert.include(sent, "Automation.closeBrowsingContext", "closing must not wait for focus setup to finish")
     }))
 
+  it.effect("closes a popup when closing starts before pairing discovers its handle", () =>
+    Effect.gen(function*() {
+      const pairing = yield* Deferred.make<void>()
+      const paired = yield* Deferred.make<void>()
+      const focusing = yield* Deferred.make<void>()
+      const release = yield* Deferred.make<void>()
+      const sent: Array<string> = []
+      const f = yield* fixture((command) => {
+        sent.push(command.method)
+        switch (command.method) {
+          case "Automation.getBrowsingContexts":
+            return Deferred.succeed(pairing, undefined).pipe(
+              Effect.andThen(Deferred.await(paired)),
+              Effect.as({ contexts: [{ handle: "second" }] })
+            )
+          case "Automation.evaluateJavaScriptFunction":
+            return Effect.succeed({ result: "1" })
+          case "Automation.switchToBrowsingContext":
+            return Deferred.succeed(focusing, undefined).pipe(Effect.andThen(Deferred.await(release)), Effect.as({}))
+          default:
+            return Effect.succeed({})
+        }
+      })
+      f.second.target = {
+        ended: false,
+        session: { send: () => Effect.succeed({ result: { value: 1 } }) }
+      } as unknown as State.TargetEntry
+      f.state.pageHandles.delete(f.second)
+      const state = { ...f.state, pairedHandles: new Set() } as State.State
+      yield* Focus.pageHandleOf(state, f.second).pipe(Effect.forkChild)
+      yield* Deferred.await(pairing)
+      yield* Focus.closePageLaunched(state, f.second.id, { runBeforeUnload: false }).pipe(Effect.forkChild)
+      yield* Effect.yieldNow
+      yield* Deferred.succeed(paired, undefined)
+      yield* Deferred.await(focusing)
+      yield* Effect.yieldNow
+      assert.strictEqual(state.pageHandles.get(f.second), "second", "the popup's identity is now known")
+      assert.include(sent, "Automation.closeBrowsingContext", "closing must not wait for focus setup to finish")
+    }))
+
   it.effect("keeps a popup pairing failure when its initialization gate settles", () =>
     Effect.gen(function*() {
       const error = new Protocol.ProtocolError({
