@@ -29,6 +29,10 @@ The failure's `canceled` is also an `Option`. Chromium and WebKit return their r
 establish cancellation. Error text varies by browser and is not a portable error code. The capability table
 reports this limitation under `network.failure`.
 
+One failure on Chromium is Strider's, not the browser's. Chromium reports no end for a document's request when the
+next navigation commits before that document finished loading, so Strider fails the request as that navigation
+commits, with `net::ERR_ABORTED` and `canceled` `Some(true)`.
+
 ## Observation lifetime
 
 Pass the original request object and the page or context that observed it. The connection's existing index keeps
