@@ -166,6 +166,10 @@ messages as its owner frame's, so while a frame has one running, a message from 
 **Stack frames have no script id,** since Firefox sends none, so a console message's or an exception's frames and
 location have `scriptId` `none`. The capability `console.scriptIds` is `unsupported` here.
 
+**Every request's cause is `Other`,** since Firefox reports every request's initiator as `other`, so a request's
+[`cause`](/docs/events/request-origins#the-cause) names no markup or script. The capability
+`requests.cause` is `partial` here.
+
 **[`servedBy`](/docs/events/network#response-sources) is `"cacheOrServiceWorker"`** for both: Firefox can't tell them apart. A script reused from the memory
 cache shows up as a request.
 

@@ -778,6 +778,7 @@
       "rows": [
         "navigation-networkidle",
         "method-page-waitforloadstate-value-networkidle",
+        "option-page-waitforurl-waituntil-value-networkidle",
         "option-page-setcontent-waituntil-value-networkidle"
       ]
     }

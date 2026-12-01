@@ -1,0 +1,62 @@
+---
+title: Request origins
+description: The frame a request came from, and what started it.
+order: 3.6
+---
+
+A request says which frame it came from and how it started, so a test can tell a frame's requests from its page's,
+or find the script that fetched something.
+
+## The frame
+
+`NetworkRequest.frame` gives the id of the frame a request came from, which you can match against
+[`page.frames`](/docs/pages/locators#frames). For a dedicated worker's request, it's the frame whose document started the
+worker. A shared or service worker's request, and one the browser attributes to nothing, has none:
+
+```ts
+import { NetworkRequest, Page } from "@usestrider/browser"
+import { Effect, Option } from "effect"
+
+const fromAFrame = Effect.fn("fromAFrame")(function*(page: Page.Page) {
+  const fetched = yield* NetworkRequest.next(page, { url: "**/api/cart" })
+  yield* page.getByRole("button", { name: "Add to cart" }).click()
+  const request = yield* fetched
+  return Option.exists(NetworkRequest.frame(request), (frame) => frame !== page.id)
+})
+```
+
+## The cause
+
+A request's `cause` is an `Option` of how it started:
+
+- `Parser`: the page's markup named the resource, such as an `<img>`'s `src`, with the document's `url` and the
+  `line` and `column` in it, each an `Option`.
+- `Script`: a script started it, such as with `fetch`, with the `stackTrace` it was started from, innermost first.
+- `Preflight`: a CORS preflight the browser sent for another request.
+- `Other`: anything else, such as a navigation.
+
+```ts
+import { NetworkRequest, Page } from "@usestrider/browser"
+import { Effect, Option } from "effect"
+
+const whoFetched = Effect.fn("whoFetched")(function*(page: Page.Page) {
+  const fetched = yield* NetworkRequest.next(page, { url: "**/api/cart" })
+  yield* page.getByRole("button", { name: "Add to cart" }).click()
+  const { cause } = yield* fetched
+  return Option.flatMap(
+    cause,
+    (cause) =>
+      cause._tag === "Script"
+        ? Option.fromUndefinedOr(cause.stackTrace[0])
+        : Option.none()
+  )
+})
+```
+
+`cause` is `None` only where the browser reported nothing. On Chromium, a [route](/docs/events/routes) can pause a
+request before Chromium has reported what started it, and then the request the route sees has no cause. The request
+event that follows has it.
+
+Browsers report causes differently. Firefox reports every request's cause as `Other`. Stock WebKit gives a `Parser`
+cause no column, and puts the native function a script called, such as `fetch`, first in its stack. The capability
+`requests.cause` says which you have.

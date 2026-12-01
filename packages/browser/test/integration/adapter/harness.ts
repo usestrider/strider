@@ -158,6 +158,11 @@ const routes: Record<string, Route> = {
     response.writeHead(200, { "content-type": "text/javascript" })
     response.end(`console.log("from the worker"); postMessage("ready")`)
   },
+  // A dedicated worker that fetches `/json?from=worker` as it starts
+  "/fetching-worker.js": (_request, response) => {
+    response.writeHead(200, { "content-type": "text/javascript" })
+    response.end(`fetch("/json?from=worker").then(() => postMessage("fetched"))`)
+  },
   // A dedicated worker's script whose body the server holds back for a second after its headers. Chromium
   // attaches the worker, and reports its context, once the headers arrive, so the worker is handed out before
   // its script has loaded.

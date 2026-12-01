@@ -165,7 +165,12 @@ const attached = (state: State, parent: TargetEntry | undefined, params: Target.
     case "worker":
     case "service_worker":
     case "shared_worker": {
-      const target = newTarget(state, kind, info, session, kind === "worker" ? parentPage : undefined, undefined)
+      const target: TargetEntry = {
+        ...newTarget(state, kind, info, session, kind === "worker" ? parentPage : undefined, undefined),
+        ownerFrameId: kind === "worker" ? info.parentFrameId : undefined,
+        attachedBy: kind === "worker" ? parent : undefined
+      }
+      target.event.target = target
       state.targets.set(session, target)
       state.targetsById.set(info.targetId, target)
       const context = target.page?.context ?? (info.browserContextId === undefined
