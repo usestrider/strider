@@ -243,6 +243,10 @@ export const resizeWindow = (
 
 // ── Contexts and pages ────────────────────────────────────────────────────────────────────────────────────
 
+/** Why stock WebKit refuses a device scale factor other than its context's. */
+export const wholeScales =
+  "a whole number, set as the context is created: each context's MiniBrowser takes its scale at launch (GDK_SCALE)"
+
 export const createUserContextLaunched = Effect.fnUntraced(
   function*(state: State, options: Adapter.UserContextOptions) {
     if (options.certificateProxy !== undefined && Option.isSome(options.certificateProxy)) {
@@ -250,9 +254,15 @@ export const createUserContextLaunched = Effect.fnUntraced(
     }
     const refused = Option.isSome(options.proxy) ? WebKitAutomation.refuseProxy(options.proxy.value) : undefined
     if (refused !== undefined) return yield* Effect.fail(Kit.unsupported(refused.capability, refused.hint))
+    // Refused before a process starts: WebKitGTK takes its scale at launch, in whole numbers only
+    const scale = options.deviceScaleFactor
+    if (scale !== undefined && !(Number.isInteger(scale) && scale >= 1)) {
+      return yield* Effect.fail(Kit.unsupported("emulation.viewport.deviceScaleFactor", wholeScales))
+    }
     const process = yield* state.automation!.launch({
       acceptInsecureCerts: options.acceptInsecureCerts,
-      proxy: Option.getOrUndefined(options.proxy)
+      proxy: Option.getOrUndefined(options.proxy),
+      deviceScaleFactor: scale
     }).pipe(
       Effect.mapError((error) =>
         new Adapter.AdapterError({ reason: { _tag: "Unsupported", capability: "userContexts", hint: error.message } })
@@ -264,7 +274,8 @@ export const createUserContextLaunched = Effect.fnUntraced(
       id: state.ids.userContext(),
       browserContextId: process.key,
       isDefault: false,
-      removing: false
+      removing: false,
+      ...(scale === undefined || scale === 1 ? {} : { deviceScaleFactor: scale })
     }
     state.contexts.set(entry.id, entry)
     state.contextsByWk.set(process.key, entry)

@@ -70,9 +70,14 @@ export const fields = (settings: Emulation.Emulation, fresh = false): ReadonlyAr
       return invalid("viewport", "a width and height in whole CSS pixels", `${width}×${height} isn't one`)
     }
     const mobile = settings.viewport.mobile ?? false
+    const deviceScaleFactor = settings.viewport.deviceScaleFactor ?? 1
     list.push({
-      capability: mobile ? "emulation.viewport.mobile" : "emulation.viewport",
-      override: { _tag: "Viewport", width, height, deviceScaleFactor: settings.viewport.deviceScaleFactor ?? 1, mobile }
+      capability: mobile
+        ? "emulation.viewport.mobile"
+        : deviceScaleFactor !== 1
+        ? "emulation.viewport.deviceScaleFactor"
+        : "emulation.viewport",
+      override: { _tag: "Viewport", width, height, deviceScaleFactor, mobile }
     })
   }
   if (settings.userAgent !== undefined) {

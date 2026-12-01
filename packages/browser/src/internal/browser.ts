@@ -852,6 +852,7 @@ export const make = Effect.fnUntraced(function*(model: Model.Model) {
             acceptInsecureCerts: options?.acceptInsecureCerts ?? false,
             reclaimable,
             focusEmulated: options?.focus === "emulated",
+            deviceScaleFactor: options?.emulation?.viewport?.deviceScaleFactor,
             requestTiming: options?.requestTiming,
             requestSizes: options?.requestSizes
           })).pipe(

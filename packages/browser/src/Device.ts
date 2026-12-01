@@ -83,10 +83,11 @@ export type Name = Generated.Name
  * **Gotchas**
  *
  * Phones and tablets are mobile and have touch, which only Chromium can emulate: Firefox and stock WebKit refuse
- * such a descriptor with `Unsupported`, naming `emulation.viewport.mobile`, before applying anything. Stock WebKit
- * also emulates a device scale of 1 only, so it refuses `"Laptop with HiDPI screen"`, at scale 2, the same way, and
- * Firefox and stock WebKit refuse `"Laptop with touch"` for its touch. `"Laptop with MDPI screen"` is the one entry
- * every backend applies.
+ * such a descriptor with `Unsupported`, naming `emulation.viewport.mobile`, before applying anything. Launched
+ * stock WebKit sets a device scale only as a context is created, in whole numbers: it applies `"Laptop with HiDPI screen"`, at
+ * scale 2, given to `newContext` or `newPage`, and refuses it in `emulate` on a page at another scale, naming
+ * `emulation.viewport.deviceScaleFactor`. Firefox and stock WebKit refuse `"Laptop with touch"` for its touch.
+ * `"Laptop with MDPI screen"` is the one entry every backend applies however it is given.
  *
  * **Example** (A phone, upright and turned)
  *

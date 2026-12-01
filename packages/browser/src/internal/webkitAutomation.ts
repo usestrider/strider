@@ -124,6 +124,8 @@ export interface ProcessOptions {
   readonly timeZone?: string | undefined
   /** Whether the session accepts certificates it can't verify, a capability of the session. */
   readonly acceptInsecureCerts?: boolean | undefined
+  /** The device scale factor, a whole number, which WebKitGTK takes at launch (`GDK_SCALE`). */
+  readonly deviceScaleFactor?: number | undefined
 }
 
 /** A context's browser process, and its Automation session. */
@@ -341,6 +343,9 @@ const spawnProcess = Effect.fnUntraced(function*(
         environment: settings.env,
         env: {
           WEBKIT_INSPECTOR_SERVER: `127.0.0.1:${port}`,
+          ...(options.deviceScaleFactor === undefined || options.deviceScaleFactor === 1
+            ? {}
+            : { GDK_SCALE: String(options.deviceScaleFactor) }),
           ...(options.proxy === undefined ? {} : proxyEnvironment(options.proxy)),
           ...(options.proxy === undefined ? {} : {
             no_proxy: [...Proxy.loopback, ...options.proxy.bypass].join(","),

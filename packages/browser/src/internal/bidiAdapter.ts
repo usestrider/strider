@@ -247,6 +247,7 @@ export const capabilities = (info: Browser.Info, ownership: Adapter.ConnectOptio
       entry("interception.redirects", "supported"),
       entry("emulation.viewport", "supported"),
       entry("emulation.viewport.mobile", "unsupported", ["WebDriver BiDi has no mobile viewport"]),
+      entry("emulation.viewport.deviceScaleFactor", "supported"),
       entry("emulation.userAgent", "supported"),
       entry("emulation.locale", "supported"),
       entry("emulation.timezone", "supported"),

@@ -208,6 +208,7 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
       ...[
         "emulation.viewport",
         "emulation.viewport.mobile",
+        "emulation.viewport.deviceScaleFactor",
         "emulation.userAgent",
         "emulation.locale",
         "emulation.timezone",
@@ -250,7 +251,11 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
 export const overrideCapability = (override: Adapter.Override): string | undefined => {
   switch (override._tag) {
     case "Viewport":
-      return override.mobile || override.deviceScaleFactor !== 1 ? "emulation.viewport.mobile" : "emulation.viewport"
+      return override.mobile
+        ? "emulation.viewport.mobile"
+        : override.deviceScaleFactor !== 1
+        ? "emulation.viewport.deviceScaleFactor"
+        : "emulation.viewport"
     case "UserAgent":
       return "emulation.userAgent"
     case "Locale":
@@ -344,8 +349,13 @@ export const launchedCapabilities = (info: Browser.Info, video = false) => {
     fileChooser: ["unsupported", [
       "a chooser a click opens is cancelled by the browser, unreported; a file input's files are set (setInputFiles)"
     ]],
-    "emulation.viewport": ["partial", ["the window is sized to it; no device scale or mobile viewport"]],
+    "emulation.viewport": ["partial", [
+      "the window is sized to it; no mobile viewport, and a device scale factor only as the context was created with"
+    ]],
     "emulation.viewport.mobile": ["unsupported", ["no mobile viewport"]],
+    "emulation.viewport.deviceScaleFactor": ["partial", [
+      "a whole number, set as the context is created: each context's MiniBrowser takes its scale at launch, and a declaration of another is refused"
+    ]],
     "emulation.javaScript": ["supported", []],
     "emulation.javaScript.disabled": ["unsupported", [
       "with scripts off, stock WebKit gives the page no script context, so Strider can't read or act on it"
