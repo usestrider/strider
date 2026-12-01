@@ -12,7 +12,10 @@ page sent and received.
 Spans time each call and place it inside the step that made it, so a slow or failed run shows which call it was,
 with no logging of your own. Every operation opens a span named for it, such as `Locator.click` or `Page.goto`, with
 attributes such as the page's id, the locator, and a redacted URL. They nest under your `Effect.fn` steps and go to
-whatever tracer Effect has: `effect/observability` exports OTLP, and Effect's DevTools shows them live.
+whatever tracer Effect has: `effect/observability` exports OTLP, and Effect's DevTools shows them live. A dialog or
+file chooser handler's decision is the exception: it opens a top-level span of its own, `Dialog.handle` or
+`FileChooser.handle`, outside the step you registered the handler in, and the operations the handler runs nest
+inside it.
 
 ```ts
 import { NodeHttpClient } from "@effect/platform-node"
@@ -75,7 +78,9 @@ const diagnostics = run.pipe(
 
 `Trace.record` records a page or context for Playwright's trace viewer. Open the file at
 [trace.playwright.dev](https://trace.playwright.dev): each operation is a step under your spans, with console
-output and errors, and optionally screenshots, network, and DOM snapshots.
+output and errors, and optionally screenshots, network, and DOM snapshots. A dialog or file chooser handler's
+decision is a top-level step of its own, after the action that opened the dialog or chooser, with the handler's
+operations inside it.
 
 ```ts
 import { Page, Trace } from "@usestrider/browser"
@@ -97,7 +102,9 @@ const recorded = Effect.fn("recorded")(function*(page: Page.Page) {
 
 Available caller locations link steps to the viewer's Source tab. An operation constructed after its public call
 has returned uses the nearest available enclosing caller frame; runtime stacks and source maps determine how
-precise the location is. Disabled or unavailable stack capture can leave a step without a location.
+precise the location is. Disabled or unavailable stack capture can leave a step without a location. A dialog or
+file chooser handler's decision has no location of its own, since it runs apart from where the handler was
+registered; the operations the handler runs have theirs.
 
 Exports include the local source files referenced by those locations, read when you export. Missing or unreadable
 files are omitted, and remote sources are not fetched. Source paths and contents are included unchanged under every

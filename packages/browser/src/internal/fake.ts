@@ -439,8 +439,9 @@ export const connect = (
             {
               _tag: "PromptClosed",
               prompt: open.prompt,
-              accepted: decision._tag === "Accept",
-              userText: decision._tag === "Accept" ? decision.promptText : Option.none()
+              outcome: decision._tag === "Accept"
+                ? { _tag: "Accepted", text: decision.promptText }
+                : { _tag: "Dismissed" }
             }
           )
         }),

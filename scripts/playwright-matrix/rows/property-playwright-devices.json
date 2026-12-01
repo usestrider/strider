@@ -3,9 +3,21 @@
   "upstream": [
     "property:Playwright.devices"
   ],
-  "status": "missing",
-  "api": [],
-  "notes": "No corresponding public Strider capability for this member.",
+  "status": "has",
+  "api": [
+    {
+      "module": "Device",
+      "symbol": "descriptors",
+      "url": "/docs/api/browser/Device#descriptors"
+    }
+  ],
+  "notes": "Device.descriptors is generated from Chrome DevTools' device list, so names are DevTools' titles (\"iPhone SE\", \"Pixel 7\") with a \" landscape\" entry, not Playwright's. A descriptor is an Emulation value: viewport with deviceScaleFactor and mobile, userAgent, and touch. It has no screen size or defaultBrowserType; mobile and touch are Chromium only.",
   "capabilities": [],
+  "audit": {
+    "sources": [
+      "packages/browser/src/Device.ts"
+    ],
+    "scope": "Public declarations and implementation inspected; capability comparison preserves the notes on waiting, errors and identity."
+  },
   "requirements": []
 }

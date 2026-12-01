@@ -253,6 +253,33 @@ export interface Attribution {
   fetchId?: string | undefined
   /** The target whose session received the pause with `fetchId`: a dedicated worker's, or its page's. */
   pausedOn?: TargetEntry | undefined
+  /**
+   * The request id a pause gave the request before its Network event came, which that event's first hop takes,
+   * so the pause's request and the model's are one hop.
+   */
+  request?: NetworkRequest.Id | undefined
+}
+
+/** The first hop a pause named for a request whose Network event hadn't come, which the model is told of. */
+export const pendingHop = (state: State, attribution: Attribution): NetworkRequest.HopId => {
+  if (attribution.request === undefined) {
+    attribution.request = state.ids.request()
+    state.buffer.emit({ _tag: "HopIssued", hop: state.ids.hop(attribution.request, 0) })
+  }
+  return state.ids.hop(attribution.request, 0)
+}
+
+/** Withdraws the hop a pause named, when its request event won't come for it: closed, when its target ended. */
+export const withdrawHop = (state: State, attribution: Attribution | undefined, targetClosed = false) => {
+  if (attribution?.request === undefined) return
+  state.buffer.emit({ _tag: "HopWithdrawn", hop: state.ids.hop(attribution.request, 0), targetClosed })
+  attribution.request = undefined
+}
+
+/** Forgets a pause's attribution its request event never took, withdrawing the hop it named. */
+export const dropPending = (state: State, key: string, targetClosed = false) => {
+  withdrawHop(state, state.pendingAttribution.get(key), targetClosed)
+  state.pendingAttribution.delete(key)
 }
 
 export interface RequestEntry {

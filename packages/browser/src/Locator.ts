@@ -834,7 +834,7 @@ export interface ReadonlyLocator
   readonly count: Effect.Effect<number, LocatorError | Target.TargetGone | Deadline.Timeout>
   /**
    * The text of the one match, as `getByText` sees it: its text content with whitespace collapsed, not
-   * `innerText`.
+   * `innerText`, which `readInnerText` reads.
    *
    * **Example** (Reading the order total)
    *
@@ -875,6 +875,40 @@ export interface ReadonlyLocator
    */
   readonly boundingBox: Effect.Effect<Option.Option<BoundingBox>, LocatorError | Target.TargetGone | Deadline.Timeout>
 
+  /**
+   * The rendered text of the one match (`innerText`), as the browser lays it out.
+   *
+   * **When to use**
+   *
+   * Use when the text has to read as the page shows it: a `<br>` or a block's edge gives a line break, and a
+   * descendant a style hides, such as with `display: none`, is left out. `readText` reads the text content
+   * instead, which every element has, with its whitespace collapsed.
+   *
+   * **Details**
+   *
+   * Reads immediately, without waiting, and returns the browser's `innerText` without trimming or collapsing it.
+   * Missing and multiple matches fail with `NoMatch` and `StrictViolation`.
+   *
+   * **Gotchas**
+   *
+   * - The result depends on layout and styles, and line breaks and spacing can differ between browsers.
+   * - An element that isn't rendered itself, such as one with `display: none` or inside a hidden ancestor, reads
+   *   its text content instead, as the browser's `innerText` does.
+   * - Only HTML elements have `innerText`: an SVG or MathML element fails with `WrongElement`.
+   *
+   * **Example** (Reading an address as its lines)
+   *
+   * ```ts import.meta.vitest
+   * import { Page } from "@usestrider/browser"
+   * import { Effect } from "effect"
+   *
+   * const addressLines = Effect.fn("addressLines")(function*(page: Page.ReadonlyPage) {
+   *   const text = yield* page.locator("address").readInnerText
+   *   return text.split("\n")
+   * })
+   * ```
+   */
+  readonly readInnerText: Effect.Effect<string, LocatorError | Target.TargetGone | Deadline.Timeout>
   /**
    * The value of the one matching form control.
    *
@@ -1036,6 +1070,12 @@ export interface ReadonlyLocator
   readonly all: Effect.Effect<ReadonlyArray<ReadonlyLocator>, LocatorError | Target.TargetGone | Deadline.Timeout>
   /**
    * A snapshot of the one match's subtree.
+   *
+   * **Gotchas**
+   *
+   * The subtree follows `aria-owns`: it includes the elements the match and its descendants own, anywhere in the
+   * owner's own document or shadow root, where `aria-owns` ids resolve, and leaves out an element inside it that an
+   * element outside it owns.
    *
    * **Example** (Describing the cart to an agent)
    *

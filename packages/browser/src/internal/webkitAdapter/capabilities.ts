@@ -193,6 +193,7 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
         "a context's list is the cookies its pages' documents and resources are sent"
       ]),
       entry("cookies.partitioned", "unsupported", ["WebKit doesn't report partitioned cookies"]),
+      entry("cookies.nameless", "supported"),
       entry("storageState.opfs", "unsupported", [
         "the MiniBrowser has no navigator.storage, so no origin-private file system"
       ]),
@@ -332,7 +333,9 @@ export const launchedCapabilities = (info: Browser.Info, video = false) => {
     "input.sideButtons": ["unsupported", [
       "WebKitGTK's Automation delivers the back and forward buttons as the middle button"
     ]],
-    "input.dragAndDrop": ["unsupported", ["untested with Automation's pointer"]],
+    "input.dragAndDrop": ["unsupported", [
+      "WebKitGTK hands a started drag to GTK's drag and drop, which Automation's synthesized mouse doesn't drive"
+    ]],
     "input.touch": ["unsupported", ["WebKitGTK builds its Automation without touch"]],
     prompts: ["partial", ["a dialog's kind and default text aren't reported"]],
     "prompts.kind": ["unsupported", [
