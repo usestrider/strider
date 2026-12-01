@@ -21,6 +21,7 @@ import * as DeclarationCleanup from "../declarationCleanup.ts"
 import * as Declarations from "../declarations.ts"
 import * as Operation from "../operation.ts"
 import * as ProtocolClient from "../protocolClient.ts"
+import * as TimeZone from "../timeZone.ts"
 import * as Shim from "../webSocketShim.ts"
 import * as Cleanup from "./cleanup.ts"
 import * as HostBridge from "./hostBridge.ts"
@@ -201,6 +202,12 @@ const applyScripts = Effect.fnUntraced(function*(state: State) {
   yield* lock.withPermits(1)(reconcileScripts(state))
 })
 
+/** A time zone as written, which the declaration checked, in the form Firefox takes. */
+const zoneForBidi = (timeZone: string) => {
+  const zone = TimeZone.parse(timeZone)
+  return zone === undefined ? timeZone : TimeZone.bidi(zone)
+}
+
 /**
  * Updates viewport defaults for future pages, then resolves existing pages through the registry. BiDi's user
  * context command overwrites existing page settings, and clearing a page restores the browser default rather
@@ -281,7 +288,7 @@ export const applyKind = (
       }))
     case "TimeZone":
       return state.send(Emulation.setTimezoneOverride({
-        timezone: override?._tag === "TimeZone" ? override.timeZone : null,
+        timezone: override?._tag === "TimeZone" ? zoneForBidi(override.timeZone) : null,
         ...where
       }))
     case "Geolocation":
