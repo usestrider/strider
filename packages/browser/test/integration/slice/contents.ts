@@ -609,17 +609,19 @@ export const contents = (
           })
           const methods = (entries: ReadonlyArray<ConsoleMessage.ConsoleMessage>) =>
             entries.map((entry) => entry.source._tag === "Page" ? entry.source.method : entry.source.category)
-          const done = yield* ConsoleMessage.next(page, { text: "page done" })
+          const done = yield* ConsoleMessage.next(page, { text: "page done" }).pipe(Deadline.within("5 seconds"))
           yield* page.goto(fixtureUrl(origin, `<script>${calls};console.log('page done')</script>`))
-          yield* done.pipe(Deadline.within("5 seconds"))
+          yield* done
           const fromPage = (yield* ConsoleMessage.history(page)).entries
           assert.deepStrictEqual(methods(fromPage), expected, "from the page")
-          const workerDone = yield* ConsoleMessage.next(page, { text: "worker done" })
+          const workerDone = yield* ConsoleMessage.next(page, { text: "worker done" }).pipe(
+            Deadline.within("5 seconds")
+          )
           yield* page.evaluateInMainWorld(
             (source) => void new Worker(URL.createObjectURL(new Blob([source]))),
             `${calls};console.log('worker done');self.close()`
           )
-          yield* workerDone.pipe(Deadline.within("5 seconds"))
+          yield* workerDone
           const fromWorker = (yield* ConsoleMessage.history(page)).entries.slice(fromPage.length)
           assert.deepStrictEqual(methods(fromWorker), expected, "from a dedicated worker")
         }), timeout)
