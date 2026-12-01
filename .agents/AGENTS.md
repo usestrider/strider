@@ -78,7 +78,9 @@ and stock WebKit, and every member the API declares is built. One declared befor
   change a correction or an annotation and run `pnpm codegen:protocol`. A correction says what the spec states,
   what the wire does, and the evidence. On a roll, `pnpm codegen:audit` lists the corrections the new spec has
   absorbed. `keyboards/source/` holds Unicode CLDR's keyboard layouts, which `pnpm codegen:keyboards` turns into
-  `packages/browser/src/internal/keyboardLayouts.ts`. `devices/source/` holds Chrome DevTools' device list
+  `packages/browser/src/internal/keyboardLayouts.ts`. `timezones/source/` holds the IANA time zone database's
+  names, which `pnpm codegen:timezones` turns into `packages/browser/src/internal/timeZones.ts`; a roll checks them
+  against the pinned Firefox's list (`packages/browser/test/TimeZone.test.ts`). `devices/source/` holds Chrome DevTools' device list
   (`EmulatedDevices.ts`), which `pnpm codegen:devices` turns into `packages/browser/src/internal/deviceDescriptors.ts`,
   with the pinned Chromium's version in its user agents, so a Chromium roll reruns it. Each `source/` keeps its license beside it; a new source
   whose output is published adds its notice to `packages/browser/THIRD_PARTY_NOTICES.md`, and a roll updates it.
@@ -105,6 +107,7 @@ Use the narrowest check that covers the change:
 | A new, renamed or removed module                                                  | `pnpm codegen`, then `pnpm check`                                                                                                        |
 | Protocol corrections or annotations                                               | `pnpm codegen:protocol`, then `pnpm check` and `pnpm test --run packages/browser/test/Drift.test.ts`                                     |
 | Keyboard layouts                                                                  | `pnpm codegen:keyboards`, then `pnpm test --run packages/browser/test/Keys.test.ts`                                                      |
+| Time zone names                                                                   | `pnpm codegen:timezones`, then `pnpm test --run packages/browser/test/TimeZone.test.ts`                                                  |
 | Runtime behavior                                                                  | `pnpm test --run <file>`                                                                                                                 |
 | The protocol client or transports                                                 | `pnpm test --run packages/browser/test/CdpConnection.test.ts packages/browser/test/ProtocolClient.test.ts`, then `pnpm test:integration` |
 | A backend adapter or launcher                                                     | `pnpm test:integration`                                                                                                                  |

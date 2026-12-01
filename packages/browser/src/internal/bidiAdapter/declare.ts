@@ -21,6 +21,8 @@ import * as DeclarationCleanup from "../declarationCleanup.ts"
 import * as Declarations from "../declarations.ts"
 import * as Operation from "../operation.ts"
 import * as ProtocolClient from "../protocolClient.ts"
+import * as TimeZone from "../timeZone.ts"
+import * as Shim from "../webSocketShim.ts"
 import * as Cleanup from "./cleanup.ts"
 import * as HostBridge from "./hostBridge.ts"
 import { bidiHeaders, coveringPattern } from "./mapping.ts"
@@ -70,6 +72,59 @@ const removePreloads = Effect.fnUntraced(function*(state: State, scripts: State[
   return retained
 })
 
+/** The secret a session's routing preload scripts find a document's shim with, made once per session. */
+const secrets = new WeakMap<State, string>()
+
+/**
+ * Registers WebSocket routing's preload scripts, one for each scope, with the routes of that scope. A document
+ * shares one routing holder among them, so the host reaches every route through it, whatever order they run in and
+ * whichever registration they come from: a reconciliation adds the new scripts before it removes the old, so a
+ * document created in between runs both. Each script asks the constructor of a shim already in the document for its
+ * holder with a secret only the session's scripts hold, and installs a shim only if none answers; nothing is put on
+ * the page global. Each then removes from the holder the routes the host no longer had when it was registered, so an
+ * older script's run leaves none behind once the newer scripts have run.
+ */
+const addRoutingScripts = Effect.fnUntraced(function*(
+  state: State,
+  entries: ReadonlyArray<
+    Declarations.Registered & { declaration: Extract<Adapter.Declaration, { _tag: "InitScript" }> }
+  >,
+  next: Array<State["preloads"][number]>
+) {
+  let secret = secrets.get(state)
+  if (secret === undefined) {
+    secret = `strider-routing:${crypto.randomUUID()}`
+    secrets.set(state, secret)
+  }
+  const groups = new Map<string, Array<(typeof entries)[number]>>()
+  for (const entry of entries) {
+    if (entry.declaration.hostBridge === undefined) continue
+    const key = JSON.stringify(entry.scope)
+    groups.set(key, [...groups.get(key) ?? [], entry])
+  }
+  const live = entries.flatMap((entry) =>
+    entry.declaration.hostBridge !== undefined && Shim.isRoute(entry.declaration.source)
+      ? [entry.declaration.hostBridge.token]
+      : []
+  )
+  for (const routes of groups.values()) {
+    const scope = routes[0]!.scope
+    const routing = routes.some((route) => Shim.isRoute(route.declaration.source))
+    const bridges = routes.map((route) => route.declaration.hostBridge!)
+    const bindings = bridges.map((bridge, index) => `globalThis[${JSON.stringify(bridge.name)}] = sends[${index}];`)
+      .join("\n")
+    const body = routes.map((route) => route.declaration.source).join("\n")
+    const prologue = routing ? Shim.join(secret) : `let ${Shim.holder};`
+    const epilogue = routing ? Shim.retain(live) : ""
+    const { script } = yield* state.send(Script.addPreloadScript({
+      functionDeclaration: `(...sends) => { ${prologue} ${bindings} ${body} ${epilogue} }`,
+      arguments: bridges.map(HostBridge.channel),
+      ...scopeParams(state, scope)
+    }))
+    next.push({ script, declaration: routes[0]!.id, owners: routes.map((route) => route.id) })
+  }
+})
+
 /**
  * Registers the preload scripts for the scopes in order, environment phase first and broader scopes first. Any
  * change registers them all again, which only affects documents created after it.
@@ -97,25 +152,12 @@ const reconcileScripts = Effect.fnUntraced(function*(state: State) {
   const previous = state.preloads
   const next: Array<State["preloads"][number]> = []
   const installed = yield* Effect.gen(function*() {
-    const routingScopes = new Set<string>()
+    let routed = false
     for (const entry of entries) {
       if (entry.declaration.hostBridge !== undefined) {
-        const key = JSON.stringify(entry.scope)
-        if (routingScopes.has(key)) continue
-        routingScopes.add(key)
-        const routes = entries.filter((candidate) =>
-          candidate.declaration.hostBridge !== undefined && JSON.stringify(candidate.scope) === key
-        )
-        const bridges = routes.map((route) => route.declaration.hostBridge!)
-        const bindings = bridges.map((bridge, index) => `globalThis[${JSON.stringify(bridge.name)}] = sends[${index}];`)
-          .join("\n")
-        const body = routes.map((route) => route.declaration.source).join("\n")
-        const { script } = yield* state.send(Script.addPreloadScript({
-          functionDeclaration: `(...sends) => { let __strider_webSocketRouting__; ${bindings} ${body} }`,
-          arguments: bridges.map(HostBridge.channel),
-          ...scopeParams(state, entry.scope)
-        }))
-        next.push({ script, declaration: entry.id, owners: routes.map((route) => route.id) })
+        if (routed) continue
+        routed = true
+        yield* addRoutingScripts(state, entries, next)
         continue
       }
       // Each script is a preload of its own, so what ran is kept where the next can look: a script runs only
@@ -159,6 +201,12 @@ const applyScripts = Effect.fnUntraced(function*(state: State) {
   // Snapshot the registry only after preceding native replacements have completed.
   yield* lock.withPermits(1)(reconcileScripts(state))
 })
+
+/** A time zone as written, which the declaration checked, in the form Firefox takes. */
+const zoneForBidi = (timeZone: string) => {
+  const zone = TimeZone.parse(timeZone)
+  return zone === undefined ? timeZone : TimeZone.bidi(zone)
+}
 
 /**
  * Updates viewport defaults for future pages, then resolves existing pages through the registry. BiDi's user
@@ -240,7 +288,7 @@ export const applyKind = (
       }))
     case "TimeZone":
       return state.send(Emulation.setTimezoneOverride({
-        timezone: override?._tag === "TimeZone" ? override.timeZone : null,
+        timezone: override?._tag === "TimeZone" ? zoneForBidi(override.timeZone) : null,
         ...where
       }))
     case "Geolocation":

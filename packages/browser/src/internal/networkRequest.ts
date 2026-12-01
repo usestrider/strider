@@ -15,7 +15,6 @@ import * as Adapter from "./adapter.ts"
 import * as BaseUrl from "./baseUrl.ts"
 import * as Events from "./events.ts"
 import type * as Model from "./model.ts"
-import * as Redaction from "./redaction.ts"
 import type * as Runtime from "./runtime.ts"
 /**
  * The requests a page or a context makes (`NetworkRequest`): which entries a filter takes, and the headers the
@@ -175,6 +174,7 @@ class Captured<B> extends Inspectable.Class implements NetworkRequest.CapturedRe
   readonly headers: Headers.Headers
   readonly resourceType: NetworkRequest.ResourceType
   readonly initiator: NetworkRequest.Initiator
+  readonly cause: Option.Option<NetworkRequest.Cause>
   readonly at: NetworkRequest.NetworkRequest["at"]
   readonly body: Option.Option<B>
   constructor(request: NetworkRequest.NetworkRequest, body: Option.Option<B>) {
@@ -185,6 +185,7 @@ class Captured<B> extends Inspectable.Class implements NetworkRequest.CapturedRe
     this.headers = request.headers
     this.resourceType = request.resourceType
     this.initiator = request.initiator
+    this.cause = request.cause
     this.at = request.at
     this.body = body
   }
@@ -192,7 +193,7 @@ class Captured<B> extends Inspectable.Class implements NetworkRequest.CapturedRe
     return { _id: "CapturedRequest", ...new NetworkRequest.NetworkRequest(this) }
   }
   [Redactable.symbolRedactable](context: Context.Context<never>): unknown {
-    return Redaction.withUrl("NetworkRequest", new NetworkRequest.NetworkRequest(this), context)
+    return new NetworkRequest.NetworkRequest(this)[Redactable.symbolRedactable](context)
   }
 }
 

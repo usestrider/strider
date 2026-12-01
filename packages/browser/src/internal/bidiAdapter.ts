@@ -147,6 +147,9 @@ export const capabilities = (info: Browser.Info, ownership: Adapter.ConnectOptio
         "a frame's messages name no frame while it has a dedicated worker running, since Firefox sends the worker's " +
         "messages as its owner's"
       ]),
+      entry("requests.cause", "partial", [
+        "every request's cause is `Other`, since Firefox reports every request's initiator as `other`"
+      ]),
       entry("prompts", "supported"),
       entry("prompts.kind", "supported"),
       entry("navigation.sameDocument", "supported"),
@@ -238,9 +241,11 @@ export const capabilities = (info: Browser.Info, ownership: Adapter.ConnectOptio
       entry("permissions", "supported", ["granted per origin; reset sets the ones granted here back to prompt"]),
       entry("permissions.anyOrigin", "unsupported", ["WebDriver BiDi grants a permission to one origin"]),
       entry("interception.responseBody", "unsupported", [
-        "WebDriver BiDi has no body for a response paused as it starts"
+        "Firefox's network.getData doesn't answer for a response paused as it starts until it's continued"
       ]),
-      entry("interception.responseFulfill", "unsupported", ["Firefox doesn't implement network.provideResponse there"]),
+      entry("interception.responseFulfill", "unsupported", [
+        "Firefox refuses network.provideResponse's body and status there as an unsupported operation"
+      ]),
       entry("interception.responseHeaders", "supported"),
       entry("interception.continueUrl", "unsupported", ["Firefox aborts a request continued with a new URL"]),
       entry("interception.abortReason", "unsupported", ["WebDriver BiDi has one failure for every reason"]),
