@@ -5,7 +5,7 @@
 import * as NodeServices from "@effect/platform-node/NodeServices"
 import * as NodeSocket from "@effect/platform-node/NodeSocket"
 import { assert, describe, layer } from "@effect/vitest"
-import { Browser, BrowserWorker, Deadline, Expect, Ledger } from "@usestrider/browser"
+import { Browser, BrowserWorker, Deadline, Dialog, Expect, Ledger } from "@usestrider/browser"
 import * as BrowserCdp from "@usestrider/browser/cdp/Browser"
 import * as Page from "@usestrider/browser/cdp/Page"
 import * as Runtime from "@usestrider/browser/cdp/Runtime"
@@ -38,6 +38,33 @@ const timeout = 60_000
 describe("Chromium adapter, CDP only", () => {
   layer(Layer.mergeAll(NodeServices.layer, NodeSocket.layerWebSocketConstructor), { excludeTestServices: true })(
     (it) => {
+      it.effect("captures a page with an open alert in a cross-site frame", () =>
+        Effect.gen(function*() {
+          const { crossSite, origin } = yield* site
+          const fixtureUrl = (origin: string, html: string) => `${origin}/fixture?html=${encodeURIComponent(html)}`
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* Browser.newPage({ dialogs: "leaveOpen" })
+            yield* page.goto(
+              fixtureUrl(origin, `<iframe id="frame" src="${fixtureUrl(crossSite, "<p>inner</p>")}"></iframe>`),
+              { waitUntil: "load" }
+            )
+            const release = yield* Deferred.make<void>()
+            yield* Dialog.handle(
+              page,
+              (dialog) => Deferred.await(release).pipe(Effect.andThen(Dialog.dismissAll(dialog)))
+            )
+            const frame = yield* page.frame(page.locator("#frame")).resolve
+            const next = yield* Dialog.next(page)
+            yield* frame.evaluateInMainWorld(() => alert("capture")).pipe(Effect.exit, Effect.forkScoped)
+            yield* next
+            const png = yield* page.screenshot({ caret: "initial" }).pipe(
+              Deadline.within("5 seconds"),
+              Effect.ensuring(Deferred.succeed(release, undefined))
+            )
+            assert.isAbove(png.length, 0)
+          }))
+        }).pipe(Effect.provide(Chromium.layer({ executablePath: executable }))), timeout)
+
       it.effect("captures while a cross-site frame navigates during drawing preparation", () =>
         Effect.gen(function*() {
           const served = yield* site

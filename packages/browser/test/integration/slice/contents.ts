@@ -11,7 +11,6 @@ import {
   ConsoleMessage,
   CookieJar,
   Deadline,
-  Dialog,
   Expect,
   JSHandle,
   Locator,
@@ -4841,32 +4840,6 @@ export const contents = (
               )
             )
             const png = yield* page.screenshot().pipe(Deadline.within("5 seconds"))
-            assert.isAbove(png.length, 0)
-          }))
-        }), timeout)
-
-      it.effect("captures a page with an open alert in a cross-site frame", () =>
-        Effect.gen(function*() {
-          const { crossSite, origin } = yield* site
-          yield* Effect.scoped(Effect.gen(function*() {
-            const page = yield* Browser.newPage({ dialogs: "leaveOpen" })
-            yield* page.goto(
-              fixtureUrl(origin, `<iframe id="frame" src="${fixtureUrl(crossSite, "<p>inner</p>")}"></iframe>`),
-              { waitUntil: "load" }
-            )
-            const release = yield* Deferred.make<void>()
-            yield* Dialog.handle(
-              page,
-              (dialog) => Deferred.await(release).pipe(Effect.andThen(Dialog.dismissAll(dialog)))
-            )
-            const frame = yield* page.frame(page.locator("#frame")).resolve
-            const next = yield* Dialog.next(page)
-            yield* frame.evaluateInMainWorld(() => alert("capture")).pipe(Effect.exit, Effect.forkScoped)
-            yield* next
-            const png = yield* page.screenshot({ caret: "initial" }).pipe(
-              Deadline.within("5 seconds"),
-              Effect.ensuring(Deferred.succeed(release, undefined))
-            )
             assert.isAbove(png.length, 0)
           }))
         }), timeout)
