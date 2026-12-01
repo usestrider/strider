@@ -65,7 +65,9 @@ export const scriptTags = <R>(
       Effect.gen(function*() {
         const served = yield* site
         const page = yield* newPage
-        yield* page.goto(`${served.origin}/held-page?key=script-timeout&html=${encodeURIComponent("<body>x</body>")}`)
+        yield* page.goto(`${served.origin}/held-page?key=script-timeout&html=${encodeURIComponent("<body>x</body>")}`, {
+          waitUntil: "commit"
+        })
         assert.isTrue(yield* page.evaluateInMainWorld(() => document.documentElement === null))
         const exit = yield* page.addScriptTag({ source: "window.afterTimeout = true" }).pipe(
           Deadline.within("1 second"),
@@ -86,7 +88,9 @@ export const scriptTags = <R>(
       Effect.gen(function*() {
         const served = yield* site
         const page = yield* newPage
-        yield* page.goto(`${served.origin}/held-page?key=script&html=${encodeURIComponent("<body>x</body>")}`)
+        yield* page.goto(`${served.origin}/held-page?key=script&html=${encodeURIComponent("<body>x</body>")}`, {
+          waitUntil: "commit"
+        })
         // The navigation has committed, and the HTML after the doctype is still held back
         assert.isTrue(yield* page.evaluateInMainWorld(() => document.documentElement === null))
         const added = yield* page.addScriptTag({ source: "window.early = document.currentScript.parentNode.nodeName" })

@@ -53,7 +53,8 @@ export const styleTags = (name: string, backend: Layer.Layer<Browser.Browser, un
             const served = yield* site
             const page = yield* newPage
             yield* page.goto(
-              `${served.origin}/held-page?key=style-timeout&html=${encodeURIComponent("<body>x</body>")}`
+              `${served.origin}/held-page?key=style-timeout&html=${encodeURIComponent("<body>x</body>")}`,
+              { waitUntil: "commit" }
             )
             assert.isTrue(yield* page.evaluateInMainWorld(() => document.documentElement === null))
             const exit = yield* page.addStyleTag({ source: "body { color: rgb(61, 62, 63) }" }).pipe(
@@ -72,7 +73,9 @@ export const styleTags = (name: string, backend: Layer.Layer<Browser.Browser, un
           Effect.gen(function*() {
             const served = yield* site
             const page = yield* newPage
-            yield* page.goto(`${served.origin}/held-page?key=style&html=${encodeURIComponent("<body>x</body>")}`)
+            yield* page.goto(`${served.origin}/held-page?key=style&html=${encodeURIComponent("<body>x</body>")}`, {
+              waitUntil: "commit"
+            })
             // The navigation has committed, and the HTML after the doctype is still held back
             assert.isTrue(yield* page.evaluateInMainWorld(() => document.documentElement === null))
             const added = yield* page.addStyleTag({ source: "body { color: rgb(61, 62, 63) }" }).pipe(Effect.forkChild)
@@ -123,7 +126,7 @@ export const styleTags = (name: string, backend: Layer.Layer<Browser.Browser, un
         Effect.gen(function*() {
           const served = yield* site
           const page = yield* newPage
-          yield* page.goto(`${served.origin}/fixture?html=x`)
+          yield* page.goto(`${served.origin}/fixture?html=x`, { waitUntil: "load" })
           const error = yield* page.addStyleTag({ url: "http://[" }).pipe(Effect.flip)
           assert.strictEqual(error._tag, "PageError")
           assert.isFalse(
