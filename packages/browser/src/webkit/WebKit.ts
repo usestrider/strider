@@ -221,10 +221,12 @@ export const layer = (
       Effect.gen(function*() {
         const video = yield* WebKitVideo.settings(options.video)
         // The default context's process accepts insecure certificates from its session's start, and takes the
-        // proxy from its environment; every other context is a process of its own
+        // proxy from its environment, and its device scale, which WebKitGTK reads only at launch; every other context
+        // is a process of its own
         const group = yield* WebKitAutomation.start(LaunchSettings.settings(options), {
           acceptInsecureCerts: options.defaultContext?.acceptInsecureCerts,
-          proxy
+          proxy,
+          deviceScaleFactor: options.defaultContext?.emulation?.viewport?.deviceScaleFactor
         })
         return yield* WebKitAdapter.connect(group.transport, {
           sink,

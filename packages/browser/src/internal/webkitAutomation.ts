@@ -124,8 +124,17 @@ export interface ProcessOptions {
   readonly timeZone?: string | undefined
   /** Whether the session accepts certificates it can't verify, a capability of the session. */
   readonly acceptInsecureCerts?: boolean | undefined
-  /** The device scale factor, a whole number, which WebKitGTK takes at launch (`GDK_SCALE`). */
+  /** The device scale factor, a whole number, which WebKitGTK takes at launch (`GDK_SCALE`); 1 otherwise. */
   readonly deviceScaleFactor?: number | undefined
+}
+
+/**
+ * The device scale a process launches at, which its `GDK_SCALE` is set to over any environment: the one asked for
+ * when it's a whole number, and 1 otherwise, which is what WebKitGTK would make of a fraction.
+ */
+export const launchScale = (options: ProcessOptions): number => {
+  const asked = options.deviceScaleFactor
+  return asked !== undefined && Number.isInteger(asked) && asked >= 1 ? asked : 1
 }
 
 /** A context's browser process, and its Automation session. */
@@ -134,6 +143,8 @@ export interface Process {
   readonly closed: Effect.Effect<Transport.ConnectionLost>
   /** The context's id in the envelope: `default` for the first process. */
   readonly key: string
+  /** The device scale it was launched at (`launchScale`), which nothing changes after. */
+  readonly deviceScaleFactor: number
   readonly browserName: string
   readonly browserVersion: string
   /** The Automation session's root, for the generated `Automation` commands. */
@@ -343,9 +354,7 @@ const spawnProcess = Effect.fnUntraced(function*(
         environment: settings.env,
         env: {
           WEBKIT_INSPECTOR_SERVER: `127.0.0.1:${port}`,
-          ...(options.deviceScaleFactor === undefined || options.deviceScaleFactor === 1
-            ? {}
-            : { GDK_SCALE: String(options.deviceScaleFactor) }),
+          GDK_SCALE: String(launchScale(options)),
           ...(options.proxy === undefined ? {} : proxyEnvironment(options.proxy)),
           ...(options.proxy === undefined ? {} : {
             no_proxy: [...Proxy.loopback, ...options.proxy.bypass].join(","),
@@ -636,6 +645,7 @@ const startProcess = Effect.fnUntraced(function*(
 
   return {
     key,
+    deviceScaleFactor: launchScale(options),
     kill: launched.handle.kill({ killSignal: "SIGKILL" }).pipe(Effect.ignore),
     closed: Deferred.await(ended),
     browserName: browser.browserName,

@@ -243,6 +243,10 @@ export const resizeWindow = (
 
 // ── Contexts and pages ────────────────────────────────────────────────────────────────────────────────────
 
+/** The device scale a context's process launched at: 1 where Strider launched none. */
+export const scaleOfContext = (state: State, context: ContextEntry): number =>
+  state.automation?.process(context.browserContextId ?? "default")?.deviceScaleFactor ?? 1
+
 /** Why stock WebKit refuses a device scale factor other than its context's. */
 export const wholeScales =
   "a whole number, set as the context is created: each context's MiniBrowser takes its scale at launch (GDK_SCALE)"
@@ -254,11 +258,25 @@ export const createUserContextLaunched = Effect.fnUntraced(
     }
     const refused = Option.isSome(options.proxy) ? WebKitAutomation.refuseProxy(options.proxy.value) : undefined
     if (refused !== undefined) return yield* Effect.fail(Kit.unsupported(refused.capability, refused.hint))
-    // Refused before a process starts: WebKitGTK takes its scale at launch, in whole numbers only
-    const scale = options.deviceScaleFactor
-    if (scale !== undefined && !(Number.isInteger(scale) && scale >= 1)) {
+    // Refused before a process starts: WebKitGTK takes its scale at launch, in whole numbers only. The process
+    // launches at the context's own scale, or else the one a viewport for every context declares, and the two
+    // must agree, since nothing changes the scale after
+    const id = state.ids.userContext()
+    const asked = options.deviceScaleFactor
+    if (asked !== undefined && !(Number.isInteger(asked) && asked >= 1)) {
       return yield* Effect.fail(Kit.unsupported("emulation.viewport.deviceScaleFactor", wholeScales))
     }
+    const inherited = state.registry.overrides({ context: id }).get("Viewport")
+    const inheritedScale = inherited?._tag === "Viewport" ? inherited.deviceScaleFactor : undefined
+    if (asked !== undefined && inheritedScale !== undefined && asked !== inheritedScale) {
+      return yield* Effect.fail(
+        Kit.unsupported(
+          "emulation.viewport.deviceScaleFactor",
+          `${wholeScales}; a viewport for every context is at ${inheritedScale}`
+        )
+      )
+    }
+    const scale = asked ?? inheritedScale
     const process = yield* state.automation!.launch({
       acceptInsecureCerts: options.acceptInsecureCerts,
       proxy: Option.getOrUndefined(options.proxy),
@@ -271,11 +289,10 @@ export const createUserContextLaunched = Effect.fnUntraced(
     const entry: ContextEntry = {
       ...(options.requestTiming ? { requestTiming: new Map() } : {}),
       ...(options.requestSizes ? { requestSizes: new Map() } : {}),
-      id: state.ids.userContext(),
+      id,
       browserContextId: process.key,
       isDefault: false,
-      removing: false,
-      ...(scale === undefined || scale === 1 ? {} : { deviceScaleFactor: scale })
+      removing: false
     }
     state.contexts.set(entry.id, entry)
     state.contextsByWk.set(process.key, entry)

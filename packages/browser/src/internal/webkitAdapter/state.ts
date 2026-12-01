@@ -43,8 +43,6 @@ export interface ContextEntry {
   browserContextId: string | undefined
   readonly isDefault: boolean
   removing: boolean
-  /** The device scale factor its process was launched at, which no later declaration changes; 1 when absent. */
-  readonly deviceScaleFactor?: number | undefined
 }
 
 export interface PageEntry {
