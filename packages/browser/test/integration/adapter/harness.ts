@@ -384,6 +384,8 @@ const upgrade = (request: http.IncomingMessage, socket: net.Socket) => {
     })
     return
   }
+  // Takes what the page sends without answering, for messages larger than the echo reads
+  if (request.url?.startsWith("/ws-sink")) return void socket.on("data", () => {})
   socket.on("data", (data: Buffer) => {
     const opcode = data[0]! & 0x0f
     if (opcode === 8) return socket.end()

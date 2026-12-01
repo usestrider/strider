@@ -223,9 +223,11 @@ export const capabilities = (info: Browser.Info, ownership: Adapter.ConnectOptio
       ]),
       entry("webSocketFrames", "unsupported", ["WebDriver BiDi has no WebSocket frame events"]),
       entry("networkConnections", "unsupported", [
-        "WebDriver BiDi reports a WebSocket's handshake as a request, and not its frames or its close"
+        "WebDriver BiDi reports a WebSocket's handshake as a request, and not its frames or its close; " +
+        "observeWebSockets({ implementation: \"script\" }) reports them through a page script"
       ]),
       entry("networkConnections.eventSource", "unsupported", ["WebDriver BiDi reports an EventSource as a request"]),
+      entry("networkConnections.script", "partial", Adapter.scriptConnectionLimitations),
       entry("workers.shared", "unsupported", [
         "Firefox reports a shared worker's realm with no context or user context, and a subscription to a user " +
         "context receives none"

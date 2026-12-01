@@ -15,9 +15,10 @@ import * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
 import * as Deadline from "../Deadline.ts"
 import * as NetworkConnection from "../NetworkConnection.ts"
-import type * as Reason from "../Reason.ts"
+import * as Reason from "../Reason.ts"
 import type * as Target from "../Target.ts"
 import * as Url from "../Url.ts"
+import * as WebSocketObservation from "../WebSocketObservation.ts"
 import * as Adapter from "./adapter.ts"
 import * as BrowserClock from "./browserClock.ts"
 import * as Handlers from "./handlers.ts"
@@ -357,6 +358,75 @@ export const observe = (
       }
     }
     return { remove }
+  })
+
+/** How many registrations watch each context and page, so a subscription knows the script reports its sockets. */
+const watching = new WeakMap<Model.ContextEntry | Model.PageEntry, number>()
+
+/** Whether a script watches a page's sockets, or every page's of a context. */
+export const watched = (target: Model.ContextEntry | Model.PageEntry): boolean =>
+  (watching.get(target) ?? 0) > 0 || ("contextEntry" in target && (watching.get(target.contextEntry) ?? 0) > 0)
+
+/** `Page.observeWebSockets` and `UserContext.observeWebSockets`: `observe`, with its options checked. */
+export const register = (
+  runtime: Runtime.Runtime,
+  entry: Model.ContextEntry,
+  page: Model.PageEntry | undefined,
+  options: WebSocketObservation.Options
+): Effect.Effect<
+  WebSocketObservation.Registration,
+  WebSocketObservation.WebSocketObservationError | Target.TargetGone | Deadline.Timeout,
+  Scope.Scope
+> =>
+  Effect.gen(function*() {
+    const record = yield* Operation.record
+    const adapter = runtime.model.adapter
+    const fail = (reason: WebSocketObservation.WebSocketObservationErrorReason) =>
+      new WebSocketObservation.WebSocketObservationError({ reason, diagnostics: Operation.diagnosticsNow() })
+    if (options?.implementation !== "script") {
+      return yield* Effect.fail(fail(
+        new Reason.InvalidInput({
+          input: "implementation",
+          expected: "\"script\"",
+          hint: "Explicit consent to a main-world constructor shim is required"
+        })
+      ))
+    }
+    // A page's registration reaches no popup, and its page's later documents are watched before their scripts
+    if (
+      page === undefined &&
+      (adapter.info.protocol === "webkit" || (adapter.info.protocol === "cdp" && adapter.ownership === "attached")) &&
+      options.timing !== "bestEffort"
+    ) {
+      return yield* Effect.fail(fail(
+        new Reason.Unsupported({
+          capability: "networkConnections.script",
+          backend: runtime.backend,
+          hint: "New popups cannot be watched before their first script; choose timing: bestEffort explicitly"
+        })
+      ))
+    }
+    const owner = page ?? entry
+    const { remove } = yield* observe(runtime, entry, page, options).pipe(
+      Effect.mapError((error) => {
+        if (error._tag === "TargetGone" || error._tag === "Timeout") return error
+        if (error._tag === "Unsupported") return fail(error)
+        const failure = Operation.fromAdapter(error, record.id, runtime.backend)
+        return failure._tag === "Reason"
+          ? fail(failure.reason as WebSocketObservation.WebSocketObservationErrorReason)
+          : failure.error
+      })
+    )
+    watching.set(owner, (watching.get(owner) ?? 0) + 1)
+    let removed = false
+    const release = Effect.suspend(() => {
+      if (removed) return Effect.void
+      removed = true
+      watching.set(owner, (watching.get(owner) ?? 1) - 1)
+      return remove
+    })
+    yield* Effect.addFinalizer(() => release)
+    return { remove: release }
   }).pipe(
     page === undefined
       ? Operation.named("UserContext.observeWebSockets", { attributes: { "browser.context.id": entry.id } })

@@ -27,6 +27,7 @@ export const page: Access.Members = {
   declarations: new Set([
     "route",
     "routeWebSocket",
+    "observeWebSockets",
     "addInitScript",
     "exposeBinding",
     "addLocatorHandler",
@@ -41,6 +42,7 @@ export const context: Access.Members = {
   declarations: new Set([
     "route",
     "routeWebSocket",
+    "observeWebSockets",
     "addInitScript",
     "exposeBinding",
     "emulate",

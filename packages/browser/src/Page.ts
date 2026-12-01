@@ -55,6 +55,7 @@ import * as Target from "./Target.ts"
 import * as Url from "./Url.ts"
 import type * as UserContext from "./UserContext.ts"
 import type * as Watchable from "./Watchable.ts"
+import type * as WebSocketObservation from "./WebSocketObservation.ts"
 import type * as WebSocketRoute from "./WebSocketRoute.ts"
 
 const TypeId = "~@usestrider/browser/Page"
@@ -1688,6 +1689,43 @@ export interface Page extends ReadonlyPage {
     WebSocketRoute.Registration,
     WebSocketRoute.WebSocketRouteError | Target.TargetGone | Deadline.Timeout,
     Scope.Scope | R
+  >
+  /**
+   * Watches this page's WebSockets through a page script for the caller's scope, so their messages and closes are
+   * reported as `NetworkConnection`s, on Firefox too.
+   *
+   * **Details**
+   *
+   * Takes the same options as `UserContext.observeWebSockets`, and needs the same explicit script consent. It covers
+   * the page's open documents, from now on, and its later ones, not its popups or the context's other pages. While
+   * it is in place, a `NetworkConnection` subscription on this page is accepted on Firefox. Since it reaches no
+   * popup, the default timing works on every backend.
+   *
+   * **Gotchas**
+   *
+   * The same as `UserContext.observeWebSockets`: sockets already open, saved constructors, `WebSocketStream`,
+   * shared and service workers, EventSource, and mocked sockets aren't reported, and frames are messages, not wire
+   * frames.
+   *
+   * **Example** (Counting the messages a page receives)
+   *
+   * ```ts import.meta.vitest
+   * import { NetworkConnection, Page } from "@usestrider/browser"
+   * import { Effect } from "effect"
+   *
+   * const watch = Effect.fn("watch")(function*(page: Page.Page) {
+   *   yield* page.observeWebSockets({ implementation: "script" })
+   *   yield* page.goto("https://example.com/chat")
+   *   return yield* NetworkConnection.history(page, { kind: "webSocket" })
+   * })
+   * ```
+   */
+  observeWebSockets(
+    options: WebSocketObservation.Options
+  ): Effect.Effect<
+    WebSocketObservation.Registration,
+    WebSocketObservation.WebSocketObservationError | Target.TargetGone | Deadline.Timeout,
+    Scope.Scope
   >
   /**
    * Dismisses an overlay before actionability checks and waiting assertion checks while this scope lives.

@@ -11,6 +11,7 @@ import * as EventModule from "./eventModule.ts"
 import * as Filters from "./filters.ts"
 import * as Handles from "./handles.ts"
 import type * as Model from "./model.ts"
+import * as WebSocketObservations from "./webSocketObservations.ts"
 
 export const { history, next, stream } = EventModule.make<
   Page.ObservedPage | UserContext.ObservedUserContext,
@@ -24,7 +25,9 @@ export const { history, next, stream } = EventModule.make<
     const found = Handles.target(target)
     const runtime = found.behind.runtime
     const wanted = filter?.kind
-    return Filters.requires(runtime, operation, "networkConnections").pipe(
+    // A page script watching the target's sockets reports them where the browser can't
+    const watched = wanted !== "eventSource" && WebSocketObservations.watched(found.behind.entry)
+    return (watched ? Effect.void : Filters.requires(runtime, operation, "networkConnections")).pipe(
       Effect.andThen(
         wanted === "eventSource" ? Filters.requires(runtime, operation, "networkConnections.eventSource") : Effect.void
       ),

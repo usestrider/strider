@@ -43,6 +43,7 @@ import * as StorageState from "./StorageState.ts"
 import type * as Target from "./Target.ts"
 import type * as Url from "./Url.ts"
 import type * as Watchable from "./Watchable.ts"
+import type * as WebSocketObservation from "./WebSocketObservation.ts"
 import type * as WebSocketRoute from "./WebSocketRoute.ts"
 
 /**
@@ -407,6 +408,47 @@ export interface UserContext extends ObservedUserContext {
     WebSocketRoute.Registration,
     WebSocketRoute.WebSocketRouteError | Target.TargetGone | Deadline.Timeout,
     Scope.Scope | R
+  >
+  /**
+   * Watches the WebSockets of every page of this context through a page script for the caller's scope, so their
+   * messages and closes are reported as `NetworkConnection`s, on Firefox too.
+   *
+   * **Details**
+   *
+   * Requires explicit script consent. The script also reaches loaded documents, from now on. While it is in place,
+   * a `NetworkConnection` subscription on this context or one of its pages is accepted on Firefox, which otherwise
+   * refuses it. On Chromium and WebKit, the script's reports come in addition to the browser's own. WebKit and
+   * attached Chromium require explicit bestEffort timing, since they can't reach a new popup before its first
+   * script. Only dedicated workers started later are covered.
+   *
+   * **Gotchas**
+   *
+   * Sockets already open, constructors saved before registration, `WebSocketStream`, shared and service workers,
+   * EventSource, and sockets a `routeWebSocket` mock answers aren't reported. Frames are the messages the page's
+   * script sends and receives, with no ping, pong or fragment frames, and one over 1 MiB is `Omitted`. A failed
+   * handshake fails with a fixed message. A flood past the report bound fails the connection's `frames` with
+   * `EventOverflow`. Page scripts can see and interfere with the replacement.
+   *
+   * **Example** (Reading a socket's messages on Firefox)
+   *
+   * ```ts import.meta.vitest
+   * import { NetworkConnection, Page } from "@usestrider/browser"
+   * import { Effect } from "effect"
+   *
+   * const firstSocket = Effect.fn("firstSocket")(function*(page: Page.Page) {
+   *   yield* page.context.observeWebSockets({ implementation: "script" })
+   *   const opened = yield* NetworkConnection.next(page.context, { kind: "webSocket" })
+   *   yield* page.goto("https://example.com/chat")
+   *   return yield* opened
+   * })
+   * ```
+   */
+  observeWebSockets(
+    options: WebSocketObservation.Options
+  ): Effect.Effect<
+    WebSocketObservation.Registration,
+    WebSocketObservation.WebSocketObservationError | Target.TargetGone | Deadline.Timeout,
+    Scope.Scope
   >
   /**
    * Exposes a host function that every page of this context, its popups and its frames, call as `window[name](...)`, while the registration lives.
