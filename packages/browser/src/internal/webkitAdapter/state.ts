@@ -63,12 +63,13 @@ export interface PageEntry {
   dialog: Adapter.ObligationId | undefined
   viewportFailure?: Adapter.AdapterError | undefined
   /**
-   * Why the page couldn't keep the focus its context emulates, which every operation on it but closing it fails with.
+   * Why the adapter's setup of the page failed, such as its not keeping the focus its context emulates, or its
+   * pairing being rejected: every operation on it but closing it, and answering its dialogs, fails with it.
    */
   focusFailure?: Adapter.AdapterError | undefined
   /**
-   * Done once the adapter's own setup of a page it didn't create, such as a popup's focus, has settled; operations on
-   * the page wait for it.
+   * Done once the adapter's own setup of a page it didn't create, such as a popup's focus, has settled, with any
+   * failure of it kept in `focusFailure`; operations on the page wait for it. The page's ending settles it too.
    */
   initialization?: Deferred.Deferred<void> | undefined
   closing: L1Target.CloseReason | undefined
@@ -423,6 +424,15 @@ const pageGone = (state: State, id: L1Target.NavigableId) =>
 /** A live page, whether or not its setup settled: for closing it, which works whatever its setup came to. */
 export const livePageOf = (state: State, id: L1Target.NavigableId): Effect.Effect<PageEntry, Adapter.AdapterError> =>
   Kit.lookup(state.ids, state.pages, id, () => pageGone(state, id), (page) => !page.ended)
+
+/**
+ * Settles a page's setup with its outcome: a failure, the setup's interruption included, is kept for operations on
+ * the page to fail with. The first outcome kept stays.
+ */
+export const settleInitialization = (page: PageEntry, failure: Adapter.AdapterError | undefined) => {
+  if (failure !== undefined && page.focusFailure === undefined) page.focusFailure = failure
+  if (page.initialization !== undefined) Deferred.doneUnsafe(page.initialization, Effect.void)
+}
 
 /** The page once the adapter's setup of it has settled, failing with why where its setup failed. */
 export const initialized = (page: PageEntry): Effect.Effect<PageEntry, Adapter.AdapterError> => {

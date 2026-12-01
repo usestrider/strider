@@ -10,8 +10,10 @@
  *   with), enables `Runtime`, applies the declarations in force, and resumes it with `Target.resume`, in a
  *   finalizer. A worker waits the same way until `Worker.initialized`.
  */
+import * as Cause from "effect/Cause"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
+import * as Exit from "effect/Exit"
 import * as Option from "effect/Option"
 import * as Protocol from "../../protocol/Protocol.ts"
 import * as L1Target from "../../Target.ts"
@@ -40,6 +42,7 @@ import {
   type PageEntry,
   placement,
   type RealmEntry,
+  settleInitialization,
   type State,
   type TargetEntry,
   type WorkerEntry
@@ -376,7 +379,21 @@ export const snapshot = Effect.fnUntraced(function*(
           Deferred.doneUnsafe(page.ready, Effect.void)
           if (focusing) {
             state.buffer.start(
-              pageHandleOf(state, page).pipe(Effect.ensuring(Deferred.succeed(initialization, undefined)))
+              pageHandleOf(state, page).pipe(
+                Effect.onExit((exit) =>
+                  Effect.sync(() =>
+                    settleInitialization(
+                      page,
+                      Exit.isSuccess(exit)
+                        ? undefined
+                        : Option.getOrElse(
+                          Cause.findErrorOption(exit.cause),
+                          () => Kit.gone({ _tag: "Page", id: page.id }, page.closing ?? new L1Target.Vanished({}))
+                        )
+                    )
+                  )
+                )
+              )
             )
           }
         }

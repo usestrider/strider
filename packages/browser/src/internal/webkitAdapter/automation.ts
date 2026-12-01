@@ -118,6 +118,16 @@ export const pageHandleOf = Effect.fnUntraced(function*(state: State, page: Page
   )
 })
 
+/**
+ * The page's handle, without waiting for a pairing in progress where it's already known: for closing the page and
+ * answering its dialogs, which a pairing's own setup, such as giving the page focus, may be waiting on.
+ */
+export const knownPageHandleOf = (state: State, page: PageEntry) =>
+  Effect.suspend(() => {
+    const known = state.pageHandles.get(page)
+    return known === undefined ? pageHandleOf(state, page) : Effect.succeed(known)
+  })
+
 const hasFocus = "function() { return document.hasFocus() }"
 
 /** Whether the context's emulated focus covers the page. */
@@ -505,7 +515,7 @@ export const closePageLaunched = Effect.fnUntraced(
         Kit.unsupported("close.runBeforeUnload", "stock WebKit's Automation closes a page without asking it")
       )
     }
-    const handle = yield* pageHandleOf(state, page)
+    const handle = yield* knownPageHandleOf(state, page)
     const process = yield* processOfContext(state, page.context)
     page.closing = new L1Target.PageClosed({ by: "command", reason: options.reason })
     yield* automationOf(process, Automation.closeBrowsingContext({ handle }))
