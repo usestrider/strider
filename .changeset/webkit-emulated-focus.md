@@ -2,4 +2,4 @@
 "@usestrider/browser": patch
 ---
 
-`focus: "emulated"` works on a WebKit Strider launches: each page of the context, and each popup it opens, gets the system's focus, so every page reports `document.hasFocus()`, runs its focus handlers, and matches `:focus`. Every page keeps focus only on a display with no window manager, such as Xvfb; where a window manager takes focus from the context's other pages, creating the page fails with `Unsupported` (`emulation.focus`). Firefox, and a WebKit Strider attaches to, still refuse it.
+`focus: "emulated"` works on a WebKit Strider launches: each page of the context, and each popup it opens, gets the system's focus, so every page reports `document.hasFocus()`, runs its focus handlers, and matches `:focus`. Every page keeps focus only on a display with no window manager, such as Xvfb; where a window manager takes focus from the context's other pages, creating the page fails with `Unsupported` (`emulation.focus`), and for a popup, every operation on it but closing it does. Firefox, and a WebKit Strider attaches to, still refuse it.
