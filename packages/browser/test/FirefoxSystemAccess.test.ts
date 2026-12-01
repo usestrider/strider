@@ -113,7 +113,9 @@ const confirming = () => {
     navigables: new Map([["tab-1", page]]),
     navigablesById: new Map([["p1", page]]),
     systemAccess: { _tag: "Present", chrome: "chrome-1" },
-    send: (command: { readonly params: { readonly expression: string } }) => {
+    send: (command: { readonly method: string; readonly params: { readonly expression: string } }) => {
+      // A tab whose confirmation fails is closed, which this connection answers without logging
+      if (command.method === "browsingContext.close") return Effect.succeed({})
       const expression = command.params.expression
       if (expression.includes("const observers")) {
         return Effect.succeed(answer({ type: "boolean", value: expression.includes("if (true)") }))
@@ -241,6 +243,43 @@ describe("Firefox scripts-off confirmation", () => {
       assert.deepStrictEqual(facts.map((fact) => fact._tag), ["PageInitializationFailed"])
       assert.include(facts[0]!.description, "BrowsingContext.allowJavascript")
       assert.include(facts[0]!.description, "tab-1")
+    }))
+
+  it.effect("closes a new tab whose scripts-off confirmation fails, keeping the failure", () =>
+    Effect.gen(function*() {
+      const facts: Array<{ readonly _tag: string }> = []
+      const closed: Array<unknown> = []
+      const context = { id: "c1", bidi: "uc-1", removing: false }
+      const page = { id: "p1", bidi: "tab-1", context, removed: false, confirmation: Deferred.makeUnsafe<void>() }
+      const state = {
+        systemAccess: { _tag: "Present", chrome: "chrome-1" },
+        registry: {
+          overrides: () => new Map([["JavaScriptEnabled", { _tag: "JavaScriptEnabled", enabled: false }]])
+        },
+        send: (command: { readonly method: string; params: { expression: string } }) =>
+          Effect.sync(() => {
+            if (command.method === "browsingContext.close") {
+              closed.push(command.params)
+              return {}
+            }
+            const tab = { allowJavascript: true }
+            const value = runInNewContext(command.params.expression, {
+              window: {},
+              ChromeUtils: { importESModule: () => ({ NavigableManager: { getBrowsingContextById: () => tab } }) }
+            })
+            return { type: "success", realm: "r", result: { type: typeof value, value } }
+          }),
+        buffer: { run: (facts: () => void) => Effect.sync(facts), emit: (fact: never) => void facts.push(fact) }
+      } as unknown as State
+      yield* SystemAccess.confirmNewPage(state, page as never)
+      assert.deepStrictEqual(facts.map((fact) => fact._tag), ["PageInitializationFailed"])
+      assert.deepStrictEqual(closed, [{ context: "tab-1" }])
+      const result = yield* Deferred.await(page.confirmation).pipe(Effect.exit)
+      assert.isTrue(Exit.isFailure(result) && Cause.hasDies(result.cause))
+      assert.include(
+        String(Exit.isFailure(result) ? Cause.squash(result.cause) : ""),
+        "BrowsingContext.allowJavascript"
+      )
     }))
 
   it.effect("reports a new page ready when a declaration set its switch on before its confirmation", () =>

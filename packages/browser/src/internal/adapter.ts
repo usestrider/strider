@@ -244,7 +244,9 @@ export type Fact =
     readonly url: Url.Url
     /**
      * The page is published only at its `PageReady`, and never after a `PageInitializationFailed`; until then its
-     * facts fold, but it isn't among its context's pages or its opener's popups.
+     * facts fold, but it isn't among its context's pages or its opener's popups, and its context's event channels
+     * receive nothing of it: what it produced is released at `PageReady` and dropped at the failure, which ends a
+     * wait on its opener's popups with the failure.
      */
     readonly held?: boolean | undefined
   }

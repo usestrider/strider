@@ -16,6 +16,7 @@ import * as Exit from "effect/Exit"
 import * as Semaphore from "effect/Semaphore"
 import * as BrowsingContext from "../../bidi-protocol/BrowsingContext.ts"
 import * as Script from "../../bidi-protocol/Script.ts"
+import * as Cleanup from "./cleanup.ts"
 import type { NavigableEntry, State } from "./state.ts"
 
 /** What the connection found: no channel, the channel with what it needs, or the channel missing an internal. */
@@ -203,9 +204,9 @@ export const scriptsOff = (state: State, page: NavigableEntry) => {
  * Confirms a new top-level tab in a user context with scripts off, which its observer turned off, before the tab
  * is published or `createPage` returns it: `PageReady` once its switch reads `false`, and otherwise
  * `PageInitializationFailed` with the defect naming the switch, which `createPage` dies with, so no page is handed
- * out running scripts. It runs alone among the switch's writes: a failed answer is waived only when a declaration's
- * write has since set this tab's switch on and read it back, never for a declaration not yet applied. A tab gone by
- * then is left to its removal.
+ * out running scripts, and the tab is closed, under cleanup's own bound. It runs alone among the switch's writes: a
+ * failed answer is waived only when a declaration's write has since set this tab's switch on and read it back, never
+ * for a declaration not yet applied. A tab gone by then is left to its removal.
  */
 export const confirmNewPage = (state: State, page: NavigableEntry) => {
   let failure: unknown
@@ -236,17 +237,25 @@ export const confirmNewPage = (state: State, page: NavigableEntry) => {
           })
         )
       )
-  ).pipe(Effect.onExit((exit) =>
-    Effect.sync(() => {
-      if (page.confirmation === undefined) return
-      Deferred.doneUnsafe(
-        page.confirmation,
-        failure !== undefined
-          ? Effect.die(failure)
-          : Exit.isSuccess(exit)
-          ? Effect.void
-          : Effect.die(new Error(`BrowsingContext.allowJavascript on ${page.bidi} was never confirmed`))
-      )
-    })
-  ))
+  ).pipe(
+    // Closed once its failure is reported, so its removal finds it never published; the failure stays the result
+    Effect.andThen(Effect.suspend(() =>
+      failure === undefined
+        ? Effect.void
+        : Cleanup.bounded(state.send(BrowsingContext.close({ context: page.bidi }))).pipe(Effect.ignore)
+    )),
+    Effect.onExit((exit) =>
+      Effect.sync(() => {
+        if (page.confirmation === undefined) return
+        Deferred.doneUnsafe(
+          page.confirmation,
+          failure !== undefined
+            ? Effect.die(failure)
+            : Exit.isSuccess(exit)
+            ? Effect.void
+            : Effect.die(new Error(`BrowsingContext.allowJavascript on ${page.bidi} was never confirmed`))
+        )
+      })
+    )
+  )
 }
