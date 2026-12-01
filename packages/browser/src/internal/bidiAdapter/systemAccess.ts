@@ -183,8 +183,9 @@ export const scriptsOff = (state: State, page: NavigableEntry) => {
 
 /**
  * Reports a new top-level tab in a user context with scripts off ready once its switch is confirmed off, or fails
- * it with the defect naming the switch, so no page is handed out running scripts. A tab gone by then is left to its
- * removal.
+ * it with the defect naming the switch, so no page is handed out running scripts. The answer is judged by what the
+ * context wants when it arrives: a context that has turned scripts back on meanwhile has its page ready. A tab gone
+ * by then is left to its removal.
  */
 export const confirmNewPage = (state: State, page: NavigableEntry) =>
   (state.systemAccess._tag === "Present"
@@ -197,9 +198,10 @@ export const confirmNewPage = (state: State, page: NavigableEntry) =>
       Effect.exit,
       Effect.flatMap((exit) =>
         state.buffer.run(() => {
-          if (page.removed) return
-          if (Exit.isSuccess(exit)) {
-            if (exit.value !== undefined) state.buffer.emit({ _tag: "PageReady", page: page.id })
+          if (page.removed || (Exit.isSuccess(exit) && exit.value === undefined)) return
+          // A declaration that turned scripts back on while this was pending set the tab and read it back itself
+          if (Exit.isSuccess(exit) || !scriptsOff(state, page)) {
+            state.buffer.emit({ _tag: "PageReady", page: page.id })
             return
           }
           const error = Cause.squash(exit.cause)

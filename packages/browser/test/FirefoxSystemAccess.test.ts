@@ -184,4 +184,33 @@ describe("Firefox scripts-off confirmation", () => {
       assert.include(facts[0]!.description, "BrowsingContext.allowJavascript")
       assert.include(facts[0]!.description, "tab-1")
     }))
+
+  it.effect("reports a new page ready when its context turned scripts back on while it was confirmed", () =>
+    Effect.gen(function*() {
+      const facts: Array<{ readonly _tag: string }> = []
+      const context = { id: "c1", bidi: "uc-1", removing: false }
+      const page = { id: "p1", bidi: "tab-1", context, removed: false }
+      let enabled = false
+      const state = {
+        systemAccess: { _tag: "Present", chrome: "chrome-1" },
+        registry: {
+          overrides: () => new Map([["JavaScriptEnabled", { _tag: "JavaScriptEnabled", enabled }]])
+        },
+        send: (command: { params: { expression: string } }) =>
+          Effect.sync(() => {
+            // A declaration turning scripts on lands first, and sets the tab's switch to `true`
+            enabled = true
+            const tab = { allowJavascript: true }
+            const value = runInNewContext(command.params.expression, {
+              window: {},
+              ChromeUtils: { importESModule: () => ({ NavigableManager: { getBrowsingContextById: () => tab } }) }
+            })
+            return { type: "success", realm: "r", result: { type: typeof value, value } }
+          }),
+        buffer: { run: (facts: () => void) => Effect.sync(facts), emit: (fact: never) => void facts.push(fact) }
+      } as unknown as State
+      assert.isTrue(SystemAccess.scriptsOff(state, page as never))
+      yield* SystemAccess.confirmNewPage(state, page as never)
+      assert.deepStrictEqual(facts.map((fact) => fact._tag), ["PageReady"])
+    }))
 })
