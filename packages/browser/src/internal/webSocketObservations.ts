@@ -163,6 +163,8 @@ export const observe = (
     const open = new Map<Target.RealmId, Map<string, { unacknowledged: number }>>()
     const items = yield* Queue.unbounded<Item>()
     let waiting = 0
+    /** The release of each payload received and not yet released, so removal releases the ones it leaves queued. */
+    const owned = new Set<Effect.Effect<void>>()
     const release = (realm: Target.RealmId) => {
       captured.delete(realm)
       const handle = handles.get(realm)
@@ -269,13 +271,15 @@ export const observe = (
           return false
         }
         waiting++
-        Queue.offerUnsafe(items, {
-          _tag: "Report",
-          realm,
-          payload,
-          alive: ownership.isAlive,
-          release: (ownership.release ?? Effect.void).pipe(Effect.ignore)
-        })
+        let released = false
+        const release: Effect.Effect<void> = Effect.suspend(() => {
+          if (released) return Effect.void
+          released = true
+          owned.delete(release)
+          return (ownership.release ?? Effect.void).pipe(Effect.ignore)
+        }).pipe(Effect.uninterruptible)
+        owned.add(release)
+        Queue.offerUnsafe(items, { _tag: "Report", realm, payload, alive: ownership.isAlive, release })
         return true
       },
       failed: (realm) => void Queue.offerUnsafe(items, { _tag: "Failed", realm }),
@@ -299,7 +303,8 @@ export const observe = (
         Effect.andThen(Effect.forEach([...open.keys()], overflow, { discard: true })),
         Effect.ensuring(Scope.close(bridgeScope, Exit.void)),
         Effect.ensuring(Effect.suspend(() => Effect.forEach([...handles.keys()], release, { discard: true }))),
-        Effect.ensuring(Scope.close(scope, Exit.void))
+        Effect.ensuring(Scope.close(scope, Exit.void)),
+        Effect.ensuring(Effect.suspend(() => Effect.forEach([...owned], (release) => release, { discard: true })))
       )
     }).pipe(Operation.detached)
     yield* Effect.addFinalizer(() => remove)
