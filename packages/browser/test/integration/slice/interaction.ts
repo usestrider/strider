@@ -4849,6 +4849,30 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
       )
 
       it.effect(
+        "holds every file of a large folder once setting it returns",
+        () =>
+          Effect.gen(function*() {
+            if (!(yield* supports("upload.folders"))) return
+            // Chromium lists a folder after it answers the command, so a folder this size is still being listed
+            // when the reply comes
+            const folder = fs.mkdtempSync(path.join(os.tmpdir(), "strider-folder-"))
+            yield* Effect.addFinalizer(() => Effect.sync(() => fs.rmSync(folder, { recursive: true, force: true })))
+            for (let i = 0; i < 500; i++) fs.writeFileSync(path.join(folder, `${i}.txt`), "")
+            const { url } = yield* fixture(() => `<input id="d" type="file" webkitdirectory>`)
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url)
+              yield* page.locator("#d").setInputFiles(FileInput.local(folder))
+              assert.strictEqual(
+                yield* page.evaluateInMainWorld(() => (document.getElementById("d") as HTMLInputElement).files!.length),
+                500
+              )
+            }))
+          }),
+        timeout
+      )
+
+      it.effect(
         "refuses a folder where the browser can't take one, before the input changes",
         () =>
           Effect.gen(function*() {
