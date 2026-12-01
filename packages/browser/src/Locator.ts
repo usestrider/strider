@@ -2141,8 +2141,8 @@ export interface Locator extends ReadonlyLocator {
    * fail with `InvalidInput` before selection or events change. An empty list clears the input. Stock WebKit currently appends native paths on
    * multiple inputs rather than replacing an existing selection. A launched browser's local folder selects the
    * files under it, with their paths from the folder, where the capability `upload.folders` says so (Chromium);
-   * Firefox and stock WebKit fail it, or a `remote` folder, with `Unsupported` before the input changes. See `FileInput.local` for
-   * deployment caveats.
+   * Firefox and stock WebKit fail it, or a `remote` folder, with `Unsupported` before the input changes. It returns
+   * once the input holds the new files, a folder's included. See `FileInput.local` for deployment caveats.
    *
    * **Example** (Uploading a receipt)
    *

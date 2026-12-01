@@ -6,7 +6,6 @@ import * as Effect from "effect/Effect"
 import * as Headers from "effect/http/Headers"
 import * as Option from "effect/Option"
 import * as Redacted from "effect/Redacted"
-import * as DOM from "../../cdp/DOM.ts"
 import * as Fetch from "../../cdp/Fetch.ts"
 import * as Network from "../../cdp/Network.ts"
 import * as Page from "../../cdp/Page.ts"
@@ -19,6 +18,7 @@ import * as Declarations from "../declarations.ts"
 import * as Proxy from "../proxy.ts"
 import * as Urls from "../urls.ts"
 import { carryIntercepts } from "./declare.ts"
+import * as Input from "./input.ts"
 import { failReasons, fetchHeaders, postData, resourceTypes } from "./mapping.ts"
 import {
   credentialsScope,
@@ -514,10 +514,7 @@ export const resolve = Effect.fnUntraced(
         state.obligations.delete(id)
         if (decision._tag === "SetFiles" && obligation.backendNodeId !== undefined) {
           yield* Kit.protocol(
-            DOM.setFileInputFiles({
-              files: [...decision.files],
-              backendNodeId: obligation.backendNodeId as DOM.BackendNodeId
-            }).pipe(on)
+            Input.setFileInputFiles(obligation.target.session, obligation.backendNodeId, decision.files)
           )
         }
         yield* state.buffer.run(() =>

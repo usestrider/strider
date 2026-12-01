@@ -708,11 +708,48 @@ export const contentFrame = Effect.fnUntraced(function*(state: State, node: Adap
 export const setInputFiles = Effect.fnUntraced(
   function*(state: State, node: Adapter.NodeBinding, files: ReadonlyArray<string>) {
     const document = yield* documentOf(state, node.document)
-    yield* Kit.protocol(
-      DOM.setFileInputFiles({
-        files: [...files],
-        backendNodeId: Number(node.binding) as DOM.BackendNodeId
-      }).pipe(Protocol.on(document.frame.owner.session))
+    yield* Kit.protocol(setFileInputFiles(document.frame.owner.session, Number(node.binding), files))
+  }
+)
+
+// A listener in the page that settles once the input it's called on has taken a folder's files, or `null` when the
+// input takes files rather than a folder
+const folderTaken = "function(){if(!this.hasAttribute('webkitdirectory'))return null;const e=this;" +
+  "return new Promise(r=>{const d=()=>{e.removeEventListener('change',d,true);" +
+  "e.removeEventListener('cancel',d,true);r()};e.addEventListener('change',d,true);" +
+  "e.addEventListener('cancel',d,true)})}"
+
+let fileInputGroups = 0
+
+/**
+ * Sets a file input's files, and returns once the input holds them. For an input that takes a folder
+ * (`webkitdirectory`), Chromium answers `DOM.setFileInputFiles` as it starts listing the folder, and sets `files`
+ * when the listing ends, then fires `input` and `change`, or `cancel` when the files are the ones it already held.
+ * So a listener armed before the command waits for `change` or `cancel`. An input that takes files holds them by the
+ * command's reply. Once the files are set, a document that went away while the folder was listed ends the wait.
+ */
+export const setFileInputFiles = Effect.fnUntraced(
+  function*(session: ProtocolClient.Session, backendNodeId: number, files: ReadonlyArray<string>) {
+    const on = Protocol.on(session)
+    const set = DOM.setFileInputFiles({ files: [...files], backendNodeId: backendNodeId as DOM.BackendNodeId })
+      .pipe(on)
+    if (files.length === 0) return yield* set
+    const objectGroup = `__strider_files_${++fileInputGroups}`
+    yield* Effect.gen(function*() {
+      const { object } = yield* DOM.resolveNode({ backendNodeId: backendNodeId as DOM.BackendNodeId, objectGroup })
+        .pipe(on)
+      const armed = object.objectId === undefined ? undefined : (yield* Runtime.callFunctionOn({
+        functionDeclaration: folderTaken,
+        objectId: object.objectId,
+        objectGroup,
+        returnByValue: false
+      }).pipe(on)).result.objectId
+      yield* set
+      if (armed !== undefined) {
+        yield* Runtime.awaitPromise({ promiseObjectId: armed }).pipe(on, Effect.ignore)
+      }
+    }).pipe(
+      Effect.ensuring(Runtime.releaseObjectGroup({ objectGroup }).pipe(on, Effect.ignore, Operation.detached))
     )
   }
 )
