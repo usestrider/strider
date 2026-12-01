@@ -1,6 +1,7 @@
 import { assert, describe, it } from "@effect/vitest"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
+import type * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import * as Semaphore from "effect/Semaphore"
 import * as SubscriptionRef from "effect/SubscriptionRef"
@@ -133,11 +134,110 @@ const focusOrderings = Effect.fnUntraced(function*(movesFocus: boolean, applying
   assert.deepStrictEqual(unsafe, [], `${completed} orderings checked; ${unsafe.length} violated the focus contract`)
 })
 
+// Two emulated contexts, each a MiniBrowser process of its own on one display: a window manager moves focus across
+// both, so the page given focus last must check the other context's page too. Either context's setup may start
+// first, and every interleaving of commands and replies after that is replayed. With `applying`, the first context's
+// page is given focus by its declaration rather than by its own setup.
+const crossContextOrderings = Effect.fnUntraced(function*(movesFocus: boolean, applying: boolean) {
+  const unsafe: Array<string> = []
+  let completed = 0
+  for (const firstStarts of [true, false]) {
+    const remaining: Array<ReadonlyArray<number>> = [[]]
+    while (remaining.length > 0) {
+      const prefix = remaining.pop()!
+      yield* Effect.scoped(Effect.gen(function*() {
+        const pending: Array<{ label: string; run: () => void }> = []
+        const focused = new Set<string>()
+        const trace: Array<string> = []
+        const f = yield* fixture((command) =>
+          Effect.gen(function*() {
+            const reply = yield* Deferred.make<unknown>()
+            const handle = (command.params as { browsingContextHandle: string }).browsingContextHandle
+            const activating = command.method === "Automation.switchToBrowsingContext"
+            const label = `${activating ? "activate" : "read"} ${handle}`
+            pending.push({
+              label,
+              run: () => {
+                let result: unknown = {}
+                if (activating) {
+                  if (movesFocus) focused.clear()
+                  focused.add(handle)
+                } else {
+                  result = { result: JSON.stringify(focused.has(handle)) }
+                }
+                pending.push({ label: `reply ${label}`, run: () => Deferred.doneUnsafe(reply, Effect.succeed(result)) })
+              }
+            })
+            return yield* Deferred.await(reply)
+          }), !applying)
+        const other = { id: f.state.ids.userContext(), browserContextId: "other" } as State.ContextEntry
+        Object.assign(f.second, { context: other })
+        f.state.registry.add({ _tag: "UserContext", context: other.id }, declaration, f.state.ids.registration())
+        f.second.setup = yield* Deferred.make<void, Adapter.AdapterError>()
+        if (!applying) f.first.setup = yield* Deferred.make<void, Adapter.AdapterError>()
+        const setups = [
+          applying
+            ? declare(f.state, f.scope, declaration)
+            : Focus.focusPage(f.state, f.first, f.handles[0]!, f.process).pipe(
+              Effect.ensuring(Deferred.succeed(f.first.setup!, undefined))
+            ),
+          Focus.focusPage(f.state, f.second, f.handles[1]!, f.process).pipe(
+            Effect.ensuring(Deferred.succeed(f.second.setup!, undefined))
+          )
+        ]
+        const fibers: Array<Fiber.Fiber<Exit.Exit<unknown, unknown>>> = []
+        for (const setup of firstStarts ? setups : [...setups].reverse()) {
+          fibers.push(yield* Effect.forkChild(Effect.exit(setup)))
+          yield* Effect.yieldNow
+        }
+        const choices: Array<number> = []
+        while (pending.length > 0) {
+          const depth = choices.length
+          const choice = prefix[depth] ?? 0
+          if (depth >= prefix.length) {
+            for (let alternative = 1; alternative < pending.length; alternative++) {
+              remaining.push([...choices, alternative])
+            }
+          }
+          choices.push(choice)
+          const next = pending.splice(choice, 1)[0]!
+          trace.push(next.label)
+          next.run()
+          yield* Effect.yieldNow
+        }
+        for (const fiber of fibers) assert.isDefined(fiber.pollUnsafe(), "every setup must finish after all replies")
+        const results: Array<Exit.Exit<unknown, unknown>> = []
+        for (const fiber of fibers) results.push(yield* Fiber.join(fiber))
+        const refusals = results.filter((exit) => exit._tag === "Failure")
+        for (const refusal of refusals) {
+          assert.include(JSON.stringify(refusal), "window manager")
+          assert.include(JSON.stringify(refusal), "emulation.focus")
+        }
+        if (movesFocus ? refusals.length === 0 : refusals.length !== 0) {
+          unsafe.push(`${firstStarts ? "first" : "second"} starts: ${trace.join(" -> ")}`)
+        }
+        completed++
+      }))
+    }
+  }
+  // One permit for the whole browser gives and confirms focus one page at a time, across contexts: each start order
+  // leaves one ordering, so a count above two means the contexts' setups interleaved
+  assert.deepStrictEqual(unsafe, [], `${completed} orderings checked; ${unsafe.length} violated the focus contract`)
+  assert.strictEqual(completed, 2, "one ordering for each context starting first")
+})
+
 describe("WebKit focus confirmation", () => {
   for (const applying of [false, true]) {
     for (const movesFocus of [false, true]) {
       it.effect(`checks every ordering of ${applying ? "applyFocus and a popup" : "two popups"} on a display that ${movesFocus ? "moves" : "keeps"} focus`, () =>
         focusOrderings(movesFocus, applying))
+    }
+  }
+
+  for (const applying of [false, true]) {
+    for (const movesFocus of [false, true]) {
+      it.effect(`checks every ordering of ${applying ? "applyFocus and a popup" : "two popups"} in two contexts on a display that ${movesFocus ? "moves" : "keeps"} focus`, () =>
+        crossContextOrderings(movesFocus, applying))
     }
   }
 
