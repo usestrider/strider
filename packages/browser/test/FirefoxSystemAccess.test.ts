@@ -2,6 +2,7 @@ import { assert, describe, it } from "@effect/vitest"
 import { Browser } from "@usestrider/browser"
 import * as Effect from "effect/Effect"
 import * as BidiAdapter from "../src/internal/bidiAdapter.ts"
+import * as Contexts from "../src/internal/bidiAdapter/contexts.ts"
 import type { State } from "../src/internal/bidiAdapter/state.ts"
 import * as SystemAccess from "../src/internal/bidiAdapter/systemAccess.ts"
 
@@ -50,5 +51,30 @@ describe("Firefox's privileged channel", () => {
       )
       assert.strictEqual(disabled?.status, "unsupported")
       assert.include(disabled?.limitations.join(), "allowSystemAccess")
+    }))
+
+  it.effect("removes a context's scripts-off observer before the context itself", () =>
+    Effect.gen(function*() {
+      const sent: Array<string> = []
+      const context = { id: "c1", bidi: "uc-1", removing: false }
+      const state = {
+        ids: {},
+        contexts: new Map([["c1", context]]),
+        contextsByBidi: new Map([["uc-1", context]]),
+        navigables: new Map(),
+        systemAccess: { _tag: "Present", chrome: "chrome-1" },
+        send: (command: { readonly method: string; readonly params: { readonly expression?: string } }) => {
+          sent.push(command.params.expression?.includes("removeObserver") ? "observer off" : command.method)
+          return Effect.succeed(
+            command.method === "script.evaluate"
+              ? { type: "success", realm: "r", result: { type: "boolean", value: false } }
+              : {}
+          )
+        },
+        root: () => ({ drainObserved: Effect.void }),
+        buffer: { run: (facts: () => void) => Effect.sync(facts), emit: () => {} }
+      } as unknown as State
+      yield* Contexts.removeUserContext(state, "c1" as never)
+      assert.deepStrictEqual(sent, ["observer off", "browser.removeUserContext"])
     }))
 })

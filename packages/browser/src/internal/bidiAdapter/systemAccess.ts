@@ -90,7 +90,8 @@ export const setTab = (state: State, chrome: BrowsingContext.BrowsingContext, co
 
 /**
  * Adds an observer that turns scripts off in every new top-level tab of a user context, or removes it; returns
- * whether one is in place after. The observers live on the chrome window, by the user context's internal id.
+ * whether one is in place after. The observers live on the chrome window, by the user context's BiDi id, so one
+ * can be removed after Firefox has forgotten the context.
  */
 export const observe = (state: State, chrome: BrowsingContext.BrowsingContext, userContext: string, on: boolean) =>
   run(
@@ -98,20 +99,21 @@ export const observe = (state: State, chrome: BrowsingContext.BrowsingContext, u
     chrome,
     `(() => {
   const observers = window.__striderScriptsOff ??= new Map()
-  const internal = ${userContexts}.getInternalIdById(${JSON.stringify(userContext)})
-  const existing = observers.get(internal)
+  const key = ${JSON.stringify(userContext)}
+  const existing = observers.get(key)
   if (${on}) {
     if (existing) return true
+    const internal = ${userContexts}.getInternalIdById(key)
     const observer = { observe(bc) {
       if (bc.isContent && !bc.parent && bc.originAttributes.userContextId === internal) bc.allowJavascript = false
     } }
     Services.obs.addObserver(observer, "browsing-context-attached")
-    observers.set(internal, observer)
+    observers.set(key, observer)
     return true
   }
   if (existing) {
     Services.obs.removeObserver(existing, "browsing-context-attached")
-    observers.delete(internal)
+    observers.delete(key)
   }
   return false
 })()`
