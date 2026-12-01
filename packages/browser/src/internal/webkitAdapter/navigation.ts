@@ -53,8 +53,9 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         )
         return
       }
+      // A navigation never seen starting began before the ones in flight, so its commit doesn't supersede them
       const navigation = state.navigations.get(loader) ??
-        startNavigation(state, frame, loader, f.url, "crossDocument", false)
+        startNavigation(state, frame, loader, f.url, "crossDocument", false, false)
       const document = commit(
         state,
         frame,

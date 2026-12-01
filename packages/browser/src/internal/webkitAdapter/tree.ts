@@ -180,7 +180,8 @@ export const startNavigation = (
   loaderId: string,
   url: string,
   type: Adapter.InitiatedAs,
-  sameDocument: boolean
+  sameDocument: boolean,
+  started = true
 ): NavigationEntry => {
   // A blank document takes only an expectation to about:blank: it's the error page, or a frame's first document
   const expected = Kit.normalize(url) === "about:blank" &&
@@ -194,7 +195,8 @@ export const startNavigation = (
     loaderId,
     url,
     expected?.initiatedAs ?? type,
-    sameDocument
+    sameDocument,
+    started
   )
 }
 
@@ -205,7 +207,9 @@ export const startNavigationAs = (
   loaderId: string,
   url: string,
   type: Adapter.InitiatedAs,
-  sameDocument: boolean
+  sameDocument: boolean,
+  /** Whether it was seen starting; one first seen as it commits started before those in flight. */
+  started = true
 ): NavigationEntry => {
   const navigation: NavigationEntry = {
     id,
@@ -218,8 +222,10 @@ export const startNavigationAs = (
     attachment: false,
     ended: false
   }
-  if (!sameDocument) {
-    // A frame has one cross-document navigation at a time: a new one replaces the one in flight
+  if (!sameDocument && started) {
+    // A frame has one cross-document navigation at a time: a new one replaces the one in flight. A commit of one
+    // never seen starting, such as a load whose document request was sent before the network domain was enabled,
+    // can come after a later one has started; that one goes on and ends by its own evidence
     for (const pending of Array.from(frame.navigations.values())) {
       if (!pending.sameDocument) {
         endNavigation(state, pending, { _tag: "Superseded", by: navigation.id }, "webkit:Network.requestWillBeSent")
