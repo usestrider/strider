@@ -10,6 +10,7 @@ import {
   Deadline,
   Dialog,
   Expect,
+  FileChooser,
   FileInput,
   FilePath,
   Keyboard,
@@ -4838,6 +4839,58 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
               const page = yield* newPage
               yield* page.goto(url)
               yield* page.locator("#d").setInputFiles(FileInput.local(folder))
+              const name = path.basename(folder)
+              assert.deepStrictEqual(yield* page.evaluateInMainWorld(chosenFiles), [
+                [`${name}/a.txt`, 1],
+                [`${name}/sub/b.txt`, 2]
+              ])
+            }))
+          }),
+        timeout
+      )
+
+      it.effect(
+        "sets a folder when the page stops change events during capture",
+        () =>
+          Effect.gen(function*() {
+            if (!(yield* supports("upload.folders"))) return
+            const folder = yield* folderOnDisk
+            const { url } = yield* fixture(() =>
+              `<input id="d" type="file" webkitdirectory><script>
+                document.addEventListener('change', event => event.stopImmediatePropagation(), true)
+              </script>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url)
+              const result = yield* page.locator("#d").setInputFiles(FileInput.local(folder)).pipe(Effect.exit)
+              const name = path.basename(folder)
+              assert.deepStrictEqual(yield* page.evaluateInMainWorld(chosenFiles), [
+                [`${name}/a.txt`, 1],
+                [`${name}/sub/b.txt`, 2]
+              ])
+              assert.isTrue(Exit.isSuccess(result), "The input holds its files, but setting them failed")
+            }))
+          }),
+        timeout
+      )
+
+      it.effect(
+        "answers a folder chooser after its files are selected",
+        () =>
+          Effect.gen(function*() {
+            if (!(yield* supports("upload.folders")) || !(yield* supports("fileChooser"))) return
+            const folder = yield* folderOnDisk
+            const { url } = yield* fixture(() =>
+              `<input id="d" type="file" webkitdirectory onchange="out.textContent = this.files.length"><output id="out"></output>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url)
+              const handler = yield* FileChooser.handle(page, FileChooser.choose(FileInput.local(folder)))
+              yield* page.locator("#d").click()
+              yield* page.locator("#out").pipe(Expect.toHaveText("2"))
+              assert.strictEqual(yield* handler.handled, 1)
               const name = path.basename(folder)
               assert.deepStrictEqual(yield* page.evaluateInMainWorld(chosenFiles), [
                 [`${name}/a.txt`, 1],
