@@ -126,7 +126,12 @@ resume, or withholding Fetch decisions until the snapshot, both of which can dea
 
 
 **`PageAdded` comes before `PageReady`.** L1 needs a page's id while its gate runs, for declarations scoped to the
-page and for its opener's `Popup` event. So a page isn't held back until its gate finishes.
+page and for its opener's `Popup` event. So a page isn't held back until its gate finishes, with one exception: on
+Firefox, a new tab in a context with scripts off is added held until its `BrowsingContext.allowJavascript` switch
+reads back off, and published only at `PageReady`; if that confirmation fails, the page is never published, the
+waiters on it fail with a defect naming the switch, and the tab is closed. A page a caller can reach while its scripts
+may be on would break the guarantee a context opts into when it turns them off. Rejected: publishing it at once, as
+other pages are.
 
 **On CDP, popups are paused browser-wide or not at all.** Only auto-attach pauses a target before its scripts run.
 Discovering targets and attaching on `targetCreated` comes too late, so pausing per opener isn't possible.
