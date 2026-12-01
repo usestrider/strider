@@ -2779,6 +2779,45 @@ export const contents = (
           }))
         }), timeout)
 
+      it.effect("toSatisfy fails when a locator handler outlives the deadline after the predicate answers", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(fixtureUrl(origin, `<div id="overlay" hidden>Overlay</div><p id="x">waiting</p>`))
+            if (
+              yield* isolatedRefused(Expect.toSatisfy(page.locator("#x"), () =>
+                true))
+            ) {
+              return
+            }
+            yield* page.addLocatorHandler(page.locator("#overlay"), () =>
+              page.evaluateInMainWorld(() => {
+                document.querySelector("#x")!.textContent = "done"
+              }).pipe(Effect.andThen(Effect.never)))
+            const failed = reasonOf(
+              yield* Effect.exit(
+                page.locator("#x").pipe(
+                  Expect.toSatisfy((element) =>
+                    new Promise<boolean>((resolve) => {
+                      const observer = new MutationObserver(() => {
+                        if (element.textContent === "done") {
+                          observer.disconnect()
+                          resolve(true)
+                        }
+                      })
+                      observer.observe(element, { childList: true })
+                      element.ownerDocument.querySelector<HTMLElement>("#overlay")!.hidden = false
+                    })
+                  ),
+                  Deadline.within("1 second")
+                )
+              )
+            )
+            assert.strictEqual(failed?._tag, "ExpectationFailed")
+          }))
+        }), timeout)
+
       it.effect("toSatisfy preserves a handler failure while the page function is pending", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
