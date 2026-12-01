@@ -11,7 +11,7 @@ export const options = (args: Array<string>) => {
       only: { type: "string" },
       "strider-profile": { type: "string", default: "automation" },
       "screenshot-surface": { type: "string", default: "default" },
-      "strider-arg": { type: "string", multiple: true, default: ["--no-sandbox"] },
+      "strider-arg": { type: "string", multiple: true, default: ["--no-startup-window", "--no-sandbox"] },
       output: { type: "string", default: ".data/benchmarks/latest.json" },
       "max-ratio": { type: "string", default: "1.10" },
       check: { type: "boolean", default: false },
