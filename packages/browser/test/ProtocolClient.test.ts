@@ -48,6 +48,7 @@ interface Recorder {
 const makeFold = (options?: {
   readonly resync?: (session: ProtocolClient.Session) => Effect.Effect<number, unknown>
   readonly apply?: (params: Page.LoadEventFiredParams) => Effect.Effect<void>
+  readonly ended?: (session: ProtocolClient.Session) => Effect.Effect<void>
 }) => {
   const recorder: Recorder = { folded: [], lost: [], ended: [] }
   const fold = (control: ProtocolClient.FoldControl): ProtocolClient.Fold => ({
@@ -78,7 +79,11 @@ const makeFold = (options?: {
           )
         )
       }),
-    ended: (session, reason) => Effect.sync(() => recorder.ended.push(`${session.key ?? "browser"} ${reason.why}`))
+    ended: (session, reason) =>
+      Effect.andThen(
+        Effect.sync(() => recorder.ended.push(`${session.key ?? "browser"} ${reason.why}`)),
+        options?.ended?.(session) ?? Effect.void
+      )
   })
   return { fold, recorder }
 }
@@ -762,7 +767,10 @@ describe("ProtocolClient", () => {
   it.effect("folds events when attach and detach arrive before the worker handles the attach", () =>
     Effect.gen(function*() {
       const browser = yield* makeBrowser
-      const { fold, recorder } = makeFold()
+      const ended = yield* Deferred.make<void>()
+      const { fold, recorder } = makeFold({
+        ended: (session) => session.key === undefined ? Effect.void : Deferred.succeed(ended, undefined)
+      })
       const client = yield* ProtocolClient.make(browser.transport, CdpWire.wire, { fold })
       // A single reader turn can contain the whole lifetime of an already-running worker.
       yield* browser.receive({
@@ -777,13 +785,85 @@ describe("ProtocolClient", () => {
       yield* load(browser, 2)
       yield* browser.receive({ method: "Target.detachedFromTarget", params: { sessionId: "S1", targetId: "T-S1" } })
       yield* browser.delivered
-      // A root command reply is a barrier for all the events, including the child's end.
+      // A root command reply is a barrier for all the events but the held ones, and the child's end waits on its
+      // sync, which its attach starts though the reader has already removed the session
       const barrier = yield* client.root.send(Page.enable()).pipe(Effect.forkChild)
       const sent = yield* browser.next
       yield* browser.receive({ id: sent.id, result: {} })
       yield* Fiber.join(barrier)
+      yield* Deferred.await(ended)
       assert.deepStrictEqual(recorder.ended, ["S1 detached"])
       assert.deepStrictEqual(recorder.folded, ["1", "2"])
+    }))
+
+  it.effect("folds a WebKit worker's events when its creation and termination arrive before the worker handles them", () =>
+    Effect.gen(function*() {
+      const browser = yield* makeBrowser
+      const ended = yield* Deferred.make<void>()
+      const targetSynced = yield* Deferred.make<void>()
+      const folded: Array<string> = []
+      const event = (method: string) => ({ method, Params: undefined }) as unknown as Protocol.EventDef<string, any>
+      const worker = WebKitWire.workerKey("5", "t", "w")
+      const client = yield* ProtocolClient.make(browser.transport, WebKitWire.wire, {
+        fold: (control) => {
+          // Each session is synced as its announcement folds, from the session the fold finds by its key
+          const announced: Record<string, Protocol.SessionKey> = {
+            "Envelope.pageProxyCreated": WebKitWire.pageProxyKey("5"),
+            "Target.targetCreated": WebKitWire.targetKey("5", "t"),
+            "Worker.workerCreated": worker
+          }
+          return {
+            events: new Map(
+              [...Object.keys(announced), "Page.loadEventFired"].map((method) => [method, event(method)])
+            ),
+            apply: (_session, method, params) =>
+              Effect.sync(() => {
+                const key = announced[method]
+                if (key === undefined) {
+                  folded.push(String((params as Page.LoadEventFiredParams).timestamp))
+                  return
+                }
+                const session = control.session(key)
+                const apply = method === "Target.targetCreated"
+                  ? Deferred.succeed(targetSynced, undefined).pipe(Effect.asVoid)
+                  : Effect.void
+                if (session !== undefined) control.sync(session, Effect.succeed({ through: 0, apply }))
+              }),
+            lost: () => Effect.void,
+            ended: (session, reason) =>
+              session.key === worker
+                ? Effect.andThen(Effect.sync(() => folded.push(reason.why)), Deferred.succeed(ended, undefined))
+                : Effect.void
+          }
+        }
+      })
+      const fromTarget = (message: object) => ({
+        pageProxyId: "5",
+        method: "Target.dispatchMessageFromTarget",
+        params: { targetId: "t", message: JSON.stringify(message) }
+      })
+      const fromWorker = (message: object) =>
+        fromTarget({
+          method: "Worker.dispatchMessageFromWorker",
+          params: { workerId: "w", message: JSON.stringify(message) }
+        })
+      yield* browser.receive({ method: "Envelope.pageProxyCreated", params: { pageProxyId: "5" } })
+      yield* browser.receive({
+        pageProxyId: "5",
+        method: "Target.targetCreated",
+        params: { targetInfo: { targetId: "t", type: "page" } }
+      })
+      // The page's target is synced, as it is long before a worker it runs
+      yield* Deferred.await(targetSynced)
+      // A worker that logs and closes at once: its whole life in one read
+      yield* browser.receive(fromTarget({ method: "Worker.workerCreated", params: { workerId: "w", url: "" } }))
+      yield* browser.receive(fromWorker({ method: "Page.loadEventFired", params: { timestamp: 1 } }))
+      yield* browser.receive(fromWorker({ method: "Page.loadEventFired", params: { timestamp: 2 } }))
+      yield* browser.receive(fromTarget({ method: "Worker.workerTerminated", params: { workerId: "w" } }))
+      yield* browser.delivered
+      assert.strictEqual(client.session(worker), undefined)
+      yield* Deferred.await(ended)
+      assert.deepStrictEqual(folded, ["1", "2", "targetDestroyed"])
     }))
 
   it.effect("keeps held events in the model when two pending syncs complete after the end", () =>
