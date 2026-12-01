@@ -87,7 +87,9 @@ export type Name = Generated.Name
  * stock WebKit sets a device scale only as a context is created, in whole numbers: it applies `"Laptop with HiDPI screen"`, at
  * scale 2, given to `newContext` or `newPage`, and refuses it in `emulate` on a page at another scale, naming
  * `emulation.viewport.deviceScaleFactor`. Firefox and stock WebKit refuse `"Laptop with touch"` for its touch.
- * `"Laptop with MDPI screen"` is the one entry every backend applies however it is given.
+ * `"Laptop with MDPI screen"`, at scale 1, applies on every backend when given to `newContext`, `newPage`, or the
+ * launch's `defaultContext`, or in `emulate` on a context already at scale 1: launched stock WebKit refuses it on a
+ * context created at scale 2.
  *
  * **Example** (A phone, upright and turned)
  *

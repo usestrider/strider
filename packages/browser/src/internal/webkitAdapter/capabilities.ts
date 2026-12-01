@@ -352,7 +352,8 @@ export const launchedCapabilities = (info: Browser.Info, video = false) => {
     "emulation.viewport": ["partial", [
       "the window is sized to it; no mobile viewport, and a device scale factor only as the context was created with"
     ]],
-    "emulation.viewport.mobile": ["unsupported", ["no mobile viewport"]],
+    "emulation.viewport.mobile": ["unsupported", ["stock WebKit has no setting for a mobile viewport"]],
+    "emulation.touch": ["unsupported", ["stock WebKit has no setting for touch"]],
     "emulation.viewport.deviceScaleFactor": ["partial", [
       "a whole number, set as the context is created: each context's MiniBrowser takes its scale at launch",
       "a declaration of another scale is refused where it would take effect; removing a viewport can't be refused, so a broader one at another scale can come back into force while the context keeps its launch scale"

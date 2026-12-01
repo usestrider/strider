@@ -373,7 +373,10 @@ const refusal = (declaration: Adapter.Declaration): Adapter.AdapterError | undef
   switch (override._tag) {
     case "Viewport":
       return override.mobile
-        ? Kit.unsupported("emulation.viewport.mobile", "WebDriver BiDi has no mobile viewport")
+        ? Kit.unsupported(
+          "emulation.viewport.mobile",
+          "Firefox 158 answers unknown command to emulation.setViewportMetaOverride"
+        )
         : undefined
     case "Geolocation":
       return Option.isNone(override.position)
@@ -383,7 +386,7 @@ const refusal = (declaration: Adapter.Declaration): Adapter.AdapterError | undef
     case "Media":
       return Kit.unsupported("emulation.media", "Firefox doesn't implement emulation.setMediaFeaturesOverride")
     case "Touch":
-      return Kit.unsupported("emulation.touch", "Firefox doesn't implement emulation.setTouchOverride")
+      return Kit.unsupported("emulation.touch", "Firefox 158 answers unknown command to emulation.setTouchOverride")
     case "JavaScriptEnabled":
       return override.enabled
         ? undefined
