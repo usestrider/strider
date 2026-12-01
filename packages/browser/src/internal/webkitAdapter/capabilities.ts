@@ -77,6 +77,9 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
       entry("input.fractionalPointer", "unsupported", [noInput]),
       entry("input.sideButtons", "unsupported", [noInput]),
       entry("input.dragAndDrop", "unsupported", [noInput]),
+      entry("upload.folders", "unsupported", [
+        "Automation's file input takes files only: a folder would be set as one empty, unnamed file"
+      ]),
       entry("input.touch", "unsupported", [noInput]),
       // An intercept never sees the requests of a page a service worker controls, even those the worker passes to
       // the network
