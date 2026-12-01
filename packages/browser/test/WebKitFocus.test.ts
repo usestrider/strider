@@ -1,5 +1,7 @@
 import { assert, describe, it } from "@effect/vitest"
+import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
+import * as Fiber from "effect/Fiber"
 import * as Semaphore from "effect/Semaphore"
 import * as SubscriptionRef from "effect/SubscriptionRef"
 import type * as Adapter from "../src/internal/adapter.ts"
@@ -72,6 +74,31 @@ describe("WebKit focus confirmation", () => {
       f.second.focusFailure = Kit.unsupported("emulation.focus", "the display cannot keep every page focused")
       const exit = yield* Focus.activatePageLaunched(f.state, f.second.id).pipe(Effect.exit)
       assert.strictEqual(exit._tag, "Failure", "popup initialization must not fail only in a warning")
+    }))
+
+  it.effect("holds an operation on a popup until its setup settles, then fails it with the refusal", () =>
+    Effect.gen(function*() {
+      const sent: Array<string> = []
+      const f = yield* fixture((command) => Effect.sync(() => sent.push(command.method)).pipe(Effect.as({})))
+      const initialization = yield* Deferred.make<void>()
+      f.second.initialization = initialization
+      const activating = yield* Effect.forkChild(Focus.activatePageLaunched(f.state, f.second.id))
+      yield* Effect.yieldNow
+      assert.strictEqual(activating.pollUnsafe(), undefined, "the operation waits for the popup's setup")
+      f.second.focusFailure = Kit.unsupported("emulation.focus", "the display cannot keep every page focused")
+      yield* Deferred.succeed(initialization, undefined)
+      const exit = yield* Fiber.await(activating)
+      assert(exit._tag === "Failure", "the operation fails with the setup's refusal")
+      assert.deepStrictEqual(sent, [], "nothing is sent to a page whose setup failed")
+    }))
+
+  it.effect("closes a page whose setup failed", () =>
+    Effect.gen(function*() {
+      const sent: Array<string> = []
+      const f = yield* fixture((command) => Effect.sync(() => sent.push(command.method)).pipe(Effect.as({})))
+      f.second.focusFailure = Kit.unsupported("emulation.focus", "the display cannot keep every page focused")
+      yield* Focus.closePageLaunched(f.state, f.second.id, { runBeforeUnload: false })
+      assert.deepStrictEqual(sent, ["Automation.closeBrowsingContext"])
     }))
 
   it.effect("focuses all existing pages before testing that they retained focus", () =>
