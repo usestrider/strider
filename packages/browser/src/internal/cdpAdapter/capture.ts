@@ -32,7 +32,7 @@ import * as Operation from "../operation.ts"
 import * as ProtocolClient from "../protocolClient.ts"
 import * as Video from "../video.ts"
 import * as VideoOptions from "../videoOptions.ts"
-import { type CaptureGuard, downloadDirectory, pageOf, type State, type TargetEntry } from "./state.ts"
+import { type CaptureGuard, downloadDirectory, type PageEntry, pageOf, type State, type TargetEntry } from "./state.ts"
 
 interface Guard {
   readonly check: Effect.Effect<void, Adapter.AdapterError>
@@ -102,6 +102,36 @@ export const guard = <A, E, R>(
 const layoutMetrics = (session: ProtocolClient.Session) =>
   Kit.protocol(Page.getLayoutMetrics().pipe(Protocol.on(session)))
 
+// Chromium draws a capture from the page's renderer, with each out-of-process frame's last drawn frame: a change
+// the frame's own renderer hasn't drawn yet, such as a capture's style or masks, is missing from it. Two of the
+// frame's animation frames mean it has drawn everything before the first. A frame Chromium doesn't draw runs no
+// animation frames, and nothing of it is in the capture to wait for: one not displayed, or of no size, has a viewport
+// of no size, and one off screen has its intersection observer report it outside the viewport at once.
+const drawn = `new Promise((resolve) => {
+  if (innerWidth === 0 || innerHeight === 0) return resolve()
+  const real = globalThis[Symbol.for("@usestrider/browser/clock/real")]
+  const frame = real?.requestAnimationFrame ?? globalThis.requestAnimationFrame.bind(globalThis)
+  const observer = new IntersectionObserver(([entry]) => {
+    if (entry !== undefined && !entry.isIntersecting) done()
+  })
+  const done = () => { observer.disconnect(); resolve() }
+  observer.observe(document.documentElement)
+  frame(() => frame(done))
+})`
+
+/** Waits until each of the page's out-of-process frames that Chromium draws has drawn its current state. */
+const framesDrawn = (state: State, page: PageEntry) =>
+  Effect.forEach(
+    Array.from(state.targets.values()).filter((target) =>
+      target.page === page && target.kind === "iframe" && !target.ended
+    ),
+    (frame) =>
+      Kit.protocol(Runtime.evaluate({ expression: drawn, awaitPromise: true }).pipe(Protocol.on(frame.session))).pipe(
+        Effect.catch((error) => frame.ended ? Effect.void : Effect.fail(error))
+      ),
+    { concurrency: "unbounded", discard: true }
+  )
+
 export const screenshot = Effect.fnUntraced(
   function*(state: State, id: L1Target.NavigableId, options: Adapter.ScreenshotOptions) {
     const page = yield* pageOf(state, id)
@@ -153,6 +183,7 @@ export const screenshot = Effect.fnUntraced(
     if (options.omitBackground) {
       yield* Kit.protocol(Emulation.setDefaultBackgroundColorOverride({ color: { r: 0, g: 0, b: 0, a: 0 } }).pipe(on))
     }
+    yield* framesDrawn(state, page)
     yield* page.target.session.drainObserved
     if (guard !== undefined) yield* guard.check
     const { data } = yield* Kit.protocol(
