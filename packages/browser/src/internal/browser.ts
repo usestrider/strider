@@ -929,10 +929,7 @@ export const make = Effect.fnUntraced(function*(model: Model.Model) {
       }
       // A challenge no route answers gets the server's response, never the browser's prompt, which nothing answers
       // headless, wherever the backend can pause one (QUIRKS.md, Q95 and Q252)
-      if (
-        !adopt &&
-        capabilities.some((entry) => entry.name === "network.challenges" && entry.status === "supported")
-      ) {
+      if (!adopt && reports("network.challenges")) {
         yield* adapter.declare(scope, { _tag: "Challenges", retiring: () => retiring }).pipe(Effect.catch(failed))
       }
       if (asked === "deny") {

@@ -58,6 +58,8 @@ export interface Setup {
 
 type Send = <M extends string, P, A>(command: Protocol.Command<M, P, A>) => Effect.Effect<void, Protocol.ProtocolError>
 
+/** A URL pattern no request matches: a scheme nothing uses. */
+const nothing = "strider-intercepts-nothing:"
 
 // Requests fail offline, and `navigator.onLine` says so. Throttling is the same command, so the two are applied
 // together. The two commands, one each, so a worker's gate can write both before its resume
@@ -482,30 +484,19 @@ const writeScripts = Effect.fnUntraced(function*(state: State, target: TargetEnt
   }
 })
 
-const fetchEnabled = new WeakSet<TargetEntry>()
-
 const applyIntercepts = (
   state: State,
   target: TargetEntry,
   page: PageEntry,
-  on?: Send
-) =>
-  writeIntercepts(
-    state,
-    target,
-    placement(page),
-    page.context,
-    on ?? ((command) => command.pipe(Protocol.on(target.session), Effect.asVoid)),
-    on === undefined
-  )
+  on: Send = (command) => command.pipe(Protocol.on(target.session), Effect.asVoid)
+) => writeIntercepts(state, target, placement(page), page.context, on)
 
 const writeIntercepts = Effect.fnUntraced(function*(
   state: State,
   target: TargetEntry,
   where: Declarations.Placement,
   context: ContextEntry,
-  on: Send,
-  live = false
+  on: Send
 ) {
   const intercepts = state.registry.intercepts(where)
   const proxyAuth = context.proxy?.credentials !== undefined
@@ -528,24 +519,15 @@ const writeIntercepts = Effect.fnUntraced(function*(
       : []),
     ...intercepts.response.map((urlPattern) => ({ urlPattern, requestStage: "Response" as const }))
   ]
-  // Probe: Fetch is enabled only while a pattern needs it, and disabled once none does
-  if (patterns.length === 0) {
-    if (fetchEnabled.has(target)) {
-      yield* Fetch.disable().pipe(on)
-      fetchEnabled.delete(target)
-    }
-  } else {
-    yield* Fetch.enable({
-      patterns,
-      handleAuthRequests: intercepts.auth.length > 0 || challenges || proxyAuth
-    }).pipe(on)
-    // Probe: Chromium replies to Fetch.enable once it has sent the frame its new loader factories, before the
-    // renderer installs them. A round trip to the renderer after it, on the same ordered channel, is in force behind them.
-    if (live && !fetchEnabled.has(target) && target.kind === "page") {
-      yield* Runtime.evaluate({ expression: "0" }).pipe(Protocol.on(target.session), Effect.ignore)
-    }
-    fetchEnabled.add(target)
-  }
+  // Enabled from the target's start and never disabled, with a pattern no request matches while nothing
+  // intercepts. Enabled with no patterns, a page's first request after a route's Fetch.enable replied could go
+  // past the route, about once in forty under load, apparently while the interceptor was installed again; with
+  // the pattern kept, never in 160 (QUIRKS.md, Q46 and Q103). A request paused still has its decision to come.
+  const effective = patterns.length > 0 ? patterns : [{ urlPattern: nothing, requestStage: "Request" as const }]
+  yield* Fetch.enable({
+    patterns: effective,
+    handleAuthRequests: intercepts.auth.length > 0 || challenges || proxyAuth
+  }).pipe(on)
   target.intercepts = key
 })
 
