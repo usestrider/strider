@@ -54,7 +54,8 @@ const AdasFirefox = Firefox.layer({
   viewer, and popups in tabs. [`LaunchProfile.concurrent`](/docs/tools/testing#concurrent-pages) also turns off
   background timer throttling, for pages that run side by side.
 - A `userDataDir` of your own is never deleted. Its `user.js` keeps its own preferences; Strider's go in a block
-  after them, replaced at each launch. Firefox saves the preferences a launch writes, the headless pointer
+  after them, and its defaults, such as `accessibility.tagged_pdf_output.enabled`, in a block before them, so a line
+  of yours sets them otherwise. Both blocks are replaced at each launch. Firefox saves the preferences a launch writes, the headless pointer
   preferences included, into the directory's `prefs.js`, so a later launch in that directory keeps them, a launch
   with a window too.
 - Closing the layer's scope asks Firefox to quit and waits up to five seconds for it to exit, since Firefox writes

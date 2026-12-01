@@ -857,7 +857,6 @@ describe("Firefox launcher", () => {
           assert.deepStrictEqual(
             FirefoxLauncher.prefsFor({ headless: false }),
             {
-              ...FirefoxLauncher.untaggedPdfPrefs,
               ...FirefoxLauncher.profilePrefs.automation,
               ...FirefoxLauncher.loopbackProxyPrefs,
               ...FirefoxLauncher.testUtilsPrefs
@@ -882,38 +881,46 @@ describe("Firefox launcher", () => {
           assert.strictEqual(FirefoxLauncher.profileUserJs("", {}), "")
         }))
 
+      // Firefox applies user.js in order, so the last line that sets a preference is the one in force
+      const pref = "accessibility.tagged_pdf_output.enabled"
+      const written = (mine: string, prefs = FirefoxLauncher.prefsFor({})) =>
+        FirefoxLauncher.profileUserJs(mine, prefs, FirefoxLauncher.untaggedPdfPrefs)
+      const ours = `user_pref("${pref}", false);`
+
       it.effect("keeps a caller's single-quoted PDF tagging preference", () =>
         Effect.sync(() => {
-          const pref = "accessibility.tagged_pdf_output.enabled"
           const mine = `user_pref('${pref}', true);\n`
-          const prefs = FirefoxLauncher.prefsBeside(mine, FirefoxLauncher.prefsFor({}))
-          assert.notProperty(prefs, pref)
+          const userJs = written(mine)
+          assert.isTrue(userJs.indexOf(ours) < userJs.indexOf(mine))
+          assert.strictEqual(userJs.indexOf(ours), userJs.lastIndexOf(ours))
         }))
 
       it.effect("keeps the PDF tagging default when a caller's preference is commented out", () =>
         Effect.sync(() => {
-          const pref = "accessibility.tagged_pdf_output.enabled"
           const mine = `/*\nuser_pref("${pref}", true);\n*/\n`
-          const prefs = FirefoxLauncher.prefsBeside(mine, FirefoxLauncher.prefsFor({}))
-          assert.strictEqual(prefs[pref], false)
+          const userJs = written(mine)
+          assert.include(userJs, ours)
+          assert.include(userJs, mine)
         }))
 
       it.effect("prints untagged PDFs, unless the profile or the caller's user.js sets it", () =>
         Effect.sync(() => {
-          const pref = "accessibility.tagged_pdf_output.enabled"
           for (const profile of ["automation", "concurrent", "stock"] as const) {
-            assert.strictEqual(FirefoxLauncher.prefsFor({ profile })[pref], false, profile)
+            const userJs = written("", FirefoxLauncher.prefsFor({ profile }))
+            assert.isTrue(userJs.startsWith(`// Strider's launch defaults`), profile)
+            assert.include(userJs, ours, profile)
           }
-          assert.strictEqual(FirefoxLauncher.prefsFor({ profilePrefs: { [pref]: true } })[pref], true)
-          const prefs = FirefoxLauncher.prefsFor({})
-          // A launch's own block, from an earlier launch, doesn't count as the caller's
-          const ours = FirefoxLauncher.profileUserJs("", prefs)
-          assert.strictEqual(FirefoxLauncher.prefsBeside(ours, prefs)[pref], false)
+          // A profile's own preference comes after the default
+          const own = written("", FirefoxLauncher.prefsFor({ profilePrefs: { [pref]: true } }))
+          assert.isTrue(own.indexOf(ours) < own.indexOf(`user_pref("${pref}", true);`))
+          // A caller's line comes after the default and before the launch profile's block
           const mine = `user_pref("${pref}", true);\n`
-          const beside = FirefoxLauncher.prefsBeside(FirefoxLauncher.profileUserJs(mine, prefs), prefs)
-          assert.notProperty(beside, pref)
-          assert.strictEqual(beside["dom.testing.testutils.enabled"], true)
-          assert.notInclude(FirefoxLauncher.profileUserJs(mine, beside).slice(mine.length), pref)
+          const once = written(mine)
+          assert.isTrue(once.indexOf(ours) < once.indexOf(mine))
+          assert.isTrue(once.indexOf(mine) < once.indexOf(`user_pref("dom.testing.testutils.enabled", true);`))
+          // A later launch replaces both blocks
+          assert.strictEqual(written(once), once)
+          assert.strictEqual(FirefoxLauncher.profileUserJs(once, {}), mine)
         }))
     }
   )
