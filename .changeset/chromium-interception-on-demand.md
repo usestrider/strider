@@ -1,0 +1,13 @@
+---
+"@usestrider/browser": minor
+---
+
+On Chromium, request interception is now enabled only while a route or challenge handling needs it, so pages load
+faster: about 1.4 times faster on a page of 100 images. A route declared on a live page is still in force when its
+declaration returns.
+
+The new `UserContext.Options` field `cancelChallenges` cancels an HTTP authentication challenge no route answers, so
+the page gets the server's response. It defaults to `true` on Firefox and `false` on Chromium. This changes
+Chromium's default: a navigation to a page whose challenge no route answers now fails with
+`net::ERR_INVALID_AUTH_CREDENTIALS` instead of committing at the server's `401`. Pass `cancelChallenges: true` to keep
+the old behavior.

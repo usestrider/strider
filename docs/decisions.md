@@ -2192,3 +2192,16 @@ Chromium and stock WebKit report the error just before the close, so the error i
 reason on the handle can't be missed by a caller who waits after it happened. Rejected: a separate stream of socket
 errors, as Playwright's `socketerror` event, which would report the end twice and lose an error that arrived before
 its subscription.
+
+## Chromium's request interception is enabled only while something needs it
+
+Chromium slows every request while its DevTools interceptor is installed, whatever its patterns pause: a page of 100
+images loaded about 1.4 times as slowly as Playwright's, which enables it only once a route exists. So a page or frame
+target enables `Fetch` only while a route, an `auth` route, proxy credentials, or challenge handling needs it, and
+disables it once none does. Chromium answers `Fetch.enable` before the page has the interceptor's loaders, so a
+declaration that enables it from disabled waits for one `Runtime.evaluate` round trip, which reaches the page behind
+them; a request the page starts after the declaration returns is intercepted. Canceling unanswered challenges pauses
+every document, so on Chromium it is the context option `cancelChallenges`, off by default, where Firefox, whose
+pausing costs nothing, keeps it on. Rejected: keeping the interceptor installed from each target's start with a
+pattern nothing matches, which made a new route in force at once but cost every request on every page; it stays only
+for worker targets, whose loaders no command is known to follow.
