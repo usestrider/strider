@@ -724,7 +724,7 @@ Adapter responsibilities:
   - frames, and coordinates in child frames (since built: A page's contents, below);
   - `Locator.snapshot`, `Locator.evaluate`, `Expect.toMatchAria`, and `nearest` and `suggestions` in `ExpectationFailed`, which need snapshots and evaluation (since built: A page's contents, below);
   - `FileInput.bytes`;
-  - HTML drag on Firefox, which starts one and never drops it, and on WebKit, whose protocol has none;
+  - HTML drag on Firefox, which starts one and never drops it, and on stock WebKit, whose Automation can't move one once GTK's drag and drop takes it over;
   - keyboard layouts besides US;
   - resetting a page's input state after a release failed.
 
