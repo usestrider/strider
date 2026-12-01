@@ -4140,6 +4140,172 @@ export const contents = (
           }))
         }), timeout)
 
+      it.effect("captures the viewport, a clip and a full page in CSS pixels at a device scale of 2", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          // Stock WebKit sizes the window at a device scale of 1, and refuses CSS pixels either way
+          const deviceScaleFactor = (yield* fullySupports("emulation.viewport")) ? 2 : 1
+          yield* Effect.scoped(Effect.gen(function*() {
+            const context = yield* Browser.newContext({
+              emulation: { viewport: { width: 400, height: 300, deviceScaleFactor, mobile: false } }
+            })
+            const page = yield* context.newPage
+            // Green, taller than the viewport, so a full page differs from it, and without a scrollbar, which
+            // Chromium's device-pixel viewport includes and its CSS-pixel one leaves out
+            yield* page.goto(
+              fixtureUrl(
+                origin,
+                `<!DOCTYPE html><style>html{scrollbar-width:none}body{margin:0}</style>` +
+                  `<div style="height:1200px;background:rgb(30,170,90)"></div>`
+              ),
+              { waitUntil: "load" }
+            )
+            const ratio = yield* page.evaluateInMainWorld(() =>
+              devicePixelRatio
+            )
+            assert.strictEqual(ratio, deviceScaleFactor)
+            const areas = [
+              { name: "viewport", area: "viewport" },
+              { name: "clip", area: { clip: cssRect({ x: 10, y: 20, width: 50, height: 40 }) } },
+              { name: "fullPage", area: "fullPage" }
+            ] as const
+            for (const { area, name } of areas) {
+              const device = pngSize(yield* page.screenshot({ area }))
+              const css = yield* Effect.exit(page.screenshot({ area, scale: "css" }))
+              if (yield* supports("screenshot.cssScale")) {
+                assert(Exit.isSuccess(css), `${name}: ${String(css)}`)
+                assert.deepStrictEqual(
+                  pngSize(css.value),
+                  { width: device.width / ratio, height: device.height / ratio },
+                  name
+                )
+                // It draws the page: its middle is the page's green
+                const size = pngSize(css.value)
+                const middle = pngRegion(css.value, {
+                  x: Math.floor(size.width / 2),
+                  y: Math.floor(size.height / 2),
+                  width: 1,
+                  height: 1
+                })
+                assert.deepStrictEqual(middle[0], [30, 170, 90, 255], name)
+              } else {
+                assert.deepInclude((reasonOf(css) as unknown as Page.PageError).reason, {
+                  _tag: "Unsupported",
+                  capability: "screenshot.cssScale"
+                })
+              }
+            }
+          }))
+        }), timeout)
+
+      it.effect("rounds a fractional CSS screenshot clip at CSS scale", () =>
+        Effect.gen(function*() {
+          if (!(yield* supports("screenshot.cssScale")) || !(yield* fullySupports("emulation.viewport"))) {
+            return
+          }
+          yield* Effect.scoped(Effect.gen(function*() {
+            const context = yield* Browser.newContext({
+              emulation: { viewport: { width: 400, height: 300, deviceScaleFactor: 2, mobile: false } }
+            })
+            const page = yield* context.newPage
+            const image = yield* page.screenshot({
+              area: { clip: cssRect({ x: 10.25, y: 20.25, width: 50.25, height: 50.25 }) },
+              scale: "css"
+            })
+            assert.deepStrictEqual(pngSize(image), { width: 50, height: 50 })
+          }))
+        }), timeout)
+
+      it.effect("keeps fractional CSS screenshot dimensions across device scales", () =>
+        Effect.gen(function*() {
+          if (!(yield* supports("screenshot.cssScale")) || !(yield* fullySupports("emulation.viewport"))) {
+            return
+          }
+          const sizes: Array<{ width: number; height: number }> = []
+          for (const deviceScaleFactor of [1, 2]) {
+            sizes.push(
+              yield* Effect.scoped(Effect.gen(function*() {
+                const context = yield* Browser.newContext({
+                  emulation: { viewport: { width: 400, height: 300, deviceScaleFactor, mobile: false } }
+                })
+                const page = yield* context.newPage
+                return pngSize(
+                  yield* page.screenshot({
+                    area: { clip: cssRect({ x: 0, y: 0, width: 10.75, height: 10.75 }) },
+                    scale: "css"
+                  })
+                )
+              }))
+            )
+          }
+          assert.deepStrictEqual(sizes[1], sizes[0])
+        }), timeout)
+
+      it.effect("captures a subpixel CSS clip at the viewport edge at device scale one", () =>
+        Effect.gen(function*() {
+          // The partial native CSS-scale path truncates clips with a minimum side of one CSS pixel.
+          if ((yield* status("screenshot.cssScale")) !== "partial" || !(yield* fullySupports("emulation.viewport"))) {
+            return
+          }
+          yield* Effect.scoped(Effect.gen(function*() {
+            const context = yield* Browser.newContext({
+              emulation: { viewport: { width: 400, height: 300, deviceScaleFactor: 1, mobile: false } }
+            })
+            const page = yield* context.newPage
+            const image = yield* page.screenshot({
+              area: { clip: cssRect({ x: 399.75, y: 20, width: 0.25, height: 10 }) },
+              scale: "css"
+            })
+            assert.deepStrictEqual(Array.from(image.subarray(0, 8)), [137, 80, 78, 71, 13, 10, 26, 10])
+            assert.deepStrictEqual(pngSize(image), { width: 1, height: 10 })
+          }))
+        }), timeout)
+
+      it.effect("keeps CSS screenshot dimensions when the device scale is below one", () =>
+        Effect.gen(function*() {
+          if (!(yield* supports("screenshot.cssScale")) || !(yield* fullySupports("emulation.viewport"))) {
+            return
+          }
+          yield* Effect.scoped(Effect.gen(function*() {
+            const context = yield* Browser.newContext({
+              emulation: { viewport: { width: 400, height: 300, deviceScaleFactor: 0.5, mobile: false } }
+            })
+            const page = yield* context.newPage
+            const css = yield* Effect.exit(page.screenshot({ scale: "css" }))
+            // Firefox only scales a capture down, so it can't reach CSS pixels below a device pixel ratio of 1
+            if (yield* fullySupports("screenshot.cssScale")) {
+              assert(Exit.isSuccess(css), String(css))
+              assert.deepStrictEqual(pngSize(css.value), { width: 400, height: 300 })
+            } else {
+              assert.deepInclude((reasonOf(css) as unknown as Page.PageError).reason, {
+                _tag: "Unsupported",
+                capability: "screenshot.cssScale"
+              })
+            }
+          }))
+        }), timeout)
+
+      it.effect("captures a rootless viewport in CSS pixels", () =>
+        Effect.gen(function*() {
+          if (!(yield* supports("screenshot.cssScale"))) {
+            return
+          }
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.evaluateInMainWorld(() =>
+              document.documentElement.remove()
+            )
+            const device = pngSize(yield* page.screenshot())
+            const ratio = yield* page.evaluateInMainWorld(() =>
+              devicePixelRatio
+            )
+            assert.deepStrictEqual(pngSize(yield* page.screenshot({ scale: "css" })), {
+              width: device.width / ratio,
+              height: device.height / ratio
+            })
+          }))
+        }), timeout)
+
       it.effect("cuts a clip to the part the viewport shows when it isn't to go beyond it", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
@@ -4529,9 +4695,7 @@ export const contents = (
             )
             yield* Fiber.interrupt(second)
             assert.strictEqual(
-              yield* page.evaluateInMainWorld(() =>
-                getComputedStyle(document.querySelector("input")!).caretColor
-              ),
+              yield* page.evaluateInMainWorld(() => getComputedStyle(document.querySelector("input")!).caretColor),
               "rgb(255, 0, 0)"
             )
             assert.strictEqual(during, "rgba(0, 0, 0, 0)")
