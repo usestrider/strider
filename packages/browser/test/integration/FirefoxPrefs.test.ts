@@ -34,7 +34,10 @@ describe("Firefox launch preferences", () => {
             Effect.provide(Firefox.layer({ executablePath: firefox.executable, userDataDir: profile, prefs }))
           )
           assert.strictEqual(ratio, 1.5)
-          assert.include(yield* fs.readFileString(`${profile}/user.js`), `user_pref("layout.css.devPixelsPerPx", "1.5");`)
+          assert.include(
+            yield* fs.readFileString(`${profile}/user.js`),
+            `user_pref("layout.css.devPixelsPerPx", "1.5");`
+          )
         }).pipe(Effect.scoped), timeout)
     }
   )
