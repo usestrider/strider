@@ -84,3 +84,51 @@ it.effect("makes refused socket creation observable to connection subscribers", 
       assert.isTrue(Exit.isFailure(yield* Effect.exit(connections)))
     })
   ))
+
+it.effect("does not silently accept a new subscription after lifecycle observation is lost", () =>
+  harness((getBridge) =>
+    Effect.gen(function*() {
+      const context = yield* Browser.newContext()
+      yield* context.observeWebSockets({ implementation: "script" })
+      const entry = Handles.target(context).behind.entry as Model.ContextEntry
+      const bridge = getBridge()
+      const realm = Target.RealmId.make("observation-realm")
+      const drained = yield* Deferred.make<void>()
+      assert.isTrue(bridge.receive(
+        realm,
+        Effect.succeed(JSON.stringify({ type: "observerOverflow", id: "observed-1025" })),
+        { _tag: "Worker", realm },
+        { isAlive: () => true, release: Deferred.succeed(drained, undefined).pipe(Effect.asVoid) }
+      ))
+      yield* Deferred.await(drained)
+      // The script permanently stops this observer's reports after its lifecycle credit runs out.
+      const later = yield* Events.collect(entry.events.connection, (connection) =>
+        connection.value.observedBy === "script")
+      assert.isTrue(Exit.isFailure(yield* Effect.exit(later)))
+    })
+  ))
+
+it.effect("keeps browser-only subscribers alive when a script lifecycle report is lost", () =>
+  harness((getBridge) =>
+    Effect.gen(function*() {
+      const context = yield* Browser.newContext()
+      yield* context.observeWebSockets({ implementation: "script" })
+      const entry = Handles.target(context).behind.entry as Model.ContextEntry
+      const browser = yield* Events.collect(
+        entry.events.connection,
+        (connection) => connection.value.observedBy === "browser"
+      )
+      const drained = yield* Deferred.make<void>()
+      const realm = Target.RealmId.make("observation-realm")
+      assert.isTrue(
+        getBridge().receive(
+          realm,
+          Effect.succeed(JSON.stringify({ type: "observerOverflow", id: "observed-1025" })),
+          { _tag: "Worker", realm },
+          { isAlive: () => true, release: Deferred.succeed(drained, undefined).pipe(Effect.asVoid) }
+        )
+      )
+      yield* Deferred.await(drained)
+      assert.isTrue(Exit.isSuccess(yield* Effect.exit(browser)))
+    })
+  ))

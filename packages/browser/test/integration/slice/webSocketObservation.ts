@@ -152,6 +152,64 @@ export const webSocketObservation = (name: string, backend: Layer.Layer<Browser.
           assert.deepStrictEqual(result, { calls: 1, error: null, received: "ping" })
         }), timeout)
 
+      it.effect("preserves binary sends from another window", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const page = yield* Browser.newPage()
+          yield* page.observeWebSockets({ implementation: "script" })
+          yield* page.goto(`${origin}/fixture?html=<title>socket</title>`, { waitUntil: "load" })
+          const received = yield* page.evaluateInMainWorld(() =>
+            new Promise((resolve) => {
+              const frame = document.createElement("iframe")
+              document.body.append(frame)
+              const bytes = new (frame.contentWindow as any).Uint8Array([1, 2, 3])
+              const socket = new WebSocket("ws://" + location.host + "/ws")
+              socket.binaryType = "arraybuffer"
+              socket.onopen = () => socket.send(bytes.buffer)
+              socket.onmessage = (event) => {
+                socket.close()
+                frame.remove()
+                resolve(typeof event.data === "string" ? event.data : Array.from(new Uint8Array(event.data)))
+              }
+            })
+          )
+          // The fixture echoes the payload bytes in a text frame.
+          assert.strictEqual(received, String.fromCharCode(1, 2, 3))
+        }), timeout)
+
+      it.effect("preserves native rejection of symbol sends", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const page = yield* Browser.newPage()
+          yield* page.observeWebSockets({ implementation: "script" })
+          yield* page.goto(`${origin}/fixture?html=<title>socket</title>`, { waitUntil: "load" })
+          const result = yield* page.evaluateInMainWorld(() =>
+            new Promise((resolve) => {
+              const socket = new WebSocket("ws://" + location.host + "/ws")
+              socket.onopen = () => {
+                let error: string | null = null
+                try {
+                  socket.send(Symbol("payload") as any)
+                } catch (caught) {
+                  error = (caught as Error).name
+                }
+                socket.close()
+                resolve(error)
+              }
+            })
+          )
+          assert.strictEqual(result, "TypeError")
+        }), timeout)
+
+      it.effect("accepts context HAR script registration with best-effort timing", () =>
+        Effect.gen(function*() {
+          const page = yield* Browser.newPage()
+          yield* Har.record(page.context, {
+            content: "omit",
+            webSocketFrames: { implementation: "script", timing: "bestEffort" }
+          })
+        }), timeout)
+
       it.effect(
         "ends a reported connection as unobserved when its observation is removed while it is open",
         () =>

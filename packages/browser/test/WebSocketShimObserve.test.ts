@@ -149,6 +149,24 @@ describe("WebSocket shim observation", () => {
     assert.deepStrictEqual(reports().map((envelope) => [envelope.type, envelope.token]), [["create", "route"]])
   })
 
+  it("bounds lifecycle reports at 1024 per observer and restores acknowledged credit", async () => {
+    const { context, holder, settled, reports } = setup()
+    holder.observe("bridge", "watch", "console")
+    vm.runInContext(`for (let i = 0; i < 1024; i++) new WebSocket("ws://example.com/socket")`, context)
+    await settled()
+    assert.strictEqual(reports().length, 1024)
+    await holder.dispatch("watch", { type: "observedLifecycle", count: 64 })
+    vm.runInContext(`for (let i = 0; i < 65; i++) new WebSocket("ws://example.com/socket")`, context)
+    await settled()
+    assert.strictEqual(reports().filter((report) => report.type === "socketCreated").length, 1088)
+    assert.strictEqual(reports().filter((report) => report.type === "observerOverflow").length, 1)
+    holder.observe("bridge", "second", "console")
+    vm.runInContext(`new WebSocket("ws://example.com/socket")`, context)
+    await settled()
+    assert.strictEqual(reports().filter((report) => report.token === "watch").length, 1089)
+    assert.strictEqual(reports().filter((report) => report.token === "second").length, 1)
+  })
+
   it("reports one overflow past 256 unacknowledged messages, then none of the socket's messages", async () => {
     const { context, holder, sent, settled, reports } = setup()
     holder.observe("bridge", "watch", "console")
