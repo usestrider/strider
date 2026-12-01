@@ -108,13 +108,61 @@ export const pageHandleOf = Effect.fnUntraced(function*(state: State, page: Page
   )
 })
 
-// Once paired: the page's declared viewport, and a watch for its dialogs
+const hasFocus = "function() { return document.hasFocus() }"
+
+/** Whether the context's emulated focus covers the page. */
+export const focusEmulated = (state: State, page: PageEntry): boolean => {
+  const focus = state.registry.overrides(placement(page)).get("FocusEmulation")
+  return focus?._tag === "FocusEmulation" && focus.enabled
+}
+
+/**
+ * Gives the page the system's focus, then checks its context's other focused pages kept theirs. Stock WebKit has no
+ * focus emulation, but each page is a window of its own, and on a display with no window manager, such as Xvfb's,
+ * a window keeps focus when another is given it, so every page given focus has it. A window manager moves focus
+ * instead, and that's refused rather than left unsaid.
+ */
+export const focusPage = Effect.fnUntraced(function*(
+  state: State,
+  page: PageEntry,
+  handle: Automation.BrowsingContextHandle,
+  process: WebKitAutomation.Process
+) {
+  yield* automationOf(process, Automation.switchToBrowsingContext({ browsingContextHandle: handle }))
+  for (const other of state.pages.values()) {
+    const otherHandle = state.pageHandles.get(other)
+    if (other === page || other.context !== page.context || other.ended || otherHandle === undefined) continue
+    if (!focusEmulated(state, other)) continue
+    const focused = yield* automationOf(
+      process,
+      Automation.evaluateJavaScriptFunction({ browsingContextHandle: otherHandle, function: hasFocus, arguments: [] })
+    ).pipe(Effect.map(({ result }) => resultOf(result)), Effect.orElseSucceed(() => Option.none()))
+    if (Option.isSome(focused) && focused.value === false) {
+      return yield* Effect.fail(Kit.unsupported(
+        "emulation.focus",
+        "the display's window manager took focus from the context's other pages: emulated focus needs a display with no window manager, such as Xvfb"
+      ))
+    }
+  }
+})
+
+// Once paired: the page's declared viewport and focus, and a watch for its dialogs
 export const afterPairing = Effect.fnUntraced(function*(
   state: State,
   page: PageEntry,
   handle: Automation.BrowsingContextHandle,
   process: WebKitAutomation.Process
 ) {
+  if (focusEmulated(state, page)) {
+    yield* focusPage(state, page, handle, process).pipe(
+      Effect.catch((error) =>
+        Effect.gen(function*() {
+          page.focusFailure = error
+          yield* Effect.logWarning("A stock WebKit page of an emulated-focus context could not keep focus", error)
+        })
+      )
+    )
+  }
   const viewport = state.registry.overrides(placement(page)).get("Viewport")
   if (viewport !== undefined) {
     yield* resizeWindow(state, page, viewport).pipe(
@@ -390,6 +438,7 @@ export const createPageLaunched = Effect.fnUntraced(function*(state: State, id: 
     if (Option.isSome(found)) {
       const page = yield* pageOf(state, found.value)
       if (page.viewportFailure !== undefined) return yield* Effect.fail(page.viewportFailure)
+      if (page.focusFailure !== undefined) return yield* Effect.fail(page.focusFailure)
       const viewport = state.registry.overrides(placement(page)).get("Viewport")
       if (viewport?._tag === "Viewport") yield* Viewport.confirm(process, handle, viewport)
       return found.value

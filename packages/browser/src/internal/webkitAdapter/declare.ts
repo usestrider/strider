@@ -13,7 +13,7 @@ import * as Page from "../../webkit-stock-protocol/Page.ts"
 import type * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import * as Declarations from "../declarations.ts"
-import { pageHandleOf, processOfContext, resizeWindow } from "./automation.ts"
+import { focusPage, pageHandleOf, processOfContext, resizeWindow } from "./automation.ts"
 import { overrideCapability } from "./capabilities.ts"
 import * as HostBridge from "./hostBridge.ts"
 import { type PageEntry, placement, type State, type TargetEntry } from "./state.ts"
@@ -41,8 +41,8 @@ const preferences: Readonly<
 // Where each kind of override is applied: the page, or its targets. Stock WebKit has no Emulation domain: the
 // viewport is the window's size, launched, and JavaScript a setting of each target's page, sent as the target is
 // configured, so a target that attaches later, as after a process swap, has it too; any other the table says
-// stock WebKit can't apply is refused as it's declared
-const pageKinds = new Set<Adapter.Override["_tag"]>(["Viewport"])
+// stock WebKit can't apply is refused as it's declared. Focus is the system's, given to each page's window
+const pageKinds = new Set<Adapter.Override["_tag"]>(["Viewport", "FocusEmulation"])
 
 const applyPageOverride = (
   state: State,
@@ -63,6 +63,14 @@ const applyPageOverride = (
           if (natural !== undefined) yield* Viewport.confirm(process, handle, natural)
         }
       })
+    case "FocusEmulation":
+      // Released, a page keeps the focus it was given: there's no taking it back short of focusing another
+      return override?._tag === "FocusEmulation" && override.enabled
+        ? Effect.gen(function*() {
+          const handle = yield* pageHandleOf(state, page)
+          yield* focusPage(state, page, handle, yield* processOfContext(state, page.context))
+        })
+        : Effect.void
     default:
       return Effect.void
   }
@@ -266,7 +274,7 @@ export const declare = Effect.fnUntraced(
       )
     }
     // Pair before registering a page override, so afterPairing cannot apply this new setting twice.
-    if (declaration._tag === "Override" && declaration.override._tag === "Viewport") {
+    if (declaration._tag === "Override" && pageKinds.has(declaration.override._tag)) {
       yield* Effect.forEach(pagesInScope(state, scope), (page) => pageHandleOf(state, page), { discard: true })
     }
     return yield* Effect.uninterruptibleMask((restore) =>

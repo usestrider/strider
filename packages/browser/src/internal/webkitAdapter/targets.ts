@@ -28,6 +28,7 @@ import * as Urls from "../urls.ts"
 import * as Envelope from "../webkitEnvelope.ts"
 import * as WebKitWire from "../webkitWire.ts"
 import { mainRealmOf } from "./console.ts"
+import { focusEmulated, pageHandleOf } from "./automation.ts"
 import { configureTarget } from "./declare.ts"
 import {
   type Event,
@@ -368,6 +369,8 @@ export const snapshot = Effect.fnUntraced(function*(
         } else {
           state.buffer.emit({ _tag: "PageReady", page: page.id })
           Deferred.doneUnsafe(page.ready, Effect.void)
+          // A popup is paired as it's ready where its context emulates focus, which pairing gives it
+          if (page.popup && focusEmulated(state, page)) state.buffer.start(pageHandleOf(state, page))
         }
       }
       return state.buffer.flush

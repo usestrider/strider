@@ -62,6 +62,8 @@ export interface PageEntry {
   /** The open dialog's obligation, so that only an open dialog is answered. */
   dialog: Adapter.ObligationId | undefined
   viewportFailure?: Adapter.AdapterError | undefined
+  /** Why the page couldn't keep the focus its context emulates, which its creation fails with. */
+  focusFailure?: Adapter.AdapterError | undefined
   closing: L1Target.CloseReason | undefined
   ended: boolean
 }

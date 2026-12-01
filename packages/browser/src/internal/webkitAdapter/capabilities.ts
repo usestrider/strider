@@ -358,7 +358,9 @@ export const launchedCapabilities = (info: Browser.Info, video = false) => {
     "emulation.serviceWorkers.existing": ["unsupported", [
       "stock WebKit can't send requests past a worker already registered"
     ]],
-    "emulation.focus": ["unsupported", ["each page is a window of its own"]],
+    "emulation.focus": ["supported", [
+      "each page is given the system's focus, which every page keeps only on a display with no window manager, such as Xvfb"
+    ]],
     "emulation.timezone": ["unsupported", ["taken at launch, before a context's options reach it"]],
     "emulation.locale": ["unsupported", [
       "the MiniBrowser takes its language from nothing it's given"
