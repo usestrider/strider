@@ -4140,6 +4140,62 @@ export const contents = (
           }))
         }), timeout)
 
+      it.effect("captures the viewport, a clip and a full page in CSS pixels at a device scale of 2", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          // Stock WebKit sizes the window at a device scale of 1, and refuses CSS pixels either way
+          const deviceScaleFactor = (yield* fullySupports("emulation.viewport")) ? 2 : 1
+          yield* Effect.scoped(Effect.gen(function*() {
+            const context = yield* Browser.newContext({
+              emulation: { viewport: { width: 400, height: 300, deviceScaleFactor, mobile: false } }
+            })
+            const page = yield* context.newPage
+            // Green, taller than the viewport, so a full page differs from it
+            yield* page.goto(
+              fixtureUrl(
+                origin,
+                `<!DOCTYPE html><style>body{margin:0}</style><div style="height:1200px;background:rgb(30,170,90)"></div>`
+              ),
+              { waitUntil: "load" }
+            )
+            const ratio = yield* page.evaluateInMainWorld(() =>
+              devicePixelRatio
+            )
+            assert.strictEqual(ratio, deviceScaleFactor)
+            const areas = [
+              { name: "viewport", area: "viewport" },
+              { name: "clip", area: { clip: cssRect({ x: 10, y: 20, width: 50, height: 40 }) } },
+              { name: "fullPage", area: "fullPage" }
+            ] as const
+            for (const { area, name } of areas) {
+              const device = pngSize(yield* page.screenshot({ area }))
+              const css = yield* Effect.exit(page.screenshot({ area, scale: "css" }))
+              if (yield* supports("screenshot.cssScale")) {
+                assert(Exit.isSuccess(css), `${name}: ${String(css)}`)
+                assert.deepStrictEqual(
+                  pngSize(css.value),
+                  { width: device.width / ratio, height: device.height / ratio },
+                  name
+                )
+                // It draws the page: its middle is the page's green
+                const size = pngSize(css.value)
+                const middle = pngRegion(css.value, {
+                  x: Math.floor(size.width / 2),
+                  y: Math.floor(size.height / 2),
+                  width: 1,
+                  height: 1
+                })
+                assert.deepStrictEqual(middle[0], [30, 170, 90, 255], name)
+              } else {
+                assert.deepInclude((reasonOf(css) as unknown as Page.PageError).reason, {
+                  _tag: "Unsupported",
+                  capability: "screenshot.cssScale"
+                })
+              }
+            }
+          }))
+        }), timeout)
+
       it.effect("cuts a clip to the part the viewport shows when it isn't to go beyond it", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
@@ -4558,7 +4614,11 @@ export const contents = (
             const hook = vi.spyOn(adapter, "screenshot").mockImplementation(() =>
               Deferred.succeed(ready, undefined).pipe(Effect.andThen(Effect.never))
             )
-            yield* Effect.addFinalizer(() => Effect.sync(() => hook.mockRestore()))
+            yield* Effect.addFinalizer(() =>
+              Effect.sync(() =>
+                hook.mockRestore()
+              )
+            )
             const pending = yield* page.screenshot().pipe(Effect.forkChild)
             yield* Deferred.await(ready)
             yield* page.locator("#second").focus()
@@ -4639,11 +4699,7 @@ export const contents = (
             const hook = vi.spyOn(adapter, "screenshot").mockImplementation(() =>
               Deferred.succeed(ready, undefined).pipe(Effect.andThen(Effect.never))
             )
-            yield* Effect.addFinalizer(() =>
-              Effect.sync(() =>
-                hook.mockRestore()
-              )
-            )
+            yield* Effect.addFinalizer(() => Effect.sync(() => hook.mockRestore()))
             const pending = yield* page.screenshot().pipe(Effect.forkChild)
             yield* Deferred.await(ready)
             yield* page.locator("#second").focus()
@@ -4714,7 +4770,9 @@ export const contents = (
               { waitUntil: "load" }
             )
             yield* page.locator("#field").focus()
-            const ratio = yield* page.evaluateInMainWorld(() => devicePixelRatio)
+            const ratio = yield* page.evaluateInMainWorld(() =>
+              devicePixelRatio
+            )
             // Each capture of the field's box, a blink apart, so a caret that shows in any of them is seen
             for (let i = 0; i < 6; i++) {
               const png = yield* page.screenshot()
