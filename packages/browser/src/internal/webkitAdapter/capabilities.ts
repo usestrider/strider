@@ -59,7 +59,9 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
       entry("boundingBox.frameTransforms", "supported"),
       entry("hitTest.shadowHostBoxes", "supported"),
       entry("isolatedWorlds", "unsupported", [
-        "stock WebKit's inspector makes no worlds, so Strider's engine runs in the page's own"
+        "neither stock WebKit's inspector nor its automation commands offer a world besides the page's, so " +
+        "Strider's engine runs in the page's own, and a caller's function runs there only through " +
+        "`evaluateInMainWorld`"
       ]),
       entry("pauseOnStart.frames", "supported", ["frames run in their page's process, which is paused"]),
       entry("pauseOnStart.workers", "supported"),
