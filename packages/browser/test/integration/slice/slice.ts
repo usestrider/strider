@@ -10,6 +10,7 @@ import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import type * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
+import * as Schedule from "effect/Schedule"
 import * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
 import { site } from "../adapter/harness.ts"
@@ -232,6 +233,38 @@ export const slice = (
           }))
         }), timeout)
 
+      it.effect("returns to the cache once a reload past it is interrupted", () =>
+        Effect.gen(function*() {
+          const served = yield* site
+          const url = `${served.origin}/fixture?html=${encodeURIComponent("<p>interrupted reload</p>")}`
+          const doc = new URL(url).pathname + new URL(url).search
+          const sent = () =>
+            served.served.filter((request) =>
+              request.path === doc
+            )
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            // The reload is interrupted while the site holds its document's answer, so it is in flight
+            yield* Effect.scoped(Effect.gen(function*() {
+              yield* served.hold(doc)
+              const reload = yield* Effect.forkChild(page.reload({ bypassCache: true, waitUntil: "load" }))
+              yield* Effect.suspend(() =>
+                sent().length < 2 ? Effect.fail("not yet") : Effect.void
+              ).pipe(
+                Effect.retry(Schedule.spaced("10 millis"))
+              )
+              yield* Fiber.interrupt(reload)
+            }))
+            yield* page.reload({ waitUntil: "load" })
+            const last = sent().at(-1)!
+            assert.strictEqual(sent()[1]!.headers["cache-control"], "no-cache")
+            if (cachesFetches[name as keyof typeof cachesFetches] ?? true) {
+              assert.notStrictEqual(last.headers["cache-control"], "no-cache")
+            }
+          }))
+        }), timeout)
+
       it.effect("commits a data: or blob: URL, and a reload of it, with no response", () =>
         Effect.gen(function*() {
           const url = yield* fixture("<p>site</p>")
@@ -264,12 +297,8 @@ export const slice = (
             const page = yield* SharedContext.newPage
             const requests = yield* NetworkRequest.stream(page)
             const collected = yield* requests.pipe(
-              Stream.map((request) =>
-                request.url
-              ),
-              Stream.takeUntil((url) =>
-                url === sentinel
-              ),
+              Stream.map((request) => request.url),
+              Stream.takeUntil((url) => url === sentinel),
               Stream.runCollect,
               Effect.forkChild
             )
@@ -277,8 +306,7 @@ export const slice = (
               waitUntil: "load"
             })
             // A request to the site after the load marks the end of what the page reported
-            yield* page.evaluateInMainWorld((url) =>
-              void fetch(url, { mode: "no-cors" }).catch(() => {}), sentinel)
+            yield* page.evaluateInMainWorld((url) => void fetch(url, { mode: "no-cors" }).catch(() => {}), sentinel)
             assert.deepStrictEqual(Array.from(yield* Fiber.join(collected)), [sentinel])
           }))
         }), timeout)
