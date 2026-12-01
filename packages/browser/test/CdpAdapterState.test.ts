@@ -4250,3 +4250,51 @@ it.effect("does not attribute an extra Other pause received before the Fetch.ena
     assert.strictEqual(state.pendingAttribution.size, 0)
     assert.strictEqual(state.obligations.size, 0)
   }).pipe(Effect.scoped))
+
+it.effect("keeps an extra Other pause unattributed when an earlier interception write replies", () =>
+  Effect.gen(function*() {
+    const firstSent = yield* Deferred.make<void>()
+    const secondSent = yield* Deferred.make<void>()
+    const firstReply = yield* Deferred.make<void>()
+    const secondReply = yield* Deferred.make<void>()
+    let writes = 0
+    const wire = {
+      ...session,
+      start: () => Effect.succeed(Effect.succeed({})),
+      send: (command: { method: string }) => {
+        if (command.method !== "Fetch.enable") return Effect.succeed({})
+        writes++
+        return writes === 1
+          ? Deferred.succeed(firstSent, undefined).pipe(Effect.andThen(Deferred.await(firstReply)), Effect.as({}))
+          : writes === 2
+          ? Deferred.succeed(secondSent, undefined).pipe(Effect.andThen(Deferred.await(secondReply)), Effect.as({}))
+          : Effect.succeed({})
+      }
+    } as unknown as ProtocolClient.Session
+    const { state, page, target } = yield* withPage(wire)
+    Object.assign(target, { page })
+    state.targets.set(wire, target)
+    const scope = { _tag: "UserContext", context: page.context.id } as const
+    const first = yield* Declare.declare(state, scope, { _tag: "Challenges" }).pipe(Effect.forkChild)
+    yield* Deferred.await(firstSent)
+    const second = yield* Declare.declare(state, scope, {
+      _tag: "Intercept",
+      patterns: ["https://worker.test/data"],
+      phases: ["request"]
+    }).pipe(Effect.forkChild)
+    yield* Deferred.await(secondSent)
+    yield* Deferred.succeed(firstReply, undefined)
+    yield* Fiber.join(first)
+    Obligations.register(Kit.handlers<State.Event>()).apply("Fetch.requestPaused", {
+      requestId: "favicon",
+      networkId: "favicon-network",
+      frameId: "T1",
+      resourceType: "Other",
+      request: sent(`${origin}/favicon.ico`).request
+    }, { state, target })
+    yield* state.buffer.flush
+    yield* Deferred.succeed(secondReply, undefined)
+    yield* Fiber.join(second)
+    assert.strictEqual(state.pendingAttribution.size, 0)
+    assert.strictEqual(state.obligations.size, 0)
+  }).pipe(Effect.scoped))
