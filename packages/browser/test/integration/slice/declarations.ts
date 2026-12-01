@@ -793,19 +793,35 @@ export const declarations = (
           }))
         }), timeout)
 
-      // Every backend sends a navigation on to a new URL, which Firefox can't do for a subresource
-      it.effect("sends a navigation a route continues with a new URL to it, same-origin and cross-origin", () =>
+      // Every backend sends a navigation on to a new URL on its site, which Firefox can't do for a subresource
+      it.effect("sends a navigation a route continues with a new URL on the same site to it", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.route(`${origin}/moved*`, () =>
+              Route.continueWith(HttpClientRequest.setUrl(`${origin}/echo-page?to`)))
+            yield* page.goto(`${origin}/moved`)
+            yield* Expect.toHaveText(page.locator("#echo"), `GET /echo-page?to ${new URL(origin).host} body=`)
+          }))
+        }), timeout)
+
+      it.effect("sends a navigation a route continues with a URL on another site to it, where the backend can", () =>
         Effect.gen(function*() {
           const { crossSite, origin } = yield* site
-          for (const target of [origin, crossSite]) {
-            yield* Effect.scoped(Effect.gen(function*() {
-              const page = yield* SharedContext.newPage
-              yield* page.route(`${origin}/moved*`, () =>
-                Route.continueWith(HttpClientRequest.setUrl(`${target}/echo-page?to`)))
-              yield* page.goto(`${origin}/moved`)
-              yield* Expect.toHaveText(page.locator("#echo"), `GET /echo-page?to ${new URL(target).host} body=`)
-            }))
-          }
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.route(`${origin}/echo-page*`, () =>
+              Route.continueWith(HttpClientRequest.setUrl(`${crossSite}/echo-page?to`)))
+            yield* page.goto(`${origin}/echo-page?from`)
+            // Firefox refuses it, as the new document would crash the page, and the request continues as it was
+            yield* Expect.toHaveText(
+              page.locator("#echo"),
+              (yield* fullySupports("interception.continueUrl"))
+                ? `GET /echo-page?to ${new URL(crossSite).host} body=`
+                : `GET /echo-page?from ${new URL(origin).host} body=`
+            )
+          }))
         }), timeout)
 
       it.effect("sends a form's POST a route continues with a new URL to it, with its body", () =>
