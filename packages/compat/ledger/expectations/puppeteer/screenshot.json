@@ -66,15 +66,24 @@
   },
   {
     "tests": [
-      "[screenshot.test] Screenshots Cdp should allow transparency",
+      "[screenshot.test] Screenshots Cdp should allow transparency"
+    ],
+    "browsers": [
+      "firefox"
+    ],
+    "status": "notApplicable",
+    "matrix": "option-page-screenshot-omitbackground",
+    "reason": "Puppeteer's Firefox has no transparent capture either: its WebDriver BiDi backend throws `UnsupportedOperation` for `omitBackground`, and the original skips this test on BiDi. Firefox's BiDi capture draws over a fixed white, so Strider refuses `omitBackground` there as Unsupported (`screenshot.omitBackground`)"
+  },
+  {
+    "tests": [
       "[screenshot.test] Screenshots Cdp should render white background on jpeg file"
     ],
     "browsers": [
       "firefox"
     ],
-    "status": "needsFeature",
-    "matrix": "option-page-screenshot-omitbackground",
-    "reason": "Firefox refuses `omitBackground` as Unsupported (`screenshot.omitBackground`), where Puppeteer's Firefox captures a transparent background. The matrix row has no per-browser entry for it"
+    "status": "fails",
+    "reason": "Unsupported: Strider refuses screenshot.omitBackground on Firefox for JPEG too, though Firefox's capture is already white. Whether a JPEG with omitBackground is ignored or refused is decided with the Chromium failure below (a JPEG with omitBackground has a black background), and Firefox follows it"
   },
   {
     "tests": [

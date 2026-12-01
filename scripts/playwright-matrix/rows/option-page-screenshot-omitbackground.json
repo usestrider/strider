@@ -12,9 +12,43 @@
       "url": "/docs/api/browser/Page#ScreenshotOptions"
     }
   ],
-  "notes": "Full-page, clip and element capture use area; quality sits beside format: \"jpeg\".",
+  "notes": "Full-page, clip and element capture use area; quality sits beside format: \"jpeg\". Firefox and stock WebKit refuse omitBackground as Unsupported (`screenshot.omitBackground`): WebDriver BiDi and stock WebKit's inspector have no background override. Playwright's Firefox has no transparent capture either.",
   "capabilities": [
     "screenshot.omitBackground"
   ],
-  "requirements": []
+  "requirements": [],
+  "browserOverrides": {
+    "chromium.launched": {
+      "status": "has",
+      "limitations": []
+    },
+    "chromium.attached": {
+      "status": "has",
+      "limitations": []
+    },
+    "firefox.launched": {
+      "status": "missing",
+      "limitations": [
+        "WebDriver BiDi has no background override."
+      ]
+    },
+    "firefox.attached": {
+      "status": "missing",
+      "limitations": [
+        "WebDriver BiDi has no background override."
+      ]
+    },
+    "webkit.launched": {
+      "status": "missing",
+      "limitations": [
+        "Stock WebKit's inspector has no background override."
+      ]
+    },
+    "webkit.attached": {
+      "status": "missing",
+      "limitations": [
+        "Stock WebKit's inspector has no background override."
+      ]
+    }
+  }
 }

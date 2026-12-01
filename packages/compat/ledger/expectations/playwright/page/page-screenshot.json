@@ -129,9 +129,9 @@
     "browsers": [
       "firefox"
     ],
-    "status": "needsFeature",
+    "status": "notApplicable",
     "matrix": "option-page-screenshot-omitbackground",
-    "reason": "Firefox refuses `omitBackground` as Unsupported (`screenshot.omitBackground`), where Playwright's Firefox captures a transparent background. The matrix row has no per-browser entry for it"
+    "reason": "Playwright's Firefox has no transparent capture either: its `setBackgroundColor` throws `Not implemented`, and the original marks this test `it.fail` on Firefox and BiDi. Firefox's WebDriver BiDi capture draws over a fixed white, so Strider refuses `omitBackground` there as Unsupported (`screenshot.omitBackground`)"
   },
   {
     "tests": [
