@@ -338,7 +338,13 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       if (target === undefined || frame === undefined) return
       const obligation = state.ids.obligation()
       const backendNodeId = params.backendNodeId as number | undefined
-      state.obligations.set(obligation, { _tag: "FileChooser", id: obligation, target, backendNodeId })
+      state.obligations.set(obligation, {
+        _tag: "FileChooser",
+        id: obligation,
+        target,
+        document: frame.document,
+        backendNodeId
+      })
       state.buffer.emit({
         _tag: "ObligationOpened",
         obligation,
@@ -512,10 +518,10 @@ export const resolve = Effect.fnUntraced(
       }
       case "FileChooser": {
         state.obligations.delete(id)
-        if (decision._tag === "SetFiles" && obligation.backendNodeId !== undefined) {
-          yield* Kit.protocol(
-            Input.setFileInputFiles(obligation.target.session, obligation.backendNodeId, decision.files)
-          )
+        if (
+          decision._tag === "SetFiles" && obligation.backendNodeId !== undefined && obligation.document !== undefined
+        ) {
+          yield* Input.setFileInputFiles(state, obligation.document, obligation.backendNodeId, decision.files)
         }
         yield* state.buffer.run(() =>
           state.buffer.emit({
