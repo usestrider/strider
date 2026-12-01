@@ -295,17 +295,17 @@ export const createPage = Effect.fnUntraced(function*(state: State, id: UserCont
 })
 
 export const closePage = Effect.fnUntraced(
-  function*(state: State, id: L1Target.NavigableId, options: { readonly runBeforeUnload: boolean }) {
+  function*(state: State, id: L1Target.NavigableId, options: Adapter.ClosePage) {
     // A close that runs `beforeunload` can open a prompt, an event the page's initial sync would hold while Chromium
     // withholds the frame tree, so it waits for the sync. A forced close causes nothing the model needs, and must
     // not wait on a sync a paused request or an open prompt holds up.
     const page = yield* (options.runBeforeUnload ? pageOf : pageNow)(state, id)
     if (options.runBeforeUnload) {
-      page.closeRequested = true
+      page.closeRequested = new L1Target.PageClosed({ by: "command", reason: options.reason })
       yield* Kit.protocol(whileSwapping(Page.close().pipe(Protocol.on(page.target.session)))).pipe(
         Effect.onError(() =>
           Effect.sync(() => {
-            page.closeRequested = false
+            page.closeRequested = undefined
           })
         )
       )
@@ -315,7 +315,7 @@ export const closePage = Effect.fnUntraced(
     // it accepts says the swap is over; this one is the browser's, so it is answered with a dialog open or the
     // page's script stuck
     yield* Kit.protocol(whileSwapping(Page.getNavigationHistory().pipe(Protocol.on(page.target.session))))
-    page.closing = new L1Target.PageClosed({ by: "command" })
+    page.closing = new L1Target.PageClosed({ by: "command", reason: options.reason })
     yield* Kit.protocol(
       Target.closeTarget({ targetId: page.targetId as Target.TargetID }).pipe(Protocol.on(state.root()))
     )

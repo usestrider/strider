@@ -726,6 +726,7 @@ export const make = Effect.fnUntraced(function*(model: Model.Model) {
       // A partition the backend can't set fails the context before it exists: nothing is applied partly
       if (options?.storageState !== undefined) {
         yield* StorageStates.refuseUnsupportedOpfs(runtime, options.storageState, id, operation)
+        yield* StorageStates.refuseNamelessCookies(runtime, options.storageState, id, operation)
         const partitions = yield* StorageStates.unsupportedPartitions(runtime, options.storageState)
         if (partitions.length > 0) {
           return yield* Effect.fail(contextError(
@@ -958,7 +959,7 @@ export const make = Effect.fnUntraced(function*(model: Model.Model) {
         : undefined
       // The options that are declarations, held for the context's life, before its first page
       if (options?.emulation !== undefined || options?.focus === "emulated" || options?.bypassCSP === true) {
-        const fields = Emulation.fields(options.emulation ?? {})
+        const fields = Emulation.fields(options.emulation ?? {}, !(mode !== undefined && "context" in mode))
         if (!Array.isArray(fields)) {
           return yield* Effect.fail(contextError(operation, fields as Reason.InvalidInput, id))
         }
@@ -980,6 +981,14 @@ export const make = Effect.fnUntraced(function*(model: Model.Model) {
             : contextError(operation, asContextReason(Target.isTargetGone(error) ? error : error.reason), id)
         ))
       }
+      // What a trace's header states of it; a reclaim that fails before it commits restores the earlier setup's
+      const priorCreated = entry.created
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => {
+          if (!committed()) entry.created = priorCreated
+        })
+      )
+      entry.created = Emulation.created(options?.emulation)
       // Added after every declaration the context holds for its life, so it runs before their releases
       yield* Effect.addFinalizer(() =>
         Effect.sync(() => {

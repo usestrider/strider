@@ -7,6 +7,7 @@ import {
   NetworkConnection,
   NetworkRequest,
   Reason,
+  Route,
   VideoWriter
 } from "@usestrider/browser"
 import * as Context from "effect/Context"
@@ -2057,6 +2058,243 @@ describe("Chromium public sent-header waiting", () => {
       assert.strictEqual(timeout.operation, "NetworkRequest.headersSent")
       assert.strictEqual(timeout.phase, "waitingForEvent")
     }).pipe(onTestClock))
+
+  // Chromium orders Fetch events apart from Network events: a route's response-stage pause can arrive after the
+  // request's ExtraInfo but before its Network.requestWillBeSent (Chromium 155.0.8059.79, Linux, headless).
+  it.effect("waits in a response handler whose pause arrives before the request's Network event", () =>
+    Effect.gen(function*() {
+      const { page, send, barrier } = yield* sentHeaders()
+      const url = "http://127.0.0.1:33957/json"
+      const frameId = "76F3487A52CF4F79FE4AD28961E44D32"
+      const observed = yield* Deferred.make<Option.Option<Deadline.Timeout>>()
+      const control = yield* page.control
+      yield* control.route(url, ({ request }) =>
+        Effect.gen(function*() {
+          const timeout = yield* NetworkRequest.headersSent(page, request).pipe(
+            Deadline.within("100 millis"),
+            Effect.match({ onFailure: Option.some, onSuccess: () => Option.none() })
+          )
+          yield* Deferred.succeed(observed, timeout)
+          return yield* Route.continue
+        }), { phase: "response" })
+      const requestHeaders = {
+        Accept: "*/*",
+        Referer: "http://127.0.0.1:33957/hello",
+        "User-Agent": "HeadlessChrome/155.0.0.0"
+      }
+      yield* send({
+        method: "Network.requestWillBeSentExtraInfo",
+        params: {
+          requestId: "26637.3",
+          associatedCookies: [],
+          headers: { ...requestHeaders, Host: "127.0.0.1:33957", Connection: "keep-alive" },
+          connectTiming: { requestTime: 206.996694 }
+        }
+      } as never)
+      yield* send({
+        method: "Network.responseReceivedExtraInfo",
+        params: {
+          requestId: "26637.3",
+          blockedCookies: [],
+          headers: { "content-type": "application/json", "x-test": "yes" },
+          resourceIPAddressSpace: "Loopback",
+          statusCode: 200,
+          headersText: "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nx-test: yes\r\n\r\n",
+          cookiePartitionKeyOpaque: false,
+          exemptedCookies: []
+        }
+      } as never)
+      yield* send({
+        method: "Fetch.requestPaused",
+        params: {
+          requestId: "interception-job-3.0",
+          request: {
+            url,
+            method: "GET",
+            headers: requestHeaders,
+            initialPriority: "High",
+            referrerPolicy: "strict-origin-when-cross-origin"
+          },
+          frameId,
+          resourceType: "XHR",
+          responseStatusCode: 200,
+          responseStatusText: "OK",
+          responseHeaders: [{ name: "content-type", value: "application/json" }, { name: "x-test", value: "yes" }],
+          networkId: "26637.3"
+        }
+      } as never)
+      yield* barrier
+      yield* send({
+        method: "Network.requestWillBeSent",
+        params: {
+          requestId: "26637.3",
+          loaderId: "initial",
+          documentURL: "http://127.0.0.1:33957/hello",
+          request: {
+            url,
+            method: "GET",
+            headers: requestHeaders,
+            mixedContentType: "none",
+            initialPriority: "High",
+            referrerPolicy: "strict-origin-when-cross-origin",
+            isSameSite: true
+          },
+          timestamp: 206.995139,
+          wallTime: 1795492805.070907,
+          initiator: { type: "script" },
+          redirectHasExtraInfo: false,
+          type: "Fetch",
+          frameId,
+          hasUserGesture: false
+        }
+      } as never)
+      yield* barrier
+      yield* TestClock.adjust("100 millis")
+      // The response is still held by the handler, so the browser can't yet have said which headers it sent.
+      const timeout = yield* Deferred.await(observed)
+      assert(Option.isSome(timeout), "headersSent returned before the browser said which headers it sent")
+      assert(Deadline.isTimeout(timeout.value))
+      assert.strictEqual(timeout.value.phase, "waitingForEvent")
+    }).pipe(onTestClock))
+
+  // The same order as above: a route's request is the hop its later Network event reports, not one gone
+  for (const evict of [false, true]) {
+    it.effect(`ends the request a response handler got before the request's Network event${evict ? " after index eviction" : ""}`, () =>
+      Effect.gen(function*() {
+        const { page, send, barrier } = yield* sentHeaders()
+        const url = "http://127.0.0.1:33957/json"
+        const frameId = "76F3487A52CF4F79FE4AD28961E44D32"
+        const scope = yield* Scope.make()
+        const acquired = yield* Deferred.make<
+          Exit.Exit<
+            Effect.Effect<NetworkRequest.End, NetworkRequest.RequestError | Deadline.Timeout>,
+            NetworkRequest.RequestError
+          >
+        >()
+        const routed = yield* Deferred.make<NetworkRequest.NetworkRequest>()
+        const control = yield* page.control
+        yield* control.route(url, ({ request }) =>
+          Effect.gen(function*() {
+            yield* Deferred.succeed(routed, request)
+            yield* Deferred.succeed(
+              acquired,
+              yield* Effect.exit(Scope.provide(NetworkRequest.end(page, request), scope))
+            )
+            return yield* Route.continue
+          }), { phase: "response" })
+        const headers = { Accept: "*/*" }
+        yield* send({
+          method: "Fetch.requestPaused",
+          params: {
+            requestId: "interception-job-3.0",
+            request: { url, method: "GET", headers, initialPriority: "High", referrerPolicy: "no-referrer" },
+            frameId,
+            resourceType: "XHR",
+            responseStatusCode: 200,
+            responseStatusText: "OK",
+            responseHeaders: [{ name: "content-type", value: "application/json" }],
+            networkId: "26637.3"
+          }
+        } as never)
+        yield* barrier
+        const wait = yield* Deferred.await(acquired).pipe(Effect.flatten)
+        yield* send({
+          method: "Network.requestWillBeSent",
+          params: {
+            requestId: "26637.3",
+            loaderId: "initial",
+            documentURL: "http://127.0.0.1:33957/hello",
+            request: { url, method: "GET", headers, initialPriority: "High", referrerPolicy: "no-referrer" },
+            timestamp: 206.995139,
+            wallTime: 1795492805.070907,
+            initiator: { type: "script" },
+            redirectHasExtraInfo: false,
+            type: "Fetch",
+            frameId
+          }
+        } as never)
+        yield* send({
+          method: "Network.loadingFinished",
+          params: { requestId: "26637.3", timestamp: 207.1, encodedDataLength: 0 }
+        } as never)
+        yield* barrier
+        if (evict) {
+          for (let i = 0; i < Fold.maxHops; i++) {
+            yield* send({ ...captured[0]!, params: { ...captured[0]!.params, requestId: `evict-ended-${i}` } } as never)
+          }
+          yield* barrier
+        }
+        const end = yield* wait.pipe(Deadline.within("100 millis"))
+        assert.strictEqual(end._tag, "Finished")
+        assert.strictEqual(end.request.hop, (yield* Deferred.await(routed)).hop)
+        yield* Scope.close(scope, Exit.void)
+      }).pipe(onTestClock))
+  }
+
+  for (const terminal of ["release", "page", "connection"] as const) {
+    it.effect(`settles an issued hop acquisition when its ${terminal} ends`, () =>
+      Effect.gen(function*() {
+        const { browser, page, send, barrier } = yield* sentHeaders()
+        const url = "http://127.0.0.1:33957/json"
+        const frameId = "76F3487A52CF4F79FE4AD28961E44D32"
+        const scope = yield* Scope.make()
+        const acquired = yield* Deferred.make<
+          Exit.Exit<
+            Effect.Effect<NetworkRequest.End, NetworkRequest.RequestError | Deadline.Timeout>,
+            NetworkRequest.RequestError
+          >
+        >()
+        const control = yield* page.control
+        yield* control.route(url, ({ request }) =>
+          Effect.gen(function*() {
+            yield* Deferred.succeed(
+              acquired,
+              yield* Effect.exit(Scope.provide(NetworkRequest.end(page, request), scope))
+            )
+            return yield* Route.continue
+          }), { phase: "response" })
+        const headers = { Accept: "*/*" }
+        yield* send({
+          method: "Fetch.requestPaused",
+          params: {
+            requestId: "interception-job-3.0",
+            request: { url, method: "GET", headers, initialPriority: "High", referrerPolicy: "no-referrer" },
+            frameId,
+            resourceType: "XHR",
+            responseStatusCode: 200,
+            responseStatusText: "OK",
+            responseHeaders: [{ name: "content-type", value: "application/json" }],
+            networkId: "26637.3"
+          }
+        } as never)
+        yield* barrier
+        const wait = yield* Deferred.await(acquired).pipe(Effect.flatten)
+        const fiber = yield* Effect.forkScoped(Effect.flip(wait.pipe(Deadline.within("100 millis"))))
+        yield* TestClock.adjust("0 millis")
+        if (terminal === "release") yield* Scope.close(scope, Exit.void)
+        else if (terminal === "connection") {
+          yield* browser.lose("test disconnect")
+          yield* page.closed
+        } else {
+          yield* browser.receive({
+            method: "Target.detachedFromTarget",
+            params: { sessionId: "S1", targetId: frameId }
+          })
+          yield* page.closed
+        }
+        yield* TestClock.adjust("0 millis")
+        assert.isDefined(fiber.pollUnsafe(), "pending acquisition must settle without waiting for its deadline")
+        const error = yield* Fiber.join(fiber)
+        assert.strictEqual(error._tag, "RequestError")
+        if (error._tag === "RequestError") {
+          assert.strictEqual(error.reason._tag, "ResponseUnavailable")
+          if (error.reason._tag === "ResponseUnavailable") {
+            assert.strictEqual(error.reason.why, terminal === "release" ? "released" : "targetClosed")
+          }
+        }
+        yield* Scope.close(scope, Exit.void)
+      }).pipe(onTestClock))
+  }
 
   for (const terminal of ["fails", "is canceled", "loses its page", "disconnects"] as const) {
     it.effect(`settles without advancing the deadline when a request ${terminal}`, () =>

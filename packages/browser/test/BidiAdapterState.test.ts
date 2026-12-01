@@ -1930,6 +1930,96 @@ describe("BidiAdapter state", () => {
       }))
   }
 
+  // Reduced from Firefox 158's recorded traffic: a navigate sent as the previous document's load fires, to a host
+  // that doesn't resolve, never gets its reply. Firefox restarts the navigation under a second identity, or tags the
+  // old load with an identity it never starts, and commits the error page; the command stays unanswered.
+  for (const sequence of ["restarted", "single start", "replied"] as const) {
+    it.effect(`ends a navigation to an unresolvable host from its error page when Firefox ${sequence === "replied" ? "replies" : `never replies, ${sequence}`}`, () =>
+      Effect.gen(function*() {
+        const prior = "http://proxy.test/apex"
+        const url = "http://sub.proxy.test/subdomain"
+        const errorUrl = "about:neterror?e=dnsNotFound&u=" + encodeURIComponent(url)
+        const entered = yield* Deferred.make<void>()
+        const release = yield* Deferred.make<void>()
+        const { facts, page, state } = yield* withPage({
+          "browsingContext.navigate": Effect.gen(function*() {
+            yield* Deferred.succeed(entered, undefined)
+            yield* Deferred.await(release)
+            if (sequence !== "replied") return yield* Effect.never
+            return yield* Effect.fail(
+              new Protocol.ProtocolError({
+                reason: new Protocol.Rejected({
+                  method: "browsingContext.navigate",
+                  reason: "Unrecognized",
+                  code: "unknown error",
+                  description: "NS_ERROR_UNKNOWN_HOST"
+                })
+              })
+            )
+          })
+        })
+        const handlers = Contexts.register(Network.register(Navigation.register(Kit.handlers<State.Event>())))
+        const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+        const info = (navigation: string, timestamp: number, at = url) => ({
+          context: "C1",
+          navigation,
+          url: at,
+          timestamp
+        })
+        // The previous goto resolved at its commit, before its document's load
+        event("browsingContext.navigationStarted", info("prior", 1, prior))
+        event("browsingContext.navigationCommitted", info("prior", 2, prior))
+        event("browsingContext.domContentLoaded", info("prior", 3, prior))
+        const running = yield* Effect.forkChild(
+          Navigation.navigate(state, page.id, url, { referrer: Option.none(), referrerPolicy: Option.none() })
+        )
+        yield* Deferred.await(entered)
+        const reserved = page.expected.list[0]!.id
+        event("browsingContext.navigationFailed", info("prior", 9, prior))
+        const request = {
+          ...info("A", 11),
+          redirectCount: 0,
+          isBlocked: false,
+          request: { request: "request", url, method: "GET", headers: [], destination: "document", bodySize: 0 }
+        }
+        if (sequence === "restarted") {
+          event("browsingContext.navigationStarted", info("A", 10))
+          event("network.beforeRequestSent", request)
+          event("browsingContext.load", info("A", 8, prior))
+          event("browsingContext.navigationStarted", info("B", 12))
+          event("network.fetchError", { ...request, timestamp: 13, errorText: "NS_ERROR_UNKNOWN_HOST" })
+          event("browsingContext.navigationCommitted", info("B", 14, errorUrl))
+          event("browsingContext.domContentLoaded", info("B", 15, errorUrl))
+        } else {
+          event("browsingContext.load", info("unseen", 8, prior))
+          event("browsingContext.navigationStarted", info("A", 10))
+          event("network.beforeRequestSent", request)
+          event("network.fetchError", { ...request, timestamp: 13, errorText: "NS_ERROR_UNKNOWN_HOST" })
+          event("browsingContext.navigationCommitted", info("A", 14, errorUrl))
+          event("browsingContext.domContentLoaded", info("A", 15, errorUrl))
+        }
+        if (sequence === "replied") yield* Deferred.succeed(release, undefined)
+        yield* state.buffer.flush
+        // The command settles without its reply, or with it, and waits on nothing else: no clock advances here
+        const settled = yield* Fiber.await(running).pipe(Effect.timeoutOption("1 second"), Effect.forkChild)
+        yield* TestClock.adjust("1 second")
+        const exit = yield* Fiber.join(settled)
+        assert.isTrue(Option.isSome(exit) && Exit.isSuccess(exit.value))
+        assert.strictEqual(Option.isSome(exit) && Exit.isSuccess(exit.value) && exit.value.value, reserved)
+        const ends = facts.filter((fact) => fact._tag === "NavigationEnded").filter((fact) =>
+          fact.navigation === reserved
+        )
+        assert.lengthOf(ends, 1)
+        assert.strictEqual(ends[0]!.outcome._tag, "Failed")
+        assert.strictEqual(page.document!.url, errorUrl)
+        const errorDocument = facts.filter((fact) => fact._tag === "DocumentCommitted").at(-1)!
+        assert.strictEqual(errorNavigation(facts, errorDocument), reserved)
+        assert.isEmpty(page.expected.list)
+        assert.isEmpty(page.navigationCommands)
+        assert.isEmpty(page.pendingTerminals)
+      }))
+  }
+
   // Reduced from Firefox 158's recorded 204 sent before the previous page's load: the stale load,
   // tagged A, arrives before A's start, and B then starts the same navigation again.
   it.effect("correlates Firefox's stale load that arrives before the start it names", () =>
@@ -5379,7 +5469,7 @@ describe("BiDi frame removal without contextDestroyed", () => {
         yield* destroyRealms()
         yield* settle
         assert.strictEqual(commands.length, phase === "parent reply" ? 1 : 2)
-        page.closeRequested = true
+        page.closeRequested = new Target.PageClosed({ by: "command" })
         yield* Deferred.succeed(reply, phase === "parent reply" ? evaluated : tree([]))
         yield* settle
         assert.isFalse(frame.removed, "the page's teardown must supply the frame's close reason")

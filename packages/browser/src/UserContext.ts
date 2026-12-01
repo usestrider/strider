@@ -244,7 +244,8 @@ export interface UserContext extends ObservedUserContext {
    * origin-private files included. A state with files refuses before mutation, with `Unsupported`
    * (`storageState.opfs`), where the browser has none (stock WebKit), and for an origin that can't be a secure
    * context: one that isn't HTTPS or HTTP on a loopback host such as `localhost` or `127.0.0.1`, or, for a
-   * partitioned origin, whose top-level origin isn't.
+   * partitioned origin, whose top-level origin isn't. A cookie with an empty name refuses before mutation, with
+   * `Unsupported` (`cookies.nameless`), where the browser can't set one (Firefox).
    * Existing-page sessionStorage, HTTP cache, and service-worker registrations are unchanged.
    *
    * **Gotchas**
@@ -774,6 +775,11 @@ export interface Options {
   readonly storageStateTracking?: boolean | undefined
   /**
    * Storage to start from, such as a saved login.
+   *
+   * **Gotchas**
+   *
+   * A cookie with an empty name fails the context with `Unsupported` (`cookies.nameless`) before it is created,
+   * where the browser can't set one (Firefox).
    *
    * @default empty storage
    */

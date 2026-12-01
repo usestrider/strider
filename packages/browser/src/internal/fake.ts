@@ -399,12 +399,12 @@ export const connect = (
         }
         return page.id
       }),
-      closePage: (id) =>
+      closePage: (id, options) =>
         Effect.suspend(() => {
           const page = pages.get(id)
           return page === undefined
             ? Effect.void
-            : end(page, new Target.PageClosed({ by: "command" }), "fake: closePage")
+            : end(page, new Target.PageClosed({ by: "command", reason: options.reason }), "fake: closePage")
         }),
       viewportSize: (id) =>
         Effect.map(pageOf(id), (page) => Declarations.viewportSize(registry, { page: page.id, context: page.context })),
@@ -437,8 +437,9 @@ export const connect = (
             {
               _tag: "PromptClosed",
               prompt: open.prompt,
-              accepted: decision._tag === "Accept",
-              userText: decision._tag === "Accept" ? decision.promptText : Option.none()
+              outcome: decision._tag === "Accept"
+                ? { _tag: "Accepted", text: decision.promptText }
+                : { _tag: "Dismissed" }
             }
           )
         }),

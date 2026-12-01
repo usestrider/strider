@@ -210,6 +210,15 @@ export interface NodeBinding {
  * A protocol-neutral observation about the model, in L1's ids. Facts that interpret protocol traffic carry
  * `evidence`: the events behind them.
  */
+/**
+ * How a dialog closed, as the browser reported it: accepted, with the text a prompt was answered with; dismissed; or
+ * unknown, when the backend reports a close but not its answer, as stock WebKit doesn't for one Strider didn't answer.
+ */
+export type PromptOutcome =
+  | { readonly _tag: "Accepted"; readonly text: Option.Option<string> }
+  | { readonly _tag: "Dismissed" }
+  | { readonly _tag: "Unknown" }
+
 export type Fact =
   | {
     readonly _tag: "UserContextAdded"
@@ -314,6 +323,13 @@ export type Fact =
     readonly navigation: PageNavigation.Id
   }
   | { readonly _tag: "RequestSent"; readonly request: NetworkRequest.NetworkRequest }
+  /**
+   * A hop named before its request event, as when a Fetch pause comes before it: the hop's `RequestSent` follows,
+   * or its `HopWithdrawn` if the request event never comes.
+   */
+  | { readonly _tag: "HopIssued"; readonly hop: NetworkRequest.HopId }
+  /** A hop `HopIssued` named whose request event won't come: `targetClosed` when its page or target ended. */
+  | { readonly _tag: "HopWithdrawn"; readonly hop: NetworkRequest.HopId; readonly targetClosed: boolean }
   | { readonly _tag: "HopSizes"; readonly hop: NetworkRequest.HopId; readonly sizes: NetworkRequest.Sizes }
   | { readonly _tag: "HopTiming"; readonly hop: NetworkRequest.HopId; readonly timing: NetworkRequest.Timing }
   | { readonly _tag: "ResponseReceived"; readonly response: NetworkResponse.NetworkResponse }
@@ -373,8 +389,13 @@ export type Fact =
   | {
     readonly _tag: "PromptClosed"
     readonly prompt: Dialog.PromptId
-    readonly accepted: boolean
-    readonly userText: Option.Option<string>
+    readonly outcome: PromptOutcome
+    /**
+     * The adapter knows Strider's answer didn't close the dialog, as when the browser found no dialog to answer, so
+     * the close is attributed to `Outside` whatever decision was recorded. Absent where the browser's close event
+     * can't tell.
+     */
+    readonly outside?: boolean | undefined
   }
   | {
     readonly _tag: "DownloadStarted"
@@ -586,6 +607,8 @@ export type Override =
   | { readonly _tag: "Touch"; readonly enabled: boolean; readonly maxTouchPoints: number }
   | { readonly _tag: "FocusEmulation"; readonly enabled: boolean }
   | { readonly _tag: "CacheDisabled"; readonly disabled: boolean }
+  /** Whether the scope's requests go past any service worker to the network. */
+  | { readonly _tag: "ServiceWorkersBypassed"; readonly bypassed: boolean }
 
 /** A host transport that belongs to one declaration: a WebSocket routing or a binding. */
 export interface HostBridge {
@@ -1056,6 +1079,15 @@ export interface Claims {
   readonly findContext: (context: string) => Effect.Effect<UserContext.Id | undefined, AdapterError>
 }
 
+/**
+ * How a page is closed: whether its `beforeunload` handlers run first, and the reason `Page.close` was given, which
+ * the page's `PageClosed` carries when the close ends it. Closes Strider makes itself give none.
+ */
+export interface ClosePage {
+  readonly runBeforeUnload: boolean
+  readonly reason?: string | undefined
+}
+
 /** What a grant or a denial sets a permission to. */
 export type PermissionSetting = "granted" | "denied"
 
@@ -1110,10 +1142,7 @@ export interface AdapterConnection {
    * Closes a page, returning once the browser has answered, or once the command is sent where the reply waits on a
    * beforeunload prompt; its end is the page's fact, which L1 waits for.
    */
-  readonly closePage: (
-    page: Target.NavigableId,
-    options: { readonly runBeforeUnload: boolean }
-  ) => Effect.Effect<void, AdapterError>
+  readonly closePage: (page: Target.NavigableId, options: ClosePage) => Effect.Effect<void, AdapterError>
   /** Reads the viewport declaration in force, without measuring the browser window. */
   readonly viewportSize: (page: Target.NavigableId) => Effect.Effect<Option.Option<Page.ViewportSize>, AdapterError>
   readonly activatePage: (page: Target.NavigableId) => Effect.Effect<void, AdapterError>
@@ -1331,8 +1360,9 @@ export interface VideoOptions {
 }
 
 /**
- * Cookies as a browser deletes them: each set again, in its own partition, with an empty value and an expiry at the
- * epoch's first second, which is in the past on a browser's wall clock.
+ * Cookies as a browser deletes them: each set again, in its own partition, with an expiry at the epoch's first
+ * second, which is in the past on a browser's wall clock. Each keeps its value: a cookie with an empty name and an
+ * empty value is one a browser refuses to set.
  */
 export const expired = (cookies: ReadonlyArray<Cookie>): ReadonlyArray<Cookie> =>
-  cookies.map((cookie) => ({ ...cookie, value: Redacted.make(""), expires: Option.some(1) }))
+  cookies.map((cookie) => ({ ...cookie, expires: Option.some(1) }))

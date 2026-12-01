@@ -261,6 +261,12 @@ export const capabilities = (info: Browser.Info, ownership: Adapter.ConnectOptio
         "Firefox doesn't implement emulation.setScriptingEnabled"
       ]),
       entry("emulation.extraHTTPHeaders", "supported"),
+      entry("emulation.serviceWorkers", "partial", [
+        "only in a new context's options: Firefox can't send requests past a worker already registered"
+      ]),
+      entry("emulation.serviceWorkers.existing", "unsupported", [
+        "Firefox can't send requests past a worker already registered"
+      ]),
       entry("emulation.touch", "unsupported", ["Firefox doesn't implement emulation.setTouchOverride"]),
       entry("emulation.focus", "unsupported", ["WebDriver BiDi has no focus emulation"]),
       entry("bypassCSP", "unsupported", ["Firefox doesn't implement browsingContext.setBypassCSP"]),
@@ -272,6 +278,7 @@ export const capabilities = (info: Browser.Info, ownership: Adapter.ConnectOptio
       entry("pdf.tagged", "unsupported", ["WebDriver BiDi prints no tagged PDF"]),
       entry("pdf.outline", "unsupported", ["WebDriver BiDi prints no document outline"]),
       entry("cookies.partitioned", "unsupported", ["Firefox doesn't say which partition a cookie is in"]),
+      entry("cookies.nameless", "unsupported", ["Firefox's storage.setCookie refuses a cookie with an empty name"]),
       entry("snapshot.clickListeners", "unsupported", ["WebDriver BiDi can't list event listeners"]),
       entry("capability.virtualAuthenticator", "unsupported", [
         "Firefox implements authenticators through classic WebDriver, not this BiDi transport"

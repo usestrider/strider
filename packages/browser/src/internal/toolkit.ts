@@ -953,16 +953,13 @@ export const makeSession = Effect.fnUntraced(function*(options: Options) {
                   Dialog.next(page),
                   (wait) =>
                     Effect.map(wait, (dialog) =>
-                      `dialog ${dialog._tag}${"message" in dialog ? ` "${dialog.message}"` : ""} on ${
-                        nameNow(page, name)
-                      }`)
+                      `dialog ${dialog._tag} "${dialog.message}" on ${nameNow(page, name)}`)
                 )
               case "download":
                 return Effect.map(
                   Download.next(page),
                   (wait) =>
-                    Effect.map(wait, (download) =>
-                      `download "${download.suggestedFilename}" from ${download.url}`)
+                    Effect.map(wait, (download) => `download "${download.suggestedFilename}" from ${download.url}`)
                 )
               case "response":
                 return url === undefined
@@ -1063,8 +1060,7 @@ export const makeSession = Effect.fnUntraced(function*(options: Options) {
           case "dialog":
             return Effect.map(
               Dialog.history(page),
-              (history) =>
-                history.entries.map((dialog) => `${dialog._tag}${"message" in dialog ? ` "${dialog.message}"` : ""}`)
+              (history) => history.entries.map((dialog) => `${dialog._tag} "${dialog.message}"`)
             )
           case "download":
             return Effect.map(

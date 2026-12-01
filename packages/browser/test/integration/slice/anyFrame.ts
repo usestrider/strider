@@ -414,8 +414,12 @@ export const anyFrame = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer
         Effect.scoped(Effect.gen(function*() {
           const { origin } = yield* site
           const page = yield* newPage
+          // Stock WebKit can stop rendering a page whose frame is still loading if the top document's last update runs
+          // before parsing ends. This short paragraph fits in WebKitGTK's initial input buffer, so all 240 non-whitespace
+          // characters are counted when its renderer attaches, making the page qualify to render before parsing ends
+          const text = `<p>${"Checkout ".repeat(30)}</p>`
           yield* page.goto(
-            fixtureUrl(origin, `<iframe src="${origin}/pending-page"></iframe>${frame(origin, button("Pay"))}`),
+            fixtureUrl(origin, `${text}<iframe src="${origin}/pending-page"></iframe>${frame(origin, button("Pay"))}`),
             { waitUntil: "commit" }
           )
           const pay = page.anyFrame.getByRole("button", { name: "Pay" })

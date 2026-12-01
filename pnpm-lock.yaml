@@ -280,6 +280,9 @@ importers:
       effect:
         specifier: ^4.1.2
         version: 4.1.2
+      typescript:
+        specifier: ~6.0.3
+        version: 6.0.3
 
   packages/tools/docs:
     dependencies:

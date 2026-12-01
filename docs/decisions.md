@@ -2171,6 +2171,19 @@ document. The wait is Strider's own and the same on every backend that prints, t
 again on its own, as Firefox's does. Rejected: printing at once by default, as Playwright does, which
 leaves the caller to know that fonts load late and to wait for them by hand.
 
+## Blocking service workers rejects registration, and is refused where it can't be complete
+
+`serviceWorkers: "block"` makes `navigator.serviceWorker.register` reject with a `SecurityError`, as a browser does
+where service workers aren't allowed, so a page's own error path runs. Rejected: Playwright's replacement that
+resolves to nothing without registering, which a page then takes for a registration that never comes.
+Only Chromium can send requests past a worker already registered (`Network.setBypassServiceWorker`); WebDriver BiDi
+and stock WebKit's inspector have nothing for it, and their cache-bypass commands leave the worker answering. So on
+Firefox the block is accepted only in a new context's options, where no worker can exist yet, and refused at run time
+and on a context not newly created. Stock WebKit refuses it everywhere, since a popup there gets none of its context's
+init scripts, so the popup, or an opener borrowing its `register`, could register. Rejected: accepting it everywhere
+and documenting that an earlier worker still answers, since a declaration that was accepted would then not do what it
+says.
+
 ## A connection's failure is how it ends
 
 A WebSocket that fails, as when the server refuses its handshake, ends with `NetworkConnectionFailed`, holding the

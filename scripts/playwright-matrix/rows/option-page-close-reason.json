@@ -1,7 +1,13 @@
 {
-  "status": "missing",
-  "api": [],
-  "notes": "No corresponding public option for this contract.",
+  "status": "has",
+  "api": [
+    {
+      "module": "Page",
+      "symbol": "Page.close",
+      "url": "/docs/api/browser/Page#Page.close"
+    }
+  ],
+  "notes": "close({ reason }) puts the text on the page's PageClosed, whose message quotes it; an operation that fails with TargetGone carrying that PageClosed, such as a pending expectation, says why.",
   "capabilities": [],
   "id": "option-page-close-reason",
   "upstream": [

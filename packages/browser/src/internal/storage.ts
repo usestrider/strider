@@ -102,12 +102,16 @@ const defaultPath = (pathname: string) => {
 const fromInput = (input: CookieJar.Input): Adapter.Cookie | Reason.InvalidInput => {
   const invalid = (field: string, expected: string, hint: string) =>
     new Reason.InvalidInput({ input: field, expected, hint })
-  if (input.name === "" || /[\s;=,]/.test(input.name)) {
+  if (/[\s;=,]/.test(input.name)) {
     return invalid("name", "a cookie name, without whitespace, ;, =, or ,", `${JSON.stringify(input.name)} isn't one`)
   }
   const value = Redacted.isRedacted(input.value) ? input.value : Redacted.make(input.value)
   if (/[;\r\n]/.test(Redacted.value(value))) {
     return invalid("value", "a cookie value, without ; or a line break", "It has one")
+  }
+  // A browser ignores a cookie whose name and value are both empty, so it could never be stored
+  if (input.name === "" && Redacted.value(value) === "") {
+    return invalid("value", "a value, for a cookie with an empty name", "Both are empty")
   }
   let domain: string
   let path: string
@@ -260,6 +264,9 @@ export const cookieJar = (
       const cookie = fromInput(input)
       if (cookie instanceof Reason.InvalidInput) return yield* Effect.fail(cookieError("CookieJar.set", cookie, id))
       if (Option.isSome(cookie.partitionKey)) yield* requirePartitions(runtime, "CookieJar.set", id)
+      if (cookie.name === "") {
+        yield* requireCookies(runtime, "cookies.nameless", "can't set a cookie with an empty name", "CookieJar.set", id)
+      }
       yield* setCookies(context, [cookie]).pipe(Effect.mapError(cookieFailure(runtime, "CookieJar.set", id)))
     }),
     remove: Operation.fn("CookieJar.remove", attributes)(function*(match: CookieJar.Match) {
@@ -288,20 +295,30 @@ export const cookieJar = (
   }
 }
 
-/** Fails with `Unsupported` where the backend can't set a partitioned cookie (`cookies.partitioned`). */
-const requirePartitions = (runtime: Runtime.Runtime, operation: string, id: Diagnostics.OperationId) =>
+/** Fails with `Unsupported` where the backend's capability table says it lacks a cookie capability. */
+const requireCookies = (
+  runtime: Runtime.Runtime,
+  capability: string,
+  lacks: string,
+  operation: string,
+  id: Diagnostics.OperationId
+) =>
   Effect.flatMap(SubscriptionRef.get(runtime.model.adapter.capabilities), (capabilities) => {
-    const entry = capabilities.entries.find((each) => each.name === "cookies.partitioned")
+    const entry = capabilities.entries.find((each) => each.name === capability)
     return entry === undefined || entry.status !== "unsupported" ? Effect.void : Effect.fail(cookieError(
       operation,
       new Reason.Unsupported({
-        capability: "cookies.partitioned",
+        capability,
         backend: runtime.backend,
-        hint: entry.limitations.join("; ") || `${runtime.backend} can't set a partitioned cookie`
+        hint: entry.limitations.join("; ") || `${runtime.backend} ${lacks}`
       }),
       id
     ))
   })
+
+/** Fails with `Unsupported` where the backend can't set a partitioned cookie (`cookies.partitioned`). */
+const requirePartitions = (runtime: Runtime.Runtime, operation: string, id: Diagnostics.OperationId) =>
+  requireCookies(runtime, "cookies.partitioned", "can't set a partitioned cookie", operation, id)
 
 // ── Origin storage ────────────────────────────────────────────────────────────────────────────────────────
 

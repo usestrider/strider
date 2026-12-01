@@ -52,10 +52,10 @@ export interface NavigableEntry extends Kit.NavigableNode<NavigableEntry> {
   closing: L1Target.CloseReason | undefined
   /**
    * A close that runs `beforeunload` was sent and its prompt, if any, hasn't refused it: the context's end is the
-   * command's, unless its context was removed, whose end stays its own. Kept apart from `closing`, which refuses
-   * declarations, since the page stays usable until the prompt is answered.
+   * command's, with its reason, unless its context was removed, whose end stays its own. Kept apart from `closing`,
+   * which refuses declarations, since the page stays usable until the prompt is answered.
    */
-  closeRequested: boolean
+  closeRequested: L1Target.PageClosed | undefined
   document: DocumentEntry | undefined
   /**
    * Realms created for the next document, before it commits: replacement main realms, and the sandboxes held with
@@ -84,6 +84,8 @@ export interface NavigableEntry extends Kit.NavigableNode<NavigableEntry> {
   readonly expected: Kit.Expectations
   /** Commands awaiting replies; unknown error commits wait for their navigation identities. */
   readonly navigationCommands: Set<PageNavigation.Id>
+  /** Completed when a command's navigation ends, so the command stops waiting on a reply that may never come. */
+  readonly commandEnds: Map<PageNavigation.Id, Deferred.Deferred<void>>
   readonly commandNavigations: Map<string, Kit.Expected>
   /** Only unresolved terminal correlation waits; observation and other lifecycle events never wait behind it. */
   readonly pendingTerminals: Array<{
@@ -404,9 +406,7 @@ export const navigableOf = (state: State, context: string | null | undefined) =>
 export const closingReason = (state: State, page: NavigableEntry): L1Target.CloseReason | undefined =>
   page.closing ?? (page.context.removing
     ? new L1Target.PageClosed({ by: "userContextRemoved" })
-    : page.closeRequested
-    ? new L1Target.PageClosed({ by: "command" })
-    : state.browserEnd)
+    : page.closeRequested ?? state.browserEnd)
 
 /** Why a realm's page is closing, or its browser, for a call that fails before the realm is seen to end. */
 export const closingOf = (state: State, realm: RealmEntry) => (): L1Target.CloseReason | undefined =>

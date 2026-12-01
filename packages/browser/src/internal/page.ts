@@ -464,17 +464,24 @@ export const make = (owner: PageOwner): Page.Page => {
         "SourceTitle"
       )
     },
-    get readHtml() {
-      return Effect.gen(function*() {
+    readHtml: Effect.fnUntraced(
+      function*(options?: Page.ReadHtmlOptions | undefined) {
         const record = yield* Operation.record
-        const response = yield* Runtime.send(runtime, entry, { op: "html" }, record.id, record.budget.at).pipe(
+        const response = yield* Runtime.send(
+          runtime,
+          entry,
+          { op: "html", includeShadow: options?.includeShadow ?? false },
+          record.id,
+          record.budget.at
+        ).pipe(
           Effect.mapError(fromSend("Page.readHtml", record))
         )
         return response._tag === "Read" && typeof response.value === "string"
           ? response.value
           : yield* Effect.die(new Error(`Page.readHtml: ${response._tag}`))
-      }).pipe(Operation.named("Page.readHtml", { attributes: { "browser.page.id": entry.id } }))
-    },
+      },
+      Operation.named("Page.readHtml", { attributes: { "browser.page.id": entry.id } })
+    ),
     snapshot: (options) =>
       Effect.gen(function*() {
         const record = yield* Operation.record
@@ -856,8 +863,9 @@ export const make = (owner: PageOwner): Page.Page => {
         })
       )
     }).pipe(Operation.named("Page.collectGarbage", { attributes: { "browser.page.id": entry.id } })),
-    close: ((options?: { readonly runBeforeUnload: boolean }) => {
+    close: ((options?: { readonly runBeforeUnload?: boolean | undefined; readonly reason?: string | undefined }) => {
       const runBeforeUnload = options?.runBeforeUnload === true
+      const reason = options?.reason
       return Effect.gen(function*() {
         const record = yield* Operation.record
         const id = record.id
@@ -870,7 +878,7 @@ export const make = (owner: PageOwner): Page.Page => {
           : Effect.never
         record.markSent()
         // Sent apart, in the model's scope: the close runs to its own end, whenever this stops waiting
-        const close = yield* model.closeApart(entry.id, { runBeforeUnload })
+        const close = yield* model.closeApart(entry.id, { runBeforeUnload, reason })
         // Its failure, unless the page was gone already, which its end reports; its reply is no outcome
         const refused = Effect.flatMap(
           Fiber.await(close),

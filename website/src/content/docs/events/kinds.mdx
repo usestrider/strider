@@ -156,6 +156,8 @@ const deleteAccount = Effect.fn("deleteAccount")(function*(page: Page.Page) {
 - Each decision is an Effect: return it directly, or end a generator with `return yield* dialog.accept`
   after other work.
 - Each kind offers only its own decisions: an alert can only be accepted, a prompt can be answered.
+- Every kind has a `message`. A `BeforeUnload`'s is the browser's own text, not the page's: empty on Chromium,
+  and a fixed sentence on Firefox.
 - `Dialog.acceptAll` and [`Dialog.dismissAll`](/docs/api/browser/Dialog#dismissAll) are ready-made handlers.
 - On WebKit every dialog is `Unknown`, since WebKit doesn't say which kind is open: a handler meant for WebKit
   [decides from the message](/docs/browsers/webkit#differences) in its `Unknown` branch.
@@ -176,6 +178,23 @@ const undecidedDialogs = Effect.fn("undecidedDialogs")(function*(page: Page.Page
       yield* Effect.logWarning(`${subject.kind} "${subject.message}": ${decision}`)
     }
   }
+})
+```
+
+Each close the browser reports is a `DialogClose` event, however the dialog was decided: it says how it closed and
+who decided, a handler, the policy, or something outside Strider, such as the user. A dialog still open when its
+page closes or crashes reports no close:
+
+```ts
+import { DialogClose, Page } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const confirmed = Effect.fn("confirmed")(function*(page: Page.Page) {
+  const closed = yield* DialogClose.next(page, { kind: "Confirm" })
+  yield* page.getByRole("button", { name: "Delete account" }).click()
+  const close = yield* closed
+  yield* Effect.log(`${close.outcome._tag}, decided by ${close.decidedBy._tag}`)
+  return close.outcome._tag === "Accepted"
 })
 ```
 

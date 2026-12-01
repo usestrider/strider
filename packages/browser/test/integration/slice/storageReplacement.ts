@@ -1,4 +1,7 @@
-/** Existing-context storage replacement, including closed origins and pre-mutation refusals. */
+/**
+ * Existing-context storage replacement, including closed origins and pre-mutation refusals, and a cookie with an empty
+ * name, each in a context of its own.
+ */
 import { assert, describe, layer } from "@effect/vitest"
 import { Browser, Capability, Expect, Route, StorageState, Url, type UserContext } from "@usestrider/browser"
 import * as Deferred from "effect/Deferred"
@@ -260,6 +263,39 @@ export const storageReplacement = (name: string, backend: Layer.Layer<Browser.Br
               assert(closedError._tag === "UserContextError" && closedError.reason._tag === "Unsupported")
               assert.equal(clear.mock.calls.length, 0)
             }
+          })),
+        60000
+      )
+      it.effect(
+        "sets a cookie with an empty name, sends it as its value alone, and removes it by its empty name",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { origin, served } = yield* site
+            const context = yield* Browser.newContext()
+            yield* context.cookies.set({ name: "named", value: "1", scope: { url: origin } })
+            const set = context.cookies.set({ name: "", value: "unnamed", scope: { url: origin } })
+            if (!(yield* supports("cookies.nameless"))) {
+              const error = yield* Effect.flip(set)
+              if (error._tag !== "CookieJarError") return yield* Effect.die(error)
+              assert.equal(error.reason._tag, "Unsupported")
+              return
+            }
+            yield* set
+            const page = yield* context.newPage
+            const path = "/fixture?html=nameless"
+            yield* page.goto(`${origin}${path}`, { waitUntil: "load" })
+            const sent = served.find((request) => request.path === path)?.headers.cookie
+            assert.deepStrictEqual(sent?.split("; ").sort(), ["named=1", "unnamed"])
+            const read = yield* page.evaluateInMainWorld(() => document.cookie)
+            assert.deepStrictEqual(read.split("; ").sort(), ["named=1", "unnamed"])
+            // Stock WebKit lists a context's cookies through its pages' documents, so the list waits for one
+            assert.deepStrictEqual(
+              (yield* context.cookies.list).map((cookie) => [cookie.name, Redacted.value(cookie.value)]).sort(),
+              [["", "unnamed"], ["named", "1"]]
+            )
+            yield* context.cookies.remove({ name: "" })
+            assert.deepStrictEqual((yield* context.cookies.list).map((cookie) => cookie.name), ["named"])
+            assert.strictEqual(yield* page.evaluateInMainWorld(() => document.cookie), "named=1")
           })),
         60000
       )
