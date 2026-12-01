@@ -137,6 +137,7 @@ export const capabilities = (
       entry("console.source", "supported"),
       entry("console.scriptIds", "supported"),
       entry("console.frame", "supported"),
+      entry("requests.cause", "supported"),
       entry("console.method", "partial", [
         "`console.timeLog` reads as `log`, since Chromium sends it as a plain message",
         "`console.countReset`, `timeLog`, and `timeEnd` of a counter or timer that doesn't exist read as `warn`, since " +

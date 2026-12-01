@@ -4524,6 +4524,7 @@ describe("BiDi request body identity", () => {
         url: "http://site.test/send" as Request.NetworkRequest["url"],
         headers: Headers.empty,
         resourceType: "fetch",
+        cause: Option.none(),
         initiator: { _tag: "Unattributed" },
         at: 0 as Request.NetworkRequest["at"]
       })

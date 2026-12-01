@@ -50,6 +50,7 @@ export const requestSnapshot = (
         navigable: request.navigable.id,
         navigation: Option.fromUndefinedOr(request.navigation?.id)
       },
+    cause: request.cause,
     at: Adapter.now()
   })
 

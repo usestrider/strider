@@ -106,6 +106,9 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
       ]),
       entry("console.arguments", "supported"),
       entry("console.scriptIds", "supported"),
+      entry("requests.cause", "partial", [
+        "a `Parser` cause has no column, and no request's cause is `Preflight`, since WebKit reports neither"
+      ]),
       entry("console.frame", "unsupported", [
         "a message's frame is always none, since WebKit names no frame or execution context for a console message"
       ]),
