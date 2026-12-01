@@ -70,6 +70,7 @@ import * as Storage from "./storage.ts"
 import * as Tags from "./tags.ts"
 import * as Urls from "./urls.ts"
 import * as Watchable from "./watchable.ts"
+import * as WebSocketObservations from "./webSocketObservations.ts"
 import * as WebSocketRoutes from "./webSocketRoutes.ts"
 
 const PageTypeId = "~@usestrider/browser/Page"
@@ -801,6 +802,7 @@ export const make = (owner: PageOwner): Page.Page => {
       )) as Page.Page["route"],
     routeWebSocket: (pattern, handler, options) =>
       WebSocketRoutes.register(runtime, entry.contextEntry, entry, handler, pattern, options),
+    observeWebSockets: (options) => WebSocketObservations.register(runtime, entry.contextEntry, entry, options),
     addLocatorHandler: (locator, handler, options) => LocatorHandlers.add(locatorOwner, locator, handler, options),
     exposeBinding: (name, schemas, handler) =>
       Bindings.expose(runtime, entry.contextEntry, entry, name, schemas, handler),

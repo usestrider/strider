@@ -205,6 +205,7 @@ export const capabilities = (
       entry("webSocketFrames", "supported"),
       entry("networkConnections", "supported"),
       entry("networkConnections.eventSource", "supported"),
+      entry("networkConnections.script", "partial", Adapter.scriptConnectionLimitations),
       entry("workers.shared", "supported"),
       entry("workers.service", "supported"),
       entry("workers.evaluate", "supported"),

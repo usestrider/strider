@@ -4,7 +4,7 @@
  */
 import * as Option from "effect/Option"
 import * as Browser from "../../Browser.ts"
-import type * as Adapter from "../adapter.ts"
+import * as Adapter from "../adapter.ts"
 
 // ── Capabilities ──────────────────────────────────────────────────────────────────────────────────────────
 
@@ -165,6 +165,7 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
       entry("webSocketFrames", "supported"),
       entry("networkConnections", "partial", ["no EventSource connections: WebKit reports only their request"]),
       entry("networkConnections.eventSource", "unsupported", ["WebKit reports an EventSource as a request"]),
+      entry("networkConnections.script", "partial", Adapter.scriptConnectionLimitations),
       entry("network.servedBy", "supported", [
         "a script or stylesheet reused from the memory cache within one document produces no request"
       ]),

@@ -109,6 +109,15 @@ export const makeIds = (): Ids => {
 /** Now, on the live monotonic clock, in nanoseconds. */
 export const now: () => MonotonicInstant.MonotonicInstant = BrowserClock.now
 
+/** What `observeWebSockets`'s page script can't see, the same on every backend (`networkConnections.script`). */
+export const scriptConnectionLimitations: ReadonlyArray<string> = [
+  "explicit script consent; only sockets opened after registration, through the constructor it replaced",
+  "no saved constructors, WebSocketStream, shared or service workers, EventSource, or sockets a route mocks",
+  "messages as the page sends and receives them, not wire frames; one over 1 MiB is Omitted",
+  "a failed handshake has a fixed message; a flood past the report bound fails frames with EventOverflow",
+  "page scripts can see and interfere with the replacement"
+]
+
 // ── Facts ─────────────────────────────────────────────────────────────────────────────────────────────────
 
 /** A realm's world. */

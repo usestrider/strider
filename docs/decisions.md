@@ -1844,6 +1844,17 @@ always-on instrumentation were rejected. A page's own routes rank above its cont
 newest matching route of the higher rank answering, as a page's request routes are asked before its context's.
 Optional installation follows [Pay for what you use](#pay-for-what-you-use).
 
+
+## Explicit script WebSocket observation
+
+Where the protocol reports no WebSocket frames or close (WebDriver BiDi), `observeWebSockets({ implementation:
+"script" })` on a page or a context installs the routing script to report sockets without changing their traffic,
+and its reports become ordinary `NetworkConnection`s, on every backend. It is a declaration of its own because the
+script must be in place before a socket opens; an option on each subscription was rejected, since a subscription
+made after the socket opened couldn't see it. It installs on every backend, not only Firefox, so the browser's own
+reports check the script's where both exist. A subscription that needs it fails with `Unsupported` naming it rather
+than falling back to the script silently, since the script is visible to the page and misses what the constructor
+doesn't reach.
 ## Existing-context storage replacement
 
 Replacement requires creation-time tracking and preserves live pages. Native protocols cannot enumerate closed

@@ -654,7 +654,8 @@ export const start = Effect.fnUntraced(function*(
         content: "attach",
         requestBodies: false,
         matches: () => true,
-        webSocketFrames: false,
+        // The browser's frames where it reports them, else those of a page script a caller put in place
+        webSocketFrames: (yield* Filters.supported(runtime, "webSocketFrames")) ? "browser" : "script",
         inFlightAtStop: "markIncomplete"
       }, own)).recorder
     )
