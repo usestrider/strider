@@ -2149,6 +2149,17 @@ starts, and a directory changed while they are read or written isn't guarded aga
 `FileSystem` can't open a file without following links, or relative to a directory already checked, so guarding at
 the moment of use, which no second check could do, was rejected.
 
+## Firefox launches print untagged PDFs
+
+Every Firefox Strider launches writes `accessibility.tagged_pdf_output.enabled` as `false`, whatever the launch
+profile, unless the profile, or a line of the caller's own in a kept profile's `user.js`, sets it. With tagging on,
+Firefox's default, each print starts the accessibility service in the content process and builds an accessibility tree
+of the page's print copy to tag the PDF, although the BiDi adapter asks for an untagged one and declares tagged PDFs
+unsupported. Firefox 158's parent process can refuse the message announcing that tree and kill the content process
+mid-print. Turning accessibility off in every process (`accessibility.force_disabled`) was rejected: it would also
+stop screen readers on a Firefox launched with a window. Retrying a failed print was rejected: the print would still
+build the tree.
+
 ## Firefox launches expose `TestUtils` so pages can collect garbage
 
 `Page.collectGarbage` runs on all three browsers. Chromium and stock WebKit have a protocol command for it; WebDriver

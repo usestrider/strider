@@ -42,6 +42,9 @@ const AdasFirefox = Firefox.layer({
   `TestUtils` global that [`page.collectGarbage`](/docs/api/browser/Page#Page.collectGarbage) calls. A page's own
   scripts can see it too, and a page that removes it, in any of its frames, makes `collectGarbage` fail with
   `Unsupported`.
+- Every launch also writes `accessibility.tagged_pdf_output.enabled` as `false`, unless the profile, or a line of
+  your own in a `userDataDir`'s `user.js`, sets it: Firefox's PDFs are untagged, as
+  [`page.pdf`](/docs/api/browser/Page#Page.pdf) asks for, and printing builds no accessibility tree for them.
 - No endpoint within 30 seconds fails the layer with [`ConnectionFailed`](/docs/api/browser/Browser#ConnectionFailed), or
   [`ProcessExited`](/docs/api/browser/Browser#ProcessExited) if Firefox exited.
 - On Firefox, a launch profile is the preferences it writes to the profile's `user.js`; its Chromium switches are

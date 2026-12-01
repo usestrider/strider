@@ -76,14 +76,39 @@ export const headlessPointerPrefs: Prefs = {
   "ui.allPointerCapabilities": 6
 }
 
-/** The preferences a launch writes: the profile's, and when headless, its pointer's, unless the profile sets them. */
+/**
+ * The preferences a launch writes: the profile's, untagged PDFs and, when headless, its pointer's, unless the profile
+ * sets them.
+ */
 export const prefsFor = (options: Settings): Prefs => {
   const profile = {
+    ...untaggedPdfPrefs,
     ...(options.profilePrefs ?? profilePrefs[options.profile ?? "automation"]),
     ...loopbackProxyPrefs,
     ...testUtilsPrefs
   }
   return options.headless ?? true ? { ...headlessPointerPrefs, ...profile } : profile
+}
+
+/**
+ * Prints untagged PDFs, as Strider asks for and declares on Firefox. With tagging on, Firefox's default, each print
+ * builds an accessibility tree of the page's print copy to tag the PDF, and Firefox 158's parent process can refuse
+ * the content process's message announcing that tree and kill the content process mid-print. A profile's own
+ * preferences, or a `user.js` line of the caller's, set it otherwise.
+ */
+export const untaggedPdfPrefs: Prefs = { "accessibility.tagged_pdf_output.enabled": false }
+
+/**
+ * The preferences a launch writes into a profile whose `user.js` has the given lines: the launch's, less the defaults
+ * those lines set themselves, which stay the caller's.
+ */
+export const prefsBeside = (existing: string, prefs: Prefs): Prefs => {
+  const own = new Set(
+    [...outsideBlock(existing).matchAll(/^\s*user_pref\(\s*"([^"]+)"/gm)].map((match) => match[1])
+  )
+  return Object.fromEntries(
+    Object.entries(prefs).filter(([name]) => !(name in untaggedPdfPrefs && own.has(name)))
+  )
 }
 
 /**
@@ -106,17 +131,20 @@ export const userJs = (prefs: Prefs): string =>
 const blockStart = "// Strider's launch profile, written at each launch: edit outside this block"
 const blockEnd = "// End of Strider's launch profile"
 
+/** A `user.js`'s lines outside the launch profile's block. */
+const outsideBlock = (existing: string): string => {
+  const lines = existing.split("\n")
+  const start = lines.indexOf(blockStart)
+  const end = lines.indexOf(blockEnd, start)
+  return (start === -1 || end === -1 ? lines : [...lines.slice(0, start), ...lines.slice(end + 1)]).join("\n")
+}
+
 /**
  * A profile's `user.js` with the launch profile's preferences in a block of their own, after the lines it had: a
  * profile directory you own keeps its preferences, and a later launch replaces the block instead of adding another.
  */
 export const profileUserJs = (existing: string, prefs: Prefs): string => {
-  const lines = existing.split("\n")
-  const start = lines.indexOf(blockStart)
-  const end = lines.indexOf(blockEnd, start)
-  const kept = (start === -1 || end === -1 ? lines : [...lines.slice(0, start), ...lines.slice(end + 1)])
-    .join("\n")
-    .replace(/\n+$/, "")
+  const kept = outsideBlock(existing).replace(/\n+$/, "")
   const block = userJs(prefs)
   if (block === "") return kept === "" ? "" : `${kept}\n`
   return `${kept === "" ? "" : `${kept}\n`}${blockStart}\n${block}${blockEnd}\n`
@@ -131,7 +159,7 @@ export const launch = Effect.fnUntraced(function*(options: Options) {
   const existing = options.userDataDir === undefined
     ? ""
     : yield* fs.readFileString(`${profile}/user.js`).pipe(Effect.orElseSucceed(() => ""))
-  const prefs = prefsFor(options)
+  const prefs = prefsBeside(existing, prefsFor(options))
   const args = argsFor(options, profile)
   yield* Effect.annotateCurrentSpan({
     "browser.launch.args": args,
