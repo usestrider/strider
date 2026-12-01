@@ -868,7 +868,7 @@ export const conformance = (backend: Backend) =>
               // until after the input below has been sent
               const child =
                 `<body style="margin:0"><button style="position:absolute;left:10px;top:10px;width:60px;height:30px" onclick="parent.postMessage('clicked', '*')">x</button><script>parent.postMessage('loaded', '*'); const end = performance.now() + 1000; while (performance.now() < end) {}</script></body>`
-              yield* gotoLoaded(
+              yield* goto(
                 world,
                 page,
                 fixture(
@@ -878,6 +878,10 @@ export const conformance = (backend: Backend) =>
                   }" style="position:absolute;left:100px;top:50px;width:200px;height:100px;border:5px solid red;padding:3px"></iframe></body>`
                 )
               )
+              // The iframe follows the script that sets `got`, so its addition says the script has run; the page's load
+              // would wait for the child's busy script, and so for its first draw
+              yield* world.facts.when("FrameAdded", (fact) =>
+                fact.parent === page)
               const realm = yield* mainRealm(world, page)
               const loaded = yield* world.adapter.evaluate(realm, {
                 functionDeclaration:
@@ -1205,8 +1209,7 @@ export const conformance = (backend: Backend) =>
             const fulfilled = yield* evaluate(world, page, "() => fetch('/json').then((r) => r.text())").pipe(
               Effect.forkChild
             )
-            const first = yield* world.facts.when("ObligationOpened", (fact) =>
-              fact.subject._tag === "PausedRequest")
+            const first = yield* world.facts.when("ObligationOpened", (fact) => fact.subject._tag === "PausedRequest")
             assert(first.subject._tag === "PausedRequest")
             assert.strictEqual(first.subject.request.url, `${world.site.origin}/json`)
             yield* world.adapter.resolve(first.obligation, {
@@ -1321,7 +1324,8 @@ export const conformance = (backend: Backend) =>
               const navigation = yield* Fiber.join(navigating)
               const ended = yield* world.facts.when("NavigationEnded", (fact) =>
                 fact.navigation === navigation)
-              assert.strictEqual(ended.outcome._tag, "Committed")
+              assert(ended.outcome._tag === "Committed", `outcome ${ended.outcome._tag}`)
+              yield* loaded(world, ended.outcome.document)
               assert.strictEqual(yield* evaluate(world, page, "() => document.body.innerText"), "signed in")
             }))
           }), timeout)
