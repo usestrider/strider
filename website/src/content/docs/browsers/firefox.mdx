@@ -52,10 +52,32 @@ const AdasFirefox = Firefox.layer({
   background timer throttling, for pages that run side by side.
 - A `userDataDir` of your own is never deleted. Its `user.js` keeps its own preferences; Strider's go in a block
   after them, replaced at each launch. Firefox saves the preferences a launch writes, the headless pointer
-  preferences included, into the directory's `prefs.js`, so a later launch in that directory keeps them, a launch
+  preferences and your `prefs` included, into the directory's `prefs.js`, so a later launch in that directory keeps them, a launch
   with a window too.
 - Closing the layer's scope asks Firefox to quit and waits up to five seconds for it to exit, since Firefox writes
   cookies and localStorage to the profile as it quits. A Firefox still running after that is stopped with signals.
+
+### Preferences
+
+`prefs` sets Firefox preferences of your own, by the names `about:config` lists, to a string, a number, or a boolean
+each. Here, the page is drawn at 1.5 device pixels per CSS pixel:
+
+```ts
+import { NodeServices, NodeSocket } from "@effect/platform-node"
+import { Firefox } from "@usestrider/browser/firefox"
+import { Layer } from "effect"
+
+const ZoomedFirefox = Firefox.layer({
+  executablePath: "/usr/bin/firefox",
+  prefs: { "layout.css.devPixelsPerPx": "1.5" }
+}).pipe(Layer.provide([NodeServices.layer, NodeSocket.layerWebSocketConstructor]))
+```
+
+- They're written to `user.js` after the launch profile's preferences and Strider's own, so where they name the same
+  preference, yours wins. Overriding one of Strider's turns off what it gives: `dom.testing.testutils.enabled: false`
+  makes [`page.collectGarbage`](/docs/api/browser/Page#Page.collectGarbage) fail.
+- Only Firefox's layer takes them; Chromium and WebKit have no preferences to set.
+- In a `userDataDir`, Firefox saves them into `prefs.js` with the rest, so a later launch there keeps them.
 
 ## Pages as windows
 

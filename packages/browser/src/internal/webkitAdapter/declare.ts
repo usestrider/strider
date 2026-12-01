@@ -13,10 +13,11 @@ import * as Page from "../../webkit-stock-protocol/Page.ts"
 import type * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import * as Declarations from "../declarations.ts"
-import { pageHandleOf, processOfContext, resizeWindow } from "./automation.ts"
+import * as WebKitAutomation from "../webkitAutomation.ts"
+import { pageHandleOf, processOfContext, resizeWindow, scaleOfContext } from "./automation.ts"
 import { overrideCapability } from "./capabilities.ts"
 import * as HostBridge from "./hostBridge.ts"
-import { type PageEntry, placement, type State, type TargetEntry } from "./state.ts"
+import { type ContextEntry, type PageEntry, placement, type State, type TargetEntry } from "./state.ts"
 import * as Viewport from "./viewport.ts"
 
 // ── Mapping ───────────────────────────────────────────────────────────────────────────────────────────────
@@ -179,6 +180,28 @@ export const configureTarget = Effect.fnUntraced(function*(state: State, target:
 const pagesInScope = (state: State, scope: Adapter.DeclarationScope) =>
   [...state.pages.values()].filter((page) => !page.ended && Declarations.covers(scope, placement(page)))
 
+const specificity = (scope: Adapter.DeclarationScope) =>
+  scope._tag === "Page" ? 2 : scope._tag === "UserContext" ? 1 : 0
+
+/**
+ * The contexts whose process a viewport declared in a scope would apply to, under Page > UserContext > Browser
+ * precedence: each context's future pages, and each page, the declaration reaches and no narrower viewport holds.
+ */
+const viewportReaches = (state: State, scope: Adapter.DeclarationScope): ReadonlyArray<ContextEntry> => {
+  const narrower = state.registry.all().filter((each) =>
+    each.declaration._tag === "Override" && each.declaration.override._tag === "Viewport" &&
+    specificity(each.scope) > specificity(scope)
+  )
+  const reached = (where: Declarations.Placement) =>
+    Declarations.covers(scope, where) && !narrower.some((each) => Declarations.covers(each.scope, where))
+  return [
+    ...(scope._tag === "Page"
+      ? []
+      : [...state.contexts.values()].filter((context) => reached({ context: context.id }))),
+    ...pagesInScope(state, scope).filter((page) => reached(placement(page))).map((page) => page.context)
+  ]
+}
+
 const targetsOf = (page: PageEntry) =>
   [page.target, page.provisional].filter((target): target is TargetEntry => target !== undefined && !target.ended)
 
@@ -245,6 +268,20 @@ export const declare = Effect.fnUntraced(
         : (yield* SubscriptionRef.get(state.capabilities)).entries.find((each) => each.name === capability)
       if (capability !== undefined && entry?.status === "unsupported") {
         return yield* Effect.fail(Kit.unsupported(capability, entry.limitations.join("; ")))
+      }
+      // A context's scale is its process's, fixed at launch: a viewport that would be in force at another is refused
+      if (override._tag === "Viewport") {
+        const fixed = viewportReaches(state, scope).find((context) =>
+          scaleOfContext(state, context) !== override.deviceScaleFactor
+        )
+        if (fixed !== undefined) {
+          return yield* Effect.fail(
+            Kit.unsupported(
+              "emulation.viewport.deviceScaleFactor",
+              `${WebKitAutomation.wholeScales}; this context's is ${scaleOfContext(state, fixed)}`
+            )
+          )
+        }
       }
     }
     if (declaration._tag === "InitScript" && declaration.world._tag === "Isolated") {
