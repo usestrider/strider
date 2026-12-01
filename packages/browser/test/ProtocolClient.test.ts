@@ -733,6 +733,113 @@ describe("ProtocolClient", () => {
       assert.deepStrictEqual(folded, ["1", "2", "S1 detached"])
     }))
 
+  for (const outcome of ["succeeds", "fails", "loses integrity again"] as const) {
+    it.effect(`settles a detached session when its pending resync ${outcome}`, () =>
+      Effect.gen(function*() {
+        const browser = yield* makeBrowser
+        const snapshot = yield* Deferred.make<number, string>()
+        const { fold, recorder } = makeFold({ resync: () => Deferred.await(snapshot) })
+        const client = yield* ProtocolClient.make(browser.transport, CdpWire.wire, { fold })
+        const page = yield* attach(browser, client, "S1")
+        yield* load(browser, "bad timestamp")
+        yield* browser.delivered
+        assert.strictEqual(recorder.lost.length, 1)
+        yield* load(browser, 2)
+        if (outcome === "loses integrity again") yield* load(browser, "another bad timestamp")
+        yield* load(browser, 3)
+        yield* browser.receive({ method: "Target.detachedFromTarget", params: { sessionId: "S1", targetId: "T-S1" } })
+        yield* browser.delivered
+        if (outcome === "fails") yield* Deferred.fail(snapshot, "target gone")
+        else yield* Deferred.succeed(snapshot, 0)
+        assert.strictEqual((yield* page.ended).why, "detached")
+        assert.deepStrictEqual(recorder.ended, ["S1 detached"])
+        // Once integrity is lost again the remaining event is discarded, but the end must still settle.
+        assert.deepStrictEqual(recorder.folded, outcome === "loses integrity again" ? ["2"] : ["2", "3"])
+        assert.strictEqual(recorder.lost.length, outcome === "loses integrity again" ? 2 : 1)
+      }))
+  }
+
+  it.effect("folds events when attach and detach arrive before the worker handles the attach", () =>
+    Effect.gen(function*() {
+      const browser = yield* makeBrowser
+      const { fold, recorder } = makeFold()
+      const client = yield* ProtocolClient.make(browser.transport, CdpWire.wire, { fold })
+      // A single reader turn can contain the whole lifetime of an already-running worker.
+      yield* browser.receive({
+        method: "Target.attachedToTarget",
+        params: {
+          sessionId: "S1",
+          targetInfo: { targetId: "T-S1", type: "worker", title: "", url: "about:blank", attached: true },
+          waitingForDebugger: false
+        }
+      })
+      yield* load(browser, 1)
+      yield* load(browser, 2)
+      yield* browser.receive({ method: "Target.detachedFromTarget", params: { sessionId: "S1", targetId: "T-S1" } })
+      yield* browser.delivered
+      // A root command reply is a barrier for all the events, including the child's end.
+      const barrier = yield* client.root.send(Page.enable()).pipe(Effect.forkChild)
+      const sent = yield* browser.next
+      yield* browser.receive({ id: sent.id, result: {} })
+      yield* Fiber.join(barrier)
+      assert.deepStrictEqual(recorder.ended, ["S1 detached"])
+      assert.deepStrictEqual(recorder.folded, ["1", "2"])
+    }))
+
+  it.effect("keeps held events in the model when two pending syncs complete after the end", () =>
+    Effect.gen(function*() {
+      const browser = yield* makeBrowser
+      const first = yield* Deferred.make<void>()
+      const second = yield* Deferred.make<void>()
+      const firstApplied = yield* Deferred.make<void>()
+      const model: Array<number> = []
+      let atEnd: Array<number> = []
+      const client = yield* ProtocolClient.make(browser.transport, CdpWire.wire, {
+        fold: (control) => ({
+          events: new Map<string, Protocol.EventDef<string, any>>([
+            [Page.loadEventFired.method, Page.loadEventFired],
+            [Target.attachedToTarget.method, Target.attachedToTarget]
+          ]),
+          apply: (_session, method, params) =>
+            Effect.sync(() => {
+              if (method === Target.attachedToTarget.method) {
+                const session = control.session("S1" as Protocol.SessionKey)!
+                // Both snapshots describe the state before either load event. Installing a snapshot replaces
+                // that state, so the events after it must still be represented when the session ends.
+                for (const ready of [first, second]) {
+                  control.sync(
+                    session,
+                    Deferred.await(ready).pipe(Effect.as({
+                      through: 0,
+                      apply: Effect.sync(() => {
+                        model.length = 0
+                      }).pipe(
+                        Effect.andThen(ready === first ? Deferred.succeed(firstApplied, undefined) : Effect.void)
+                      )
+                    }))
+                  )
+                }
+              } else model.push((params as Page.LoadEventFiredParams).timestamp)
+            }),
+          lost: () => Effect.void,
+          ended: (session) =>
+            Effect.sync(() => {
+              if (session.key !== undefined) atEnd = [...model]
+            })
+        })
+      })
+      const page = yield* attach(browser, client, "S1")
+      yield* load(browser, 1)
+      yield* load(browser, 2)
+      yield* browser.receive({ method: "Target.detachedFromTarget", params: { sessionId: "S1", targetId: "T-S1" } })
+      yield* browser.delivered
+      yield* Deferred.succeed(first, undefined)
+      yield* Deferred.await(firstApplied)
+      yield* Deferred.succeed(second, undefined)
+      yield* page.ended
+      assert.deepStrictEqual(atEnd, [1, 2])
+    }))
+
   it.effect("waits in drainObserved until the fold has processed what was received", () =>
     Effect.gen(function*() {
       const browser = yield* makeBrowser
