@@ -221,7 +221,7 @@ frame's to its right edge as it leaves, so every document it crosses, frames nes
 [`page.mouse`](/docs/pages/actions#the-keyboard-and-the-mouse) move outside the frame isn't sent, and the release is sent at the
 pointer's last point inside it.
 
-**[Routes](/docs/events/routes) do less.** No sending a request to a new URL, no fulfilling at the response phase
+**[Routes](/docs/events/routes) do less.** No sending a request to a new URL unless it is a navigation that keeps its scheme and host, no fulfilling at the response phase
 (changing status and headers works), and no abort reason but `"failed"`: a decision Firefox can't apply fails with
 `Unsupported`, and the request continues as it was.
 
