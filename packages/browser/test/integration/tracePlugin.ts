@@ -10,7 +10,10 @@ export const instrument = (source: string, id: string) => {
   const engine = file.endsWith("/src/internal/engine.ts")
   const runtime = file.endsWith("/src/internal/runtime.ts")
   const operation = file.endsWith("/src/internal/operation.ts")
-  if (!transport && !inspector && !trace && !engine && !runtime && !operation) return
+  const navigated = file.endsWith("/src/internal/navigated.ts")
+  const page = file.endsWith("/src/internal/page.ts")
+  const fold = file.endsWith("/src/internal/fold.ts")
+  if (!transport && !inspector && !trace && !engine && !runtime && !operation && !navigated && !page && !fold) return
   const replace = (from: string, to: string, count: number) => {
     if (source.split(from).length - 1 !== count) {
       throw new Error(`Failure trace instrumentation no longer matches ${file}: ${from}`)
@@ -26,7 +29,58 @@ export const instrument = (source: string, id: string) => {
         JSON.stringify(path.join(import.meta.dirname, "pointerRecipients.ts"))
       };`
       : ""
+  }${
+    navigated || page || fold
+      ? `import * as __navigationProbe from ${JSON.stringify(path.join(import.meta.dirname, "navigationProbe.ts"))};${
+        navigated ? `import { current as __currentOperation } from "./operation.ts";` : ""
+      }`
+      : ""
   }${source}`
+  if (navigated) {
+    // The wait takes a recorder of how it ended, and `reached` gives it one with the operation it runs in
+    replace("export const reached = (", "const __reachedProbed = (", 1)
+    replace(
+      "deadline: Option.Option<MonotonicInstant.MonotonicInstant>\n): Effect.Effect<boolean> => {",
+      "deadline: Option.Option<MonotonicInstant.MonotonicInstant>, __end: (branch: string, detail?: object) => void\n): Effect.Effect<boolean> => {",
+      1
+    )
+    replace(
+      "if (waitUntil === \"commit\" || result._tag !== \"Committed\") return Effect.succeed(true)",
+      "if (waitUntil === \"commit\" || result._tag !== \"Committed\") return (__end(\"no-wait\"), Effect.succeed(true))",
+      1
+    )
+    replace(
+      "if (Option.isNone(found)) return Effect.succeed(true)",
+      "if (Option.isNone(found)) return (__end(\"document-missing\"), Effect.succeed(true))",
+      1
+    )
+    replace(
+      "Effect.map(Deferred.await(document.ended), () => Option.none<Model.DocumentState>())),\n    Effect.as(true)",
+      "Effect.map(Deferred.await(document.ended), (reason) => (__end(\"document-ended\", { reason }), Option.none<Model.DocumentState>()))),\n    Effect.tap((state) => Effect.sync(() => Option.isSome(state) ? __end(\"readiness-reached\", { readiness: state.value.readiness }) : __end(\"changes-ended\"))), Effect.as(true)",
+      1
+    )
+    replace(
+      "Effect.map(Option.getOrElse(() => false))",
+      "Effect.map(Option.getOrElse(() => (__end(\"deadline\"), false)))",
+      1
+    )
+    source +=
+      "export const reached = (model: Model.Model, result: PageNavigation.PageNavigation, waitUntil: PageNavigation.LoadState, deadline: Option.Option<MonotonicInstant.MonotonicInstant>): Effect.Effect<boolean> => Effect.flatMap(__currentOperation, (operation) => { const end = __navigationProbe.waitEnd(operation, result, waitUntil, deadline); return __reachedProbed(model, result, waitUntil, deadline, end).pipe(Effect.onInterrupt(() => Effect.sync(() => end(\"interrupted\")))) })"
+  }
+  if (page) {
+    replace(
+      "if (!(yield* Navigated.reached(model, result, waitUntil, Option.some(budget.at)))) {",
+      "__navigationProbe.settled(id, result, waitUntil); if (!(yield* Navigated.reached(model, result, waitUntil, Option.some(budget.at)))) {",
+      1
+    )
+  }
+  if (fold) {
+    replace(
+      "switch (fact._tag) {\n        case \"UserContextAdded\": {",
+      "__navigationProbe.modelFact(fact, { documents, navigables: [pages, frames] }); switch (fact._tag) {\n        case \"UserContextAdded\": {",
+      1
+    )
+  }
   if (engine) {
     replace(
       "const request = JSON.parse(text) as Request",
