@@ -1059,7 +1059,9 @@ Each module has the most specific accurate name, with a prefix only where a bare
 reads an original request observation immediately from the existing bounded hop index. `None` means pending or
 successfully finished, including HTTP error statuses and redirect hops. `Some` preserves `errorText` and
 `canceled: Option<boolean>`: Chromium and WebKit report a cancellation flag; BiDi leaves it unknown. Text alone
-does not establish cancellation. Unknown, copied/decoded, evicted, or foreign requests are `RequestUnavailable`.
+does not establish cancellation. One failure isn't the browser's: Chromium reports no end for a document's request
+that the next navigation cut off before it finished loading, so Strider fails it as that navigation commits, with
+`net::ERR_ABORTED` and `canceled` `Some(true)`. Unknown, copied/decoded, evicted, or foreign requests are `RequestUnavailable`.
 Owner or connection loss takes precedence even over a completed failure; save a returned value for later use.
 The read adds no retention or instrumentation and follows [Pay for what you use](docs/decisions.md#pay-for-what-you-use).
 

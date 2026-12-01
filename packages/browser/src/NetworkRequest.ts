@@ -586,13 +586,17 @@ export class MalformedBody extends Schema.Error<MalformedBody>("@usestrider/brow
 }
 
 /**
- * A browser-reported request failure, with the original error text and cancellation evidence.
+ * A request failure: its error text and whether it was canceled, as the browser reported them.
  *
  * **Details**
  *
  * `canceled` is `Some(true)` for reported cancellation and `Some(false)` otherwise on Chromium and WebKit.
  * On BiDi it is `None`: that protocol reports error text without a cancellation flag. Error text is not a
  * portable error code and is never used to infer cancellation here.
+ *
+ * One failure is Strider's own: Chromium reports no end for a document's request that the next navigation cut off
+ * by committing before that document finished loading, so the request fails as that navigation commits, with
+ * `net::ERR_ABORTED` and `canceled` `Some(true)`.
  *
  * @stability unstable
  * @category models
@@ -638,8 +642,9 @@ export class Finished extends Schema.TaggedClass<Finished>("@usestrider/browser/
  * **Details**
  *
  * `failure` is what `failure` reads: the browser's error text, and on Chromium and WebKit whether the page or a
- * navigation canceled it. A page, context, or browser connection that closes while a request is in flight doesn't
- * make it fail.
+ * navigation canceled it. On Chromium, a document's request that the next navigation cut off before it finished
+ * loading fails with `net::ERR_ABORTED` and canceled set as that navigation commits, since Chromium reports no end
+ * for it. A page, context, or browser connection that closes while a request is in flight doesn't make it fail.
  *
  * **Example** (Reading why a request failed)
  *
