@@ -59,17 +59,54 @@ export const webSocketObservation = (name: string, backend: Layer.Layer<Browser.
                 const crossed = yield* frames.pipe(Stream.take(2), Stream.runCollect)
                 const reason = yield* connection.closed
                 return {
+                  observedBy: connection.observedBy,
                   url: String(connection.url),
                   frames: crossed.map((frame) => [frame.direction, frame.payload]),
                   closed: reason._tag as string
                 }
               }))
-            const expected: unknown = {
+            const expected = {
               url: `${origin.replace("http:", "ws:")}/ws`,
               frames: [["sent", { _tag: "Text", text: "ping" }], ["received", { _tag: "Text", text: "ping" }]],
               closed: "NetworkConnectionClosed"
             }
-            assert.deepStrictEqual(each, Array.from({ length: count }, () => expected))
+            const sources: ReadonlyArray<NetworkConnection.ObservedBy> = count === 2
+              ? ["browser", "script"]
+              : ["script"]
+            assert.deepStrictEqual(
+              [...each].sort((a, b) => a.observedBy.localeCompare(b.observedBy)) as Array<unknown>,
+              sources.map((observedBy) => ({ observedBy, ...expected }))
+            )
+          }),
+        timeout
+      )
+
+      it.effect(
+        "takes one reporter's connections with the observedBy filter, where the backend has it",
+        () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            const page = yield* Browser.newPage()
+            yield* page.observeWebSockets({ implementation: "script" })
+            yield* page.goto(`${origin}/fixture?html=${encodeURIComponent(opener("/ws", "ping"))}`)
+            const native = yield* supports("networkConnections")
+            const fromScript = yield* NetworkConnection.stream(page, { kind: "webSocket", observedBy: "script" })
+            const fromBrowser = native
+              ? yield* NetworkConnection.stream(page, { kind: "webSocket", observedBy: "browser" })
+              : undefined
+            if (fromBrowser === undefined) {
+              const error = yield* Effect.flip(NetworkConnection.stream(page, { observedBy: "browser" }))
+              assert.strictEqual(error.reason._tag, "Unsupported")
+            }
+            yield* page.evaluateInMainWorld(() => (window as any).connect())
+            const script = yield* fromScript.pipe(Stream.take(1), Stream.runCollect)
+            const browser = fromBrowser === undefined ? [] : yield* fromBrowser.pipe(Stream.take(1), Stream.runCollect)
+            yield* page.evaluateInMainWorld(() => (window as any).release())
+            const seen = yield* NetworkConnection.history(page, { observedBy: "script" })
+            assert.deepStrictEqual(
+              [script, browser, seen.entries].map((each) => [...each].map((connection) => connection.observedBy)),
+              [["script"], native ? ["browser"] : [], ["script"]]
+            )
           }),
         timeout
       )
@@ -102,7 +139,7 @@ export const webSocketObservation = (name: string, backend: Layer.Layer<Browser.
           yield* page.goto(`${origin}/fixture?html=${encodeURIComponent(opener("/ws-sink", "ping"))}`)
           // Only the script's report omits it; the browser's carries it whole
           const opened = yield* NetworkConnection.next(page, { kind: "webSocket" }, (connection) =>
-            Effect.succeed(String(connection.id).includes(":")))
+            Effect.succeed(connection.observedBy === "script"))
           const size = 1024 * 1024 + 1
           yield* page.evaluateInMainWorld((size) =>
             (window as any).connect(size), size)
@@ -154,7 +191,7 @@ export const webSocketObservation = (name: string, backend: Layer.Layer<Browser.
             yield* page.evaluateInMainWorld(() => (window as any).closed)
             const seen = yield* NetworkConnection.history(page, { kind: "webSocket" })
             // The browser's own report, and no script's
-            assert.deepStrictEqual(seen.entries.map((connection) => String(connection.id).includes(":")), [false])
+            assert.deepStrictEqual(seen.entries.map((connection) => connection.observedBy), ["browser"])
           }),
         timeout
       )

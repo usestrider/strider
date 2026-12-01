@@ -25,8 +25,11 @@ export const { history, next, stream } = EventModule.make<
     const found = Handles.target(target)
     const runtime = found.behind.runtime
     const wanted = filter?.kind
-    // A page script watching the target's sockets reports them where the browser can't
-    const watched = wanted !== "eventSource" && WebSocketObservations.watched(found.behind.entry)
+    const observedBy = filter?.observedBy
+    // A page script watching the target's sockets reports them where the browser can't; a subscription to the
+    // browser's own reports still needs the browser to make them
+    const watched = wanted !== "eventSource" && observedBy !== "browser" &&
+      WebSocketObservations.watched(found.behind.entry)
     return (watched ? Effect.void : Filters.requires(runtime, operation, "networkConnections")).pipe(
       Effect.andThen(
         wanted === "eventSource" ? Filters.requires(runtime, operation, "networkConnections.eventSource") : Effect.void
@@ -35,7 +38,8 @@ export const { history, next, stream } = EventModule.make<
       Effect.map((matches) => ({
         channel: found.behind.entry.events.connection,
         accepts: (entry) =>
-          Filters.urlMatches(matches, entry.value.url) && (wanted === undefined || entry.value.kind === wanted),
+          Filters.urlMatches(matches, entry.value.url) && (wanted === undefined || entry.value.kind === wanted) &&
+          (observedBy === undefined || entry.value.observedBy === observedBy),
         deliver: (entry) => runtime.connection(entry)
       }))
     )

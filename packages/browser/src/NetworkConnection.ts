@@ -14,6 +14,10 @@
  * - BiDi reports a WebSocket's handshake as a request and nothing after it, so subscribing fails with
  *   `Unsupported`.
  *
+ * While `observeWebSockets` is in place on a page or its context, a page script reports the page's WebSockets too,
+ * on every backend. Where the browser reports them as well, as on Chromium, one socket gives two connections; each
+ * connection's `observedBy` says which reported it, and a filter's `observedBy` takes one.
+ *
  * A WebSocket that fails, as when the server refuses its handshake, is reported through how it ends: its `closed`
  * gives `NetworkConnectionFailed` with the browser's message. There is no separate error event.
  *
@@ -99,6 +103,16 @@ export class Frame extends Schema.Class<Frame>("@usestrider/browser/NetworkConne
   at: MonotonicInstant.MonotonicInstant
 }) {}
 
+/**
+ * Which reported a connection: `"browser"`, through the browser's protocol, or `"script"`, through the page script
+ * that `observeWebSockets` installs.
+ *
+ * @stability unstable
+ * @category models
+ * @since 0.1.0
+ */
+export type ObservedBy = "browser" | "script"
+
 const TypeId = "~@usestrider/browser/NetworkConnection"
 
 /**
@@ -119,6 +133,11 @@ export interface NetworkConnection extends Pipeable.Pipeable, Inspectable.Inspec
    * The URL it connected to.
    */
   readonly url: Url.Url
+  /**
+   * Which reported it: `"browser"`, through the browser's protocol, or `"script"`, through the page script that
+   * `observeWebSockets` installs. A socket both report is two connections, one from each.
+   */
+  readonly observedBy: ObservedBy
   /**
    * When it opened, in wall-clock time.
    */
@@ -211,6 +230,13 @@ export interface Filter {
    * @default either kind
    */
   readonly kind?: Kind | undefined
+  /**
+   * Match connections this source reported: `"browser"` or `"script"`. `"browser"` fails with `Unsupported` where
+   * the browser can't report connections, as on Firefox, even while a page script reports them.
+   *
+   * @default either source
+   */
+  readonly observedBy?: ObservedBy | undefined
 }
 
 /**
@@ -261,6 +287,25 @@ export const next = <PE = never, PR = never>(
  *   const sockets = yield* NetworkConnection.stream(page, { kind: "webSocket" })
  *   yield* sockets.pipe(
  *     Stream.runForEach((socket) => Console.log(socket.url)),
+ *     Effect.forkScoped
+ *   )
+ * })
+ * ```
+ *
+ * **Example** (Taking only the sockets a page script reports)
+ *
+ * ```ts import.meta.vitest
+ * import { NetworkConnection, Page } from "@usestrider/browser"
+ * import { Console, Effect, Stream } from "effect"
+ *
+ * const logScriptSockets = Effect.fn("logScriptSockets")(function*(page: Page.Page) {
+ *   yield* page.observeWebSockets({ implementation: "script" })
+ *   const sockets = yield* NetworkConnection.stream(page, {
+ *     kind: "webSocket",
+ *     observedBy: "script"
+ *   })
+ *   yield* sockets.pipe(
+ *     Stream.runForEach((socket) => Console.log(socket.observedBy, socket.url)),
  *     Effect.forkScoped
  *   )
  * })

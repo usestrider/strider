@@ -312,7 +312,7 @@ export interface ConnectionEntry {
   readonly openedAt: DateTime.Utc
   readonly page: PageEntry
   /** Who reported it: the browser's protocol, or a page script that watches the page's sockets. */
-  readonly reportedBy: "browser" | "script"
+  readonly observedBy: "browser" | "script"
   readonly frames: Events.Channel<NetworkConnection.Frame>
   readonly closed: Deferred.Deferred<Target.CloseReason>
 }

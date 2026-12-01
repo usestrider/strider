@@ -90,7 +90,7 @@ describe("WebSocket observation", () => {
       // A handshake the server refuses: an error, then a close
       yield* report({ type: "socketCreated", id: "refused", url: "ws://example.com/refused" })
       const [refused] = (yield* onPage).map((entry) => entry.value)
-      assert.strictEqual(refused!.reportedBy, "script")
+      assert.strictEqual(refused!.observedBy, "script")
       assert.deepStrictEqual((yield* onContext).map((entry) => entry.value), [refused])
       yield* report({ type: "socketError", id: "refused" })
       yield* report({ type: "socketClosed", id: "refused" })

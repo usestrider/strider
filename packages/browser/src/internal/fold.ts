@@ -398,7 +398,7 @@ export const make = Effect.fnUntraced(function*(options: {
   const openConnection = Effect.fnUntraced(function*(
     page: Model.PageEntry,
     fact: { readonly connection: NetworkConnection.Id; readonly kind: NetworkConnection.Kind; readonly url: Url.Url },
-    reportedBy: Model.ConnectionEntry["reportedBy"]
+    observedBy: Model.ConnectionEntry["observedBy"]
   ) {
     const context = page.contextEntry
     const listener = context.storageSources
@@ -416,7 +416,7 @@ export const make = Effect.fnUntraced(function*(options: {
       url: fact.url,
       openedAt: DateTime.nowUnsafe(),
       page,
-      reportedBy,
+      observedBy,
       frames: Events.make({ _tag: "Page", id: page.id }, () => context.state.getUnsafe().settings.eventLog),
       closed: yield* Deferred.make<Target.CloseReason>()
     }
