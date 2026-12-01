@@ -42,6 +42,11 @@ export interface Site {
    * response. The page must have been requested.
    */
   readonly release: (key: string) => Effect.Effect<void>
+  /**
+   * Holds the site's answers to `path`, its query included, until the effect it returns releases them, or the
+   * scope closes.
+   */
+  readonly hold: (path: string) => Effect.Effect<Effect.Effect<void>, never, Scope.Scope>
 }
 
 type Route = (request: http.IncomingMessage, response: http.ServerResponse, site: Site) => void
@@ -55,6 +60,11 @@ const routes: Record<string, Route> = {
   // Any page: its HTML is the `html` parameter
   "/fixture": (request, response) =>
     html(response, new URL(request.url ?? "/", "http://site").searchParams.get("html") ?? ""),
+  // Any page, as `/fixture`, under a referrer policy that sends no referrer
+  "/no-referrer": (request, response) => {
+    response.writeHead(200, { "content-type": "text/html; charset=utf-8", "referrer-policy": "no-referrer" })
+    response.end(new URL(request.url ?? "/", "http://site").searchParams.get("html") ?? "")
+  },
   // Any page, as `/fixture`, under a policy that forbids eval
   "/csp": (request, response) => {
     response.writeHead(200, {
@@ -153,6 +163,11 @@ const routes: Record<string, Route> = {
     response.writeHead(200, { "content-type": "text/javascript" })
     response.end(`console.log("from the worker"); postMessage("ready")`)
   },
+  // A dedicated worker that fetches `/json?from=worker` as it starts
+  "/fetching-worker.js": (_request, response) => {
+    response.writeHead(200, { "content-type": "text/javascript" })
+    response.end(`fetch("/json?from=worker").then(() => postMessage("fetched"))`)
+  },
   // A dedicated worker's script whose body the server holds back for a second after its headers. Chromium
   // attaches the worker, and reports its context, once the headers arrive, so the worker is handed out before
   // its script has loaded.
@@ -213,6 +228,18 @@ const routes: Record<string, Route> = {
     request.resume()
     request.on("end", () => {
       response.writeHead(307, { location: "/echo", "access-control-allow-origin": "*" })
+      response.end()
+    })
+  },
+  // A redirect to the `to` parameter, with the `status` parameter's redirect status (302 by default)
+  "/redirect-to": (request, response) => {
+    const params = new URL(request.url ?? "/", "http://site").searchParams
+    request.resume()
+    request.on("end", () => {
+      response.writeHead(Number(params.get("status") ?? 302), {
+        location: params.get("to") ?? "/echo",
+        "access-control-allow-origin": "*"
+      })
       response.end()
     })
   },
@@ -340,6 +367,10 @@ self.addEventListener("fetch", (event) => {
 // a proxy's tunnel is cut, ends the socket too: http.Server's sockets are half-open, so it would stay open otherwise.
 const upgrade = (request: http.IncomingMessage, socket: net.Socket) => {
   socket.on("end", () => socket.end())
+  if (request.url?.startsWith("/ws-refused")) {
+    socket.end("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+    return
+  }
   const key = request.headers["sec-websocket-key"]
   const accept = createHash("sha1").update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest("base64")
   socket.write(
@@ -383,14 +414,27 @@ export const site: Effect.Effect<Site, never, Scope.Scope> = Effect.acquireRelea
     // `/held-page?key=…&html=…`: its headers, a doctype, and a comment at once, which leave the document without a
     // root element, and its HTML only when the test releases the key. Chromium commits the navigation on the headers;
     // WebKit only once enough of the body has arrived, which the comment's 4 KiB is; Firefox only once the body ends.
-    const held = new Map<string, () => void>()
+    const heldPages = new Map<string, () => void>()
     const release = (key: string) =>
       Effect.sync(() => {
-        const send = held.get(key)
+        const send = heldPages.get(key)
         if (send === undefined) throw new Error(`no held page for ${key}`)
-        held.delete(key)
+        heldPages.delete(key)
         send()
       })
+    const held = new Map<string, Array<() => void>>()
+    const hold = (path: string) =>
+      Effect.acquireRelease(
+        Effect.sync(() => {
+          held.set(path, [])
+          return Effect.sync(() => {
+            const answers = held.get(path)
+            held.delete(path)
+            for (const answer of answers ?? []) answer()
+          })
+        }),
+        (release) => release
+      )
     let siteRef: Site
     const server = http.createServer((request, response) => {
       const url = new URL(request.url ?? "/", "http://site")
@@ -405,12 +449,17 @@ export const site: Effect.Effect<Site, never, Scope.Scope> = Effect.acquireRelea
       if (url.pathname === "/held-page") {
         response.writeHead(200, { "content-type": "text/html; charset=utf-8" })
         response.write(`<!doctype html><!--${" ".repeat(4096)}-->`)
-        held.set(url.searchParams.get("key") ?? "", () => response.end(url.searchParams.get("html") ?? ""))
+        heldPages.set(url.searchParams.get("key") ?? "", () => response.end(url.searchParams.get("html") ?? ""))
         return
       }
-      const route = routes[url.pathname]
-      if (route !== undefined) return route(request, response, siteRef)
-      html(response, `<title>${url.pathname}</title><p>${url.pathname}</p>`)
+      const answer = () => {
+        const route = routes[url.pathname]
+        if (route !== undefined) return route(request, response, siteRef)
+        html(response, `<title>${url.pathname}</title><p>${url.pathname}</p>`)
+      }
+      const answers = held.get(path)
+      if (answers !== undefined) return void answers.push(answer)
+      answer()
     })
     // closeAllConnections() doesn't reach upgraded sockets, so the release destroys them itself
     const upgraded = new Set<net.Socket>()
@@ -426,7 +475,8 @@ export const site: Effect.Effect<Site, never, Scope.Scope> = Effect.acquireRelea
         crossSite: `http://localhost:${port}`,
         served,
         requested,
-        release
+        release,
+        hold
       }
       resume(Effect.succeed({ server, upgraded, site: siteRef }))
     })

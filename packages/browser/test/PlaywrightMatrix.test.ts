@@ -50,7 +50,7 @@ describe("Playwright matrix", () => {
   // The reference renders an anchor for each member, so a link to a member names it rather than its module's top.
   it("links a member to its own reference anchor", () => {
     expect(row("method-locator-innertext").api[0].url)
-      .toBe("/docs/api/browser/Locator#ReadonlyLocator.readText")
+      .toBe("/docs/api/browser/Locator#ReadonlyLocator.readInnerText")
     expect(row("method-page-pdf").api[0].url)
       .toBe("/docs/api/browser/Page#ReadonlyPage.pdf")
   })

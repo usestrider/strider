@@ -14,7 +14,7 @@ with Strider's.
 | ----------------------------------- | ----------------------------------------------------------------------------------------------------- |
 | `npx playwright install`            | none: Strider runs browsers you've installed, and [`strider browsers`](/docs/installation#a-browser) lists them |
 | `chromium.launch()`                 | [`Chromium.layer({ executablePath })`](/docs/installation#backends), a layer you provide to the program; `Firefox.layer` and `WebKit.layer` likewise |
-| `browser.close()`                   | the end of the program the layer is provided to                                                       |
+| `browser.close()`                   | the end of the program the layer is provided to; `browser.close` to end an attached browser for everyone |
 | `chromium.connectOverCDP(endpoint)` | [`Chromium.layerConnect(endpoint)`](/docs/pages/attaching#connecting), whose tabs you [`control`](/docs/pages/attaching#access-levels) before acting on them |
 | `browser.newContext(options)`       | [`Browser.newContext(options)`](/docs/pages/contexts), with `viewport`, `locale`, `userAgent`, and `timezone` (Playwright's `timezoneId`) under `emulation` |
 | `browser.newPage()`                 | `Browser.newPage()`, in a new context, as in Playwright                                               |
@@ -56,7 +56,7 @@ const orderStatus = Effect.fn("orderStatus")(function*(orderId: string) {
 | `locator.waitFor()`                  | `locator.pipe(Expect.toBeVisible)`                                                           |
 | `locator.waitFor({ state: "hidden" })` | `locator.pipe(Expect.toBeHidden)`                                                          |
 | `expect(locator).toHaveText(text)`, and each matcher | [`locator.pipe(Expect.toHaveText(text))`](/docs/pages/expectations), and so on |
-| `page.waitForURL("**/orders")`       | `page.pipe(Expect.toHaveURL(/\/orders$/))`, which doesn't wait for the load: a string must equal the whole URL |
+| `page.waitForURL("**/orders")`       | `page.pipe(Expect.toHaveURL(/\/orders$/, { waitUntil: "load" }))`: Playwright waits for the load unless told otherwise, Strider at commit; a string must equal the whole URL |
 | `page.waitForTimeout(ms)`            | an expectation of what the pause was for                                                     |
 
 Playwright's `textContent()`, `inputValue()`, and `getAttribute()` wait for an element to match. Strider's reads

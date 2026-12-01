@@ -9,8 +9,8 @@ or five minutes passing in one call.
 
 ## Installing a clock
 
-`page.clock.install` replaces `Date` and `performance.now`, and in controlled mode the timers, in every current
-and later document of the page. It's a [declaration](/docs/events/routes#declarations), held until its scope
+`page.clock.install` replaces `Date`, `performance.now`, `Temporal.Now`, the timers, and `AbortSignal.timeout` in
+every current and later document of the page. It's a [declaration](/docs/events/routes#declarations), held until its scope
 closes:
 
 ```ts
@@ -33,16 +33,42 @@ const sessionExpires = Effect.fn("sessionExpires")(function*(page: Page.Page) {
 | `controlled` | starts at `at`, moves only when told | run only when time moves |
 
 Use `fixed` for a date the page only shows, `offset` to run in the future or the past at real speed, and
-`controlled` to make time pass in one call.
+`controlled` to make time pass in one call. On a `fixed` or `offset` clock, `adjust` still moves the timers on, as
+`setTime` does on an `offset` clock, but animation frames keep following the page's rendering.
+
+`Temporal.Now` reads the clock's time too, in the page's own time zone unless given one, and a signal from
+`AbortSignal.timeout` aborts when the clock reaches its time, as a timer fires. Here the page shows today's date
+and gives up waiting after 30 seconds:
+
+```ts
+import { Expect, Page } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const reportTimesOut = Effect.fn("reportTimesOut")(function*(page: Page.Page) {
+  yield* page.clock.install({ mode: "controlled", at: "2026-01-01T09:00:00Z" })
+  yield* page.setContent(`
+    <p id="date"></p><p id="report">Loading</p>
+    <script>
+      document.getElementById("date").textContent = "Report for " + Temporal.Now.plainDateISO("UTC").toString()
+      AbortSignal.timeout(30_000).addEventListener("abort", () => {
+        document.getElementById("report").textContent = "The report took too long"
+      })
+    </script>`)
+  yield* page.getByText("Report for 2026-01-01").pipe(Expect.toBeVisible)
+  yield* page.clock.adjust("30 seconds")
+  yield* page.getByText("The report took too long").pipe(Expect.toBeVisible)
+})
+```
 
 ## Moving time
 
-- `adjust` moves a controlled clock forward, firing each timer that comes due, in order. After each timer, the
-  page's queued tasks run, such as the messages it posted. If a timer throws, the page sees the error, the other
-  timers still run, and `adjust` fails with it. Each timer costs that real time, so a day over a 16 ms animation
-  loop can outlast the deadline; `setTime` fires each due timer once.
+- `adjust` moves the clock forward, firing each timer that comes due, in order. An `offset` clock keeps running
+  from there; a `fixed` clock's wall time stays put while its timers fire. After each timer, the page's queued
+  tasks run, such as the messages it posted. If a timer throws, the page sees the error, the other timers still
+  run, and `adjust` fails with it. Each timer costs that real time, so a day over a 16 ms animation loop can
+  outlast the deadline; `setTime` fires each due timer once.
 - `setTime` jumps, firing due timers at most once, as a laptop waking from sleep.
-- `resume` returns to real time from where the clock stands. The timers it held then run as real ones, for a step
+- `resume` returns to real time from where the clock stands. The timers it held then run in real time, for a step
   that needs them, such as a form that validates after a pause:
 
 ```ts
@@ -57,6 +83,24 @@ const signedOutOvernight = Effect.fn("signedOutOvernight")(function*(page: Page.
   yield* page.clock.resume
   yield* page.getByLabel("Email").fill("ada@example")
   yield* page.getByText("Enter a valid email").pipe(Expect.toBeVisible)
+})
+```
+
+`pauseAt` stops any clock at a time no earlier than its own, making it controlled. The timers waiting then keep the
+delay each had left, and fire when you move the clock. The time is checked against the clock's when the call starts,
+so a running clock that passes it before the pause lands stops a few milliseconds back, at the time you gave:
+
+```ts
+import { Expect, Page } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const lastMinute = Effect.fn("lastMinute")(function*(page: Page.Page) {
+  yield* page.clock.install({ mode: "offset", by: 0 })
+  yield* page.goto("https://shop.example.com/sale")
+  yield* page.clock.pauseAt("2026-11-30T23:59:00Z")
+  yield* page.getByText("1 minute left").pipe(Expect.toBeVisible)
+  yield* page.clock.adjust("1 minute")
+  yield* page.getByText("The sale has ended").pipe(Expect.toBeVisible)
 })
 ```
 

@@ -11,6 +11,7 @@ import {
   Browser,
   Deadline,
   Dialog,
+  DialogClose,
   Expect,
   Locator,
   NetworkRequest,
@@ -304,7 +305,7 @@ export const events = (name: string, backend: Layer.Layer<Browser.Browser, unkno
           const { url } = yield* fixture(connect)
           yield* Effect.scoped(Effect.gen(function*() {
             const page = yield* SharedContext.newPage
-            yield* page.goto(url)
+            yield* page.goto(url, { waitUntil: "load" })
             const evaluation = yield* page.evaluateInMainWorld(() => {
               ;(window as { __pending?: boolean }).__pending = true
               return new Promise(() => {})
@@ -332,7 +333,7 @@ export const events = (name: string, backend: Layer.Layer<Browser.Browser, unkno
             const services = yield* Layer.buildWithScope(Layer.fresh(backend), browserScope)
             const page = yield* Effect.gen(function*() {
               const page = yield* Browser.newPage()
-              yield* page.goto(url)
+              yield* page.goto(url, { waitUntil: "load" })
               return page
             }).pipe(Scope.provide(holder), Effect.provideContext(services))
             const evaluation = yield* page.evaluateInMainWorld(() => {
@@ -383,28 +384,37 @@ export const events = (name: string, backend: Layer.Layer<Browser.Browser, unkno
         timeout
       )
 
-      it.effect("reports a dialog the policy decides, as a Dialog and an AutoResolution", () =>
-        Effect.gen(function*() {
-          const { url } = yield* fixture(() => asking("confirm('Sure?')"))
-          yield* Effect.scoped(Effect.gen(function*() {
-            const page = yield* SharedContext.newPage
-            yield* page.goto(url)
-            const dialogs = yield* Dialog.next(page)
-            const decisions = yield* AutoResolution.next(page)
-            yield* page.getByText("Ask").click()
-            const dialog = yield* dialogs
-            // A backend that can't say a dialog's kind says it's unknown (QUIRKS.md, Q206)
-            const kind = (yield* supports("prompts.kind")) ? "Confirm" : "Unknown"
-            assert(dialog._tag === kind)
-            assert.strictEqual(dialog.message, "Sure?")
-            const decided = yield* decisions
-            assert.deepStrictEqual(decided.subject, { _tag: "Dialog", kind, message: "Sure?" })
-            assert.strictEqual(decided.decision, "dismiss")
-            assert.deepStrictEqual(decided.policy, { _tag: "ContextOption", name: "dialogs", value: "dismiss" })
-            yield* page.getByText("false", { exact: true }).pipe(Expect.toBeVisible)
-            assert.strictEqual((yield* AutoResolution.history(page.context)).entries.length, 1)
-          }))
-        }), timeout)
+      it.effect(
+        "reports a dialog the policy decides, as a Dialog, an AutoResolution, and its DialogClose",
+        () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture(() => asking("confirm('Sure?')"))
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              yield* page.goto(url)
+              const dialogs = yield* Dialog.next(page)
+              const decisions = yield* AutoResolution.next(page)
+              const closes = yield* DialogClose.next(page.context)
+              yield* page.getByText("Ask").click()
+              const dialog = yield* dialogs
+              // A backend that can't say a dialog's kind says it's unknown (QUIRKS.md, Q206)
+              const kind = (yield* supports("prompts.kind")) ? "Confirm" : "Unknown"
+              assert(dialog._tag === kind)
+              assert.strictEqual(dialog.message, "Sure?")
+              const decided = yield* decisions
+              assert.deepStrictEqual(decided.subject, { _tag: "Dialog", kind, message: "Sure?" })
+              assert.strictEqual(decided.decision, "dismiss")
+              assert.deepStrictEqual(decided.policy, { _tag: "ContextOption", name: "dialogs", value: "dismiss" })
+              yield* page.getByText("false", { exact: true }).pipe(Expect.toBeVisible)
+              assert.strictEqual((yield* AutoResolution.history(page.context)).entries.length, 1)
+              const close = yield* closes
+              assert.strictEqual(close.dialog.id, dialog.id)
+              assert.deepStrictEqual(close.outcome, { _tag: "Dismissed" })
+              assert.deepStrictEqual(close.decidedBy, { _tag: "Policy", policy: decided.policy })
+            }))
+          }),
+        timeout
+      )
 
       it.effect("leaves a dialog to the policy when its handler fails", () =>
         Effect.gen(function*() {
@@ -444,23 +454,34 @@ export const events = (name: string, backend: Layer.Layer<Browser.Browser, unkno
         timeout
       )
 
-      it.effect("asks the latest handler, and the one before once it is removed", () =>
-        Effect.gen(function*() {
-          const { url } = yield* fixture(() => asking("confirm('Sure?')"))
-          yield* Effect.scoped(Effect.gen(function*() {
-            const page = yield* SharedContext.newPage
-            yield* page.goto(url)
-            const accepting = yield* Dialog.handle(page, Dialog.acceptAll)
-            const declining = yield* Dialog.handle(page, Dialog.dismissAll)
-            yield* page.getByText("Ask").click()
-            yield* page.getByText("false", { exact: true }).pipe(Expect.toBeVisible)
-            yield* declining.remove
-            yield* page.getByText("Ask").click()
-            yield* page.getByText("true", { exact: true }).pipe(Expect.toBeVisible)
-            assert.deepStrictEqual([yield* declining.handled, yield* accepting.handled], [1, 1])
-            assert.strictEqual((yield* AutoResolution.history(page)).entries.length, 0)
-          }))
-        }), timeout)
+      it.effect(
+        "asks the latest handler, and the one before once it is removed, each named by its DialogClose",
+        () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture(() => asking("confirm('Sure?')"))
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              yield* page.goto(url)
+              const accepting = yield* Dialog.handle(page, Dialog.acceptAll)
+              const declining = yield* Dialog.handle(page, Dialog.dismissAll)
+              yield* page.getByText("Ask").click()
+              yield* page.getByText("false", { exact: true }).pipe(Expect.toBeVisible)
+              yield* declining.remove
+              yield* page.getByText("Ask").click()
+              yield* page.getByText("true", { exact: true }).pipe(Expect.toBeVisible)
+              assert.deepStrictEqual([yield* declining.handled, yield* accepting.handled], [1, 1])
+              assert.strictEqual((yield* AutoResolution.history(page)).entries.length, 0)
+              const closes = yield* DialogClose.history(page)
+              assert.deepStrictEqual(
+                closes.entries.map((close) => [close.outcome, close.decidedBy]),
+                [[{ _tag: "Dismissed" }, { _tag: "Handler" }], [{ _tag: "Accepted", text: Option.none() }, {
+                  _tag: "Handler"
+                }]]
+              )
+            }))
+          }),
+        timeout
+      )
 
       it.effect(
         "ends a stream when its page closes, with every dialog, which encode as data",

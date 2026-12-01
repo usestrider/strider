@@ -48,7 +48,10 @@ describe("Chromium page placement", () => {
             override: { _tag: "FocusEmulation", enabled: true }
           }).pipe(Effect.provideService(Scope.Scope, focusScope))
           const behind = yield* adapter.createPage(context)
-          const navigation = yield* adapter.navigate(behind, `${served.origin}/hello`, { referrer: Option.none() })
+          const navigation = yield* adapter.navigate(behind, `${served.origin}/hello`, {
+            referrer: Option.none(),
+            referrerPolicy: Option.none()
+          })
           const ended = yield* facts.when("NavigationEnded", (fact) => fact.navigation === navigation)
           assert(ended.outcome._tag === "Committed")
           const realm = yield* adapter.realm(ended.outcome.document, { _tag: "Main" })
@@ -95,7 +98,10 @@ describe("Chromium page placement", () => {
             override: { _tag: "FocusEmulation", enabled: true }
           }))
           const behind = yield* adapter.createPage(context)
-          const navigation = yield* adapter.navigate(behind, `${served.origin}/hello`, { referrer: Option.none() })
+          const navigation = yield* adapter.navigate(behind, `${served.origin}/hello`, {
+            referrer: Option.none(),
+            referrerPolicy: Option.none()
+          })
           const ended = yield* facts.when("NavigationEnded", (fact) => fact.navigation === navigation)
           assert(ended.outcome._tag === "Committed")
           const realm = yield* adapter.realm(ended.outcome.document, { _tag: "Main" })
@@ -138,7 +144,8 @@ describe("Chromium page placement", () => {
                 encodeURIComponent(
                   "<button onclick=\"document.querySelector('#count').textContent='1'\">Increment</button><p id=count>0</p>"
                 )
-              }`
+              }`,
+              { waitUntil: "load" }
             )
             // Opened after it, so it is in front
             yield* context.newPage

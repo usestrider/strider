@@ -512,7 +512,7 @@ for (const [name, backend] of backends) {
           yield* next.goto(target)
           yield* next.locator("#out").pipe(Expect.toHaveText("first author script"))
           if (name !== "Firefox") {
-            yield* page.goto(`${served.origin}/empty`)
+            yield* page.goto(`${served.origin}/empty`, { waitUntil: "load" })
             const result = yield* page.evaluateInMainWorld(() =>
               new Promise<string>((resolve) => {
                 const code =
@@ -529,6 +529,10 @@ for (const [name, backend] of backends) {
             assert.strictEqual(result, "worker first")
           }
           if (name !== "WebKit") {
+            yield* page.routeWebSocket("**/socket", (connection) =>
+              connection.open({
+                fromPage: (_, endpoint) => endpoint.send({ _tag: "Text", data: "opener only" })
+              }), { implementation: "script" })
             yield* page.goto(
               `${served.origin}/fixture?html=${encodeURIComponent(`<a href="${target}" target="_blank">Open</a>`)}`
             )
@@ -597,7 +601,7 @@ for (const [name, backend] of backends) {
             assert.strictEqual(admissions.filter((value) => value === "open").length, 14)
             assert.strictEqual(admissions.filter((value) => value === "closed").length, 2)
             // Navigation destroys both frame generations. All their unused credits must become usable again.
-            yield* page.goto(`${served.origin}/empty`)
+            yield* page.goto(`${served.origin}/empty`, { waitUntil: "load" })
             const result = yield* page.evaluateInMainWorld(() =>
               new Promise<string>((resolve) => {
                 const ws = new WebSocket("ws://example.invalid/socket")
@@ -629,6 +633,174 @@ for (const [name, backend] of backends) {
             assert(error._tag === "WebSocketRouteError" && error.reason._tag === "Unsupported")
           }
           assert.strictEqual(yield* page.evaluateInMainWorld(() => WebSocket.name), "WebSocket")
+        }), 60_000)
+
+      it.effect(
+        "prefers a page's routes over its context's, whatever order they were registered in",
+        () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            const fixture = `${origin}/fixture?html=${encodeURIComponent("<title>socket</title>")}`
+            const answer = (data: string) => (connection: WebSocketRoute.Connection) =>
+              connection.open({ fromPage: (_, endpoint) => endpoint.send({ _tag: "Text", data }) })
+            const context = {
+              implementation: "script" as const,
+              timing: name === "WebKit" ? "bestEffort" as const : "beforeAuthorScript" as const
+            }
+            const ask = (page: typeof first) =>
+              page.evaluateInMainWorld(() =>
+                new Promise<string>((resolve) => {
+                  const socket = new WebSocket("ws://example.invalid/socket")
+                  socket.onopen = () => socket.send("ping")
+                  socket.onmessage = (event) => {
+                    resolve(String(event.data))
+                    socket.close()
+                  }
+                  socket.onerror = () => resolve("socket error")
+                  setTimeout(() => resolve("no reply"), 5_000)
+                })
+              )
+            const first = yield* Browser.newPage()
+            yield* first.context.routeWebSocket("**/socket", answer("context before"), context)
+            // Registered before the page loads, with the default timing on every backend: it reaches no popup
+            const route = yield* first.routeWebSocket("**/socket", answer("page"), { implementation: "script" })
+            yield* first.context.routeWebSocket("**/socket", answer("context after"), context)
+            yield* first.goto(fixture)
+            const second = yield* first.context.newPage
+            yield* second.goto(fixture)
+            // The page sees none of the names the routes' scripts use
+            const leaked = yield* first.evaluateInMainWorld(() =>
+              Object.getOwnPropertyNames(globalThis).filter((name) => name.startsWith("__strider"))
+            )
+            const routed = { leaked, page: yield* ask(first), other: yield* ask(second) }
+            yield* route.remove
+            assert.deepStrictEqual({ ...routed, removed: yield* ask(first) }, {
+              leaked: [],
+              page: "page",
+              other: "context after",
+              removed: "context after"
+            })
+          }),
+        60_000
+      )
+
+      it.effect("routes a dedicated worker with only a page registration", () =>
+        Effect.gen(function*() {
+          if (name === "Firefox") return
+          const served = yield* site
+          const page = yield* Browser.newPage()
+          yield* page.routeWebSocket("**/socket", (connection) =>
+            connection.open({ fromPage: (message, endpoint) => endpoint.send(message) }), {
+            implementation: "script",
+            workers: true
+          })
+          yield* page.goto(`${served.origin}/empty`, { waitUntil: "load" })
+          const ask = () =>
+            page.evaluateInMainWorld(() =>
+              new Promise<string>((resolve) => {
+                const code = `const ws = new WebSocket('ws://example.invalid/socket');
+                  ws.onopen = () => ws.send('worker reply');
+                  ws.onmessage = e => { postMessage(e.data); ws.close(); };
+                  ws.onerror = () => postMessage('socket error');`
+                const url = URL.createObjectURL(new Blob([code], { type: "text/javascript" }))
+                const worker = new Worker(url)
+                worker.onmessage = (event) => {
+                  resolve(String(event.data))
+                  worker.terminate()
+                  URL.revokeObjectURL(url)
+                }
+              })
+            )
+          const alone = yield* ask()
+          // A context route's registration and removal leave the page route's worker setup in place
+          const context = yield* page.context.routeWebSocket("**/socket", (connection) =>
+            connection.open({
+              fromPage: (_, endpoint) =>
+                endpoint.send({ _tag: "Text", data: "context" })
+            }), {
+            implementation: "script",
+            timing: name === "WebKit" ? "bestEffort" : "beforeAuthorScript",
+            workers: true
+          })
+          yield* context.remove
+          const result = { alone, afterContext: yield* ask() }
+          assert.deepStrictEqual(result, { alone: "worker reply", afterContext: "worker reply" })
+        }), 60_000)
+
+      it.effect("routes first-script sockets with only a page registration", () =>
+        Effect.gen(function*() {
+          const served = yield* site
+          const page = yield* Browser.newPage()
+          yield* page.routeWebSocket("**/socket", (connection) =>
+            connection.open({ fromPage: (_, endpoint) => endpoint.send({ _tag: "Text", data: "page" }) }), {
+            implementation: "script"
+          })
+          const child = `<script>
+            const ws = new WebSocket('ws://example.invalid/socket');
+            ws.onopen = () => ws.send('ping');
+            ws.onmessage = e => { parent.postMessage(e.data, '*'); ws.close(); };
+          </script>`
+          const frame = `${served.crossSite}/fixture?html=${encodeURIComponent(child)}`
+          const html = `<pre id="out">pending</pre><script>
+            const replies = []; onmessage = e => {
+              replies.push(e.data);
+              if (replies.length === 2) document.querySelector('#out').textContent = JSON.stringify(replies);
+            };
+            const ws = new WebSocket('ws://example.invalid/socket');
+            ws.onopen = () => ws.send('ping');
+            ws.onmessage = e => { postMessage(e.data, '*'); ws.close(); };
+          </script><iframe src="${frame}"></iframe>`
+          yield* page.goto(`${served.origin}/fixture?html=${encodeURIComponent(html)}`)
+          yield* page.locator("#out").pipe(Expect.toHaveText("[\"page\",\"page\"]"))
+        }), 60_000)
+
+      it.effect("updates page routes in loaded documents and their frames", () =>
+        Effect.gen(function*() {
+          const served = yield* site
+          const page = yield* Browser.newPage()
+          const answer = (data: string) => (connection: WebSocketRoute.Connection) =>
+            connection.open({ fromPage: (_, endpoint) => endpoint.send({ _tag: "Text", data }) })
+          const child = (origin: string) => `${origin}/fixture?html=${encodeURIComponent("<title>child</title>")}`
+          const html = `<iframe src="${child(served.origin)}"></iframe><iframe src="${
+            child(served.crossSite)
+          }"></iframe>`
+          yield* page.goto(`${served.origin}/fixture?html=${encodeURIComponent(html)}`, { waitUntil: "load" })
+          yield* page.context.routeWebSocket("**/socket", answer("context"), {
+            implementation: "script",
+            timing: name === "WebKit" ? "bestEffort" : "beforeAuthorScript"
+          })
+          const route = yield* page.routeWebSocket("**/socket", answer("page"), { implementation: "script" })
+          const ask = () =>
+            page.evaluateInMainWorld(() =>
+              new Promise<string>((resolve) => {
+                const socket = new WebSocket("ws://example.invalid/socket")
+                socket.onopen = () => socket.send("ping")
+                socket.onmessage = (event) => {
+                  resolve(String(event.data))
+                  socket.close()
+                }
+                socket.onerror = () => resolve("socket error")
+              })
+            )
+          assert.strictEqual(yield* ask(), "page")
+          yield* route.remove
+          assert.strictEqual(yield* ask(), "context")
+          yield* page.routeWebSocket("**/socket", answer("replacement"), { implementation: "script" })
+          assert.strictEqual(yield* ask(), "replacement")
+          const frameScript = `<script>
+            const ws = new WebSocket('ws://example.invalid/socket');
+            ws.onopen = () => ws.send('ping');
+            ws.onmessage = e => { parent.postMessage(e.data, '*'); ws.close(); };
+          </script>`
+          const frame = (origin: string) => `${origin}/fixture?html=${encodeURIComponent(frameScript)}`
+          const document = `<pre id="out">pending</pre><script>
+            const replies = []; onmessage = e => {
+              replies.push(e.data);
+              if (replies.length === 2) document.querySelector('#out').textContent = JSON.stringify(replies);
+            };
+          </script><iframe src="${frame(served.origin)}"></iframe><iframe src="${frame(served.crossSite)}"></iframe>`
+          yield* page.goto(`${served.origin}/fixture?html=${encodeURIComponent(document)}`)
+          yield* page.locator("#out").pipe(Expect.toHaveText("[\"replacement\",\"replacement\"]"))
         }), 60_000)
 
       it.effect("closes on handler failure and rejects native-reserved close codes", () =>

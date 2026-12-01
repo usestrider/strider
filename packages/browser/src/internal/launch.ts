@@ -120,15 +120,53 @@ export const executable = Effect.fnUntraced(function*(executablePath: string | u
   )
 })
 
-/** A profile directory: the caller's, or a temporary one deleted after the browser exits. */
-export const profileDirectory = Effect.fnUntraced(function*(userDataDir: string | undefined, prefix: string) {
+/** Where a launch's profile lives: a directory the caller keeps, or where its temporary one is made. */
+export interface ProfileLocation {
+  readonly userDataDir?: string | undefined
+  readonly temporaryDirectory?: string | undefined
+}
+
+/**
+ * Checks where a launch's profile lives before anything starts: `temporaryDirectory` must be an absolute path, and
+ * names where a temporary profile is made, so it can't be given with `userDataDir`, which is never temporary.
+ */
+export const checkProfileLocation = (location: ProfileLocation) => {
+  const { temporaryDirectory, userDataDir } = location
+  if (temporaryDirectory === undefined) return Effect.void
+  if (userDataDir !== undefined) {
+    return invalidInput({
+      input: "temporaryDirectory",
+      expected: "no temporaryDirectory when userDataDir is set",
+      hint:
+        "temporaryDirectory is where a temporary profile is made, and a userDataDir is a profile you keep, never temporary; set one of them"
+    }, "check the profile")
+  }
+  if (typeof temporaryDirectory !== "string" || !isAbsolute(temporaryDirectory)) {
+    return invalidInput({
+      input: "temporaryDirectory",
+      expected: "an absolute path to a directory",
+      hint: `${JSON.stringify(temporaryDirectory)} isn't absolute, so it would depend on the working directory`
+    }, "check the profile")
+  }
+  return Effect.void
+}
+
+/**
+ * A profile directory: the caller's, or a temporary one, made in `temporaryDirectory` or the system's temporary
+ * directory, and deleted after the browser exits.
+ */
+export const profileDirectory = Effect.fnUntraced(function*(location: ProfileLocation, prefix: string) {
+  yield* checkProfileLocation(location)
   const fs = yield* FileSystem.FileSystem
-  if (userDataDir !== undefined) return userDataDir
+  if (location.userDataDir !== undefined) return location.userDataDir
   // In the ledger while it exists: the finalizer that forgets it runs after the one that removes it
   const ledger = yield* Ledger.CurrentLedger
   let made: string | undefined
   yield* Effect.addFinalizer(() => made === undefined ? Effect.void : ledger.remove({ _tag: "Directory", path: made }))
-  const directory = yield* fs.makeTempDirectoryScoped({ prefix }).pipe(
+  const directory = yield* fs.makeTempDirectoryScoped({
+    prefix,
+    ...(location.temporaryDirectory === undefined ? {} : { directory: location.temporaryDirectory })
+  }).pipe(
     Effect.catch((error) =>
       fail(
         new Browser.ConnectionFailed({
@@ -195,10 +233,55 @@ export const closeGracefully: (
 )
 
 /**
+ * Sends `signal` to the process group `pid` leads: `"sent"` if something in it got it, `"gone"` if nothing is
+ * left to signal, because the group is gone or holds only processes that can't be signaled, such as zombies on
+ * macOS, and `"unknown"` for any other failure.
+ */
+const signalGroup = (pid: number, signal: NodeJS.Signals | 0): "sent" | "gone" | "unknown" => {
+  try {
+    process.kill(-pid, signal)
+    return "sent"
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code
+    return code === "ESRCH" || code === "EPERM" ? "gone" : "unknown"
+  }
+}
+
+/**
+ * Once the browser itself has exited cleanly, ends what is left of its process group, such as Chromium's zygotes,
+ * which outlive it by about a millisecond. The child-process release that runs next signals the group of a process
+ * that exited too, but then checks every 10 ms whether it has emptied, so every close would wait up to 10 ms for
+ * processes already gone. This signals the group and checks it at 1 ms, backing off to 10 ms. Once it has seen the
+ * group gone, it unreferences the handle, which makes the release skip the group: a group id that is gone may be
+ * reused by an unrelated group, which must never be signaled. A group not seen gone within five seconds on the
+ * browser's clock is left to the release, which then signals it and kills it after its own `forceKillAfter`, so a
+ * group that won't empty takes this five seconds more. A browser still running, one that exited with an error or
+ * by a signal, and Windows are left to the release as they were.
+ */
+const emptyGroup: (handle: ChildProcessSpawner.ChildProcessHandle) => Effect.Effect<void> = Effect.fnUntraced(
+  function*(handle: ChildProcessSpawner.ChildProcessHandle) {
+    if (process.platform === "win32" || (yield* handle.isRunning)) return
+    const code = yield* Effect.option(handle.exitCode)
+    if (Option.getOrUndefined(code) !== 0) return
+    const pid = Number(handle.pid)
+    let result = signalGroup(pid, "SIGTERM")
+    let interval = 1
+    while (result === "sent") {
+      yield* BrowserClock.sleep(interval)
+      interval = Math.min(interval * 2, 10)
+      result = signalGroup(pid, 0)
+    }
+    if (result === "gone") yield* Effect.asVoid(handle.unref)
+  },
+  (effect) => effect.pipe(BrowserClock.timeoutOption(5000), Effect.ignore)
+)
+
+/**
  * Starts the browser in the scope. Closing the scope terminates it, killing it after `forceKillAfter` if it
  * hasn't exited. This raw process release sends a signal immediately; a connected Chromium or Firefox layer first
- * asks the browser to close and waits for it to exit (`closeGracefully`), with its own five-second budget. Core
- * dumps are off unless `coreDumps` is true (see `command`).
+ * asks the browser to close and waits for it to exit (`closeGracefully`), with its own five-second budget. A
+ * browser that has exited cleanly by then has what is left of its process group ended first (`emptyGroup`). Core dumps are
+ * off unless `coreDumps` is true (see `command`).
  */
 export const spawn = Effect.fnUntraced(function*(
   executable: string,
@@ -206,6 +289,9 @@ export const spawn = Effect.fnUntraced(function*(
   userDataDir: string,
   options: {
     readonly additionalFds?: ChildProcess.CommandOptions["additionalFds"]
+    /** The process's whole environment, replacing the launching process's; otherwise it inherits that one. */
+    readonly environment?: Readonly<Record<string, string | undefined>> | undefined
+    /** Variables the launch needs, set over the environment. */
     readonly env?: Readonly<Record<string, string>> | undefined
     readonly coreDumps?: boolean | undefined
   }
@@ -221,7 +307,11 @@ export const spawn = Effect.fnUntraced(function*(
     stdout: "ignore",
     stderr: "pipe",
     forceKillAfter: "5 seconds",
-    ...(options.env === undefined ? {} : { env: options.env, extendEnv: true })
+    ...(options.environment !== undefined
+      ? { env: { ...options.environment, ...options.env }, extendEnv: false }
+      : options.env === undefined
+      ? {}
+      : { env: options.env, extendEnv: true })
   }).pipe(
     Effect.catch((error) =>
       fail(
@@ -234,6 +324,8 @@ export const spawn = Effect.fnUntraced(function*(
       )
     )
   )
+  // Runs before the process release, which `ChildProcess.make` registered just before it
+  yield* Effect.addFinalizer(() => emptyGroup(handle))
   launched = { _tag: "Browser", pid: Number(handle.pid), executable, profile: userDataDir }
   yield* ledger.add(launched)
   let tail = ""

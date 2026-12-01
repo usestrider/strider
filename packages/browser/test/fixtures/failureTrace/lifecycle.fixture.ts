@@ -17,6 +17,17 @@ it("passing test discarded", () => {
   timeout("Passing.operation")
   passing = connection("passing")
   passing("send", "PASS_ONLY")
+  passing("send", JSON.stringify({ id: 1, method: "browsingContext.create", params: { type: "window" } }))
+  passing("receive", JSON.stringify({ type: "success", id: 1, result: { context: "A" } }))
+  passing(
+    "send",
+    JSON.stringify({
+      id: 2,
+      method: "browsingContext.create",
+      params: { type: "tab", referenceContext: "B", background: false }
+    })
+  )
+  passing("receive", JSON.stringify({ type: "error", id: 2, error: "unknown error" }))
 })
 it("failing test retained", () => {
   timeout("Unrelated.failure")

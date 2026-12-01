@@ -1,5 +1,9 @@
-/** Main-world constructor shim. This function is serialized; it must not close over host code. */
-export const install = () => {
+/**
+ * Main-world constructor shim. This function is serialized; it must not close over host code. Given a secret,
+ * constructing the shim's `WebSocket` with that secret returns the holder, so every preload script of the same
+ * document that holds the secret shares it, without anything on the page global.
+ */
+export const install = (secret?: string) => {
   const global = globalThis as any
   const Native = global.WebSocket
   const debug = global.console.debug.bind(global.console)
@@ -13,6 +17,7 @@ export const install = () => {
       token: string
       match: (url: string) => boolean
       transport: string
+      rank: number
       binding?: ((payload: string) => void) | undefined
       failed?: boolean
     }
@@ -27,7 +32,7 @@ export const install = () => {
     if (route.transport === "console") debug({ __striderWebSocket: route.token, payload: stringify(envelope) })
     else route.binding?.(stringify(envelope))
   }
-  const add = (name: string, token: string, pattern: string, transport: string) => {
+  const add = (name: string, token: string, pattern: string, transport: string, rank: number) => {
     if (routes.some((route) => route.token === token)) return
     let match: (url: string) => boolean
     if (pattern.includes("*")) {
@@ -40,7 +45,7 @@ export const install = () => {
       const compiled = new global.URLPattern(pattern)
       match = (url) => compiled.test(url)
     } else match = (url) => url === pattern
-    const route = { name, token, match, transport, binding: transport === "binding" ? global[name] : undefined }
+    const route = { name, token, match, transport, rank, binding: transport === "binding" ? global[name] : undefined }
     // The page must not see the binding once the shim holds it.
     if (route.binding !== undefined && Object.getOwnPropertyDescriptor(global, name)?.configurable) delete global[name]
     routes.push(route)
@@ -116,7 +121,7 @@ export const install = () => {
     readonly OPEN = 1
     readonly CLOSING = 2
     readonly CLOSED = 3
-    readonly id = `${++next}`
+    readonly id!: string
     readonly url!: string
     readonly protocols!: Array<string>
     _binaryType = "blob"
@@ -143,6 +148,8 @@ export const install = () => {
     terminalWait: (() => void) | undefined
     constructor(input: string | URL, protocols?: string | Array<string>) {
       super()
+      if (secret !== undefined && input === secret) return holder as any
+      this.id = `${++next}`
       setState(this, { route: undefined, native: undefined, queues: { page: pool(), server: pool() } })
       const url = new global.URL(String(input), global.location.href)
       if (url.protocol === "http:") url.protocol = "ws:"
@@ -150,7 +157,11 @@ export const install = () => {
       if (!["ws:", "wss:"].includes(url.protocol) || url.hash) {
         throw new global.DOMException("Invalid WebSocket URL", "SyntaxError")
       }
-      const route = [...routes].reverse().find((route) => route.match(url.href))
+      // The newest matching route of the highest rank: a page's routes come before its context's.
+      let route: typeof routes[number] | undefined
+      for (const each of routes) {
+        if (each.match(url.href) && (route === undefined || each.rank >= route.rank)) route = each
+      }
       if (route === undefined) return new Native(input, protocols)
       if (url.href.length > 8192) throw new global.DOMException("Routing URL exceeds 8192 characters", "SyntaxError")
       const offered: Array<string> = []
@@ -418,7 +429,7 @@ export const install = () => {
     }
   }
   const holder = {
-    add: (...args: [string, string, string, string]) => {
+    add: (...args: [string, string, string, string, number]) => {
       if (!active) {
         active = true
         global.WebSocket = Mock
@@ -429,6 +440,10 @@ export const install = () => {
         })
       }
       add(...args)
+    },
+    /** Removes the routes the host no longer has, which an earlier revision's preload script added. */
+    retain: (tokens: Array<string>) => {
+      for (const route of [...routes]) if (!tokens.includes(route.token)) void dispatch(route.token, { type: "remove" })
     },
     dispatch
   }
@@ -443,7 +458,17 @@ export const install = () => {
 /** A bundle-local reference, never a property of the page global. */
 export const holder = "__strider_webSocketRouting__"
 
-export const source = (name: string, token: string, pattern: string, transport: "binding" | "console", bidi = false) =>
+/** A context's routes rank 0 and a page's 1: a socket goes to the newest matching route of the highest rank. */
+export type Rank = 0 | 1
+
+export const source = (
+  name: string,
+  token: string,
+  pattern: string,
+  transport: "binding" | "console",
+  rank: Rank,
+  bidi = false
+) =>
   `${holder} ??= (${install.toString()})();
   ${
     bidi ?
@@ -452,7 +477,25 @@ export const source = (name: string, token: string, pattern: string, transport: 
   }
   ${holder}.add(${JSON.stringify(name)},${JSON.stringify(token)},${JSON.stringify(pattern)},${
     JSON.stringify(transport)
-  });`
+  },${rank});`
+
+/** Whether an init script's source is a route's, as `source` writes it. */
+export const isRoute = (script: string) => script.startsWith(`${holder} ??=`)
+
+/**
+ * What a routing preload script declares its holder with: the one a shim already in the document answers to the
+ * secret with, or a new shim that answers to it. A secret that isn't a URL makes the browser's own constructor
+ * throw without connecting.
+ */
+export const join = (secret: string) =>
+  `let ${holder} = (() => { try { const found = new globalThis.WebSocket(${
+    JSON.stringify(secret)
+  }); if (typeof found?.dispatch === "function") return found } catch {} return (${install.toString()})(${
+    JSON.stringify(secret)
+  }) })();`
+
+/** What a routing preload script ends with: only the routes the host has when it was registered stay. */
+export const retain = (tokens: ReadonlyArray<string>) => `${holder}.retain(${JSON.stringify(tokens)});`
 
 export const command = (token: string, value: unknown) =>
   `(holder) => holder.dispatch(${JSON.stringify(token)},${JSON.stringify(value)})`

@@ -16,6 +16,9 @@
  *   body and -1 where its body wasn't read. A `Set-Cookie`'s `Max-Age` gives its `expires`, ahead of `Expires`,
  *   and a cookie with no `=` has the name `""`. A response's `bodySize` and `_transferSize` are the hop's end's
  *   counts, by `requestSizes.ts`'s rules, and -1 where the backend has none; `compression` follows from the body's. The creator's version is the package's, generated into `version.ts`.
+ * - **Files.** With `content: "attach"`, a body that isn't embedded, and a WebSocket's frames, one message a line
+ *   of a `.jsonl` file, are files an entry names by `_file`: in the zip beside `har.har`, or in `resourcesDir`,
+ *   named relative to the HAR's directory, `/`-separated.
  * - **The format** is `harLog.ts`'s schema, which replay reads with: HAR 1.2, Playwright's extensions, which its
  *   trace viewer reads, and ours.
  */
@@ -34,7 +37,7 @@ import type * as Deadline from "../Deadline.ts"
 import type * as Diagnostics from "../Diagnostics.ts"
 import type * as Har from "../Har.ts"
 import type * as NetworkConnection from "../NetworkConnection.ts"
-import type * as NetworkRequest from "../NetworkRequest.ts"
+import * as NetworkRequest from "../NetworkRequest.ts"
 import * as NetworkResponse from "../NetworkResponse.ts"
 import * as Reason from "../Reason.ts"
 import type * as Adapter from "./adapter.ts"
@@ -416,7 +419,6 @@ const postDataOf = (
   return { postData: { mimeType, text: Encoding.encode(body), _encoding: "base64" }, file: Option.none() }
 }
 
-/** A HAR entry for one recorded hop, and the body files it names. */
 /** HAR's `_securityDetails`, leaving out what the browser didn't report. */
 const securityDetailsOf = (details: NetworkResponse.SecurityDetails): typeof HarLog.SecurityDetails.Type => {
   const known: Types.Mutable<typeof HarLog.SecurityDetails.Type> = {}
@@ -428,6 +430,7 @@ const securityDetailsOf = (details: NetworkResponse.SecurityDetails): typeof Har
   return known
 }
 
+/** A HAR entry for one recorded hop, and the body files it names. */
 export const entryOf = (
   recorded: Recorded,
   clock: Recordings.Clock,
@@ -437,6 +440,8 @@ export const entryOf = (
   readonly files: ReadonlyArray<{ path: string; content: Uint8Array }>
 } => {
   const { request } = recorded
+  // A worker's request belongs to the frame that started it, where the browser says
+  const frame = NetworkRequest.frame(request)
   // What the hop received, as it is now
   const received_ = Option.map(recorded.hop, (hop) => hop.state.getUnsafe())
   const response = Option.flatMap(received_, (state) => state.response)
@@ -520,8 +525,22 @@ export const entryOf = (
     ? Option.some(postDataOf(request, requestBody.value, requestHeaders, writing))
     : Option.none()
   const status = Option.match(response, { onNone: () => -1, onSome: (response) => response.status })
+  const messages = recorded.frames.map((frame) => ({
+    type: frame.direction === "sent" ? "send" as const : "receive" as const,
+    time: (clock.wall + (frame.at - clock.monotonic) / 1e6) / 1e3,
+    opcode: frame.payload._tag === "Text" ? 1 : 2,
+    data: frame.payload._tag === "Text" ? frame.payload.text : Encoding.encode(frame.payload.bytes)
+  }))
+  // Where bodies are files, a WebSocket's frames are too: one message a line, named by its handshake's `_file`
+  if (messages.length > 0 && writing.bodies._tag === "File") {
+    content._file = `${writing.bodies.prefix}${request.hop}.jsonl`
+    file = Option.some({
+      path: content._file,
+      content: new TextEncoder().encode(messages.map((message) => `${JSON.stringify(message)}\n`).join(""))
+    })
+  }
   const entry: HarLog.Entry = {
-    ...(request.initiator._tag === "Document" ? { pageref: request.initiator.navigable } : {}),
+    ...Option.match(frame, { onNone: () => ({}), onSome: (frame) => ({ pageref: frame }) }),
     startedDateTime: Recordings.wallTime(clock, request.at),
     time,
     request: {
@@ -569,17 +588,10 @@ export const entryOf = (
       : {}),
     _monotonicTime: Recordings.millis(request.at),
     _resourceType: request.resourceType,
-    ...(request.initiator._tag === "Document" ? { _frameref: request.initiator.navigable } : {}),
+    ...Option.match(frame, { onNone: () => ({}), onSome: (frame) => ({ _frameref: frame }) }),
     ...(Option.isSome(response) ? { _servedBy: response.value.servedBy } : {}),
     ...(Option.isNone(end) ? { _incomplete: true } : {}),
-    ...(recorded.frames.length === 0 ? {} : {
-      _webSocketMessages: recorded.frames.map((frame) => ({
-        type: frame.direction === "sent" ? "send" as const : "receive" as const,
-        time: (clock.wall + (frame.at - clock.monotonic) / 1e6) / 1e3,
-        opcode: frame.payload._tag === "Text" ? 1 : 2,
-        data: frame.payload._tag === "Text" ? frame.payload.text : Encoding.encode(frame.payload.bytes)
-      }))
-    })
+    ...(messages.length === 0 || writing.bodies._tag === "File" ? {} : { _webSocketMessages: messages })
   }
   return {
     entry,
@@ -603,22 +615,14 @@ export const logOf = (
     files.push(...named)
     return entry
   })
-  const pages = [
-    ...new Set(
-      entries.flatMap((recorded) =>
-        recorded.request.initiator._tag === "Document" ? [recorded.request.initiator.navigable] : []
-      )
-    )
-  ]
+  const pages = [...new Set(entries.flatMap((recorded) => Option.toArray(NetworkRequest.frame(recorded.request))))]
   const log: HarLog.Log = {
     log: {
       version: "1.2",
       creator: { name: "Strider", version: Version.version },
       browser,
       pages: writing.detail === "minimal" ? [] : pages.map((id) => {
-        const first = entries.find((recorded) =>
-          recorded.request.initiator._tag === "Document" && recorded.request.initiator.navigable === id
-        )!
+        const first = entries.find((recorded) => Option.contains(NetworkRequest.frame(recorded.request), id))!
         return {
           startedDateTime: Recordings.wallTime(clock, first.request.at),
           id,

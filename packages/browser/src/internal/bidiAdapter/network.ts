@@ -13,6 +13,7 @@ import * as Kit from "../adapterKit.ts"
 import * as Sizes from "../requestSizes.ts"
 import * as Timing from "../requestTiming.ts"
 import * as Urls from "../urls.ts"
+import * as Carry from "./carry.ts"
 import { bytesOf, headersOf, resourceType } from "./mapping.ts"
 import { continued, pause, requestSnapshot } from "./obligations.ts"
 import { type Event, navigableOf, placement, type RequestEntry, type State } from "./state.ts"
@@ -69,6 +70,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           hop: state.ids.hop(id, params.redirectCount),
           navigable: navigableOf(state, params.context),
           navigation: navigation !== undefined && resourceType(data) === "document" ? navigation : undefined,
+          cause: Option.none(),
           finished: Deferred.makeUnsafe(),
           terminalRedirect: false,
           fulfilled: false,
@@ -80,6 +82,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       }
       if (request.navigation !== undefined) request.navigation.documentHop = request.hop
       const navigable = navigableOf(state, params.context)
+      request.cause = Kit.requestCause(params.initiator, params.initiator?.stackTrace?.callFrames, 0)
       const snapshot = new NetworkRequest.NetworkRequest({
         hop: request.hop,
         method: Kit.methodOf(data.method),
@@ -89,6 +92,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         initiator: navigable === undefined
           ? { _tag: "Unattributed" }
           : { _tag: "Document", navigable: navigable.id, navigation: Option.fromUndefinedOr(request.navigation?.id) },
+        cause: request.cause,
         at: Adapter.now()
       })
       state.buffer.emit({ _tag: "RequestSent", request: snapshot })
@@ -162,10 +166,15 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         at: Adapter.now()
       })
       // Completion belongs to this hop, including a terminal 3xx without a followed redirect.
+      // A redirect the browser follows goes on with the same request, which still carries its header change
+      if (!([301, 302, 303, 307, 308].includes(params.response.status) && !request.terminalRedirect)) {
+        Carry.drop(state, params.request.request)
+      }
       Deferred.doneUnsafe(request.finished, Effect.void)
       state.retire(params.request.request)
     })
     .on(Network.fetchError, (params, { state }) => {
+      Carry.drop(state, params.request.request)
       ;(state.contextsByBidi.get(params.userContext ?? "") ?? navigableOf(state, params.context)?.context)
         ?.proxyAttempts?.delete(params.request.request)
       const request = state.requests.get(params.request.request)

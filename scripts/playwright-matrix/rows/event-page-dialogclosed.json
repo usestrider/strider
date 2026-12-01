@@ -3,13 +3,21 @@
   "upstream": [
     "event:Page.dialogClosed"
   ],
-  "status": "missing",
-  "api": [],
-  "notes": "No corresponding Page operation/event. Generic main-world evaluation is available, but does not implement this named contract and its waiting/lifetime guarantees.",
-  "capabilities": [],
+  "status": "has",
+  "api": [
+    {
+      "module": "DialogClose",
+      "symbol": "stream",
+      "url": "/docs/api/browser/DialogClose#stream"
+    }
+  ],
+  "notes": "DialogClose.stream, next and history take a Page: each close names the Dialog, its outcome as the browser reported it, and who decided it (Handler, Policy, or Outside). Subscribe before the triggering action.",
+  "capabilities": [
+    "prompts"
+  ],
   "audit": {
     "sources": [
-      "packages/browser/src/Page.ts"
+      "packages/browser/src/DialogClose.ts"
     ],
     "scope": "Public declarations and implementation inspected; capability comparison preserves the notes on waiting, errors and identity."
   },

@@ -16,6 +16,7 @@ import {
   ContextEntry,
   contextKey,
   type DocumentEntry,
+  dropPending,
   type FrameEntry,
   keepEndedFramesIfDeclared,
   type NavigationEntry,
@@ -137,7 +138,11 @@ export const endPage = (state: State, page: PageEntry, reason: L1Target.CloseRea
   const main = state.frames.get(page.targetId)
   if (main !== undefined) removeFrame(state, main, reason, evidence)
   for (const [key, pending] of state.pendingAttribution) {
-    if (pending.target.page === page || pending.target === page.target) state.pendingAttribution.delete(key)
+    if (pending.target.page === page || pending.target === page.target) dropPending(state, key, true)
+  }
+  // A chain on a page that's gone carries nothing, whether or not its request reported an end
+  for (const [key, carried] of state.carried) {
+    if (carried.target.page === page || carried.target === page.target) state.carried.delete(key)
   }
   state.credentialsAttempted.delete(pageCredentialsScope(page))
   state.pages.delete(page.id)
@@ -145,6 +150,7 @@ export const endPage = (state: State, page: PageEntry, reason: L1Target.CloseRea
   state.touchCapture.delete(page.id)
   state.pressedIn.delete(page.id)
   state.pressedOn.delete(page.id)
+  state.pointerOn.delete(page.id)
   state.escapeCanceled.delete(page.id)
   state.drags.delete(page.id)
   state.interceptingDrags.delete(page.id)

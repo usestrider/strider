@@ -6,6 +6,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices"
 import * as NodeSocket from "@effect/platform-node/NodeSocket"
 import { assert, describe, it, layer } from "@effect/vitest"
 import { Deadline } from "@usestrider/browser"
+import * as Clock from "effect/Clock"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
@@ -22,10 +23,12 @@ import * as Schedule from "effect/Schedule"
 import * as Sink from "effect/Sink"
 import * as Socket from "effect/socket/Socket"
 import * as Stream from "effect/Stream"
+import * as TestClock from "effect/testing/TestClock"
 import { readFile } from "node:fs/promises"
 import { inspect } from "node:util"
 import { vi } from "vitest"
 import * as Adapter from "../src/internal/adapter.ts"
+import * as BidiContexts from "../src/internal/bidiAdapter/contexts.ts"
 import * as BoundedAdapter from "../src/internal/boundedAdapter.ts"
 import * as BrowserClock from "../src/internal/browserClock.ts"
 import * as ChromiumLauncher from "../src/internal/chromiumLauncher.ts"
@@ -555,6 +558,116 @@ describe("Chromium launcher", () => {
         assert.include(error.reason.stderrTail, "broken profile")
       }))
 
+    it.effect("hands a nonempty exited process group to the release after five seconds", () =>
+      Effect.gen(function*() {
+        const pid = 9000099
+        let groupAlive = true
+        let released = false
+        const kill = process.kill.bind(process)
+        const spy = vi.spyOn(process, "kill").mockImplementation((target, signal) => {
+          if (target !== -pid) return kill(target, signal)
+          if (groupAlive) return true
+          throw Object.assign(new Error("group gone"), { code: "ESRCH" })
+        })
+        const spawner = ChildProcessSpawner.make(() =>
+          Effect.gen(function*() {
+            yield* Effect.addFinalizer(() =>
+              Effect.sync(() => {
+                released = true
+              })
+            )
+            return ChildProcessSpawner.makeHandle({
+              pid: ChildProcessSpawner.ProcessId(pid),
+              exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+              isRunning: Effect.succeed(false),
+              kill: () => Effect.void,
+              stdin: Sink.drain,
+              stdout: Stream.empty,
+              stderr: Stream.empty,
+              all: Stream.empty,
+              getInputFd: () => Sink.drain,
+              getOutputFd: () => Stream.empty,
+              unref: Effect.succeed(Effect.void)
+            })
+          })
+        )
+        const clock = BrowserClock.fromClock(yield* Clock.Clock)
+        const closing = yield* Launch.spawn("/fake/browser", [], "/fake/profile", {}).pipe(
+          Effect.scoped,
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+          Effect.provideService(BrowserClock.CurrentClock, clock),
+          Effect.forkChild
+        )
+        yield* TestClock.adjust("5 seconds")
+        const releasedAtDeadline = released
+        // Let even a broken, uninterruptible poll finish before asserting, without leaving a hanging fiber.
+        groupAlive = false
+        yield* TestClock.adjust("10 millis")
+        yield* Fiber.join(closing).pipe(Effect.ensuring(Effect.sync(() => spy.mockRestore())))
+        assert.isTrue(releasedAtDeadline, "the five-second timeout did not hand cleanup to the process release")
+      }).pipe(Effect.provide(TestClock.layer())))
+
+    it.effect("does not signal a process group again after observing that it is gone", () =>
+      Effect.gen(function*() {
+        let pid: number | undefined
+        let observedGone = false
+        let signaledAfterGone = false
+        const kill = process.kill.bind(process)
+        const spy = vi.spyOn(process, "kill").mockImplementation((target, signal) => {
+          if (pid === undefined || target !== -pid) return kill(target, signal)
+          if (observedGone && signal !== 0) {
+            // The OS may reuse the group ID once the old group is gone. Record the unsafe signal without
+            // delivering it to another process, and let best-effort cleanup finish.
+            signaledAfterGone = true
+            throw Object.assign(new Error("group gone"), { code: "ESRCH" })
+          }
+          try {
+            return kill(target, signal)
+          } catch (error) {
+            if (signal === 0 && (error as NodeJS.ErrnoException).code === "ESRCH") observedGone = true
+            throw error
+          }
+        })
+        yield* Effect.gen(function*() {
+          const launched = yield* Launch.spawn("/bin/sh", ["-c", "sleep 30 >/dev/null 2>&1 & exit 0"], "/tmp", {})
+          pid = Number(launched.handle.pid)
+          yield* launched.handle.exitCode
+        }).pipe(Effect.scoped, Effect.ensuring(Effect.sync(() => spy.mockRestore())))
+        assert.isTrue(observedGone, "cleanup must observe that the original group has gone")
+        assert.isFalse(signaledAfterGone, "cleanup signaled an ID after observing that its process group was gone")
+      }))
+
+    it.effect("empties an exited browser's process group before the process release runs", () =>
+      Effect.gen(function*() {
+        const real = yield* ChildProcessSpawner.ChildProcessSpawner
+        let leader: number | undefined
+        let leftAtRelease: boolean | undefined
+        // The dependency's release is registered as the handle is made, so a finalizer added just after it runs
+        // just before it.
+        const spawner = ChildProcessSpawner.make((command) =>
+          Effect.tap(real.spawn(command), (handle) => {
+            leader = Number(handle.pid)
+            return Effect.addFinalizer(() =>
+              Effect.sync(() => {
+                try {
+                  process.kill(-leader!, 0)
+                  leftAtRelease = true
+                } catch {
+                  leftAtRelease = false
+                }
+              })
+            )
+          })
+        )
+        yield* Effect.gen(function*() {
+          // The leader exits cleanly and leaves a process in its group, as a browser's zygotes outlive it briefly.
+          const launched = yield* Launch.spawn("/bin/sh", ["-c", "sleep 30 >/dev/null 2>&1 & exit 0"], "/tmp", {})
+          yield* launched.handle.exitCode
+        }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner), Effect.scoped)
+        assert.isFalse(leftAtRelease, "the process group still had a member when the release started")
+        assert.throws(() => process.kill(-leader!, 0))
+      }))
+
     it.effect("reports stderr drained after process exit, including the final unterminated chunk", () =>
       Effect.gen(function*() {
         const exitObserved = yield* Deferred.make<void>()
@@ -851,10 +964,15 @@ describe("Firefox launcher", () => {
             assert.strictEqual(prefs["ui.primaryPointerCapabilities"], 6, profile)
             assert.strictEqual(prefs["ui.allPointerCapabilities"], 6, profile)
             assert.strictEqual(prefs["network.proxy.allow_hijacking_localhost"], true, profile)
+            assert.strictEqual(prefs["dom.testing.testutils.enabled"], true, profile)
           }
           assert.deepStrictEqual(
             FirefoxLauncher.prefsFor({ headless: false }),
-            { ...FirefoxLauncher.profilePrefs.automation, ...FirefoxLauncher.loopbackProxyPrefs }
+            {
+              ...FirefoxLauncher.profilePrefs.automation,
+              ...FirefoxLauncher.loopbackProxyPrefs,
+              ...FirefoxLauncher.testUtilsPrefs
+            }
           )
           const own = FirefoxLauncher.prefsFor({ profilePrefs: { "ui.primaryPointerCapabilities": 2 } })
           assert.strictEqual(own["ui.primaryPointerCapabilities"], 2)
@@ -2172,4 +2290,149 @@ describe("Core dumps", () => {
         })
     )
   })
+})
+
+describe("Launch profile location and environment", () => {
+  layer(NodeServices.layer, { excludeTestServices: true })((it) => {
+    it.effect("fails with InvalidInput before starting, for a relative temporaryDirectory or one beside userDataDir", () =>
+      Effect.gen(function*() {
+        const fs = yield* FileSystem.FileSystem
+        const directory = yield* fs.makeTempDirectoryScoped({ prefix: "strider-test-" })
+        for (
+          const options of [
+            { temporaryDirectory: "profiles" },
+            { temporaryDirectory: directory, userDataDir: `${directory}/kept` }
+          ]
+        ) {
+          // An executable that exists, so the profile is what fails
+          const error = yield* ChromiumLauncher.launch({ executablePath: process.execPath, ...options }).pipe(
+            Effect.flip
+          )
+          assert(error.reason._tag === "InvalidInput")
+          assert.strictEqual(error.reason.input, "temporaryDirectory")
+          assert.deepStrictEqual(error.diagnostics.progress.map((step) => step.step), ["check the profile"])
+        }
+        // Nothing was made in it
+        assert.deepStrictEqual(yield* fs.readDirectory(directory), [])
+      }))
+
+    it.effect("makes the temporary profile in temporaryDirectory, and deletes it as the scope closes", () =>
+      Effect.gen(function*() {
+        const fs = yield* FileSystem.FileSystem
+        const directory = yield* fs.makeTempDirectoryScoped({ prefix: "strider-test-" })
+        const profile = yield* Effect.scoped(Effect.gen(function*() {
+          const profile = yield* Launch.profileDirectory({ temporaryDirectory: directory }, "strider-chromium-")
+          assert.isTrue(profile.startsWith(`${directory}/strider-chromium-`), profile)
+          assert.isTrue(yield* fs.exists(profile))
+          return profile
+        }))
+        assert.isFalse(yield* fs.exists(profile))
+        // A userDataDir is the caller's, and used as it is
+        assert.strictEqual(yield* Launch.profileDirectory({ userDataDir: "/kept" }, "strider-chromium-"), "/kept")
+      }))
+
+    const printEnvironment = ["-e", "process.stderr.write(`env ${JSON.stringify(process.env)}\\n`)"]
+
+    /** The environment a process started through `spawn` sees: Node's, or what runs `Node` after `prefix`. */
+    const environmentOf = Effect.fnUntraced(function*(
+      options: Parameters<typeof Launch.spawn>[3],
+      prefix: ReadonlyArray<string> = []
+    ) {
+      const [executable, ...args] = [...prefix, process.execPath, ...printEnvironment]
+      const launched = yield* Launch.spawn(executable!, args, "/tmp", options)
+      const line = yield* launched.stderrLine(/^env (.*)$/)
+      return JSON.parse(Option.getOrThrow(line)[1]!) as Record<string, string>
+    })
+
+    it.effect.skipIf(process.platform === "win32")(
+      "passes an empty environment as it is with core dumps, and with what /bin/sh sets for itself without",
+      () =>
+        Effect.gen(function*() {
+          assert.deepStrictEqual(yield* environmentOf({ environment: {}, coreDumps: true }), {})
+          // What this host's /bin/sh sets for itself, given nothing, before it execs a program
+          const shell = yield* environmentOf({ environment: {}, coreDumps: true }, [
+            "/bin/sh",
+            "-c",
+            "exec \"$@\"",
+            "sh"
+          ])
+          assert.deepStrictEqual(yield* environmentOf({ environment: {}, coreDumps: false }), shell)
+          // None of it is the launching process's: a variable the shell doesn't set never arrives
+          const replaced = yield* environmentOf({ environment: { TZ: "Asia/Tokyo" }, coreDumps: false })
+          assert.deepStrictEqual(replaced, { ...shell, TZ: "Asia/Tokyo" })
+        })
+    )
+
+    it.effect("starts the process with the environment given in place of its own, under what the launch sets", () =>
+      Effect.gen(function*() {
+        const replaced = yield* environmentOf({
+          environment: { TZ: "Asia/Tokyo", LEFT_OUT: undefined },
+          env: { WEBKIT_INSPECTOR_SERVER: "127.0.0.1:1" }
+        })
+        // Nothing of the launching process's environment
+        assert.strictEqual(replaced["TZ"], "Asia/Tokyo")
+        assert.strictEqual(replaced["WEBKIT_INSPECTOR_SERVER"], "127.0.0.1:1")
+        assert.notProperty(replaced, "LEFT_OUT")
+        assert.notProperty(replaced, "PATH")
+        // Without one, it inherits the launching process's
+        const inherited = yield* environmentOf({})
+        assert.strictEqual(inherited["PATH"], process.env["PATH"])
+      }))
+  })
+})
+
+describe("Launch proxies", () => {
+  const http: Adapter.ProxyOptions = { scheme: "http", server: "proxy.test:8080", bypass: ["skip.test", ".internal"] }
+
+  it.effect("gives Chromium the proxy and its bypass list before the caller's arguments, and nothing without one", () =>
+    Effect.sync(() => {
+      assert.deepStrictEqual(ChromiumLauncher.proxyArgs(http), [
+        "--proxy-server=http://proxy.test:8080",
+        "--proxy-bypass-list=skip.test;.internal"
+      ])
+      assert.deepStrictEqual(ChromiumLauncher.proxyArgs({ ...http, bypass: [] }), [
+        "--proxy-server=http://proxy.test:8080"
+      ])
+      const args = ChromiumLauncher.argsFor({ proxy: http, args: ["--proxy-server=direct://"] }, "/p", "pipe")
+      // The caller's own switch comes later, so it wins
+      assert.isBelow(args.indexOf("--proxy-server=http://proxy.test:8080"), args.indexOf("--proxy-server=direct://"))
+      assert.isFalse(ChromiumLauncher.argsFor({}, "/p", "pipe").some((arg) => arg.startsWith("--proxy-")))
+    }))
+
+  it.effect("gives Firefox's session the proxy with loopback and the bypass list left direct", () =>
+    Effect.sync(() => {
+      assert.deepStrictEqual(BidiContexts.bidiProxy(http), {
+        proxyType: "manual",
+        httpProxy: "proxy.test:8080",
+        sslProxy: "proxy.test:8080",
+        noProxy: ["localhost", "127.0.0.1", "::1", "skip.test", ".internal"]
+      })
+      assert.deepInclude(BidiContexts.bidiProxy({ ...http, scheme: "socks4", bypass: [] }), {
+        socksProxy: "proxy.test:8080",
+        socksVersion: 4
+      })
+    }))
+
+  it.effect("refuses at launch the proxies each backend's contexts refuse", () =>
+    Effect.sync(() => {
+      const credentials = { username: "u", password: Redacted.make("p") }
+      assert.isUndefined(ChromiumLauncher.refuseProxy({ ...http, scheme: "https", credentials }))
+      assert.strictEqual(
+        ChromiumLauncher.refuseProxy({ ...http, scheme: "socks4" })?.capability,
+        "userContexts.proxy.socks4"
+      )
+      assert.isUndefined(BidiContexts.refuseProxy({ ...http, credentials }))
+      assert.strictEqual(BidiContexts.refuseProxy({ ...http, scheme: "https" })?.capability, "userContexts.proxy.https")
+      const plain = { ...http, bypass: ["skip.test"] }
+      assert.isUndefined(WebKitAutomation.refuseProxy(plain))
+      assert.strictEqual(
+        WebKitAutomation.refuseProxy({ ...plain, credentials })?.capability,
+        "userContexts.proxy.credentials"
+      )
+      assert.strictEqual(
+        WebKitAutomation.refuseProxy({ ...plain, scheme: "https" })?.capability,
+        "userContexts.proxy.https"
+      )
+      assert.strictEqual(WebKitAutomation.refuseProxy(http)?.capability, "userContexts.proxy.bypassSuffix")
+    }))
 })

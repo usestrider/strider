@@ -20,6 +20,7 @@
  */
 import type * as Duration from "effect/Duration"
 import * as Schema from "effect/Schema"
+import * as TimeZone from "./internal/timeZone.ts"
 
 /**
  * Schema for a BCP 47 locale, such as `de-DE`.
@@ -70,12 +71,21 @@ export const Locale = Schema.String.pipe(
 export type Locale = typeof Locale.Type
 
 /**
- * Schema for an IANA time zone, such as `Europe/Berlin`.
+ * Schema for a time zone: an IANA name, such as `Europe/Berlin`, or a UTC offset, such as `+10:00`.
  *
  * **Details**
  *
- * It decodes a name that `Intl.DateTimeFormat` accepts as a `timeZone`, and keeps it as written. `"Asia/Tokyo"` and
- * `"UTC"` pass; `"Mars/Olympus"` fails.
+ * It decodes a name from the IANA time zone database, release 2026c, matched without regard to ASCII case, links such
+ * as `Asia/Calcutta` and `US/Pacific` included; or a UTC offset, written `+HH:MM`, `+HHMM`, `+HH`, or
+ * `GMT+HH:MM`, or with a minus sign, up to 23:59 either way. It keeps the zone as written, and every runtime
+ * accepts the same zones. `"Asia/Tokyo"`, `"UTC"`, `"-05:30"`, and `"GMT+10:00"` pass; `"Mars/Olympus"` and
+ * `"+24:00"` fail.
+ *
+ * **Gotchas**
+ *
+ * - A browser is sent the zone in the form it takes: Chromium an offset as `GMT+10:00`, and Firefox an offset
+ *   as `+10:00` and a link as the name it resolves to, such as `Asia/Kolkata` for `Asia/Calcutta`.
+ * - A browser whose own time zone data lacks a newer name refuses it, as invalid input.
  *
  * **Example** (Checking a string)
  *
@@ -84,8 +94,9 @@ export type Locale = typeof Locale.Type
  * import { Result, Schema } from "effect"
  *
  * const ok = Emulation.TimeZoneId.make("Europe/Berlin") // an Emulation.TimeZoneId
+ * const offset = Emulation.TimeZoneId.make("GMT+10:00") // an Emulation.TimeZoneId
  * const bad = Schema.decodeUnknownResult(Emulation.TimeZoneId)("Mars/Olympus") // a failed Result
- * console.log(ok, Result.isFailure(bad))
+ * console.log(ok, offset, Result.isFailure(bad))
  * ```
  *
  * @stability unstable
@@ -95,22 +106,15 @@ export type Locale = typeof Locale.Type
 export const TimeZoneId = Schema.String.pipe(
   Schema.check(
     Schema.makeFilter(
-      (input: string) => {
-        try {
-          new Intl.DateTimeFormat(undefined, { timeZone: input })
-          return true
-        } catch {
-          return false
-        }
-      },
-      { expected: "an IANA time zone, such as Europe/Berlin" }
+      (input: string) => TimeZone.parse(input) !== undefined,
+      { expected: "an IANA time zone, such as Europe/Berlin, or a UTC offset, such as +10:00" }
     )
   ),
   Schema.brand("~@usestrider/browser/Emulation/TimeZoneId")
 )
 
 /**
- * An IANA time zone, such as `Europe/Berlin`.
+ * A time zone: an IANA name, such as `Europe/Berlin`, or a UTC offset, such as `+10:00`.
  *
  * @stability unstable
  * @category models
@@ -257,6 +261,7 @@ export interface Geolocation {
  *   window, at a device scale of 1 and not mobile. It refuses `javaScript: "disabled"`
  *   (`emulation.javaScript.disabled`): with scripts off, it gives the page no script context, so nothing can read or
  *   act on it. Attached, it can emulate nothing.
+ * - Firefox blocks service workers only in a new context's options; WebKit can't block them.
  * - Chromium can emulate every field.
  *
  * **Example** (Sending headers for a context's life)
@@ -291,7 +296,8 @@ export interface Emulation {
    * Names are case-insensitive; values must be HTTP field values. Each registration replaces the
    * map within its scope: page headers merge over context headers, with page values winning.
    * An empty page map retains context headers. Removing a registration restores the previous map. Route request overrides take precedence.
-   * Header order is not guaranteed. Unset, no extra headers are configured.
+   * Header order is not guaranteed. Unset, no extra headers are configured. A context's headers reach its
+   * service and shared workers' requests on Chromium only (`network.serviceWorkers`).
    */
   readonly extraHTTPHeaders?: Readonly<Record<string, string>> | undefined
   readonly viewport?: Viewport | undefined
@@ -304,6 +310,13 @@ export interface Emulation {
    */
   readonly geolocation?: Geolocation | "unavailable" | undefined
   readonly media?: Media | undefined
+  /**
+   * Network conditions, or `"offline"` to fail every request. A context's conditions, like its `userAgent` and
+   * `locale`, reach its service and shared workers' requests on Chromium only (`network.serviceWorkers`). Unset,
+   * requests use the browser's own network, online and unthrottled.
+   *
+   * @default undefined
+   */
   readonly network?: NetworkConditions | "offline" | undefined
   /**
    * A CPU slowdown factor, 1 or more; CDP only.
@@ -314,6 +327,36 @@ export interface Emulation {
    * `emulation.javaScript.disabled`, which Chromium alone supports.
    */
   readonly javaScript?: "enabled" | "disabled" | undefined
+  /**
+   * Whether service workers serve the scope's pages. Under `"block"`, a document loaded in scope can't register
+   * one: `navigator.serviceWorker.register` rejects with a `SecurityError`, in its frames of other origins too, and
+   * its requests and navigations go to the network. A document already loaded when it's declared keeps registering
+   * until it navigates, and one loaded while it was in force keeps the refusal after its scope closes, until it
+   * navigates. `"allow"` declares nothing, so it doesn't lift a block a wider scope holds.
+   *
+   * **Gotchas**
+   *
+   * Chromium also sends the scope's requests past a worker already registered, so it can be declared at any time
+   * (`emulation.serviceWorkers.existing`). Firefox can't: it accepts the block only in the options of a new
+   * context, where no worker can exist yet, and refuses it anywhere else with `Unsupported`. WebKit refuses it
+   * everywhere (`emulation.serviceWorkers`), since a popup there doesn't get the context's settings and could register.
+   *
+   * **Example** (Keeping a context's pages off service workers)
+   *
+   * ```ts import.meta.vitest
+   * import { Browser } from "@usestrider/browser"
+   * import { Effect } from "effect"
+   *
+   * const networkOnly = Effect.fn("networkOnly")(function*() {
+   *   const page = yield* Browser.newPage({ emulation: { serviceWorkers: "block" } })
+   *   yield* page.goto("https://example.com")
+   *   return page
+   * })
+   * ```
+   *
+   * @default "allow"
+   */
+  readonly serviceWorkers?: "allow" | "block" | undefined
   /**
    * Whether the page is told it has a touch screen (five touch points); CDP only.
    */

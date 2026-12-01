@@ -9,7 +9,7 @@ import * as EventModule from "./eventModule.ts"
 import * as Filters from "./filters.ts"
 import * as Handles from "./handles.ts"
 
-export const { history, next, stream } = EventModule.make<
+export const { clearHistory, history, next, stream } = EventModule.make<
   Page.ObservedPage | UserContext.ObservedUserContext,
   UncaughtException.Filter,
   UncaughtException.UncaughtException,

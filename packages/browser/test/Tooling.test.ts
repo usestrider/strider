@@ -258,6 +258,19 @@ describe("Browser.layerTest", () => {
       assert.deepStrictEqual(yield* page.closed, new Target.PageCrashed({}))
     })).pipe(Effect.provide(Browser.layerTest("-dialog(confirm)-popup-crash"))))
 
+  it.effect("reports a beforeunload dialog with its message", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      const handler = yield* Dialog.handle(page, Dialog.acceptAll)
+      yield* TestClock.adjust("10 millis")
+      assert.strictEqual(yield* handler.handled, 1)
+      const [dialog] = (yield* Dialog.history(page)).entries
+      assert.deepStrictEqual(dialog && { _tag: dialog._tag, message: dialog.message }, {
+        _tag: "BeforeUnload",
+        message: ""
+      })
+    })).pipe(Effect.provide(Browser.layerTest("-dialog(beforeunload)"))))
+
   it.effect("has no DOM: the engine is unsupported", () =>
     Effect.scoped(Effect.gen(function*() {
       const page = yield* Browser.newPage()
@@ -306,6 +319,79 @@ describe("Recordings", () => {
       assert.strictEqual(entry.response.content.text, "")
       assert.isUndefined(entry._incomplete)
       assert.strictEqual(entry._resourceType, "fetch")
+    }).pipe(Effect.provide(NodeServices.layer)))
+
+  it.effect("writes an attached HAR's bodies into resourcesDir, named relative to the HAR", () =>
+    Effect.gen(function*() {
+      const root = directory()
+      const out = path.join(root, "cart.har")
+      const resources = path.join(root, "bodies", "cart")
+      yield* Effect.scoped(Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        const har = yield* Har.record(page, { content: "attach", resourcesDir: resources })
+        yield* TestClock.adjust("20 millis")
+        yield* har.entries.waitFor((count) => count === 1)
+        yield* har.exportHar(out)
+        // A resourcesDir outside the HAR's directory couldn't be replayed, so it is refused
+        const outside = yield* Effect.flip(har.exportHar(path.join(root, "nested", "cart.har")))
+        assert.strictEqual(outside.reason._tag, "WriteFailed")
+        assert.include(outside.message, resources)
+      })).pipe(Effect.provide(Browser.layerTest("--resp(cart)--")))
+      // The HAR is plain JSON, not a zip
+      const { log } = JSON.parse(fs.readFileSync(out, "utf8"))
+      const file: string = log.entries[0].response.content._file
+      assert.match(file, /^bodies\/cart\/[^/]+$/)
+      assert.isTrue(fs.existsSync(path.join(root, file)))
+    }).pipe(Effect.provide(NodeServices.layer)))
+
+  it.effect("refuses resourcesDir that is a symlink outside the HAR directory", () =>
+    Effect.gen(function*() {
+      const root = directory()
+      const outside = directory()
+      const resources = path.join(root, "bodies")
+      fs.symlinkSync(outside, resources, "dir")
+      yield* Effect.scoped(Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        const har = yield* Har.record(page, { content: "attach", resourcesDir: resources })
+        yield* TestClock.adjust("20 millis")
+        yield* har.entries.waitFor((count) => count === 1)
+        const error = yield* Effect.flip(har.exportHar(path.join(root, "cart.har")))
+        assert.strictEqual(error.reason._tag, "WriteFailed")
+        assert.deepStrictEqual(fs.readdirSync(outside), [])
+      })).pipe(Effect.provide(Browser.layerTest("--resp(cart)--")))
+    }).pipe(Effect.provide(NodeServices.layer)))
+
+  it.effect("refuses an attached body symlink whose outside target does not exist yet", () =>
+    Effect.gen(function*() {
+      const root = directory()
+      const out = path.join(root, "cart.har")
+      const outside = path.join(directory(), "new-body.txt")
+      yield* Effect.scoped(Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        const har = yield* Har.record(page, { content: "attach", resourcesDir: path.join(root, "bodies") })
+        yield* TestClock.adjust("20 millis")
+        yield* har.entries.waitFor((count) => count === 1)
+        yield* har.exportHar(out)
+        const { log } = JSON.parse(fs.readFileSync(out, "utf8"))
+        const body = path.join(root, log.entries[0].response.content._file)
+        fs.unlinkSync(body)
+        fs.symlinkSync(outside, body)
+        const result = yield* har.exportHar(out).pipe(Effect.exit)
+        assert.isFalse(fs.existsSync(outside), "export must not create the dangling link's outside target")
+        assert.strictEqual(result._tag, "Failure")
+      })).pipe(Effect.provide(Browser.layerTest("--resp(cart)--")))
+    }).pipe(Effect.provide(NodeServices.layer)))
+
+  it.effect("refuses resourcesDir unless bodies are attached", () =>
+    Effect.gen(function*() {
+      for (const content of ["embed", "omit"] as const) {
+        const error = yield* Effect.scoped(Effect.gen(function*() {
+          const page = yield* Browser.newPage()
+          return yield* Effect.flip(Har.record(page, { content, resourcesDir: directory() }))
+        })).pipe(Effect.provide(Browser.layerTest("")))
+        assert.strictEqual(error._tag, "HarError")
+        assert.strictEqual(error._tag === "HarError" ? error.reason._tag : "", "InvalidInput")
+      }
     }).pipe(Effect.provide(NodeServices.layer)))
 
   it.effect("exports expectation evidence in the viewer's error message", () =>
@@ -682,71 +768,81 @@ describe("Recordings", () => {
       assert.isDefined(failure, JSON.stringify(failures))
     }).pipe(Effect.provide(NodeServices.layer)))
 
-  it.effect("redacts observed URLs in an exported expectation message under the strict preset", () =>
-    Effect.gen(function*() {
-      const folder = directory()
-      const actual =
-        "https://observed-user:observed-password@shop.example.com/account?token=secret-token#observed-fragment"
-      const expected =
-        "https://expected-user:expected-password@shop.example.com/done?token=expected-token#expected-fragment"
-      const earlier = Operation.observed("https://shop.example.com/start?token=earlier-token#earlier-fragment")
-      const url = Operation.observed(actual)
-      const error = new Expect.ExpectationFailed({
-        subject: "page N1",
-        condition: `to have the URL ${JSON.stringify(expected)}`,
-        last: Option.some(url),
-        history: [earlier, url],
-        elapsed: Duration.millis(100),
-        checks: { count: 2, triggeredBy: ["initial", "change"] },
-        nearest: Option.none(),
-        suggestions: [],
-        diagnostics: Operation.diagnostics("OP-test" as Diagnostics.OperationId)
-      })
-      yield* Effect.scoped(Effect.gen(function*() {
-        const page = yield* Browser.newPage()
-        const trace = yield* Trace.record(page)
-        const original = yield* Recorders.observe(
-          "Expect.toHaveURL",
-          { "browser.page.id": page.id },
-          false,
-          Effect.fail(error)
-        ).pipe(Effect.flip)
-        assert.strictEqual(original, error)
-        for (const [index, preset] of (["strict", "local", "strict"] as const).entries()) {
-          const out = path.join(folder, `${index}.zip`)
-          yield* trace.exportTrace(out).pipe(Diagnostics.withPreset(preset))
-          const files = yield* unzip(out)
-          const content = files.get("trace.trace")!
-          const failure = content.trim().split("\n").map((line) => JSON.parse(line))
-            .find((event) => event.type === "after" && event.error)?.error
-          if (preset === "local") {
-            assert.include(failure.message, actual)
-            assert.include(failure.message, expected)
-            assert.include(failure.message, "earlier-token#earlier-fragment")
-          } else {
-            assert.include(failure.message, "https://shop.example.com/account?token=REDACTED")
-            assert.include(failure.message, "https://shop.example.com/done?token=REDACTED")
-            assert.include(failure.message, "https://shop.example.com/start?token=REDACTED")
-            for (
-              const secret of [
-                "secret-token",
-                "expected-token",
-                "earlier-token",
-                "observed-user",
-                "observed-password",
-                "expected-user",
-                "expected-password",
-                "observed-fragment",
-                "expected-fragment",
-                "earlier-fragment"
-              ]
-            ) assert.notInclude(content, secret)
+  for (const loadState of [false, true]) {
+    it.effect(`redacts observed URLs in an exported expectation message under the strict preset (load state: ${loadState})`, () =>
+      Effect.gen(function*() {
+        const folder = directory()
+        const actual =
+          "https://observed-user:observed-password@shop.example.com/account?token=secret-token#observed-fragment"
+        const expected =
+          "https://expected-user:expected-password@shop.example.com/done?token=expected-token#expected-fragment"
+        const observedURL = (url: string) => loadState ? { url, readiness: "loading" } : url
+        const suffix = loadState ? " once its document is loaded" : ""
+        const earlier = Operation.observed(
+          observedURL("https://shop.example.com/start?token=earlier-token#earlier-fragment")
+        )
+        const url = Operation.observed(observedURL(actual))
+        const error = new Expect.ExpectationFailed({
+          subject: "page N1",
+          condition: `to have the URL ${JSON.stringify(expected)}${suffix}`,
+          last: Option.some(url),
+          history: [earlier, url],
+          elapsed: Duration.millis(100),
+          checks: { count: 2, triggeredBy: ["initial", "change"] },
+          nearest: Option.none(),
+          suggestions: [],
+          diagnostics: Operation.diagnostics("OP-test" as Diagnostics.OperationId)
+        })
+        yield* Effect.scoped(Effect.gen(function*() {
+          const page = yield* Browser.newPage()
+          const trace = yield* Trace.record(page)
+          const original = yield* Recorders.observe(
+            "Expect.toHaveURL",
+            { "browser.page.id": page.id },
+            false,
+            Effect.fail(error)
+          ).pipe(Effect.flip)
+          assert.strictEqual(original, error)
+          for (const [index, preset] of (["strict", "local", "strict"] as const).entries()) {
+            const out = path.join(folder, `${index}.zip`)
+            yield* trace.exportTrace(out).pipe(Diagnostics.withPreset(preset))
+            const files = yield* unzip(out)
+            const content = files.get("trace.trace")!
+            const failure = content.trim().split("\n").map((line) => JSON.parse(line))
+              .find((event) => event.type === "after" && event.error)?.error
+            if (loadState) {
+              assert.include(failure.message, "once its document is loaded")
+              assert.include(failure.message, "loading")
+            }
+            if (preset === "local") {
+              assert.include(failure.message, actual)
+              assert.include(failure.message, expected)
+              assert.include(failure.message, "earlier-token#earlier-fragment")
+            } else {
+              assert.include(failure.message, "https://shop.example.com/account?token=REDACTED")
+              assert.include(failure.message, "https://shop.example.com/done?token=REDACTED")
+              assert.include(failure.message, "https://shop.example.com/start?token=REDACTED")
+              for (
+                const secret of [
+                  "secret-token",
+                  "expected-token",
+                  "earlier-token",
+                  "observed-user",
+                  "observed-password",
+                  "expected-user",
+                  "expected-password",
+                  "observed-fragment",
+                  "expected-fragment",
+                  "earlier-fragment"
+                ]
+              ) assert.notInclude(content, secret)
+            }
           }
-        }
-        assert.deepStrictEqual(error.last, Option.some(url))
-        assert.strictEqual(error.condition, `to have the URL ${JSON.stringify(expected)}`)
-      })).pipe(Effect.provide(Browser.layerTest("")))
-    }).pipe(Effect.provide(NodeServices.layer)))
+          assert.deepStrictEqual(error.last, Option.some(url))
+          assert.strictEqual(error.condition, `to have the URL ${JSON.stringify(expected)}${suffix}`)
+        })).pipe(Effect.provide(Browser.layerTest("")))
+      }).pipe(Effect.provide(NodeServices.layer)))
+  }
 
   it.effect("records a trace whose steps nest in the caller's spans", () =>
     Effect.gen(function*() {
@@ -775,6 +871,38 @@ describe("Recordings", () => {
       assert.strictEqual(failed.error.name, "PageError")
       const groupEnd = events.find((event) => event.type === "after" && event.callId === group.callId)
       assert.isAtLeast(groupEnd.endTime, group.startTime)
+    }).pipe(Effect.provide(NodeServices.layer)))
+
+  it.effect("records the emulation a context was created with in the trace's header, without its headers", () =>
+    Effect.gen(function*() {
+      const emulated = path.join(directory(), "test-results", "emulated.zip")
+      const plain = path.join(directory(), "test-results", "plain.zip")
+      yield* Effect.scoped(Effect.gen(function*() {
+        const context = yield* Browser.newContext({
+          emulation: {
+            viewport: { width: 500, height: 600, deviceScaleFactor: 2, mobile: false },
+            userAgent: "custom-ua",
+            extraHTTPHeaders: { "x-secret": "secret-header" }
+          }
+        })
+        const page = yield* context.newPage
+        const trace = yield* Trace.record(page)
+        yield* trace.exportTrace(emulated)
+        const other = yield* Browser.newContext()
+        const recorded = yield* Trace.record(other)
+        yield* recorded.exportTrace(plain)
+      })).pipe(Effect.provide(Browser.layerTest("")))
+      const files = yield* unzip(emulated)
+      const header = JSON.parse(files.get("trace.trace")!.split("\n")[0]!)
+      assert.deepStrictEqual(header.options, {
+        viewport: { width: 500, height: 600 },
+        deviceScaleFactor: 2,
+        isMobile: false,
+        userAgent: "custom-ua"
+      })
+      for (const [name, content] of files) assert.notInclude(content, "secret-header", name)
+      const other = JSON.parse((yield* unzip(plain)).get("trace.trace")!.split("\n")[0]!)
+      assert.deepStrictEqual(other.options, {})
     }).pipe(Effect.provide(NodeServices.layer)))
 })
 

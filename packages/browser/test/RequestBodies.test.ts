@@ -23,6 +23,7 @@ const sent = (headers: Record<string, string> = {}) =>
     url: "https://example.test/send" as Url.Url,
     headers: Headers.fromInput(headers),
     resourceType: "fetch",
+    cause: Option.none(),
     initiator: { _tag: "Unattributed" },
     at: 0 as NetworkRequest.NetworkRequest["at"]
   })
@@ -51,7 +52,11 @@ const setup = (body: unknown, grant: Option.Option<Access.Grant> = Option.none()
   }
   Handles.registerPage(page, {
     grant,
-    entry: { id: "page" as Target.NavigableId, events: { request: channel } } as Model.PageEntry,
+    entry: {
+      id: "page" as Target.NavigableId,
+      events: { request: channel },
+      contextEntry: { state: { getUnsafe: () => ({ settings: { baseURL: undefined } }) } }
+    } as unknown as Model.PageEntry,
     runtime: { backend: "test", model: { adapter } } as unknown as Runtime.Runtime
   })
   return { page, channel, declarations, reads: () => reads, released: () => released }

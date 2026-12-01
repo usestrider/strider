@@ -46,7 +46,10 @@ export type Obligation =
     readonly obligation: Adapter.ObligationId
     readonly paused: Model.PausedRequestEvent
     readonly owner: Model.Owner
-    /** The routes that match it, in the order they are asked: the page's, then the context's, the most recent first. */
+    /**
+     * The routes of its phase, in the order they are asked: the page's, then the context's, the most recent first.
+     * Each is matched as it is reached, against the URL the routes before it left.
+     */
     readonly routes: ReadonlyArray<Model.RouteEntry>
   }
 
@@ -105,6 +108,7 @@ const logUnhandled = (message: string) =>
 /**
  * A dialog: the handler the fold chose, its applied decision published on the page's `handledDialog`; else, or if
  * it doesn't decide, the context's policy, reported as an `AutoResolution`; else nothing, and operations on the page fail with `PromptBlocking`.
+ * Who decides is recorded before the decision is sent, so the dialog's close (`DialogClose`) names them.
  */
 const decidePrompt = Effect.fnUntraced(function*(
   fold: Fold.Fold,
@@ -114,6 +118,7 @@ const decidePrompt = Effect.fnUntraced(function*(
   if (Option.isSome(handler)) {
     const decision = yield* handler.value.decide(prompt)
     if (Option.isSome(decision)) {
+      yield* fold.deciding(prompt.prompt, { _tag: "Handler" })
       const sent = yield* Effect.exit(adapter.resolve(obligation, decision.value))
       if (Exit.isSuccess(sent)) {
         if (Option.isSome(page)) {
@@ -128,6 +133,8 @@ const decidePrompt = Effect.fnUntraced(function*(
         }
         return
       }
+      // Not applied, so not its decision, however it failed: what decides next records itself
+      yield* fold.deciding(prompt.prompt, undefined)
       const why = refused(sent)
       if (Option.isNone(why)) return
       yield* logUnhandled(
@@ -140,10 +147,13 @@ const decidePrompt = Effect.fnUntraced(function*(
     Option.isNone(context) || Option.isNone(policy) || policy.value === "leaveOpen" ||
     Option.exists((yield* page.value.state.get).owner, Handoff.leavesOpen)
   ) {
+    // Whatever closes it now is outside Strider
+    yield* fold.deciding(prompt.prompt, undefined)
     return yield* fold.undecided(page.value, prompt)
   }
   // `beforeunload` is accepted under "dismiss", so closing never hangs (CONCEPTS.md §5)
   const accept = policy.value === "accept" || prompt.kind === "beforeunload"
+  yield* fold.deciding(prompt.prompt, { _tag: "Policy", policy: policy.value })
   yield* fold.autoResolved({ page, context }, {
     _tag: "Dialog",
     prompt,
@@ -151,7 +161,11 @@ const decidePrompt = Effect.fnUntraced(function*(
     policy: policy.value,
     at: Adapter.now()
   })
-  yield* resolve(adapter, obligation, accept ? { _tag: "Accept", promptText: Option.none() } : { _tag: "Dismiss" })
+  const sent = yield* Effect.exit(
+    adapter.resolve(obligation, accept ? { _tag: "Accept", promptText: Option.none() } : { _tag: "Dismiss" })
+  )
+  // A decision that wasn't applied, however it failed, didn't close the dialog: whatever closes it is outside Strider
+  if (Exit.isFailure(sent)) yield* fold.deciding(prompt.prompt, undefined)
 })
 
 /**
@@ -173,23 +187,46 @@ const decideChooser = Effect.fnUntraced(function*(
 })
 
 /**
- * A paused request: the routes the fold chose, in order, until one decides. The default, continue, applies when
- * none matches; when every one that matched fell through or failed, or the backend refused a decision, it is also
- * published as an `AutoResolution`.
+ * A paused request: the routes the fold chose that match it, in order, until one decides. A route that falls
+ * through with changes passes them to the ones below, which match its new URL, and to the default. The default,
+ * continue, applies when none matches; when every one that matched fell through or failed, or the backend refused
+ * a decision, it is also published as an `AutoResolution`.
  */
-const decideRequest = Effect.fnUntraced(function*(
+const decideRequest = (
   fold: Fold.Fold,
   adapter: Adapter.AdapterConnection,
-  { obligation, owner, paused, routes }: Extract<Obligation, { readonly _tag: "PausedRequest" }>
+  request: Extract<Obligation, { readonly _tag: "PausedRequest" }>
+): Effect.Effect<void> => {
+  // What the routes asked do once the request is decided, such as removing one that has run out of uses
+  const settled: Array<Effect.Effect<void>> = []
+  return decideByRoutes(fold, adapter, request, settled).pipe(
+    Effect.ensuring(Effect.suspend(() => Effect.all(settled, { discard: true })))
+  )
+}
+
+const decideByRoutes = Effect.fnUntraced(function*(
+  fold: Fold.Fold,
+  adapter: Adapter.AdapterConnection,
+  { obligation, owner, paused, routes }: Extract<Obligation, { readonly _tag: "PausedRequest" }>,
+  settled: Array<Effect.Effect<void>>
 ) {
   // Never the browser's own prompt at a challenge: headless, it waits forever
   const fallback: Adapter.Decision = paused.phase === "auth"
     ? { _tag: "CancelAuth" }
     : { _tag: "Continue", overrides: Option.none() }
-  if (routes.length === 0) return yield* resolve(adapter, obligation, fallback)
+  // The URL as the diagnostics preset shows it
+  const shown = Spans.redactUrl(paused.request.url, yield* Diagnostics.CurrentPreset)
+  let changed: Model.ChangedRequest | undefined
+  let matched = false
   for (const route of routes) {
-    const answer = yield* route.ask(obligation, paused)
-    if (answer._tag === "Fallthrough") continue
+    if (!route.matches(changed?.seen.url ?? paused.request.url)) continue
+    matched = true
+    const answer = yield* route.ask(obligation, paused, changed)
+    if (answer.settled !== undefined) settled.push(answer.settled)
+    if (answer._tag === "Fallthrough") {
+      if (answer.changed !== undefined) changed = answer.changed
+      continue
+    }
     if (answer._tag === "Decided") {
       const sent = yield* Effect.exit(adapter.resolve(obligation, answer.decision))
       if (Exit.isSuccess(sent)) return
@@ -197,17 +234,24 @@ const decideRequest = Effect.fnUntraced(function*(
       // one, so it gets the default
       const why = refused(sent)
       if (Option.isNone(why)) return
-      // The URL as the diagnostics preset shows it
-      const shown = Spans.redactUrl(paused.request.url, yield* Diagnostics.CurrentPreset)
       yield* logUnhandled(`A route's decision for ${shown} couldn't be applied, so it continues: ${why.value}`)
     }
     break
   }
+  if (!matched) return yield* resolve(adapter, obligation, fallback)
   yield* fold.autoResolved(owner, {
     _tag: "PausedRequest",
     request: paused.request,
     decision: "continue",
     at: Adapter.now()
   })
+  if (changed !== undefined) {
+    const sent = yield* Effect.exit(adapter.resolve(obligation, changed.decision))
+    const why = refused(sent)
+    if (Option.isNone(why)) return
+    yield* logUnhandled(
+      `The changes routes made to ${shown} couldn't be applied, so it continues unchanged: ${why.value}`
+    )
+  }
   yield* resolve(adapter, obligation, fallback)
 })

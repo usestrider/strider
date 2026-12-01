@@ -80,6 +80,10 @@ export const unsupported = (capability: string, hint: string): Adapter.AdapterEr
 /** What a connection's state knows of its browser's end: the reason, once the browser is closing. */
 export interface Ending {
   browserEnd?: Target.CloseReason | undefined
+  /** Whether `closing` has marked it: the browser's layer is closing it, which nothing takes back. */
+  released?: boolean | undefined
+  /** The explicit closes sent and not refused. */
+  closes?: number | undefined
 }
 
 /** Why targets end when the connection does: the browser's reason once it is closing, else `ConnectionLost`. */
@@ -88,7 +92,54 @@ export const closed = (ending: Ending): Target.CloseReason => ending.browserEnd 
 /** Marks the browser closing, for `reason`: what ends from then on, as it shuts down, ends with it. */
 export const closing = (ending: Ending) => (reason: Target.CloseReason): Effect.Effect<void> =>
   Effect.sync(() => {
+    ending.released = true
     ending.browserEnd ??= reason
+  })
+
+/** Records an explicit close on its way: what ends from then on ends with `BrowserClosed`. */
+export const requestClose = (ending: Ending): void => {
+  ending.closes = (ending.closes ?? 0) + 1
+  ending.browserEnd ??= new Target.BrowserClosed({})
+}
+
+/**
+ * Records that the browser refused an explicit close, so it keeps running: once no other close is on its way and the
+ * layer isn't closing it, a later end of the connection is a loss again. A close the caller stopped waiting for, by
+ * its deadline or interruption, isn't a refusal: the browser may have accepted it.
+ */
+export const refuseClose = (ending: Ending): void => {
+  ending.closes = Math.max(0, (ending.closes ?? 0) - 1)
+  if (ending.closes === 0 && ending.released !== true) ending.browserEnd = undefined
+}
+
+/**
+ * Ends the browser for every client: marks it closing, for `BrowserClosed`, until the browser refuses, sends
+ * `close`, and waits for `ended`,
+ * a launched browser's exit or else the connection's end. A reply the connection's end cuts off is the close
+ * taking effect, not a failure; any other failure of `close` fails. A `close` sent with no reply in time
+ * (`NoReply`) may still take effect, so it keeps the browser marked closing; any other failure is a refusal. On a
+ * connection already ended, it has nothing left to do.
+ */
+export const closeBrowser = (
+  ending: Ending,
+  close: Effect.Effect<unknown, Protocol.ProtocolError>,
+  ended: Effect.Effect<unknown, unknown>
+): Effect.Effect<void, Adapter.AdapterError> =>
+  Effect.suspend(() => {
+    requestClose(ending)
+    return Effect.all([
+      close.pipe(
+        Effect.catchIf(
+          (error) => error.reason._tag === "SessionEnded" && error.reason.why === "connectionLost",
+          () => Effect.void
+        ),
+        Effect.tapError((error) =>
+          error.reason._tag === "NoReply" ? Effect.void : Effect.sync(() => refuseClose(ending))
+        ),
+        Effect.mapError(protocolError)
+      ),
+      Effect.ignore(ended)
+    ], { concurrency: "unbounded", discard: true })
   })
 
 /** A protocol failure as an adapter error (`Adapter.protocolError`). */
@@ -419,11 +470,17 @@ export const unexpect = (expectations: Expectations, id: PageNavigation.Id): boo
   return true
 }
 
-/** The expectation a navigation the browser announced fulfils: the oldest to its URL, else the oldest. */
+/**
+ * The expectation a navigation the browser announced fulfils. The oldest to its URL comes first, then the oldest with
+ * no URL, as a traversal's. A navigation announced with no URL matches the same way, so an expectation with no URL
+ * wins there too, and only without one does it take the oldest of all. One announced for another URL takes none: it
+ * is another navigation, such as one the page started that the command replaces.
+ */
 export const take = (expectations: Expectations, url: string): Expected | undefined => {
   const normalized = normalize(url)
-  const index = expectations.list.findIndex((expected) => normalize(expected.url) === normalized)
-  return index >= 0 ? expectations.list.splice(index, 1)[0] : expectations.list.shift()
+  let index = expectations.list.findIndex((expected) => normalize(expected.url) === normalized)
+  if (index < 0) index = expectations.list.findIndex((expected) => expected.url === "" || url === "")
+  return index >= 0 ? expectations.list.splice(index, 1)[0] : undefined
 }
 
 /**
@@ -526,6 +583,60 @@ export const bodyBytes = (
 /** A URL as the browser writes it, so `http://a` and `http://a/` compare equal; anything else as it is. */
 export const normalize = (url: string): string => URL.parse(url)?.href ?? url
 
+/**
+ * What a continue changed in a request's headers: the names it set, with their values, and the names it removed,
+ * all lower case. A redirect's later hops carry the change, applied to the headers the browser gives each hop, so
+ * the browser's own redirect rules, such as dropping the body's headers when a POST becomes a GET, still hold.
+ */
+export interface HeaderChange {
+  readonly set: Readonly<Record<string, string>>
+  readonly removed: ReadonlyArray<string>
+}
+
+const own = (headers: Readonly<Record<string, string>>, name: string) => Object.hasOwn(headers, name)
+
+// Object.fromEntries defines each name as the object's own, `__proto__` too
+const lowered = (headers: Readonly<Record<string, string>>): Record<string, string> =>
+  Object.fromEntries(Object.entries(headers).map(([name, value]) => [name.toLowerCase(), value]))
+
+// The length belongs to each hop's own body, which the browser sets
+const withoutLength = (headers: Record<string, string>) =>
+  Object.fromEntries(Object.entries(headers).filter(([name]) => name !== "content-length"))
+
+/** The change from `paused` to `sent`, or `undefined` when there is none. */
+export const headerChange = (
+  sent: Readonly<Record<string, string>>,
+  paused: Readonly<Record<string, string>>
+): HeaderChange | undefined => {
+  const after = withoutLength(lowered(sent))
+  const before = withoutLength(lowered(paused))
+  const set = Object.fromEntries(
+    Object.entries(after).filter(([name, value]) => !own(before, name) || before[name] !== value)
+  )
+  const removed = Object.keys(before).filter((name) => !own(after, name))
+  return Object.keys(set).length === 0 && removed.length === 0 ? undefined : { set, removed }
+}
+
+/** `first`, then `then` on top of it. */
+export const composeHeaderChanges = (first: HeaderChange | undefined, then: HeaderChange | undefined) =>
+  first === undefined || then === undefined ? first ?? then : {
+    set: Object.fromEntries([
+      ...Object.entries(first.set).filter(([name]) => !then.removed.includes(name) && !own(then.set, name)),
+      ...Object.entries(then.set)
+    ]),
+    removed: [...new Set([...first.removed.filter((name) => !own(then.set, name)), ...then.removed])]
+  }
+
+/** `headers` with `change` applied, lower case. */
+export const applyHeaderChange = (
+  change: HeaderChange,
+  headers: Readonly<Record<string, string>>
+): Record<string, string> =>
+  Object.fromEntries([
+    ...Object.entries(lowered(headers)).filter(([name]) => !change.removed.includes(name) && !own(change.set, name)),
+    ...Object.entries(change.set)
+  ])
+
 /** Headers from a protocol's record of them, each value as a string. */
 export const headersOf = (headers: unknown): Headers.Headers => {
   const record: Record<string, string> = {}
@@ -540,6 +651,78 @@ const methods = new Set(NetworkRequest.Method.literals as ReadonlyArray<string>)
 /** A request's method, as the model knows them; another is `GET`. */
 export const methodOf = (method: string): NetworkRequest.NetworkRequest["method"] =>
   (methods.has(method) ? method : "GET") as NetworkRequest.NetworkRequest["method"]
+
+/** A stack frame as every wire sends one; only Firefox's has no script id. */
+export interface WireFrame {
+  readonly functionName: string
+  readonly url: string
+  readonly scriptId?: string | undefined
+  readonly lineNumber: number
+  readonly columnNumber: number
+}
+
+/**
+ * A wire's stack frames, innermost first, with 1-based lines and columns: CDP's and BiDi's are 0-based (`base` 0),
+ * WebKit's 1-based. A script with no URL, or one named by a string that isn't a URL, has none.
+ */
+export const stackFrames = (
+  frames: ReadonlyArray<WireFrame> | undefined,
+  base: 0 | 1
+): Array<ConsoleMessage.StackFrame> =>
+  (frames ?? []).map((frame) => ({
+    functionName: frame.functionName,
+    url: Urls.reportedOption(frame.url),
+    line: frame.lineNumber + 1 - base,
+    column: frame.columnNumber + 1 - base,
+    scriptId: frame.scriptId === undefined || frame.scriptId === "" ? Option.none() : Option.some(frame.scriptId)
+  }))
+
+/** An initiator as every wire sends one: its type, a parser's place in the document, and a script's stack. */
+export interface WireInitiator {
+  readonly type?: string | undefined
+  readonly url?: string | undefined
+  readonly lineNumber?: number | undefined
+  readonly columnNumber?: number | undefined
+}
+
+/**
+ * A request's cause from its wire initiator, with `base` the wire's first line and column, or `None` where the wire
+ * sent no initiator or no type. A type the API doesn't name, such as Chromium's `preload`, is `Other`.
+ */
+export const requestCause = (
+  initiator: WireInitiator | undefined,
+  frames: ReadonlyArray<WireFrame> | undefined,
+  base: 0 | 1
+): Option.Option<NetworkRequest.Cause> => {
+  if (initiator?.type === undefined) return Option.none()
+  const position = (value: number | undefined) =>
+    value === undefined ? Option.none<number>() : Option.some(value + 1 - base)
+  switch (initiator.type) {
+    case "parser":
+      return Option.some({
+        _tag: "Parser",
+        url: Urls.reportedOption(initiator.url ?? ""),
+        line: position(initiator.lineNumber),
+        column: position(initiator.columnNumber)
+      })
+    case "script":
+      return Option.some({ _tag: "Script", stackTrace: stackFrames(frames, base) })
+    case "preflight":
+      return Option.some({ _tag: "Preflight" })
+    default:
+      return Option.some({ _tag: "Other" })
+  }
+}
+
+/** Where a stack's top frame is, if it has one and its script has a URL. */
+export const topLocation = (
+  frames: ReadonlyArray<ConsoleMessage.StackFrame>
+): Option.Option<ConsoleMessage.SourceLocation> => {
+  const top = frames[0]
+  return top === undefined
+    ? Option.none()
+    : Option.map(top.url, (url) => ({ url, line: top.line, column: top.column, scriptId: top.scriptId }))
+}
 
 /** A console message's level from the console method or type the page used (`warn`, or CDP's `warning`). */
 export const consoleLevel = (type: string): ConsoleMessage.Level =>
@@ -672,3 +855,10 @@ export const argument = <A>(
       }
     }
   })
+
+/**
+ * What a page evaluates to wait, before a print, until its fonts have settled: `document.fonts.ready`, which resolves
+ * once loading has finished, a font that failed included. A document without `document.fonts` doesn't wait.
+ */
+export const fontsSettled =
+  "typeof document.fonts === \"object\" && document.fonts !== null ? document.fonts.ready.then(() => {}) : undefined"

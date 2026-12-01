@@ -73,6 +73,18 @@ export const examples = {
     ["strider", "-s", "existing", "-p", "account", "release"],
     ["strider", "-s", "existing", "stop"]
   ],
+  "launch": [
+    [
+      "strider",
+      "start",
+      "--name",
+      "french",
+      "--chromium",
+      "/usr/bin/chromium",
+      "--browser-arg=--accept-lang=fr",
+      "--headed"
+    ]
+  ],
   "fork": [
     ["strider", "start", "--name", "another-job", "--chromium", "/usr/bin/chromium", "--fork", "login"]
   ],
@@ -115,6 +127,10 @@ A session keeps its browser, pages, and event waits alive between shell commands
 ${example(examples.start)}
 
 \`browsers\` lists installed browser paths; it does not install one. \`start\` takes an absolute executable path through \`--chromium\`, \`--firefox\`, or \`--webkit\`, or an endpoint through \`--attach\`. WebKit here is WebKitGTK's or WPE's MiniBrowser on Linux, not Safari.
+
+A launched Chromium or Firefox runs headless; \`--headed\` shows its window, and WebKit always shows one. Each \`--browser-arg\` adds one argument to the browser's command line, in order. Join an argument that starts with \`-\` to the flag with \`=\`: given as the next word, it is read as a flag and refused. \`start\` refuses both flags with \`--attach\`, since that browser is already running.
+
+${example(examples.launch)}
 
 Session commands select a session with \`-s NAME\` (or \`STRIDER_SESSION\`, with the flag taking precedence). Page commands also select a page with \`-p NAME\`. Neither has an implicit current selection. Explicit selectors work across agent shell calls that do not preserve environment variables.
 

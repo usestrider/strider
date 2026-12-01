@@ -12,9 +12,9 @@ import * as Subscription from "../Subscription.ts"
 import type * as Url from "../Url.ts"
 import * as Access from "./access.ts"
 import * as Adapter from "./adapter.ts"
+import * as BaseUrl from "./baseUrl.ts"
 import * as Events from "./events.ts"
 import type * as Model from "./model.ts"
-import * as Redaction from "./redaction.ts"
 import type * as Runtime from "./runtime.ts"
 /**
  * The requests a page or a context makes (`NetworkRequest`): which entries a filter takes, and the headers the
@@ -49,13 +49,16 @@ const plain = EventModule.make<
     const channel = Handles.target(target).behind.entry.events.request
     const method = Filters.among<string>(filter?.method)
     const resourceType = Filters.among(filter?.resourceType)
-    return Effect.map(Filters.url(operation, filter?.url), (matches) => ({
-      channel,
-      accepts: (entry) =>
-        Filters.urlMatches(matches, entry.value.url) && method(entry.value.method) &&
-        resourceType(entry.value.resourceType),
-      deliver: (request) => request
-    }))
+    return Effect.map(
+      Filters.url(operation, filter?.url, BaseUrl.of(Handles.target(target).behind.entry)),
+      (matches) => ({
+        channel,
+        accepts: (entry) =>
+          Filters.urlMatches(matches, entry.value.url) && method(entry.value.method) &&
+          resourceType(entry.value.resourceType),
+        deliver: (request) => request
+      })
+    )
   }
 })
 
@@ -66,15 +69,28 @@ export const headersSent = (
 ): Effect.Effect<Headers.Headers, Deadline.Timeout> =>
   Effect.gen(function*() {
     const { runtime } = Handles.target(target as Page.Page | UserContext.UserContext).behind
-    const hop = runtime.model.hop(request.hop)
-    if (Option.isNone(hop)) return request.headers
     const record = yield* Operation.record
+    const kept = runtime.model.hop(request.hop)
+    let hop: Model.HopEntry
+    if (Option.isSome(kept)) hop = kept.value
+    else {
+      // A route's request can reach its handler before the browser reports the request itself
+      const issued = runtime.model.issuedHop(request.hop)
+      if (Option.isNone(issued)) return request.headers
+      const settled = yield* record.bound(
+        Deferred.await(issued.value),
+        () => Option.some("The browser hadn't reported the request by the deadline"),
+        "waitingForEvent"
+      )
+      if (settled._tag === "Withdrawn") return request.headers
+      hop = settled.hop
+    }
     yield* record.bound(
-      Deferred.await(hop.value.sentKnown),
+      Deferred.await(hop.sentKnown),
       () => Option.some("The browser hadn't said which headers it sent by the deadline"),
       "waitingForEvent"
     )
-    return Option.getOrElse((yield* hop.value.state.get).sent, () => request.headers)
+    return Option.getOrElse((yield* hop.state.get).sent, () => request.headers)
   }).pipe(Operation.named("NetworkRequest.headersSent", { attributes: { "browser.hop.id": request.hop } }))
 
 export const history = plain.history
@@ -158,6 +174,7 @@ class Captured<B> extends Inspectable.Class implements NetworkRequest.CapturedRe
   readonly headers: Headers.Headers
   readonly resourceType: NetworkRequest.ResourceType
   readonly initiator: NetworkRequest.Initiator
+  readonly cause: Option.Option<NetworkRequest.Cause>
   readonly at: NetworkRequest.NetworkRequest["at"]
   readonly body: Option.Option<B>
   constructor(request: NetworkRequest.NetworkRequest, body: Option.Option<B>) {
@@ -168,6 +185,7 @@ class Captured<B> extends Inspectable.Class implements NetworkRequest.CapturedRe
     this.headers = request.headers
     this.resourceType = request.resourceType
     this.initiator = request.initiator
+    this.cause = request.cause
     this.at = request.at
     this.body = body
   }
@@ -175,7 +193,7 @@ class Captured<B> extends Inspectable.Class implements NetworkRequest.CapturedRe
     return { _id: "CapturedRequest", ...new NetworkRequest.NetworkRequest(this) }
   }
   [Redactable.symbolRedactable](context: Context.Context<never>): unknown {
-    return Redaction.withUrl("NetworkRequest", new NetworkRequest.NetworkRequest(this), context)
+    return new NetworkRequest.NetworkRequest(this)[Redactable.symbolRedactable](context)
   }
 }
 
@@ -243,7 +261,7 @@ const prepare = (target: Target, filter: BodyFilter, operation: string) => {
   const found = Handles.target(target)
   const method = Filters.among<string>(filter.method)
   const resourceType = Filters.among(filter.resourceType)
-  return Effect.map(Filters.url(operation, filter.url), (matches) => ({
+  return Effect.map(Filters.url(operation, filter.url, BaseUrl.of(found.behind.entry)), (matches) => ({
     found,
     channel: found.behind.entry.events.request,
     accepts: (entry: Events.Entry<NetworkRequest.NetworkRequest>) =>
@@ -436,6 +454,55 @@ export const sizes = (
 ): Effect.Effect<NetworkRequest.Sizes, NetworkRequest.RequestError> =>
   observation(target, request, "sizes", (context) => context.sizes, Sizes.empty)
 
+/**
+ * Holds a hop until the scope closes, `released` then. A hop the browser hasn't reported yet, as a route's request
+ * can be, is held from the moment its request event folds; the read that waits for that event does so under its
+ * own deadline, and checks the hop's owner once it has it.
+ */
+const holdHop = Effect.fnUntraced(function*(
+  found: ReturnType<typeof Handles.target>,
+  id: NetworkRequest.HopId,
+  released: Deferred.Deferred<void>,
+  unavailable: (why: NetworkRequest.ResponseUnavailable["why"]) => NetworkRequest.RequestError
+) {
+  const { model } = found.behind.runtime
+  const kept = model.hop(id)
+  if (Option.isSome(kept) && !ownsHop(found, kept.value)) return yield* Effect.fail(unavailable("foreignTarget"))
+  const issued = Option.isSome(kept) ? undefined : Option.getOrUndefined(model.issuedHop(id))
+  if (Option.isNone(kept) && issued === undefined) return yield* Effect.fail(unavailable("evicted"))
+  // Only these hold the hop, and the scope's close clears both
+  let held: Model.HopEntry | undefined = Option.getOrUndefined(kept)
+  let pending: Deferred.Deferred<Model.IssuedHop> | undefined = issued
+  yield* Effect.addFinalizer(() =>
+    Effect.sync(() => {
+      held = undefined
+      pending = undefined
+      Deferred.doneUnsafe(released, Effect.void)
+    })
+  )
+  const release = Deferred.await(released).pipe(Effect.andThen(Effect.fail(unavailable("released"))))
+  return Effect.gen(function*() {
+    if (Deferred.isDoneUnsafe(released)) return yield* Effect.fail(unavailable("released"))
+    if (held !== undefined) return held
+    const waiting = pending
+    if (waiting === undefined) return yield* Effect.fail(unavailable("released"))
+    const record = yield* Operation.record
+    const settled = yield* record.bound(
+      Effect.raceFirst(Deferred.await(waiting), release),
+      () => Option.some("The browser hadn't reported the request by the deadline"),
+      "waitingForEvent"
+    )
+    if (settled._tag === "Withdrawn") {
+      return yield* Effect.fail(unavailable(settled.targetClosed ? "targetClosed" : "evicted"))
+    }
+    if (!ownsHop(found, settled.hop)) return yield* Effect.fail(unavailable("foreignTarget"))
+    if (Deferred.isDoneUnsafe(released)) return yield* Effect.fail(unavailable("released"))
+    held = settled.hop
+    pending = undefined
+    return settled.hop
+  })
+})
+
 /** Opt-in retention of one existing hop; no model or adapter work is installed. */
 export const response = (
   target: Page.ObservedPage | UserContext.ObservedUserContext,
@@ -453,23 +520,11 @@ export const response = (
         reason: new NetworkRequest.ResponseUnavailable({ why }),
         diagnostics: Operation.diagnosticsNow()
       })
-    const retained = found.behind.runtime.model.hop(request.hop)
-    if (Option.isNone(retained)) return yield* Effect.fail(unavailable("evicted"))
-    if (!ownsHop(found, retained.value)) {
-      return yield* Effect.fail(unavailable("foreignTarget"))
-    }
     const targetClosed = found.behind.entry.closed
-    let held: Model.HopEntry | undefined = retained.value
     const released = Deferred.makeUnsafe<void>()
-    yield* Effect.addFinalizer(() =>
-      Effect.sync(() => {
-        held = undefined
-        Deferred.doneUnsafe(released, Effect.void)
-      })
-    )
+    const held = yield* holdHop(found, request.hop, released, unavailable)
     return Effect.gen(function*() {
-      const hop = held
-      if (hop === undefined) return yield* Effect.fail(unavailable("released"))
+      const hop = yield* held
       const existing = (yield* hop.state.get).response
       if (Option.isSome(existing)) return existing
       const record = yield* Operation.record
@@ -521,21 +576,11 @@ export const end = (
         reason: new NetworkRequest.ResponseUnavailable({ why }),
         diagnostics: Operation.diagnosticsNow()
       })
-    const retained = model.hop(request.hop)
-    if (Option.isNone(retained)) return yield* Effect.fail(unavailable("evicted"))
-    if (!ownsHop(found, retained.value)) return yield* Effect.fail(unavailable("foreignTarget"))
     const targetClosed = found.behind.entry.closed
-    let held: Model.HopEntry | undefined = retained.value
     const released = Deferred.makeUnsafe<void>()
-    yield* Effect.addFinalizer(() =>
-      Effect.sync(() => {
-        held = undefined
-        Deferred.doneUnsafe(released, Effect.void)
-      })
-    )
+    const held = yield* holdHop(found, request.hop, released, unavailable)
     return Effect.gen(function*() {
-      const hop = held
-      if (hop === undefined) return yield* Effect.fail(unavailable("released"))
+      const hop = yield* held
       const ended = Effect.flatMap(Deferred.await(hop.end), (end) =>
         end._tag === "Forgotten" ?
           Effect.fail(unavailable("evicted"))

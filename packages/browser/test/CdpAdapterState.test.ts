@@ -99,7 +99,7 @@ const withPage = Effect.fnUntraced(function*(protocolSession = session, requestT
     ready: Deferred.makeUnsafe(),
     treeRead: Deferred.makeUnsafe(),
     closing: undefined,
-    closeRequested: false,
+    closeRequested: undefined,
     ended: false
   }
   // An initialized page: its initial sync has been applied
@@ -320,6 +320,46 @@ const play = Effect.fnUntraced(function*(order: ReadonlyArray<readonly [string, 
 })
 
 describe("CdpAdapter state", () => {
+  // As Firefox did on macOS (captured over BiDi): a popup's own first load, announced only after a goto was sent to it.
+  // Chromium announces starts through the same matching, so a start for another URL mustn't take the goto's id.
+  it.effect("leaves a command's navigation to its own URL when another URL's start arrives first", () =>
+    Effect.gen(function*() {
+      const { facts, state } = yield* withPage()
+      const frame = state.frames.get("T1")!
+      Tree.commit(
+        state,
+        frame,
+        { loaderId: "initial", url: "about:blank", origin: "://" },
+        () => ({ _tag: "InitialBlank" }),
+        undefined,
+        "test"
+      )
+      const url = "http://example.test/fixture?html=Arrived"
+      const reserved = Kit.expect(state.ids, frame.expected, url)
+      const first = Tree.startNavigation(state, frame, "slow", "http://example.test/slow-page", "crossDocument", false)
+      assert.notStrictEqual(first.id, reserved)
+      const own = Tree.startNavigation(state, frame, "goto", url, "crossDocument", false)
+      assert.strictEqual(own.id, reserved)
+      const document = Tree.commit(
+        state,
+        frame,
+        { loaderId: "goto", url, origin: "http://example.test" },
+        () => ({ _tag: "Navigation", navigation: own.id }),
+        own,
+        "test"
+      )
+      Tree.endNavigation(
+        state,
+        own,
+        { _tag: "Committed", document: document.id, response: Option.none() },
+        "test"
+      )
+      yield* state.buffer.flush
+      const ends = facts.filter((fact) => fact._tag === "NavigationEnded" && fact.navigation === reserved)
+      assert.deepStrictEqual(ends.map((fact) => fact._tag === "NavigationEnded" && fact.outcome._tag), ["Committed"])
+      assert.isEmpty(frame.expected.list)
+    }))
+
   it.effect("keeps mouse capture when an unrelated frame in the same session detaches", () =>
     Effect.gen(function*() {
       const { page, state, target } = yield* withPage()
@@ -466,6 +506,270 @@ describe("CdpAdapter handles", () => {
       assert.strictEqual(gone.reason._tag, "Gone")
       assert.strictEqual(yield* use(other), "O3")
     }))
+})
+
+describe("CDP request attribution snapshots", () => {
+  for (const order of ["pause first", "network first"] as const) {
+    it.effect(`keeps the reported cause after ${order}, including authentication`, () =>
+      Effect.gen(function*() {
+        const { state, target, facts } = yield* withPage()
+        const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
+        const event = { state, target }
+        const request = sent(`${origin}/auth`)
+        const network = () => handlers.apply("Network.requestWillBeSent", request, event)
+        const pause = () =>
+          handlers.apply("Fetch.requestPaused", {
+            requestId: "F1",
+            networkId: "R1",
+            frameId: "T1",
+            resourceType: "Fetch",
+            request: request.request
+          }, event)
+        if (order === "pause first") {
+          pause()
+          network()
+        } else {
+          network()
+          pause()
+        }
+        handlers.apply("Fetch.authRequired", {
+          requestId: "F1",
+          frameId: "T1",
+          resourceType: "Fetch",
+          request: request.request,
+          authChallenge: { source: "Server", origin, scheme: "basic", realm: "website" }
+        }, event)
+        yield* state.buffer.flush
+        const published = facts.find((fact) => fact._tag === "RequestSent")!
+        assert(published._tag === "RequestSent")
+        const expected = Option.some<Request.Cause>({ _tag: "Script", stackTrace: [] })
+        assert.deepStrictEqual(published.request.cause, expected)
+        const snapshots = facts.flatMap((fact) =>
+          fact._tag === "ObligationOpened" && fact.subject._tag === "PausedRequest" ? [fact.subject] : []
+        )
+        assert.deepStrictEqual(snapshots[0]!.request.cause, order === "pause first" ? Option.none() : expected)
+        assert.deepStrictEqual(snapshots[1]!.request.cause, expected, "the auth route sees the already reported cause")
+      }).pipe(Effect.scoped))
+  }
+
+  for (const redirect of [false, true]) {
+    it.effect(`keeps a worker cause when its ${redirect ? "redirect" : "first"} pause precedes Network on another session`, () =>
+      Effect.gen(function*() {
+        const { state, target, page, facts } = yield* withPage()
+        const parent: State.TargetEntry = { ...target, page }
+        const worker: State.TargetEntry = {
+          ...target,
+          page,
+          kind: "worker",
+          ownerFrameId: "T1",
+          session: { ...session, key: "worker" as Protocol.SessionKey }
+        }
+        state.targets.set(worker.session, worker)
+        worker.realm = Tree.addRealm(state, {
+          uniqueId: "worker-realm",
+          contextId: 1,
+          target: worker,
+          frame: undefined,
+          world: { _tag: "Main" },
+          origin
+        })
+        state.registry.add({ _tag: "Page", page: page.id }, {
+          _tag: "Intercept",
+          patterns: ["*"],
+          phases: ["request", "auth"]
+        }, state.ids.registration())
+        const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
+        const initial = { ...sent(`${origin}/auth`), frameId: undefined }
+        if (redirect) {
+          handlers.apply("Network.requestWillBeSent", initial, { state, target: worker })
+          handlers.apply("Fetch.requestPaused", {
+            requestId: "F0",
+            networkId: "R1",
+            frameId: "T1",
+            resourceType: "Fetch",
+            request: initial.request
+          }, { state, target: parent })
+        }
+        const request = redirect
+          ? {
+            ...sent(`${origin}/redirected-auth`, { from: "/auth", location: "/redirected-auth" }),
+            frameId: undefined
+          }
+          : initial
+        handlers.apply("Fetch.requestPaused", {
+          requestId: "F1",
+          networkId: "R1",
+          frameId: "T1",
+          resourceType: "Fetch",
+          request: request.request,
+          ...(redirect ? { redirectedRequestId: "F0" } : {})
+        }, { state, target: parent })
+        handlers.apply("Network.requestWillBeSent", request, { state, target: worker })
+        handlers.apply("Fetch.authRequired", {
+          requestId: "F1",
+          frameId: "T1",
+          resourceType: "Fetch",
+          request: request.request,
+          authChallenge: { source: "Server", origin, scheme: "basic", realm: "website" }
+        }, { state, target: parent })
+        yield* state.buffer.flush
+        const published = facts.filter((fact) => fact._tag === "RequestSent").at(-1)!
+        assert(published._tag === "RequestSent")
+        const auth = facts.flatMap((fact) =>
+          fact._tag === "ObligationOpened" && fact.subject._tag === "PausedRequest" && fact.subject.phase === "auth"
+            ? [fact.subject.request] :
+            []
+        )[0]!
+        assert.deepStrictEqual(published.request.cause, Option.some<Request.Cause>({ _tag: "Script", stackTrace: [] }))
+        assert.deepStrictEqual(
+          auth.cause,
+          published.request.cause,
+          "the worker's Network event has already supplied the cause"
+        )
+        assert.strictEqual(auth.hop, published.request.hop)
+        assert.deepStrictEqual(auth.initiator, published.request.initiator)
+      }).pipe(Effect.scoped))
+  }
+
+  for (const identity of ["Network", "Fetch"] as const) {
+    it.effect(`does not resolve a worker's ${identity} id against a sibling worker`, () =>
+      Effect.gen(function*() {
+        const { state, target, page } = yield* withPage()
+        const worker = (key: string): State.TargetEntry => ({
+          ...target,
+          kind: "worker",
+          page,
+          session: { ...session, key: key as Protocol.SessionKey }
+        })
+        const first = worker("worker-one")
+        const second = worker("worker-two")
+        state.targets.set(first.session, first)
+        state.targets.set(second.session, second)
+        const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
+        const request = { ...sent(`${origin}/auth`), frameId: undefined }
+        handlers.apply("Network.requestWillBeSent", request, { state, target: first })
+        handlers.apply("Fetch.requestPaused", {
+          requestId: "F1",
+          networkId: "R1",
+          frameId: "T1",
+          resourceType: "Fetch",
+          request: request.request
+        }, { state, target: first })
+        const found = identity === "Network"
+          ? State.requestOfPause(state, second, "R1")
+          : State.requestPausedAs(state, second, "F1")
+        assert.isUndefined(found, "only a parent-page pause may search its dedicated workers")
+      }).pipe(Effect.scoped))
+  }
+
+  it.effect("keeps a worker cause when an out-of-process frame's pause precedes the worker's Network event", () =>
+    Effect.gen(function*() {
+      const { state, target, page, facts } = yield* withPage()
+      const frame: State.TargetEntry = {
+        ...target,
+        page,
+        kind: "iframe",
+        targetId: "T2",
+        session: { ...session, key: "frame" as Protocol.SessionKey }
+      }
+      state.targets.set(frame.session, frame)
+      const worker: State.TargetEntry = {
+        ...target,
+        page,
+        kind: "worker",
+        ownerFrameId: "T1",
+        attachedBy: frame,
+        session: { ...session, key: "worker" as Protocol.SessionKey }
+      }
+      state.targets.set(worker.session, worker)
+      worker.realm = Tree.addRealm(state, {
+        uniqueId: "worker-realm",
+        contextId: 1,
+        target: worker,
+        frame: undefined,
+        world: { _tag: "Main" },
+        origin
+      })
+      state.registry.add({ _tag: "Page", page: page.id }, {
+        _tag: "Intercept",
+        patterns: ["*"],
+        phases: ["request", "auth"]
+      }, state.ids.registration())
+      const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
+      const request = { ...sent(`${origin}/auth`), frameId: undefined }
+      handlers.apply("Fetch.requestPaused", {
+        requestId: "F1",
+        networkId: "R1",
+        frameId: "T1",
+        resourceType: "Fetch",
+        request: request.request
+      }, { state, target: frame })
+      handlers.apply("Network.requestWillBeSent", request, { state, target: worker })
+      handlers.apply("Fetch.authRequired", {
+        requestId: "F1",
+        frameId: "T1",
+        resourceType: "Fetch",
+        request: request.request,
+        authChallenge: { source: "Server", origin, scheme: "basic", realm: "website" }
+      }, { state, target: frame })
+      yield* state.buffer.flush
+      const published = facts.filter((fact) => fact._tag === "RequestSent").at(-1)!
+      assert(published._tag === "RequestSent")
+      const auth = facts.flatMap((fact) =>
+        fact._tag === "ObligationOpened" && fact.subject._tag === "PausedRequest" && fact.subject.phase === "auth"
+          ? [fact.subject.request] :
+          []
+      )[0]!
+      assert.deepStrictEqual(published.request.cause, Option.some<Request.Cause>({ _tag: "Script", stackTrace: [] }))
+      assert.deepStrictEqual(auth.cause, published.request.cause, "the worker's Network event supplied the cause")
+      assert.strictEqual(auth.hop, published.request.hop)
+      assert.deepStrictEqual(auth.initiator, published.request.initiator)
+    }).pipe(Effect.scoped))
+
+  it.effect("gives a worker's paused request the same owner frame as its sent event", () =>
+    Effect.gen(function*() {
+      const { state, target, page, facts } = yield* withPage()
+      const iframe = Tree.newFrame({
+        frameId: "iframe",
+        id: state.ids.navigable(),
+        page,
+        parent: state.frames.get("T1")!,
+        owner: target
+      })
+      state.frames.set("iframe", iframe)
+      state.registry.add({ _tag: "Page", page: page.id }, {
+        _tag: "Intercept",
+        patterns: ["*"],
+        phases: ["request"]
+      }, state.ids.registration())
+      const worker: State.TargetEntry = { ...target, kind: "worker", page, ownerFrameId: "iframe" }
+      worker.realm = Tree.addRealm(state, {
+        uniqueId: "worker-realm",
+        contextId: 1,
+        target: worker,
+        frame: undefined,
+        world: { _tag: "Main" },
+        origin
+      })
+      const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
+      const request = { ...sent(`${origin}/worker-fetch`), frameId: undefined }
+      handlers.apply("Network.requestWillBeSent", request, { state, target: worker })
+      handlers.apply("Fetch.requestPaused", {
+        requestId: "F1",
+        networkId: "R1",
+        frameId: "",
+        resourceType: "Fetch",
+        request: request.request
+      }, { state, target: worker })
+      yield* state.buffer.flush
+      const published = facts.find((fact) => fact._tag === "RequestSent")!
+      assert(published._tag === "RequestSent")
+      assert.deepStrictEqual(Request.frame(published.request), Option.some(iframe.id))
+      const paused = facts.find((fact) => fact._tag === "ObligationOpened")!
+      assert(paused._tag === "ObligationOpened" && paused.subject._tag === "PausedRequest")
+      assert.deepStrictEqual(Request.frame(paused.subject.request), Option.some(iframe.id))
+      assert.deepStrictEqual(paused.subject.request.initiator, published.request.initiator)
+    }).pipe(Effect.scoped))
 })
 
 describe("CdpAdapter redirect headers", () => {
@@ -2154,7 +2458,8 @@ describe("Chromium screenshot guard lifecycle", () => {
           clip: Option.none(),
           fullPage: false,
           scale: "device",
-          omitBackground: false
+          omitBackground: false,
+          clipScale: 1
         })
       ))
       yield* Deferred.await(receipt)
@@ -3430,6 +3735,7 @@ describe("CDP request body identity", () => {
         url: `${origin}/send` as Request.NetworkRequest["url"],
         headers: Headers.empty,
         resourceType: "fetch",
+        cause: Option.none(),
         initiator: { _tag: "Unattributed" },
         at: 0 as Request.NetworkRequest["at"]
       })
@@ -3468,6 +3774,7 @@ describe("CDP request body fallback completeness", () => {
         url: `${origin}/send` as Request.NetworkRequest["url"],
         headers: Headers.empty,
         resourceType: "fetch",
+        cause: Option.none(),
         initiator: { _tag: "Unattributed" },
         at: 0 as Request.NetworkRequest["at"]
       })
@@ -4037,4 +4344,69 @@ describe("CDP popup opener reservations", () => {
         assert.strictEqual(state.reservedIds.size, 0)
       })))
   }
+})
+
+describe("CDP carried header lifetime", () => {
+  it.effect("releases carried chains when their page ends without a loading event", () =>
+    Effect.gen(function*() {
+      const { state, page, target } = yield* withPage()
+      state.carried.set("in-flight", { target, change: { set: { "x-chain": "1" }, removed: [] } })
+      Tree.endPage(state, page, new Target.PageClosed({ by: "command" }), "cdp:Target.detachedFromTarget")
+      yield* state.buffer.flush
+      assert.strictEqual(state.carried.size, 0)
+    }))
+})
+
+describe("CDP response body chunks", () => {
+  for (const durable of [false, true]) {
+    it.effect(`orders chunks racing the command reply and releases the listener (durable: ${durable})`, () =>
+      Effect.gen(function*() {
+        const called = yield* Deferred.make<void>()
+        const reply = yield* Deferred.make<{ bufferedData: string }>()
+        const wire = {
+          ...session,
+          send: (command: { method: string }) =>
+            command.method === "Network.getResponseBody"
+              ? Effect.succeed({ body: "firstlast", base64Encoded: false })
+              : Deferred.succeed(called, undefined).pipe(Effect.andThen(Deferred.await(reply)))
+        } as unknown as ProtocolClient.Session
+        const { state, target, page } = yield* withPage(wire)
+        state.bodyStreams.add(page)
+        const handlers = Network.register(Kit.handlers<State.Event>())
+        const event = { state, target }
+        handlers.apply("Network.requestWillBeSent", sent(`${origin}/landed`), event)
+        const entry = [...state.requests.values()][0]!
+        handlers.apply("Network.dataReceived", { requestId: "R1", dataLength: 5, encodedDataLength: 5 }, event)
+        const reading = yield* Network.responseBodyChunks(state, entry.hop).pipe(Stream.runCollect, Effect.forkChild)
+        yield* Deferred.await(called)
+        handlers.apply("Network.dataReceived", {
+          requestId: "R1",
+          dataLength: 4,
+          encodedDataLength: 4,
+          data: btoa("last")
+        }, event)
+        yield* Deferred.succeed(reply, { bufferedData: durable ? "" : btoa("first") })
+        yield* Deferred.succeed(entry.finished, undefined)
+        const bytes = yield* Fiber.join(reading)
+        assert.strictEqual(bytes.map((chunk) => new TextDecoder().decode(chunk)).join(""), "firstlast")
+        assert.strictEqual(entry.chunks, undefined)
+        assert.strictEqual(state.streaming.size, 0)
+      }))
+  }
+
+  it.effect("removes its listener when the consumer takes only the first chunk", () =>
+    Effect.gen(function*() {
+      const wire = {
+        ...session,
+        send: () => Effect.succeed({ bufferedData: btoa("first") })
+      } as unknown as ProtocolClient.Session
+      const { state, target, page } = yield* withPage(wire)
+      state.bodyStreams.add(page)
+      const handlers = Network.register(Kit.handlers<State.Event>())
+      handlers.apply("Network.requestWillBeSent", sent(`${origin}/landed`), { state, target })
+      const entry = [...state.requests.values()][0]!
+      yield* Network.responseBodyChunks(state, entry.hop).pipe(Stream.runHead)
+      assert.strictEqual(entry.chunks, undefined)
+      assert.strictEqual(state.streaming.size, 0)
+    }))
 })

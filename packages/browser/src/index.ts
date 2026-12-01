@@ -81,6 +81,12 @@ export * as Declaration from "./Declaration.ts"
  * @stability unstable
  * @since 0.1.0
  */
+export * as Device from "./Device.ts"
+
+/**
+ * @stability unstable
+ * @since 0.1.0
+ */
 export * as Diagnostics from "./Diagnostics.ts"
 
 /**
@@ -88,6 +94,12 @@ export * as Diagnostics from "./Diagnostics.ts"
  * @since 0.1.0
  */
 export * as Dialog from "./Dialog.ts"
+
+/**
+ * @stability unstable
+ * @since 0.1.0
+ */
+export * as DialogClose from "./DialogClose.ts"
 
 /**
  * @stability unstable

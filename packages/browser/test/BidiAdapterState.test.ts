@@ -34,6 +34,7 @@ import * as Network from "../src/internal/bidiAdapter/network.ts"
 import * as Obligations from "../src/internal/bidiAdapter/obligations.ts"
 import * as State from "../src/internal/bidiAdapter/state.ts"
 import * as Tree from "../src/internal/bidiAdapter/tree.ts"
+import * as Windows from "../src/internal/bidiAdapter/windows.ts"
 import * as BidiWire from "../src/internal/bidiWire.ts"
 import * as BrowserClock from "../src/internal/browserClock.ts"
 import * as Fold from "../src/internal/fold.ts"
@@ -135,6 +136,176 @@ const errorNavigation = (
 }
 
 describe("BidiAdapter state", () => {
+  it.effect("hides a window's blank tab when a tree rebuild precedes its create reply", () =>
+    Effect.gen(function*() {
+      const closed = yield* Deferred.make<void>()
+      let state!: State.State
+      const info = (context: string) => ({
+        context: context as BrowsingContext.BrowsingContext,
+        userContext: "default" as BrowsingContext.Info["userContext"],
+        originalOpener: null,
+        clientWindow: "window" as BrowsingContext.Info["clientWindow"],
+        url: "about:blank",
+        children: null,
+        parent: null
+      })
+      const world = yield* withPage({
+        "browsingContext.create": Effect.sync(() => {
+          // The browser already has the blank tab, but its creation has not answered yet.
+          Tree.reconcile(state, { contexts: [info("C1"), info("blank")] })
+          return { context: "blank" }
+        }),
+        "browsingContext.close": Deferred.succeed(closed, undefined)
+      })
+      state = world.state
+      Windows.of(state).pages.set("C1", undefined)
+      yield* Contexts.closePage(state, world.page.id, { runBeforeUnload: false })
+      yield* Deferred.await(closed)
+      assert.isTrue(Windows.hidden(state, "blank"))
+      assert.isFalse(state.navigables.has("blank"), "the adapter's blank tab entered the model")
+    }))
+
+  it.effect("preserves a genuine page's frames when held by a rebuild during blank creation", () =>
+    Effect.gen(function*() {
+      const closed = yield* Deferred.make<void>()
+      let state!: State.State
+      const info = (context: string) => ({
+        context: context as BrowsingContext.BrowsingContext,
+        userContext: "default" as BrowsingContext.Info["userContext"],
+        originalOpener: null,
+        clientWindow: "window" as BrowsingContext.Info["clientWindow"],
+        url: "about:blank",
+        children: null,
+        parent: null
+      })
+      const world = yield* withPage({
+        "browsingContext.create": Effect.sync(() => {
+          // The browser already has the blank tab, but its creation has not answered yet.
+          Tree.reconcile(state, {
+            contexts: [
+              info("C1"),
+              info("blank"),
+              { ...info("real"), children: [{ ...info("frame"), parent: "real" as BrowsingContext.BrowsingContext }] }
+            ]
+          })
+          return { context: "blank" }
+        }),
+        "browsingContext.close": Deferred.succeed(closed, undefined)
+      })
+      state = world.state
+      Windows.of(state).pages.set("C1", undefined)
+      yield* Contexts.closePage(state, world.page.id, { runBeforeUnload: false })
+      yield* Deferred.await(closed)
+      assert.isTrue(state.navigables.has("real"), "the genuine page must be adopted")
+      assert.isTrue(state.navigables.has("frame"), "the held page's frame was lost")
+      assert.strictEqual(state.navigables.get("frame")!.parent, state.navigables.get("real"))
+    }))
+
+  it.effect("refreshes a held page's frames when a rebuild follows its creation event", () =>
+    Effect.gen(function*() {
+      const closed = yield* Deferred.make<void>()
+      let state!: State.State
+      const info = (context: string) => ({
+        context: context as BrowsingContext.BrowsingContext,
+        userContext: "default" as BrowsingContext.Info["userContext"],
+        originalOpener: null,
+        clientWindow: "window" as BrowsingContext.Info["clientWindow"],
+        url: "about:blank",
+        children: null,
+        parent: null
+      })
+      const world = yield* withPage({
+        "browsingContext.create": Effect.sync(() => {
+          // The browser already has the blank tab, but its creation has not answered yet.
+          Contexts.register(Kit.handlers<State.Event>()).apply(
+            "browsingContext.contextCreated",
+            info("real"),
+            { state }
+          )
+          assert.isFalse(state.navigables.has("real"), "the page must be held before the rebuild")
+          Tree.reconcile(state, {
+            contexts: [
+              info("C1"),
+              info("blank"),
+              { ...info("real"), children: [{ ...info("frame"), parent: "real" as BrowsingContext.BrowsingContext }] }
+            ]
+          })
+          return { context: "blank" }
+        }),
+        "browsingContext.close": Deferred.succeed(closed, undefined)
+      })
+      state = world.state
+      Windows.of(state).pages.set("C1", undefined)
+      yield* Contexts.closePage(state, world.page.id, { runBeforeUnload: false })
+      yield* Deferred.await(closed)
+      assert.isTrue(state.navigables.has("real"), "the genuine page must be adopted")
+      assert.isTrue(state.navigables.has("frame"), "the held page's frame was lost")
+      assert.strictEqual(state.navigables.get("frame")!.parent, state.navigables.get("real"))
+    }))
+
+  it.effect("drops a held context destroyed before the blank creation replies", () =>
+    Effect.gen(function*() {
+      const closed = yield* Deferred.make<void>()
+      let state!: State.State
+      const info = (context: string) => ({
+        context: context as BrowsingContext.BrowsingContext,
+        userContext: "default" as BrowsingContext.Info["userContext"],
+        originalOpener: null,
+        clientWindow: "window" as BrowsingContext.Info["clientWindow"],
+        url: "about:blank",
+        children: null,
+        parent: null
+      })
+      const world = yield* withPage({
+        "browsingContext.create": Effect.sync(() => {
+          // The browser already has the blank tab, but its creation has not answered yet.
+          Tree.reconcile(state, { contexts: [info("C1"), info("blank"), info("gone")] })
+          assert.isFalse(state.navigables.has("gone"), "the context must be held before destruction")
+          Contexts.register(Kit.handlers<State.Event>()).apply(
+            "browsingContext.contextDestroyed",
+            info("gone"),
+            { state }
+          )
+          return { context: "blank" }
+        }),
+        "browsingContext.close": Deferred.succeed(closed, undefined)
+      })
+      state = world.state
+      Windows.of(state).pages.set("C1", undefined)
+      yield* Contexts.closePage(state, world.page.id, { runBeforeUnload: false })
+      yield* Deferred.await(closed)
+      assert.isFalse(state.navigables.has("gone"), "the destroyed held context must not be revived")
+      assert.isTrue(Windows.hidden(state, "blank"))
+      assert.isFalse(state.navigables.has("blank"), "the adapter's blank tab entered the model")
+    }))
+
+  it.effect("closes a window's blank tab whose creation is in flight as Strider disconnects", () =>
+    Effect.gen(function*() {
+      const requested = yield* Deferred.make<void>()
+      const answer = yield* Deferred.make<void>()
+      const world = yield* withPage({
+        "browsingContext.create": Deferred.succeed(requested, undefined).pipe(
+          Effect.andThen(Deferred.await(answer)),
+          Effect.as({ context: "blank" })
+        )
+      })
+      const { commands, state } = world
+      Windows.of(state).pages.set("C1", undefined)
+      yield* Contexts.closePage(state, world.page.id, { runBeforeUnload: false })
+      yield* Deferred.await(requested)
+      const closing = yield* Effect.forkChild(Windows.closeAll(state))
+      yield* Effect.yieldNow
+      const closed = () =>
+        commands.flatMap((command) =>
+          command.method === "browsingContext.close" ? [(command.params as { context: string }).context] : []
+        )
+      assert.isUndefined(closing.pollUnsafe(), "the disconnect must wait for the blank tab's creation")
+      assert.notInclude(closed(), "blank")
+      yield* Deferred.succeed(answer, undefined)
+      yield* Fiber.join(closing)
+      assert.include(closed(), "blank", "the blank tab created during the disconnect must close")
+    }))
+
   it.effect("keeps the active document usable after prospective realms are destroyed without commit", () =>
     Effect.gen(function*() {
       const { document, page, realm, state } = yield* withPage({
@@ -206,7 +377,7 @@ describe("BidiAdapter state", () => {
         "browsingContext.navigate": { navigation: "N1", url }
       })
       const handlers = Evaluation.register(Navigation.register(Kit.handlers<State.Event>()))
-      yield* Navigation.navigate(state, page.id, url, { referrer: Option.none() })
+      yield* Navigation.navigate(state, page.id, url, { referrer: Option.none(), referrerPolicy: Option.none() })
       const navigation = { context: page.bidi, navigation: "N1", url, timestamp: 0 }
       handlers.apply("browsingContext.navigationStarted", navigation, { state })
       // Captured Firefox 158 macOS ordering: a transient null-origin realm is replaced before
@@ -406,7 +577,10 @@ describe("BidiAdapter state", () => {
           yield* Effect.yieldNow
         }
         if (boundary === "newer" || boundary === "identity") {
-          other = yield* Navigation.navigate(state, page.id, url, { referrer: Option.none() })
+          other = yield* Navigation.navigate(state, page.id, url, {
+            referrer: Option.none(),
+            referrerPolicy: Option.none()
+          })
         }
         if (boundary === "url") other = Kit.expect(state.ids, page.expected, url)
         if (boundary === "reply-before-event") {
@@ -1036,7 +1210,10 @@ describe("BidiAdapter state", () => {
         yield* Deferred.await(entered)
         let owned: PageNavigation.Id | undefined
         if (newer === "command") {
-          owned = yield* Navigation.navigate(state, page.id, "http://newer.example/", { referrer: Option.none() })
+          owned = yield* Navigation.navigate(state, page.id, "http://newer.example/", {
+            referrer: Option.none(),
+            referrerPolicy: Option.none()
+          })
         } else if (newer === "event") {
           // The traversal was positively announced before the subsequent navigation replaced it.
           handlers.apply("browsingContext.navigationStarted", {
@@ -1257,7 +1434,10 @@ describe("BidiAdapter state", () => {
           )
         })
       })
-      const owned = yield* Navigation.navigate(state, page.id, "http://owned.example/", { referrer: Option.none() })
+      const owned = yield* Navigation.navigate(state, page.id, "http://owned.example/", {
+        referrer: Option.none(),
+        referrerPolicy: Option.none()
+      })
       const first = yield* Effect.forkChild(Navigation.traverse(state, page.id, -1))
       yield* Deferred.await(entered[0])
       const second = yield* Effect.forkChild(Navigation.traverse(state, page.id, -1))
@@ -1529,13 +1709,18 @@ describe("BidiAdapter state", () => {
         const event = (method: string, navigation: string, url: string) =>
           handlers.apply(method, { context: "C1", navigation, url, timestamp: 1 }, { state })
         // Identical wire prefix in both cases: the reply has not yet established ownership.
-        const running = yield* Effect.forkChild(Navigation.navigate(state, page.id, first, { referrer: Option.none() }))
+        const running = yield* Effect.forkChild(
+          Navigation.navigate(state, page.id, first, { referrer: Option.none(), referrerPolicy: Option.none() })
+        )
         yield* Deferred.await(entered)
         const reserved = page.expected.list[0]!.id
         event("browsingContext.navigationCommitted", "error", errorUrl)
         // Unknown identity alone must not hide the actual current error document.
         assert.strictEqual(page.document!.url, errorUrl)
-        const newer = yield* Navigation.navigate(state, page.id, second, { referrer: Option.none() })
+        const newer = yield* Navigation.navigate(state, page.id, second, {
+          referrer: Option.none(),
+          referrerPolicy: Option.none()
+        })
         event("browsingContext.navigationStarted", "newer", second)
         event("browsingContext.navigationCommitted", "newer", second)
         yield* state.buffer.flush
@@ -1606,11 +1791,16 @@ describe("BidiAdapter state", () => {
         )
       })
       const handlers = Navigation.register(Kit.handlers<State.Event>())
-      const prior = yield* Navigation.navigate(state, page.id, url, { referrer: Option.none() })
+      const prior = yield* Navigation.navigate(state, page.id, url, {
+        referrer: Option.none(),
+        referrerPolicy: Option.none()
+      })
       yield* state.buffer.flush
       const published = JSON.stringify(facts)
       const count = facts.length
-      const running = yield* Effect.forkChild(Navigation.navigate(state, page.id, url, { referrer: Option.none() }))
+      const running = yield* Effect.forkChild(
+        Navigation.navigate(state, page.id, url, { referrer: Option.none(), referrerPolicy: Option.none() })
+      )
       yield* Deferred.await(entered)
       handlers.apply("browsingContext.navigationCommitted", {
         context: "C1",
@@ -1666,7 +1856,9 @@ describe("BidiAdapter state", () => {
           event("browsingContext.navigationStarted", info("prior", 1))
           event("browsingContext.navigationCommitted", info("prior", 2))
         }
-        const running = yield* Effect.forkChild(Navigation.navigate(state, page.id, url, { referrer: Option.none() }))
+        const running = yield* Effect.forkChild(
+          Navigation.navigate(state, page.id, url, { referrer: Option.none(), referrerPolicy: Option.none() })
+        )
         yield* Deferred.await(entered)
         const reserved = page.expected.list[0]!.id
         if (outcome === "nightly") event("browsingContext.navigationFailed", info("prior", 9))
@@ -1738,6 +1930,96 @@ describe("BidiAdapter state", () => {
       }))
   }
 
+  // Reduced from Firefox 158's recorded traffic: a navigate sent as the previous document's load fires, to a host
+  // that doesn't resolve, never gets its reply. Firefox restarts the navigation under a second identity, or tags the
+  // old load with an identity it never starts, and commits the error page; the command stays unanswered.
+  for (const sequence of ["restarted", "single start", "replied"] as const) {
+    it.effect(`ends a navigation to an unresolvable host from its error page when Firefox ${sequence === "replied" ? "replies" : `never replies, ${sequence}`}`, () =>
+      Effect.gen(function*() {
+        const prior = "http://proxy.test/apex"
+        const url = "http://sub.proxy.test/subdomain"
+        const errorUrl = "about:neterror?e=dnsNotFound&u=" + encodeURIComponent(url)
+        const entered = yield* Deferred.make<void>()
+        const release = yield* Deferred.make<void>()
+        const { facts, page, state } = yield* withPage({
+          "browsingContext.navigate": Effect.gen(function*() {
+            yield* Deferred.succeed(entered, undefined)
+            yield* Deferred.await(release)
+            if (sequence !== "replied") return yield* Effect.never
+            return yield* Effect.fail(
+              new Protocol.ProtocolError({
+                reason: new Protocol.Rejected({
+                  method: "browsingContext.navigate",
+                  reason: "Unrecognized",
+                  code: "unknown error",
+                  description: "NS_ERROR_UNKNOWN_HOST"
+                })
+              })
+            )
+          })
+        })
+        const handlers = Contexts.register(Network.register(Navigation.register(Kit.handlers<State.Event>())))
+        const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+        const info = (navigation: string, timestamp: number, at = url) => ({
+          context: "C1",
+          navigation,
+          url: at,
+          timestamp
+        })
+        // The previous goto resolved at its commit, before its document's load
+        event("browsingContext.navigationStarted", info("prior", 1, prior))
+        event("browsingContext.navigationCommitted", info("prior", 2, prior))
+        event("browsingContext.domContentLoaded", info("prior", 3, prior))
+        const running = yield* Effect.forkChild(
+          Navigation.navigate(state, page.id, url, { referrer: Option.none(), referrerPolicy: Option.none() })
+        )
+        yield* Deferred.await(entered)
+        const reserved = page.expected.list[0]!.id
+        event("browsingContext.navigationFailed", info("prior", 9, prior))
+        const request = {
+          ...info("A", 11),
+          redirectCount: 0,
+          isBlocked: false,
+          request: { request: "request", url, method: "GET", headers: [], destination: "document", bodySize: 0 }
+        }
+        if (sequence === "restarted") {
+          event("browsingContext.navigationStarted", info("A", 10))
+          event("network.beforeRequestSent", request)
+          event("browsingContext.load", info("A", 8, prior))
+          event("browsingContext.navigationStarted", info("B", 12))
+          event("network.fetchError", { ...request, timestamp: 13, errorText: "NS_ERROR_UNKNOWN_HOST" })
+          event("browsingContext.navigationCommitted", info("B", 14, errorUrl))
+          event("browsingContext.domContentLoaded", info("B", 15, errorUrl))
+        } else {
+          event("browsingContext.load", info("unseen", 8, prior))
+          event("browsingContext.navigationStarted", info("A", 10))
+          event("network.beforeRequestSent", request)
+          event("network.fetchError", { ...request, timestamp: 13, errorText: "NS_ERROR_UNKNOWN_HOST" })
+          event("browsingContext.navigationCommitted", info("A", 14, errorUrl))
+          event("browsingContext.domContentLoaded", info("A", 15, errorUrl))
+        }
+        if (sequence === "replied") yield* Deferred.succeed(release, undefined)
+        yield* state.buffer.flush
+        // The command settles without its reply, or with it, and waits on nothing else: no clock advances here
+        const settled = yield* Fiber.await(running).pipe(Effect.timeoutOption("1 second"), Effect.forkChild)
+        yield* TestClock.adjust("1 second")
+        const exit = yield* Fiber.join(settled)
+        assert.isTrue(Option.isSome(exit) && Exit.isSuccess(exit.value))
+        assert.strictEqual(Option.isSome(exit) && Exit.isSuccess(exit.value) && exit.value.value, reserved)
+        const ends = facts.filter((fact) => fact._tag === "NavigationEnded").filter((fact) =>
+          fact.navigation === reserved
+        )
+        assert.lengthOf(ends, 1)
+        assert.strictEqual(ends[0]!.outcome._tag, "Failed")
+        assert.strictEqual(page.document!.url, errorUrl)
+        const errorDocument = facts.filter((fact) => fact._tag === "DocumentCommitted").at(-1)!
+        assert.strictEqual(errorNavigation(facts, errorDocument), reserved)
+        assert.isEmpty(page.expected.list)
+        assert.isEmpty(page.navigationCommands)
+        assert.isEmpty(page.pendingTerminals)
+      }))
+  }
+
   // Reduced from Firefox 158's recorded 204 sent before the previous page's load: the stale load,
   // tagged A, arrives before A's start, and B then starts the same navigation again.
   it.effect("correlates Firefox's stale load that arrives before the start it names", () =>
@@ -1767,7 +2049,9 @@ describe("BidiAdapter state", () => {
       const info = (navigation: string, timestamp: number) => ({ context: "C1", navigation, url, timestamp })
       event("browsingContext.navigationStarted", { ...info("prior", 1), url: prior })
       event("browsingContext.navigationCommitted", { ...info("prior", 2), url: prior })
-      const running = yield* Effect.forkChild(Navigation.navigate(state, page.id, url, { referrer: Option.none() }))
+      const running = yield* Effect.forkChild(
+        Navigation.navigate(state, page.id, url, { referrer: Option.none(), referrerPolicy: Option.none() })
+      )
       yield* Deferred.await(entered)
       const reserved = page.expected.list[0]!.id
       event("browsingContext.navigationFailed", { ...info("prior", 8), url: prior })
@@ -1802,6 +2086,166 @@ describe("BidiAdapter state", () => {
       assert.isEmpty(page.pendingTerminals)
     }))
 
+  for (const pendingReply of [true, false]) {
+    it.effect(`keeps same-millisecond committed document readiness with the command reply ${pendingReply ? "pending" : "received"}`, () =>
+      Effect.gen(function*() {
+        const url = "data:text/html,Ready"
+        const entered = yield* Deferred.make<void>()
+        const release = yield* Deferred.make<void>()
+        const { facts, page, state } = yield* withPage({
+          "browsingContext.navigate": Effect.gen(function*() {
+            yield* Deferred.succeed(entered, undefined)
+            yield* Deferred.await(release)
+            return { navigation: "fast", url }
+          })
+        })
+        const handlers = Navigation.register(Kit.handlers<State.Event>())
+        const event = (method: string) =>
+          handlers.apply(method, { context: "C1", navigation: "fast", url, timestamp: 10 }, { state })
+        const running = yield* Effect.forkChild(
+          Navigation.navigate(state, page.id, url, { referrer: Option.none(), referrerPolicy: Option.none() })
+        )
+        yield* Deferred.await(entered)
+        event("browsingContext.navigationStarted")
+        event("browsingContext.navigationCommitted")
+        if (!pendingReply) {
+          yield* Deferred.succeed(release, undefined)
+          yield* Fiber.join(running)
+        }
+        event("browsingContext.domContentLoaded")
+        event("browsingContext.load")
+        yield* state.buffer.flush
+        assert.deepStrictEqual(
+          facts.filter((fact) => fact._tag === "DocumentReadiness"),
+          [
+            { _tag: "DocumentReadiness", document: page.document!.id, readiness: "interactive" },
+            { _tag: "DocumentReadiness", document: page.document!.id, readiness: "complete" }
+          ]
+        )
+        assert.isTrue(page.document!.complete)
+        if (pendingReply) {
+          yield* Deferred.succeed(release, undefined)
+          yield* Fiber.join(running)
+        }
+      }))
+  }
+
+  // Reduced from Firefox 158's recorded 204: its timestamps are whole milliseconds, so the stale load tagged A can carry
+  // A's start time exactly, whether it arrives after that start or before it. B then starts the same navigation again.
+  for (const order of ["after", "before"] as const) {
+    it.effect(`correlates Firefox's stale load stamped in the same millisecond as the start it names, ${order} it`, () =>
+      Effect.gen(function*() {
+        const prior = "http://example.test/start"
+        const url = "http://example.test/204"
+        const entered = yield* Deferred.make<void>()
+        const release = yield* Deferred.make<void>()
+        const { facts, page, state } = yield* withPage({
+          "browsingContext.navigate": Effect.gen(function*() {
+            yield* Deferred.succeed(entered, undefined)
+            yield* Deferred.await(release)
+            return yield* Effect.fail(
+              new Protocol.ProtocolError({
+                reason: new Protocol.Rejected({
+                  method: "browsingContext.navigate",
+                  reason: "Unrecognized",
+                  code: "unknown error",
+                  description: "NS_BINDING_ABORTED"
+                })
+              })
+            )
+          })
+        })
+        const handlers = Contexts.register(Network.register(Navigation.register(Kit.handlers<State.Event>())))
+        const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+        const info = (navigation: string, timestamp: number) => ({ context: "C1", navigation, url, timestamp })
+        event("browsingContext.navigationStarted", { ...info("prior", 1), url: prior })
+        event("browsingContext.navigationCommitted", { ...info("prior", 2), url: prior })
+        const running = yield* Effect.forkChild(
+          Navigation.navigate(state, page.id, url, { referrer: Option.none(), referrerPolicy: Option.none() })
+        )
+        yield* Deferred.await(entered)
+        const reserved = page.expected.list[0]!.id
+        event("browsingContext.navigationFailed", { ...info("prior", 8), url: prior })
+        const params = {
+          ...info("A", 10),
+          redirectCount: 0,
+          isBlocked: false,
+          request: { request: "request", url, method: "GET", headers: [], destination: "document", bodySize: 0 }
+        }
+        if (order === "before") event("browsingContext.load", { ...info("A", 10), url: prior })
+        event("browsingContext.navigationStarted", info("A", 10))
+        event("network.beforeRequestSent", params)
+        if (order === "after") event("browsingContext.load", { ...info("A", 10), url: prior })
+        event("browsingContext.navigationStarted", info("B", 19))
+        event("network.responseStarted", {
+          ...params,
+          response: { url, status: 204, statusText: "", protocol: "HTTP/1.1", headers: [], fromCache: false }
+        })
+        event("network.fetchError", { ...params, errorText: "NS_BINDING_ABORTED" })
+        yield* Deferred.succeed(release, undefined)
+        yield* Fiber.join(running)
+        event("browsingContext.navigationFailed", info("B", 21))
+        yield* state.buffer.flush
+        const ends = facts.filter((fact) => fact._tag === "NavigationEnded").filter((fact) =>
+          fact.navigation === reserved
+        )
+        assert.deepStrictEqual(ends.map((fact) => fact.outcome._tag), ["NoContent"])
+        assert.strictEqual(state.requests.get("request")!.navigation!.id, reserved)
+        assert.isEmpty(page.navigations)
+        assert.isEmpty(state.navigations)
+        assert.isEmpty(page.expected.list)
+        assert.isEmpty(page.commandNavigations)
+        assert.isEmpty(page.pendingTerminals)
+      }))
+  }
+
+  // Captured from Firefox 158 on macOS: a popup opened on a slow page announces that first load only after a goto was
+  // sent to it, and fails it when the goto replaces it. The late start is for another URL than the goto's.
+  it.effect("leaves a command's navigation to its own URL when another URL's start arrives first", () =>
+    Effect.gen(function*() {
+      const slow = "http://example.test/slow-page"
+      const url = "http://example.test/fixture?html=Arrived"
+      const entered = yield* Deferred.make<void>()
+      const release = yield* Deferred.make<void>()
+      const { facts, page, state } = yield* withPage({
+        "browsingContext.navigate": Effect.gen(function*() {
+          yield* Deferred.succeed(entered, undefined)
+          yield* Deferred.await(release)
+          return { navigation: "goto", url }
+        })
+      })
+      const handlers = Contexts.register(Network.register(Navigation.register(Kit.handlers<State.Event>())))
+      const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+      const info = (navigation: string, timestamp: number) => ({ context: "C1", navigation, url, timestamp })
+      const running = yield* Effect.forkChild(
+        Navigation.navigate(state, page.id, url, { referrer: Option.none(), referrerPolicy: Option.none() })
+      )
+      yield* Deferred.await(entered)
+      const reserved = page.expected.list[0]!.id
+      event("browsingContext.navigationStarted", { ...info("first", 1), url: slow })
+      event("browsingContext.navigationFailed", { ...info("first", 2), url: slow })
+      event("browsingContext.navigationStarted", info("goto", 3))
+      event("browsingContext.navigationCommitted", info("goto", 4))
+      yield* Deferred.succeed(release, undefined)
+      assert.strictEqual(yield* Fiber.join(running), reserved)
+      event("browsingContext.load", info("goto", 5))
+      yield* state.buffer.flush
+      const ends = facts.filter((fact) => fact._tag === "NavigationEnded")
+      assert.deepStrictEqual(
+        ends.filter((fact) => fact.navigation === reserved).map((fact) => fact.outcome._tag),
+        ["Committed"]
+      )
+      const started = facts.filter((fact) => fact._tag === "NavigationStarted")
+      const first = started.find((fact) => fact.url === slow)!
+      assert.notStrictEqual(first.navigation, reserved)
+      assert.deepStrictEqual(
+        ends.filter((fact) => fact.navigation === first.navigation).map((fact) => fact.outcome._tag),
+        ["Failed"]
+      )
+      assert.isEmpty(page.expected.list)
+      assert.isEmpty(page.commandNavigations)
+    }))
+
   // Reduced from Firefox 158 navigating twice to the same fixture before its first load:
   // the delayed load names A before A starts, B commits, and the successful command replies with A.
   it.effect("correlates an early stale load when the replacement commits and the command replies with the first identity", () =>
@@ -1821,7 +2265,9 @@ describe("BidiAdapter state", () => {
       const info = (navigation: string, timestamp: number) => ({ context: "C1", navigation, url, timestamp })
       event("browsingContext.navigationStarted", info("prior", 762))
       event("browsingContext.navigationCommitted", info("prior", 818))
-      const running = yield* Effect.forkChild(Navigation.navigate(state, page.id, url, { referrer: Option.none() }))
+      const running = yield* Effect.forkChild(
+        Navigation.navigate(state, page.id, url, { referrer: Option.none(), referrerPolicy: Option.none() })
+      )
       yield* Deferred.await(entered)
       const reserved = page.expected.list[0]!.id
       event("browsingContext.domContentLoaded", info("prior", 823))
@@ -2051,7 +2497,9 @@ describe("BidiAdapter state", () => {
           })
           const handlers = Network.register(Navigation.register(Kit.handlers<State.Event>()))
           const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
-          const running = yield* Effect.forkChild(Navigation.navigate(state, page.id, url, { referrer: Option.none() }))
+          const running = yield* Effect.forkChild(
+            Navigation.navigate(state, page.id, url, { referrer: Option.none(), referrerPolicy: Option.none() })
+          )
           yield* Deferred.await(entered)
           const reserved = page.expected.list[0]!.id
           // An unrelated unidentified terminal event must not hold this start or its network consumers.
@@ -2173,10 +2621,13 @@ describe("BidiAdapter state", () => {
           const event = (method: string, navigation: string, url: string) =>
             handlers.apply(method, { context: target.bidi, navigation, url, timestamp: 1 }, { state })
           const prior = association
-            ? yield* Navigation.navigate(state, target.id, first, { referrer: Option.none() })
+            ? yield* Navigation.navigate(state, target.id, first, {
+              referrer: Option.none(),
+              referrerPolicy: Option.none()
+            })
             : undefined
           const running = yield* Effect.forkChild(
-            Navigation.navigate(state, target.id, first, { referrer: Option.none() })
+            Navigation.navigate(state, target.id, first, { referrer: Option.none(), referrerPolicy: Option.none() })
           )
           yield* Deferred.await(entered)
           const reserved = target.expected.list[0]!.id
@@ -2187,7 +2638,10 @@ describe("BidiAdapter state", () => {
           const oldDocument = Option.getOrThrow(fold.document(oldId))
           assert.strictEqual((yield* oldDocument.state.get).url, errorUrl)
           assert.strictEqual(Option.getOrThrow(yield* fold.documentOf(target.id)), oldId)
-          yield* Navigation.navigate(state, target.id, second, { referrer: Option.none() })
+          yield* Navigation.navigate(state, target.id, second, {
+            referrer: Option.none(),
+            referrerPolicy: Option.none()
+          })
           event("browsingContext.navigationStarted", "newer", second)
           event("browsingContext.navigationCommitted", "newer", second)
           event("browsingContext.load", "newer", second)
@@ -2262,10 +2716,15 @@ describe("BidiAdapter state", () => {
       const handlers = Navigation.register(Kit.handlers<State.Event>())
       const event = (method: string, navigation: string) =>
         handlers.apply(method, { context: "C1", navigation, url, timestamp: 1 }, { state })
-      const running = yield* Effect.forkChild(Navigation.navigate(state, page.id, url, { referrer: Option.none() }))
+      const running = yield* Effect.forkChild(
+        Navigation.navigate(state, page.id, url, { referrer: Option.none(), referrerPolicy: Option.none() })
+      )
       yield* Deferred.await(entered)
       const first = page.expected.list[0]!.id
-      const second = yield* Navigation.navigate(state, page.id, url, { referrer: Option.none() })
+      const second = yield* Navigation.navigate(state, page.id, url, {
+        referrer: Option.none(),
+        referrerPolicy: Option.none()
+      })
       event("browsingContext.fragmentNavigated", "second")
       yield* Deferred.succeed(release, undefined)
       assert.strictEqual(yield* Fiber.join(running), first)
@@ -2309,15 +2768,20 @@ describe("BidiAdapter state", () => {
             timestamp: 1
           }, { state })
         const live = source === "live"
-          ? yield* Navigation.navigate(state, page.id, url, { referrer: Option.none() }) :
+          ? yield* Navigation.navigate(state, page.id, url, {
+            referrer: Option.none(),
+            referrerPolicy: Option.none()
+          }) :
           undefined
         if (source === "live") event("browsingContext.navigationStarted", "first")
-        const running = yield* Effect.forkChild(Navigation.navigate(state, page.id, url, { referrer: Option.none() }))
+        const running = yield* Effect.forkChild(
+          Navigation.navigate(state, page.id, url, { referrer: Option.none(), referrerPolicy: Option.none() })
+        )
         yield* Deferred.await(entered)
         const held = page.expected.list[0]!.id
         const bound = source === "live" ?
           undefined
-          : yield* Navigation.navigate(state, page.id, url, { referrer: Option.none() })
+          : yield* Navigation.navigate(state, page.id, url, { referrer: Option.none(), referrerPolicy: Option.none() })
         if (source === "history") {
           // History carries no protocol navigation identity: it can claim one matching expectation,
           // while the exact reply binding for the other command remains its own.
@@ -2485,7 +2949,7 @@ describe("BidiAdapter state", () => {
     const scenario of [
       { name: "matches an ordinary error-page commit to its command reply id", started: false, matches: true },
       { name: "keeps a started navigation correlated through a redirected error page", started: true, matches: false },
-      { name: "keeps redirect URL fallback on navigationStarted", started: true, matches: true }
+      { name: "keeps a started navigation correlated through its own error page", started: true, matches: true }
     ]
   ) {
     it.effect(scenario.name, () =>
@@ -2497,16 +2961,17 @@ describe("BidiAdapter state", () => {
         const url = "http://example.com/"
         const reserved = scenario.started
           ? Kit.expect(state.ids, page.expected, url)
-          : yield* Navigation.navigate(state, page.id, url, { referrer: Option.none() })
+          : yield* Navigation.navigate(state, page.id, url, { referrer: Option.none(), referrerPolicy: Option.none() })
         const next = Kit.expect(state.ids, page.expected, "http://next.example/")
         const errorUrl = "about:neterror?e=dnsNotFound&u=" +
           encodeURIComponent(scenario.matches ? url : "http://redirect.example/")
         if (scenario.started) {
+          // The start names the URL the command asked for; a redirect shows only in the network events and the commit
           handlers.apply("browsingContext.navigationStarted", {
             context: "C1",
             navigation: "N1",
             timestamp: 1,
-            url: "http://redirect.example/"
+            url
           }, { state })
           assert.strictEqual(state.navigations.get("N1")?.id, reserved)
         }
@@ -2569,9 +3034,15 @@ describe("BidiAdapter state", () => {
             event("browsingContext.navigationCommitted", "own", late ? url : errorUrl)
           }
           const refused = late
-            ? yield* Navigation.navigate(state, page.id, url, { referrer: Option.none() })
+            ? yield* Navigation.navigate(state, page.id, url, {
+              referrer: Option.none(),
+              referrerPolicy: Option.none()
+            })
             : undefined
-          const reserved = yield* Navigation.navigate(state, page.id, url, { referrer: Option.none() })
+          const reserved = yield* Navigation.navigate(state, page.id, url, {
+            referrer: Option.none(),
+            referrerPolicy: Option.none()
+          })
           if (!beforeReply) deliver()
           yield* state.buffer.flush
           const ended = facts.filter((fact) => fact._tag === "NavigationEnded").filter((fact) =>
@@ -2626,7 +3097,10 @@ describe("BidiAdapter state", () => {
         handlers.apply(method, { context: "C1", timestamp: 1, ...params }, { state })
       // Synthesized ordering, not captured protocol traffic.
       // The first navigation becomes a download, which ends it before the next command is sent.
-      const first = yield* Navigation.navigate(state, page.id, noContent, { referrer: Option.none() })
+      const first = yield* Navigation.navigate(state, page.id, noContent, {
+        referrer: Option.none(),
+        referrerPolicy: Option.none()
+      })
       event("browsingContext.navigationStarted", { navigation: "n1", url: noContent })
       event("browsingContext.downloadWillBegin", {
         navigation: "n1",
@@ -2637,7 +3111,7 @@ describe("BidiAdapter state", () => {
       // The next command's reply is held. A late terminal event for the ended first navigation arrives,
       // then the download navigation starts, and its download begins.
       const running = yield* Effect.forkChild(
-        Navigation.navigate(state, page.id, download, { referrer: Option.none() })
+        Navigation.navigate(state, page.id, download, { referrer: Option.none(), referrerPolicy: Option.none() })
       )
       yield* Deferred.await(entered)
       event("browsingContext.navigationFailed", { navigation: "n1", url: noContent })
@@ -2704,11 +3178,13 @@ describe("BidiAdapter state", () => {
       const handlers = Navigation.register(Kit.handlers<State.Event>())
       const event = (method: string, navigation: string, url: string) =>
         handlers.apply(method, { context: "C1", navigation, url, timestamp: 1 }, { state })
-      yield* Navigation.navigate(state, page.id, refusedUrl, { referrer: Option.none() })
+      yield* Navigation.navigate(state, page.id, refusedUrl, { referrer: Option.none(), referrerPolicy: Option.none() })
       // Synthesized ordering, not captured protocol traffic.
       // The first command's reply is held. Its navigation starts, the refused navigation's late error page
       // arrives and is held, and the first navigation commits behind it.
-      const running = yield* Effect.forkChild(Navigation.navigate(state, page.id, first, { referrer: Option.none() }))
+      const running = yield* Effect.forkChild(
+        Navigation.navigate(state, page.id, first, { referrer: Option.none(), referrerPolicy: Option.none() })
+      )
       yield* Deferred.await(entered)
       event("browsingContext.navigationStarted", "na", first)
       event(
@@ -2718,7 +3194,10 @@ describe("BidiAdapter state", () => {
       )
       event("browsingContext.navigationCommitted", "na", first)
       // On the wire the first navigation has committed when the second starts.
-      const reserved = yield* Navigation.navigate(state, page.id, second, { referrer: Option.none() })
+      const reserved = yield* Navigation.navigate(state, page.id, second, {
+        referrer: Option.none(),
+        referrerPolicy: Option.none()
+      })
       event("browsingContext.navigationStarted", "nb", second)
       yield* Deferred.succeed(release, undefined)
       const firstId = yield* Fiber.join(running)
@@ -2779,9 +3258,12 @@ describe("BidiAdapter state", () => {
           const event = (method: string, navigation: string, url: string) =>
             handlers.apply(method, { context: "C1", navigation, url, timestamp: 1 }, { state })
           startSecond = () => event("browsingContext.navigationStarted", "nb", second)
-          const refused = yield* Navigation.navigate(state, page.id, refusedUrl, { referrer: Option.none() })
+          const refused = yield* Navigation.navigate(state, page.id, refusedUrl, {
+            referrer: Option.none(),
+            referrerPolicy: Option.none()
+          })
           const running = yield* Effect.forkChild(
-            Navigation.navigate(state, page.id, first, { referrer: Option.none() })
+            Navigation.navigate(state, page.id, first, { referrer: Option.none(), referrerPolicy: Option.none() })
           )
           yield* Deferred.await(entered)
           const firstReserved = page.expected.list.find((entry) => entry.url === first)!.id
@@ -2790,7 +3272,7 @@ describe("BidiAdapter state", () => {
           event("browsingContext.navigationCommitted", "browser-refused", errorUrl)
           if (commitFirst) event("browsingContext.navigationCommitted", "na", first)
           const secondRunning = yield* Effect.forkChild(
-            Navigation.navigate(state, page.id, second, { referrer: Option.none() })
+            Navigation.navigate(state, page.id, second, { referrer: Option.none(), referrerPolicy: Option.none() })
           )
           yield* Deferred.await(secondEntered)
           if (!commitFirst) event("browsingContext.navigationCommitted", "na", first)
@@ -2855,12 +3337,17 @@ describe("BidiAdapter state", () => {
       const handlers = Navigation.register(Kit.handlers<State.Event>())
       const event = (method: string, navigation: string, url: string) =>
         handlers.apply(method, { context: "C1", navigation, url, timestamp: 1 }, { state })
-      const running = yield* Effect.forkChild(Navigation.navigate(state, page.id, first, { referrer: Option.none() }))
+      const running = yield* Effect.forkChild(
+        Navigation.navigate(state, page.id, first, { referrer: Option.none(), referrerPolicy: Option.none() })
+      )
       yield* Deferred.await(entered)
       const firstReserved = page.expected.list[0]!.id
       event("browsingContext.navigationStarted", "na", first)
       event("browsingContext.navigationCommitted", "older", "about:neterror?e=dnsNotFound&u=http://older.example/")
-      const secondReserved = yield* Navigation.navigate(state, page.id, second, { referrer: Option.none() })
+      const secondReserved = yield* Navigation.navigate(state, page.id, second, {
+        referrer: Option.none(),
+        referrerPolicy: Option.none()
+      })
       event("browsingContext.navigationStarted", "nb", second)
       assert.strictEqual(state.navigations.get("nb")?.id, secondReserved)
       assert.isNotEmpty(page.pendingTerminals)
@@ -2906,11 +3393,16 @@ describe("BidiAdapter state", () => {
         handlers.apply(method, { context: "C1", navigation, url, timestamp: 1 }, { state })
       // Synthesized ordering, not captured protocol traffic.
       // The first command's error page commits, unannounced, before the first command's reply.
-      const running = yield* Effect.forkChild(Navigation.navigate(state, page.id, first, { referrer: Option.none() }))
+      const running = yield* Effect.forkChild(
+        Navigation.navigate(state, page.id, first, { referrer: Option.none(), referrerPolicy: Option.none() })
+      )
       yield* Deferred.await(entered)
       event("browsingContext.navigationCommitted", "na", errorUrl)
       // A second command overlaps it; its navigation starts before the first command's reply.
-      const reserved = yield* Navigation.navigate(state, page.id, second, { referrer: Option.none() })
+      const reserved = yield* Navigation.navigate(state, page.id, second, {
+        referrer: Option.none(),
+        referrerPolicy: Option.none()
+      })
       event("browsingContext.navigationStarted", "nb", second)
       yield* Deferred.succeed(release, undefined)
       const refused = yield* Fiber.join(running)
@@ -2963,7 +3455,7 @@ describe("BidiAdapter state", () => {
             const event = (method: string, navigation: string, url: string) =>
               handlers.apply(method, { context: "C1", navigation, url, timestamp: 1 }, { state })
             const running = yield* Effect.forkChild(
-              Navigation.navigate(state, page.id, first, { referrer: Option.none() })
+              Navigation.navigate(state, page.id, first, { referrer: Option.none(), referrerPolicy: Option.none() })
             )
             yield* Deferred.await(entered)
             const firstReserved = page.expected.list[0]!.id
@@ -2975,7 +3467,10 @@ describe("BidiAdapter state", () => {
               )
             }
             event("browsingContext.navigationCommitted", "na", errorUrl)
-            const secondReserved = yield* Navigation.navigate(state, page.id, second, { referrer: Option.none() })
+            const secondReserved = yield* Navigation.navigate(state, page.id, second, {
+              referrer: Option.none(),
+              referrerPolicy: Option.none()
+            })
             event("browsingContext.navigationStarted", "nb", second)
             assert.isNotEmpty(page.pendingTerminals)
             if (newerCommitsFirst) {
@@ -3066,7 +3561,7 @@ describe("BidiAdapter state", () => {
             url: "about:neterror?e=dnsNotFound&u=" + encodeURIComponent(url)
           }, { state })
         const running = yield* Effect.forkChild(Effect.exit(
-          Navigation.navigate(state, page.id, url, { referrer: Option.none() })
+          Navigation.navigate(state, page.id, url, { referrer: Option.none(), referrerPolicy: Option.none() })
         ))
         yield* Deferred.await(entered)
         if (mode === "interrupted") yield* Fiber.interrupt(running)
@@ -3119,7 +3614,10 @@ describe("BidiAdapter state", () => {
           event("browsingContext.navigationFailed", url)
           event("browsingContext.navigationCommitted", "about:neterror?e=dnsNotFound&u=" + encodeURIComponent(url))
         }
-        const reserved = yield* Navigation.navigate(state, page.id, url, { referrer: Option.none() })
+        const reserved = yield* Navigation.navigate(state, page.id, url, {
+          referrer: Option.none(),
+          referrerPolicy: Option.none()
+        })
         if (!beforeReply) deliver()
         yield* state.buffer.flush
         const ended = facts.filter((fact) => fact._tag === "NavigationEnded")
@@ -3175,7 +3673,10 @@ describe("BidiAdapter state", () => {
       const { page, state } = yield* withPage({
         "browsingContext.navigate": { navigation: "own", url: "http://example.com/" }
       })
-      yield* Navigation.navigate(state, page.id, "http://example.com/", { referrer: Option.none() })
+      yield* Navigation.navigate(state, page.id, "http://example.com/", {
+        referrer: Option.none(),
+        referrerPolicy: Option.none()
+      })
       assert.strictEqual(page.commandNavigations.size, 1)
       Tree.removeNavigable(state, page, new Target.PageClosed({ by: "command" }), "test")
       assert.isEmpty(page.commandNavigations)
@@ -3667,7 +4168,8 @@ describe("BidiAdapter state", () => {
         clip: Option.none(),
         fullPage: false,
         scale: "device",
-        omitBackground: false
+        omitBackground: false,
+        clipScale: 1
       }).pipe(Effect.flip)
       assert.strictEqual(error.reason._tag, "Protocol")
     }))
@@ -4135,6 +4637,7 @@ describe("BiDi request body identity", () => {
         url: "http://site.test/send" as Request.NetworkRequest["url"],
         headers: Headers.empty,
         resourceType: "fetch",
+        cause: Option.none(),
         initiator: { _tag: "Unattributed" },
         at: 0 as Request.NetworkRequest["at"]
       })
@@ -5080,7 +5583,7 @@ describe("BiDi frame removal without contextDestroyed", () => {
         yield* destroyRealms()
         yield* settle
         assert.strictEqual(commands.length, phase === "parent reply" ? 1 : 2)
-        page.closeRequested = true
+        page.closeRequested = new Target.PageClosed({ by: "command" })
         yield* Deferred.succeed(reply, phase === "parent reply" ? evaluated : tree([]))
         yield* settle
         assert.isFalse(frame.removed, "the page's teardown must supply the frame's close reason")
@@ -5236,4 +5739,62 @@ describe("BiDi adopted popup openers", () => {
       )
       assert.strictEqual(state.reservedIds.size, 0)
     })))
+})
+
+describe("BiDi carried header lifetime", () => {
+  it.effect("releases a carried manual redirect when its page closes", () =>
+    Effect.gen(function*() {
+      const { state, page, sent } = yield* withPage({ "network.addIntercept": { intercept: "carry" } })
+      const registration = state.ids.registration()
+      state.intercepts.set(registration, {
+        registration,
+        bidi: "route" as State.InterceptEntry["bidi"],
+        scope: { _tag: "Browser" },
+        globs: [],
+        phases: ["request"]
+      })
+      const handlers = Network.register(Kit.handlers<State.Event>())
+      const params = {
+        context: "C1",
+        userContext: "default",
+        navigation: null,
+        timestamp: 1,
+        redirectCount: 0,
+        isBlocked: true,
+        intercepts: ["route"],
+        request: {
+          request: "manual",
+          url: "http://site.test/redirect",
+          method: "GET",
+          headers: [],
+          destination: "",
+          bodySize: 0
+        },
+        response: {
+          url: "http://site.test/redirect",
+          status: 302,
+          statusText: "Found",
+          protocol: "HTTP/1.1",
+          headers: [{ name: "Location", value: { type: "string", value: "/next" } }],
+          fromCache: false,
+          bytesReceived: 0
+        }
+      }
+      handlers.apply("network.beforeRequestSent", params, { state })
+      yield* Obligations.resolve(state, [...state.obligations.keys()][0]!, {
+        _tag: "Continue",
+        overrides: Option.some({ headers: { "x-chain": "1" } })
+      })
+      handlers.apply("network.responseStarted", { ...params, isBlocked: false }, { state })
+      handlers.apply("network.responseCompleted", { ...params, isBlocked: false }, { state })
+      Tree.removeNavigable(
+        state,
+        page,
+        new Target.PageClosed({ by: "command" }),
+        "bidi:browsingContext.contextDestroyed"
+      )
+      yield* state.buffer.flush
+      assert.strictEqual(state.carried.size, 0)
+      assert.include(sent, "network.removeIntercept")
+    }))
 })
