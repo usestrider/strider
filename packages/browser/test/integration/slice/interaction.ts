@@ -4876,6 +4876,62 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
       )
 
       it.effect(
+        "sets a folder when a shadow root stops change events during capture",
+        () =>
+          Effect.gen(function*() {
+            if (!(yield* supports("upload.folders"))) return
+            const folder = yield* folderOnDisk
+            const { url } = yield* fixture(() =>
+              `<div id="host"></div><script>
+                const root = document.getElementById('host').attachShadow({mode: 'open'});
+                root.innerHTML = '<input id="d" type="file" webkitdirectory>';
+                root.addEventListener('change', event => event.stopImmediatePropagation(), true);
+              </script>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url)
+              const result = yield* page.locator("#d").setInputFiles(FileInput.local(folder)).pipe(Effect.exit)
+              assert.strictEqual(
+                yield* page.evaluateInMainWorld(() =>
+                  (document.getElementById("host")!.shadowRoot!.querySelector("#d") as HTMLInputElement).files!.length
+                ),
+                2
+              )
+              assert.isTrue(Exit.isSuccess(result), "The shadow input holds its files, but setting them failed")
+            }))
+          }),
+        timeout
+      )
+
+      it.effect(
+        "sets a folder after document.open replaces the document",
+        () =>
+          Effect.gen(function*() {
+            if (!(yield* supports("upload.folders"))) return
+            const folder = yield* folderOnDisk
+            const { url } = yield* fixture(() => `<p>before replacement</p>`)
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              yield* page.evaluateInMainWorld(() => {
+                document.open()
+                document.write("<input id=\"d\" type=\"file\" webkitdirectory>")
+                document.close()
+              })
+              const result = yield* page.locator("#d").setInputFiles(FileInput.local(folder)).pipe(Effect.exit)
+              const name = path.basename(folder)
+              assert.deepStrictEqual(yield* page.evaluateInMainWorld(chosenFiles), [
+                [`${name}/a.txt`, 1],
+                [`${name}/sub/b.txt`, 2]
+              ])
+              assert.isTrue(Exit.isSuccess(result), "The replacement input holds its files, but setting them failed")
+            }))
+          }),
+        timeout
+      )
+
+      it.effect(
         "answers a folder chooser after its files are selected",
         () =>
           Effect.gen(function*() {
