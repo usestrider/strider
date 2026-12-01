@@ -85,8 +85,8 @@ export interface FileInput {
  * paths to an existing multiple selection instead of replacing it.
  *
  * A launched browser can take a folder, for an input with `webkitdirectory`, only where the capability
- * `upload.folders` says so (Chromium): Firefox and stock WebKit refuse it with `Unsupported` before the input
- * changes. An attached browser reads a folder as a file, which fails with `FileUnreadable`.
+ * `upload.folders` says so (Chromium): Firefox and stock WebKit refuse one, `local` or `remote`, through an input
+ * or a file chooser, with `Unsupported` before the input changes. An attached browser reads a folder as a file, which fails with `FileUnreadable`.
  *
  * `Locator.drop` reads a local file on this machine and transfers it in chunks for launched and attached browsers
  * alike, so none of the above about native paths applies to a drop, and its files mix freely with `bytes`.

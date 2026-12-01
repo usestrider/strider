@@ -147,3 +147,13 @@ export const requestCausesInPart: Readonly<Record<string, "other" | "noColumn">>
   Firefox: "other",
   WebKit: "noColumn"
 }
+
+/**
+ * Whether a reload past the cache asks for a fresh copy (`cache-control: no-cache`) of what a frame of the page
+ * loads: stock WebKit fetches it again without that header.
+ */
+export const reloadAsksFramesForFresh: Readonly<Record<"Chromium" | "Firefox" | "WebKit", boolean>> = {
+  Chromium: true,
+  Firefox: true,
+  WebKit: false
+}

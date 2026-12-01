@@ -14,7 +14,7 @@ import * as Schedule from "effect/Schedule"
 import * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
 import { site } from "../adapter/harness.ts"
-import { cachesFetches, endsUnloadablePageNavigation } from "./capabilities.ts"
+import { cachesFetches, endsUnloadablePageNavigation, reloadAsksFramesForFresh } from "./capabilities.ts"
 import * as SharedContext from "./sharedContext.ts"
 
 const timeout = 60_000
@@ -230,7 +230,9 @@ export const slice = (
             assert.strictEqual(sent(script).length, 2, "the cached script is fetched again")
             assert.strictEqual(sent(script)[1]!.headers["cache-control"], "no-cache")
             assert.strictEqual(sent(childScript).length, 2, "the cached child script is fetched again")
-            assert.strictEqual(sent(childScript)[1]!.headers["cache-control"], "no-cache")
+            if (reloadAsksFramesForFresh[name as keyof typeof reloadAsksFramesForFresh] ?? true) {
+              assert.strictEqual(sent(childScript)[1]!.headers["cache-control"], "no-cache")
+            }
             // The bypass is the one reload's: the next one asks for the document as an ordinary reload does, where
             // the browser has an HTTP cache to ask
             yield* page.reload({ waitUntil: "load" })
