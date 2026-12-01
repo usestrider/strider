@@ -985,6 +985,14 @@ export const make = Effect.fnUntraced(function*(model: Model.Model) {
             : contextError(operation, asContextReason(Target.isTargetGone(error) ? error : error.reason), id)
         ))
       }
+      // What a trace's header states of it; a reclaim that fails before it commits restores the earlier setup's
+      const priorCreated = entry.created
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => {
+          if (!committed()) entry.created = priorCreated
+        })
+      )
+      entry.created = Emulation.created(options?.emulation)
       // Added after every declaration the context holds for its life, so it runs before their releases
       yield* Effect.addFinalizer(() =>
         Effect.sync(() => {

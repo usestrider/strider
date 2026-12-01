@@ -113,6 +113,20 @@ export interface HandledPromptEvent {
   readonly at: MonotonicInstant.MonotonicInstant
 }
 
+/** Who decided a dialog: a handler, the context's policy, or something outside Strider, such as the user. */
+export type DialogDecider =
+  | { readonly _tag: "Handler" }
+  | { readonly _tag: "Policy"; readonly policy: DialogPolicy }
+  | { readonly _tag: "Outside" }
+
+/** A dialog that closed, with how it closed and who decided it. */
+export interface DialogCloseEvent {
+  readonly prompt: PromptEvent
+  readonly outcome: Adapter.PromptOutcome
+  readonly decidedBy: DialogDecider
+  readonly at: MonotonicInstant.MonotonicInstant
+}
+
 /** A registered handler, as the model asks it: `Dialog.handle` or `FileChooser.handle`. */
 export interface Handler<A> {
   /** The registration `handle` returned for it. */
@@ -236,6 +250,14 @@ export interface HopEntry {
   readonly context: Option.Option<ContextEntry>
 }
 
+/**
+ * How an issued hop settles: `Reported` with the hop its request event made, which is held from then on by whoever
+ * holds this, or `Withdrawn` when the event won't come, `targetClosed` when its page, target or connection ended.
+ */
+export type IssuedHop =
+  | { readonly _tag: "Reported"; readonly hop: HopEntry }
+  | { readonly _tag: "Withdrawn"; readonly targetClosed: boolean }
+
 /** A response, with the hop it answers, so a body subscription can wait for the hop to end. */
 export interface ResponseEvent {
   readonly response: NetworkResponse.NetworkResponse
@@ -299,6 +321,7 @@ export interface PageEvents {
   readonly dialog: Events.Channel<PromptEvent>
   /** Dialogs a handler decided; the policy's decisions are `autoResolution`'s. */
   readonly handledDialog: Events.Channel<HandledPromptEvent>
+  readonly dialogClose: Events.Channel<DialogCloseEvent>
   readonly fileChooser: Events.Channel<FileChooserEvent>
   readonly autoResolution: Events.Channel<AutoResolutionEvent>
   readonly navigation: Events.Channel<NavigationEvent>
@@ -316,6 +339,7 @@ export interface PageEvents {
 /** The events of a context: the kinds its modules take a context for. */
 export interface ContextEvents {
   readonly autoResolution: Events.Channel<AutoResolutionEvent>
+  readonly dialogClose: Events.Channel<DialogCloseEvent>
   readonly navigation: Events.Channel<NavigationEvent>
   readonly lifecycle: Events.Channel<PageLifecycle.PageLifecycle>
   readonly request: Events.Channel<NetworkRequest.NetworkRequest>
@@ -441,6 +465,17 @@ export interface StorageSourceObserver {
   readonly origins: Map<Target.NavigableId, string>
 }
 
+/** The emulation a context was created with that a trace's header states, with its defaults applied. */
+export interface CreatedEmulation {
+  readonly viewport?: {
+    readonly width: number
+    readonly height: number
+    readonly deviceScaleFactor: number
+    readonly mobile: boolean
+  } | undefined
+  readonly userAgent?: string | undefined
+}
+
 export interface ContextEntry {
   /** Created by this connection and not yet handed out: `browser.contexts` leaves it out until it has its handle. */
   awaitingHandle?: boolean | undefined
@@ -450,6 +485,8 @@ export interface ContextEntry {
   sizes?: Map<NetworkRequest.HopId, NetworkRequest.Sizes> | undefined
   /** Where its downloads go now, set on each setup, a reclaim's included; none where it sets no directory. */
   downloads?: DownloadDirectory | undefined
+  /** The viewport and user agent it was created with, for its life, set on each setup; none where it declares neither. */
+  created?: CreatedEmulation | undefined
   readonly id: UserContext.Id
   /** Fixed: the default context exists for the whole connection. */
   readonly isDefault: boolean
@@ -523,6 +560,11 @@ export interface Model {
   readonly response: (hop: NetworkRequest.HopId) => Option.Option<NetworkResponse.NetworkResponse>
   /** A hop the model still keeps, by id: its request, its response so far, and its end. */
   readonly hop: (hop: NetworkRequest.HopId) => Option.Option<HopEntry>
+  /**
+   * A hop the adapter named before its request event came, as a route's request can be, while the model awaits
+   * that event: done with the hop as the event folds it, or with why the event won't come.
+   */
+  readonly issuedHop: (hop: NetworkRequest.HopId) => Option.Option<Deferred.Deferred<IssuedHop>>
   /** Ends when the connection does. */
   readonly lost: Deferred.Deferred<void>
 
@@ -666,6 +708,7 @@ export const make = Effect.fnUntraced(function*() {
         documentOf: fold.documentOf,
         response: fold.response,
         hop: fold.hop,
+        issuedHop: fold.issuedHop,
         lost: fold.lost,
         context: (id) => fold.context(id, false),
         createdContext: (id) => fold.context(id, false, true),

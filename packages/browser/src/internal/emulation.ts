@@ -16,6 +16,7 @@ import * as Emulation from "../Emulation.ts"
 import * as Reason from "../Reason.ts"
 import type * as Target from "../Target.ts"
 import type * as Adapter from "./adapter.ts"
+import type * as Model from "./model.ts"
 import * as Operation from "./operation.ts"
 import type * as Runtime from "./runtime.ts"
 import * as Spans from "./spans.ts"
@@ -43,6 +44,25 @@ const blockRegistration = `(() => {
 })();`
 
 const media = (value: string) => value === "noPreference" ? "no-preference" : value
+
+/**
+ * What a context created with these settings keeps for a trace's header: its viewport, with the defaults `fields`
+ * applies, and its user agent; none where it declares neither. Nothing else, so no header value or credential.
+ */
+export const created = (settings: Emulation.Emulation | undefined): Model.CreatedEmulation | undefined => {
+  if (settings?.viewport === undefined && settings?.userAgent === undefined) return undefined
+  return {
+    ...(settings.viewport === undefined ? {} : {
+      viewport: {
+        width: settings.viewport.width,
+        height: settings.viewport.height,
+        deviceScaleFactor: settings.viewport.deviceScaleFactor ?? 1,
+        mobile: settings.viewport.mobile ?? false
+      }
+    }),
+    ...(settings.userAgent === undefined ? {} : { userAgent: settings.userAgent })
+  }
+}
 
 /**
  * The overrides an emulation declares, or why one of its values isn't valid. `fresh` is whether they're a new

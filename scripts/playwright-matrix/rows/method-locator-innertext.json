@@ -7,16 +7,11 @@
   "api": [
     {
       "module": "Locator",
-      "symbol": "ReadonlyLocator.readText",
-      "url": "/docs/api/browser/Locator#ReadonlyLocator.readText"
-    },
-    {
-      "module": "Locator",
-      "symbol": "ReadonlyLocator.evaluate",
-      "url": "/docs/api/browser/Locator#ReadonlyLocator.evaluate"
+      "symbol": "ReadonlyLocator.readInnerText",
+      "url": "/docs/api/browser/Locator#ReadonlyLocator.readInnerText"
     }
   ],
-  "notes": "readText uses Strider’s whitespace-normalized text engine. For the native DOM value, use locator.evaluate to read element.textContent or an HTMLElement’s innerText. Reads are immediate and fail NoMatch; wait explicitly before reading when needed.",
+  "notes": "readInnerText returns the one match’s innerText, untrimmed and uncollapsed, as Playwright’s innerText does, and fails WrongElement on an element that isn’t an HTML element, such as an SVG one. Reads are immediate and fail NoMatch; wait explicitly before reading when needed.",
   "capabilities": [],
   "audit": {
     "sources": [
