@@ -6,6 +6,7 @@
  */
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
+import * as Exit from "effect/Exit"
 import * as Option from "effect/Option"
 import * as Schedule from "effect/Schedule"
 import * as Protocol from "../../protocol/Protocol.ts"
@@ -62,20 +63,27 @@ const timeOrigin = "function() { return performance.timeOrigin }"
 
 /**
  * A page's two names: Automation's handle and the inspector's target, paired by the document's time origin, which
- * both read and neither writes (QUIRKS.md, Q219).
+ * both read and neither writes (QUIRKS.md, Q219). A handle found now is stored with the page's setup still to run
+ * (`fresh`), which the caller runs once it has released the pairing permit.
  */
+interface Paired {
+  readonly handle: Automation.BrowsingContextHandle
+  /** The page's process, where its handle was found now and its setup is still to run. */
+  readonly fresh: WebKitAutomation.Process | undefined
+}
+
 const pairOnce = Effect.fnUntraced(function*(state: State, page: PageEntry) {
   const known = state.pageHandles.get(page)
-  if (known !== undefined) return Option.some(known)
+  if (known !== undefined) return Option.some<Paired>({ handle: known, fresh: undefined })
   const process = yield* processOfContext(state, page.context)
   const target = page.target
-  if (target === undefined || target.ended) return Option.none()
+  if (target === undefined || target.ended) return Option.none<Paired>()
   const ours = yield* Runtime.evaluate({ expression: "performance.timeOrigin", returnByValue: true }).pipe(
     Protocol.on(target.session),
     Effect.map((reply) => reply.result.value as number),
     Effect.option
   )
-  if (Option.isNone(ours)) return Option.none()
+  if (Option.isNone(ours)) return Option.none<Paired>()
   const { contexts: listed } = yield* automationOf(process, Automation.getBrowsingContexts())
   for (const candidate of listed) {
     if (candidate.handle === process.anchor || state.pairedHandles.has(candidate.handle)) continue
@@ -90,42 +98,84 @@ const pairOnce = Effect.fnUntraced(function*(state: State, page: PageEntry) {
     if (Option.isSome(theirs) && theirs.value === ours.value) {
       state.pageHandles.set(page, candidate.handle)
       state.pairedHandles.add(candidate.handle)
-      yield* afterPairing(state, page, candidate.handle, process)
-      return Option.some(candidate.handle)
+      page.setup = Deferred.makeUnsafe()
+      return Option.some<Paired>({ handle: candidate.handle, fresh: process })
     }
   }
-  return Option.none()
+  return Option.none<Paired>()
 })
+
+// Settles the page's setup with how it ended; one interrupted, as when the connection closes, is the page gone
+const settleSetup = (page: PageEntry) => <A, E>(exit: Exit.Exit<A, E>) =>
+  Effect.sync(() => {
+    if (page.setup === undefined) return
+    Deferred.doneUnsafe(
+      page.setup,
+      Exit.isSuccess(exit)
+        ? Effect.void
+        : Effect.fail(Kit.gone({ _tag: "Page", id: page.id }, page.closing ?? new L1Target.Vanished({})))
+    )
+  })
+
+/**
+ * One look for the page's handle under the pairing permit. The permit covers finding and storing the handle only,
+ * not the setup that follows (`afterPairing`), which runs once it's released: closing the page and answering its
+ * dialogs wait for the permit, and the setup, which gives the page focus, may be waiting on them. The setup runs in
+ * this fiber, or in the connection's scope `inBackground`, and is settled however it ends.
+ */
+const pairStep = (state: State, page: PageEntry, inBackground: boolean) =>
+  Effect.uninterruptibleMask((restore) =>
+    restore(state.pairing.withPermits(1)(pairOnce(state, page))).pipe(
+      Effect.flatMap((paired) => {
+        if (Option.isNone(paired)) return Effect.succeedNone
+        const { fresh, handle } = paired.value
+        if (fresh === undefined) return Effect.succeed(Option.some(handle))
+        const setup = inBackground
+          ? Effect.sync(() =>
+            state.buffer.start(afterPairing(state, page, handle, fresh).pipe(Effect.onExit(settleSetup(page))))
+          )
+          : restore(afterPairing(state, page, handle, fresh)).pipe(Effect.onExit(settleSetup(page)))
+        return Effect.as(setup, Option.some(handle))
+      })
+    )
+  )
 
 // Automation announces no context, so a page not yet paired is looked for again, on the live clock, until it's found
 const pairingSchedule = Schedule.spaced("50 millis")
 const pairingAttempts = 99
 
-export const pageHandleOf = Effect.fnUntraced(function*(state: State, page: PageEntry) {
-  const found = yield* Effect.suspend(() =>
-    page.ended ? Effect.succeedNone : state.pairing.withPermits(1)(pairOnce(state, page))
-  ).pipe(
-    Effect.repeat({
-      schedule: pairingSchedule,
-      times: pairingAttempts,
-      until: (paired) => Option.isSome(paired) || page.ended
-    }),
-    BrowserClock.onLive
-  )
+const findPageHandle = Effect.fnUntraced(function*(state: State, page: PageEntry, inBackground: boolean) {
+  const found = yield* Effect.suspend(() => page.ended ? Effect.succeedNone : pairStep(state, page, inBackground))
+    .pipe(
+      Effect.repeat({
+        schedule: pairingSchedule,
+        times: pairingAttempts,
+        until: (paired) => Option.isSome(paired) || page.ended
+      }),
+      BrowserClock.onLive
+    )
   if (Option.isSome(found)) return found.value
   return yield* Effect.fail(
     Kit.gone({ _tag: "Page", id: page.id }, page.closing ?? new L1Target.Vanished({}))
   )
 })
 
+/** Waits for the setup that follows the page's pairing, failing with the page's end where it was cut short. */
+export const pairedSetup = (page: PageEntry) =>
+  Effect.suspend(() => page.setup === undefined ? Effect.void : Deferred.await(page.setup))
+
+/** The page's handle, once the page is set up with it: its declared viewport and focus, and a watch for its dialogs. */
+export const pageHandleOf = (state: State, page: PageEntry) =>
+  findPageHandle(state, page, false).pipe(Effect.tap(() => pairedSetup(page)))
+
 /**
- * The page's handle, without waiting for a pairing in progress where it's already known: for closing the page and
- * answering its dialogs, which a pairing's own setup, such as giving the page focus, may be waiting on.
+ * The page's handle, without waiting for its setup: for closing the page and answering its dialogs, which the
+ * setup, such as giving the page focus, may be waiting on. A handle this finds is set up in the background.
  */
 export const knownPageHandleOf = (state: State, page: PageEntry) =>
   Effect.suspend(() => {
     const known = state.pageHandles.get(page)
-    return known === undefined ? pageHandleOf(state, page) : Effect.succeed(known)
+    return known === undefined ? findPageHandle(state, page, true) : Effect.succeed(known)
   })
 
 const hasFocus = "function() { return document.hasFocus() }"
@@ -155,6 +205,8 @@ export const confirmFocus = Effect.fnUntraced(function*(state: State, pages: Ite
   for (const page of pages) {
     const handle = state.pageHandles.get(page)
     if (page.ended || handle === undefined) continue
+    // A page paired but not yet given focus by its setup has none to have kept
+    if (page.setup !== undefined && !Deferred.isDoneUnsafe(page.setup) && page.focusGiven !== true) continue
     const process = yield* processOfContext(state, page.context)
     const read = yield* automationOf(
       process,
@@ -191,6 +243,7 @@ export const focusPage = Effect.fnUntraced(function*(
   process: WebKitAutomation.Process
 ) {
   yield* activateWindow(handle, process)
+  page.focusGiven = true
   yield* confirmFocus(state, otherFocusedPages(state, page))
 })
 
@@ -471,7 +524,7 @@ export const createPageLaunched = Effect.fnUntraced(function*(state: State, id: 
           continue
         }
         yield* Deferred.await(page.ready)
-        const paired = yield* state.pairing.withPermits(1)(pairOnce(state, page))
+        const paired = yield* pairStep(state, page, false)
         if (Option.isSome(paired) && paired.value === handle) return Option.some(page.id)
       }
       return Option.none<L1Target.NavigableId>()
@@ -485,6 +538,8 @@ export const createPageLaunched = Effect.fnUntraced(function*(state: State, id: 
     )
     if (Option.isSome(found)) {
       const page = yield* pageOf(state, found.value)
+      // Paired by another search, its setup may still be running
+      yield* pairedSetup(page)
       if (page.viewportFailure !== undefined) return yield* Effect.fail(page.viewportFailure)
       const viewport = state.registry.overrides(placement(page)).get("Viewport")
       if (viewport?._tag === "Viewport") yield* Viewport.confirm(process, handle, viewport)

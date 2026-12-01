@@ -72,6 +72,14 @@ export interface PageEntry {
    * failure of it kept in `focusFailure`; operations on the page wait for it. The page's ending settles it too.
    */
   initialization?: Deferred.Deferred<void> | undefined
+  /**
+   * Done once the setup that follows the page's pairing with its Automation handle (its declared viewport and
+   * focus, and a watch for its dialogs) has run, failing with the page's end where it was cut short. Unset until
+   * the handle is found.
+   */
+  setup?: Deferred.Deferred<void, Adapter.AdapterError> | undefined
+  /** Whether the page's window has been given the system's focus, which its emulated focus checks it kept. */
+  focusGiven?: boolean | undefined
   closing: L1Target.CloseReason | undefined
   ended: boolean
 }

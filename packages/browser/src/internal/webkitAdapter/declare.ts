@@ -197,6 +197,7 @@ const applyFocus = Effect.fnUntraced(function*(state: State, scope: Adapter.Decl
   for (const page of pages) {
     const handle = yield* pageHandleOf(state, page)
     yield* activateWindow(handle, yield* processOfContext(state, page.context))
+    page.focusGiven = true
   }
   yield* confirmFocus(state, pages)
 })
