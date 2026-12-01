@@ -857,6 +857,7 @@ describe("Firefox launcher", () => {
           assert.deepStrictEqual(
             FirefoxLauncher.prefsFor({ headless: false }),
             {
+              ...FirefoxLauncher.untaggedPdfPrefs,
               ...FirefoxLauncher.profilePrefs.automation,
               ...FirefoxLauncher.loopbackProxyPrefs,
               ...FirefoxLauncher.testUtilsPrefs
@@ -879,6 +880,24 @@ describe("Firefox launcher", () => {
           // A profile with no preferences of Strider's gives back the caller's lines alone
           assert.strictEqual(FirefoxLauncher.profileUserJs(once, {}), mine)
           assert.strictEqual(FirefoxLauncher.profileUserJs("", {}), "")
+        }))
+
+      it.effect("prints untagged PDFs, unless the profile or the caller's user.js sets it", () =>
+        Effect.sync(() => {
+          const pref = "accessibility.tagged_pdf_output.enabled"
+          for (const profile of ["automation", "concurrent", "stock"] as const) {
+            assert.strictEqual(FirefoxLauncher.prefsFor({ profile })[pref], false, profile)
+          }
+          assert.strictEqual(FirefoxLauncher.prefsFor({ profilePrefs: { [pref]: true } })[pref], true)
+          const prefs = FirefoxLauncher.prefsFor({})
+          // A launch's own block, from an earlier launch, doesn't count as the caller's
+          const ours = FirefoxLauncher.profileUserJs("", prefs)
+          assert.strictEqual(FirefoxLauncher.prefsBeside(ours, prefs)[pref], false)
+          const mine = `user_pref("${pref}", true);\n`
+          const beside = FirefoxLauncher.prefsBeside(FirefoxLauncher.profileUserJs(mine, prefs), prefs)
+          assert.notProperty(beside, pref)
+          assert.strictEqual(beside["dom.testing.testutils.enabled"], true)
+          assert.notInclude(FirefoxLauncher.profileUserJs(mine, beside).slice(mine.length), pref)
         }))
     }
   )

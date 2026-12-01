@@ -2086,8 +2086,8 @@ export const conformance = (backend: Backend) =>
             const text = new TextDecoder("latin1").decode(pdf)
             assert.strictEqual(text.slice(0, 5), "%PDF-")
             // Untagged, as asked: Firefox tags its PDFs unless its launch turns tagging off
-            assert.notInclude(text, "/StructTreeRoot")
-            assert.notInclude(text, "/MarkInfo")
+            assert.isFalse(text.includes("/StructTreeRoot"), "the PDF has a structure tree")
+            assert.isFalse(text.includes("/MarkInfo"), "the PDF is marked as tagged")
           }), timeout)
 
         it.effect("reads, sets and clears cookies, and grants permissions, per context", () =>
