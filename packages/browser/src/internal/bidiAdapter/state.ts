@@ -28,6 +28,7 @@ import * as Declarations from "../declarations.ts"
 import type * as ProtocolClient from "../protocolClient.ts"
 import * as Retired from "../retired.ts"
 import * as Carry from "./carry.ts"
+import * as SystemAccess from "./systemAccess.ts"
 
 // ── Entries ───────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -312,6 +313,8 @@ export interface State extends Kit.Ending {
   >
   /** Contexts reported now existed before the connection: they are adopted. */
   adopting: boolean
+  /** Firefox's privileged channel, found at connect when the launch named `allowSystemAccess`. */
+  systemAccess: SystemAccess.Status
   /**
    * The cache behavior last set: the session's, and each page's where it differs from it, by browsing context.
    * Setting the session's clears every page's. Its lock keeps one change at a time, each reading the registry
@@ -386,6 +389,7 @@ export const make = (options: {
     preloads: [],
     unconfirmedPreloads: [],
     adopting: true,
+    systemAccess: SystemAccess.notAllowed,
     cache: { bypass: false, pages: new Map(), lock: Semaphore.makeUnsafe(1) }
   }
   return state

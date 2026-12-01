@@ -680,6 +680,7 @@ export const ElementClipRectangle = /*#__PURE__*/ Schema.suspend(() =>
 export interface GetTreeParameters {
   readonly maxDepth?: number | undefined
   readonly root?: BrowsingContext | undefined
+  readonly "moz:scope"?: "chrome" | undefined
 }
 
 /**
@@ -692,7 +693,8 @@ export interface GetTreeParameters {
 export const GetTreeParameters = /*#__PURE__*/ Schema.suspend(() =>
   Schema.Struct({
     maxDepth: Schema.optional(Schema.Int),
-    root: Schema.optional(BrowsingContext)
+    root: Schema.optional(BrowsingContext),
+    "moz:scope": Schema.optional(Schema.Literal("chrome"))
   }).annotate({ identifier: "browsingContext.GetTreeParameters" })
 ) as any as Schema.Codec<GetTreeParameters>
 
