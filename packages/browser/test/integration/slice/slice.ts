@@ -13,7 +13,7 @@ import * as Option from "effect/Option"
 import * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
 import { site } from "../adapter/harness.ts"
-import { endsUnloadablePageNavigation } from "./capabilities.ts"
+import { cachesFetches, endsUnloadablePageNavigation } from "./capabilities.ts"
 import * as SharedContext from "./sharedContext.ts"
 
 const timeout = 60_000
@@ -202,6 +202,36 @@ export const slice = (
           }))
         }), timeout)
 
+      it.effect("reloads past the cache when asked, for the document and what it loads, and only that once", () =>
+        Effect.gen(function*() {
+          const served = yield* site
+          const script = "/cached.js?reload-bypass"
+          const url = `${served.origin}/fixture?html=${encodeURIComponent(`<script src="${script}"></script>`)}`
+          const sent = (path: string) =>
+            served.served.filter((request) =>
+              request.path === path
+            )
+          const doc = new URL(url).pathname + new URL(url).search
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            const reloaded = yield* page.reload({ bypassCache: true, waitUntil: "load" })
+            assert(reloaded._tag === "Committed", String(reloaded))
+            // Each request asks every cache on its way for a fresh copy, so neither comes from the HTTP cache
+            assert.strictEqual(sent(doc).length, 2)
+            assert.strictEqual(sent(doc)[1]!.headers["cache-control"], "no-cache")
+            assert.strictEqual(sent(script).length, 2, "the cached script is fetched again")
+            assert.strictEqual(sent(script)[1]!.headers["cache-control"], "no-cache")
+            // The bypass is the one reload's: the next one asks for the document as an ordinary reload does, where
+            // the browser has an HTTP cache to ask
+            yield* page.reload({ waitUntil: "load" })
+            assert.strictEqual(sent(doc).length, 3)
+            if (cachesFetches[name as keyof typeof cachesFetches] ?? true) {
+              assert.notStrictEqual(sent(doc)[2]!.headers["cache-control"], "no-cache")
+            }
+          }))
+        }), timeout)
+
       it.effect("commits a data: or blob: URL, and a reload of it, with no response", () =>
         Effect.gen(function*() {
           const url = yield* fixture("<p>site</p>")
@@ -247,7 +277,8 @@ export const slice = (
               waitUntil: "load"
             })
             // A request to the site after the load marks the end of what the page reported
-            yield* page.evaluateInMainWorld((url) => void fetch(url, { mode: "no-cors" }).catch(() => {}), sentinel)
+            yield* page.evaluateInMainWorld((url) =>
+              void fetch(url, { mode: "no-cors" }).catch(() => {}), sentinel)
             assert.deepStrictEqual(Array.from(yield* Fiber.join(collected)), [sentinel])
           }))
         }), timeout)

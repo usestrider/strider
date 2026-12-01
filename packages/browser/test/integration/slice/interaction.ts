@@ -31,6 +31,9 @@ import type * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
 import * as Redacted from "effect/Redacted"
 import * as Scope from "effect/Scope"
+import * as fs from "node:fs"
+import * as os from "node:os"
+import * as path from "node:path"
 import * as Adapter from "../../../src/internal/adapter.ts"
 import * as BoundedAdapter from "../../../src/internal/boundedAdapter.ts"
 import * as Engine from "../../../src/internal/engine.ts"
@@ -4809,6 +4812,32 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             assert.deepStrictEqual(renamed, ["renamed"])
           }))
         }), timeout)
+
+      it.effect(
+        "sets a folder on a directory input: the files under it, with their paths from the folder",
+        () =>
+          Effect.gen(function*() {
+            const folder = fs.mkdtempSync(path.join(os.tmpdir(), "strider-folder-"))
+            yield* Effect.addFinalizer(() => Effect.sync(() => fs.rmSync(folder, { recursive: true, force: true })))
+            fs.writeFileSync(path.join(folder, "a.txt"), "a")
+            fs.mkdirSync(path.join(folder, "sub"))
+            fs.writeFileSync(path.join(folder, "sub", "b.txt"), "bb")
+            const { url } = yield* fixture(() => `<input id="d" type="file" webkitdirectory>`)
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url)
+              yield* page.locator("#d").setInputFiles(FileInput.local(folder))
+              const chosen = yield* page.evaluateInMainWorld(() =>
+                [...(document.getElementById("d") as HTMLInputElement).files!]
+                  .map((file) => [file.webkitRelativePath, file.size] as const)
+                  .sort(([a], [b]) => a.localeCompare(b))
+              )
+              const name = path.basename(folder)
+              assert.deepStrictEqual(chosen, [[`${name}/a.txt`, 1], [`${name}/sub/b.txt`, 2]])
+            }))
+          }),
+        timeout
+      )
 
       for (const selector of ["#radio", "#label", "#descendant"]) {
         for (const [checked, trial] of [[true, false], [false, false], [true, true], [false, true]] as const) {
