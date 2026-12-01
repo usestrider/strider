@@ -1982,7 +1982,7 @@ export const declarations = (
           const { origin } = yield* site
           yield* Effect.scoped(Effect.gen(function*() {
             const capability = "emulation.viewport.deviceScaleFactor"
-            const viewport = { width: 320, height: 240, deviceScaleFactor: 2 }
+            const viewport = { width: 375, height: 300, deviceScaleFactor: 2 }
             if (!(yield* supports(capability))) {
               const error = yield* Browser.newContext({ emulation: { viewport } }).pipe(Effect.flip)
               assert(UserContext.isUserContextError(error) && error.reason._tag === "Unsupported", String(error))
@@ -1990,7 +1990,7 @@ export const declarations = (
               return
             }
             const page = yield* Browser.newPage({ emulation: { viewport } })
-            assert.deepStrictEqual(yield* run(page, origin, "return [innerWidth, devicePixelRatio]"), [320, 2])
+            assert.deepStrictEqual(yield* run(page, origin, "return [innerWidth, devicePixelRatio]"), [375, 2])
             // The image is in device pixels: two for each CSS pixel
             const png = new DataView(
               (yield* page.screenshot({
@@ -2007,18 +2007,18 @@ export const declarations = (
             assert.deepStrictEqual([png.getUint32(16), png.getUint32(20)], [200, 200])
             // A later declaration keeps the context's scale, or changes it where the backend can
             const rescaled = Effect.scoped(Effect.gen(function*() {
-              yield* page.emulate({ viewport: { width: 300, height: 200, deviceScaleFactor: 3 } })
+              yield* page.emulate({ viewport: { width: 360, height: 200, deviceScaleFactor: 3 } })
               return yield* run(page, origin, "return [innerWidth, devicePixelRatio]")
             }))
             if (yield* fullySupports(capability)) {
-              assert.deepStrictEqual(yield* rescaled, [300, 3])
+              assert.deepStrictEqual(yield* rescaled, [360, 3])
             } else {
               const error = yield* Effect.flip(rescaled)
               assert(Declaration.isDeclarationError(error) && error.reason._tag === "Unsupported", String(error))
               assert.strictEqual((error.reason as { capability: string }).capability, capability)
               yield* Effect.scoped(Effect.gen(function*() {
-                yield* page.emulate({ viewport: { width: 300, height: 200, deviceScaleFactor: 2 } })
-                assert.deepStrictEqual(yield* run(page, origin, "return [innerWidth, devicePixelRatio]"), [300, 2])
+                yield* page.emulate({ viewport: { width: 360, height: 200, deviceScaleFactor: 2 } })
+                assert.deepStrictEqual(yield* run(page, origin, "return [innerWidth, devicePixelRatio]"), [360, 2])
               }))
             }
           }))
