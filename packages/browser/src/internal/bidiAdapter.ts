@@ -226,8 +226,14 @@ export const capabilities = (info: Browser.Info, ownership: Adapter.ConnectOptio
         "WebDriver BiDi reports a WebSocket's handshake as a request, and not its frames or its close"
       ]),
       entry("networkConnections.eventSource", "unsupported", ["WebDriver BiDi reports an EventSource as a request"]),
-      entry("workers.shared", "unsupported", ["Firefox reports shared workers, but not whose context they are in"]),
-      entry("workers.service", "unsupported", ["Firefox reports service workers, but not whose context they are in"]),
+      entry("workers.shared", "unsupported", [
+        "Firefox reports a shared worker's realm with no context or user context, and a subscription to a user " +
+        "context receives none"
+      ]),
+      entry("workers.service", "unsupported", [
+        "Firefox reports a service worker's realm with no context, user context, or scope, and a subscription to a " +
+        "user context receives none"
+      ]),
       entry("workers.evaluate", "unsupported", ["Firefox can't evaluate in a worker realm"]),
       entry("exceptions.kind", "partial", ["an unhandled rejection is reported as a throw, so its kind is unknown"]),
       entry("exceptions.location", "partial", [

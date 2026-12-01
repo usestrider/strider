@@ -187,8 +187,12 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
       entry("network.headersSent", "partial", [
         "without the Cookie header, which WebKitGTK's network process doesn't report"
       ]),
-      entry("workers.shared", "unsupported", ["WebKit doesn't report shared workers"]),
-      entry("workers.service", "unsupported", ["WebKit doesn't report service workers"]),
+      entry("workers.shared", "unsupported", [
+        "WebKit's inspector lists no shared worker, as a target or as a page's worker"
+      ]),
+      entry("workers.service", "unsupported", [
+        "WebKit's inspector lists no service worker, as a target or as a page's worker"
+      ]),
       entry("workers.evaluate", "supported"),
       entry("exceptions.kind", "supported"),
       entry("exceptions.location", "supported"),
