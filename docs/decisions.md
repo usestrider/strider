@@ -2170,6 +2170,19 @@ document. The wait is Strider's own and the same on every backend that prints, t
 again on its own, as Firefox's does. Rejected: printing at once by default, as Playwright does, which
 leaves the caller to know that fonts load late and to wait for them by hand.
 
+## Strider defines the time zones it accepts
+
+`Emulation.TimeZoneId` accepts a name from the IANA time zone database release Strider vendors, links included and
+matched without regard to ASCII case, or a UTC offset written as ECMAScript writes one (`+10:00`, `+1000`, `+10`) or as
+ICU does (`GMT+10:00`), and each backend sends it in the form its browser takes: Chromium refuses ECMAScript's
+offsets, and Firefox refuses ICU's and every non-primary link name, such as `Asia/Calcutta`, though the BiDi
+specification accepts them. One table makes
+the contract the same on every backend and every runtime, as every other emulation field is checked before a browser
+sees it. Rejected: checking with the host's `Intl`, which accepts what its own ICU knows, so Node and Bun disagree
+and the browser still refuses some of it; and passing the zone through for each browser to judge, which would make
+the same zone mean something different on each backend. Firefox is sent the primary name of a link's own country, as ECMAScript resolves it, until it
+accepts non-primary names.
+
 ## Blocking service workers rejects registration, and is refused where it can't be complete
 
 `serviceWorkers: "block"` makes `navigator.serviceWorker.register` reject with a `SecurityError`, as a browser does
