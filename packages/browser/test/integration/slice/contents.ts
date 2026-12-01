@@ -4790,6 +4790,43 @@ export const contents = (
           }))
         }), timeout)
 
+      // A cross-site frame that is off screen, not displayed or hidden draws no frames, so a capture must not wait
+      // for one to draw. The one on screen draws the capture's style
+      const undrawnFrames = (crossSite: string, origin: string) => {
+        const inner = fixtureUrl(
+          crossSite,
+          `<!DOCTYPE html><body style="margin:0;background:white"><p style="margin:0;height:100px">inner</p></body>`
+        )
+        const frame = (style: string) =>
+          `<iframe style="display:block;border:0;width:200px;height:100px;${style}" src="${inner}"></iframe>`
+        return fixtureUrl(
+          origin,
+          `<!DOCTYPE html><body style="margin:0;background:white">${frame("")}${frame("display:none")}${
+            frame("visibility:hidden")
+          }${frame("margin-top:3000px")}</body>`
+        )
+      }
+      for (const area of ["viewport", "fullPage"] as const) {
+        it.effect(`captures the ${area} of a page whose cross-site frames are off screen or hidden`, () =>
+          Effect.gen(function*() {
+            const { crossSite, origin } = yield* site
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              yield* page.goto(undrawnFrames(crossSite, origin), { waitUntil: "load" })
+              const ratio = yield* page.evaluateInMainWorld(() =>
+                devicePixelRatio
+              )
+              const png = yield* page.screenshot({ area, style: "body { background: rgb(0,255,0) !important }" })
+              assert.deepStrictEqual(pngRegion(png, { x: 150 * ratio, y: 50 * ratio, width: 1, height: 1 })[0], [
+                0,
+                255,
+                0,
+                255
+              ])
+            }))
+          }), timeout)
+      }
+
       it.effect("leaves no stylesheet in a document or shadow root once a styled capture ends", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
@@ -5185,7 +5222,9 @@ export const contents = (
             }))
             if (name === "Chromium") {
               assert.isTrue(Exit.isSuccess(partitioned))
-              const chip = (yield* jar.list).find((cookie) => cookie.name === "chip")!
+              const chip = (yield* jar.list).find((cookie) =>
+                cookie.name === "chip"
+              )!
               assert.strictEqual(chip.partitionKey._tag, "Partitioned")
               if (chip.partitionKey._tag === "Partitioned") {
                 assert.strictEqual(chip.partitionKey.topLevelSite, "https://news.example")
