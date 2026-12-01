@@ -593,9 +593,9 @@ Notes:
   listeners; resource-readiness waiting does not hold that access. One operation deadline bounds replacement and readiness. Where the backend reports `document.open()`
   (Chromium's `Page.documentOpened`), readiness is the replaced document's as the browser reports it, so it is
   reached with JavaScript disabled, and navigation during the wait ends it. Firefox and stock WebKit don't report
-  it, so readiness comes from a temporary listener in the page; Strider can't turn JavaScript off on either through
-  emulation (`emulation.javaScript.disabled` is unsupported there), so the listener runs under every emulation
-  setting they support, and its cleanup runs with a separate one-second budget, failures recorded in diagnostics.
+  it, so readiness comes from a temporary listener Strider registers and awaits from its own isolated world, which
+  the browser calls with JavaScript disabled too (Firefox launched with `allowSystemAccess`); stock WebKit, which makes
+  no isolated worlds, registers it from the page's own, where `emulation.javaScript.disabled` is unsupported. Its cleanup runs with a separate one-second budget, failures recorded in diagnostics.
   Interruption or timeout ends the wait without rolling back the DOM or stopping started scripts/requests.
   Navigation during replacement can end its realm with `TargetGone`. Concurrent replacements and
   page scripts that tamper with document methods follow main-world browser behavior.

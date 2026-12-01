@@ -1128,7 +1128,8 @@ export interface AdapterConnection {
   /**
    * Whether the protocol reports a `document.open()` in a page, ordered after the old document's readiness and
    * before its replacement's, so `setContent` can wait for the replacement's readiness in the model. Where it
-   * doesn't, `setContent` waits on a listener in the page, which needs the page's scripts to run.
+   * doesn't, `setContent` waits on a listener it registers from its own world, which runs with the page's scripts
+   * off too, or from the page's where the backend makes no worlds.
    */
   readonly reportsDocumentOpen: boolean
   /** The default context: it exists for the whole connection. */
