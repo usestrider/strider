@@ -2,6 +2,7 @@
 import * as NodeServices from "@effect/platform-node/NodeServices"
 import { assert, describe, it } from "@effect/vitest"
 import { Browser, Deadline, FileChooser, FileInput, FilePath, Page, Target } from "@usestrider/browser"
+import * as Cause from "effect/Cause"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
@@ -39,11 +40,17 @@ describe("FileInput across a connection", () => {
           "missing-time",
           "changed-cardinality",
           "missing-services",
+          "folder",
+          "folder-without-services",
           "mixed",
           "empty",
           "no-element"
         ] as const
       ) {
+        if (source === "folder" && (ownership !== "launched" || operation !== "FileChooser.choose")) continue
+        if (
+          source === "folder-without-services" && (ownership !== "launched" || operation !== "Locator.setInputFiles")
+        ) continue
         it.effect(`${ownership} ${operation}: ${source}`, () =>
           Effect.scoped(Effect.gen(function*() {
             const directory = fs.mkdtempSync(path.join(os.tmpdir(), "strider-upload-"))
@@ -74,7 +81,12 @@ describe("FileInput across a connection", () => {
               return Fake.connect([], {
                 info: new Browser.Info(Fake.info),
                 capabilities: new Browser.CapabilitySet({
-                  entries: Fake.capabilities.map((entry) =>
+                  entries: [...Fake.capabilities, {
+                    name: "upload.folders",
+                    status: "unsupported" as const,
+                    evidence: "The peer takes files only",
+                    limitations: []
+                  }].map((entry) =>
                     entry.name === "fileChooser" ? { ...entry, status: "supported", limitations: [] } : entry
                   )
                 })
@@ -134,7 +146,7 @@ describe("FileInput across a connection", () => {
             )
             yield* Effect.gen(function*() {
               const page = yield* Browser.newPage()
-              if (source === "missing-services") {
+              if (source === "missing-services" || source === "folder-without-services") {
                 Object.assign(Handles.page(page).runtime, { fileSystem: Option.none() })
               }
               if (source === "stat-failure" || source === "read-failure" || source === "missing-time") {
@@ -161,7 +173,8 @@ describe("FileInput across a connection", () => {
                 })
               }
               const unreadable = source === "unreadable" || source === "stat-failure" || source === "read-failure"
-              const input = source === "bytes" ?
+              const folder = source === "folder" || source === "folder-without-services"
+              const input = folder ? FileInput.local(directory) : source === "bytes" ?
                 FileInput.bytes("caller.txt", "text/plain", new TextEncoder().encode(contents)) :
                 source === "remote" ?
                 FileInput.remote(FilePath.Remote.make(file))
@@ -173,17 +186,22 @@ describe("FileInput across a connection", () => {
                 ? []
                 : FileInput.local(file)
               const failure = ownership === "launched"
-                ? source === "unreadable" && operation === "Locator.setInputFiles"
+                ? folder || (source === "unreadable" && operation === "Locator.setInputFiles")
                 : source === "missing-services" || unreadable || source === "mixed" ||
                   source === "changed-cardinality" ||
                   (source === "no-element" && operation === "FileChooser.choose")
               if (operation === "Locator.setInputFiles") {
                 const action = page.locator("#file").setInputFiles(input)
                 if (failure) {
-                  const error = yield* action.pipe(Effect.flip)
+                  const outcome = yield* action.pipe(Effect.exit)
+                  if (Exit.isSuccess(outcome)) return assert.fail("Expected refusal before native file dispatch")
+                  const error = Option.getOrThrow(Cause.findErrorOption(outcome.cause))
                   assert.strictEqual(error._tag, "LocatorError")
                   if (error._tag === "LocatorError") {
-                    assert.strictEqual(error.reason._tag, unreadable ? "FileUnreadable" : "InvalidInput")
+                    assert.strictEqual(
+                      error.reason._tag,
+                      folder ? "Unsupported" : unreadable ? "FileUnreadable" : "InvalidInput"
+                    )
                   }
                 } else yield* action
               } else {
