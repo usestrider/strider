@@ -37,6 +37,7 @@ import * as NetworkResponse from "./NetworkResponse.ts"
 import type * as Page from "./Page.ts"
 import * as Reason from "./Reason.ts"
 import type * as Target from "./Target.ts"
+import type * as WebSocketObservation from "./WebSocketObservation.ts"
 import type * as Url from "./Url.ts"
 import type * as UserContext from "./UserContext.ts"
 import type * as WatchableApi from "./Watchable.ts"
@@ -106,12 +107,13 @@ export interface Options {
   /**
    * Record WebSocket frames: `true` as the browser reports them, which WebDriver BiDi can't, or
    * `{ implementation: "script" }` as a page script reports them, on every backend, Firefox included. The script
-   * watches the recording's target for as long as it records, as `observeWebSockets` does, with the same limits,
-   * which its Gotchas list (`WebSocketObservation`).
+   * watches the recording's target for as long as it records, as `observeWebSockets` does, with the same options,
+   * defaults and limits, which its Gotchas list (`WebSocketObservation`): a context's recording on WebKit, or on an
+   * attached Chromium, needs `timing: "bestEffort"`.
    *
    * @default false
    */
-  readonly webSocketFrames?: boolean | { readonly implementation: "script" } | undefined
+  readonly webSocketFrames?: boolean | WebSocketObservation.Options | undefined
   /**
    * Whether stopping and exporting wait for requests still in flight, or mark them incomplete.
    *
@@ -330,7 +332,7 @@ export const record = (
           ? (found.behind.entry as Model.PageEntry).contextEntry
           : found.behind.entry as Model.ContextEntry,
         found._tag === "Page" ? found.behind.entry as Model.PageEntry : undefined,
-        { implementation: webSocketFrames.implementation }
+        webSocketFrames
       ).pipe(
         Effect.mapError((error) => error._tag === "WebSocketObservationError" ? fail(error.reason) : error),
         Scope.provide(observing)
