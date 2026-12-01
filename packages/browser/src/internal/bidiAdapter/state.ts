@@ -188,6 +188,10 @@ export type ObligationEntry =
     readonly headers: ReadonlyArray<Network.Header>
     /** For a later hop of a redirect chain: the header change an earlier hop's continue made, which it carries. */
     readonly carried: Kit.HeaderChange | undefined
+    /** The URL it was paused at. */
+    readonly url: string
+    /** Whether it loads a document into a navigable, the only request Firefox sends on to a new URL intact. */
+    readonly navigation: boolean
   }
   | {
     readonly _tag: "Prompt"
