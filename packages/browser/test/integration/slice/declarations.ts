@@ -2240,6 +2240,50 @@ export const declarations = (
           }))
         }), timeout)
 
+      it.effect("gives every page of an emulated-focus context focus, popups included, where the backend can", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          if (!(yield* supports("emulation.focus"))) {
+            const error = yield* Browser.newContext({ focus: "emulated" }).pipe(
+              Deadline.within("1 second"),
+              Effect.flip,
+              Effect.scoped
+            )
+            assert(UserContext.isUserContextError(error), String(error))
+            assert.deepInclude(error.reason, { _tag: "Unsupported", capability: "emulation.focus" })
+            return
+          }
+          yield* Effect.scoped(Effect.gen(function*() {
+            const context = yield* Browser.newContext({ focus: "emulated" })
+            const field = `<input id="field"><script>
+              window.focusEvents = [];
+              document.querySelector('#field').addEventListener('focus', () => focusEvents.push('focus'));
+            </script>`
+            const first = yield* context.newPage
+            yield* first.goto(fixtureUrl(
+              origin,
+              `${field}<a target="_blank" href="${fixtureUrl(origin, field)}">Open popup</a>`
+            ))
+            const second = yield* context.newPage
+            yield* second.goto(fixtureUrl(origin, field))
+            const opened = yield* Popup.next(first)
+            yield* first.getByRole("link", { name: "Open popup" }).click()
+            const popup = yield* opened
+            yield* popup.locator("#field").pipe(Expect.toBeAttached)
+            // Each page is focused whichever came last: its handler runs, and it matches :focus
+            for (const page of [first, second, popup]) {
+              assert.deepStrictEqual(
+                yield* page.evaluateInMainWorld(() => {
+                  const input = document.querySelector<HTMLInputElement>("#field")!
+                  input.focus()
+                  return [document.hasFocus(), Reflect.get(window, "focusEvents").join(), input.matches(":focus")]
+                }),
+                [true, "focus", true]
+              )
+            }
+          }))
+        }), timeout)
+
       // ── The clock ──
 
       it.effect("runs init scripts and the clock in a page's dedicated workers where the backend can", () =>
