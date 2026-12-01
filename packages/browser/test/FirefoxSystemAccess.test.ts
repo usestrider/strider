@@ -1,5 +1,7 @@
 import { assert, describe, it } from "@effect/vitest"
 import { Browser } from "@usestrider/browser"
+import * as Cause from "effect/Cause"
+import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import { runInNewContext } from "node:vm"
@@ -8,6 +10,10 @@ import * as Contexts from "../src/internal/bidiAdapter/contexts.ts"
 import * as Declare from "../src/internal/bidiAdapter/declare.ts"
 import type { State } from "../src/internal/bidiAdapter/state.ts"
 import * as SystemAccess from "../src/internal/bidiAdapter/systemAccess.ts"
+import * as Declarations from "../src/internal/declarations.ts"
+
+import { makeBrowser } from "./utils/FakeBrowser.ts"
+import { withProtocolScheduler } from "./utils/ProtocolScheduler.ts"
 
 const info = new Browser.Info({ product: "Firefox", version: "158.0", protocol: "bidi", revision: "158.0" })
 
@@ -214,3 +220,135 @@ describe("Firefox scripts-off confirmation", () => {
       assert.deepStrictEqual(facts.map((fact) => fact._tag), ["PageReady"])
     }))
 })
+
+it.effect("page creation dies when its scripts-off confirmation fails", () =>
+  withProtocolScheduler(() =>
+    Effect.gen(function*() {
+      const browser = yield* makeBrowser
+      const failed = yield* Deferred.make<string>()
+      yield* Effect.gen(function*() {
+        while (true) {
+          const command = yield* browser.next
+          let result: unknown = {}
+          switch (command.method) {
+            case "session.new":
+              result = {
+                sessionId: "session",
+                capabilities: {
+                  acceptInsecureCerts: false,
+                  browserName: "firefox",
+                  browserVersion: "158.0",
+                  platformName: "linux",
+                  setWindowRect: false,
+                  userAgent: "Firefox/158.0"
+                }
+              }
+              break
+            case "session.subscribe":
+              result = { subscription: "subscription" }
+              break
+            case "browsingContext.getTree":
+              result = {
+                contexts: command.params?.["moz:scope"] === "chrome"
+                  ? [{
+                    context: "chrome-1",
+                    url: "chrome://browser/content/browser.xhtml",
+                    children: [],
+                    parent: null,
+                    userContext: "default",
+                    originalOpener: null,
+                    clientWindow: "window-1"
+                  }]
+                  : []
+              }
+              break
+            case "script.evaluate": {
+              const expression = String(command.params?.expression)
+              result = {
+                type: "success",
+                realm: "chrome-realm",
+                result: expression.includes("const missing") ?
+                  { type: "string", value: "" }
+                  : expression.includes("const observers") ?
+                  { type: "boolean", value: expression.includes("if (true)") }
+                  : expression.includes("bc.allowJavascript = true") ?
+                  { type: "boolean", value: true }
+                  : { type: "string", value: "it read back true" }
+              }
+              break
+            }
+            case "browsingContext.create":
+              yield* browser.receive({
+                type: "event",
+                method: "browsingContext.contextCreated",
+                params: {
+                  context: "tab-1",
+                  url: "about:blank",
+                  userContext: "default",
+                  parent: null,
+                  originalOpener: null,
+                  children: [],
+                  clientWindow: "window-1"
+                }
+              })
+              result = { context: "tab-1" }
+              break
+          }
+          yield* browser.receive({ type: "success", id: command.id, result })
+        }
+      }).pipe(Effect.forkScoped)
+      const adapter = yield* BidiAdapter.connect(browser.transport, {
+        ownership: "launched",
+        allowSystemAccess: true,
+        sink: (fact) =>
+          fact._tag === "PageInitializationFailed"
+            ? Deferred.succeed(failed, fact.description).pipe(Effect.asVoid)
+            : Effect.void
+      })
+      yield* adapter.declare({ _tag: "UserContext", context: adapter.defaultContext }, {
+        _tag: "Override",
+        override: { _tag: "JavaScriptEnabled", enabled: false }
+      })
+      const created = yield* adapter.createPage(adapter.defaultContext).pipe(Effect.exit)
+      const description = yield* Deferred.await(failed)
+      assert.include(description, "BrowsingContext.allowJavascript")
+      assert.isTrue(Exit.isFailure(created), "a failed confirmation must not return a usable page")
+      if (Exit.isFailure(created)) {
+        assert.isTrue(Cause.hasDies(created.cause))
+        assert.include(String(Cause.squash(created.cause)), "BrowsingContext.allowJavascript")
+      }
+    })
+  ))
+
+it.effect("does not discard a failed confirmation while a page override still requires scripts off", () =>
+  Effect.gen(function*() {
+    const facts: Array<{ readonly _tag: string }> = []
+    const context = { id: "c1", bidi: "uc-1", removing: false }
+    const page = { id: "p1", bidi: "tab-1", context, removed: false }
+    const registry = Declarations.make()
+    registry.add({ _tag: "UserContext", context: context.id as never }, {
+      _tag: "Override",
+      override: { _tag: "JavaScriptEnabled", enabled: false }
+    }, "context-off" as never)
+    registry.add({ _tag: "Page", page: page.id as never }, {
+      _tag: "Override",
+      override: { _tag: "JavaScriptEnabled", enabled: false }
+    }, "page-off" as never)
+    const state = {
+      registry,
+      systemAccess: { _tag: "Present", chrome: "chrome-1" },
+      send: () =>
+        Effect.sync(() => {
+          registry.add({ _tag: "UserContext", context: context.id as never }, {
+            _tag: "Override",
+            override: { _tag: "JavaScriptEnabled", enabled: true }
+          }, "context-on" as never)
+          // The page override still requires scripts off even though its context now allows them.
+          return { type: "success", realm: "r", result: { type: "string", value: "it read back true" } }
+        }),
+      buffer: { run: (facts: () => void) => Effect.sync(facts), emit: (fact: never) => void facts.push(fact) }
+    } as unknown as State
+    assert.isTrue(SystemAccess.scriptsOff(state, page as never))
+    yield* SystemAccess.confirmNewPage(state, page as never)
+    assert.deepStrictEqual(facts.map((fact) => fact._tag), ["PageInitializationFailed"])
+  }))
