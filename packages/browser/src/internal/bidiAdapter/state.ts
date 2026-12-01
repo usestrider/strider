@@ -139,7 +139,7 @@ export interface RealmEntry extends Kit.RealmNode {
 export interface NavigationEntry extends Kit.NavigationNode {
   /** Start timestamps for the wire identities currently correlated with this logical navigation. */
   readonly starts: Map<string, number>
-  /** A load assigned to this navigation that predates its start and belongs to the current document. */
+  /** A load assigned to this navigation, stamped no later than its start, that belongs to the current document. */
   staleLoad?: L1Target.DocumentId | undefined
   readonly bidi: string
   readonly navigable: NavigableEntry

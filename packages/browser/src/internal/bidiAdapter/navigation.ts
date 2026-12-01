@@ -98,9 +98,10 @@ const readiness = (
   if (document === undefined) return
   const navigation = bidi === null ? undefined : state.navigations.get(bidi)
   const startedAt = bidi === null ? undefined : navigation?.starts.get(bidi)
-  if (navigation !== undefined && !navigation.ended && startedAt !== undefined && params.timestamp < startedAt) {
+  if (navigation !== undefined && !navigation.ended && startedAt !== undefined && params.timestamp <= startedAt) {
     // Firefox stamps a delayed old-document load with the current navigation's identity.
-    // Its timestamp, not its arrival or a matching destination URL, proves it predates that start.
+    // Its timestamp, not its arrival or a matching destination URL, proves it predates that start. Firefox's
+    // timestamps are whole milliseconds, so a load stamped in the same millisecond as the start counts as before it.
     if (
       readiness === "complete" && document.navigation !== bidi && params.url === document.url &&
       (document.committedAt === undefined || params.timestamp >= document.committedAt)
@@ -248,7 +249,7 @@ const started = (state: State, navigable: NavigableEntry, params: BrowsingContex
   )
   navigation.starts.set(params.navigation, params.timestamp)
   if (
-    early !== undefined && early.bidi === params.navigation && early.timestamp < params.timestamp &&
+    early !== undefined && early.bidi === params.navigation && early.timestamp <= params.timestamp &&
     early.document === navigable.document?.id
   ) navigation.staleLoad = early.document
 }
