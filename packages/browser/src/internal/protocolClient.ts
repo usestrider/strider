@@ -180,8 +180,10 @@ export interface FoldControl {
   /**
    * Syncs a session. `sync` runs in a fiber of its own while the session's events are held; once it succeeds,
    * its snapshot is applied in the worker and the held events after it are folded. A sync that fails ends the
-   * session with `modelUnavailable`. `live` selects events the snapshot does not represent, whose decisions must
-   * be folded while syncing so the browser can produce the snapshot. They are never replayed.
+   * session with `modelUnavailable`. A session that ends during its sync keeps its end until the sync is done, and
+   * its held events are folded first: on the snapshot, or on their own if the sync fails. `live` selects events the
+   * snapshot does not represent, whose decisions must be folded while syncing so the browser can produce the
+   * snapshot. They are never replayed.
    */
   readonly sync: (
     session: Session,

@@ -9,7 +9,10 @@
  *   every message the reader queued before the reply, on any session (`caughtUp`), so an operation's result comes
  *   after the events the browser sent before it, as on the wire.
  * - **Syncs.** A session the lifecycle attaches is held until the fold syncs it: its events are published but
- *   not folded until a snapshot of its state is in, and then those after the snapshot are folded on top.
+ *   not folded until a snapshot of its state is in, and then those after the snapshot are folded on top. A
+ *   session that ends during a sync, as a worker that closes at once can, keeps its end until the sync is done,
+ *   so its held events are folded before the fold hears of the end: on the snapshot if the sync succeeds, on their
+ *   own if it fails. The worker goes on with other work meanwhile, since the sync's replies wait on it.
  * - **Integrity.** Each session's queued events are limited in count and bytes. Going past a limit, or a folded
  *   event that won't decode, makes the session's model unavailable: the fold is told, and syncs the session
  *   again. A sync that fails, or that falls behind the same limits, ends the session with `modelUnavailable`.
@@ -44,6 +47,10 @@ export interface Ingest {
   processed: number
   /** Events are held for the fold until a sync completes. */
   holding: boolean
+  /** The syncs started and not yet done in the worker. */
+  syncs: number
+  /** An end the worker took during a sync: it is delivered once the sync is done. */
+  endAfterSync: Protocol.SessionEnded | undefined
   liveDuringSync: ((method: string) => boolean) | undefined
   lastLiveDuringSync: number
   held: Array<QueuedEvent>
@@ -71,6 +78,7 @@ type Work =
     readonly failure: IntegrityFailure
   }
   | { readonly _tag: "Synced"; readonly ingest: Ingest; readonly synced: Synced }
+  | { readonly _tag: "SyncFailed"; readonly ingest: Ingest }
   | { readonly _tag: "End"; readonly received: number; readonly ingest: Ingest; readonly reason: Protocol.SessionEnded }
   | { readonly _tag: "Run"; readonly effect: Effect.Effect<void>; readonly done: Deferred.Deferred<void> }
 
@@ -149,12 +157,16 @@ export const make: (options: Options) => Effect.Effect<Ingestion, never, Scope.S
         const ingest = ingests.get(session)
         if (ingest === undefined || ingest.ending !== undefined) return
         ingest.holding = true
+        ingest.syncs++
         ingest.liveDuringSync = live
         ingest.lastLiveDuringSync = 0
         run(
           sync.pipe(
             Effect.matchCause({
-              onFailure: () => options.end(session, "modelUnavailable"),
+              onFailure: () => {
+                Queue.offerUnsafe(inbox, { _tag: "SyncFailed", ingest })
+                options.end(session, "modelUnavailable")
+              },
               onSuccess: (synced) => Queue.offerUnsafe(inbox, { _tag: "Synced", ingest, synced })
             })
           )
@@ -195,6 +207,8 @@ export const make: (options: Options) => Effect.Effect<Ingestion, never, Scope.S
         lastQueued: received,
         processed: received,
         holding: fold !== undefined && attached,
+        syncs: 0,
+        endAfterSync: undefined,
         liveDuringSync: undefined,
         lastLiveDuringSync: 0,
         held: [],
@@ -350,6 +364,12 @@ export const make: (options: Options) => Effect.Effect<Ingestion, never, Scope.S
       return { value: decoded.success, codec: fold.events.get(event.method)!.Params }
     })
 
+    // A sync is done in the worker: an end that waited on the last one is delivered.
+    const syncDone = Effect.fnUntraced(function*(ingest: Ingest) {
+      ingest.syncs--
+      if (ingest.syncs === 0 && ingest.endAfterSync !== undefined) yield* finish(ingest, ingest.endAfterSync)
+    })
+
     const process = Effect.fnUntraced(function*(work: Work) {
       if (work._tag === "Run") {
         if (runs.delete(work.done)) {
@@ -404,18 +424,39 @@ export const make: (options: Options) => Effect.Effect<Ingestion, never, Scope.S
             if (event.received <= work.synced.through) continue
             yield* foldEvent(event)
             if (ingest.holding) {
-              // Lost again: what is left waits for the next sync
+              // Lost again: what is left waits for the next sync, or is dropped with an end that waits
               ingest.held = [...held.slice(i + 1), ...ingest.held]
               ingest.heldBytes = ingest.held.reduce((bytes, held) => bytes + held.bytes, 0)
-              return
+              return yield* syncDone(ingest)
             }
             advance(ingest, event.received)
           }
           // Live events after the snapshot have already folded, but drains cannot pass earlier held events.
           advance(ingest, liveThrough)
-          return
+          return yield* syncDone(ingest)
+        }
+        case "SyncFailed": {
+          // An end that waited on the sync has the held events folded with no snapshot under them, as the fold
+          // would have folded them had they not been held; otherwise the failure's own end follows and drops them
+          if (ingest.endAfterSync !== undefined && ingest.syncs === 1) {
+            const held = ingest.held
+            ingest.holding = false
+            ingest.liveDuringSync = undefined
+            ingest.held = []
+            ingest.heldBytes = 0
+            for (const event of held) {
+              yield* foldEvent(event)
+              if (ingest.holding) break
+            }
+          }
+          return yield* syncDone(ingest)
         }
         case "End":
+          // The sync's replies wait for the worker, so the end waits for the sync here rather than in the queue
+          if (ingest.syncs > 0) {
+            ingest.endAfterSync = work.reason
+            return
+          }
           return yield* finish(ingest, work.reason)
       }
     })
@@ -429,7 +470,7 @@ export const make: (options: Options) => Effect.Effect<Ingestion, never, Scope.S
       caughtUp,
       worker: Queue.take(inbox).pipe(
         Effect.flatMap((work) =>
-          work._tag === "Run" || work._tag === "Synced"
+          work._tag === "Run" || work._tag === "Synced" || work._tag === "SyncFailed"
             ? process(work)
             : Effect.andThen(process(work), Effect.sync(() => handle(work.received)))
         ),
