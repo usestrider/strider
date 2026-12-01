@@ -1463,8 +1463,7 @@ export const conformance = (backend: Backend) =>
             assert.deepStrictEqual(result.value, { type: "string", value: "Strider" })
             const closed = yield* world.facts.when("PromptClosed")
             assert.isTrue(closed.accepted)
-            yield* world.facts.when("ObligationEnded", (fact) =>
-              fact.obligation === opened.obligation)
+            yield* world.facts.when("ObligationEnded", (fact) => fact.obligation === opened.obligation)
           }), timeout)
 
         it.effect("intercepts requests: fulfill, fail, continue with new headers", () =>

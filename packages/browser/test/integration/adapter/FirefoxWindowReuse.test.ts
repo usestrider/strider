@@ -407,14 +407,16 @@ describe("Firefox window reuse", () => {
             })
             const ended = yield* world.facts.when("NavigationEnded", (fact) => fact.navigation === navigation)
             assert(ended.outcome._tag === "Committed")
+            const document = ended.outcome.document
             // The page's inline script adds the beforeunload listener the close below runs into
             yield* world.facts.when("DocumentReadiness", (fact) =>
-              fact.document === ended.outcome.document && fact.readiness === "complete")
-            const realm = yield* world.adapter.realm(ended.outcome.document, { _tag: "Main" })
+              fact.document === document && fact.readiness === "complete")
+            const realm = yield* world.adapter.realm(document, { _tag: "Main" })
             yield* evaluate(world.adapter, realm, "() => document.title", true)
             const userContext = yield* userContextOf(world)
             yield* world.adapter.closePage(page, { runBeforeUnload: true })
-            const opened = yield* world.facts.when("ObligationOpened", (fact) => fact.subject._tag === "Prompt")
+            const opened = yield* world.facts.when("ObligationOpened", (fact) =>
+              fact.subject._tag === "Prompt")
             yield* world.adapter.resolve(opened.obligation, { _tag: "Dismiss" })
             yield* world.facts.when("PromptClosed")
             const [left] = yield* settled(world, userContext, 1)
