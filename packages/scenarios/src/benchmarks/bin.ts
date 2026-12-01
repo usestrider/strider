@@ -205,6 +205,28 @@ const captureArguments = (library: string) => {
     ) => entry.argv)
   })
 }
+// Diagnostic only: the Chromium processes alive right before a shutdown sample, by --type.
+const logTree = (library: string) => {
+  const types: Record<string, number> = {}
+  const visit = (pid: number) => {
+    try {
+      const argv = fs.readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0").filter(Boolean)
+      if (path.basename(fs.readlinkSync(`/proc/${pid}/exe`)).includes("chromium")) {
+        const type = argv.find((arg) => arg.startsWith("--type="))?.slice(7) ?? "browser"
+        const sub = argv.find((arg) => arg.startsWith("--utility-sub-type="))?.slice(19)
+        const key = `${type}${sub ? `:${sub}` : ""}`
+        types[key] = (types[key] ?? 0) + 1
+      }
+      const children = fs.readFileSync(`/proc/${pid}/task/${pid}/children`, "utf8").trim()
+      for (const child of children.split(/\s+/).filter(Boolean)) visit(Number(child))
+    } catch {
+      // exited during the snapshot
+    }
+  }
+  visit(process.pid)
+  const total = Object.values(types).reduce((a, b) => a + b, 0)
+  process.stdout.write(`\nTREE ${JSON.stringify({ library, total, types })}\n`)
+}
 const makeRuntime = () =>
   ManagedRuntime.make(
     Chromium.layer({
@@ -344,7 +366,10 @@ try {
           try {
             const browser = await runtime.runPromise(Browser.Browser)
             assert.ok(browser.info.product.includes(pins.chromium.version))
-            if (name === "shutdown") return (await elapsed(() => runtime.dispose())).ms
+            if (name === "shutdown") {
+              logTree("strider")
+              return (await elapsed(() => runtime.dispose())).ms
+            }
             const sample = await elapsed(() =>
               runtime.runPromise(Browser.newPage(pageOptions).pipe(Scope.provide(scope)))
             )
@@ -362,7 +387,10 @@ try {
           const browser = await launchPlaywright()
           try {
             assert.equal(browser.version(), pins.chromium.version)
-            if (name === "shutdown") return (await elapsed(() => browser.close())).ms
+            if (name === "shutdown") {
+              logTree("playwright")
+              return (await elapsed(() => browser.close())).ms
+            }
             const sample = await elapsed(async () => {
               const context = await browser.newContext({ viewport, deviceScaleFactor: 1 })
               return context.newPage()
