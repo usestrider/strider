@@ -415,6 +415,64 @@ export const evaluate = Effect.fnUntraced(function*(
   )
 })
 
+/**
+ * An image re-encoded in a realm by the browser's own encoder (`webkitUtility.ts`, `encodeImage`), from its base64
+ * and type to `type`, at a quality from 0 to 1. Its base64 goes in parts, as a large function does: one inspector
+ * message carries at most 128 KiB to the page. A browser that can't, or writes another type, is `Unsupported` as
+ * `capability`, with the browser's reason.
+ */
+export const encodeImage = Effect.fnUntraced(function*(
+  state: State,
+  id: L1Target.RealmId,
+  image: { readonly base64: string; readonly type: string },
+  type: string,
+  quality: number | undefined,
+  capability: string
+) {
+  const realm = yield* realmOf(state, id)
+  yield* initialized(realm.target.page)
+  const reply = yield* inRealm(
+    state,
+    realm,
+    Effect.gen(function*() {
+      const helper = yield* Cache.get(state.helpers, id)
+      const realmGone = Kit.realmFailure(realm, closingOf(state, realm))
+      const on = <M extends string, P, A>(command: Protocol.Command<M, P, A>) =>
+        inRealm(state, realm, Protocol.on(command, realm.session).pipe(Effect.mapError(realmGone)))
+      const key = ++staged
+      const parts: Array<string> = []
+      for (let at = 0; at < image.base64.length; at += Utility.base64PartLength) {
+        parts.push(image.base64.slice(at, at + Utility.base64PartLength))
+      }
+      yield* Effect.forEach(parts, (text, index) =>
+        Runtime.callFunctionOn({
+          objectId: helper as Runtime.RemoteObjectId,
+          functionDeclaration: Utility.stage,
+          arguments: [{ value: key }, { value: index }, { value: text }]
+        }).pipe(on), { concurrency: 8, discard: true })
+      return yield* Runtime.callFunctionOn({
+        objectId: helper as Runtime.RemoteObjectId,
+        functionDeclaration: Utility.encodeImage,
+        arguments: [
+          { value: key },
+          { value: image.type },
+          { value: type },
+          quality === undefined ? {} : { value: quality }
+        ],
+        awaitPromise: true,
+        returnByValue: true
+      }).pipe(on)
+    })
+  )
+  if (reply.wasThrown === true || typeof reply.result.value !== "string") {
+    const reason = reply.result.description ?? Kit.textOf(reply.result)
+    return yield* Effect.fail(
+      Kit.unsupported(capability, `stock WebKit couldn't encode ${type} in the page: ${reason}`)
+    )
+  }
+  return yield* Kit.decodeBase64(reply.result.value, "Runtime.callFunctionOn")
+})
+
 /** A console message's arguments, each object with a handle the model owns, and their release. */
 export const consoleArguments = (state: State, realm: RealmEntry, objects: ReadonlyArray<Runtime.RemoteObject>) => ({
   values: objects.map((object): Adapter.RemoteValue => {

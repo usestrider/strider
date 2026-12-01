@@ -4061,7 +4061,7 @@ export const contents = (
             assert.deepStrictEqual(inner, { width: 50 * ratio, height: 40 * ratio })
             const full = pngSize(yield* page.screenshot({ area: "fullPage" }))
             assert.strictEqual(full.height, (1500 + 80 + 200 + 1000) * ratio + (full.height % ratio))
-            // Every backend writes JPEG: stock WebKit re-encodes its PNG with its own encoder
+            // Every backend writes JPEG: stock WebKit re-encodes its PNG with its own encoder, as it does WebP
             const jpeg = yield* page.screenshot({ format: "jpeg", quality: 50 })
             assert.deepStrictEqual([...jpeg.subarray(0, 3)], [0xff, 0xd8, 0xff])
             assert.deepStrictEqual(jpegSize(jpeg), viewport)
@@ -4072,7 +4072,6 @@ export const contents = (
               assert.strictEqual(new TextDecoder().decode(webp.value.subarray(0, 4)), "RIFF")
               assert.strictEqual(new TextDecoder().decode(webp.value.subarray(8, 12)), "WEBP")
             } else {
-              // A backend that writes no WebP says so: stock WebKit, whose encoder writes PNG in its place
               assert.deepInclude((reasonOf(webp) as unknown as Page.PageError).reason, {
                 _tag: "Unsupported",
                 capability: "screenshot.format"

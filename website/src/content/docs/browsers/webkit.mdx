@@ -252,7 +252,7 @@ capability `console.method` is `partial` here.
 [`frame`](/docs/events/console#where-a-message-came-from) is always `none`, from the main frame or an iframe alike.
 The capability `console.frame` is `unsupported` here.
 
-**No downloads, file choosers, PDFs, or screencasts.** [`setInputFiles`](/docs/pages/actions#files) works. Screenshots are PNG.
+**No downloads, file choosers, PDFs, or screencasts.** [`setInputFiles`](/docs/pages/actions#files) works. Screenshots are PNG, JPEG, or WebP: WebKit captures PNG, and re-encodes it in the page for the others.
 
 ## The raw protocol
 

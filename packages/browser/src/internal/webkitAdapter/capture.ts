@@ -7,7 +7,7 @@ import * as Effect from "effect/Effect"
 import * as Option from "effect/Option"
 import * as Stream from "effect/Stream"
 import * as Protocol from "../../protocol/Protocol.ts"
-import type * as L1Target from "../../Target.ts"
+import * as L1Target from "../../Target.ts"
 import type * as VideoWriter from "../../VideoWriter.ts"
 import * as Page from "../../webkit-stock-protocol/Page.ts"
 import * as Runtime from "../../webkit-stock-protocol/Runtime.ts"
@@ -16,6 +16,7 @@ import * as Kit from "../adapterKit.ts"
 import * as BrowserClock from "../browserClock.ts"
 import * as Video from "../video.ts"
 import type * as WebKitVideo from "../webkitVideo.ts"
+import { encodeImage, realmFor } from "./evaluation.ts"
 import { pageOf, type State, type TargetEntry, targetOf } from "./state.ts"
 
 /** The viewport's or the page's size, from the page itself. */
@@ -31,15 +32,15 @@ const pageSize = (target: TargetEntry, fullPage: boolean) =>
     Effect.map((reply) => reply.result.value as [number, number])
   )
 
-/** A rectangle as PNG, at the device's scale: stock WebKit's `snapshotRect` takes nothing else. */
+/**
+ * A rectangle at the device's scale, as PNG, which is all stock WebKit's `snapshotRect` writes, or as JPEG or WebP:
+ * that PNG re-encoded in the page's main realm by WebKit's own encoder.
+ */
 export const screenshot = Effect.fnUntraced(function*(
   state: State,
   id: L1Target.NavigableId,
   options: Adapter.ScreenshotOptions
 ) {
-  if (options.format !== "png") {
-    return yield* Effect.fail(Kit.unsupported("screenshot.format", "stock WebKit's snapshotRect writes PNG only"))
-  }
   if (options.scale === "css") {
     return yield* Effect.fail(
       Kit.unsupported("screenshot.cssScale", "stock WebKit's snapshotRect captures device pixels")
@@ -70,7 +71,21 @@ export const screenshot = Effect.fnUntraced(function*(
       coordinateSystem: clip !== undefined || options.fullPage ? "Page" : "Viewport"
     }).pipe(Protocol.on(target.session))
   )
-  return yield* Kit.decodeBase64(dataURL.slice(dataURL.indexOf(",") + 1), "Page.snapshotRect")
+  const base64 = dataURL.slice(dataURL.indexOf(",") + 1)
+  if (options.format === "png") return yield* Kit.decodeBase64(base64, "Page.snapshotRect")
+  const document = page.main.document
+  if (document === undefined) {
+    return yield* Effect.fail(Kit.gone({ _tag: "Frame", id }, new L1Target.DocumentReplaced({})))
+  }
+  const realm = yield* realmFor(state, document.id, { _tag: "Main" })
+  return yield* encodeImage(
+    state,
+    realm,
+    { base64, type: "image/png" },
+    `image/${options.format}`,
+    Option.getOrUndefined(Option.map(options.quality, (quality) => quality / 100)),
+    "screenshot.format"
+  )
 })
 
 /** Explicit PNG polling: page proxies outlive navigation targets, and end independently of writer pulls. */

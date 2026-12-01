@@ -52,7 +52,8 @@ const strictPage = "<title>Strict</title><h1 style='color: teal'>Strict</h1>" +
  * A tall page of noise, whose PNG is large: each pixel of its canvas random, so neither PNG nor JPEG compresses it
  * much.
  */
-const noisePage = "<title>Noise</title><body style='margin: 0'><canvas id='noise' width='1000' height='3000'></canvas>" +
+const noisePage =
+  "<title>Noise</title><body style='margin: 0'><canvas id='noise' width='1000' height='3000'></canvas>" +
   "<script>const c = document.getElementById('noise').getContext('2d'); const d = c.createImageData(1000, 3000); " +
   "for (let i = 0; i < d.data.length; i++) d.data[i] = i % 4 === 3 ? 255 : Math.random() * 256; " +
   "c.putImageData(d, 0, 0)</script></body>"
@@ -318,9 +319,6 @@ describe("Stock WebKit, attached through its remote inspector", () => {
             const evaluated = reasonOf(yield* Effect.exit(tab.evaluate(() => document.title)))
             assert.strictEqual(evaluated?.reason?.capability, "isolatedWorlds")
             assert.strictEqual(yield* tab.evaluateInMainWorld(() => document.title), "Refusals")
-            // Its encoder writes PNG when asked for WebP
-            const webp = reasonOf(yield* Effect.exit(tab.screenshot({ format: "webp", quality: 80 })))
-            assert.strictEqual(webp?.reason?.capability, "screenshot.format")
             // Bringing a page forward is refused as an error, not a defect
             const activated = reasonOf(yield* Effect.exit(tab.activate))
             assert.strictEqual(activated?._tag, "PageError")
@@ -353,7 +351,7 @@ describe("Stock WebKit, attached through its remote inspector", () => {
         }).pipe(Effect.provide(attach(endpoint)))
       }))
 
-    it.effect("writes a JPEG by re-encoding its PNG in the page, under a policy that allows nothing", () =>
+    it.effect("writes JPEG and WebP by re-encoding its PNG in the page, under a policy that allows nothing", () =>
       Effect.gen(function*() {
         const { origin } = yield* site
         const { endpoint } = yield* startMiniBrowser(`${origin}/strict-csp?html=${encodeURIComponent(strictPage)}`)
@@ -370,6 +368,10 @@ describe("Stock WebKit, attached through its remote inspector", () => {
             }
             // The quality reaches the encoder
             assert.isBelow(coarse.length, fine.length)
+            // WebP the same way: RIFF, a length, then WEBP
+            const webp = yield* tab.screenshot({ format: "webp", quality: 80 })
+            assert.strictEqual(new TextDecoder().decode(webp.subarray(0, 4)), "RIFF")
+            assert.strictEqual(new TextDecoder().decode(webp.subarray(8, 12)), "WEBP")
           }))
         }).pipe(Effect.provide(attach(endpoint)))
       }))

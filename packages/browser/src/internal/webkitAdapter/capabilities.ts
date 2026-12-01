@@ -152,7 +152,9 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
       entry("downloads.progress", "unsupported", [noDownloads]),
       entry("downloads.cancel", "unsupported", [noDownloads]),
       entry("screenshot", "supported"),
-      entry("screenshot.format", "partial", ["PNG only: stock WebKit's snapshotRect writes nothing else"]),
+      entry("screenshot.format", "supported", [
+        "stock WebKit's snapshotRect writes PNG, which WebKit's own encoder re-encodes as JPEG or WebP in the page; a build whose encoder lacks the type refuses it"
+      ]),
       entry("screenshot.cssScale", "unsupported", ["stock WebKit's snapshotRect captures device pixels, as PNG"]),
       entry("screenshot.clipScale", "unsupported", ["stock WebKit's snapshotRect captures a clip at its size"]),
       entry("screenshot.omitBackground", "unsupported", ["stock WebKit's inspector has no background override"]),
