@@ -2,7 +2,7 @@
 "@usestrider/browser": patch
 ---
 
-A navigation no longer fails as superseded when an earlier one the browser had already started commits after it,
-as a tab's own first load can right after attaching to a running browser. The earlier load's commit is reported as
-a navigation of its own, and the later one ends when it commits or fails. This applies on Chromium, Firefox, and
-WebKit.
+A navigation no longer fails as superseded, or reports another load's document as its own, when the browser commits
+a load whose start Strider didn't see, as a tab's own first load can right after attaching to a running browser.
+That load is reported as a navigation of its own: it doesn't end the navigations in flight, and a `goto` to the same
+URL waits for its own commit. This applies on Chromium, Firefox, and WebKit.
