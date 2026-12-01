@@ -194,9 +194,10 @@ export interface FoldControl {
     live?: (method: string) => boolean
   ) => void
   /**
-   * The session attached under a key, as the fold knows it: in the worker, one is found until the fold has heard
-   * of its end, so the fold finds a session when it folds the session's attach even if its end was already
-   * received.
+   * The session attached under a key, as the fold knows it: the last one attached by the message the worker is
+   * handling or one before it, found until the fold has heard of its end. So the fold finds a session when it
+   * folds the session's attach even if its end was already received, and the session that attach announced even
+   * if a later one has reused its key.
    */
   readonly session: (key: Protocol.SessionKey) => Session | undefined
   /** The session attached under a key, as the reader knows it: not found once its end is received. */
@@ -461,9 +462,10 @@ export const make: (
   const validation = yield* Protocol.CurrentValidation
   const pending = new Map<number, Pending>()
   const sessions = new Map<Protocol.SessionKey, SessionState>()
-  // The sessions the fold hasn't heard the end of, by key, oldest first: the reader removes an ended session from
-  // `sessions` at once, but the fold may yet fold its attach
-  const folding = new Map<Protocol.SessionKey, Array<SessionState>>()
+  // The sessions the fold hasn't heard the end of, by key, oldest first, with the receive sequence of the message
+  // that attached each: the reader removes an ended session from `sessions` at once, but the fold may yet fold its
+  // attach, and a later session may reuse its key meanwhile
+  const folding = new Map<Protocol.SessionKey, Array<{ readonly state: SessionState; readonly attached: number }>>()
   const run = yield* FiberSet.makeRuntime()
   const states = new WeakMap<Session, SessionState>()
   let nextId = 1
@@ -475,12 +477,12 @@ export const make: (
     fold: options?.fold,
     limits: options?.limits ?? defaultLimits,
     decoder: (codec, method) => decoder(codec, method, validation),
-    session: (key) => folding.get(key)?.[0]?.handle,
+    session: (key, through) => folding.get(key)?.findLast((entry) => entry.attached <= through)?.state.handle,
     received: (key) => sessions.get(key)?.handle,
     released: (session) => {
       const state = states.get(session)
       if (state?.key === undefined) return
-      const same = folding.get(state.key)?.filter((other) => other !== state)
+      const same = folding.get(state.key)?.filter((other) => other.state !== state)
       if (same === undefined || same.length === 0) folding.delete(state.key)
       else folding.set(state.key, same)
     },
@@ -810,7 +812,7 @@ export const make: (
     parent?.children.add(state)
     if (key !== undefined) {
       sessions.set(key, state)
-      folding.set(key, [...(folding.get(key) ?? []), state])
+      folding.set(key, [...(folding.get(key) ?? []), { state, attached: received }])
     }
     states.set(handle, state)
     return state

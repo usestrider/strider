@@ -102,8 +102,11 @@ export interface Options {
     codec: Schema.Codec<unknown, unknown>,
     method: string
   ) => (params: unknown) => Effect.Effect<unknown, Protocol.ProtocolError>
-  /** The session the fold knows by a key: one stays until the fold has heard of its end. */
-  readonly session: (key: Protocol.SessionKey) => Session | undefined
+  /**
+   * The session the fold knows by a key as of a receive sequence: the last one attached through it, which stays
+   * until the fold has heard of its end.
+   */
+  readonly session: (key: Protocol.SessionKey, through: number) => Session | undefined
   /** The session the reader knows by a key: gone as soon as its end is received. */
   readonly received: (key: Protocol.SessionKey) => Session | undefined
   /** The fold has heard of a session's end, so `session` no longer finds it. */
@@ -167,6 +170,8 @@ export const make: (options: Options) => Effect.Effect<Ingestion, never, Scope.S
     // The connection's barrier: what the reader has queued, what the worker has handled, and who waits on it.
     let queued = 0
     let handled = 0
+    // The receive sequence of the message the worker is handling, which the fold's session lookup reads
+    let handling: number | undefined
     let catchUps: Array<{ readonly through: number; readonly done: Deferred.Deferred<void> }> = []
     const control: FoldControl = {
       sync: (session, sync, live) => {
@@ -191,7 +196,7 @@ export const make: (options: Options) => Effect.Effect<Ingestion, never, Scope.S
           )
         )
       },
-      session: options.session,
+      session: (key) => options.session(key, handling ?? handled),
       received: options.received,
       run: (effect) =>
         Effect.suspend(() => {
@@ -510,7 +515,13 @@ export const make: (options: Options) => Effect.Effect<Ingestion, never, Scope.S
         Effect.flatMap((work) =>
           work._tag === "Run" || work._tag === "Synced" || work._tag === "SyncFailed"
             ? process(work)
-            : Effect.andThen(process(work), Effect.sync(() => handle(work.received)))
+            : Effect.suspend(() => {
+              handling = work.received
+              return process(work)
+            }).pipe(Effect.andThen(Effect.sync(() => {
+              handling = undefined
+              handle(work.received)
+            })))
         ),
         Effect.forever
       ),
