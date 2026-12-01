@@ -156,4 +156,32 @@ describe("Firefox scripts-off confirmation", () => {
       assert.isFalse(enabled)
       assert.isAbove(reads, 0, "the observer must confirm the switch before the first document")
     }))
+
+  it.effect("fails a new page in a scripts-off context whose switch reads true", () =>
+    Effect.gen(function*() {
+      const facts: Array<{ readonly _tag: string; readonly description?: string }> = []
+      const context = { id: "c1", bidi: "uc-1", removing: false }
+      const page = { id: "p1", bidi: "tab-1", context, removed: false }
+      const state = {
+        systemAccess: { _tag: "Present", chrome: "chrome-1" },
+        registry: {
+          overrides: () => new Map([["JavaScriptEnabled", { _tag: "JavaScriptEnabled", enabled: false }]])
+        },
+        send: (command: { params: { expression: string } }) =>
+          Effect.sync(() => {
+            const tab = { allowJavascript: true }
+            const value = runInNewContext(command.params.expression, {
+              window: {},
+              ChromeUtils: { importESModule: () => ({ NavigableManager: { getBrowsingContextById: () => tab } }) }
+            })
+            return { type: "success", realm: "r", result: { type: typeof value, value } }
+          }),
+        buffer: { run: (facts: () => void) => Effect.sync(facts), emit: (fact: never) => void facts.push(fact) }
+      } as unknown as State
+      assert.isTrue(SystemAccess.scriptsOff(state, page as never))
+      yield* SystemAccess.confirmNewPage(state, page as never)
+      assert.deepStrictEqual(facts.map((fact) => fact._tag), ["PageInitializationFailed"])
+      assert.include(facts[0]!.description, "BrowsingContext.allowJavascript")
+      assert.include(facts[0]!.description, "tab-1")
+    }))
 })

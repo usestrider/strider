@@ -14,6 +14,7 @@ import * as Kit from "../adapterKit.ts"
 import * as Urls from "../urls.ts"
 import * as Carry from "./carry.ts"
 import type { ContextEntry, DocumentEntry, NavigableEntry, NavigationEntry, RealmEntry, State } from "./state.ts"
+import * as SystemAccess from "./systemAccess.ts"
 import * as Windows from "./windows.ts"
 
 // ── Ending things ─────────────────────────────────────────────────────────────────────────────────────────
@@ -383,8 +384,12 @@ export const addNavigable = (state: State, info: {
     undefined,
     "bidi:browsingContext.contextCreated"
   )
-  // BiDi scopes declarations natively, so a new page is ready as it appears
-  if (parent === undefined) state.buffer.emit({ _tag: "PageReady", page: navigable.id })
+  // BiDi scopes declarations natively, so a new page is ready as it appears, but for Firefox's scripts-off
+  // switch, which an observer sets outside BiDi: it is ready once the switch is confirmed off
+  if (parent === undefined) {
+    if (SystemAccess.scriptsOff(state, navigable)) state.buffer.later(SystemAccess.confirmNewPage(state, navigable))
+    else state.buffer.emit({ _tag: "PageReady", page: navigable.id })
+  }
   return navigable
 }
 

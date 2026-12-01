@@ -282,7 +282,7 @@ const applyScriptsSwitch = Effect.fnUntraced(function*(
     ) continue
     const enabled = !off(state.registry.overrides(placement(page)).get("JavaScriptEnabled"))
     const read = yield* SystemAccess.setTab(state, chrome, page.bidi, enabled)
-    // A tab Firefox no longer knows is closing; any other answer than the value set means scripts may still run
+    // A tab Firefox says it no longer knows is closing; any other value than the one set means scripts may still run
     if (read !== undefined && read !== enabled) {
       return yield* Effect.die(new Error(`BrowsingContext.allowJavascript stayed ${read} on ${page.bidi}`))
     }
