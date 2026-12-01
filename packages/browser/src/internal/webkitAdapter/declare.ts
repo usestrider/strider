@@ -8,6 +8,7 @@ import * as Option from "effect/Option"
 import * as Semaphore from "effect/Semaphore"
 import * as SubscriptionRef from "effect/SubscriptionRef"
 import * as Protocol from "../../protocol/Protocol.ts"
+import type * as Automation from "../../webkit-automation-protocol/Automation.ts"
 import * as Network from "../../webkit-stock-protocol/Network.ts"
 import * as Page from "../../webkit-stock-protocol/Page.ts"
 import type * as Adapter from "../adapter.ts"
@@ -16,7 +17,9 @@ import * as Declarations from "../declarations.ts"
 import {
   activateWindow,
   confirmFocus,
+  focusedPages,
   focusEmulated,
+  focusPermitOf,
   pageHandleOf,
   processOfContext,
   resizeWindow
@@ -189,17 +192,26 @@ const pagesInScope = (state: State, scope: Adapter.DeclarationScope) =>
 const targetsOf = (page: PageEntry) =>
   [page.target, page.provisional].filter((target): target is TargetEntry => target !== undefined && !target.ended)
 
-// Every page the scope's emulated focus covers is given focus, and only then checked, so a page not yet given focus
-// isn't taken for one that lost it. Released, a page keeps the focus it was given: there's no taking it back short of
-// focusing another
+// Every page the scope's emulated focus covers is given focus, and then every page of its context given focus is
+// checked, under the context's focus permit, so no page's activation falls between another's and the check, and a
+// page that appeared meanwhile is checked too. The handles are found first, outside the permit, since a page's
+// setup, which finding its handle may wait on, takes the permit itself. Released, a page keeps the focus it was
+// given: there's no taking it back short of focusing another
 const applyFocus = Effect.fnUntraced(function*(state: State, scope: Adapter.DeclarationScope) {
   const pages = pagesInScope(state, scope).filter((page) => focusEmulated(state, page))
-  for (const page of pages) {
-    const handle = yield* pageHandleOf(state, page)
-    yield* activateWindow(handle, yield* processOfContext(state, page.context))
-    page.focusGiven = true
+  const handles = new Map<PageEntry, Automation.BrowsingContextHandle>()
+  for (const page of pages) handles.set(page, yield* pageHandleOf(state, page))
+  for (const context of new Set(pages.map((page) => page.context))) {
+    yield* focusPermitOf(context).withPermits(1)(Effect.gen(function*() {
+      const process = yield* processOfContext(state, context)
+      for (const [page, handle] of handles) {
+        if (page.context !== context || page.ended) continue
+        yield* activateWindow(handle, process)
+        page.focusGiven = true
+      }
+      yield* confirmFocus(state, focusedPages(state, context))
+    }))
   }
-  yield* confirmFocus(state, pages)
 })
 
 const applyDeclaration = (

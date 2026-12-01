@@ -89,6 +89,9 @@ export const endPage = (state: State, page: PageEntry, reason: L1Target.CloseRea
   Deferred.doneUnsafe(page.ready, Effect.fail(Kit.gone({ _tag: "Page", id: page.id }, reason)))
   // An operation waiting on the page's setup fails as the page has gone, whenever its setup unwinds
   settleInitialization(page, Kit.gone({ _tag: "Page", id: page.id }, reason))
+  if (page.setup !== undefined) {
+    Deferred.doneUnsafe(page.setup, Effect.fail(Kit.gone({ _tag: "Page", id: page.id }, reason)))
+  }
 }
 
 // ── Documents ─────────────────────────────────────────────────────────────────────────────────────────────

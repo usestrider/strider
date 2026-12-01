@@ -43,6 +43,11 @@ export interface ContextEntry {
   browserContextId: string | undefined
   readonly isDefault: boolean
   removing: boolean
+  /**
+   * Held while the context's emulated focus is given to its pages and confirmed, so that one page's activation never
+   * falls between another's activation and its confirmation. Made on first use (`focusPermitOf`).
+   */
+  focusPermit?: Semaphore.Semaphore | undefined
 }
 
 export interface PageEntry {

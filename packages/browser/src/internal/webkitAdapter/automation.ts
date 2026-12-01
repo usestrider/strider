@@ -9,6 +9,7 @@ import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Option from "effect/Option"
 import * as Schedule from "effect/Schedule"
+import * as Semaphore from "effect/Semaphore"
 import * as Protocol from "../../protocol/Protocol.ts"
 import * as L1Target from "../../Target.ts"
 import type * as UserContext from "../../UserContext.ts"
@@ -197,15 +198,31 @@ export const activateWindow = (
   process: WebKitAutomation.Process
 ) => automationOf(process, Automation.switchToBrowsingContext({ browsingContextHandle: handle }))
 
+/** The context's focus permit, made on first use. */
+export const focusPermitOf = (context: ContextEntry): Semaphore.Semaphore =>
+  context.focusPermit ??= Semaphore.makeUnsafe(1)
+
+/**
+ * The context's live pages its emulated focus covers, read when called: under the context's focus permit, these are
+ * the pages whose focus a confirmation checks.
+ */
+export const focusedPages = (state: State, context: ContextEntry, except?: PageEntry) =>
+  [...state.pages.values()].filter((page) =>
+    page !== except && page.context === context && !page.ended && focusEmulated(state, page)
+  )
+
 /**
  * Checks that each page still has focus. A page closed meanwhile is passed over; a page whose focus can't be read
- * fails the check, as one that lost it does, since neither is confirmed.
+ * fails the check, as one that lost it does, since neither is confirmed. Run under the context's focus permit, with
+ * the pages `focusedPages` reads then, so that no page is given focus between its activation and this check, and a
+ * page given focus and then a page not yet given it can't be confused.
  */
 export const confirmFocus = Effect.fnUntraced(function*(state: State, pages: Iterable<PageEntry>) {
   for (const page of pages) {
     const handle = state.pageHandles.get(page)
     if (page.ended || handle === undefined) continue
-    // A page paired but not yet given focus by its setup has none to have kept
+    // A page paired but not yet given focus has none to have kept: its own setup gives it focus later, under the
+    // same permit, and checks the others then
     if (page.setup !== undefined && !Deferred.isDoneUnsafe(page.setup) && page.focusGiven !== true) continue
     const process = yield* processOfContext(state, page.context)
     const read = yield* automationOf(
@@ -224,17 +241,12 @@ export const confirmFocus = Effect.fnUntraced(function*(state: State, pages: Ite
   }
 })
 
-/** The context's other live pages its emulated focus covers. */
-const otherFocusedPages = (state: State, page: PageEntry) =>
-  [...state.pages.values()].filter((other) =>
-    other !== page && other.context === page.context && !other.ended && focusEmulated(state, other)
-  )
-
 /**
- * Gives the page the system's focus, then checks its context's other focused pages kept theirs. Stock WebKit has no
- * focus emulation, but each page is a window of its own, and on a display with no window manager, such as Xvfb's,
+ * Gives the page the system's focus, then checks its context's other pages given focus kept theirs. Stock WebKit has
+ * no focus emulation, but each page is a window of its own, and on a display with no window manager, such as Xvfb's,
  * a window keeps focus when another is given it, so every page given focus has it. A window manager moves focus
- * instead, and that's refused rather than left unsaid.
+ * instead, and that's refused rather than left unsaid: the page given focus last is the one refused. The activation
+ * and the check run under the context's focus permit, so another page's activation can't fall between them.
  */
 export const focusPage = Effect.fnUntraced(function*(
   state: State,
@@ -242,9 +254,11 @@ export const focusPage = Effect.fnUntraced(function*(
   handle: Automation.BrowsingContextHandle,
   process: WebKitAutomation.Process
 ) {
-  yield* activateWindow(handle, process)
-  page.focusGiven = true
-  yield* confirmFocus(state, otherFocusedPages(state, page))
+  yield* focusPermitOf(page.context).withPermits(1)(Effect.gen(function*() {
+    yield* activateWindow(handle, process)
+    page.focusGiven = true
+    yield* confirmFocus(state, focusedPages(state, page.context, page))
+  }))
 })
 
 // Once paired: the page's declared viewport and focus, and a watch for its dialogs
