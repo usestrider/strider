@@ -426,8 +426,12 @@ export interface UserContext extends ObservedUserContext {
    * Sockets already open, constructors saved before registration, `WebSocketStream`, shared and service workers,
    * EventSource, and sockets a `routeWebSocket` mock answers aren't reported. Frames are the messages the page's
    * script sends and receives, with no ping, pong or fragment frames, and one over 1 MiB is `Omitted`. A failed
-   * handshake fails with a fixed message. A flood past the report bound fails the connection's `frames` with
-   * `EventOverflow`. Page scripts can see and interfere with the replacement.
+   * handshake fails with a fixed message. Each socket's messages are held to 256, or 4 MiB, not yet taken, past
+   * which its `frames` fail with `EventOverflow`. The registration's socket creations, opens, errors and closes are
+   * held to 1024 not yet taken, and its reports to 4096 waiting, past which its `NetworkConnection` subscriptions on
+   * this context and its pages fail with `EventOverflow`. Removing it ends the connections it reported that are
+   * still open: their `frames` end, and `closed` gives `NetworkConnectionUnobserved`. Page scripts can see and
+   * interfere with the replacement.
    *
    * **Example** (Reading a socket's messages on Firefox)
    *

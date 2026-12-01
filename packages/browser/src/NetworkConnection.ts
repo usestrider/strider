@@ -107,6 +107,19 @@ export class Frame extends Schema.Class<Frame>("@usestrider/browser/NetworkConne
  * Which reported a connection: `"browser"`, through the browser's protocol, or `"script"`, through the page script
  * that `observeWebSockets` installs.
  *
+ * **Example** (Taking only the script's reports)
+ *
+ * ```ts import.meta.vitest
+ * import { NetworkConnection, type Page } from "@usestrider/browser"
+ * import { Effect } from "effect"
+ *
+ * const observedBy: NetworkConnection.ObservedBy = "script"
+ *
+ * const fromScript = Effect.fn("fromScript")(function*(page: Page.Page) {
+ *   return yield* NetworkConnection.stream(page, { kind: "webSocket", observedBy })
+ * })
+ * ```
+ *
  * @stability unstable
  * @category models
  * @since 0.1.0
@@ -181,7 +194,10 @@ export interface NetworkConnection extends Pipeable.Pipeable, Inspectable.Inspec
    *
    * The reason stays on the connection, so waiting after it ended gives the same reason at once. The messages are
    * each browser's own: Chromium's names the status (`"Error during WebSocket handshake: Unexpected response code:
-   * 400"`), WebKit's doesn't (`"The server did not accept the WebSocket handshake."`).
+   * 400"`), WebKit's doesn't (`"The server did not accept the WebSocket handshake."`). A connection the page script
+   * reports (`observedBy: "script"`) fails with the fixed message `"The WebSocket fired an error event, which
+   * carries no reason"`, since the page's `error` event has none, and gives `NetworkConnectionUnobserved` when its
+   * observation is removed while it is open: the socket itself may still be open then.
    *
    * **Example** (Checking that leaving a chat closes its socket)
    *

@@ -19,8 +19,14 @@
  *   fragment frames.
  * - A message over 1 MiB is reported as `Omitted`, with its size.
  * - A failed handshake fails the connection with a fixed message, since the page's `error` event carries no reason.
- * - A flood of messages past the report bound fails that connection's `frames` with `EventOverflow`; its close is
- *   still reported.
+ * - Each socket's messages are held to 256, or 4 MiB, that Strider hasn't taken yet. Past that, the connection's
+ *   `frames` fail with `EventOverflow` and its later messages aren't reported; its close still is.
+ * - Each registration's socket creations, opens, errors and closes are held to 1024 that Strider hasn't taken yet,
+ *   across its sockets, and its reports to 4096 waiting at once. Past either, nothing is dropped unseen: the
+ *   `NetworkConnection` subscriptions where it watches fail with `EventOverflow`, and the open connections' `frames`
+ *   with them.
+ * - Removing the registration ends the connections it reported that are still open: their `frames` end, and
+ *   `closed` gives `NetworkConnectionUnobserved`, since the socket itself may still be open.
  * - Page scripts can see the replacement and interfere with it.
  * - A socket a `routeWebSocket` mock answers isn't reported; one a route passes through to the server is.
  * - EventSource connections aren't covered.
@@ -37,6 +43,17 @@ import * as Reason from "./Reason.ts"
 
 /**
  * Schema for a WebSocket observation failure.
+ *
+ * **Example** (Decoding a failure's reason)
+ *
+ * ```ts import.meta.vitest
+ * import { WebSocketObservation } from "@usestrider/browser"
+ * import { Schema } from "effect"
+ *
+ * const decode = Schema.decodeUnknownSync(
+ *   WebSocketObservation.WebSocketObservationErrorReason
+ * )
+ * ```
  *
  * @stability unstable
  * @category schemas
@@ -61,6 +78,22 @@ const ErrorTypeId = "~@usestrider/browser/WebSocketObservation/WebSocketObservat
 /**
  * Error for a registration that couldn't start watching WebSockets.
  *
+ * **Example** (Telling a refused registration apart)
+ *
+ * ```ts import.meta.vitest
+ * import type { Page } from "@usestrider/browser"
+ * import { Effect } from "effect"
+ *
+ * const watch = Effect.fn("watch")(function*(page: Page.Page) {
+ *   return yield* page.observeWebSockets({ implementation: "script" }).pipe(
+ *     Effect.catchTag(
+ *       "WebSocketObservationError",
+ *       (error) => Effect.succeed(error.reason._tag)
+ *     )
+ *   )
+ * })
+ * ```
+ *
  * @stability unstable
  * @category errors
  * @since 0.1.0
@@ -82,6 +115,17 @@ export class WebSocketObservationError extends Schema.TaggedError<WebSocketObser
 /**
  * Checks whether a value is a WebSocket observation error.
  *
+ * **Example** (Checking an unknown failure)
+ *
+ * ```ts import.meta.vitest
+ * import { WebSocketObservation } from "@usestrider/browser"
+ *
+ * const describe = (failure: unknown) =>
+ *   WebSocketObservation.isWebSocketObservationError(failure)
+ *     ? failure.reason._tag
+ *     : "other"
+ * ```
+ *
  * @stability unstable
  * @category guards
  * @since 0.1.0
@@ -93,8 +137,21 @@ export const isWebSocketObservationError = (value: unknown): value is WebSocketO
  *
  * **Details**
  *
- * A connection still open when it is removed fails its `frames` with `EventOverflow`, since the script no longer
- * reports them.
+ * A connection still open when it is removed ends: its `frames` end, and its `closed` gives
+ * `NetworkConnectionUnobserved`, since the script no longer reports it and the socket itself may still be open.
+ *
+ * **Example** (Watching a page's WebSockets for a while)
+ *
+ * ```ts import.meta.vitest
+ * import type { Page } from "@usestrider/browser"
+ * import { Effect } from "effect"
+ *
+ * const watchBriefly = Effect.fn("watchBriefly")(function*(page: Page.Page) {
+ *   const registration = yield* page.observeWebSockets({ implementation: "script" })
+ *   yield* page.getByRole("button", { name: "Connect" }).click()
+ *   yield* registration.remove
+ * })
+ * ```
  *
  * @stability unstable
  * @category models
@@ -103,6 +160,23 @@ export const isWebSocketObservationError = (value: unknown): value is WebSocketO
 export interface Registration extends Declaration.Registration {}
 /**
  * Explicit script consent and coverage of a registration.
+ *
+ * **Example** (Watching a context's pages and their workers)
+ *
+ * ```ts import.meta.vitest
+ * import type { UserContext, WebSocketObservation } from "@usestrider/browser"
+ * import { Effect } from "effect"
+ *
+ * const options: WebSocketObservation.Options = {
+ *   implementation: "script",
+ *   workers: true,
+ *   timing: "bestEffort"
+ * }
+ *
+ * const watch = Effect.fn("watch")(function*(context: UserContext.UserContext) {
+ *   return yield* context.observeWebSockets(options)
+ * })
+ * ```
  *
  * @stability unstable
  * @category models
