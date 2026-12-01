@@ -187,3 +187,26 @@ it.effect("keeps lifecycle loss visible to later subscribers when the host refus
       assert.strictEqual(Option.getOrThrow(Exit.findErrorOption(result))._tag, "EventOverflow")
     })
   ))
+
+it.effect("keeps lifecycle loss visible to later subscribers when a report fails to read", () =>
+  harness((getBridge) =>
+    Effect.gen(function*() {
+      const context = yield* Browser.newContext()
+      yield* context.observeWebSockets({ implementation: "script" })
+      const entry = Handles.target(context).behind.entry as Model.ContextEntry
+      const realm = Target.RealmId.make("observation-realm")
+      const drained = yield* Deferred.make<void>()
+      assert.isTrue(getBridge().receive(
+        realm,
+        Effect.fail(new Error("the report could not be read")),
+        { _tag: "Worker", realm },
+        { isAlive: () => true, release: Deferred.succeed(drained, undefined).pipe(Effect.asVoid) }
+      ))
+      yield* Deferred.await(drained)
+      const later = yield* Events.collect(entry.events.connection, (connection) =>
+        connection.value.observedBy === "script")
+      const result = yield* Effect.exit(later)
+      assert.isTrue(Exit.isFailure(result))
+      assert.strictEqual(Option.getOrThrow(Exit.findErrorOption(result))._tag, "EventOverflow")
+    })
+  ))
