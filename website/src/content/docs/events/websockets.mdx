@@ -153,6 +153,31 @@ const mockOnce = Effect.fn("mockOnce")(function*(page: Page.Page) {
 })
 ```
 
+## Routing one page
+
+`page.routeWebSocket` takes the same arguments, and routes the sockets of that page and its frames only: the
+context's other pages and the page's popups keep the context's routes. A page's routes come before its context's,
+whichever was registered first, and removing a page route hands its sockets back to the context's.
+
+```ts
+import { Page } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const mockOnePage = Effect.fn("mockOnePage")(function*(page: Page.Page) {
+  yield* page.context.routeWebSocket(
+    "wss://chat.example.com/socket",
+    (connection) => connection.connectToServer({}),
+    { implementation: "script" }
+  )
+  yield* page.routeWebSocket(
+    "wss://chat.example.com/socket",
+    (connection) => connection.open({}),
+    { implementation: "script" }
+  )
+  yield* page.goto("https://chat.example.com")
+})
+```
+
 ## Limits and overflow
 
 - A message is at most 1 MiB.
@@ -207,7 +232,8 @@ started later when `workers: true` is explicit; Firefox refuses that option. Sha
 constructors, existing sockets, WebSocketStream, and custom socket clients remain outside this shim.
 
 Stock WebKit and attached Chromium cannot guarantee first-script popup installation. They reject the default
-required timing before installing anything; choose `timing: "bestEffort"` explicitly to accept that limit:
+required timing for a context's routes before installing anything; choose `timing: "bestEffort"` explicitly to
+accept that limit. A page's routes reach no popup, so they keep the default timing there too:
 
 ```ts
 import { Page } from "@usestrider/browser"

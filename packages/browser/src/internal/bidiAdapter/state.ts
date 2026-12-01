@@ -8,6 +8,7 @@
  */
 import * as Deferred from "effect/Deferred"
 import type * as Effect from "effect/Effect"
+import type * as Option from "effect/Option"
 import type * as Scope from "effect/Scope"
 import * as Semaphore from "effect/Semaphore"
 import type * as BrowserBidi from "../../bidi-protocol/Browser.ts"
@@ -84,6 +85,8 @@ export interface NavigableEntry extends Kit.NavigableNode<NavigableEntry> {
   readonly expected: Kit.Expectations
   /** Commands awaiting replies; unknown error commits wait for their navigation identities. */
   readonly navigationCommands: Set<PageNavigation.Id>
+  /** Completed when a command's navigation ends, so the command stops waiting on a reply that may never come. */
+  readonly commandEnds: Map<PageNavigation.Id, Deferred.Deferred<void>>
   readonly commandNavigations: Map<string, Kit.Expected>
   /** Only unresolved terminal correlation waits; observation and other lifecycle events never wait behind it. */
   readonly pendingTerminals: Array<{
@@ -139,7 +142,7 @@ export interface RealmEntry extends Kit.RealmNode {
 export interface NavigationEntry extends Kit.NavigationNode {
   /** Start timestamps for the wire identities currently correlated with this logical navigation. */
   readonly starts: Map<string, number>
-  /** A load assigned to this navigation that predates its start and belongs to the current document. */
+  /** A load assigned to this navigation, stamped no later than its start, that belongs to the current document. */
   staleLoad?: L1Target.DocumentId | undefined
   readonly bidi: string
   readonly navigable: NavigableEntry
@@ -160,6 +163,8 @@ export interface RequestEntry {
   hop: NetworkRequest.HopId
   readonly navigable: NavigableEntry | undefined
   readonly navigation: NavigationEntry | undefined
+  /** How the current hop started, from its `network.beforeRequestSent`, which its later phases' snapshots read. */
+  cause: Option.Option<NetworkRequest.Cause>
   /** The current hop's completion; a successor gets a fresh latch. */
   finished: Deferred.Deferred<void, string>
   /** A route fulfilled it, which Firefox reports as an ordinary response. */

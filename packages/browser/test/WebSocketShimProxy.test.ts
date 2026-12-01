@@ -52,7 +52,7 @@ describe("WebSocket shim proxy lifecycle", () => {
       }
     })
     const holder = vm.runInContext(`(${install.toString()})()`, context)
-    holder.add("bridge", "token", "ws://example.com/socket", "console")
+    holder.add("bridge", "token", "ws://example.com/socket", "console", 0)
     vm.runInContext(
       `globalThis.seen = []; globalThis.ws = new WebSocket("ws://example.com/socket");
        ws.onmessage = (event) => seen.push("message:" + event.data);

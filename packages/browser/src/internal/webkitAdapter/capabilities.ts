@@ -39,7 +39,7 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
       entry("input.topLevelDesignMode", "unsupported", [noInput]),
       entry("input.frameBoundaries", "unsupported", [noInput]),
       entry("webSocketRouting", "partial", [
-        "explicit script consent and bestEffort timing; admission ceilings; main-world WebSocket only"
+        "explicit script consent, and bestEffort timing for a context's routes; admission ceilings; main-world WebSocket only"
       ]),
       entry("userContexts", "unsupported", [
         "stock WebKit's inspector makes no contexts or pages: the browser's own are observed"
@@ -86,10 +86,13 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
       entry("network.challenges", "unsupported", [
         "a challenge waits on the MiniBrowser, and neither the inspector nor Automation can answer it"
       ]),
-      entry("interception.responseBody", "unsupported", ["WebKit can't read a response paused there"]),
+      entry("interception.responseBody", "unsupported", [
+        "WebKit's Network.getResponseBody has no content for a response paused there"
+      ]),
       entry("interception.responseFulfill", "supported"),
       entry("interception.responseHeaders", "unsupported", [
-        "WebKit can't read a response paused there, so it can't send it on with new headers"
+        "WebKit's Network.getResponseBody has no content for a response paused there, so it can't send it on with " +
+        "new headers"
       ]),
       entry("interception.continueUrl", "supported"),
       entry("interception.abortReason", "unsupported", ["WebKit reports every reason as \"Blocked by Web Inspector\""]),
@@ -103,6 +106,9 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
       ]),
       entry("console.arguments", "supported"),
       entry("console.scriptIds", "supported"),
+      entry("requests.cause", "partial", [
+        "a `Parser` cause has no column, and no request's cause is `Preflight`, since WebKit reports neither"
+      ]),
       entry("console.frame", "unsupported", [
         "a message's frame is always none, since WebKit names no frame or execution context for a console message"
       ]),
@@ -330,7 +336,9 @@ export const launchedCapabilities = (info: Browser.Info, video = false) => {
     "input.sideButtons": ["unsupported", [
       "WebKitGTK's Automation delivers the back and forward buttons as the middle button"
     ]],
-    "input.dragAndDrop": ["unsupported", ["untested with Automation's pointer"]],
+    "input.dragAndDrop": ["unsupported", [
+      "WebKitGTK hands a started drag to GTK's drag and drop, which Automation's synthesized mouse doesn't drive"
+    ]],
     "input.touch": ["unsupported", ["WebKitGTK builds its Automation without touch"]],
     prompts: ["partial", ["a dialog's kind and default text aren't reported"]],
     "prompts.kind": ["unsupported", [

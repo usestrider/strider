@@ -167,6 +167,8 @@ export interface RequestEntry {
   fulfilled: boolean
   /** What its events called it: a pause doesn't say. */
   readonly resourceType: NetworkRequest.ResourceType
+  /** How it started, from its request event, which a paused hop's snapshot reads. */
+  readonly cause: Option.Option<NetworkRequest.Cause>
   /** Each hop's body, as `Network.requestWillBeSent` carried it, text (Q164; Q221). */
   readonly postData: Array<string | undefined>
   /** The current hop's headers as the request event gave them, which leave its cookies out (Q158). */
@@ -193,7 +195,7 @@ export type ObligationEntry =
     readonly id: Adapter.ObligationId
     readonly prompt: Dialog.PromptId
     readonly page: PageEntry
-    /** The answer sent, reported when the dialog closes. */
+    /** The answer sent, reported when the dialog closes; cleared when Automation rejects it. */
     answer: { readonly accepted: boolean; readonly userText: Option.Option<string> } | undefined
   }
 
