@@ -30,6 +30,8 @@ export const install = (secret?: string) => {
   const nativeSend = Native.prototype?.send
   type Watched = {
     id: string
+    // The observers registered when the socket was created: one registered later doesn't watch it.
+    observers: Array<(typeof observers)[number]>
     chain: Promise<void>
     flows: Map<string, { sizes: Array<number>; bytes: number; overflowed: boolean }>
   }
@@ -82,10 +84,10 @@ export const install = (secret?: string) => {
     emit(observer, { type: "ready", id: "" })
   }
   // Reports keep each socket's order, past the asynchronous reading of a Blob.
-  const report = (state: { chain: Promise<void> }, message: any, to?: Array<(typeof observers)[number]>) => {
+  const report = (state: Watched, message: any, to?: Array<(typeof observers)[number]>) => {
     state.chain = state.chain.then(async () => {
       const resolved = typeof message === "function" ? await message() : message
-      for (const observer of to ?? observers) if (observers.includes(observer)) emit(observer, resolved)
+      for (const observer of to ?? state.observers) if (observers.includes(observer)) emit(observer, resolved)
     }).catch(() => {})
   }
   /**
@@ -105,7 +107,8 @@ export const install = (secret?: string) => {
     const omitted = bytes > 1048576
     const held = omitted ? 0 : bytes
     const to: Array<(typeof observers)[number]> = []
-    for (const observer of observers) {
+    for (const observer of state.observers) {
+      if (!observers.includes(observer)) continue
       const flow = flowOf(state, observer.token)
       if (flow.overflowed) continue
       if (flow.sizes.length >= 256 || flow.bytes + held > 4194304) {
@@ -137,12 +140,22 @@ export const install = (secret?: string) => {
   const observedSend = function(this: any, value: any) {
     const state = getWatched(this)
     const open = this.readyState === 1
-    const result = nativeSend.call(this, value)
-    if (state !== undefined && open && observers.length > 0) frame(state, "page", value)
+    // Converted once, as the native union does, so the report is the value the page sent.
+    const sent = typeof value === "string" || value instanceof global.Blob || value instanceof global.ArrayBuffer ||
+        global.ArrayBuffer.isView(value)
+      ? value
+      : String(value)
+    const result = nativeSend.call(this, sent)
+    if (state !== undefined && open && state.observers.length > 0) frame(state, "page", sent)
     return result
   }
   const watch = (native: any, url: string, protocols: Array<string>) => {
-    const state: Watched = { id: `observed-${++watchedNext}`, chain: Promise.resolve(), flows: new Map() }
+    const state: Watched = {
+      id: `observed-${++watchedNext}`,
+      observers: observers.slice(),
+      chain: Promise.resolve(),
+      flows: new Map()
+    }
     setWatched(native, state)
     watchedById.set(state.id, state)
     report(state, { type: "socketCreated", id: state.id, url, protocols })
