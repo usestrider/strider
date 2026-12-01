@@ -220,7 +220,9 @@ export const startNavigation = (
   loaderId: string,
   url: string,
   type: Adapter.InitiatedAs,
-  sameDocument: boolean
+  sameDocument: boolean,
+  /** Whether it was seen starting; one first seen as it commits started before those in flight. */
+  started = true
 ): NavigationEntry => {
   const expected = Kit.take(frame.expected, url)
   const navigation: NavigationEntry = {
@@ -236,8 +238,10 @@ export const startNavigation = (
     failed: undefined,
     ended: false
   }
-  if (!sameDocument) {
-    // A frame has one cross-document navigation at a time: a new one replaces the one in flight
+  if (!sameDocument && started) {
+    // A frame has one cross-document navigation at a time: a new one replaces the one in flight. A commit of one
+    // never seen starting, such as a tab's startup navigation that started before the frame tree was read, can come
+    // after a later one has started; that one goes on and ends by its own evidence
     for (const pending of frame.navigations.values()) {
       if (!pending.sameDocument) {
         endNavigation(state, pending, { _tag: "Superseded", by: navigation.id }, "cdp:Page.frameStartedNavigating")
