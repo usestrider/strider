@@ -1010,6 +1010,36 @@ export const contents = (
           }
         }), timeout)
 
+      it.effect("readInnerText reads an HTML element's rendered text and refuses an SVG element", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const page = yield* SharedContext.newPage
+          const html = `<p id="p">One<br>Two<span style="display: none"> hidden</span></p>
+            <svg><text id="label" x="0" y="20">Chart</text></svg>`
+          yield* page.goto(fixtureUrl(origin, html), { waitUntil: "load" })
+          const paragraph = page.locator("#p")
+          assert.strictEqual(yield* paragraph.readText, "OneTwo hidden")
+          assert.strictEqual(yield* paragraph.readInnerText, "One\nTwo")
+          const label = page.locator("#label")
+          assert.strictEqual(yield* label.readText, "Chart")
+          const error = yield* label.readInnerText.pipe(Effect.flip)
+          assert(Locator.isLocatorError(error) && error.reason._tag === "WrongElement", String(error))
+          assert.strictEqual(error.reason.expected, "an HTML element")
+        }), timeout)
+
+      it.effect("readInnerText keeps working after the page replaces HTMLElement", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const page = yield* SharedContext.newPage
+          yield* page.goto(fixtureUrl(origin, "<p id=\"p\">One<br>Two</p>"), { waitUntil: "load" })
+          const paragraph = page.locator("#p")
+          assert.strictEqual(yield* paragraph.readInnerText, "One\nTwo")
+          yield* page.evaluateInMainWorld(() => {
+            Object.defineProperty(window, "HTMLElement", { value: class {}, configurable: true })
+          })
+          assert.strictEqual(yield* paragraph.readInnerText, "One\nTwo")
+        }), timeout)
+
       it.effect("an XPath locator from the page matches the elements of a union in document order", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
@@ -2303,12 +2333,16 @@ export const contents = (
             // A promise is held as itself, never waited for, and a thenable's `then` never runs
             for (const key of ["resolved", "pending"]) {
               assert.strictEqual(
-                yield* properties.get(key)!.evaluate((value) => value instanceof Promise),
+                yield* properties.get(key)!.evaluate((value) =>
+                  value instanceof Promise
+                ),
                 true
               )
             }
             assert.strictEqual(
-              yield* properties.get("thenable")!.evaluate((value) => typeof (value as { then: unknown }).then),
+              yield* properties.get("thenable")!.evaluate((value) =>
+                typeof (value as { then: unknown }).then
+              ),
               "function"
             )
             assert.deepStrictEqual(
@@ -3755,6 +3789,104 @@ export const contents = (
           }))
         }), timeout)
 
+      it.effect("snapshots place an element aria-owns names under its first owner", () =>
+        Effect.gen(function*() {
+          const page = yield* SharedContext.newPage
+          yield* page.setContent(
+            "<main><a href=\"about:blank\" aria-owns=\"input p\"><div role=\"region\">Link 1</div></a>" +
+              "<a href=\"about:blank\" aria-owns=\"input p\"><div role=\"region\">Link 2</div></a>" +
+              "<input id=\"input\" value=\"Value\"><p id=\"p\">Paragraph</p>" +
+              // An element can't own an ancestor
+              "<a href=\"about:blank\" id=\"parent\"><div role=\"region\" aria-owns=\"parent\">Hello</div></a>" +
+              // An owned element an ancestor hides stays hidden
+              "<div role=\"group\" aria-label=\"Notes\" aria-owns=\"secret shown\"></div>" +
+              "<div aria-hidden=\"true\"><p id=\"secret\">Secret</p></div><p id=\"shown\">Shown</p></main>"
+          )
+          const snapshot = yield* page.getByRole("main").snapshot({ sources: "aria" })
+          assert.strictEqual(
+            snapshot.text.replace(/ \[ref=e\d+\]/g, ""),
+            [
+              "- main:",
+              "  - link \"Link 1 Value Paragraph\":",
+              "    - region:",
+              "      - text: \"Link 1\"",
+              "    - textbox",
+              "    - paragraph:",
+              "      - text: \"Paragraph\"",
+              "  - link \"Link 2 Value Paragraph\":",
+              "    - region:",
+              "      - text: \"Link 2\"",
+              "  - link \"Hello\":",
+              "    - region:",
+              "      - text: \"Hello\"",
+              "  - group \"Notes\":",
+              "    - paragraph:",
+              "      - text: \"Shown\""
+            ].join("\n")
+          )
+          // Matching reads the same tree
+          yield* page.pipe(
+            Expect.toMatchAria(AriaPattern.anywhere(AriaPattern.including(
+              AriaPattern.node(
+                "link",
+                "Link 1 Value Paragraph",
+                AriaPattern.exactly(
+                  AriaPattern.node("region", "", AriaPattern.unchecked),
+                  AriaPattern.node("textbox", "", AriaPattern.unchecked),
+                  AriaPattern.node("paragraph", "", AriaPattern.unchecked)
+                )
+              )
+            ))),
+            Deadline.within("1 second")
+          )
+        }), timeout)
+
+      it.effect("snapshots reject aria-owns of a DOM ancestor after the owner is reparented", () =>
+        Effect.gen(function*() {
+          const page = yield* SharedContext.newPage
+          yield* page.setContent(
+            "<main><div role=\"group\" aria-label=\"First\" aria-owns=\"inner\"></div>" +
+              "<div role=\"group\" aria-label=\"Outer\" id=\"outer\">" +
+              "<div role=\"group\" aria-label=\"Inner\" id=\"inner\" aria-owns=\"outer\"></div></div></main>"
+          )
+          const snapshot = yield* page.getByRole("main").snapshot({ sources: "aria" })
+          assert.strictEqual(
+            snapshot.text.replace(/ \[ref=e\d+\]/g, ""),
+            "- main:\n  - group \"First\":\n    - group \"Inner\"\n  - group \"Outer\""
+          )
+        }), timeout)
+
+      it.effect("snapshots resolve aria-owns within each shadow root and retain visible owned text", () =>
+        Effect.gen(function*() {
+          const page = yield* SharedContext.newPage
+          yield* page.setContent(
+            "<main><div aria-owns=\"text\" style=\"visibility:hidden\"></div><span id=\"text\">Visible</span>" +
+              "<div role=\"group\" aria-label=\"Document\" aria-owns=\"local shadowOnly\"></div>" +
+              "<p id=\"local\">Document text</p><div id=\"host\"></div></main>"
+          )
+          yield* page.evaluateInMainWorld(() => {
+            document.querySelector("#host")!.attachShadow({ mode: "open" }).innerHTML =
+              "<div role=\"group\" aria-label=\"Shadow\" aria-owns=\"local text\"></div>" +
+              "<p id=\"local\">Shadow text</p><p id=\"shadowOnly\">Shadow only</p>"
+          })
+          const snapshot = yield* page.getByRole("main").snapshot({ sources: "aria" })
+          assert.strictEqual(
+            snapshot.text.replace(/ \[ref=e\d+\]/g, ""),
+            [
+              "- main:",
+              "  - text: \"Visible\"",
+              "  - group \"Document\":",
+              "    - paragraph:",
+              "      - text: \"Document text\"",
+              "  - group \"Shadow\":",
+              "    - paragraph:",
+              "      - text: \"Shadow text\"",
+              "  - paragraph:",
+              "    - text: \"Shadow only\""
+            ].join("\n")
+          )
+        }), timeout)
+
       it.effect("says what is near when nothing matches, and suggests close names", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
@@ -4050,7 +4182,7 @@ export const contents = (
           yield* Effect.scoped(Effect.gen(function*() {
             const page = yield* SharedContext.newPage
             yield* page.goto(fixtureUrl(origin, `<div id="secret">private</div>`), { waitUntil: "load" })
-            const html = yield* page.readHtml
+            const html = yield* page.readHtml()
             const target = page.locator("#secret")
             assert(target instanceof LocatorImpl)
             const adapter = target.owner.runtime.model.adapter
@@ -4079,7 +4211,7 @@ export const contents = (
             )
             const pending = yield* page.screenshot({ mask: [target] }).pipe(Effect.forkChild)
             yield* Deferred.await(drawn)
-            assert.strictEqual(yield* page.readHtml, html)
+            assert.strictEqual(yield* page.readHtml(), html)
             assert.strictEqual(yield* page.locator("strider-mask").count, 0)
             assert.strictEqual(yield* page.locator(Locator.xpath("//strider-mask")).count, 0)
             yield* Fiber.interrupt(pending)
@@ -4178,7 +4310,7 @@ export const contents = (
               }
               return pixels[0]
             }
-            const html = yield* page.readHtml
+            const html = yield* page.readHtml()
             const masked = yield* page.screenshot({ mask: [page.locator(".card"), page.locator("#none")] })
             assert.deepStrictEqual(at(masked, 20, 20), [255, 0, 255, 255])
             assert.deepStrictEqual(at(masked, 20, 80), [255, 0, 255, 255])
@@ -4188,7 +4320,7 @@ export const contents = (
             assert.deepStrictEqual(at(colored, 20, 80), [30, 170, 90, 255])
             // A mask is gone once its capture ends: from the pixels, the HTML and the page's queries
             assert.deepStrictEqual(at(yield* page.screenshot(), 20, 20), [30, 170, 90, 255])
-            assert.strictEqual(yield* page.readHtml, html)
+            assert.strictEqual(yield* page.readHtml(), html)
             assert.strictEqual(
               yield* page.evaluateInMainWorld(() =>
                 document.documentElement.childElementCount
@@ -4331,7 +4463,11 @@ export const contents = (
                 return Deferred.succeed(ready, undefined).pipe(Effect.andThen(Effect.never))
               })
             )
-            yield* Effect.addFinalizer(() => Effect.sync(() => hook.mockRestore()))
+            yield* Effect.addFinalizer(() =>
+              Effect.sync(() =>
+                hook.mockRestore()
+              )
+            )
             const first = yield* page.screenshot().pipe(Effect.forkChild)
             yield* Deferred.await(firstReady)
             const second = yield* page.screenshot().pipe(Effect.forkChild)
@@ -4342,7 +4478,9 @@ export const contents = (
             )
             yield* Fiber.interrupt(second)
             assert.strictEqual(
-              yield* page.evaluateInMainWorld(() => getComputedStyle(document.querySelector("input")!).caretColor),
+              yield* page.evaluateInMainWorld(() =>
+                getComputedStyle(document.querySelector("input")!).caretColor
+              ),
               "rgb(255, 0, 0)"
             )
             assert.strictEqual(during, "rgba(0, 0, 0, 0)")
@@ -4450,7 +4588,11 @@ export const contents = (
             const hook = vi.spyOn(adapter, "screenshot").mockImplementation(() =>
               Deferred.succeed(ready, undefined).pipe(Effect.andThen(Effect.never))
             )
-            yield* Effect.addFinalizer(() => Effect.sync(() => hook.mockRestore()))
+            yield* Effect.addFinalizer(() =>
+              Effect.sync(() =>
+                hook.mockRestore()
+              )
+            )
             const pending = yield* page.screenshot().pipe(Effect.forkChild)
             yield* Deferred.await(ready)
             yield* page.locator("#second").focus()
@@ -4521,9 +4663,7 @@ export const contents = (
               { waitUntil: "load" }
             )
             yield* page.locator("#field").focus()
-            const ratio = yield* page.evaluateInMainWorld(() =>
-              devicePixelRatio
-            )
+            const ratio = yield* page.evaluateInMainWorld(() => devicePixelRatio)
             // Each capture of the field's box, a blink apart, so a caret that shows in any of them is seen
             for (let i = 0; i < 6; i++) {
               const png = yield* page.screenshot()
@@ -4584,10 +4724,10 @@ export const contents = (
               ]
             })
             const before = yield* sheets
-            const html = yield* page.readHtml
+            const html = yield* page.readHtml()
             yield* page.screenshot({ style: "p { color: red }" })
             assert.deepStrictEqual(yield* sheets, before)
-            assert.strictEqual(yield* page.readHtml, html)
+            assert.strictEqual(yield* page.readHtml(), html)
           }))
         }), timeout)
 
@@ -4599,7 +4739,7 @@ export const contents = (
             yield* page.goto(fixtureUrl(origin, `<!DOCTYPE html><title>Doc</title><h1>Printed</h1>`), {
               waitUntil: "load"
             })
-            const html = yield* page.readHtml
+            const html = yield* page.readHtml()
             assert.match(
               html,
               /^<!DOCTYPE html><html><head><title>Doc<\/title><\/head><body><h1>Printed<\/h1><\/body><\/html>$/
@@ -4641,6 +4781,123 @@ export const contents = (
             const scale = reasonOf(yield* Effect.exit(page.pdf({ scale: 5 })))
             assert.strictEqual((scale as unknown as Page.PageError).reason._tag, "InvalidInput")
           }))
+        }), timeout)
+
+      it.effect("reads the document's HTML with its open shadow roots as declarative shadow DOM", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(
+              fixtureUrl(
+                origin,
+                `<!DOCTYPE html><body><div id="host"><p>light</p></div><div id="closed"></div></body>`
+              ),
+              { waitUntil: "load" }
+            )
+            yield* page.evaluateInMainWorld(() => {
+              const root = document.getElementById("host")!.attachShadow({ mode: "open" })
+              root.innerHTML = `<span>outer</span><slot></slot><div id="inner"></div>`
+              root.getElementById("inner")!.attachShadow({ mode: "open" }).innerHTML = `<b>nested</b>`
+              document.getElementById("closed")!.attachShadow({ mode: "closed" }).innerHTML = `<i>hidden</i>`
+            })
+            assert.strictEqual(
+              yield* page.readHtml(),
+              `<!DOCTYPE html><html><head></head><body><div id="host"><p>light</p></div><div id="closed"></div></body></html>`
+            )
+            // A closed shadow root is out of the page's scripts' reach, so its host is serialized empty
+            assert.strictEqual(
+              yield* page.readHtml({ includeShadow: true }),
+              `<!DOCTYPE html><html><head></head><body><div id="host"><template shadowrootmode="open">` +
+                `<span>outer</span><slot></slot><div id="inner"><template shadowrootmode="open"><b>nested</b></template>` +
+                `</div></template><p>light</p></div><div id="closed"></div></body></html>`
+            )
+            assert.strictEqual(
+              yield* page.evaluateInMainWorld(() =>
+                document.getElementById("host")!.shadowRoot!.innerHTML
+              ),
+              `<span>outer</span><slot></slot><div id="inner"></div>`
+            )
+          }))
+        }), timeout)
+
+      it.effect("readHtml includes open roots in template contents and cloned shadow trees", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const page = yield* SharedContext.newPage
+          yield* page.goto(
+            fixtureUrl(origin, `<template id="saved"><div id="inside"></div></template><div id="host"></div>`),
+            {
+              waitUntil: "load"
+            }
+          )
+          yield* page.evaluateInMainWorld(() => {
+            const template = document.querySelector<HTMLTemplateElement>("#saved")!
+            template.content.querySelector("div")!.attachShadow({ mode: "open" }).innerHTML = "<b>saved shadow</b>"
+            const root = document.querySelector("#host")!.attachShadow({ mode: "open", clonable: true })
+            root.innerHTML = "<span>first</span><div></div><span>last</span>"
+            root.querySelector("div")!.attachShadow({ mode: "open" }).innerHTML = "<i>nested shadow</i>"
+          })
+          const native = yield* page.evaluateInMainWorld(() => {
+            const template = document.querySelector<HTMLTemplateElement>("#saved")!
+            return document.documentElement.getHTML({
+              shadowRoots: [template.content.querySelector("div")!.shadowRoot!]
+            })
+          })
+          assert.include(
+            native,
+            `<div id="inside"><template shadowrootmode="open"><b>saved shadow</b></template></div>`
+          )
+          const html = yield* page.readHtml({ includeShadow: true })
+          assert.include(html, `<div><template shadowrootmode="open"><i>nested shadow</i></template></div>`)
+          assert.include(html, `<div id="inside"><template shadowrootmode="open"><b>saved shadow</b></template></div>`)
+        }), timeout)
+
+      it.effect("readHtml ignores page patches to DOM serialization methods", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const page = yield* SharedContext.newPage
+          yield* page.goto(fixtureUrl(origin, `<div id="host"></div>`), { waitUntil: "load" })
+          yield* page.evaluateInMainWorld(() => {
+            document.querySelector("#host")!.attachShadow({ mode: "open" }).innerHTML = "<b>shadow</b>"
+          })
+          const expected = yield* page.readHtml({ includeShadow: true })
+          const failures: Array<string> = []
+          for (const name of ["attachShadow", "getHTML", "appendChild", "importNode"] as const) {
+            yield* page.evaluateInMainWorld((name) => {
+              const prototype = name === "importNode" ?
+                Document.prototype :
+                name === "appendChild"
+                ? Node.prototype
+                : Element.prototype
+              const descriptor = Object.getOwnPropertyDescriptor(prototype, name)!
+              Object.defineProperty(globalThis, "restoreSerializationMethod", {
+                configurable: true,
+                value: () => {
+                  Object.defineProperty(prototype, name, descriptor)
+                  Reflect.deleteProperty(globalThis, "restoreSerializationMethod")
+                }
+              })
+              Object.defineProperty(prototype, name, {
+                ...descriptor,
+                value: () => {
+                  throw new Error(`page patched ${name}`)
+                }
+              })
+            }, name)
+            const result = yield* page.readHtml({ includeShadow: true }).pipe(
+              Effect.exit,
+              Effect.ensuring(
+                page.evaluateInMainWorld(() => {
+                  ;(globalThis as unknown as { restoreSerializationMethod: () => void }).restoreSerializationMethod()
+                }).pipe(Effect.orDie)
+              )
+            )
+            if (Exit.isFailure(result)) {
+              failures.push(name)
+            } else assert.strictEqual(result.value, expected, name)
+          }
+          assert.deepStrictEqual(failures, [])
         }), timeout)
 
       it.effect("prints a tagged or outlined PDF where the backend can, and streams one", () =>
@@ -4798,16 +5055,26 @@ export const contents = (
             const converted = CookieJar.toCookie(token)
             assert(Result.isSuccess(converted))
             assert.strictEqual(converted.success.value, "secret")
-            const plain = all.find((cookie) => cookie.name === "plain")!
+            const plain = all.find((cookie) =>
+              cookie.name === "plain"
+            )!
             // A cookie that didn't say: WebKit reports Lax, the others nothing (QUIRKS.md)
             assert.deepStrictEqual(plain.sameSite, name === "WebKit" ? Option.some("lax") : Option.none())
             assert.strictEqual(Option.isSome(plain.priority), name === "Chromium")
-            const names = (cookies: ReadonlyArray<CookieJar.Cookie>) => cookies.map((cookie) => cookie.name).sort()
+            const names = (cookies: ReadonlyArray<CookieJar.Cookie>) =>
+              cookies.map((cookie) =>
+                cookie.name
+              ).sort()
             assert.deepStrictEqual(names(yield* jar.listFor(`${origin}/app/x`)), ["plain", "safe", "token"])
             assert.deepStrictEqual(names(yield* jar.listFor(`${origin}/other`)), ["plain", "safe"])
             assert.deepStrictEqual(names(yield* jar.listFor(crossSite)), ["other"])
             yield* page.reload()
-            assert.include(yield* page.evaluateInMainWorld(() => document.cookie), "plain=1")
+            assert.include(
+              yield* page.evaluateInMainWorld(() =>
+                document.cookie
+              ),
+              "plain=1"
+            )
             assert.include(yield* page.evaluateInMainWorld(() => document.cookie), "safe=3")
             yield* jar.remove({ name: "token" })
             assert.deepStrictEqual(names(yield* jar.list), ["other", "plain", "safe"])
@@ -4858,9 +5125,7 @@ export const contents = (
             // Where a context's list is the cookies its pages are sent (QUIRKS.md, Q225), this page is sent all four
             yield* page.goto(`${origin}/app/page`)
             const names = Effect.map(jar.list, (cookies) =>
-              cookies.map((cookie) =>
-                cookie.name
-              ).sort())
+              cookies.map((cookie) => cookie.name).sort())
             assert.deepStrictEqual(yield* names, ["keep", "pref_a", "pref_b", "scoped"])
             yield* jar.remove({ name: /^pref_/g })
             assert.deepStrictEqual(yield* names, ["keep", "scoped"])
@@ -5282,7 +5547,9 @@ document.getElementById("form").addEventListener("submit", (event) => {
             )
             if (yield* supports("isolatedWorlds")) {
               assert.strictEqual(
-                yield* frame.evaluate(() => Reflect.get(window, "innerGlobal") ?? null),
+                yield* frame.evaluate(() =>
+                  Reflect.get(window, "innerGlobal") ?? null
+                ),
                 null
               )
               assert.strictEqual(

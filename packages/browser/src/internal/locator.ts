@@ -577,6 +577,9 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
   get readText() {
     return this.readOne("Locator.readText", { _tag: "Text" }, (value) => value as string)
   }
+  get readInnerText() {
+    return this.readOne("Locator.readInnerText", { _tag: "InnerText" }, (value) => value as string)
+  }
   get readValue() {
     return this.readOne("Locator.readValue", { _tag: "Value" }, (value) => value as string)
   }

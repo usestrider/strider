@@ -308,8 +308,9 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         state.buffer.emit({
           _tag: "PromptClosed",
           prompt: obligation.prompt,
-          accepted: params.result,
-          userText: params.userInput === "" ? Option.none() : Option.some(params.userInput)
+          outcome: params.result
+            ? { _tag: "Accepted", text: params.userInput === "" ? Option.none() : Option.some(params.userInput) }
+            : { _tag: "Dismissed" }
         })
         state.buffer.emit({
           _tag: "ObligationEnded",

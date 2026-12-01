@@ -27,6 +27,7 @@
     "packages/scenarios/upstream/*/fixture/**",
     "packages/tools/docs/src/jsdocs/**",
     "packages/tools/codegen/protocols/*/source/**",
+    "packages/tools/codegen/devices/source/**",
     "packages/tools/codegen/protocols/*/model.json",
     "packages/tools/codegen/protocols/*/coverage.json",
     "**/.*",

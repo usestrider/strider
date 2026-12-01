@@ -1,7 +1,18 @@
 {
-  "status": "missing",
-  "api": [],
-  "notes": "No corresponding public option for this contract.",
+  "status": "has",
+  "api": [
+    {
+      "module": "Page",
+      "symbol": "ReadonlyPage.readHtml",
+      "url": "/docs/api/browser/Page#ReadonlyPage.readHtml"
+    },
+    {
+      "module": "Page",
+      "symbol": "ReadHtmlOptions",
+      "url": "/docs/api/browser/Page#ReadHtmlOptions"
+    }
+  ],
+  "notes": "readHtml({ includeShadow: true }) serializes each open shadow root as declarative shadow DOM; closed roots stay out, as in Playwright.",
   "capabilities": [],
   "id": "option-page-content-includeshadow",
   "upstream": [

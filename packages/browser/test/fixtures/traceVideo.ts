@@ -81,6 +81,7 @@ export const scenario = Effect.fnUntraced(
     } as Model.PageEntry
     const runtime = {
       model: {
+        contexts: { getUnsafe: () => [] },
         adapter: {
           info: { protocol: "bidi" },
           capabilities: yield* SubscriptionRef.make({ entries: [{ name: "capability.video", status: "supported" }] })
