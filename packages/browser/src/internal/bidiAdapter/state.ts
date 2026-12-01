@@ -102,6 +102,11 @@ export interface NavigableEntry extends Kit.NavigableNode<NavigableEntry> {
     | (Kit.Expected & { readonly bidi?: string | undefined; readonly aliases?: ReadonlySet<string> | undefined })
     | undefined
   readonly navigations: Map<string, NavigationEntry>
+  /**
+   * Document requests that arrived under a wire identity before that identity's `navigationStarted`, by identity,
+   * with the URLs of their hops: the navigation it starts takes them as its own.
+   */
+  readonly earlyDocumentRequests: Map<string, { readonly request: RequestEntry; readonly urls: Set<string> }>
   /** The documents it had, by URL: what a restore from the back/forward cache restores. */
   readonly past: Map<string, L1Target.DocumentId>
 }
@@ -140,6 +145,8 @@ export interface NavigationEntry extends Kit.NavigationNode {
   /** A move through history, which may restore a document from the back/forward cache. */
   readonly traversal: boolean
   documentHop: NetworkRequest.HopId | undefined
+  /** Where it has gone, normalized: its URL and each hop of its document request, redirects included. */
+  readonly destinations: Set<string>
   status: number | undefined
 }
 
@@ -151,7 +158,8 @@ export interface RequestEntry {
   redirects: number
   hop: NetworkRequest.HopId
   readonly navigable: NavigableEntry | undefined
-  readonly navigation: NavigationEntry | undefined
+  /** For a document request, its navigation; one that arrived before its navigation's start takes it at the start. */
+  navigation: NavigationEntry | undefined
   /** How the current hop started, from its `network.beforeRequestSent`, which its later phases' snapshots read. */
   cause: Option.Option<NetworkRequest.Cause>
   /** The current hop's completion; a successor gets a fresh latch. */

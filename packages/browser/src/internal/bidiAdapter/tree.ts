@@ -131,6 +131,7 @@ export const removeNavigable = (
     navigable.commandNavigations.clear()
     navigable.pendingTerminals.length = 0
     navigable.failedNavigation = undefined
+    navigable.earlyDocumentRequests.clear()
     navigable.expected.list.length = 0
     for (const [bidi, navigation] of navigable.navigations) {
       navigation.ended = true
@@ -255,6 +256,7 @@ export const startNavigation = (
     sameDocument,
     traversal: initiatedAs === "traversal",
     documentHop: undefined,
+    destinations: new Set([Kit.normalize(url)]),
     status: undefined,
     ended: false
   }
@@ -345,6 +347,7 @@ export const addNavigable = (state: State, info: {
     failedNavigation: undefined,
     past: new Map(),
     navigations: new Map(),
+    earlyDocumentRequests: new Map(),
     removed: false
   }
   state.navigables.set(info.context, navigable)

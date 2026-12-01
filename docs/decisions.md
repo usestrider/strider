@@ -600,7 +600,8 @@ another identity that sends no document request of its own and commits the first
 delayed load of the current document or over an interrupted load. A later start for the same destination, while
 one navigation is active with its document request and no competing reservation, is that navigation restarted:
 correlate it with the active logical navigation. A distinct document request for the new identity separates the
-navigations, since a real second navigation fetches its own document; command reservations always retain their
+navigations, since a real second navigation fetches its own document, even when Firefox sends that request before
+the identity's start; command reservations always retain their
 separate ownership. This keeps request, commit and terminal outcome consistent without delaying observations.
 A load stamped no later than a start of the identity it names belongs to the document before that start, since
 Firefox's timestamps are whole milliseconds. Starts older than an observed start or commit cannot supersede it.

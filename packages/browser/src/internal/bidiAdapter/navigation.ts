@@ -136,12 +136,13 @@ const committed = (state: State, navigable: NavigableEntry, params: BrowsingCont
         Kit.normalize(rejected.url) === Kit.normalize(intended(url))))
   if (
     isError && known !== undefined && !known.ended && rejected !== undefined && rejected.id !== known.id &&
-    Kit.normalize(intended(url)) !== Kit.normalize(known.url) &&
+    !known.destinations.has(Kit.normalize(intended(url))) &&
     Kit.normalize(intended(url)) === Kit.normalize(rejected.url)
   ) {
     // Firefox can commit the error page of an earlier navigation it was still loading under the identity of the
     // one that overlaps it, then commit that one's own document under the same identity. An error page for the
-    // earlier failure's destination rather than this navigation's is the earlier one's document.
+    // earlier failure's destination, and for none of this navigation's own (its URL or a redirect hop), is the
+    // earlier one's document.
     commit(
       state,
       navigable,
@@ -225,8 +226,12 @@ const started = (state: State, navigable: NavigableEntry, params: BrowsingContex
     (navigable.document?.committedAt !== undefined && params.timestamp < navigable.document.committedAt) ||
     pending.some((entry) => [...entry.starts.values()].some((timestamp) => params.timestamp < timestamp))
   ) return
+  // A document request this identity sent before its start is its own, so it separates it from any other
+  const early = navigable.earlyDocumentRequests.get(params.navigation)
+  navigable.earlyDocumentRequests.delete(params.navigation)
   const previous = pending.length === 1 ? pending[0] : undefined
   if (
+    early === undefined &&
     previous !== undefined && previous.documentHop !== undefined && navigable.expected.list.length === 0 &&
     navigable.commandNavigations.size === 0 && navigable.navigationCommands.size <= 1 &&
     (navigable.navigationCommands.size === 0 || navigable.navigationCommands.has(previous.id)) &&
@@ -251,6 +256,11 @@ const started = (state: State, navigable: NavigableEntry, params: BrowsingContex
     false
   )
   navigation.starts.set(params.navigation, params.timestamp)
+  if (early !== undefined) {
+    early.request.navigation = navigation
+    navigation.documentHop = early.request.hop
+    for (const url of early.urls) navigation.destinations.add(url)
+  }
 }
 
 /** Resolves attribution only; no deferred event can start a competing navigation or commit a document. */
@@ -291,6 +301,10 @@ const resolveTerminals = (state: State, navigable: NavigableEntry) => {
     if (matchesFailure) navigable.failedNavigation = undefined
   }
   if (navigable.navigationCommands.size === 0 && navigable.pendingTerminals.length === 0) {
+    // An early document request whose identity never started is forgotten once the request is
+    for (const [bidi, early] of navigable.earlyDocumentRequests) {
+      if (state.requests.get(early.request.bidi) !== early.request) navigable.earlyDocumentRequests.delete(bidi)
+    }
     for (const [bidi, navigation] of navigable.navigations) {
       if (!navigation.ended) continue
       navigable.navigations.delete(bidi)
