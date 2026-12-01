@@ -24,7 +24,16 @@ export const install = (secret?: string) => {
   > = []
   // Observers watch the sockets no route answers, reporting what the page sends and receives without changing it.
   const observers: Array<
-    { name: string; token: string; transport: string; binding?: ((payload: string) => void) | undefined }
+    {
+      name: string
+      token: string
+      transport: string
+      binding?: ((payload: string) => void) | undefined
+      // Lifecycle reports (creation, open, error, close) its host hasn't acknowledged, across sockets.
+      lifecycle: number
+      // Past 1024 of them it got one overflow report, and nothing more.
+      lost: boolean
+    }
   > = []
   const addListener = global.EventTarget.prototype.addEventListener
   const nativeSend = Native.prototype?.send
@@ -75,7 +84,14 @@ export const install = (secret?: string) => {
   }
   const observe = (name: string, token: string, transport: string) => {
     if (observers.some((observer) => observer.token === token)) return
-    const observer = { name, token, transport, binding: transport === "binding" ? global[name] : undefined }
+    const observer = {
+      name,
+      token,
+      transport,
+      binding: transport === "binding" ? global[name] : undefined,
+      lifecycle: 0,
+      lost: false
+    }
     if (observer.binding !== undefined && Object.getOwnPropertyDescriptor(global, name)?.configurable) {
       delete global[name]
     }
@@ -108,7 +124,7 @@ export const install = (secret?: string) => {
     const held = omitted ? 0 : bytes
     const to: Array<(typeof observers)[number]> = []
     for (const observer of state.observers) {
-      if (!observers.includes(observer)) continue
+      if (!observers.includes(observer) || observer.lost) continue
       const flow = flowOf(state, observer.token)
       if (flow.overflowed) continue
       if (flow.sizes.length >= 256 || flow.bytes + held > 4194304) {
@@ -137,6 +153,24 @@ export const install = (secret?: string) => {
       to
     )
   }
+  /**
+   * Reports a socket's creation, open, error or close to its observers within their credit: an observer past 1024
+   * unacknowledged gets one overflow report instead, so its host never has to refuse one, and nothing after it.
+   */
+  const lifecycle = (state: Watched, message: any) => {
+    const to: Array<(typeof observers)[number]> = []
+    for (const observer of state.observers) {
+      if (!observers.includes(observer) || observer.lost) continue
+      if (observer.lifecycle >= 1024) {
+        observer.lost = true
+        report(state, { type: "observerOverflow", id: state.id }, [observer])
+        continue
+      }
+      observer.lifecycle++
+      to.push(observer)
+    }
+    if (to.length > 0) report(state, message, to)
+  }
   const observedSend = function(this: any, value: any) {
     const state = getWatched(this)
     const open = this.readyState === 1
@@ -158,20 +192,20 @@ export const install = (secret?: string) => {
     }
     setWatched(native, state)
     watchedById.set(state.id, state)
-    report(state, { type: "socketCreated", id: state.id, url, protocols })
+    lifecycle(state, { type: "socketCreated", id: state.id, url, protocols })
     addListener.call(
       native,
       "open",
-      () => report(state, { type: "socketOpened", id: state.id, protocol: native.protocol })
+      () => lifecycle(state, { type: "socketOpened", id: state.id, protocol: native.protocol })
     )
     addListener.call(native, "message", (event: any) => frame(state, "server", event.data))
-    addListener.call(native, "error", () => report(state, { type: "socketError", id: state.id }))
+    addListener.call(native, "error", () => lifecycle(state, { type: "socketError", id: state.id }))
     addListener.call(
       native,
       "close",
       (event: any) => {
         watchedById.delete(state.id)
-        report(state, {
+        lifecycle(state, {
           type: "socketClosed",
           id: state.id,
           code: event.code,
@@ -463,6 +497,13 @@ export const install = (secret?: string) => {
     }
   }
   const dispatch = async (token: string, command: any) => {
+    if (command.type === "observedLifecycle") {
+      // The host acknowledges `count` lifecycle reports it took.
+      const observer = observers.find((each) => each.token === token)
+      if (observer === undefined || !Number.isSafeInteger(command.count) || command.count < 0) return
+      observer.lifecycle = Math.max(0, observer.lifecycle - command.count)
+      return
+    }
     if (command.type === "observed") {
       // The host acknowledges the oldest `count` message reports it took of a socket.
       const flow = watchedById.get(command.id)?.flows.get(token)

@@ -210,6 +210,23 @@ export const revise = <A>(channel: Channel<A>, entry: Entry<A>): void => {
   if (Option.isNone(channel.end)) offer(channel, entry)
 }
 
+/**
+ * Fails every subscription of a channel with `EventOverflow`, as a full buffer fails its own, for an event its source
+ * lost: the channel goes on, and a later subscription sees what comes after.
+ */
+export const overflow = <A>(channel: Channel<A>): void => {
+  for (const subscriber of channel.subscribers) {
+    channel.subscribers.delete(subscriber)
+    subscriber.settled?.()
+    Queue.failCauseUnsafe(
+      subscriber.queue,
+      Cause.fail(
+        new Subscription.EventOverflow({ bound: subscriber.bound, at: now(), diagnostics: Operation.diagnosticsNow() })
+      )
+    )
+  }
+}
+
 /** Ends a channel with its target: streams end, or fail with `TargetGone`; waits fail with `TargetGone`. */
 export const end = <A>(channel: Channel<A>, how: End): void => {
   if (Option.isSome(channel.end)) return
