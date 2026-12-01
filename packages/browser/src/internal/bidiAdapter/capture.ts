@@ -100,8 +100,8 @@ type Box = { readonly x: number; readonly y: number; readonly width: number; rea
  *
  * Firefox paints the area it computes (the viewport, at its rounded inner size, or the root element's scroll size,
  * cut to the clip) at `min(devicePixelRatio, maxWidth / width, maxHeight / height)`. Only a clip makes that area
- * fractional, so the clip is cut to the area and its size truncated to whole CSS pixels, at least 1, and the image
- * size is that size: the scale is then exactly 1, one image pixel per CSS pixel. An area the clip misses is left for
+ * fractional, so the clip is cut to the area and its size truncated to whole CSS pixels, at least 1, moved inward
+ * where that minimum would cross the area's edge, and the image size is that size: the scale is then exactly 1, one image pixel per CSS pixel. An area the clip misses is left for
  * Firefox to refuse.
  */
 const cssArea = (
@@ -120,7 +120,10 @@ const cssArea = (
   const cutHeight = Math.min(height, box.y + box.height) - y
   if (!(cutWidth > 0 && cutHeight > 0)) return { box, imageSize: undefined }
   const whole = { width: Math.max(1, Math.trunc(cutWidth)), height: Math.max(1, Math.trunc(cutHeight)) }
-  return { box: { x, y, ...whole }, imageSize: { maxWidth: whole.width, maxHeight: whole.height } }
+  // Widened to 1 at the area's far edge, a side would cross it, and Firefox would cut it again to under a pixel,
+  // which it paints as no image at all, so the clip moves inward to end at the edge
+  const inside = { x: Math.min(x, width - whole.width), y: Math.min(y, height - whole.height) }
+  return { box: { ...inside, ...whole }, imageSize: { maxWidth: whole.width, maxHeight: whole.height } }
 }
 
 export const pdf = Effect.fnUntraced(function*(state: State, id: L1Target.NavigableId, options: Adapter.PdfOptions) {
