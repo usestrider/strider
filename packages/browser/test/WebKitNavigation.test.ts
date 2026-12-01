@@ -43,7 +43,14 @@ describe("WebKit navigation of a page attached while it loads", () => {
       const later = "http://later.example/"
       const earlier = "http://earlier.example/"
       // A later navigation's document request starts it, as `Network.requestWillBeSent` does
-      const started = Tree.startNavigation(state, frame, State.loaderKey(target, "LATER"), later, "crossDocument", false)
+      const started = Tree.startNavigation(
+        state,
+        frame,
+        State.loaderKey(target, "LATER"),
+        later,
+        "crossDocument",
+        false
+      )
       const handlers = Navigation.register(Kit.handlers<State.Event>())
       const navigated = (loaderId: string, url: string) =>
         handlers.apply("Page.frameNavigated", {
