@@ -1706,8 +1706,11 @@ export interface Page extends ReadonlyPage {
    * The same as `UserContext.observeWebSockets`: sockets already open, saved constructors, `WebSocketStream`,
    * shared and service workers, EventSource, and mocked sockets aren't reported, and frames are messages, not wire
    * frames. Each socket's messages are held to 256, or 4 MiB, not yet taken, past which its `frames` fail with
-   * `EventOverflow`. The registration's socket creations, opens, errors and closes are held to 1024 not yet taken,
-   * and its reports to 4096 waiting, past which its `NetworkConnection` subscriptions fail with `EventOverflow`.
+   * `EventOverflow`. In each document, socket creations, opens, errors and closes are held to 1024 not yet taken;
+   * past that, nothing more of the document is reported until it ends, and the `NetworkConnection` subscriptions on
+   * this page or its context whose `kind` and `observedBy` allow a script's WebSocket, whatever their `url`, fail
+   * with `EventOverflow`, as do those subscribed later, until the document ends. The registration's reports are held
+   * to 4096 waiting, past which the same subscriptions fail once.
    * Removing it ends the connections it reported that are still open: their `frames` end, and `closed` gives
    * `NetworkConnectionUnobserved`.
    *

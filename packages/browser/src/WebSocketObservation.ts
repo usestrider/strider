@@ -21,10 +21,14 @@
  * - A failed handshake fails the connection with a fixed message, since the page's `error` event carries no reason.
  * - Each socket's messages are held to 256, or 4 MiB, that Strider hasn't taken yet. Past that, the connection's
  *   `frames` fail with `EventOverflow` and its later messages aren't reported; its close still is.
- * - Each registration's socket creations, opens, errors and closes are held to 1024 that Strider hasn't taken yet,
- *   across its sockets, and its reports to 4096 waiting at once. Past either, nothing is dropped unseen: the
- *   `NetworkConnection` subscriptions where it watches fail with `EventOverflow`, and the open connections' `frames`
- *   with them.
+ * - In each document or worker it watches, the socket creations, opens, errors and closes are held to 1024 that
+ *   Strider hasn't taken yet, across that document's sockets. Past that, nothing is dropped unseen: it reports nothing
+ *   more of that document, whose open connections' `frames` fail with `EventOverflow`, and whose closes come only when
+ *   the document ends. The `NetworkConnection` subscriptions on the document's page or its context that could have
+ *   taken a script's report fail with `EventOverflow` too: those whose `kind` allows `"webSocket"` and whose
+ *   `observedBy` allows `"script"`, whatever their `url`. Ones subscribed later fail at once, until the document ends.
+ * - Each registration's reports are held to 4096 waiting at once. Past that, the same subscriptions, and the open
+ *   connections' `frames`, fail once, and later reports go on.
  * - Removing the registration ends the connections it reported that are still open: their `frames` end, and
  *   `closed` gives `NetworkConnectionUnobserved`, since the socket itself may still be open.
  * - Page scripts can see the replacement and interfere with it.
