@@ -5017,6 +5017,64 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
       )
 
       it.effect(
+        "keeps folder waits independent beneath a closed shadow root",
+        () =>
+          Effect.gen(function*() {
+            if (!(yield* supports("upload.folders")) || !(yield* supports("fileChooser"))) return
+            const folder = yield* folderOnDisk
+            const { url } = yield* fixture(() =>
+              `<div id="host"></div><button id="a">A</button><button id="b">B</button>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              // The input's own root is open; its closed ancestor hides it from the window's event path.
+              yield* page.evaluate((source) => {
+                globalThis.eval(source)
+                const outer = document.getElementById("host")!.attachShadow({ mode: "closed" })
+                const host = outer.appendChild(document.createElement("div"))
+                const root = host.attachShadow({ mode: "open" })
+                root.innerHTML =
+                  "<input id=\"first\" type=\"file\" webkitdirectory><input id=\"second\" type=\"file\" webkitdirectory>"
+                const a = root.querySelector<HTMLInputElement>("#first")!
+                const b = root.querySelector<HTMLInputElement>("#second")!
+                document.getElementById("a")!.addEventListener("click", () => a.click())
+                document.getElementById("b")!.addEventListener("click", () => b.click())
+                const watch = Reflect.get(globalThis, "__striderFolderWatch") as (input: Element) => Promise<void>
+                const state = { a: 0, b: 0, first: Promise.resolve(), second: Promise.resolve(), inputs: [a, b] }
+                state.first = Promise.all([watch(a).then(() => state.a++), watch(a).then(() => state.a++)]).then(
+                  () => {}
+                )
+                state.second = watch(b).then(() => {
+                  state.b++
+                })
+                Reflect.set(globalThis, "closedFolderWait", state)
+              }, folderWatchScript)
+              yield* FileChooser.handle(page, FileChooser.choose(FileInput.local(folder)))
+              yield* page.locator("#a").click()
+              assert.deepStrictEqual(
+                yield* page.evaluate(async () => {
+                  const state = Reflect.get(globalThis, "closedFolderWait")
+                  await state.first
+                  return [state.a, state.b, ...state.inputs.map((input: HTMLInputElement) => input.files!.length)]
+                }),
+                [2, 0, 2, 0]
+              )
+              yield* page.locator("#b").click()
+              assert.deepStrictEqual(
+                yield* page.evaluate(async () => {
+                  const state = Reflect.get(globalThis, "closedFolderWait")
+                  await state.second
+                  return [state.a, state.b, ...state.inputs.map((input: HTMLInputElement) => input.files!.length)]
+                }),
+                [2, 1, 2, 2]
+              )
+            }))
+          }),
+        timeout
+      )
+
+      it.effect(
         "answers a folder chooser after its files are selected",
         () =>
           Effect.gen(function*() {
