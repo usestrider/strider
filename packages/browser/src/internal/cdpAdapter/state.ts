@@ -102,8 +102,18 @@ export interface TargetEntry {
    * Evaluations in its realm wait on it (`Evaluation.evaluate`).
    */
   scriptLoaded?: Deferred.Deferred<void> | undefined
+  /**
+   * For a shared worker: done once its gate has had the reply to its `Fetch.enable`, or it has ended. The request
+   * for its main script, paused on the session of the frame that made it, waits on it (`Obligations`).
+   */
+  interceptsWritten?: Deferred.Deferred<void> | undefined
   /** The intercept patterns last applied, so a change is applied once. */
   intercepts: string
+  /**
+   * For a frame's session: whether its patterns pause every `Other` request as it starts, only so a shared worker's
+   * main script can be held, while nothing else of its patterns pauses them all.
+   */
+  holdsWorkerScripts?: boolean | undefined
   /**
    * Whether the HTTP cache was last set off, so a change is sent once; Chromium's default is on, and `"unknown"`
    * after a reply that failed or never came.

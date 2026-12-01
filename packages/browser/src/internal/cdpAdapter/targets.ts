@@ -165,6 +165,8 @@ const attached = (state: State, parent: TargetEntry | undefined, params: Target.
     case "service_worker":
     case "shared_worker": {
       const target = newTarget(state, kind, info, session, kind === "worker" ? parentPage : undefined, undefined)
+      // Made before the worker's main script can pause, which Chromium reports after the attach
+      if (kind === "shared_worker") target.interceptsWritten = Deferred.makeUnsafe<void>()
       state.targets.set(session, target)
       state.targetsById.set(info.targetId, target)
       const context = target.page?.context ?? (info.browserContextId === undefined
@@ -196,12 +198,18 @@ const release = (target: TargetEntry): void => {
   target.scriptLoaded = undefined
 }
 
+/** Ends a shared worker's hold on its main script (`workerGate`). */
+const interceptsWritten = (target: TargetEntry): void => {
+  if (target.interceptsWritten !== undefined) Deferred.doneUnsafe(target.interceptsWritten, Effect.void)
+}
+
 /** A session ended: its target's realms end, and a page's session takes the page with it. */
 export const ended = (state: State, session: ProtocolClient.Session, reason: Protocol.SessionEnded) => {
   const target = state.targets.get(session)
   if (target === undefined || target.ended) return
   target.ended = true
   release(target)
+  interceptsWritten(target)
   target.proxyAuth?.clear()
   for (const [key, pending] of state.pendingAttribution) {
     if (pending.target === target) state.pendingAttribution.delete(key)
@@ -476,18 +484,21 @@ const workerGate = Effect.fnUntraced(function*(state: State, target: TargetEntry
       Debugger.setInstrumentationBreakpoint({ instrumentation: "beforeScriptExecution" }).pipe(on)
     ], { discard: true }).pipe(Effect.ignore)
   }
+  // A shared worker's main script is held until its `Fetch.enable` has its reply, and no longer: the worker's other
+  // commands are answered only once it runs, which it can't before its script is fetched
+  const written = Effect.sync(() => interceptsWritten(target))
   yield* Effect.all([
     Runtime.enable().pipe(on),
     Log.enable().pipe(on),
     Network.enable({}).pipe(on),
     ...(pageless(target)
-      ? configureWorker(state, target, (command) => command.pipe(on, Effect.asVoid))
+      ? configureWorker(state, target, (command) => command.pipe(on, Effect.asVoid), written)
       : [workerCache(state, target, (command) => command.pipe(on, Effect.asVoid))]),
     resume(target.session, waiting)
   ], {
     concurrency: "unbounded",
     discard: true
-  }).pipe(Effect.ignore)
+  }).pipe(Effect.ensuring(written), Effect.ignore)
   return { through: 0, apply: Effect.void } satisfies ProtocolClient.Synced
 })
 

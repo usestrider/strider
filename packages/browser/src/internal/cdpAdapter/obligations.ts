@@ -2,6 +2,7 @@
  * Obligations on CDP: requests `Fetch` paused, prompts and file choosers, each awaiting one decision, and the
  * commands that carry the decision out.
  */
+import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Headers from "effect/http/Headers"
 import * as Option from "effect/Option"
@@ -62,127 +63,175 @@ const pausedRequest = (
 const carriedHeaders = (change: Kit.HeaderChange, headers: Network.Headers) =>
   Object.entries(Kit.applyHeaderChange(change, Kit.headersOf(headers))).map(([name, value]) => ({ name, value }))
 
+/**
+ * The hold on a shared worker's main script, paused as it starts on the session of the frame that created the
+ * worker: done once the worker's gate has had the reply to its `Fetch.enable`, or the worker has ended.
+ *
+ * Chromium builds a shared worker's loader once, when its main script has been fetched, with interception only
+ * if the worker's `Fetch.enable` was in place by then. A later one is answered as if applied but never is, so the
+ * worker's requests would go past every route for its whole life (crbug.com/40154954, Chromium 155). The pause's
+ * network id is the worker's target id, and the worker attaches before its script is fetched. The worker's
+ * commands don't wait on the script, so the hold ends without a deadline.
+ */
+const heldFor = (state: State, target: TargetEntry, params: Fetch.RequestPausedParams) => {
+  if (target.kind !== "page" && target.kind !== "iframe") return undefined
+  if (params.networkId === undefined || params.responseStatusCode !== undefined) return undefined
+  if (params.responseErrorReason !== undefined) return undefined
+  const worker = state.targetsById.get(params.networkId)
+  return worker?.kind === "shared_worker" ? worker.interceptsWritten : undefined
+}
+
+/**
+ * Whether a pause was caught only by the pattern a frame's session has to hold a shared worker's main script
+ * (`writeIntercepts`): a request of type `Other` as it starts that no route or authentication pattern wants.
+ */
+const onlyForWorkerScripts = (state: State, target: TargetEntry, params: Fetch.RequestPausedParams) => {
+  if (target.holdsWorkerScripts !== true || params.resourceType !== "Other") return false
+  if (params.responseStatusCode !== undefined || params.responseErrorReason !== undefined) return false
+  const where = placementOf(state, target)
+  if (where === undefined) return false
+  const intercepts = state.registry.intercepts(where)
+  return ![...intercepts.request, ...intercepts.auth].some((pattern) =>
+    Declarations.glob(pattern).test(params.request.url)
+  )
+}
+
+const paused = (state: State, target: TargetEntry, params: Fetch.RequestPausedParams): void => {
+  if (onlyForWorkerScripts(state, target, params)) {
+    // Not a request a route wants, so no route, event or attribution sees it
+    state.buffer.later(Fetch.continueRequest({ requestId: params.requestId }).pipe(Protocol.on(target.session)))
+    return
+  }
+  if (Urls.answeredLocally(params.request.url)) {
+    // Not a request, so no route sees it
+    const on = Protocol.on(target.session)
+    state.buffer.later(
+      params.responseStatusCode !== undefined || params.responseErrorReason !== undefined
+        ? Fetch.continueResponse({ requestId: params.requestId }).pipe(on)
+        : Fetch.continueRequest({ requestId: params.requestId }).pipe(on)
+    )
+    return
+  }
+  const proxy = target.page?.context.proxy ?? state.workerContexts.get(target)?.proxy
+  if (proxy?.credentials !== undefined && params.responseStatusCode === undefined) {
+    target.proxyAuth ??= new Map()
+    if (!target.proxyAuth.has(params.requestId)) {
+      target.proxyAuth.set(params.requestId, { networkId: params.networkId, attempted: false })
+    }
+  }
+  const known = params.networkId === undefined
+    ? undefined
+    : state.requests.get(requestKey(target, params.networkId))
+  // Fetch ids identify requests, while a Network id spans a redirect chain. A matching Fetch id
+  // survives a URL override and both pause phases. Otherwise a different observed id or URL belongs
+  // to a later hop, whose Network event can still be waiting. An initial Network hop
+  // cannot own a pause naming a predecessor. Beyond that hop, an unobserved Fetch identity on a
+  // repeated URL still cannot distinguish an early pause from a late one.
+  const request = known !== undefined &&
+      (known.attribution.fetchId === params.requestId ||
+        (known.attribution.fetchId === undefined && known.url === params.request.url &&
+          (known.redirects > 0 || params.redirectedRequestId === undefined)))
+    ? known
+    : undefined
+  const phase = params.responseStatusCode !== undefined || params.responseErrorReason !== undefined
+    ? "response"
+    : "request"
+  const key = params.networkId === undefined ? undefined : requestKey(target, params.networkId)
+  const attribution = request?.attribution ?? (key === undefined ?
+    undefined :
+    state.pendingAttribution.get(key) ?? { target, fulfilled: false })
+  if (request === undefined && key !== undefined && attribution !== undefined) {
+    state.pendingAttribution.set(key, attribution)
+  }
+  if (attribution !== undefined) {
+    attribution.fetchId = params.requestId
+  }
+  // Authentication intercepts every request so the browser asks about its challenges; a request no intercept
+  // of this phase wants goes on at once
+  const where = placementOf(state, target)
+  const intercepts = where === undefined ? undefined : state.registry.intercepts(where)
+  const wanted = intercepts === undefined ||
+    (phase === "request" ? intercepts.request : intercepts.response).some((pattern) =>
+      Declarations.glob(pattern).test(params.request.url)
+    )
+  // A later hop of a chain whose headers a continue changed carries the change, applied to the headers the
+  // browser gives this hop
+  const carriedEntry = phase === "request" && params.networkId !== undefined
+    ? state.carried.get(params.networkId)
+    : undefined
+  const carried = carriedEntry?.target === target ? carriedEntry.change : undefined
+  if (!wanted) {
+    const on = Protocol.on(target.session)
+    state.buffer.later(
+      phase === "request"
+        ? Fetch.continueRequest({
+          requestId: params.requestId,
+          ...(carried === undefined ? {} : {
+            headers: carriedHeaders(carried, params.request.headers)
+          })
+        }).pipe(on)
+        : Fetch.continueResponse({ requestId: params.requestId }).pipe(on)
+    )
+    return
+  }
+  const obligation = state.ids.obligation()
+  state.obligations.set(obligation, {
+    _tag: "PausedRequest",
+    id: obligation,
+    target,
+    requestId: params.requestId,
+    phase,
+    attribution,
+    body: postData(params.request),
+    networkId: params.networkId,
+    hasBody: params.request.hasPostData === true,
+    headers: Kit.headersOf(params.request.headers),
+    carried
+  })
+  const hop = request?.hop ?? state.ids.hop(state.ids.request(), 0)
+  state.buffer.emit({
+    _tag: "ObligationOpened",
+    obligation,
+    subject: {
+      _tag: "PausedRequest",
+      request: pausedRequest(hop, params.request, params.resourceType, request, target, carried),
+      phase,
+      response: params.responseStatusCode === undefined
+        ? Option.none()
+        : Option.some(
+          new NetworkResponse.NetworkResponse({
+            hop,
+            url: Urls.reported(params.request.url),
+            status: params.responseStatusCode as NetworkResponse.StatusCode,
+            statusText: params.responseStatusText ?? "",
+            httpVersion: Option.none(),
+            serverAddress: Option.none(),
+            securityDetails: Option.none(),
+            headers: Headers.fromInput(
+              Object.fromEntries((params.responseHeaders ?? []).map((header) => [header.name, header.value]))
+            ),
+            servedBy: request?.servedFromCache === true ? "cache" : "network",
+            at: Adapter.now()
+          })
+        ),
+      challenge: Option.none()
+    }
+  })
+}
+
 // ── Events ────────────────────────────────────────────────────────────────────────────────────────────────
 
 export const register = (handlers: Kit.Handlers<Event>) =>
   handlers
     .on(Fetch.requestPaused, (params, { state, target }) => {
       if (target === undefined) return
-      if (Urls.answeredLocally(params.request.url)) {
-        // Not a request, so no route sees it
-        const on = Protocol.on(target.session)
-        state.buffer.later(
-          params.responseStatusCode !== undefined || params.responseErrorReason !== undefined
-            ? Fetch.continueResponse({ requestId: params.requestId }).pipe(on)
-            : Fetch.continueRequest({ requestId: params.requestId }).pipe(on)
-        )
-        return
-      }
-      const proxy = target.page?.context.proxy ?? state.workerContexts.get(target)?.proxy
-      if (proxy?.credentials !== undefined && params.responseStatusCode === undefined) {
-        target.proxyAuth ??= new Map()
-        if (!target.proxyAuth.has(params.requestId)) {
-          target.proxyAuth.set(params.requestId, { networkId: params.networkId, attempted: false })
-        }
-      }
-      const known = params.networkId === undefined
-        ? undefined
-        : state.requests.get(requestKey(target, params.networkId))
-      // Fetch ids identify requests, while a Network id spans a redirect chain. A matching Fetch id
-      // survives a URL override and both pause phases. Otherwise a different observed id or URL belongs
-      // to a later hop, whose Network event can still be waiting. An initial Network hop
-      // cannot own a pause naming a predecessor. Beyond that hop, an unobserved Fetch identity on a
-      // repeated URL still cannot distinguish an early pause from a late one.
-      const request = known !== undefined &&
-          (known.attribution.fetchId === params.requestId ||
-            (known.attribution.fetchId === undefined && known.url === params.request.url &&
-              (known.redirects > 0 || params.redirectedRequestId === undefined)))
-        ? known
-        : undefined
-      const phase = params.responseStatusCode !== undefined || params.responseErrorReason !== undefined
-        ? "response"
-        : "request"
-      const key = params.networkId === undefined ? undefined : requestKey(target, params.networkId)
-      const attribution = request?.attribution ?? (key === undefined ?
-        undefined :
-        state.pendingAttribution.get(key) ?? { target, fulfilled: false })
-      if (request === undefined && key !== undefined && attribution !== undefined) {
-        state.pendingAttribution.set(key, attribution)
-      }
-      if (attribution !== undefined) {
-        attribution.fetchId = params.requestId
-      }
-      // Authentication intercepts every request so the browser asks about its challenges; a request no intercept
-      // of this phase wants goes on at once
-      const where = placementOf(state, target)
-      const intercepts = where === undefined ? undefined : state.registry.intercepts(where)
-      const wanted = intercepts === undefined ||
-        (phase === "request" ? intercepts.request : intercepts.response).some((pattern) =>
-          Declarations.glob(pattern).test(params.request.url)
-        )
-      // A later hop of a chain whose headers a continue changed carries the change, applied to the headers the
-      // browser gives this hop
-      const carriedEntry = phase === "request" && params.networkId !== undefined
-        ? state.carried.get(params.networkId)
-        : undefined
-      const carried = carriedEntry?.target === target ? carriedEntry.change : undefined
-      if (!wanted) {
-        const on = Protocol.on(target.session)
-        state.buffer.later(
-          phase === "request"
-            ? Fetch.continueRequest({
-              requestId: params.requestId,
-              ...(carried === undefined ? {} : {
-                headers: carriedHeaders(carried, params.request.headers)
-              })
-            }).pipe(on)
-            : Fetch.continueResponse({ requestId: params.requestId }).pipe(on)
-        )
-        return
-      }
-      const obligation = state.ids.obligation()
-      state.obligations.set(obligation, {
-        _tag: "PausedRequest",
-        id: obligation,
-        target,
-        requestId: params.requestId,
-        phase,
-        attribution,
-        body: postData(params.request),
-        networkId: params.networkId,
-        hasBody: params.request.hasPostData === true,
-        headers: Kit.headersOf(params.request.headers),
-        carried
-      })
-      const hop = request?.hop ?? state.ids.hop(state.ids.request(), 0)
-      state.buffer.emit({
-        _tag: "ObligationOpened",
-        obligation,
-        subject: {
-          _tag: "PausedRequest",
-          request: pausedRequest(hop, params.request, params.resourceType, request, target, carried),
-          phase,
-          response: params.responseStatusCode === undefined
-            ? Option.none()
-            : Option.some(
-              new NetworkResponse.NetworkResponse({
-                hop,
-                url: Urls.reported(params.request.url),
-                status: params.responseStatusCode as NetworkResponse.StatusCode,
-                statusText: params.responseStatusText ?? "",
-                httpVersion: Option.none(),
-                serverAddress: Option.none(),
-                securityDetails: Option.none(),
-                headers: Headers.fromInput(
-                  Object.fromEntries((params.responseHeaders ?? []).map((header) => [header.name, header.value]))
-                ),
-                servedBy: request?.servedFromCache === true ? "cache" : "network",
-                at: Adapter.now()
-              })
-            ),
-          challenge: Option.none()
-        }
-      })
+      const held = heldFor(state, target, params)
+      if (held === undefined) return paused(state, target, params)
+      state.buffer.later(
+        Deferred.await(held).pipe(Effect.andThen(state.buffer.run(() => {
+          if (!target.ended) paused(state, target, params)
+        })))
+      )
     })
     .on(Fetch.authRequired, (params, { state, target }) => {
       if (target === undefined) return
