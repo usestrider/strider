@@ -147,6 +147,9 @@ export const capabilities = (info: Browser.Info, ownership: Adapter.ConnectOptio
         "a frame's messages name no frame while it has a dedicated worker running, since Firefox sends the worker's " +
         "messages as its owner's"
       ]),
+      entry("requests.cause", "partial", [
+        "every request's cause is `Other`, since Firefox reports every request's initiator as `other`"
+      ]),
       entry("prompts", "supported"),
       entry("prompts.kind", "supported"),
       entry("navigation.sameDocument", "supported"),
@@ -223,8 +226,14 @@ export const capabilities = (info: Browser.Info, ownership: Adapter.ConnectOptio
         "WebDriver BiDi reports a WebSocket's handshake as a request, and not its frames or its close"
       ]),
       entry("networkConnections.eventSource", "unsupported", ["WebDriver BiDi reports an EventSource as a request"]),
-      entry("workers.shared", "unsupported", ["Firefox reports shared workers, but not whose context they are in"]),
-      entry("workers.service", "unsupported", ["Firefox reports service workers, but not whose context they are in"]),
+      entry("workers.shared", "unsupported", [
+        "Firefox reports a shared worker's realm with no context or user context, and a subscription to a user " +
+        "context receives none"
+      ]),
+      entry("workers.service", "unsupported", [
+        "Firefox reports a service worker's realm with no context, user context, or scope, and a subscription to a " +
+        "user context receives none"
+      ]),
       entry("workers.evaluate", "unsupported", ["Firefox can't evaluate in a worker realm"]),
       entry("exceptions.kind", "partial", ["an unhandled rejection is reported as a throw, so its kind is unknown"]),
       entry("exceptions.location", "partial", [
@@ -238,15 +247,20 @@ export const capabilities = (info: Browser.Info, ownership: Adapter.ConnectOptio
       entry("permissions", "supported", ["granted per origin; reset sets the ones granted here back to prompt"]),
       entry("permissions.anyOrigin", "unsupported", ["WebDriver BiDi grants a permission to one origin"]),
       entry("interception.responseBody", "unsupported", [
-        "WebDriver BiDi has no body for a response paused as it starts"
+        "Firefox's network.getData doesn't answer for a response paused as it starts until it's continued"
       ]),
-      entry("interception.responseFulfill", "unsupported", ["Firefox doesn't implement network.provideResponse there"]),
+      entry("interception.responseFulfill", "unsupported", [
+        "Firefox refuses network.provideResponse's body and status there as an unsupported operation"
+      ]),
       entry("interception.responseHeaders", "supported"),
-      entry("interception.continueUrl", "unsupported", ["Firefox aborts a request continued with a new URL"]),
+      entry("interception.continueUrl", "partial", [Obligations.continueUrlLimit]),
       entry("interception.abortReason", "unsupported", ["WebDriver BiDi has one failure for every reason"]),
       entry("interception.redirects", "supported"),
       entry("emulation.viewport", "supported"),
-      entry("emulation.viewport.mobile", "unsupported", ["WebDriver BiDi has no mobile viewport"]),
+      entry("emulation.viewport.mobile", "unsupported", [
+        "Firefox 158 answers unknown command to emulation.setViewportMetaOverride"
+      ]),
+      entry("emulation.viewport.deviceScaleFactor", "supported"),
       entry("emulation.userAgent", "supported"),
       entry("emulation.locale", "supported"),
       entry("emulation.timezone", "supported"),
@@ -267,7 +281,7 @@ export const capabilities = (info: Browser.Info, ownership: Adapter.ConnectOptio
       entry("emulation.serviceWorkers.existing", "unsupported", [
         "Firefox can't send requests past a worker already registered"
       ]),
-      entry("emulation.touch", "unsupported", ["Firefox doesn't implement emulation.setTouchOverride"]),
+      entry("emulation.touch", "unsupported", ["Firefox 158 answers unknown command to emulation.setTouchOverride"]),
       entry("emulation.focus", "unsupported", ["WebDriver BiDi has no focus emulation"]),
       entry("bypassCSP", "unsupported", ["Firefox doesn't implement browsingContext.setBypassCSP"]),
       entry("screenshot.cssScale", "unsupported", ["WebDriver BiDi captures device pixels only"]),
@@ -277,7 +291,13 @@ export const capabilities = (info: Browser.Info, ownership: Adapter.ConnectOptio
       entry("pdf.preferCssPageSize", "unsupported", ["WebDriver BiDi prints at the size it is given"]),
       entry("pdf.tagged", "unsupported", ["WebDriver BiDi prints no tagged PDF"]),
       entry("pdf.outline", "unsupported", ["WebDriver BiDi prints no document outline"]),
-      entry("cookies.partitioned", "unsupported", ["Firefox doesn't say which partition a cookie is in"]),
+      entry("cookies.partitioned", "supported", ["set and removed in the partition of a top-level site"]),
+      entry("cookies.partitioned.reported", "unsupported", [
+        "Firefox's cookie list doesn't say which partition a cookie is in"
+      ]),
+      entry("cookies.partitioned.crossSiteAncestor", "unsupported", [
+        "Firefox's partitions are named by their top-level site alone, with no cross-site ancestor"
+      ]),
       entry("cookies.nameless", "unsupported", ["Firefox's storage.setCookie refuses a cookie with an empty name"]),
       entry("snapshot.clickListeners", "unsupported", ["WebDriver BiDi can't list event listeners"]),
       entry("capability.virtualAuthenticator", "unsupported", [
@@ -559,9 +579,9 @@ export const connect: (
         Effect.fail(
           Kit.unsupported("capability.virtualAuthenticator", "Native virtual authenticators require Chromium CDP")
         ),
-      cookies: (context) => Storage.cookies(state, context),
+      cookies: (context, within) => Storage.cookies(state, context, within),
       setCookies: (context, list) => Storage.setCookies(state, context, list),
-      deleteCookies: (context, list) => Storage.setCookies(state, context, Adapter.expired(list)),
+      deleteCookies: (context, list) => Storage.deleteCookies(state, context, list),
       clearCookies: (context) => Storage.clearCookies(state, context),
       grantPermissions: (context, origin, permissions, setting) =>
         Storage.grantPermissions(state, context, origin, permissions, setting),

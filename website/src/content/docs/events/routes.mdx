@@ -72,9 +72,9 @@ const asTestAccount = Effect.fn("asTestAccount")(function*(page: Page.Page) {
   or Strider lets the request go. WebKit pauses only a redirect's first hop, so there the change reaches only that
   hop.
 - A handler that fails, is interrupted, or times out lets the request continue. So does a decision the browser
-  can't apply, which fails with `Unsupported`: a `continueWith` to a new URL on Firefox, which would abort the
-  request, or an `abort` reason other than `"failed"` anywhere but Chromium. The failure is logged and reported as
-  an [`AutoResolution`](/docs/events/events#event-modules) event.
+  can't apply, which fails with `Unsupported`: a `continueWith` to a new URL on Firefox, for anything but a
+  navigation that keeps its scheme and host, or an `abort` reason other than `"failed"` anywhere but Chromium. The
+  failure is logged and reported as an [`AutoResolution`](/docs/events/events#event-modules) event.
 
 Each decision is an Effect, so a handler returns it directly. After other work in a generator, use
 `return yield*` to return its decision, as in the response handler below.

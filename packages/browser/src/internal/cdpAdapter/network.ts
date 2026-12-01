@@ -24,15 +24,19 @@ import { postData, resourceTypes } from "./mapping.ts"
 import { emitResponse, release, servedBy } from "./responses.ts"
 import {
   credentialsScope,
+  dropPending,
   type Event,
   type ExtraInfo,
   frameOf,
+  pendingAttributionOf,
   placementOf,
   type RequestEntry,
+  requestInitiator,
   requestKey,
   type State,
   streamOwner,
-  type TargetEntry
+  type TargetEntry,
+  withdrawHop
 } from "./state.ts"
 import { endNavigation } from "./tree.ts"
 
@@ -185,9 +189,11 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       if (target === undefined) return
       const key = requestKey(target, params.requestId)
       let request = state.requests.get(key)
+      // A pause of this hop that came first, on this session or, for a dedicated worker, on its page's
+      const pending = pendingAttributionOf(state, target, params.requestId)
       if (request === undefined && Urls.answeredLocally(params.request.url)) {
         // The browser answers it itself: no request, so the events that follow for its id find none
-        state.pendingAttribution.delete(key)
+        dropPending(state, pending?.key ?? key)
         state.earlyHeaders.delete(key)
         state.answeredLocally.add(key)
         if (state.answeredLocally.size > 500) state.answeredLocally.delete(state.answeredLocally.values().next().value!)
@@ -204,7 +210,9 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         emitResponse(state, request, params.redirectResponse)
         state.buffer.emit({ _tag: "RequestFinished", hop: request.hop, ...Sizes.unknown, at: Adapter.now() })
         // The earlier hop's id stays, so a body read for it says it was a redirect (QUIRKS.md, Q39)
-        request.attribution = state.pendingAttribution.get(key) ?? { target, fulfilled: false }
+        request.attribution = pending?.attribution ?? { target, fulfilled: false }
+        // A pause that came first named a first hop, which a redirect's hop isn't
+        withdrawHop(state, request.attribution)
         request.servedFromCache = false
         request.received = undefined
         request.requestHeaders = params.request.headers
@@ -220,7 +228,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       } else {
         const frame = frameOf(state, params.frameId)
         const navigation = params.type === "Document" ? state.navigations.get(params.loaderId) : undefined
-        const id = state.ids.request()
+        const id = pending?.attribution.request ?? state.ids.request()
         request = {
           id,
           target,
@@ -233,7 +241,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           finished: Deferred.makeUnsafe(),
           servedFromCache: false,
           network: false,
-          attribution: state.pendingAttribution.get(key) ?? { target, fulfilled: false },
+          attribution: pending?.attribution ?? { target, fulfilled: false },
           resourceType: resourceTypes[params.type ?? "Other"] ?? "other",
           received: undefined,
           held: undefined,
@@ -266,9 +274,11 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         )
       }
       state.pendingAttribution.delete(key)
+      if (pending !== undefined) state.pendingAttribution.delete(pending.key)
       if (request.navigation !== undefined && (params.requestId as string) === (params.loaderId as string)) {
         request.navigation.documentHop = request.hop
       }
+      request.cause = Kit.requestCause(params.initiator, params.initiator.stack?.callFrames, 0)
       state.buffer.emit({
         _tag: "RequestSent",
         request: new NetworkRequest.NetworkRequest({
@@ -277,15 +287,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           url: Urls.reported(params.request.url),
           headers: Kit.headersOf(params.request.headers),
           resourceType: resourceTypes[params.type ?? "Other"] ?? "other",
-          initiator: request.frame !== undefined
-            ? {
-              _tag: "Document",
-              navigable: request.frame.id,
-              navigation: Option.fromUndefinedOr(request.navigation?.id)
-            }
-            : target.realm !== undefined
-            ? { _tag: "Worker", realm: target.realm.id }
-            : { _tag: "Unattributed" },
+          initiator: requestInitiator(state, target, request, undefined),
+          cause: request.cause,
           at: Adapter.now()
         })
       })
@@ -355,7 +358,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     .on(Network.loadingFinished, (params, { state, target }) => {
       if (target === undefined) return
       dropCarried(state, params.requestId)
-      state.pendingAttribution.delete(requestKey(target, params.requestId))
+      dropPending(state, requestKey(target, params.requestId))
       state.credentialsAttempted.get(credentialsScope(target))?.delete(params.requestId)
       state.answeredLocally.delete(requestKey(target, params.requestId))
       for (const [id, auth] of target.proxyAuth ?? []) {
@@ -391,7 +394,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     .on(Network.loadingFailed, (params, { state, target }) => {
       if (target === undefined) return
       dropCarried(state, params.requestId)
-      state.pendingAttribution.delete(requestKey(target, params.requestId))
+      dropPending(state, requestKey(target, params.requestId))
       state.credentialsAttempted.get(credentialsScope(target))?.delete(params.requestId)
       state.answeredLocally.delete(requestKey(target, params.requestId))
       for (const [id, auth] of target.proxyAuth ?? []) {

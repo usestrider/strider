@@ -14,6 +14,7 @@ import {
   Expect,
   Page,
   PageClock,
+  Pixels,
   Popup,
   Route,
   UncaughtException,
@@ -781,7 +782,7 @@ export const declarations = (
             assert.deepStrictEqual(seen, [`${origin}/echo?moved`])
             assert.strictEqual(yield* below.hits, 1)
             // A backend that can't send a request to a new URL refuses the change, and the request continues as it was
-            if (yield* supports("interception.continueUrl")) {
+            if (yield* fullySupports("interception.continueUrl")) {
               assert.deepStrictEqual([result.url, result.headers?.["x-first"], result.headers?.["x-last"]], [
                 "/echo?moved",
                 "1",
@@ -790,6 +791,68 @@ export const declarations = (
             } else {
               assert.deepStrictEqual(result as unknown, { hello: "world" })
             }
+          }))
+        }), timeout)
+
+      // Every backend sends a navigation on to a new URL on its site, which Firefox can't do for a subresource
+      it.effect("sends a navigation a route continues with a new URL on the same site to it", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.route(`${origin}/moved*`, () =>
+              Route.continueWith(HttpClientRequest.setUrl(`${origin}/echo-page?to`)))
+            yield* page.goto(`${origin}/moved`)
+            yield* Expect.toHaveText(page.locator("#echo"), `GET /echo-page?to ${new URL(origin).host} body=`)
+          }))
+        }), timeout)
+
+      it.effect("sends a navigation a route continues with a URL on another site to it, where the backend can", () =>
+        Effect.gen(function*() {
+          const { crossSite, origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.route(`${origin}/echo-page*`, () =>
+              Route.continueWith(HttpClientRequest.setUrl(`${crossSite}/echo-page?to`)))
+            yield* page.goto(`${origin}/echo-page?from`)
+            // Firefox refuses it, as the new document would crash the page, and the request continues as it was
+            yield* Expect.toHaveText(
+              page.locator("#echo"),
+              (yield* fullySupports("interception.continueUrl"))
+                ? `GET /echo-page?to ${new URL(crossSite).host} body=`
+                : `GET /echo-page?from ${new URL(origin).host} body=`
+            )
+          }))
+        }), timeout)
+
+      it.effect("sends a form's POST a route continues with a new URL to it, with its body", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.route(`${origin}/moved*`, () =>
+              Route.continueWith(HttpClientRequest.setUrl(`${origin}/echo-page?to`)))
+            yield* page.goto(fixtureUrl(
+              origin,
+              `<form method="post" action="/moved"><input name="x" value="sent"><button>go</button></form>`
+            ))
+            yield* page.locator("button").click()
+            yield* Expect.toHaveText(page.locator("#echo"), `POST /echo-page?to ${new URL(origin).host} body=x=sent`)
+          }))
+        }), timeout)
+
+      it.effect("sends a frame's navigation a route continues with a new URL to it", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.route(`${origin}/moved*`, () =>
+              Route.continueWith(HttpClientRequest.setUrl(`${origin}/echo-page?to`)))
+            yield* page.goto(fixtureUrl(origin, `<iframe src="/moved"></iframe>`))
+            yield* Expect.toHaveText(
+              page.frame(page.locator("iframe")).locator("#echo"),
+              `GET /echo-page?to ${new URL(origin).host} body=`
+            )
           }))
         }), timeout)
 
@@ -1487,7 +1550,8 @@ export const declarations = (
             const page = yield* SharedContext.newPage
             const registered = page.route(
               `${origin}/auth`,
-              () => Route.provideCredentials({ username: "strider", password: Redacted.make("secret") }),
+              () =>
+                Route.provideCredentials({ username: "strider", password: Redacted.make("secret") }),
               {
                 phase: "auth"
               }
@@ -1511,7 +1575,8 @@ export const declarations = (
           }
           yield* Effect.scoped(Effect.gen(function*() {
             const page = yield* SharedContext.newPage
-            yield* page.route(`${origin}/auth`, () => Route.continue, { phase: "auth" })
+            yield* page.route(`${origin}/auth`, () =>
+              Route.continue, { phase: "auth" })
             yield* page.goto(`${origin}/auth`)
             yield* page.getByText("who are you?").pipe(Expect.toBeVisible)
           }))
@@ -1946,6 +2011,38 @@ export const declarations = (
           }))
         }), timeout)
 
+      it.effect("emulates a time zone written as a UTC offset or as an IANA alias", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* Browser.newPage()
+            // Each zone, and the offset a date shows under it: ICU's GMT offset, ECMAScript's offset, and a link
+            // name that Intl.supportedValuesOf leaves out
+            const zones = [["GMT+10:00", "GMT+1000"], ["-12:34", "GMT-1234"], ["Asia/Calcutta", "GMT+0530"]] as const
+            const supported = yield* supports("emulation.timezone")
+            const outcome = Effect.fnUntraced(function*(timezone: string) {
+              const exit = yield* Effect.exit(Effect.scoped(Effect.gen(function*() {
+                yield* page.emulate({ timezone })
+                return yield* run(page, origin, "return String(new Date(1479579154987))")
+              })))
+              if (Exit.isSuccess(exit)) {
+                return String(exit.value).match(/GMT[+-]\d{4}/)?.[0] ?? String(exit.value)
+              }
+              const error = Cause.findErrorOption(exit.cause)
+              return Option.isSome(error) && Declaration.isDeclarationError(error.value)
+                ? error.value.reason._tag
+                : String(exit.cause)
+            })
+            const results: Record<string, string> = {}
+            const expected: Record<string, string> = {}
+            for (const [timezone, offset] of zones) {
+              results[timezone] = yield* outcome(timezone)
+              expected[timezone] = supported ? offset : "Unsupported"
+            }
+            assert.deepStrictEqual(results, expected)
+          }))
+        }), timeout)
+
       it.effect("gives a page a device's width, scale, user agent, and touch, or fails naming what it can't", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
@@ -1973,6 +2070,71 @@ export const declarations = (
               ),
               [device.viewport.width, device.viewport.deviceScaleFactor, device.userAgent, 5]
             )
+          }))
+        }), timeout)
+
+      it.effect("creates a context at a device scale factor, and refuses a scale it can't apply", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const capability = "emulation.viewport.deviceScaleFactor"
+            const viewport = { width: 375, height: 300, deviceScaleFactor: 2 }
+            if (!(yield* supports(capability))) {
+              const error = yield* Browser.newContext({ emulation: { viewport } }).pipe(Effect.flip)
+              assert(UserContext.isUserContextError(error) && error.reason._tag === "Unsupported", String(error))
+              assert.strictEqual(error.reason.capability, capability)
+              return
+            }
+            const page = yield* Browser.newPage({ emulation: { viewport } })
+            assert.deepStrictEqual(yield* run(page, origin, "return [innerWidth, devicePixelRatio]"), [375, 2])
+            // The image is in device pixels: two for each CSS pixel
+            const png = new DataView(
+              (yield* page.screenshot({
+                area: {
+                  clip: {
+                    x: Pixels.Css.make(0),
+                    y: Pixels.Css.make(0),
+                    width: Pixels.Css.make(100),
+                    height: Pixels.Css.make(100)
+                  }
+                }
+              })).buffer
+            )
+            assert.deepStrictEqual([png.getUint32(16), png.getUint32(20)], [200, 200])
+            // A later declaration keeps the context's scale, or changes it where the backend can
+            const rescaled = Effect.scoped(Effect.gen(function*() {
+              yield* page.emulate({ viewport: { width: 360, height: 200, deviceScaleFactor: 3 } })
+              return yield* run(page, origin, "return [innerWidth, devicePixelRatio]")
+            }))
+            if (yield* fullySupports(capability)) {
+              assert.deepStrictEqual(yield* rescaled, [360, 3])
+            } else {
+              const error = yield* Effect.flip(rescaled)
+              assert(Declaration.isDeclarationError(error) && error.reason._tag === "Unsupported", String(error))
+              assert.strictEqual((error.reason as { capability: string }).capability, capability)
+              yield* Effect.scoped(Effect.gen(function*() {
+                yield* page.emulate({ viewport: { width: 360, height: 200, deviceScaleFactor: 2 } })
+                assert.deepStrictEqual(yield* run(page, origin, "return [innerWidth, devicePixelRatio]"), [360, 2])
+              }))
+            }
+          }))
+        }), timeout)
+
+      it.effect("applies a fractional device scale factor, or refuses it", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const capability = "emulation.viewport.deviceScaleFactor"
+            const created = Browser.newPage({
+              emulation: { viewport: { width: 320, height: 240, deviceScaleFactor: 1.5 } }
+            })
+            if (yield* fullySupports(capability)) {
+              assert.deepStrictEqual(yield* run(yield* created, origin, "return devicePixelRatio"), 1.5)
+              return
+            }
+            const error = yield* Effect.flip(created)
+            assert(Page.isPageError(error) && error.reason._tag === "Unsupported", String(error))
+            assert.strictEqual(error.reason.capability, capability)
           }))
         }), timeout)
 

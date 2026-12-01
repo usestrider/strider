@@ -40,6 +40,12 @@ export const errors: ReadonlyArray<ErrorMatcher> = [
     evidence: `Page.createIsolatedWorld with an unknown frameId, ${recorded}`
   },
   {
+    match: { code: -32602, message: "Invalid timezone id" },
+    becomes: { _tag: "Rejected", reason: "InvalidArgument" },
+    evidence:
+      "Emulation.setTimezoneOverride with timezoneId \"Mars/Olympus\", Chromium 155.0.8059.79, recorded 2026-11-30; checked by test/integration/Chromium.test.ts"
+  },
+  {
     match: { code: -32000, message: "Could not find node with given id" },
     becomes: { _tag: "Rejected", reason: "NoSuchNode" },
     evidence: `DOM.describeNode with an unknown nodeId, ${recorded}`

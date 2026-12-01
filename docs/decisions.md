@@ -596,9 +596,9 @@ The one retained completed failure is not a live reservation and is cleared when
 commit supersedes it after outstanding correlation finishes. No public operation or policy is added.
 
 BiDi wire navigation identities do not alone prove logical supersession. A delayed load whose timestamp predates
-an active start and whose URL belongs to the current document can cause Firefox to allocate another identity.
+an active start, or shares its millisecond, the resolution of Firefox's timestamps, and whose URL belongs to the current document can cause Firefox to allocate another identity.
 That load may arrive before the start it names, for a committed or an initial document; it is kept until the next
-start of any identity or the next commit, and counts only if that start is the identity's own and later, so the
+start of any identity or the next commit, and counts only if that start is the identity's own and no earlier, so the
 correlation does not depend on the order the load and the start arrive in.
 With an existing document request, the same destination and no competing reservation, correlate that next start
 with the active logical navigation. A distinct document request for the new identity separates the navigations;
@@ -1296,6 +1296,17 @@ control lasts only for the caller's scope, so the startup page would lose them m
 options a launch must set. A separate `ignoreDefaultArgs` was rejected too: the launch profile already states every
 flag a launch adds, so `LaunchProfile.stock`, or a profile with some arguments filtered out, says the same.
 
+## Firefox preferences are a Firefox launch option, written over Strider's
+
+`Firefox.layer` and `Firefox.layerConfig` take `prefs`, Firefox preferences written to the profile's `user.js` after
+the launch profile's and Strider's own, so where they name the same preference, the caller's value is the one Firefox
+uses, as Playwright's `firefoxUserPrefs` and Puppeteer's `extraPrefsFirefox` do. The option is on Firefox's layer
+alone, in `Firefox.LaunchOptions`, so Chromium and WebKit can't be handed preferences they would ignore. Putting it on
+`Browser.LaunchOptions` was rejected for that reason; so was leaving preferences to a custom `LaunchProfile`, which
+replaces the whole profile and can't override what a launch writes after it. Strider's own preferences, such as
+`dom.testing.testutils.enabled`, give way rather than refuse the launch: overriding one turns off what it gives, which
+the option's documentation names.
+
 ## A launch's environment replaces the launching process's
 
 `env` is the browser process's whole environment, as in Playwright and Puppeteer, not variables merged over the
@@ -1829,7 +1840,8 @@ do not probe optional WebSocket hooks. Host commands use a reference captured at
 registrations in that realm and released after their drain or realm destruction. A page-global holder was rejected
 because an earlier page definition could intercept route tokens and commands; this does not make the main-world
 shim a security boundary. Silent emulation, speculative per-realm capacity, blocking dialogs, and
-always-on instrumentation were rejected.
+always-on instrumentation were rejected. A page's own routes rank above its context's in that shared holder, the
+newest matching route of the higher rank answering, as a page's request routes are asked before its context's.
 Optional installation follows [Pay for what you use](#pay-for-what-you-use).
 
 ## Existing-context storage replacement
@@ -2169,6 +2181,19 @@ page whose fonts have loaded; a font that never loads surfaces as the operation'
 document. The wait is Strider's own and the same on every backend that prints, though a browser's print may wait
 again on its own, as Firefox's does. Rejected: printing at once by default, as Playwright does, which
 leaves the caller to know that fonts load late and to wait for them by hand.
+
+## Strider defines the time zones it accepts
+
+`Emulation.TimeZoneId` accepts a name from the IANA time zone database release Strider vendors, links included and
+matched without regard to ASCII case, or a UTC offset written as ECMAScript writes one (`+10:00`, `+1000`, `+10`) or as
+ICU does (`GMT+10:00`), and each backend sends it in the form its browser takes: Chromium refuses ECMAScript's
+offsets, and Firefox refuses ICU's and every non-primary link name, such as `Asia/Calcutta`, though the BiDi
+specification accepts them. One table makes
+the contract the same on every backend and every runtime, as every other emulation field is checked before a browser
+sees it. Rejected: checking with the host's `Intl`, which accepts what its own ICU knows, so Node and Bun disagree
+and the browser still refuses some of it; and passing the zone through for each browser to judge, which would make
+the same zone mean something different on each backend. Firefox is sent the primary name of a link's own country, as ECMAScript resolves it, until it
+accepts non-primary names.
 
 ## Blocking service workers rejects registration, and is refused where it can't be complete
 

@@ -39,7 +39,7 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
       entry("input.topLevelDesignMode", "unsupported", [noInput]),
       entry("input.frameBoundaries", "unsupported", [noInput]),
       entry("webSocketRouting", "partial", [
-        "explicit script consent and bestEffort timing; admission ceilings; main-world WebSocket only"
+        "explicit script consent, and bestEffort timing for a context's routes; admission ceilings; main-world WebSocket only"
       ]),
       entry("userContexts", "unsupported", [
         "stock WebKit's inspector makes no contexts or pages: the browser's own are observed"
@@ -86,10 +86,13 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
       entry("network.challenges", "unsupported", [
         "a challenge waits on the MiniBrowser, and neither the inspector nor Automation can answer it"
       ]),
-      entry("interception.responseBody", "unsupported", ["WebKit can't read a response paused there"]),
+      entry("interception.responseBody", "unsupported", [
+        "WebKit's Network.getResponseBody has no content for a response paused there"
+      ]),
       entry("interception.responseFulfill", "supported"),
       entry("interception.responseHeaders", "unsupported", [
-        "WebKit can't read a response paused there, so it can't send it on with new headers"
+        "WebKit's Network.getResponseBody has no content for a response paused there, so it can't send it on with " +
+        "new headers"
       ]),
       entry("interception.continueUrl", "supported"),
       entry("interception.abortReason", "unsupported", ["WebKit reports every reason as \"Blocked by Web Inspector\""]),
@@ -103,6 +106,9 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
       ]),
       entry("console.arguments", "supported"),
       entry("console.scriptIds", "supported"),
+      entry("requests.cause", "partial", [
+        "a `Parser` cause has no column, and no request's cause is `Preflight`, since WebKit reports neither"
+      ]),
       entry("console.frame", "unsupported", [
         "a message's frame is always none, since WebKit names no frame or execution context for a console message"
       ]),
@@ -181,8 +187,12 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
       entry("network.headersSent", "partial", [
         "without the Cookie header, which WebKitGTK's network process doesn't report"
       ]),
-      entry("workers.shared", "unsupported", ["WebKit doesn't report shared workers"]),
-      entry("workers.service", "unsupported", ["WebKit doesn't report service workers"]),
+      entry("workers.shared", "unsupported", [
+        "WebKit's inspector lists no shared worker, as a target or as a page's worker"
+      ]),
+      entry("workers.service", "unsupported", [
+        "WebKit's inspector lists no service worker, as a target or as a page's worker"
+      ]),
       entry("workers.evaluate", "supported"),
       entry("exceptions.kind", "supported"),
       entry("exceptions.location", "supported"),
@@ -190,6 +200,8 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
         "a context's list is the cookies its pages' documents and resources are sent"
       ]),
       entry("cookies.partitioned", "unsupported", ["WebKit doesn't report partitioned cookies"]),
+      entry("cookies.partitioned.reported", "unsupported", ["WebKit doesn't report partitioned cookies"]),
+      entry("cookies.partitioned.crossSiteAncestor", "unsupported", ["WebKit doesn't report partitioned cookies"]),
       entry("cookies.nameless", "supported"),
       entry("storageState.opfs", "unsupported", [
         "the MiniBrowser has no navigator.storage, so no origin-private file system"
@@ -208,6 +220,7 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
       ...[
         "emulation.viewport",
         "emulation.viewport.mobile",
+        "emulation.viewport.deviceScaleFactor",
         "emulation.userAgent",
         "emulation.locale",
         "emulation.timezone",
@@ -250,7 +263,11 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
 export const overrideCapability = (override: Adapter.Override): string | undefined => {
   switch (override._tag) {
     case "Viewport":
-      return override.mobile || override.deviceScaleFactor !== 1 ? "emulation.viewport.mobile" : "emulation.viewport"
+      return override.mobile
+        ? "emulation.viewport.mobile"
+        : override.deviceScaleFactor !== 1
+        ? "emulation.viewport.deviceScaleFactor"
+        : "emulation.viewport"
     case "UserAgent":
       return "emulation.userAgent"
     case "Locale":
@@ -330,7 +347,9 @@ export const launchedCapabilities = (info: Browser.Info, video = false) => {
     "input.sideButtons": ["unsupported", [
       "WebKitGTK's Automation delivers the back and forward buttons as the middle button"
     ]],
-    "input.dragAndDrop": ["unsupported", ["untested with Automation's pointer"]],
+    "input.dragAndDrop": ["unsupported", [
+      "WebKitGTK hands a started drag to GTK's drag and drop, which Automation's synthesized mouse doesn't drive"
+    ]],
     "input.touch": ["unsupported", ["WebKitGTK builds its Automation without touch"]],
     prompts: ["partial", ["a dialog's kind and default text aren't reported"]],
     "prompts.kind": ["unsupported", [
@@ -344,8 +363,15 @@ export const launchedCapabilities = (info: Browser.Info, video = false) => {
     fileChooser: ["unsupported", [
       "a chooser a click opens is cancelled by the browser, unreported; a file input's files are set (setInputFiles)"
     ]],
-    "emulation.viewport": ["partial", ["the window is sized to it; no device scale or mobile viewport"]],
-    "emulation.viewport.mobile": ["unsupported", ["no mobile viewport"]],
+    "emulation.viewport": ["partial", [
+      "the window is sized to it; no mobile viewport, and a device scale factor only as the context was created with"
+    ]],
+    "emulation.viewport.mobile": ["unsupported", ["stock WebKit has no setting for a mobile viewport"]],
+    "emulation.touch": ["unsupported", ["stock WebKit has no setting for touch"]],
+    "emulation.viewport.deviceScaleFactor": ["partial", [
+      "a whole number, set as the context is created: each context's MiniBrowser takes its scale at launch",
+      "a declaration of another scale is refused where it would take effect; removing a viewport can't be refused, so a broader one at another scale can come back into force while the context keeps its launch scale"
+    ]],
     "emulation.javaScript": ["supported", []],
     "emulation.javaScript.disabled": ["unsupported", [
       "with scripts off, stock WebKit gives the page no script context, so Strider can't read or act on it"
