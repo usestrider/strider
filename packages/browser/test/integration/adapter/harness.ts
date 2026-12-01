@@ -76,6 +76,14 @@ const routes: Record<string, Route> = {
     })
     response.end(new URL(request.url ?? "/", "http://site").searchParams.get("html") ?? "")
   },
+  // Any page, as `/fixture`, under a policy that allows nothing: no script, image, font, worker or connection
+  "/strict-csp": (request, response) => {
+    response.writeHead(200, {
+      "content-type": "text/html; charset=utf-8",
+      "content-security-policy": "default-src 'none'"
+    })
+    response.end(new URL(request.url ?? "/", "http://site").searchParams.get("html") ?? "")
+  },
   // Any page, as `/fixture`, under a policy that allows only the site's own stylesheets
   "/style-csp": (request, response) => {
     response.writeHead(200, {

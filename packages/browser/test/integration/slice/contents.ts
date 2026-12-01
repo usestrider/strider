@@ -104,6 +104,18 @@ const pngSize = (png: Uint8Array) => {
   return { width: view.getUint32(16), height: view.getUint32(20) }
 }
 
+/** A JPEG's size, from its first start-of-frame marker. */
+const jpegSize = (jpeg: Uint8Array) => {
+  const view = new DataView(jpeg.buffer, jpeg.byteOffset, jpeg.byteLength)
+  for (let at = 2; at + 9 < jpeg.length; at += 2 + view.getUint16(at + 2)) {
+    const marker = jpeg[at + 1]!
+    if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
+      return { width: view.getUint16(at + 7), height: view.getUint16(at + 5) }
+    }
+  }
+  return { width: 0, height: 0 }
+}
+
 /** The alpha of a PNG's first pixel: 255 without an alpha channel. Row 0's first pixel is its raw bytes, whatever the filter. */
 const firstAlpha = (png: Uint8Array): number => {
   const view = new DataView(png.buffer, png.byteOffset, png.byteLength)
@@ -4049,17 +4061,10 @@ export const contents = (
             assert.deepStrictEqual(inner, { width: 50 * ratio, height: 40 * ratio })
             const full = pngSize(yield* page.screenshot({ area: "fullPage" }))
             assert.strictEqual(full.height, (1500 + 80 + 200 + 1000) * ratio + (full.height % ratio))
-            const jpeg = yield* Effect.exit(page.screenshot({ format: "jpeg", quality: 50 }))
-            if (yield* fullySupports("screenshot.format")) {
-              assert(Exit.isSuccess(jpeg), String(jpeg))
-              assert.deepStrictEqual([...jpeg.value.subarray(0, 2)], [0xff, 0xd8])
-            } else {
-              // A backend that writes PNG only says so: stock WebKit's `snapshotRect`
-              assert.deepInclude((reasonOf(jpeg) as unknown as Page.PageError).reason, {
-                _tag: "Unsupported",
-                capability: "screenshot.format"
-              })
-            }
+            // Every backend writes JPEG: stock WebKit re-encodes its PNG with its own encoder
+            const jpeg = yield* page.screenshot({ format: "jpeg", quality: 50 })
+            assert.deepStrictEqual([...jpeg.subarray(0, 3)], [0xff, 0xd8, 0xff])
+            assert.deepStrictEqual(jpegSize(jpeg), viewport)
             const webp = yield* Effect.exit(page.screenshot({ format: "webp", quality: 50 }))
             if (yield* fullySupports("screenshot.format")) {
               assert(Exit.isSuccess(webp), String(webp))
@@ -4067,6 +4072,7 @@ export const contents = (
               assert.strictEqual(new TextDecoder().decode(webp.value.subarray(0, 4)), "RIFF")
               assert.strictEqual(new TextDecoder().decode(webp.value.subarray(8, 12)), "WEBP")
             } else {
+              // A backend that writes no WebP says so: stock WebKit, whose encoder writes PNG in its place
               assert.deepInclude((reasonOf(webp) as unknown as Page.PageError).reason, {
                 _tag: "Unsupported",
                 capability: "screenshot.format"

@@ -44,6 +44,37 @@ const large = (() => {
   return { fn: new Function(`return ${JSON.stringify(text)}.length`) as () => number, length: text.length }
 })()
 
+/** A page under a policy that allows nothing, which a JPEG capture re-encodes in all the same. */
+const strictPage = "<title>Strict</title><h1 style='color: teal'>Strict</h1>" +
+  "<p style='background: linear-gradient(90deg, red, blue); height: 200px'>Gradient</p>"
+
+/**
+ * A tall page of noise, whose PNG is large: each pixel of its canvas random, so neither PNG nor JPEG compresses it
+ * much.
+ */
+const noisePage = "<title>Noise</title><body style='margin: 0'><canvas id='noise' width='1000' height='3000'></canvas>" +
+  "<script>const c = document.getElementById('noise').getContext('2d'); const d = c.createImageData(1000, 3000); " +
+  "for (let i = 0; i < d.data.length; i++) d.data[i] = i % 4 === 3 ? 255 : Math.random() * 256; " +
+  "c.putImageData(d, 0, 0)</script></body>"
+
+/** A JPEG's size, from its first start-of-frame marker. */
+const jpegSize = (jpeg: Uint8Array) => {
+  const view = new DataView(jpeg.buffer, jpeg.byteOffset, jpeg.byteLength)
+  for (let at = 2; at + 9 < jpeg.length; at += 2 + view.getUint16(at + 2)) {
+    const marker = jpeg[at + 1]!
+    if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
+      return { width: view.getUint16(at + 7), height: view.getUint16(at + 5) }
+    }
+  }
+  return { width: 0, height: 0 }
+}
+
+/** A PNG's size, from its header. */
+const pngSize = (png: Uint8Array) => {
+  const view = new DataView(png.buffer, png.byteOffset, png.byteLength)
+  return { width: view.getUint32(16), height: view.getUint32(20) }
+}
+
 /** The reason a failed effect gave, and the operation's dispatch. */
 const reasonOf = <A, E>(exit: Exit.Exit<A, E>) => {
   assert.isTrue(Exit.isFailure(exit), "expected a failure")
@@ -287,8 +318,9 @@ describe("Stock WebKit, attached through its remote inspector", () => {
             const evaluated = reasonOf(yield* Effect.exit(tab.evaluate(() => document.title)))
             assert.strictEqual(evaluated?.reason?.capability, "isolatedWorlds")
             assert.strictEqual(yield* tab.evaluateInMainWorld(() => document.title), "Refusals")
-            const jpeg = reasonOf(yield* Effect.exit(tab.screenshot({ format: "jpeg", quality: 80 })))
-            assert.strictEqual(jpeg?.reason?.capability, "screenshot.format")
+            // Its encoder writes PNG when asked for WebP
+            const webp = reasonOf(yield* Effect.exit(tab.screenshot({ format: "webp", quality: 80 })))
+            assert.strictEqual(webp?.reason?.capability, "screenshot.format")
             // Bringing a page forward is refused as an error, not a defect
             const activated = reasonOf(yield* Effect.exit(tab.activate))
             assert.strictEqual(activated?._tag, "PageError")
@@ -320,6 +352,51 @@ describe("Stock WebKit, attached through its remote inspector", () => {
           }))
         }).pipe(Effect.provide(attach(endpoint)))
       }))
+
+    it.effect("writes a JPEG by re-encoding its PNG in the page, under a policy that allows nothing", () =>
+      Effect.gen(function*() {
+        const { origin } = yield* site
+        const { endpoint } = yield* startMiniBrowser(`${origin}/strict-csp?html=${encodeURIComponent(strictPage)}`)
+        yield* Effect.gen(function*() {
+          const browser = yield* Browser.Browser
+          yield* Effect.scoped(Effect.gen(function*() {
+            const tab = yield* (yield* byTitle(browser, "Strict")).control
+            const png = yield* tab.screenshot()
+            const fine = yield* tab.screenshot({ format: "jpeg", quality: 95 })
+            const coarse = yield* tab.screenshot({ format: "jpeg", quality: 5 })
+            for (const jpeg of [fine, coarse]) {
+              assert.deepStrictEqual([...jpeg.subarray(0, 3)], [0xff, 0xd8, 0xff])
+              assert.deepStrictEqual(jpegSize(jpeg), pngSize(png))
+            }
+            // The quality reaches the encoder
+            assert.isBelow(coarse.length, fine.length)
+          }))
+        }).pipe(Effect.provide(attach(endpoint)))
+      }))
+
+    it.effect("writes a large full-page JPEG, its PNG moved into the page in parts", () =>
+      Effect.gen(function*() {
+        const { origin } = yield* site
+        const { endpoint } = yield* startMiniBrowser(fixtureUrl(origin, noisePage))
+        yield* Effect.gen(function*() {
+          const browser = yield* Browser.Browser
+          yield* Effect.scoped(Effect.gen(function*() {
+            const tab = yield* (yield* byTitle(browser, "Noise")).control
+            const started = performance.now()
+            const png = yield* tab.screenshot({ area: "fullPage" })
+            const captured = performance.now()
+            const jpeg = yield* tab.screenshot({ area: "fullPage", format: "jpeg", quality: 80 })
+            const encoded = performance.now()
+            assert.deepStrictEqual([...jpeg.subarray(0, 3)], [0xff, 0xd8, 0xff])
+            assert.deepStrictEqual(jpegSize(jpeg), pngSize(png))
+            assert.isAtLeast(pngSize(png).height, 3000)
+            console.log(
+              `full-page capture: PNG ${png.length} bytes in ${Math.round(captured - started)} ms, ` +
+                `JPEG ${jpeg.length} bytes in ${Math.round(encoded - captured)} ms`
+            )
+          }))
+        }).pipe(Effect.provide(attach(endpoint)))
+      }), timeout)
 
     it.effect("evaluates a declaration one message carries when the page replaced eval, and refuses a larger one", () =>
       Effect.gen(function*() {
