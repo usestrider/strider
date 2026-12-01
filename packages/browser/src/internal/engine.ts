@@ -547,6 +547,12 @@ export type Request =
   | { readonly op: "style"; readonly css: string; readonly caret: boolean; readonly token: string }
   /** Removes the stylesheet `style` adopted with this token, and no other. */
   | { readonly op: "unstyle"; readonly token: string }
+  /**
+   * Answers once the document has rendered a frame with what it holds now: after its second animation frame from
+   * the request, by when the first has been painted. A hidden document, or a frame outside the top page's viewport,
+   * renders none, so it answers at once, or once its intersection with the viewport is known.
+   */
+  | { readonly op: "painted" }
 
 /** One overlay: the caller's HTML, or a chapter's title card, fading out once it is `leaving`. */
 export type OverlayItem =
@@ -653,6 +659,8 @@ export const Response = Schema.Union([
   Schema.TaggedStruct("InvalidColor", {}),
   /** A `style` adopted, or an `unstyle` removed. */
   Schema.TaggedStruct("Styled", {}),
+  /** The document rendered a frame, as it answers `painted`. */
+  Schema.TaggedStruct("Painted", {}),
   Schema.TaggedStruct("Inserted", { inserted: Schema.Boolean }),
   /** The focused element is the `index`th of the document's frames, in the order a `"iframe, frame"` query finds them. */
   Schema.TaggedStruct("InFrame", { index: Schema.Number }),
@@ -861,6 +869,7 @@ export function engine(render: (root: SnapNode) => string) {
     documentElement: getter(Document.prototype, "documentElement"),
     doctype: getter(Document.prototype, "doctype"),
     title: getter(Document.prototype, "title"),
+    visibilityState: getter(Document.prototype, "visibilityState"),
     designMode: getter(Document.prototype, "designMode"),
     readyState: getter(Document.prototype, "readyState"),
     execCommand: method(Document.prototype, "execCommand"),
@@ -5502,6 +5511,28 @@ export function engine(render: (root: SnapNode) => string) {
     }
     return count
   }
+  const painted = async (): Promise<Response> => {
+    // The first frame's callbacks run before it is painted, and the second's once it has been. A frame the top
+    // page's viewport doesn't show renders no frames until it does, so its observer's first answer ends the wait
+    if (dom.visibilityState(document) === "hidden") return { _tag: "Painted" }
+    const root = dom.documentElement(document)
+    await new Promise<void>((resolve) => {
+      let frame = 0
+      const observer = root === null ? undefined : new IntersectionObserver(([entry]) => {
+        if (entry !== undefined && !entry.isIntersecting) done()
+      })
+      const done = () => {
+        observer?.disconnect()
+        cancelFrame(frame)
+        resolve()
+      }
+      if (root !== null) observer!.observe(root)
+      frame = onFrame(() => {
+        frame = onFrame(done)
+      })
+    })
+    return { _tag: "Painted" }
+  }
   const stopAnimations = async (token: string): Promise<Response> => {
     animationsStopped ??= { tokens: new Set(), cancelled: new Set(), roots: new Map() }
     animationsStopped.tokens.add(token)
@@ -5653,6 +5684,8 @@ export function engine(render: (root: SnapNode) => string) {
           return JSON.stringify(style(request))
         case "unstyle":
           return JSON.stringify(unstyle(request.token))
+        case "painted":
+          return JSON.stringify(await painted())
         case "role":
           return JSON.stringify(
             {

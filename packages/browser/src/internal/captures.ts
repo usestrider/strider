@@ -277,8 +277,33 @@ const applyStyle = (
   })
 
 /**
- * Removes a capture's masks and stylesheet from every document it may have put them in; a document that went took
- * them with it. One that doesn't answer within 5 seconds keeps them, and the capture's own result stays as it is.
+ * Waits, within the operation's deadline, until each document a capture drew into has rendered a frame with what it
+ * drew, since a capture composites the frames each document last rendered: a frame in a renderer process of its
+ * own, as a cross-site iframe is in Chromium, doesn't render one for the capture. A document that went has nothing
+ * to wait for.
+ */
+const painted = (
+  runtime: Runtime.Runtime,
+  page: Model.PageEntry,
+  documents: ReadonlySet<Target.DocumentId>,
+  operation: string,
+  record: Operation.Record
+): Effect.Effect<void, Page.PageError | Target.TargetGone | Deadline.Timeout> =>
+  Effect.forEach(
+    documents,
+    (document) =>
+      Runtime.sendToDocument(runtime, page, document, { op: "painted" }, record.id).pipe(
+        Effect.mapError(failed(operation, record)),
+        (painting) =>
+          record.bound(painting, () => Option.some("The page didn't render what the capture drew before the deadline"))
+      ),
+    { discard: true, concurrency: "unbounded" }
+  )
+
+/**
+ * Removes a capture's masks and stylesheet from every document it may have put them in, and waits until each has
+ * rendered a frame without them; a document that went took them with it. One that doesn't answer within 5 seconds
+ * keeps them, and the capture's own result stays as it is.
  */
 const removeDrawings = (
   runtime: Runtime.Runtime,
@@ -292,6 +317,8 @@ const removeDrawings = (
     (document) =>
       Runtime.sendToDocument(runtime, page, document, { op: "unmask", token }, id).pipe(
         Effect.andThen(Runtime.sendToDocument(runtime, page, document, { op: "unstyle", token }, id)),
+        // Rendered without them before the capture returns, so a capture after it that draws nothing can't show them
+        Effect.andThen(Runtime.sendToDocument(runtime, page, document, { op: "painted" }, id)),
         // Interruptible inside the release, so the bound can end it
         Effect.interruptible,
         BrowserClock.timeoutOption(5000),
@@ -475,6 +502,7 @@ export const screenshot = (
                   operation,
                   record
                 )
+                yield* painted(runtime, page, documents, operation, record)
                 return yield* shoot(clip)
               }))
             }),
