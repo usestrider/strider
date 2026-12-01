@@ -26,7 +26,14 @@ import { compare, elapsed, measure, options } from "./measure.ts"
 const cases = [...ordinaryCases, ...captureCases]
 const config = options(process.argv.slice(2))
 const lifecycleNames = ["launch-first-page", "launch", "first-page", "shutdown", "page-lifecycle", "repeated-lifecycle"]
-const networkNames = ["navigate", "resources", "response-body-small", "response-body-large"]
+const networkNames = [
+  "navigate",
+  "resources",
+  "routed-scripts",
+  "routed-workers",
+  "response-body-small",
+  "response-body-large"
+]
 const names = [
   "network",
   "lifecycle",

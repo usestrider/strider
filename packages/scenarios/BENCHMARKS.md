@@ -42,6 +42,8 @@ unrelated startup-page gate or add its cost to the first-page phase.
 | `navigate`               | Navigate to a local document through `load`, then read its title                                                |
 | `navigate-title-locator` | Navigate through load, read the title, then resolve and read a heading; both results are verified               |
 | `resources`              | Load a local document with 100 uncached images through `load`, then count loaded images                         |
+| `routed-scripts`         | With a page route no request matches, load a local document with 100 uncached scripts through `load`            |
+| `routed-workers`         | With a page route no request matches, load a document that starts 20 dedicated workers until each has answered  |
 | `evaluate`               | 20 sequential main-world evaluations returning small objects; time per batch                                    |
 | `locator-read`           | 20 sequential role locator text reads; time per batch                                                           |
 | `locator-values`         | 20 sequential input value reads across distinct elements; time per batch                                        |
