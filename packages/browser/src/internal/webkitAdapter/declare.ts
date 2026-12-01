@@ -194,9 +194,9 @@ const targetsOf = (page: PageEntry) =>
 // Every page the scope's emulated focus covers is given focus, and then every emulated page of the browser given
 // focus, in every context, is checked, under the browser's focus permit: every context's windows share one display,
 // so no page's activation, in any context, falls between another's and the check, and a page that appeared meanwhile
-// is checked too. The handles are found first, outside the permit, since a page's
-// setup, which finding its handle may wait on, takes the permit itself. Released, a page keeps the focus it was
-// given: there's no taking it back short of focusing another
+// is checked too. The handles are found first, outside the permit, since a page's setup, which finding its handle
+// may wait on, takes the permit itself. Released, a page keeps the focus it was given: there's no taking it back
+// short of focusing another
 const applyFocus = Effect.fnUntraced(function*(state: State, scope: Adapter.DeclarationScope) {
   const pages = pagesInScope(state, scope).filter((page) => focusEmulated(state, page))
   const handles = new Map<PageEntry, Automation.BrowsingContextHandle>()
