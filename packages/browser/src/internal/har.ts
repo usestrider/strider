@@ -198,16 +198,27 @@ export const start = (
       ).pipe(Scope.provide(own))
       // Each handshake takes one connection's frames
       const claimed = new Set<Recorded>()
-      const unclaimed = (url: string) =>
-        entries.find((each) =>
-          !claimed.has(each) && each.request.resourceType === "webSocket" && socketUrl(each.request.url) === url
-        )
+      // A handshake is the connection's when it has its URL and came from its page, and its frame where that is known
+      const unclaimed = (connection: Model.ConnectionEntry, url: string) =>
+        entries.find((each) => {
+          if (claimed.has(each) || each.request.resourceType !== "webSocket" || socketUrl(each.request.url) !== url) {
+            return false
+          }
+          const frame = NetworkRequest.frame(each.request)
+          if (connection.frame !== undefined && !Option.contains(frame, connection.frame)) return false
+          // A handshake whose hop names no page belongs to the page of its frame, the page's own for a main frame
+          const page = Option.flatMap(each.hop, (hop) => hop.page).pipe(
+            Option.map((page) => page.id),
+            Option.orElse(() => connection.frame === undefined ? frame : Option.some(connection.page.id))
+          )
+          return Option.contains(page, connection.page.id)
+        })
       const attach = Effect.fnUntraced(function*(connection: Model.ConnectionEntry) {
         const frames = yield* Events.recorded(connection.frames, () => true).pipe(Scope.provide(own))
         // A page script reports its socket as it is created, before the browser reports the handshake's request
         const url = socketUrl(connection.url)
-        const handshake = unclaimed(url) ?? (yield* SubscriptionRef.changes(count).pipe(
-          Stream.map(() => unclaimed(url)),
+        const handshake = unclaimed(connection, url) ?? (yield* SubscriptionRef.changes(count).pipe(
+          Stream.map(() => unclaimed(connection, url)),
           Stream.filter((each): each is Recorded => each !== undefined),
           Stream.runHead,
           Effect.map(Option.getOrUndefined)

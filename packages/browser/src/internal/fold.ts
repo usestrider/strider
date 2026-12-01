@@ -250,6 +250,8 @@ export const make = Effect.fnUntraced(function*(options: {
     Deferred.doneUnsafe(waiting, Effect.succeed(settled))
   }
   const realmDocuments = new Map<Target.RealmId, Target.DocumentId>()
+  /** Each window realm's frame, which a page script's connection reports came from. */
+  const realmFrames = new Map<Target.RealmId, Target.NavigableId>()
   const realmOwners = new Map<Target.RealmId, Model.Owner>()
   const workers = new Map<Target.RealmId, Model.WorkerEntry>()
   const downloads = new Map<Download.Id, Model.DownloadEntry>()
@@ -399,7 +401,8 @@ export const make = Effect.fnUntraced(function*(options: {
   const openConnection = Effect.fnUntraced(function*(
     page: Model.PageEntry,
     fact: { readonly connection: NetworkConnection.Id; readonly kind: NetworkConnection.Kind; readonly url: Url.Url },
-    observedBy: Model.ConnectionEntry["observedBy"]
+    observedBy: Model.ConnectionEntry["observedBy"],
+    frame?: Target.NavigableId
   ) {
     const context = page.contextEntry
     const listener = context.storageSources
@@ -417,6 +420,7 @@ export const make = Effect.fnUntraced(function*(options: {
       url: fact.url,
       openedAt: DateTime.nowUnsafe(),
       page,
+      frame,
       observedBy,
       frames: Events.make({ _tag: "Page", id: page.id }, () => context.state.getUnsafe().settings.eventLog),
       closed: yield* Deferred.make<Target.CloseReason>()
@@ -469,7 +473,7 @@ export const make = Effect.fnUntraced(function*(options: {
     Effect.suspend(() => {
       if (fact._tag !== "ConnectionOpened") return connectionFact(fact)
       const page = realmOwners.get(realm)?.page ?? Option.none()
-      return Option.isNone(page) ? Effect.void : openConnection(page.value, fact, "script")
+      return Option.isNone(page) ? Effect.void : openConnection(page.value, fact, "script", realmFrames.get(realm))
     })
 
   /** Ends a download its context took with it, unless it already ended. */
@@ -904,6 +908,7 @@ export const make = Effect.fnUntraced(function*(options: {
         case "RealmAdded": {
           if (fact.kind._tag === "Window") {
             realmDocuments.set(fact.realm, fact.kind.document)
+            realmFrames.set(fact.realm, fact.kind.navigable)
             realmOwners.set(fact.realm, ownerOfPage(pageOf(fact.kind.navigable)))
             return
           }
@@ -933,6 +938,7 @@ export const make = Effect.fnUntraced(function*(options: {
         }
         case "RealmRemoved": {
           realmDocuments.delete(fact.realm)
+          realmFrames.delete(fact.realm)
           const worker = workers.get(fact.realm)
           if (worker !== undefined) yield* endWorker(worker, fact.reason)
           else realmOwners.delete(fact.realm)

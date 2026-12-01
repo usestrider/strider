@@ -311,6 +311,8 @@ export interface ConnectionEntry {
   readonly url: Url.Url
   readonly openedAt: DateTime.Utc
   readonly page: PageEntry
+  /** The frame whose document opened it, where its reporter says: a page script's window does. */
+  readonly frame?: Target.NavigableId | undefined
   /** Who reported it: the browser's protocol, or a page script that watches the page's sockets. */
   readonly observedBy: "browser" | "script"
   readonly frames: Events.Channel<NetworkConnection.Frame>
