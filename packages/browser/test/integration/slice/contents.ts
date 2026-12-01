@@ -4216,6 +4216,31 @@ export const contents = (
           }))
         }), timeout)
 
+      it.effect("keeps fractional CSS screenshot dimensions across device scales", () =>
+        Effect.gen(function*() {
+          if (!(yield* supports("screenshot.cssScale")) || !(yield* fullySupports("emulation.viewport"))) {
+            return
+          }
+          const sizes: Array<{ width: number; height: number }> = []
+          for (const deviceScaleFactor of [1, 2]) {
+            sizes.push(
+              yield* Effect.scoped(Effect.gen(function*() {
+                const context = yield* Browser.newContext({
+                  emulation: { viewport: { width: 400, height: 300, deviceScaleFactor, mobile: false } }
+                })
+                const page = yield* context.newPage
+                return pngSize(
+                  yield* page.screenshot({
+                    area: { clip: cssRect({ x: 0, y: 0, width: 10.75, height: 10.75 }) },
+                    scale: "css"
+                  })
+                )
+              }))
+            )
+          }
+          assert.deepStrictEqual(sizes[1], sizes[0])
+        }), timeout)
+
       it.effect("keeps CSS screenshot dimensions when the device scale is below one", () =>
         Effect.gen(function*() {
           if (!(yield* supports("screenshot.cssScale")) || !(yield* fullySupports("emulation.viewport"))) {
