@@ -86,10 +86,13 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
       entry("network.challenges", "unsupported", [
         "a challenge waits on the MiniBrowser, and neither the inspector nor Automation can answer it"
       ]),
-      entry("interception.responseBody", "unsupported", ["WebKit can't read a response paused there"]),
+      entry("interception.responseBody", "unsupported", [
+        "WebKit's Network.getResponseBody has no content for a response paused there"
+      ]),
       entry("interception.responseFulfill", "supported"),
       entry("interception.responseHeaders", "unsupported", [
-        "WebKit can't read a response paused there, so it can't send it on with new headers"
+        "WebKit's Network.getResponseBody has no content for a response paused there, so it can't send it on with " +
+        "new headers"
       ]),
       entry("interception.continueUrl", "supported"),
       entry("interception.abortReason", "unsupported", ["WebKit reports every reason as \"Blocked by Web Inspector\""]),

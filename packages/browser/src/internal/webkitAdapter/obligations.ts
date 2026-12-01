@@ -325,4 +325,9 @@ export const pausedRequestBody = (state: State, id: Adapter.ObligationId) =>
       ))
 
 export const pausedResponseBody = (_state: State, _id: Adapter.ObligationId) =>
-  Effect.fail(Kit.unsupported("interception.responseBody", "WebKit can't read a response paused there"))
+  Effect.fail(
+    Kit.unsupported(
+      "interception.responseBody",
+      "WebKit's Network.getResponseBody has no content for a response paused there"
+    )
+  )

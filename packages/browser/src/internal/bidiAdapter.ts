@@ -238,9 +238,11 @@ export const capabilities = (info: Browser.Info, ownership: Adapter.ConnectOptio
       entry("permissions", "supported", ["granted per origin; reset sets the ones granted here back to prompt"]),
       entry("permissions.anyOrigin", "unsupported", ["WebDriver BiDi grants a permission to one origin"]),
       entry("interception.responseBody", "unsupported", [
-        "WebDriver BiDi has no body for a response paused as it starts"
+        "Firefox's network.getData doesn't answer for a response paused as it starts until it's continued"
       ]),
-      entry("interception.responseFulfill", "unsupported", ["Firefox doesn't implement network.provideResponse there"]),
+      entry("interception.responseFulfill", "unsupported", [
+        "Firefox refuses network.provideResponse's body and status there as an unsupported operation"
+      ]),
       entry("interception.responseHeaders", "supported"),
       entry("interception.continueUrl", "unsupported", ["Firefox aborts a request continued with a new URL"]),
       entry("interception.abortReason", "unsupported", ["WebDriver BiDi has one failure for every reason"]),
