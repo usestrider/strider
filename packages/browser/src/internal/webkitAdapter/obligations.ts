@@ -13,6 +13,7 @@ import * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import * as Urls from "../urls.ts"
 import { automationOf, knownPageHandleOf, processOfContext } from "./automation.ts"
+import { setInputFilesLaunched } from "./input.ts"
 import { bodyOf, servedBy } from "./network.ts"
 import { type Event, type PageEntry, type RequestEntry, requestKey, type State, type TargetEntry } from "./state.ts"
 
@@ -258,6 +259,22 @@ export const resolve = Effect.fnUntraced(function*(
       state.obligations.delete(id)
       yield* state.buffer.run(() =>
         state.buffer.emit({ _tag: "ObligationEnded", obligation: id, reason: "resolved", evidence: "webkit:Network" })
+      )
+      return
+    }
+    case "FileChooser": {
+      state.obligations.delete(id)
+      // The browser cancelled the chooser as it opened: only chosen files are left to set
+      if (decision._tag === "SetFiles" && obligation.element !== undefined) {
+        yield* setInputFilesLaunched(state, obligation.element, decision.files)
+      }
+      yield* state.buffer.run(() =>
+        state.buffer.emit({
+          _tag: "ObligationEnded",
+          obligation: id,
+          reason: "resolved",
+          evidence: "webkit:Automation.setFilesForInputFileUpload"
+        })
       )
       return
     }

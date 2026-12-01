@@ -1,0 +1,125 @@
+/**
+ * File choosers on launched stock WebKit. In automation mode the browser cancels every chooser a page opens, with no
+ * files preset, and then reports it with Automation's `fileChooserDismissed`, which names the page but not the input.
+ * The input is found by its `cancel` event: every frame's page world queues the inputs a trusted `cancel` reached, and
+ * the oldest queued across the page's frames is the chooser's. Files chosen after are set on that input with
+ * `setFilesForInputFileUpload`, which fires `input` and `change`.
+ */
+import * as Effect from "effect/Effect"
+import * as Option from "effect/Option"
+import * as Stream from "effect/Stream"
+import * as Protocol from "../../protocol/Protocol.ts"
+import * as Automation from "../../webkit-automation-protocol/Automation.ts"
+import * as Runtime from "../../webkit-stock-protocol/Runtime.ts"
+import type * as Adapter from "../adapter.ts"
+import * as Declarations from "../declarations.ts"
+import * as Operation from "../operation.ts"
+import type * as WebKitAutomation from "../webkitAutomation.ts"
+import { pageWorldOf } from "./input.ts"
+import { type FrameEntry, type PageEntry, placement, type RealmEntry, type State } from "./state.ts"
+
+const queueKey = `Symbol.for("@usestrider/browser/fileChoosers")`
+
+/**
+ * The page-world script that queues each input a trusted `cancel` reaches, with when and whether it takes several
+ * files. A page's own `cancel` isn't trusted, and is left out. The window's listener sees an input in the document; an
+ * input a script opens with `click` or `showPicker`, which may be in no document, is listened to itself. `cancel`
+ * isn't composed, so an input inside a shadow root that no script opens never reaches the window's listener.
+ */
+export const source = `(() => { const key = ${queueKey}; if (Object.hasOwn(window, key)) return; const queue = []; ` +
+  `Object.defineProperty(window, key, { value: queue }); const seen = new WeakSet(), watched = new WeakSet(); ` +
+  `const record = (event) => { const input = event.target; if (!event.isTrusted || seen.has(event) || ` +
+  `!(input instanceof HTMLInputElement) || input.type !== "file") return; seen.add(event); ` +
+  `queue.push({ at: performance.timeOrigin + performance.now(), multiple: input.multiple, input }) }; ` +
+  `window.addEventListener("cancel", record, true); const proto = HTMLInputElement.prototype; ` +
+  `for (const name of ["click", "showPicker"]) { const original = proto[name]; if (typeof original !== "function") continue; ` +
+  `Object.defineProperty(proto, name, { configurable: true, enumerable: true, writable: true, value: { [name](...args) { ` +
+  `if (this instanceof HTMLInputElement && !watched.has(this)) { watched.add(this); this.addEventListener("cancel", record, true) } ` +
+  `return Reflect.apply(original, this, args) } }[name] }) } })();`
+
+const evaluate = (realm: RealmEntry, expression: string, returnByValue: boolean) =>
+  Runtime.evaluate({
+    expression,
+    returnByValue,
+    ...(realm.contextId === undefined ? {} : { contextId: realm.contextId as Runtime.ExecutionContextId }),
+    doNotPauseOnExceptionsAndMuteConsole: true
+  }).pipe(Protocol.on(realm.session))
+
+const framesOf = (state: State, page: PageEntry): ReadonlyArray<FrameEntry> =>
+  [...state.frames.values()].filter((frame) => frame.page === page && !frame.removed)
+
+/** Queues choosers in the frames' current documents, which loaded before the script was set to run in each. */
+export const install = (state: State, page: PageEntry) =>
+  Effect.forEach(framesOf(state, page), (frame) => {
+    const realm = pageWorldOf(frame)
+    return realm === undefined ? Effect.void : Effect.ignore(evaluate(realm, source, true))
+  }, { concurrency: "unbounded", discard: true })
+
+const declared = (state: State, page: PageEntry) =>
+  state.registry.all().some((each) =>
+    each.declaration._tag === "FileChooser" && Declarations.covers(each.scope, placement(page))
+  )
+
+/** The oldest queued input across the page's frames, taken from its queue. */
+const takeInput = Effect.fnUntraced(function*(state: State, page: PageEntry) {
+  let oldest: { readonly realm: RealmEntry; readonly at: number; readonly multiple: boolean } | undefined
+  for (const frame of framesOf(state, page)) {
+    const realm = pageWorldOf(frame)
+    if (realm === undefined) continue
+    const peeked = yield* evaluate(
+      realm,
+      `(() => { const queue = window[${queueKey}]; return queue && queue.length > 0 ? [queue[0].at, queue[0].multiple] : null })()`,
+      true
+    ).pipe(Effect.option)
+    const value = Option.isSome(peeked) ? peeked.value.result.value as [number, boolean] | null : null
+    if (value !== null && (oldest === undefined || value[0] < oldest.at)) {
+      oldest = { realm, at: value[0], multiple: value[1] }
+    }
+  }
+  if (oldest === undefined) return undefined
+  const taken = yield* evaluate(oldest.realm, `window[${queueKey}].shift().input`, false).pipe(Effect.option)
+  const objectId = Option.isSome(taken) ? taken.value.result.objectId : undefined
+  const document = oldest.realm.document
+  return {
+    multiple: oldest.multiple,
+    element: objectId === undefined || document === undefined
+      ? undefined
+      : { document: document.id, binding: objectId } satisfies Adapter.NodeBinding
+  }
+})
+
+/**
+ * A chooser the browser dismissed in one of the process's pages. The browser cancels the chooser before it sends the
+ * event (WebKit's `WebAutomationSession::handleRunOpenPanel`), and the page's process gets the cancellation first, so
+ * the input's `cancel` has fired before any command sent after the event reaches the page. Each chooser takes its
+ * input from the queue, declared or not, so the queue keeps step with the choosers.
+ */
+const dismissed = Effect.fnUntraced(function*(state: State, handle: Automation.BrowsingContextHandle) {
+  const page = [...state.pageHandles].find(([, each]) => each === handle)?.[0]
+  if (page === undefined || page.ended) return
+  const input = yield* takeInput(state, page)
+  if (!declared(state, page)) return
+  const obligation = state.ids.obligation()
+  state.obligations.set(obligation, { _tag: "FileChooser", id: obligation, page, element: input?.element })
+  yield* state.buffer.run(() =>
+    state.buffer.emit({
+      _tag: "ObligationOpened",
+      obligation,
+      subject: {
+        _tag: "FileChooser",
+        navigable: page.id,
+        multiple: input?.multiple ?? false,
+        element: Option.fromUndefinedOr(input?.element)
+      }
+    })
+  )
+})
+
+/** Watches a process's file choosers for the connection's life, under no operation's deadline. */
+export const watch = (state: State, process: WebKitAutomation.Process) =>
+  Effect.scoped(
+    Effect.flatMap(
+      process.automation.subscribe(Automation.fileChooserDismissed),
+      Stream.runForEach((params) => dismissed(state, params.browsingContextHandle).pipe(Effect.ignore))
+    )
+  ).pipe(Effect.ignore, Operation.detached, Effect.forkIn(state.scope!), Effect.asVoid)

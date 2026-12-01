@@ -11,6 +11,7 @@ import type * as Cache from "effect/Cache"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Option from "effect/Option"
+import type * as Scope from "effect/Scope"
 import * as Semaphore from "effect/Semaphore"
 import type * as SubscriptionRef from "effect/SubscriptionRef"
 import type * as Browser from "../../Browser.ts"
@@ -216,6 +217,13 @@ export type ObligationEntry =
     /** The answer sent, reported when the dialog closes; cleared when Automation rejects it. */
     answer: { readonly accepted: boolean; readonly userText: Option.Option<string> } | undefined
   }
+  | {
+    readonly _tag: "FileChooser"
+    readonly id: Adapter.ObligationId
+    readonly page: PageEntry
+    /** The input that opened it, where its frame recorded one. */
+    readonly element: Adapter.NodeBinding | undefined
+  }
 
 export interface HandleEntry {
   readonly session: ProtocolClient.Session
@@ -296,6 +304,8 @@ export interface State extends Kit.Ending {
   readonly wheelStates: Map<string, { width: number; height: number }>
   /** Each frame's Automation handle, once found. */
   readonly frameHandles: WeakMap<FrameEntry, Automation.FrameHandle>
+  /** The connection's scope, where each launched process's file choosers are watched; set as it connects. */
+  scope: Scope.Scope | undefined
 }
 
 /** A connection's empty state. */
@@ -371,7 +381,8 @@ export const make = (options: {
     naturalViewports: new WeakMap(),
     naturalWindows: new WeakMap(),
     wheelStates: new Map(),
-    frameHandles: new WeakMap()
+    frameHandles: new WeakMap(),
+    scope: undefined
   }
 }
 

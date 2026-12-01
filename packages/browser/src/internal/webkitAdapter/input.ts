@@ -216,7 +216,7 @@ export const dispatchInputLaunched = Effect.fnUntraced(
 // window mark (QUIRKS.md, Q228); page pairing remains separate (Q219)
 const mainFrameHandle = "" as Automation.FrameHandle
 /** The page's world of a frame's current document. */
-const pageWorldOf = (frame: FrameEntry) =>
+export const pageWorldOf = (frame: FrameEntry) =>
   [...(frame.document?.realms ?? [])].find((each) =>
     each.world._tag === "Main" && !each.ended && each.contextId !== undefined
   )

@@ -35,6 +35,7 @@ import * as Capture from "./webkitAdapter/capture.ts"
 import * as Console from "./webkitAdapter/console.ts"
 import * as Declare from "./webkitAdapter/declare.ts"
 import * as Evaluation from "./webkitAdapter/evaluation.ts"
+import * as FileChooser from "./webkitAdapter/fileChooser.ts"
 import * as Input from "./webkitAdapter/input.ts"
 import * as Navigation from "./webkitAdapter/navigation.ts"
 import * as Network from "./webkitAdapter/network.ts"
@@ -249,6 +250,8 @@ export const connect: (
       closeBrowser: refuse("browser.close", noClose)
     } satisfies Adapter.AdapterConnection
     if (options.automation === undefined) return attached
+    state.scope = yield* Effect.scope
+    yield* FileChooser.watch(state, options.automation.first)
     return {
       ...attached,
       ownership: "launched",

@@ -361,8 +361,9 @@ export const launchedCapabilities = (info: Browser.Info, video = false) => {
     "navigation.referrerPolicy": ["unsupported", [
       "stock WebKit's Automation navigates with no policy of the caller's"
     ]],
-    fileChooser: ["unsupported", [
-      "a chooser a click opens is cancelled by the browser, unreported; a file input's files are set (setInputFiles)"
+    fileChooser: ["partial", [
+      "the input gets a cancel event as the chooser opens, before any decision, and chosen files arrive after it",
+      "the input isn't reported for one inside a shadow root"
     ]],
     "emulation.viewport": ["partial", [
       "the window is sized to it; no mobile viewport, and a device scale factor only as the context was created with"
