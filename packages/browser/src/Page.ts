@@ -323,6 +323,10 @@ export type ScreenshotOptions = ScreenshotFormat & {
  * the element's box and the masks are measured: use it to hide what changes from run to run, such as a clock.
  * CSS it can't parse is dropped, as the browser drops it, and `@import` rules are ignored.
  *
+ * With masks or a stylesheet, the image is taken once every frame they were drawn into has rendered them, within
+ * the capture's deadline, and the capture returns once each has rendered without them again, waiting up to 5
+ * seconds for each.
+ *
  * **Gotchas**
  *
  * The boxes and the stylesheet are put into the page for the capture, so a headed browser shows them for that
