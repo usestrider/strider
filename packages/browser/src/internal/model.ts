@@ -441,6 +441,17 @@ export interface StorageSourceObserver {
   readonly origins: Map<Target.NavigableId, string>
 }
 
+/** The emulation a context was created with that a trace's header states, with its defaults applied. */
+export interface CreatedEmulation {
+  readonly viewport?: {
+    readonly width: number
+    readonly height: number
+    readonly deviceScaleFactor: number
+    readonly mobile: boolean
+  } | undefined
+  readonly userAgent?: string | undefined
+}
+
 export interface ContextEntry {
   /** Created by this connection and not yet handed out: `browser.contexts` leaves it out until it has its handle. */
   awaitingHandle?: boolean | undefined
@@ -450,6 +461,8 @@ export interface ContextEntry {
   sizes?: Map<NetworkRequest.HopId, NetworkRequest.Sizes> | undefined
   /** Where its downloads go now, set on each setup, a reclaim's included; none where it sets no directory. */
   downloads?: DownloadDirectory | undefined
+  /** The viewport and user agent it was created with, for its life, set on each setup; none where it declares neither. */
+  created?: CreatedEmulation | undefined
   readonly id: UserContext.Id
   /** Fixed: the default context exists for the whole connection. */
   readonly isDefault: boolean

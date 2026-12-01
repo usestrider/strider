@@ -1010,6 +1010,36 @@ export const contents = (
           }
         }), timeout)
 
+      it.effect("readInnerText reads an HTML element's rendered text and refuses an SVG element", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const page = yield* SharedContext.newPage
+          const html = `<p id="p">One<br>Two<span style="display: none"> hidden</span></p>
+            <svg><text id="label" x="0" y="20">Chart</text></svg>`
+          yield* page.goto(fixtureUrl(origin, html), { waitUntil: "load" })
+          const paragraph = page.locator("#p")
+          assert.strictEqual(yield* paragraph.readText, "OneTwo hidden")
+          assert.strictEqual(yield* paragraph.readInnerText, "One\nTwo")
+          const label = page.locator("#label")
+          assert.strictEqual(yield* label.readText, "Chart")
+          const error = yield* label.readInnerText.pipe(Effect.flip)
+          assert(Locator.isLocatorError(error) && error.reason._tag === "WrongElement", String(error))
+          assert.strictEqual(error.reason.expected, "an HTML element")
+        }), timeout)
+
+      it.effect("readInnerText keeps working after the page replaces HTMLElement", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const page = yield* SharedContext.newPage
+          yield* page.goto(fixtureUrl(origin, "<p id=\"p\">One<br>Two</p>"), { waitUntil: "load" })
+          const paragraph = page.locator("#p")
+          assert.strictEqual(yield* paragraph.readInnerText, "One\nTwo")
+          yield* page.evaluateInMainWorld(() => {
+            Object.defineProperty(window, "HTMLElement", { value: class {}, configurable: true })
+          })
+          assert.strictEqual(yield* paragraph.readInnerText, "One\nTwo")
+        }), timeout)
+
       it.effect("an XPath locator from the page matches the elements of a union in document order", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
@@ -2303,12 +2333,16 @@ export const contents = (
             // A promise is held as itself, never waited for, and a thenable's `then` never runs
             for (const key of ["resolved", "pending"]) {
               assert.strictEqual(
-                yield* properties.get(key)!.evaluate((value) => value instanceof Promise),
+                yield* properties.get(key)!.evaluate((value) =>
+                  value instanceof Promise
+                ),
                 true
               )
             }
             assert.strictEqual(
-              yield* properties.get("thenable")!.evaluate((value) => typeof (value as { then: unknown }).then),
+              yield* properties.get("thenable")!.evaluate((value) =>
+                typeof (value as { then: unknown }).then
+              ),
               "function"
             )
             assert.deepStrictEqual(
