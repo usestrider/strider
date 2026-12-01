@@ -371,8 +371,11 @@ export const applyCache = (state: State): Effect.Effect<void, Protocol.ProtocolE
     const session = [...state.contexts.values()].some((context) =>
       !context.removing && bypass(state, { context: context.id })
     )
+    // A setting is recorded only once its command is answered: until then the browser may have applied it or not,
+    // so it is unknown, and the next call sends it again
     if (session !== state.cache.bypass) {
       state.cache.pages.clear()
+      state.cache.bypass = "unknown"
       yield* state.send(Network.setCacheBehavior({ cacheBehavior: session ? "bypass" : "default" }))
       state.cache.bypass = session
     }
@@ -383,6 +386,7 @@ export const applyCache = (state: State): Effect.Effect<void, Protocol.ProtocolE
       }
       const wanted = (state.cache.reloads.get(key) ?? 0) > 0 || bypass(state, placement(navigable))
       if (wanted === (state.cache.pages.get(key) ?? session)) continue
+      state.cache.pages.set(key, "unknown")
       yield* state.send(Network.setCacheBehavior({
         cacheBehavior: wanted ? "bypass" : "default",
         contexts: [navigable.bidi]

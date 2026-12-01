@@ -318,8 +318,10 @@ export interface State extends Kit.Ending {
    * once the one before it has been sent.
    */
   readonly cache: {
-    bypass: boolean
-    readonly pages: Map<string, boolean>
+    /** The session's setting; `"unknown"` while a command that sets it is unanswered or failed */
+    bypass: boolean | "unknown"
+    /** Each page's own setting where it differs from the session's, or is `"unknown"` as `bypass` is */
+    readonly pages: Map<string, boolean | "unknown">
     /** The reloads past the cache in flight, by page: each holds its page's cache bypassed until it ends */
     readonly reloads: Map<string, number>
     readonly lock: Semaphore.Semaphore

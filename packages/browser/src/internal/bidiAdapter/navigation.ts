@@ -14,9 +14,9 @@ import type * as Protocol from "../../protocol/Protocol.ts"
 import type * as L1Target from "../../Target.ts"
 import type * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
-import * as Operation from "../operation.ts"
 import * as ProtocolClient from "../protocolClient.ts"
 import * as Urls from "../urls.ts"
+import * as Cleanup from "./cleanup.ts"
 import { applyCache } from "./declare.ts"
 import { errorPage, errorText, intended, originOf } from "./mapping.ts"
 import {
@@ -481,7 +481,10 @@ export const reload = Effect.fnUntraced(
             if (held > 0) reloads.set(navigable.bidi, held)
             else reloads.delete(navigable.bidi)
           }),
-          applyCache(state).pipe(Effect.ignore, Operation.detached)
+          Cleanup.report(
+            Cleanup.bounded(applyCache(state)),
+            `BiDi could not restore the cache behavior of ${navigable.bidi} after a reload past the cache`
+          )
         )
     )
   }
