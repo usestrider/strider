@@ -4801,6 +4801,13 @@ export const contents = (
               yield* page.goto(fixtureUrl(origin, `<iframe style="${ancestorStyle}" src="${outer}"></iframe>`), {
                 waitUntil: "load"
               })
+              yield* page.evaluateInMainWorld(() =>
+                new Promise<void>((resolve) =>
+                  requestAnimationFrame(() =>
+                    requestAnimationFrame(() => resolve())
+                  )
+                )
+              )
               const png = yield* page.screenshot().pipe(Deadline.within("5 seconds"))
               assert.isAbove(png.length, 0)
             }))
@@ -4833,11 +4840,7 @@ export const contents = (
             )
             // Let the parent draw the hidden frame before asking for a capture.
             yield* page.evaluateInMainWorld(() =>
-              new Promise<void>((resolve) =>
-                requestAnimationFrame(() =>
-                  requestAnimationFrame(() => resolve())
-                )
-              )
+              new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))
             )
             const png = yield* page.screenshot().pipe(Deadline.within("5 seconds"))
             assert.isAbove(png.length, 0)
