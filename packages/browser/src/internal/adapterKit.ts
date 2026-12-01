@@ -677,6 +677,43 @@ export const stackFrames = (
     scriptId: frame.scriptId === undefined || frame.scriptId === "" ? Option.none() : Option.some(frame.scriptId)
   }))
 
+/** An initiator as every wire sends one: its type, a parser's place in the document, and a script's stack. */
+export interface WireInitiator {
+  readonly type?: string | undefined
+  readonly url?: string | undefined
+  readonly lineNumber?: number | undefined
+  readonly columnNumber?: number | undefined
+}
+
+/**
+ * A request's cause from its wire initiator, with `base` the wire's first line and column, or `None` where the wire
+ * sent no initiator or no type. A type the API doesn't name, such as Chromium's `preload`, is `Other`.
+ */
+export const requestCause = (
+  initiator: WireInitiator | undefined,
+  frames: ReadonlyArray<WireFrame> | undefined,
+  base: 0 | 1
+): Option.Option<NetworkRequest.Cause> => {
+  if (initiator?.type === undefined) return Option.none()
+  const position = (value: number | undefined) =>
+    value === undefined ? Option.none<number>() : Option.some(value + 1 - base)
+  switch (initiator.type) {
+    case "parser":
+      return Option.some({
+        _tag: "Parser",
+        url: Urls.reportedOption(initiator.url ?? ""),
+        line: position(initiator.lineNumber),
+        column: position(initiator.columnNumber)
+      })
+    case "script":
+      return Option.some({ _tag: "Script", stackTrace: stackFrames(frames, base) })
+    case "preflight":
+      return Option.some({ _tag: "Preflight" })
+    default:
+      return Option.some({ _tag: "Other" })
+  }
+}
+
 /** Where a stack's top frame is, if it has one and its script has a URL. */
 export const topLocation = (
   frames: ReadonlyArray<ConsoleMessage.StackFrame>

@@ -3,13 +3,23 @@
   "upstream": [
     "method:Page.routeWebSocket"
   ],
-  "status": "missing",
-  "api": [],
-  "notes": "No corresponding Page operation/event. Generic main-world evaluation is available, but does not implement this named contract and its waiting/lifetime guarantees.",
-  "capabilities": [],
+  "status": "has",
+  "api": [
+    {
+      "module": "Page",
+      "symbol": "Page.routeWebSocket",
+      "url": "/docs/api/browser/Page#Page.routeWebSocket"
+    }
+  ],
+  "notes": "Scoped page WebSocket script mocks and browser-native passthrough, ranked before the context's routes. Explicit implementation: script consent; it covers the page's documents and frames, not its popups, and keeps the default timing on every backend. Firefox worker coverage is refused. Existing sockets, saved constructors and shared/service workers are outside the shim.",
+  "capabilities": [
+    "webSocketRouting"
+  ],
   "audit": {
     "sources": [
-      "packages/browser/src/Page.ts"
+      "packages/browser/src/Page.ts",
+      "packages/browser/src/WebSocketRoute.ts",
+      "packages/browser/src/internal/webSocketRoutes.ts"
     ],
     "scope": "Public declarations and implementation inspected; capability comparison preserves the notes on waiting, errors and identity."
   },

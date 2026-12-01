@@ -260,7 +260,8 @@ const makeContext = (
         (options?.phase ?? "request") as P,
         options?.times
       )) as UserContext.UserContext["route"],
-    routeWebSocket: (pattern, handler, options) => WebSocketRoutes.register(runtime, entry, handler, pattern, options),
+    routeWebSocket: (pattern, handler, options) =>
+      WebSocketRoutes.register(runtime, entry, undefined, handler, pattern, options),
     exposeBinding: (name, schemas, handler) => Bindings.expose(runtime, entry, undefined, name, schemas, handler),
     addInitScript: (script, options) =>
       InitScripts.add({ runtime, scope: declared, operation: "UserContext.addInitScript" }, entry.id, script, options),

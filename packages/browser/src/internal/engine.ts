@@ -862,6 +862,7 @@ export function engine(render: (root: SnapNode) => string) {
     doctype: getter(Document.prototype, "doctype"),
     title: getter(Document.prototype, "title"),
     designMode: getter(Document.prototype, "designMode"),
+    readyState: getter(Document.prototype, "readyState"),
     execCommand: method(Document.prototype, "execCommand"),
     createRange: method(Document.prototype, "createRange"),
     getElementById: method(Document.prototype, "getElementById"),
@@ -5690,6 +5691,8 @@ export function engine(render: (root: SnapNode) => string) {
     evaluate,
     sampleViewport,
     matchesValue: rawMatches,
+    /** The document's readiness, from its prototype: a named element such as `<form name="readyState">` can't hide it. */
+    readyState: () => dom.readyState(document),
     clearTreeCaches,
     failureResponse,
     now,
@@ -5738,7 +5741,12 @@ export const missing = "\u0000missing"
 
 /** A check that may be driven by the opted-in host handshake. */
 export type CooperativeURLRequest = Omit<Extract<Request, { readonly op: "expect" }>, "expectation"> & {
-  readonly expectation: { readonly _tag: "URL"; readonly expected: TextMatcher }
+  readonly expectation: {
+    readonly _tag: "URL"
+    readonly expected: TextMatcher
+    /** The readiness the document must have reached too; the URL alone when left out. */
+    readonly readiness?: "interactive" | "complete"
+  }
 }
 export type CooperativeRequest = Extract<Request, { readonly op: "act" | "expect" }> | CooperativeURLRequest
 
@@ -5927,7 +5935,7 @@ function cooperativeEngine(helpers: ReturnType<ReturnType<typeof engine>["cooper
       let done = false
       let frame: number | undefined
       let observer: MutationObserver | undefined
-      const events = ["input", "change", "focusin", "focusout", "hashchange", "popstate"]
+      const events = ["input", "change", "focusin", "focusout", "hashchange", "popstate", "readystatechange"]
       const finish = (ready: boolean) => {
         if (done) return
         done = true
@@ -6113,7 +6121,18 @@ function cooperativeEngine(helpers: ReturnType<ReturnType<typeof engine>["cooper
           return check(session)
         }
         const result = expectation._tag === "URL"
-          ? { passed: helpers.matchesValue(expectation.expected, location.href), observed: location.href }
+          ? expectation.readiness === undefined
+            ? { passed: helpers.matchesValue(expectation.expected, location.href), observed: location.href }
+            : (() => {
+              // One sample of the URL and the readiness decides and is reported
+              const url = location.href
+              const readiness = helpers.readyState()
+              return {
+                passed: helpers.matchesValue(expectation.expected, url) &&
+                  (expectation.readiness === "interactive" ? readiness !== "loading" : readiness === "complete"),
+                observed: { url, readiness }
+              }
+            })()
           : helpers.evaluate(session.request.steps, expectation)
         session.observed = result.observed
         if (result.passed || singleSample(session.request)) {

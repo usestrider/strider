@@ -37,7 +37,7 @@ import type * as Deadline from "../Deadline.ts"
 import type * as Diagnostics from "../Diagnostics.ts"
 import type * as Har from "../Har.ts"
 import type * as NetworkConnection from "../NetworkConnection.ts"
-import type * as NetworkRequest from "../NetworkRequest.ts"
+import * as NetworkRequest from "../NetworkRequest.ts"
 import * as NetworkResponse from "../NetworkResponse.ts"
 import * as Reason from "../Reason.ts"
 import type * as Adapter from "./adapter.ts"
@@ -440,6 +440,8 @@ export const entryOf = (
   readonly files: ReadonlyArray<{ path: string; content: Uint8Array }>
 } => {
   const { request } = recorded
+  // A worker's request belongs to the frame that started it, where the browser says
+  const frame = NetworkRequest.frame(request)
   // What the hop received, as it is now
   const received_ = Option.map(recorded.hop, (hop) => hop.state.getUnsafe())
   const response = Option.flatMap(received_, (state) => state.response)
@@ -538,7 +540,7 @@ export const entryOf = (
     })
   }
   const entry: HarLog.Entry = {
-    ...(request.initiator._tag === "Document" ? { pageref: request.initiator.navigable } : {}),
+    ...Option.match(frame, { onNone: () => ({}), onSome: (frame) => ({ pageref: frame }) }),
     startedDateTime: Recordings.wallTime(clock, request.at),
     time,
     request: {
@@ -586,7 +588,7 @@ export const entryOf = (
       : {}),
     _monotonicTime: Recordings.millis(request.at),
     _resourceType: request.resourceType,
-    ...(request.initiator._tag === "Document" ? { _frameref: request.initiator.navigable } : {}),
+    ...Option.match(frame, { onNone: () => ({}), onSome: (frame) => ({ _frameref: frame }) }),
     ...(Option.isSome(response) ? { _servedBy: response.value.servedBy } : {}),
     ...(Option.isNone(end) ? { _incomplete: true } : {}),
     ...(messages.length === 0 || writing.bodies._tag === "File" ? {} : { _webSocketMessages: messages })
@@ -613,22 +615,14 @@ export const logOf = (
     files.push(...named)
     return entry
   })
-  const pages = [
-    ...new Set(
-      entries.flatMap((recorded) =>
-        recorded.request.initiator._tag === "Document" ? [recorded.request.initiator.navigable] : []
-      )
-    )
-  ]
+  const pages = [...new Set(entries.flatMap((recorded) => Option.toArray(NetworkRequest.frame(recorded.request))))]
   const log: HarLog.Log = {
     log: {
       version: "1.2",
       creator: { name: "Strider", version: Version.version },
       browser,
       pages: writing.detail === "minimal" ? [] : pages.map((id) => {
-        const first = entries.find((recorded) =>
-          recorded.request.initiator._tag === "Document" && recorded.request.initiator.navigable === id
-        )!
+        const first = entries.find((recorded) => Option.contains(NetworkRequest.frame(recorded.request), id))!
         return {
           startedDateTime: Recordings.wallTime(clock, first.request.at),
           id,

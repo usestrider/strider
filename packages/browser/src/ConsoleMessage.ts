@@ -27,6 +27,7 @@ import type * as Scope from "effect/Scope"
 import type * as Stream from "effect/Stream"
 import type * as Deadline from "./Deadline.ts"
 import * as ConsoleMessageImpl from "./internal/consoleMessage.ts"
+import * as StackFrames from "./internal/stackFrame.ts"
 import type * as JSHandle from "./JSHandle.ts"
 import * as MonotonicInstant from "./MonotonicInstant.ts"
 import type * as Page from "./Page.ts"
@@ -209,13 +210,7 @@ export type SourceLocation = typeof SourceLocation.Type
  * @category schemas
  * @since 0.1.0
  */
-export const StackFrame = Schema.Struct({
-  functionName: Schema.String,
-  url: Schema.Option(Url.Url),
-  line: Schema.Int,
-  column: Schema.Int,
-  scriptId: Schema.Option(Schema.String)
-})
+export const StackFrame = StackFrames.StackFrame
 
 /**
  * One frame of a stack trace: a function that was running, and where in its script.
