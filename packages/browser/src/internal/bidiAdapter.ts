@@ -228,7 +228,7 @@ export const capabilities = (info: Browser.Info, ownership: Adapter.ConnectOptio
         "context receives none"
       ]),
       entry("workers.service", "unsupported", [
-        "Firefox reports a service worker's realm with no context, user context or scope, and a subscription to a " +
+        "Firefox reports a service worker's realm with no context, user context, or scope, and a subscription to a " +
         "user context receives none"
       ]),
       entry("workers.evaluate", "unsupported", ["Firefox can't evaluate in a worker realm"]),
