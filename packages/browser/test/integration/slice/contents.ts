@@ -4226,7 +4226,17 @@ export const contents = (
               emulation: { viewport: { width: 400, height: 300, deviceScaleFactor: 0.5, mobile: false } }
             })
             const page = yield* context.newPage
-            assert.deepStrictEqual(pngSize(yield* page.screenshot({ scale: "css" })), { width: 400, height: 300 })
+            const css = yield* Effect.exit(page.screenshot({ scale: "css" }))
+            // Firefox only scales a capture down, so it can't reach CSS pixels below a device pixel ratio of 1
+            if (yield* fullySupports("screenshot.cssScale")) {
+              assert(Exit.isSuccess(css), String(css))
+              assert.deepStrictEqual(pngSize(css.value), { width: 400, height: 300 })
+            } else {
+              assert.deepInclude((reasonOf(css) as unknown as Page.PageError).reason, {
+                _tag: "Unsupported",
+                capability: "screenshot.cssScale"
+              })
+            }
           }))
         }), timeout)
 
