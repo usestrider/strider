@@ -602,7 +602,8 @@ one navigation is active with its document request and no competing reservation,
 correlate it with the active logical navigation. A distinct document request for the new identity separates the
 navigations, since a real second navigation fetches its own document; command reservations always retain their
 separate ownership. This keeps request, commit and terminal outcome consistent without delaying observations.
-Starts older than an observed start or commit cannot supersede it.
+A load stamped no later than a start of the identity it names belongs to the document before that start, since
+Firefox's timestamps are whole milliseconds. Starts older than an observed start or commit cannot supersede it.
 Release live aliases with their navigation's terminal correlation; document readiness keeps the correlated start
 bounds for the document's lifetime, and the retained completed failure keeps its identities until attribution.
 Rejected: treating every new wire identity as
@@ -1829,7 +1830,8 @@ do not probe optional WebSocket hooks. Host commands use a reference captured at
 registrations in that realm and released after their drain or realm destruction. A page-global holder was rejected
 because an earlier page definition could intercept route tokens and commands; this does not make the main-world
 shim a security boundary. Silent emulation, speculative per-realm capacity, blocking dialogs, and
-always-on instrumentation were rejected.
+always-on instrumentation were rejected. A page's own routes rank above its context's in that shared holder, the
+newest matching route of the higher rank answering, as a page's request routes are asked before its context's.
 Optional installation follows [Pay for what you use](#pay-for-what-you-use).
 
 ## Existing-context storage replacement

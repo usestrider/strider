@@ -33,6 +33,7 @@ const pausedRequest = (
     initiator: entry?.frame !== undefined
       ? { _tag: "Document", navigable: entry.frame.id, navigation: Option.fromUndefinedOr(entry.navigation?.id) }
       : { _tag: "Document", navigable: target.page.id, navigation: Option.none() },
+    cause: entry?.cause ?? Option.none(),
     at: Adapter.now()
   })
 
@@ -325,4 +326,9 @@ export const pausedRequestBody = (state: State, id: Adapter.ObligationId) =>
       ))
 
 export const pausedResponseBody = (_state: State, _id: Adapter.ObligationId) =>
-  Effect.fail(Kit.unsupported("interception.responseBody", "WebKit can't read a response paused there"))
+  Effect.fail(
+    Kit.unsupported(
+      "interception.responseBody",
+      "WebKit's Network.getResponseBody has no content for a response paused there"
+    )
+  )

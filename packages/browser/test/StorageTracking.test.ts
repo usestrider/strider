@@ -38,6 +38,7 @@ it.effect("dispatches storage tracking only to its context using the existing re
         url: "https://example.com/" as Url.Url,
         headers: Headers.empty,
         resourceType: "fetch",
+        cause: Option.none(),
         initiator: { _tag: "Document", navigable: name as Target.NavigableId, navigation: Option.none() },
         at: 0 as NetworkRequest.NetworkRequest["at"]
       })

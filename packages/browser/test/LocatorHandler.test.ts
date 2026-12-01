@@ -86,7 +86,7 @@ describe("Page.addLocatorHandler", () => {
 })
 
 /** A wire fixture for public handler lifetime tests, without a browser or real-clock sleeps. */
-const fixture = () => {
+const fixture = (expectationMiss = false, isolatedWorlds = false) => {
   let visible = true
   let visibility: (() => boolean) | undefined
   const decisions: Array<string> = []
@@ -95,7 +95,11 @@ const fixture = () => {
   const layer = BrowserImpl.layer((sink) =>
     Fake.connect([], {
       info: new Browser.Info(Fake.info),
-      capabilities: new Browser.CapabilitySet({ entries: Fake.capabilities })
+      capabilities: new Browser.CapabilitySet({
+        entries: Fake.capabilities.map((entry) =>
+          entry.name === "isolatedWorlds" && isolatedWorlds ? { ...entry, status: "supported", limitations: [] } : entry
+        )
+      })
     })(sink).pipe(
       Effect.map((adapter) => ({
         ...adapter,
@@ -106,6 +110,10 @@ const fixture = () => {
           }
           const arg = call.arguments[0]
           assert(arg?._tag === "Value" && arg.value.type === "string")
+          // No element matches: a page-function check observes no match and waits for a change
+          if (call.functionDeclaration === Engine.element) {
+            return { _tag: "Value", value: { type: "string", value: JSON.stringify({ _tag: "NoMatch" }) } } as const
+          }
           const request = JSON.parse(arg.value.value)
           requests.push({ page: realm, request: request.command ?? request.op })
           if (request.command === "resume") decisions.push(request.decision)
@@ -131,9 +139,15 @@ const fixture = () => {
                   { _tag: "Expected", passed: false, observed: "waiting", changed: false }
                   : request.decision === "restart"
                   ? undefined
+                  : expectationMiss
+                  ? { _tag: "Expected", passed: false, observed: "waiting", changed: false }
                   : ready
               }
             if (request.command === "resume" && request.decision === "restart") response = { _tag: "Restart" }
+          } else if (request.op === "change") {
+            response = { _tag: "Watching", changed: false, token: request.next }
+          } else if (request.op === "unwatch") {
+            response = { _tag: "Watching", changed: false, token: "" }
           } else if (request.op === "visible") {
             response = { _tag: "Visible", count: 1, visible: visibility?.() ?? visible }
           } else if (request.op === "expect") {
@@ -536,6 +550,72 @@ await runtime.dispose()
       assert.strictEqual(yield* page.locator("#target").focus().pipe(Effect.flip), gone)
     }).pipe(Effect.scoped, Effect.provide(f.layer))
   })
+
+  for (const shorter of [true, false]) {
+    it.effect(`distinguishes a shorter callback deadline from outer interruption (shorter deadline: ${shorter})`, () => {
+      const f = fixture(true)
+      return Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        let probes = 0
+        f.setVisibility(() => ++probes > 1)
+        const entered = yield* Deferred.make<void>()
+        yield* page.addLocatorHandler(page.locator("#overlay"), () =>
+          Effect.gen(function*() {
+            const record = yield* Operation.record
+            yield* Deferred.succeed(entered, undefined)
+            return yield* record.bound(Effect.never, () => Option.some("callback's own wait"))
+          }).pipe(Operation.named("Callback.wait"), Deadline.within(shorter ? "20 millis" : "1 second")))
+        const pending = yield* Expect.toHaveURL(page, "https://example.test/done").pipe(
+          Deadline.within("100 millis"),
+          Effect.flip,
+          Effect.forkChild
+        )
+        yield* Deferred.await(entered)
+        yield* TestClock.adjust(shorter ? "20 millis" : "100 millis")
+        const error = yield* Fiber.join(pending)
+        if (shorter) {
+          assert(Deadline.isTimeout(error), String(error))
+          assert.deepStrictEqual(error.hint, Option.some("callback's own wait"))
+        } else {
+          assert(Expect.isExpectationFailed(error), String(error))
+          assert.deepStrictEqual(error.history.map((entry) => entry.value), ["waiting"])
+        }
+      }).pipe(Effect.scoped, Effect.provide(f.layer))
+    })
+
+    it.effect(`distinguishes a shorter callback deadline from toSatisfy's own (shorter deadline: ${shorter})`, () => {
+      const f = fixture(false, true)
+      return Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        let probes = 0
+        // Hidden for the handlers' run before the first check, visible while the check waits for a change
+        f.setVisibility(() => ++probes > 1)
+        const entered = yield* Deferred.make<void>()
+        yield* page.addLocatorHandler(page.locator("#overlay"), () =>
+          Effect.gen(function*() {
+            const record = yield* Operation.record
+            yield* Deferred.succeed(entered, undefined)
+            return yield* record.bound(Effect.never, () => Option.some("callback's own wait"))
+          }).pipe(Operation.named("Callback.wait"), Deadline.within(shorter ? "20 millis" : "1 second")))
+        const pending = yield* page.locator("#target").pipe(
+          Expect.toSatisfy(() => true),
+          Deadline.within("100 millis"),
+          Effect.flip,
+          Effect.forkChild
+        )
+        yield* Deferred.await(entered)
+        yield* TestClock.adjust(shorter ? "20 millis" : "100 millis")
+        const error = yield* Fiber.join(pending)
+        if (shorter) {
+          assert(Deadline.isTimeout(error), String(error))
+          assert.deepStrictEqual(error.hint, Option.some("callback's own wait"))
+        } else {
+          assert(Expect.isExpectationFailed(error), String(error))
+          assert.deepStrictEqual(error.history.map((entry) => entry.value), [{ matches: 0 }])
+        }
+      }).pipe(Effect.scoped, Effect.provide(f.layer))
+    })
+  }
 
   it.effect("keeps a callback's unsupported backend operation as the original typed failure", () => {
     const f = fixture()

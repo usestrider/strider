@@ -24,7 +24,15 @@ export const page: Access.Members = {
     "toString",
     "toJSON"
   ]),
-  declarations: new Set(["route", "addInitScript", "exposeBinding", "addLocatorHandler", "emulate", "clock.install"])
+  declarations: new Set([
+    "route",
+    "routeWebSocket",
+    "addInitScript",
+    "exposeBinding",
+    "addLocatorHandler",
+    "emulate",
+    "clock.install"
+  ])
 }
 
 /** A context's members under a grant. */

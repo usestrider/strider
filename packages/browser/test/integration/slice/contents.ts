@@ -2813,6 +2813,45 @@ export const contents = (
           }))
         }), timeout)
 
+      it.effect("toSatisfy fails when a locator handler outlives the deadline after the predicate answers", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(fixtureUrl(origin, `<div id="overlay" hidden>Overlay</div><p id="x">waiting</p>`))
+            if (
+              yield* isolatedRefused(Expect.toSatisfy(page.locator("#x"), () =>
+                true))
+            ) {
+              return
+            }
+            yield* page.addLocatorHandler(page.locator("#overlay"), () =>
+              page.evaluateInMainWorld(() => {
+                document.querySelector("#x")!.textContent = "done"
+              }).pipe(Effect.andThen(Effect.never)))
+            const failed = reasonOf(
+              yield* Effect.exit(
+                page.locator("#x").pipe(
+                  Expect.toSatisfy((element) =>
+                    new Promise<boolean>((resolve) => {
+                      const observer = new MutationObserver(() => {
+                        if (element.textContent === "done") {
+                          observer.disconnect()
+                          resolve(true)
+                        }
+                      })
+                      observer.observe(element, { childList: true })
+                      element.ownerDocument.querySelector<HTMLElement>("#overlay")!.hidden = false
+                    })
+                  ),
+                  Deadline.within("1 second")
+                )
+              )
+            )
+            assert.strictEqual(failed?._tag, "ExpectationFailed")
+          }))
+        }), timeout)
+
       it.effect("toSatisfy preserves a handler failure while the page function is pending", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
@@ -2890,7 +2929,9 @@ export const contents = (
               if (
                 yield* isolatedRefused(Expect.toSatisfy(page.locator("#x"), () =>
                   true))
-              ) return
+              ) {
+                return
+              }
               const answered = yield* Deferred.make<void>()
               let finalized = false
               const releases: Array<boolean> = []
@@ -2908,13 +2949,17 @@ export const contents = (
               const satisfying = impl.satisfying.bind(impl)
               const checked = vi.spyOn(impl, "satisfying").mockImplementation((...args) =>
                 satisfying(...args).pipe(
-                  Effect.tap(() => Deferred.succeed(answered, undefined))
+                  Effect.tap(() =>
+                    Deferred.succeed(answered, undefined)
+                  )
                 )
               )
               const release = Runtime.releaseInDocument
               const releasing = vi.spyOn(Runtime, "releaseInDocument").mockImplementation((...args) =>
                 Effect.suspend(() => {
-                  if (args[2].op === "unwatch") releases.push(finalized)
+                  if (args[2].op === "unwatch") {
+                    releases.push(finalized)
+                  }
                   return release(...args)
                 })
               )
@@ -2960,7 +3005,8 @@ export const contents = (
             const page = yield* SharedContext.newPage
             yield* page.goto(fixtureUrl(origin, `<p id="x">waiting</p>`))
             if (
-              yield* isolatedRefused(Expect.toSatisfy(page.locator("#x"), () => true))
+              yield* isolatedRefused(Expect.toSatisfy(page.locator("#x"), () =>
+                true))
             ) {
               return
             }
@@ -3021,7 +3067,11 @@ export const contents = (
             if (
               yield* isolatedRefused(Expect.toSatisfy(page.locator("#x"), () => true))
             ) return
-            yield* page.addLocatorHandler(page.locator("p"), () => Effect.never)
+            // The callback runs out of a deadline of its own, shorter than the expectation's
+            yield* page.addLocatorHandler(
+              page.locator("p"),
+              () => page.locator("#missing").click().pipe(Deadline.within("100 millis"))
+            )
             const failed = reasonOf(
               yield* Effect.exit(
                 page.locator("#x").pipe(
@@ -3030,6 +3080,7 @@ export const contents = (
                 )
               )
             )
+            // The expectation's own deadline would end it with ExpectationFailed
             assert.strictEqual(failed?._tag, "Timeout")
           }))
         }), timeout)

@@ -1625,7 +1625,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       case "Reason":
         return this.error(operation, failure.reason, record.id)
       case "Deadline":
-        return record.timeout(Option.fromUndefinedOr(failure.hint))
+        return failure.error ?? record.timeout(Option.fromUndefinedOr(failure.hint))
     }
   }
 
