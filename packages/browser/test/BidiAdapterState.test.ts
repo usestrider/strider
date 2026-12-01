@@ -5594,3 +5594,38 @@ describe("BiDi carried header lifetime", () => {
       assert.include(sent, "network.removeIntercept")
     }))
 })
+
+describe("BiDi navigation of a page attached while it loads", () => {
+  // Synthetic ordering, not captured Firefox traffic: a navigation that started before the adapter subscribed
+  // commits after a later one has started
+  it.effect("does not supersede a later navigation when an earlier one it never saw start commits", () =>
+    Effect.gen(function*() {
+      const { facts, page, state } = yield* withPage({})
+      const handlers = Navigation.register(Kit.handlers<State.Event>())
+      handlers.apply("browsingContext.navigationStarted", {
+        context: page.bidi,
+        navigation: "later",
+        url: "http://later.example/",
+        timestamp: 2
+      }, { state })
+      handlers.apply("browsingContext.navigationCommitted", {
+        context: page.bidi,
+        navigation: "earlier",
+        url: "http://earlier.example/",
+        timestamp: 3
+      }, { state })
+      handlers.apply("browsingContext.navigationCommitted", {
+        context: page.bidi,
+        navigation: "later",
+        url: "http://later.example/",
+        timestamp: 4
+      }, { state })
+      yield* state.buffer.flush
+      const started = facts.find((fact) => fact._tag === "NavigationStarted" && fact.url === "http://later.example/")
+      assert(started !== undefined && started._tag === "NavigationStarted")
+      const ended = facts.filter((fact): fact is Extract<Adapter.Fact, { _tag: "NavigationEnded" }> =>
+        fact._tag === "NavigationEnded" && fact.navigation === started.navigation
+      )
+      assert.deepStrictEqual(ended.map((fact) => fact.outcome._tag), ["Committed"])
+    }))
+})
