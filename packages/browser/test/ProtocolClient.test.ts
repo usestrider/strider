@@ -921,6 +921,58 @@ describe("ProtocolClient", () => {
       assert.strictEqual(attached[1], second)
     }))
 
+  it.effect("resolves a replayed attach to its original session after the key is reused", () =>
+    Effect.gen(function*() {
+      const browser = yield* makeBrowser
+      const firstSnapshot = yield* Deferred.make<void>()
+      const secondSnapshot = yield* Deferred.make<void>()
+      const childSnapshot = yield* Deferred.make<void>()
+      const firstFolded = yield* Deferred.make<void>()
+      const replayed = yield* Deferred.make<void>()
+      const attached: Array<ProtocolClient.Session | undefined> = []
+      let control!: ProtocolClient.FoldControl
+      const client = yield* ProtocolClient.make(browser.transport, CdpWire.wire, {
+        fold: (value) => {
+          control = value
+          return {
+            events: new Map([[Target.attachedToTarget.method, Target.attachedToTarget]]),
+            apply: () =>
+              Effect.sync(() => {
+                const session = control.session("S1" as Protocol.SessionKey)
+                attached.push(session)
+                if (session !== undefined) {
+                  control.sync(
+                    session,
+                    Deferred.await(childSnapshot).pipe(Effect.as({ through: 0, apply: Effect.void }))
+                  )
+                }
+                if (attached.length === 1) Deferred.doneUnsafe(firstFolded, Effect.void)
+                if (attached.length === 3) Deferred.doneUnsafe(replayed, Effect.void)
+              }),
+            lost: () => Effect.void,
+            ended: () => Effect.void
+          }
+        }
+      })
+      // The first snapshot folds the attach; the second replays it after the same key is reused.
+      // The child's own sync keeps its end pending, so both generations remain available to the fold.
+      for (const snapshot of [firstSnapshot, secondSnapshot]) {
+        control.sync(client.root, Deferred.await(snapshot).pipe(Effect.as({ through: 0, apply: Effect.void })))
+      }
+      const first = yield* attach(browser, client, "S1")
+      yield* Deferred.succeed(firstSnapshot, undefined)
+      yield* Deferred.await(firstFolded)
+      yield* browser.receive({ method: "Target.detachedFromTarget", params: { sessionId: "S1", targetId: "T-S1" } })
+      yield* browser.delivered
+      const second = yield* attach(browser, client, "S1")
+      yield* Deferred.succeed(secondSnapshot, undefined)
+      yield* Deferred.await(replayed)
+      assert.strictEqual(attached.length, 3)
+      assert.strictEqual(attached[0], first)
+      assert.strictEqual(attached[1], first)
+      assert.strictEqual(attached[2], second)
+    }))
+
   it.effect("keeps held events in the model when two pending syncs complete after the end", () =>
     Effect.gen(function*() {
       const browser = yield* makeBrowser
