@@ -11,6 +11,35 @@ export const install = (secret?: string) => {
   const microtask = global.queueMicrotask.bind(global)
   const wellFormed = global.String.prototype.toWellFormed
   const blobBytes = global.Blob.prototype.arrayBuffer
+  const getter = (prototype: any, name: string) => {
+    for (let at = prototype; at !== null; at = Object.getPrototypeOf(at)) {
+      const get = Object.getOwnPropertyDescriptor(at, name)?.get
+      if (get !== undefined) return get
+    }
+    throw new TypeError(`No ${name} getter`)
+  }
+  const bufferLength = getter(global.ArrayBuffer.prototype, "byteLength")
+  const blobSize = getter(global.Blob.prototype, "size")
+  const isView = global.ArrayBuffer.isView
+  // Brand checks, which hold for a buffer or Blob from another window, where `instanceof` doesn't.
+  const isBuffer = (value: any) => {
+    if (typeof value !== "object" || value === null) return false
+    try {
+      bufferLength.call(value)
+      return true
+    } catch {
+      return false
+    }
+  }
+  const isBlob = (value: any) => {
+    if (typeof value !== "object" || value === null) return false
+    try {
+      blobSize.call(value)
+      return true
+    } catch {
+      return false
+    }
+  }
   const routes: Array<
     {
       name: string
@@ -142,10 +171,10 @@ export const install = (secret?: string) => {
       return
     }
     // A copy, so the page changing a buffer after sending it doesn't change the report.
-    const snapshot = global.ArrayBuffer.isView(value)
+    const snapshot = isView(value)
       ? new Uint8Array(new Uint8Array(value.buffer, value.byteOffset, value.byteLength))
-      : value instanceof global.ArrayBuffer
-      ? value.slice(0)
+      : isBuffer(value)
+      ? new Uint8Array(new Uint8Array(value)).buffer
       : value
     report(
       state,
@@ -173,14 +202,14 @@ export const install = (secret?: string) => {
   }
   const observedSend = function(this: any, value: any) {
     const state = getWatched(this)
+    if (state === undefined) return nativeSend.call(this, value)
     const open = this.readyState === 1
-    // Converted once, as the native union does, so the report is the value the page sent.
-    const sent = typeof value === "string" || value instanceof global.Blob || value instanceof global.ArrayBuffer ||
-        global.ArrayBuffer.isView(value)
-      ? value
-      : String(value)
+    // Classified as the native union is, a buffer, a view, then a Blob, by brand rather than this window's
+    // `instanceof`, and anything else converted to a string once, as ToString does, so a Symbol throws its
+    // TypeError: the report is then the value the page sent.
+    const sent = typeof value === "string" || isBuffer(value) || isView(value) || isBlob(value) ? value : `${value}`
     const result = nativeSend.call(this, sent)
-    if (state !== undefined && open && state.observers.length > 0) frame(state, "page", sent)
+    if (open && state.observers.length > 0) frame(state, "page", sent)
     return result
   }
   const watch = (native: any, url: string, protocols: Array<string>) => {
@@ -227,17 +256,17 @@ export const install = (secret?: string) => {
       }
       return bytes
     }
-    if (value instanceof global.Blob) return value.size
-    if (global.ArrayBuffer.isView(value)) return value.byteLength
-    if (value instanceof global.ArrayBuffer) return value.byteLength
+    if (isView(value)) return value.byteLength
+    if (isBuffer(value)) return bufferLength.call(value)
+    if (isBlob(value)) return blobSize.call(value)
     return size(String(value))
   }
   const encode = async (value: any) => {
     if (typeof value === "string") return { _tag: "Text", data: value }
     let bytes: Uint8Array
-    if (value instanceof global.Blob) bytes = new Uint8Array(await blobBytes.call(value))
-    else if (global.ArrayBuffer.isView(value)) bytes = new Uint8Array(value.buffer, value.byteOffset, value.byteLength)
-    else if (value instanceof global.ArrayBuffer) bytes = new Uint8Array(value)
+    if (isView(value)) bytes = new Uint8Array(value.buffer, value.byteOffset, value.byteLength)
+    else if (isBuffer(value)) bytes = new Uint8Array(value)
+    else if (isBlob(value)) bytes = new Uint8Array(await blobBytes.call(value))
     else return { _tag: "Text", data: String(value) }
     let binary = ""
     for (const byte of bytes) binary += String.fromCharCode(byte)
