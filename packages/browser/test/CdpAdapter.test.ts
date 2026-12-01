@@ -1571,6 +1571,7 @@ describe("CDP adapter redirect headers", () => {
                   body: Option.none(),
                   requestBody: Option.some(body),
                   frames: [],
+                  observedBy: Option.none(),
                   done: Deferred.makeUnsafe()
                 },
                 { wall: 0, monotonic: request.at },
@@ -1986,6 +1987,7 @@ describe("Chromium public sent-header waiting", () => {
           body: Option.none(),
           requestBody: Option.none(),
           frames: [],
+          observedBy: Option.none(),
           done: Deferred.makeUnsafe()
         },
         { wall: 0, monotonic: request.at },

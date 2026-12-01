@@ -208,6 +208,7 @@ export const capabilities = (
       entry("webSocketFrames", "supported"),
       entry("networkConnections", "supported"),
       entry("networkConnections.eventSource", "supported"),
+      entry("networkConnections.script", "partial", Adapter.scriptConnectionLimitations),
       entry("workers.shared", "supported"),
       entry("workers.service", "supported"),
       entry("workers.evaluate", "supported"),
@@ -227,6 +228,7 @@ export const capabilities = (
       entry("interception.redirects", "supported"),
       entry("emulation.viewport", "supported"),
       entry("emulation.viewport.mobile", "supported"),
+      entry("emulation.viewport.deviceScaleFactor", "supported"),
       entry("emulation.userAgent", "supported"),
       entry("emulation.locale", "supported"),
       entry("emulation.timezone", "supported"),
@@ -254,6 +256,8 @@ export const capabilities = (
       entry("pdf.tagged", "supported"),
       entry("pdf.outline", "supported"),
       entry("cookies.partitioned", "supported"),
+      entry("cookies.partitioned.reported", "supported"),
+      entry("cookies.partitioned.crossSiteAncestor", "supported"),
       entry("cookies.nameless", "supported"),
       entry("snapshot.clickListeners", "unsupported", [
         "Strider doesn't read them yet: it would take a command per element"

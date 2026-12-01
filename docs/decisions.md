@@ -1296,6 +1296,17 @@ control lasts only for the caller's scope, so the startup page would lose them m
 options a launch must set. A separate `ignoreDefaultArgs` was rejected too: the launch profile already states every
 flag a launch adds, so `LaunchProfile.stock`, or a profile with some arguments filtered out, says the same.
 
+## Firefox preferences are a Firefox launch option, written over Strider's
+
+`Firefox.layer` and `Firefox.layerConfig` take `prefs`, Firefox preferences written to the profile's `user.js` after
+the launch profile's and Strider's own, so where they name the same preference, the caller's value is the one Firefox
+uses, as Playwright's `firefoxUserPrefs` and Puppeteer's `extraPrefsFirefox` do. The option is on Firefox's layer
+alone, in `Firefox.LaunchOptions`, so Chromium and WebKit can't be handed preferences they would ignore. Putting it on
+`Browser.LaunchOptions` was rejected for that reason; so was leaving preferences to a custom `LaunchProfile`, which
+replaces the whole profile and can't override what a launch writes after it. Strider's own preferences, such as
+`dom.testing.testutils.enabled`, give way rather than refuse the launch: overriding one turns off what it gives, which
+the option's documentation names.
+
 ## A launch's environment replaces the launching process's
 
 `env` is the browser process's whole environment, as in Playwright and Puppeteer, not variables merged over the
@@ -1833,6 +1844,17 @@ always-on instrumentation were rejected. A page's own routes rank above its cont
 newest matching route of the higher rank answering, as a page's request routes are asked before its context's.
 Optional installation follows [Pay for what you use](#pay-for-what-you-use).
 
+
+## Explicit script WebSocket observation
+
+Where the protocol reports no WebSocket frames or close (WebDriver BiDi), `observeWebSockets({ implementation:
+"script" })` on a page or a context installs the routing script to report sockets without changing their traffic,
+and its reports become ordinary `NetworkConnection`s, on every backend. It is a declaration of its own because the
+script must be in place before a socket opens; an option on each subscription was rejected, since a subscription
+made after the socket opened couldn't see it. It installs on every backend, not only Firefox, so the browser's own
+reports check the script's where both exist. A subscription that needs it fails with `Unsupported` naming it rather
+than falling back to the script silently, since the script is visible to the page and misses what the constructor
+doesn't reach.
 ## Existing-context storage replacement
 
 Replacement requires creation-time tracking and preserves live pages. Native protocols cannot enumerate closed

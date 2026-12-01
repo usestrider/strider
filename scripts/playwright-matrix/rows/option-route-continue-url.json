@@ -12,7 +12,7 @@
       "url": "/docs/api/browser/Route#continueWith"
     }
   ],
-  "notes": "Return a continue decision; redirects and URL rewriting have browser limits.",
+  "notes": "Return a continue decision; redirects and URL rewriting have browser limits: Firefox sends a new URL only for a navigation that keeps its scheme and host.",
   "capabilities": [
     "interception.continueUrl"
   ],

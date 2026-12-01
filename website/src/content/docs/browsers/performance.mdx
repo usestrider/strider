@@ -51,9 +51,11 @@ const searchBoth = Effect.fn("searchBoth")(function*() {
 }, Effect.scoped)
 ```
 
-Every page reports itself focused, even one behind another, so a page that reacts to losing focus never does. It's
-Chromium's alone: Firefox and WebKit refuse it with [`Unsupported`](/docs/browsers/choosing#checking-capabilities),
-and keep rendering a page behind a popup without it.
+Every page reports itself focused, even one behind another, so a page that reacts to losing focus never does.
+Chromium emulates it. A WebKit Strider launches gives each page's window the system's focus, which every page keeps
+only on a display with no window manager, such as Xvfb; where a window manager takes focus from the browser's other
+emulated pages, in any of its contexts, the page fails with [`Unsupported`](/docs/browsers/choosing#checking-capabilities). Firefox, and a WebKit
+Strider attaches to, refuse it with `Unsupported`, and keep rendering a page behind a popup without it.
 
 On Chromium, `focus: "emulated"` also opens each page you create as a tab instead of a window of its own. Creating twenty
 pages in one context, using them and closing the context took 44% less time that way.

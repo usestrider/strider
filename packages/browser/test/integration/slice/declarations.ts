@@ -14,6 +14,7 @@ import {
   Expect,
   Page,
   PageClock,
+  Pixels,
   Popup,
   Route,
   UncaughtException,
@@ -781,7 +782,7 @@ export const declarations = (
             assert.deepStrictEqual(seen, [`${origin}/echo?moved`])
             assert.strictEqual(yield* below.hits, 1)
             // A backend that can't send a request to a new URL refuses the change, and the request continues as it was
-            if (yield* supports("interception.continueUrl")) {
+            if (yield* fullySupports("interception.continueUrl")) {
               assert.deepStrictEqual([result.url, result.headers?.["x-first"], result.headers?.["x-last"]], [
                 "/echo?moved",
                 "1",
@@ -790,6 +791,68 @@ export const declarations = (
             } else {
               assert.deepStrictEqual(result as unknown, { hello: "world" })
             }
+          }))
+        }), timeout)
+
+      // Every backend sends a navigation on to a new URL on its site, which Firefox can't do for a subresource
+      it.effect("sends a navigation a route continues with a new URL on the same site to it", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.route(`${origin}/moved*`, () =>
+              Route.continueWith(HttpClientRequest.setUrl(`${origin}/echo-page?to`)))
+            yield* page.goto(`${origin}/moved`)
+            yield* Expect.toHaveText(page.locator("#echo"), `GET /echo-page?to ${new URL(origin).host} body=`)
+          }))
+        }), timeout)
+
+      it.effect("sends a navigation a route continues with a URL on another site to it, where the backend can", () =>
+        Effect.gen(function*() {
+          const { crossSite, origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.route(`${origin}/echo-page*`, () =>
+              Route.continueWith(HttpClientRequest.setUrl(`${crossSite}/echo-page?to`)))
+            yield* page.goto(`${origin}/echo-page?from`)
+            // Firefox refuses it, as the new document would crash the page, and the request continues as it was
+            yield* Expect.toHaveText(
+              page.locator("#echo"),
+              (yield* fullySupports("interception.continueUrl"))
+                ? `GET /echo-page?to ${new URL(crossSite).host} body=`
+                : `GET /echo-page?from ${new URL(origin).host} body=`
+            )
+          }))
+        }), timeout)
+
+      it.effect("sends a form's POST a route continues with a new URL to it, with its body", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.route(`${origin}/moved*`, () =>
+              Route.continueWith(HttpClientRequest.setUrl(`${origin}/echo-page?to`)))
+            yield* page.goto(fixtureUrl(
+              origin,
+              `<form method="post" action="/moved"><input name="x" value="sent"><button>go</button></form>`
+            ))
+            yield* page.locator("button").click()
+            yield* Expect.toHaveText(page.locator("#echo"), `POST /echo-page?to ${new URL(origin).host} body=x=sent`)
+          }))
+        }), timeout)
+
+      it.effect("sends a frame's navigation a route continues with a new URL to it", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.route(`${origin}/moved*`, () =>
+              Route.continueWith(HttpClientRequest.setUrl(`${origin}/echo-page?to`)))
+            yield* page.goto(fixtureUrl(origin, `<iframe src="/moved"></iframe>`))
+            yield* Expect.toHaveText(
+              page.frame(page.locator("iframe")).locator("#echo"),
+              `GET /echo-page?to ${new URL(origin).host} body=`
+            )
           }))
         }), timeout)
 
@@ -1487,7 +1550,8 @@ export const declarations = (
             const page = yield* SharedContext.newPage
             const registered = page.route(
               `${origin}/auth`,
-              () => Route.provideCredentials({ username: "strider", password: Redacted.make("secret") }),
+              () =>
+                Route.provideCredentials({ username: "strider", password: Redacted.make("secret") }),
               {
                 phase: "auth"
               }
@@ -1511,7 +1575,8 @@ export const declarations = (
           }
           yield* Effect.scoped(Effect.gen(function*() {
             const page = yield* SharedContext.newPage
-            yield* page.route(`${origin}/auth`, () => Route.continue, { phase: "auth" })
+            yield* page.route(`${origin}/auth`, () =>
+              Route.continue, { phase: "auth" })
             yield* page.goto(`${origin}/auth`)
             yield* page.getByText("who are you?").pipe(Expect.toBeVisible)
           }))
@@ -2008,6 +2073,71 @@ export const declarations = (
           }))
         }), timeout)
 
+      it.effect("creates a context at a device scale factor, and refuses a scale it can't apply", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const capability = "emulation.viewport.deviceScaleFactor"
+            const viewport = { width: 375, height: 300, deviceScaleFactor: 2 }
+            if (!(yield* supports(capability))) {
+              const error = yield* Browser.newContext({ emulation: { viewport } }).pipe(Effect.flip)
+              assert(UserContext.isUserContextError(error) && error.reason._tag === "Unsupported", String(error))
+              assert.strictEqual(error.reason.capability, capability)
+              return
+            }
+            const page = yield* Browser.newPage({ emulation: { viewport } })
+            assert.deepStrictEqual(yield* run(page, origin, "return [innerWidth, devicePixelRatio]"), [375, 2])
+            // The image is in device pixels: two for each CSS pixel
+            const png = new DataView(
+              (yield* page.screenshot({
+                area: {
+                  clip: {
+                    x: Pixels.Css.make(0),
+                    y: Pixels.Css.make(0),
+                    width: Pixels.Css.make(100),
+                    height: Pixels.Css.make(100)
+                  }
+                }
+              })).buffer
+            )
+            assert.deepStrictEqual([png.getUint32(16), png.getUint32(20)], [200, 200])
+            // A later declaration keeps the context's scale, or changes it where the backend can
+            const rescaled = Effect.scoped(Effect.gen(function*() {
+              yield* page.emulate({ viewport: { width: 360, height: 200, deviceScaleFactor: 3 } })
+              return yield* run(page, origin, "return [innerWidth, devicePixelRatio]")
+            }))
+            if (yield* fullySupports(capability)) {
+              assert.deepStrictEqual(yield* rescaled, [360, 3])
+            } else {
+              const error = yield* Effect.flip(rescaled)
+              assert(Declaration.isDeclarationError(error) && error.reason._tag === "Unsupported", String(error))
+              assert.strictEqual((error.reason as { capability: string }).capability, capability)
+              yield* Effect.scoped(Effect.gen(function*() {
+                yield* page.emulate({ viewport: { width: 360, height: 200, deviceScaleFactor: 2 } })
+                assert.deepStrictEqual(yield* run(page, origin, "return [innerWidth, devicePixelRatio]"), [360, 2])
+              }))
+            }
+          }))
+        }), timeout)
+
+      it.effect("applies a fractional device scale factor, or refuses it", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const capability = "emulation.viewport.deviceScaleFactor"
+            const created = Browser.newPage({
+              emulation: { viewport: { width: 320, height: 240, deviceScaleFactor: 1.5 } }
+            })
+            if (yield* fullySupports(capability)) {
+              assert.deepStrictEqual(yield* run(yield* created, origin, "return devicePixelRatio"), 1.5)
+              return
+            }
+            const error = yield* Effect.flip(created)
+            assert(Page.isPageError(error) && error.reason._tag === "Unsupported", String(error))
+            assert.strictEqual(error.reason.capability, capability)
+          }))
+        }), timeout)
+
       it.effect("emulates each field, or fails naming what the backend can't", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
@@ -2251,7 +2381,7 @@ export const declarations = (
             const created = Effect.exit(Browser.newPage({ permissions: ["notifications"], focus: "emulated" }))
             const exit = yield* created
             if (!(yield* supports("permissions.anyOrigin")) || !(yield* supports("emulation.focus"))) {
-              // Every origin, and focus emulation, are what WebDriver BiDi and stock WebKit can't do
+              // Every origin is what WebDriver BiDi and stock WebKit can't do, and focus emulation what BiDi can't
               assert(exit._tag === "Failure")
               const error = exit.cause.reasons.find((reason) =>
                 reason._tag === "Fail"
@@ -2269,6 +2399,55 @@ export const declarations = (
               ),
               ["granted", true]
             )
+          }))
+        }), timeout)
+
+      it.effect("gives every page of an emulated-focus context focus, popups included, where the backend can", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          if (!(yield* supports("emulation.focus"))) {
+            const error = yield* Browser.newContext({ focus: "emulated" }).pipe(
+              Deadline.within("1 second"),
+              Effect.flip,
+              Effect.scoped
+            )
+            assert(UserContext.isUserContextError(error), String(error))
+            assert.deepInclude(error.reason, { _tag: "Unsupported", capability: "emulation.focus" })
+            return
+          }
+          yield* Effect.scoped(Effect.gen(function*() {
+            const context = yield* Browser.newContext({ focus: "emulated" })
+            const field = `<input id="field"><script>
+              window.focusEvents = [];
+              document.querySelector('#field').addEventListener('focus', () => focusEvents.push('focus'));
+            </script>`
+            const first = yield* context.newPage
+            yield* first.goto(fixtureUrl(
+              origin,
+              `${field}<a target="_blank" href="${fixtureUrl(origin, field)}">Open popup</a>`
+            ))
+            const second = yield* context.newPage
+            yield* second.goto(fixtureUrl(origin, field))
+            // Found among the context's pages, since not every backend can say which page opened it
+            yield* first.getByRole("link", { name: "Open popup" }).click()
+            const pages = yield* context.pages.waitFor((pages) =>
+              pages.length === 3
+            )
+            const popup = pages.find((page) =>
+              page !== first && page !== second
+            )!
+            yield* popup.locator("#field").pipe(Expect.toBeAttached)
+            // Each page is focused whichever came last: its handler runs, and it matches :focus
+            for (const page of [first, second, popup]) {
+              assert.deepStrictEqual(
+                yield* page.evaluateInMainWorld(() => {
+                  const input = document.querySelector<HTMLInputElement>("#field")!
+                  input.focus()
+                  return [document.hasFocus(), Reflect.get(window, "focusEvents").join(), input.matches(":focus")]
+                }),
+                [true, "focus", true]
+              )
+            }
           }))
         }), timeout)
 
