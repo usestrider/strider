@@ -13,7 +13,8 @@ import * as Page from "../../webkit-stock-protocol/Page.ts"
 import type * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import * as Declarations from "../declarations.ts"
-import { pageHandleOf, processOfContext, resizeWindow, scaleOfContext, wholeScales } from "./automation.ts"
+import * as WebKitAutomation from "../webkitAutomation.ts"
+import { pageHandleOf, processOfContext, resizeWindow, scaleOfContext } from "./automation.ts"
 import { overrideCapability } from "./capabilities.ts"
 import * as HostBridge from "./hostBridge.ts"
 import { type ContextEntry, type PageEntry, placement, type State, type TargetEntry } from "./state.ts"
@@ -277,7 +278,7 @@ export const declare = Effect.fnUntraced(
           return yield* Effect.fail(
             Kit.unsupported(
               "emulation.viewport.deviceScaleFactor",
-              `${wholeScales}; this context's is ${scaleOfContext(state, fixed)}`
+              `${WebKitAutomation.wholeScales}; this context's is ${scaleOfContext(state, fixed)}`
             )
           )
         }

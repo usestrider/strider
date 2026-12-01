@@ -159,6 +159,11 @@ export interface Viewport {
    * whole numbers: a fractional scale, or a later viewport at another, fails with `Unsupported`
    * (`emulation.viewport.deviceScaleFactor`).
    *
+   * **Gotchas**
+   *
+   * - On stock WebKit, removing a viewport can't be refused, so when a page's or context's viewport is removed and a
+   *   broader one at another scale comes back into force, the page keeps the scale its context was created with.
+   *
    * @default 1
    */
   readonly deviceScaleFactor?: number | undefined

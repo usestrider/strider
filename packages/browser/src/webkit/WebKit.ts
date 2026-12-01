@@ -234,7 +234,8 @@ export const layer = (
           automation: group,
           video
         })
-      })
+      }),
+    WebKitAutomation.refuseDefault
   )
 
 /**

@@ -852,7 +852,11 @@ export const make = Effect.fnUntraced(function*(model: Model.Model) {
             acceptInsecureCerts: options?.acceptInsecureCerts ?? false,
             reclaimable,
             focusEmulated: options?.focus === "emulated",
-            deviceScaleFactor: options?.emulation?.viewport?.deviceScaleFactor,
+            // A viewport without a scale declares the default of 1; with no viewport, the context takes the scale of a
+            // viewport for every context
+            deviceScaleFactor: options?.emulation?.viewport === undefined
+              ? undefined
+              : options.emulation.viewport.deviceScaleFactor ?? 1,
             requestTiming: options?.requestTiming,
             requestSizes: options?.requestSizes
           })).pipe(
@@ -1171,7 +1175,8 @@ export const layer = <E, R>(
  * The layer a backend's launch builds: `layer`, whose default context takes `defaultContext` for the connection's
  * life. An option only creating a context sets is refused before the browser starts, unless the launch has set it
  * and taken it out. A proxy is the launch's to set: it's validated, checked against what the backend's launch can
- * apply (`refuseProxy`), and handed to `connect`.
+ * apply (`refuseProxy`), and handed to `connect`. What else the backend's launch can't apply to the default context is
+ * refused before the browser starts too (`refuseDefault`).
  */
 export const layerLaunched = <E, R>(
   backend: string,
@@ -1181,7 +1186,8 @@ export const layerLaunched = <E, R>(
     Adapter.AdapterConnection,
     E,
     R
-  >
+  >,
+  refuseDefault?: (options: UserContext.Options) => Reason.Unsupported | undefined
 ): Layer.Layer<
   Browser.Browser,
   E | UserContext.UserContextError | Deadline.Timeout,
@@ -1192,7 +1198,7 @@ export const layerLaunched = <E, R>(
     const refuse = (reason: UserContext.UserContextErrorReason) =>
       Effect.flatMap(Operation.record, ({ id }) => Effect.fail(contextError("Browser.launch", reason, id)))
         .pipe(Operation.named("Browser.launch"))
-    const refused = creationOnly(rest, backend)
+    const refused = creationOnly(rest, backend) ?? refuseDefault?.(rest)
     if (refused !== undefined) return yield* refuse(refused)
     let proxy: Adapter.ProxyOptions | undefined
     if (requested !== undefined) {
