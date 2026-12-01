@@ -4477,6 +4477,71 @@ export const contents = (
         timeout
       )
 
+      it.effect(
+        "masks a busy cross-site iframe below the fold in a full-page capture",
+        () =>
+          Effect.gen(function*() {
+            const { crossSite, origin } = yield* site
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              // The iframe's document keeps its main thread busy for a second from the task after anything is added
+              // to its root, as the mask's host is: the mask is in its DOM when the engine answers, but the iframe's
+              // renderer can't paint a frame with it until that task ends
+              const busy = `<script>new MutationObserver(() => { const channel = new MessageChannel(); ` +
+                `channel.port1.onmessage = () => { const end = performance.now() + 1000; ` +
+                `while (performance.now() < end); }; channel.port2.postMessage(0) })` +
+                `.observe(document.documentElement, { childList: true })</script>`
+              yield* page.goto(
+                fixtureUrl(
+                  origin,
+                  `<!DOCTYPE html><body style="margin:0;background:white"><div style="height:2000px"></div><iframe id="frame" style="display:block;border:0;width:200px;height:100px" src="${
+                    fixtureUrl(
+                      crossSite,
+                      `<!DOCTYPE html><body style="margin:0;background:white"><div id="inner" style="margin:20px;width:40px;height:40px;background:blue"></div>${busy}</body>`
+                    )
+                  }"></iframe></body>`
+                ),
+                { waitUntil: "load" }
+              )
+              const ratio = yield* page.evaluateInMainWorld(() =>
+                devicePixelRatio
+              )
+              const inner = page.frame(page.locator("#frame")).locator("#inner")
+              yield* inner.pipe(Expect.toBeVisible)
+              const framed = yield* page.screenshot({ area: "fullPage", mask: [inner] })
+              assert.deepStrictEqual(pngRegion(framed, { x: 30 * ratio, y: 2030 * ratio, width: 1, height: 1 })[0], [
+                255,
+                0,
+                255,
+                255
+              ])
+            }))
+          }),
+        timeout
+      )
+
+      it.effect("captures a mask after the page replaces IntersectionObserver", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(fixtureUrl(origin, `<div id="inner">masked</div>`), { waitUntil: "load" })
+            const inner = page.locator("#inner")
+            yield* inner.count
+            yield* page.evaluateInMainWorld(() => {
+              Object.defineProperty(globalThis, "IntersectionObserver", {
+                value: class {
+                  constructor() {
+                    throw new Error("page observer replacement")
+                  }
+                },
+                configurable: true
+              })
+            })
+            yield* page.screenshot({ mask: [inner] })
+          }))
+        }), timeout)
+
       it.effect("removes only its own masks when masked captures overlap", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
@@ -4689,11 +4754,7 @@ export const contents = (
             const hook = vi.spyOn(adapter, "screenshot").mockImplementation(() =>
               Deferred.succeed(ready, undefined).pipe(Effect.andThen(Effect.never))
             )
-            yield* Effect.addFinalizer(() =>
-              Effect.sync(() =>
-                hook.mockRestore()
-              )
-            )
+            yield* Effect.addFinalizer(() => Effect.sync(() => hook.mockRestore()))
             const pending = yield* page.screenshot().pipe(Effect.forkChild)
             yield* Deferred.await(ready)
             yield* page.locator("#second").focus()
@@ -4764,7 +4825,9 @@ export const contents = (
               { waitUntil: "load" }
             )
             yield* page.locator("#field").focus()
-            const ratio = yield* page.evaluateInMainWorld(() => devicePixelRatio)
+            const ratio = yield* page.evaluateInMainWorld(() =>
+              devicePixelRatio
+            )
             // Each capture of the field's box, a blink apart, so a caret that shows in any of them is seen
             for (let i = 0; i < 6; i++) {
               const png = yield* page.screenshot()
