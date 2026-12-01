@@ -19,6 +19,7 @@ import * as Kit from "../adapterKit.ts"
 import * as Declarations from "../declarations.ts"
 import * as Urls from "../urls.ts"
 import * as Carry from "./carry.ts"
+import * as EveryOrigin from "./everyOrigin.ts"
 import { bidiHeaders, bytesOf, bytesText, headersOf, originOf, resourceType } from "./mapping.ts"
 import {
   type Event,
@@ -29,6 +30,7 @@ import {
   type RequestEntry,
   type State
 } from "./state.ts"
+import { setPermission } from "./storage.ts"
 import * as Windows from "./windows.ts"
 
 // ── Paused requests ───────────────────────────────────────────────────────────────────────────────────────
@@ -71,6 +73,7 @@ export const pause = (
     readonly request: Network.RequestData
     readonly context: string | null
     readonly intercepts?: ReadonlyArray<string> | undefined
+    readonly userContext?: string | null | undefined
   },
   phase: Phase,
   request: NetworkRequest.NetworkRequest,
@@ -90,15 +93,22 @@ export const pause = (
   // A later hop of a chain whose headers a continue changed carries the change, applied to the headers the browser
   // gives this hop
   const carried = phase === "request" ? state.carried.get(params.request.request)?.change : undefined
-  if (!wanted) {
-    state.buffer.later(
-      carried === undefined
-        ? continued(state, phase, params.request.request, authSource)
-        : state.send(Network.continueRequest({
-          request: params.request.request,
-          headers: bidiHeaders(Kit.applyHeaderChange(carried, headersOf(params.request.headers)))
-        }))
+  // A document's request goes on only once the permissions set for every origin are set for its origin
+  const ready = phase === "request"
+    ? EveryOrigin.before(
+      state,
+      params,
+      (context, origin, name, setting) => setPermission(state, context, origin, name, setting)
     )
+    : undefined
+  if (!wanted) {
+    const go = carried === undefined
+      ? continued(state, phase, params.request.request, authSource)
+      : state.send(Network.continueRequest({
+        request: params.request.request,
+        headers: bidiHeaders(Kit.applyHeaderChange(carried, headersOf(params.request.headers)))
+      }))
+    state.buffer.later(ready === undefined ? go : Effect.andThen(ready, go))
     return
   }
   const obligation = state.ids.obligation()
@@ -108,7 +118,8 @@ export const pause = (
     request: params.request.request,
     phase,
     headers: params.request.headers,
-    carried
+    carried,
+    ready
   })
   state.buffer.emit({
     _tag: "ObligationOpened",
@@ -398,6 +409,7 @@ export const resolve = Effect.fnUntraced(function*(state: State, id: Adapter.Obl
   const obligation = yield* obligationOf(state, id)
   switch (obligation._tag) {
     case "PausedRequest": {
+      if (obligation.ready !== undefined) yield* obligation.ready
       yield* Kit.protocol(decide(state, obligation, decision))
       state.obligations.delete(id)
       // A request's collected body is kept until it is given up

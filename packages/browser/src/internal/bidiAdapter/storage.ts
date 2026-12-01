@@ -1,6 +1,7 @@
 /**
  * Cookies and permissions on BiDi. A user context's cookies are its storage partition's; permissions are granted
- * or denied per origin, and since BiDi has no reset, the ones set are remembered and set back to `prompt`.
+ * or denied per origin, and since BiDi has no reset, the ones set are remembered and set back to `prompt`. One set for
+ * every origin is set for each origin as the context's documents reach it (`everyOrigin.ts`).
  */
 import * as Effect from "effect/Effect"
 import * as Option from "effect/Option"
@@ -10,6 +11,7 @@ import * as Storage from "../../bidi-protocol/Storage.ts"
 import type * as UserContext from "../../UserContext.ts"
 import type * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
+import * as EveryOrigin from "./everyOrigin.ts"
 import { bytesOf } from "./mapping.ts"
 import { type ContextEntry, contextOf, type State } from "./state.ts"
 
@@ -77,7 +79,7 @@ export const clearCookies = Effect.fnUntraced(function*(state: State, id: UserCo
   yield* Kit.protocol(state.send(Storage.deleteCookies({ partition: partition(context) })))
 })
 
-const setPermission = (
+export const setPermission = (
   state: State,
   context: ContextEntry,
   origin: string,
@@ -100,11 +102,11 @@ export const grantPermissions = Effect.fnUntraced(function*(
 ) {
   const context = yield* contextOf(state, id)
   if (Option.isNone(origin)) {
-    return yield* Effect.fail(
-      Kit.unsupported("permissions.anyOrigin", "WebDriver BiDi grants a permission to one origin")
-    )
+    for (const name of permissions) yield* Kit.protocol(EveryOrigin.set(state, id, name, setting))
+    return
   }
   for (const name of permissions) {
+    EveryOrigin.own(state, id, origin.value, name)
     yield* Kit.protocol(setPermission(state, context, origin.value, name, setting))
     const set = state.granted.get(id) ?? new Set()
     set.add(JSON.stringify([origin.value, name]))
@@ -119,4 +121,5 @@ export const resetPermissions = Effect.fnUntraced(function*(state: State, id: Us
     yield* Kit.protocol(setPermission(state, context, origin, name, "prompt"))
   }
   state.granted.delete(id)
+  yield* Kit.protocol(EveryOrigin.clear(state, id))
 })

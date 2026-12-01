@@ -3,7 +3,8 @@
  * has a request carrying one, one intercept pauses every request of the page, since a redirect can go anywhere; it
  * goes once none does. A record ends at the first of its request's terminal evidence, its page's removal, or the
  * request history retiring the request: a redirect a fetch doesn't follow completes like one it follows, so for that
- * one the page pays a pause per request until the history lets it go.
+ * one the page pays a pause per request until the history lets it go. The browser's intercept, for requests of no
+ * page, also pauses while a context has a permission set for every origin (`everyOrigin.ts`), which shares it.
  */
 import * as Effect from "effect/Effect"
 import type * as BrowsingContext from "../../bidi-protocol/BrowsingContext.ts"
@@ -18,14 +19,18 @@ export interface Entry {
   readonly page: BrowsingContext.BrowsingContext | undefined
 }
 
-/** Installs the page's intercept while a record needs it, and removes it once none does. */
-const reconcile = (
+/**
+ * Installs the page's intercept while a record needs it, or for the browser's, a permission for every origin, and
+ * removes it once nothing does.
+ */
+export const reconcile = (
   state: State,
   page: BrowsingContext.BrowsingContext | undefined
 ): Effect.Effect<void, Protocol.ProtocolError> =>
   state.carryLock.withPermits(1)(Effect.gen(function*() {
     const key = page ?? ""
-    const wanted = [...state.carried.values()].some((entry) => entry.page === page)
+    const wanted = [...state.carried.values()].some((entry) => entry.page === page) ||
+      (page === undefined && [...state.everyOrigin.values()].some((entry) => entry.settings.size > 0))
     const installed = state.carryIntercepts.get(key)
     if (wanted && installed === undefined) {
       const { intercept } = yield* state.send(Network.addIntercept({

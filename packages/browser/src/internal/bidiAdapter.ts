@@ -236,7 +236,7 @@ export const capabilities = (info: Browser.Info, ownership: Adapter.ConnectOptio
       ]),
       entry("cookies", "supported"),
       entry("permissions", "supported", ["granted per origin; reset sets the ones granted here back to prompt"]),
-      entry("permissions.anyOrigin", "unsupported", ["WebDriver BiDi grants a permission to one origin"]),
+      entry("permissions.anyOrigin", "supported", ["set for each origin as the context's documents reach it"]),
       entry("interception.responseBody", "unsupported", [
         "WebDriver BiDi has no body for a response paused as it starts"
       ]),

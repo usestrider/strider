@@ -27,6 +27,7 @@ import * as Declarations from "../declarations.ts"
 import type * as ProtocolClient from "../protocolClient.ts"
 import * as Retired from "../retired.ts"
 import * as Carry from "./carry.ts"
+import type * as EveryOrigin from "./everyOrigin.ts"
 
 // ── Entries ───────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -185,6 +186,8 @@ export type ObligationEntry =
     readonly headers: ReadonlyArray<Network.Header>
     /** For a later hop of a redirect chain: the header change an earlier hop's continue made, which it carries. */
     readonly carried: Kit.HeaderChange | undefined
+    /** For a document's request: what it waits for before it goes on, its permissions set (`everyOrigin.ts`). */
+    readonly ready: Effect.Effect<void> | undefined
   }
   | {
     readonly _tag: "Prompt"
@@ -286,6 +289,8 @@ export interface State extends Kit.Ending {
   readonly carried: Map<Network.Request, Carry.Entry>
   /** The intercept pausing every request of a page with a carried change, by its top-level context (`""`: none). */
   readonly carryIntercepts: Map<string, Network.Intercept>
+  /** Each context's permissions set for every origin, which pause the browser's requests (`everyOrigin.ts`). */
+  readonly everyOrigin: Map<UserContext.Id, EveryOrigin.Entry>
   /** Serializes adding and removing those intercepts. */
   readonly carryLock: Semaphore.Semaphore
   /** Body collections' data collectors. */
@@ -376,6 +381,7 @@ export const make = (options: {
     intercepts: new Map(),
     carried: new Map(),
     carryIntercepts: new Map(),
+    everyOrigin: new Map(),
     carryLock: Semaphore.makeUnsafe(1),
     collectors: new Map(),
     requestCollectors: new Map(),
