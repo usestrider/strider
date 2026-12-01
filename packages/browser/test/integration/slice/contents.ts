@@ -11,6 +11,7 @@ import {
   ConsoleMessage,
   CookieJar,
   Deadline,
+  Dialog,
   Expect,
   JSHandle,
   Locator,
@@ -4790,6 +4791,86 @@ export const contents = (
           }))
         }), timeout)
 
+      for (const ancestorStyle of ["display:none", "margin-top:3000px"] as const) {
+        it.effect(`captures a cross-site frame nested under ${ancestorStyle}`, () =>
+          Effect.gen(function*() {
+            const { crossSite, origin } = yield* site
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              const inner = fixtureUrl(origin, "<p>nested</p>")
+              const outer = fixtureUrl(crossSite, `<iframe src="${inner}"></iframe>`)
+              yield* page.goto(fixtureUrl(origin, `<iframe style="${ancestorStyle}" src="${outer}"></iframe>`), {
+                waitUntil: "load"
+              })
+              const png = yield* page.screenshot().pipe(Deadline.within("5 seconds"))
+              assert.isAbove(png.length, 0)
+            }))
+          }), timeout)
+      }
+
+      it.effect("captures a cross-site frame whose page replaces requestAnimationFrame", () =>
+        Effect.gen(function*() {
+          const { crossSite, origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            const inner = fixtureUrl(crossSite, "<p>inner</p><script>window.requestAnimationFrame = () => 0</script>")
+            yield* page.goto(fixtureUrl(origin, `<iframe src="${inner}"></iframe>`), { waitUntil: "load" })
+            const png = yield* page.screenshot().pipe(Deadline.within("5 seconds"))
+            assert.isAbove(png.length, 0)
+          }))
+        }), timeout)
+
+      it.effect("captures a settled visibility-hidden cross-site frame", () =>
+        Effect.gen(function*() {
+          const { crossSite, origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(
+              fixtureUrl(
+                origin,
+                `<iframe style="visibility:hidden" src="${fixtureUrl(crossSite, "<p>inner</p>")}"></iframe>`
+              ),
+              { waitUntil: "load" }
+            )
+            // Let the parent draw the hidden frame before asking for a capture.
+            yield* page.evaluateInMainWorld(() =>
+              new Promise<void>((resolve) =>
+                requestAnimationFrame(() =>
+                  requestAnimationFrame(() => resolve())
+                )
+              )
+            )
+            const png = yield* page.screenshot().pipe(Deadline.within("5 seconds"))
+            assert.isAbove(png.length, 0)
+          }))
+        }), timeout)
+
+      it.effect("captures a page with an open alert in a cross-site frame", () =>
+        Effect.gen(function*() {
+          const { crossSite, origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* Browser.newPage({ dialogs: "leaveOpen" })
+            yield* page.goto(
+              fixtureUrl(origin, `<iframe id="frame" src="${fixtureUrl(crossSite, "<p>inner</p>")}"></iframe>`),
+              { waitUntil: "load" }
+            )
+            const release = yield* Deferred.make<void>()
+            yield* Dialog.handle(
+              page,
+              (dialog) => Deferred.await(release).pipe(Effect.andThen(Dialog.dismissAll(dialog)))
+            )
+            const frame = yield* page.frame(page.locator("#frame")).resolve
+            const next = yield* Dialog.next(page)
+            yield* frame.evaluateInMainWorld(() => alert("capture")).pipe(Effect.exit, Effect.forkScoped)
+            yield* next
+            const png = yield* page.screenshot({ caret: "initial" }).pipe(
+              Deadline.within("5 seconds"),
+              Effect.ensuring(Deferred.succeed(release, undefined))
+            )
+            assert.isAbove(png.length, 0)
+          }))
+        }), timeout)
+
       // A cross-site frame that is off screen, not displayed or hidden draws no frames, so a capture must not wait
       // for one to draw. The one on screen draws the capture's style
       const undrawnFrames = (crossSite: string, origin: string) => {
@@ -4813,9 +4894,7 @@ export const contents = (
             yield* Effect.scoped(Effect.gen(function*() {
               const page = yield* SharedContext.newPage
               yield* page.goto(undrawnFrames(crossSite, origin), { waitUntil: "load" })
-              const ratio = yield* page.evaluateInMainWorld(() =>
-                devicePixelRatio
-              )
+              const ratio = yield* page.evaluateInMainWorld(() => devicePixelRatio)
               const png = yield* page.screenshot({ area, style: "body { background: rgb(0,255,0) !important }" })
               assert.deepStrictEqual(pngRegion(png, { x: 150 * ratio, y: 50 * ratio, width: 1, height: 1 })[0], [
                 0,
@@ -5222,9 +5301,7 @@ export const contents = (
             }))
             if (name === "Chromium") {
               assert.isTrue(Exit.isSuccess(partitioned))
-              const chip = (yield* jar.list).find((cookie) =>
-                cookie.name === "chip"
-              )!
+              const chip = (yield* jar.list).find((cookie) => cookie.name === "chip")!
               assert.strictEqual(chip.partitionKey._tag, "Partitioned")
               if (chip.partitionKey._tag === "Partitioned") {
                 assert.strictEqual(chip.partitionKey.topLevelSite, "https://news.example")

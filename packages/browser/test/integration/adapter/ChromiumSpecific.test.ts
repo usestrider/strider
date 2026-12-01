@@ -38,6 +38,46 @@ const timeout = 60_000
 describe("Chromium adapter, CDP only", () => {
   layer(Layer.mergeAll(NodeServices.layer, NodeSocket.layerWebSocketConstructor), { excludeTestServices: true })(
     (it) => {
+      it.effect("captures while a cross-site frame navigates during drawing preparation", () =>
+        Effect.gen(function*() {
+          const served = yield* site
+          const drawing = yield* Deferred.make<void>()
+          const backend = BrowserImpl.layer(Effect.fnUntraced(function*(sink) {
+            const { transport } = yield* ChromiumLauncher.launch({ executablePath: executable })
+            return yield* CdpAdapter.connect({
+              ...transport,
+              send: Effect.fnUntraced(function*(message: string) {
+                const wire = JSON.parse(message)
+                yield* transport.send(message)
+                if (
+                  wire.method === "Page.captureScreenshot" ||
+                  (wire.method === "Runtime.evaluate" && wire.params.expression.includes("IntersectionObserver"))
+                ) {
+                  yield* Deferred.succeed(drawing, undefined)
+                }
+              })
+            }, { sink, ownership: "launched" })
+          }))
+          yield* Effect.gen(function*() {
+            const page = yield* Browser.newPage()
+            const fixture = (origin: string, html: string) => `${origin}/fixture?html=${encodeURIComponent(html)}`
+            yield* page.goto(
+              fixture(served.origin, `<iframe src="${fixture(served.crossSite, "<p>before</p>")}"></iframe>`),
+              { waitUntil: "load" }
+            )
+            const capture = yield* page.screenshot({ caret: "initial" }).pipe(
+              Deadline.within("5 seconds"),
+              Effect.forkScoped
+            )
+            yield* Deferred.await(drawing)
+            yield* page.evaluateInMainWorld((url: string) => {
+              document.querySelector("iframe")!.src = url
+            }, fixture(served.crossSite, "<p>after</p>"))
+            const png = yield* Fiber.join(capture)
+            assert.isAbove(png.length, 0)
+          }).pipe(Effect.provide(backend))
+        }), timeout)
+
       it.effect(
         "refuses an already-running profile without attaching to its endpoint",
         () =>
