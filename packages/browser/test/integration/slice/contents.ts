@@ -2987,7 +2987,11 @@ export const contents = (
             if (
               yield* isolatedRefused(Expect.toSatisfy(page.locator("#x"), () => true))
             ) return
-            yield* page.addLocatorHandler(page.locator("p"), () => Effect.never)
+            // The callback runs out of a deadline of its own, shorter than the expectation's
+            yield* page.addLocatorHandler(
+              page.locator("p"),
+              () => page.locator("#missing").click().pipe(Deadline.within("100 millis"))
+            )
             const failed = reasonOf(
               yield* Effect.exit(
                 page.locator("#x").pipe(
@@ -2996,6 +3000,7 @@ export const contents = (
                 )
               )
             )
+            // The expectation's own deadline would end it with ExpectationFailed
             assert.strictEqual(failed?._tag, "Timeout")
           }))
         }), timeout)
