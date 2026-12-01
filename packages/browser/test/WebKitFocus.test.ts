@@ -10,8 +10,8 @@ import * as Declarations from "../src/internal/declarations.ts"
 import * as Focus from "../src/internal/webkitAdapter/automation.ts"
 import { declare } from "../src/internal/webkitAdapter/declare.ts"
 import * as State from "../src/internal/webkitAdapter/state.ts"
-import * as Tree from "../src/internal/webkitAdapter/tree.ts"
 import * as Targets from "../src/internal/webkitAdapter/targets.ts"
+import * as Tree from "../src/internal/webkitAdapter/tree.ts"
 import type * as WebKitAutomation from "../src/internal/webkitAutomation.ts"
 import * as Protocol from "../src/protocol/Protocol.ts"
 import * as L1Target from "../src/Target.ts"
@@ -140,12 +140,16 @@ describe("WebKit focus confirmation", () => {
   it.effect("fails an operation waiting on a popup's setup once the popup closes", () =>
     Effect.gen(function*() {
       const f = yield* fixture(() => Effect.never)
-      const popup = f.second as State.PageEntry & { pageProxyId: string }
-      popup.initialization = yield* Deferred.make<void>()
-      popup.ready = yield* Deferred.make<void, Adapter.AdapterError>()
-      ;(popup as { main: unknown }).main = { id: popup.id, page: popup, children: new Set(), navigations: new Map() }
+      const popup = {
+        ...f.second,
+        popup: true,
+        initialization: yield* Deferred.make<void>(),
+        ready: yield* Deferred.make<void, Adapter.AdapterError>()
+      } as State.PageEntry
+      Object.assign(popup, { main: { id: popup.id, page: popup, children: new Set(), navigations: new Map() } })
       const state = {
         ...f.state,
+        pages: new Map([[popup.id, popup]]),
         frames: new Map(),
         navigables: new Map(),
         endedPages: new Map(),
