@@ -91,6 +91,16 @@ export const endsUnloadablePageNavigation: Readonly<Record<"Chromium" | "Firefox
 }
 
 /**
+ * Whether a recording keeps the body of a document whose load the next navigation cut off: Chromium and Firefox end
+ * its request as aborted with no body, and a recording on WebKit holds that navigation until the load finishes.
+ */
+export const keepsCutOffDocumentBody: Readonly<Record<"Chromium" | "Firefox" | "WebKit", boolean>> = {
+  Chromium: false,
+  Firefox: false,
+  WebKit: true
+}
+
+/**
  * How a backend that reports `input.fractionalPointer` as partial places a fractional pointer position: Firefox
  * rounds to the nearest whole pixel, and launched WebKit truncates the fraction.
  */
