@@ -218,6 +218,15 @@ const routes: Record<string, Route> = {
       }))
     })
   },
+  // The request as the site saw it, as a page: `#echo` holds its method, path, host and `body=` its body
+  "/echo-page": (request, response) => {
+    const chunks: Array<Buffer> = []
+    request.on("data", (chunk: Buffer) => chunks.push(chunk))
+    request.on("end", () => {
+      const seen = [request.method, request.url, request.headers.host, `body=${Buffer.concat(chunks).toString("utf8")}`]
+      html(response, `<pre id="echo">${seen.join(" ").replace(/[<&]/g, (c) => c === "<" ? "&lt;" : "&amp;")}</pre>`)
+    })
+  },
   // A redirect that keeps the method and body, to the echo
   "/to-echo": (request, response) => {
     request.resume()
