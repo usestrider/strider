@@ -11,7 +11,7 @@ import type * as Cache from "effect/Cache"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Option from "effect/Option"
-import type * as Semaphore from "effect/Semaphore"
+import * as Semaphore from "effect/Semaphore"
 import type * as SubscriptionRef from "effect/SubscriptionRef"
 import type * as Browser from "../../Browser.ts"
 import type * as Dialog from "../../Dialog.ts"
@@ -43,11 +43,6 @@ export interface ContextEntry {
   browserContextId: string | undefined
   readonly isDefault: boolean
   removing: boolean
-  /**
-   * Held while the context's emulated focus is given to its pages and confirmed, so that one page's activation never
-   * falls between another's activation and its confirmation. Made on first use (`focusPermitOf`).
-   */
-  focusPermit?: Semaphore.Semaphore | undefined
 }
 
 export interface PageEntry {
@@ -284,6 +279,12 @@ export interface State extends Kit.Ending {
   readonly pageHandles: Map<PageEntry, Automation.BrowsingContextHandle>
   readonly pairedHandles: Set<string>
   readonly pairing: Semaphore.Semaphore
+  /**
+   * Held while a page is given emulated focus and the browser's other emulated pages are checked, so that one page's
+   * activation never falls between another's activation and its check. One per launched browser, since every
+   * context's process puts its windows on the same display, whose window manager moves focus across all of them.
+   */
+  readonly focusPermit: Semaphore.Semaphore
   /** The window's size less the viewport's, measured once per process: its toolbar. */
   readonly chrome: Map<string, { readonly width: number; readonly height: number }>
   /** Each page's window as it was before its first resize, to restore when the viewport is released. */
@@ -363,6 +364,7 @@ export const make = (options: {
     pageHandles: new Map(),
     pairedHandles: new Set(),
     pairing: options.pairing,
+    focusPermit: Semaphore.makeUnsafe(1),
     chrome: new Map(),
     naturalViewports: new WeakMap(),
     naturalWindows: new WeakMap(),

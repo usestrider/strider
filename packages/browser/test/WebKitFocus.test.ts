@@ -39,6 +39,7 @@ const fixture = Effect.fnUntraced(function*(
     pages: new Map([[first.id, first], [second.id, second]]),
     pageHandles: new Map([[first, handles[0]!], [second, handles[1]!]]),
     pairing: yield* Semaphore.make(1),
+    focusPermit: yield* Semaphore.make(1),
     capabilities: yield* SubscriptionRef.make({ entries: [{ name: "emulation.focus", status: "supported" }] }),
     automation: { process: () => process }
   } as unknown as State.State
@@ -506,6 +507,7 @@ describe("WebKit focus confirmation", () => {
           ? Effect.succeed({})
           : Effect.fail(error)
       )
+      f.first.focusGiven = true
       const exit = yield* Focus.focusPage(f.state, f.second, f.handles[1]!, f.process).pipe(Effect.exit)
       assert.strictEqual(exit._tag, "Failure", "a failed measurement does not confirm focus")
     }))
@@ -513,6 +515,7 @@ describe("WebKit focus confirmation", () => {
   it.effect("does not accept an evaluation without a boolean focus result", () =>
     Effect.gen(function*() {
       const f = yield* fixture(() => Effect.succeed({ result: "" }))
+      f.first.focusGiven = true
       const exit = yield* Focus.focusPage(f.state, f.second, f.handles[1]!, f.process).pipe(Effect.exit)
       assert.strictEqual(exit._tag, "Failure", "an absent result does not confirm focus")
     }))

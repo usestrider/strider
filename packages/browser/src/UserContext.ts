@@ -802,7 +802,8 @@ export interface Options {
    * **Gotchas**
    *
    * On WebKit, every page keeps focus only on a display with no window manager, such as Xvfb. Where a window
-   * manager takes focus from the context's other pages as a page is focused, creating that page fails with
+   * manager takes focus from the browser's other emulated pages, in this context or another, as a page is focused,
+   * creating that page fails with
    * `Unsupported` (`emulation.focus`), and for a popup, every operation on it but closing it and answering its
    * dialogs does.
    *
