@@ -106,7 +106,10 @@ describe("WebSocket shim observation", () => {
     const { context, holder, settled, reports } = setup()
     holder.observe("bridge", "watch", "console")
     const socket = vm.runInContext(`globalThis.ws = new WebSocket("ws://example.com/refused"); ws`, context)
-    assert.strictEqual(vm.runInContext(`try { ws.send("early") } catch (error) { error.name }`, context), "InvalidStateError")
+    assert.strictEqual(
+      vm.runInContext(`try { ws.send("early") } catch (error) { error.name }`, context),
+      "InvalidStateError"
+    )
     socket.dispatchEvent(new Event("error"))
     socket.dispatchEvent(new Closed("close", { code: 1006, reason: "", wasClean: false }))
     await settled()

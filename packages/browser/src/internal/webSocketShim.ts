@@ -23,7 +23,9 @@ export const install = (secret?: string) => {
     }
   > = []
   // Observers watch the sockets no route answers, reporting what the page sends and receives without changing it.
-  const observers: Array<{ name: string; token: string; transport: string; binding?: ((payload: string) => void) | undefined }> = []
+  const observers: Array<
+    { name: string; token: string; transport: string; binding?: ((payload: string) => void) | undefined }
+  > = []
   const addListener = global.EventTarget.prototype.addEventListener
   const nativeSend = Native.prototype?.send
   const watchedState = new global.WeakMap()
@@ -35,7 +37,10 @@ export const install = (secret?: string) => {
   let pendingConstructors = 0
   let active = true
   let sequence = 0
-  const emit = (route: { token: string; transport: string; binding?: ((payload: string) => void) | undefined }, message: any) => {
+  const emit = (
+    route: { token: string; transport: string; binding?: ((payload: string) => void) | undefined },
+    message: any
+  ) => {
     const envelope = { token: route.token, sequence: ++sequence, ...message }
     if (route.transport === "console") debug({ __striderWebSocket: route.token, payload: stringify(envelope) })
     else route.binding?.(stringify(envelope))
@@ -101,7 +106,11 @@ export const install = (secret?: string) => {
     const state = { id: `observed-${++watchedNext}`, chain: Promise.resolve() }
     setWatched(native, state)
     report(state, { type: "socketCreated", id: state.id, url, protocols })
-    addListener.call(native, "open", () => report(state, { type: "socketOpened", id: state.id, protocol: native.protocol }))
+    addListener.call(
+      native,
+      "open",
+      () => report(state, { type: "socketOpened", id: state.id, protocol: native.protocol })
+    )
     addListener.call(native, "message", (event: any) => frame(state, "server", event.data))
     addListener.call(native, "error", () => report(state, { type: "socketError", id: state.id }))
     addListener.call(
