@@ -6,10 +6,14 @@
  * registration is refused, with a hint that names `observeWebSockets`.
  */
 import { assert, describe, layer } from "@effect/vitest"
-import { Browser, NetworkConnection } from "@usestrider/browser"
+import { Browser, Har, NetworkConnection, type Page, Trace } from "@usestrider/browser"
 import * as Effect from "effect/Effect"
+import * as Zip from "effect/encoding/Zip"
 import type * as Layer from "effect/Layer"
 import * as Stream from "effect/Stream"
+import * as fs from "node:fs"
+import * as os from "node:os"
+import * as path from "node:path"
 import { site } from "../adapter/harness.ts"
 import { supports } from "./capabilities.ts"
 
@@ -30,6 +34,43 @@ const opener = (path: string, message: string) =>
       socket.onclose = () => window.markClosed();
     };
   </script>`
+
+const directory = () => fs.mkdtempSync(path.join(os.tmpdir(), "strider-websocket-"))
+
+/** A zip's entries, as text. */
+const unzip = (file: string) =>
+  Stream.make(new Uint8Array(fs.readFileSync(file))).pipe(
+    Stream.pipeThroughChannel(Zip.decode()),
+    Stream.mapEffect((entry) =>
+      Stream.runCollect(entry.body).pipe(
+        Effect.map((chunks) => [entry.header.path, Buffer.concat(Array.from(chunks)).toString("utf8")] as const)
+      )
+    ),
+    Stream.runCollect,
+    Effect.map((entries) => new Map(entries))
+  )
+
+/** The WebSocket handshakes of a HAR's entries: where each was observed from, and its messages. */
+const handshakes = (entries: ReadonlyArray<any>) =>
+  entries.filter((entry) => entry._resourceType === "webSocket").map((entry) => ({
+    observedBy: entry._observedBy,
+    messages: (entry._webSocketMessages ?? []).map((message: any) => [message.type, message.data])
+  }))
+
+const pingPong = [["send", "ping"], ["receive", "ping"]]
+
+/**
+ * Whether the backend's HAR has an entry for a WebSocket's handshake, which its frames go on. Chromium's and
+ * WebKit's have none yet, so a recording there holds no WebSocket entry from either source.
+ */
+const recordsHandshakes = (name: string) => name === "Firefox"
+
+/** Opens the page's socket, lets it send, and waits for its close. */
+const exchange = Effect.fnUntraced(function*(page: Page.Page) {
+  yield* page.evaluateInMainWorld(() => (window as any).connect())
+  yield* page.evaluateInMainWorld(() => (window as any).release())
+  yield* page.evaluateInMainWorld(() => (window as any).closed)
+})
 
 /** How many connections one socket gives while a script watches it: the browser's own report too, where it has one. */
 const reports = Effect.map(supports("networkConnections"), (native) => (native ? 2 : 1))
@@ -106,6 +147,65 @@ export const webSocketObservation = (name: string, backend: Layer.Layer<Browser.
             assert.deepStrictEqual(
               [script, browser, seen.entries].map((each) => [...each].map((connection) => connection.observedBy)),
               [["script"], native ? ["browser"] : [], ["script"]]
+            )
+          }),
+        timeout
+      )
+
+      it.effect(
+        "records a HAR's WebSocket frames from the page script, and one source's alone",
+        () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            const page = yield* Browser.newPage()
+            const native = yield* supports("webSocketFrames")
+            if (!native) {
+              const error = yield* Effect.flip(Har.record(page, { content: "embed", webSocketFrames: true }))
+              assert.strictEqual(error._tag === "HarError" ? error.reason._tag : error._tag, "Unsupported")
+            }
+            const script = yield* Har.record(page, { content: "embed", webSocketFrames: { implementation: "script" } })
+            const browser = native ? yield* Har.record(page, { content: "embed", webSocketFrames: true }) : undefined
+            yield* page.goto(`${origin}/fixture?html=${encodeURIComponent(opener("/ws", "ping"))}`)
+            yield* exchange(page)
+            const out = directory()
+            const read = Effect.fnUntraced(function*(recording: Har.Recording, fileName: string) {
+              const file = path.join(out, fileName)
+              yield* recording.exportHar(file)
+              return handshakes(JSON.parse(fs.readFileSync(file, "utf8")).log.entries)
+            })
+            const once = (observedBy: "script" | undefined) =>
+              recordsHandshakes(name) ? [{ observedBy, messages: pingPong }] : []
+            assert.deepStrictEqual(yield* read(script, "script.har"), once("script"))
+            if (browser !== undefined) assert.deepStrictEqual(yield* read(browser, "browser.har"), once(undefined))
+          }),
+        timeout
+      )
+
+      it.effect(
+        "records a trace's WebSocket frames from the page script where the browser has none",
+        () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            const page = yield* Browser.newPage()
+            const native = yield* supports("webSocketFrames")
+            yield* page.observeWebSockets({ implementation: "script" })
+            const trace = yield* Trace.record(page, { network: true })
+            yield* page.goto(`${origin}/fixture?html=${encodeURIComponent(opener("/ws", "ping"))}`)
+            yield* exchange(page)
+            const file = path.join(directory(), "trace.zip")
+            yield* trace.exportTrace(file)
+            const files = yield* unzip(file)
+            const entries = (files.get("trace.network") ?? "").split("\n").filter((line) => line !== "")
+              .map((line) => JSON.parse(line).snapshot)
+            // Attached, as a trace's bodies are: the frames are a file of one message a line
+            const recorded = entries.filter((entry) => entry._resourceType === "webSocket").map((entry) => ({
+              observedBy: entry._observedBy,
+              messages: (files.get(entry.response.content._file) ?? "").split("\n").filter((line) => line !== "")
+                .map((line) => JSON.parse(line)).map((message: any) => [message.type, message.data])
+            }))
+            assert.deepStrictEqual(
+              recorded,
+              recordsHandshakes(name) ? [{ observedBy: native ? undefined : "script", messages: pingPong }] : []
             )
           }),
         timeout

@@ -1376,7 +1376,7 @@ interface Options {
   readonly resourcesDir?: string | undefined             // default none: attach writes one zip; with it, a plain HAR and each body a file there, inside the HAR's directory; InvalidInput without attach
   readonly detail?: "full" | "minimal" | undefined       // default "full"
   readonly url?: Url.Filter | undefined                   // default: every request; a RegExp or URLPattern object is not joined to baseURL
-  readonly webSocketFrames?: boolean | undefined         // default false; Unsupported on BiDi
+  readonly webSocketFrames?: boolean | { readonly implementation: "script" } | undefined   // default false; true is the browser's frames, Unsupported on BiDi; { implementation: "script" } watches the target through a page script while it records, as observeWebSockets does, and marks entries _observedBy: "script"; each recording takes one source's frames
   readonly inFlightAtStop?: "wait" | "markIncomplete" | undefined   // default "markIncomplete": stopping never waits unless asked
 }
 interface Recording extends Declaration.Registration {

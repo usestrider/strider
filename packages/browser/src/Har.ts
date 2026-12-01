@@ -8,10 +8,11 @@
  * @since 0.1.0
  */
 import * as Effect from "effect/Effect"
+import * as Exit from "effect/Exit"
 import * as Option from "effect/Option"
 import * as Predicate from "effect/Predicate"
 import * as Schema from "effect/Schema"
-import type * as Scope from "effect/Scope"
+import * as Scope from "effect/Scope"
 import * as Deadline from "./Deadline.ts"
 import type * as Declaration from "./Declaration.ts"
 import * as Diagnostics from "./Diagnostics.ts"
@@ -23,6 +24,7 @@ import * as Filters from "./internal/filters.ts"
 import * as Handles from "./internal/handles.ts"
 import * as HarImpl from "./internal/har.ts"
 import * as HarLog from "./internal/harLog.ts"
+import type * as Model from "./internal/model.ts"
 import * as Operation from "./internal/operation.ts"
 import * as Paths from "./internal/paths.ts"
 import * as ReasonCause from "./internal/reasonCause.ts"
@@ -30,6 +32,7 @@ import * as Recordings from "./internal/recordings.ts"
 import * as Spans from "./internal/spans.ts"
 import * as UrlPattern from "./internal/urlPattern.ts"
 import * as Watchable from "./internal/watchable.ts"
+import * as WebSocketObservations from "./internal/webSocketObservations.ts"
 import * as NetworkResponse from "./NetworkResponse.ts"
 import type * as Page from "./Page.ts"
 import * as Reason from "./Reason.ts"
@@ -101,11 +104,14 @@ export interface Options {
    */
   readonly url?: Url.Filter | undefined
   /**
-   * Record WebSocket frames; unsupported on BiDi.
+   * Record WebSocket frames: `true` as the browser reports them, which WebDriver BiDi can't, or
+   * `{ implementation: "script" }` as a page script reports them, on every backend, Firefox included. The script
+   * watches the recording's target for as long as it records, as `observeWebSockets` does, with the same limits,
+   * which its Gotchas list (`WebSocketObservation`).
    *
    * @default false
    */
-  readonly webSocketFrames?: boolean | undefined
+  readonly webSocketFrames?: boolean | { readonly implementation: "script" } | undefined
   /**
    * Whether stopping and exporting wait for requests still in flight, or mark them incomplete.
    *
@@ -227,7 +233,14 @@ export interface Recording extends Declaration.Registration {
  *   Stopping a recording with `remove` alone does not release its collection declaration; other active response
  *   collections on the page can also keep the wait enabled. Navigation started by page scripts or input is
  *   outside this coordination.
- * - `webSocketFrames` is `Unsupported` on WebDriver BiDi.
+ * - `webSocketFrames: true` is `Unsupported` on WebDriver BiDi, Firefox's protocol, which has no WebSocket frame
+ *   events. `webSocketFrames: { implementation: "script" }` records them there through a page script, which replaces
+ *   the page's `WebSocket` constructor while the recording runs: it sees only sockets opened after the recording
+ *   starts, through that constructor, reports messages rather than wire frames, and leaves out a message over 1 MiB.
+ *   `observeWebSockets`' Gotchas (`WebSocketObservation`) give the rest. Its entries carry `_observedBy: "script"`.
+ * - Each recording takes one source's frames, so a socket that both the browser and a page script report, as on
+ *   Chromium while `observeWebSockets` is in place, is recorded once: by the browser's report with `true`, and by
+ *   the script's with `{ implementation: "script" }`.
  * - Chromium keeps only the body a request's last hop sent, so an earlier hop's body that its event didn't carry,
  *   such as a file upload that a 307 redirected, is left out.
  *
@@ -302,9 +315,25 @@ export const record = (
         })
       ))
     }
-    if (options.webSocketFrames === true) {
+    const webSocketFrames = options.webSocketFrames
+    if (webSocketFrames === true) {
       yield* Filters.requires(runtime, "Har.record", "webSocketFrames").pipe(
         Effect.mapError((error) => fail(error.reason as HarErrorReason))
+      )
+    }
+    // The script watches the target for as long as the recording runs
+    const observing = yield* Scope.fork(scope)
+    if (typeof webSocketFrames === "object" && webSocketFrames !== null) {
+      yield* WebSocketObservations.register(
+        runtime,
+        found._tag === "Page"
+          ? (found.behind.entry as Model.PageEntry).contextEntry
+          : found.behind.entry as Model.ContextEntry,
+        found._tag === "Page" ? found.behind.entry as Model.PageEntry : undefined,
+        { implementation: webSocketFrames.implementation }
+      ).pipe(
+        Effect.mapError((error) => error._tag === "WebSocketObservationError" ? fail(error.reason) : error),
+        Scope.provide(observing)
       )
     }
     const scopeOf: Adapter.DeclarationScope = found._tag === "Page"
@@ -322,12 +351,16 @@ export const record = (
       content: options.content,
       requestBodies: true,
       matches,
-      webSocketFrames: options.webSocketFrames === true,
+      webSocketFrames: webSocketFrames === true
+        ? "browser"
+        : typeof webSocketFrames === "object" && webSocketFrames !== null
+        ? "script"
+        : undefined,
       inFlightAtStop: options.inFlightAtStop ?? "markIncomplete"
     }, scope)
     const info = runtime.model.adapter.info
     const recording: Recording = {
-      remove: stop,
+      remove: Effect.andThen(stop, Scope.close(observing, Exit.void)),
       entries: Watchable.make({
         ref: recorder.count,
         project: Option.some,
