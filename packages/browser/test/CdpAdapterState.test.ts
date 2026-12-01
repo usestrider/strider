@@ -4144,3 +4144,109 @@ describe("CDP response body chunks", () => {
       assert.strictEqual(state.streaming.size, 0)
     }))
 })
+
+describe("CDP shared worker script patterns", () => {
+  for (const phase of ["request", "auth"] as const) {
+    it.effect(`does not add an Other pattern when the ${phase} pattern already pauses every request`, () =>
+      Effect.gen(function*() {
+        const patterns: Array<unknown> = []
+        const wire = {
+          ...session,
+          send: (command: { method: string; params: { patterns?: ReadonlyArray<unknown> } }) => {
+            if (command.method === "Fetch.enable") patterns.push(...command.params.patterns!)
+            return Effect.succeed({})
+          }
+        } as unknown as ProtocolClient.Session
+        const { state, page, target } = yield* withPage(wire)
+        Object.assign(target, { page })
+        state.registry.add({ _tag: "UserContext", context: page.context.id }, {
+          _tag: "Intercept",
+          patterns: ["https://worker.test/data"],
+          phases: ["request"]
+        }, state.ids.registration())
+        state.registry.add({ _tag: "UserContext", context: page.context.id }, {
+          _tag: "Intercept",
+          patterns: ["*"],
+          phases: [phase]
+        }, state.ids.registration())
+        yield* Declare.carryIntercepts(state, target)
+        assert.deepStrictEqual(patterns, [
+          { urlPattern: "https://worker.test/data", requestStage: "Request" },
+          { urlPattern: "*", requestStage: "Request" }
+        ])
+      }).pipe(Effect.scoped))
+  }
+})
+
+it.effect("continues another pause while a shared worker script waits for its interception reply", () =>
+  Effect.gen(function*() {
+    const held = yield* Deferred.make<void>()
+    const otherContinued = yield* Deferred.make<void>()
+    const workerContinued = yield* Deferred.make<void>()
+    const wire = {
+      ...session,
+      send: (command: { method: string; params: { requestId: string } }) =>
+        Deferred.succeed(command.params.requestId === "worker-script" ? workerContinued : otherContinued, undefined)
+          .pipe(Effect.as({}))
+    } as unknown as ProtocolClient.Session
+    const { state, page, target } = yield* withPage(wire)
+    Object.assign(target, { page })
+    target.holdsWorkerScripts = true
+    state.targetsById.set("shared-worker", {
+      ...target,
+      kind: "shared_worker",
+      page: undefined,
+      interceptsWritten: held
+    })
+    const handlers = Obligations.register(Kit.handlers<State.Event>())
+    for (const [requestId, networkId] of [["worker-script", "shared-worker"], ["favicon", "favicon-network"]]) {
+      handlers.apply("Fetch.requestPaused", {
+        requestId,
+        networkId,
+        frameId: "T1",
+        resourceType: "Other",
+        request: sent(`${origin}/${requestId}`).request
+      }, { state, target })
+    }
+    yield* state.buffer.flush
+    yield* Deferred.await(otherContinued)
+    assert.isFalse(yield* Deferred.isDone(workerContinued))
+    yield* Deferred.succeed(held, undefined)
+    yield* Deferred.await(workerContinued)
+    assert.strictEqual(state.obligations.size, 0)
+    assert.strictEqual(state.pendingAttribution.size, 0)
+  }).pipe(Effect.scoped))
+
+it.effect("does not attribute an extra Other pause received before the Fetch.enable reply", () =>
+  Effect.gen(function*() {
+    const enabled = yield* Deferred.make<void>()
+    const reply = yield* Deferred.make<void>()
+    const wire = {
+      ...session,
+      send: (command: { method: string }) =>
+        command.method === "Fetch.enable"
+          ? Deferred.succeed(enabled, undefined).pipe(Effect.andThen(Deferred.await(reply)), Effect.as({}))
+          : Effect.succeed({})
+    } as unknown as ProtocolClient.Session
+    const { state, page, target } = yield* withPage(wire)
+    Object.assign(target, { page })
+    state.registry.add({ _tag: "UserContext", context: page.context.id }, {
+      _tag: "Intercept",
+      patterns: ["https://worker.test/data"],
+      phases: ["request"]
+    }, state.ids.registration())
+    const writing = yield* Declare.carryIntercepts(state, target).pipe(Effect.forkChild)
+    yield* Deferred.await(enabled)
+    Obligations.register(Kit.handlers<State.Event>()).apply("Fetch.requestPaused", {
+      requestId: "favicon",
+      networkId: "favicon-network",
+      frameId: "T1",
+      resourceType: "Other",
+      request: sent(`${origin}/favicon.ico`).request
+    }, { state, target })
+    yield* state.buffer.flush
+    yield* Deferred.succeed(reply, undefined)
+    yield* Fiber.join(writing)
+    assert.strictEqual(state.pendingAttribution.size, 0)
+    assert.strictEqual(state.obligations.size, 0)
+  }).pipe(Effect.scoped))
