@@ -367,10 +367,18 @@ export const snapshot = Effect.fnUntraced(function*(
             Effect.fail(failure.value._tag === "AdapterError" ? failure.value : Kit.protocolError(failure.value))
           )
         } else {
+          // A popup is paired as it's ready where its context emulates focus, which pairing gives it; operations on
+          // it wait for that, so none runs before its focus is given, and a refusal is what each fails with
+          const focusing = page.popup && focusEmulated(state, page)
+          const initialization = Deferred.makeUnsafe<void>()
+          if (focusing) page.initialization = initialization
           state.buffer.emit({ _tag: "PageReady", page: page.id })
           Deferred.doneUnsafe(page.ready, Effect.void)
-          // A popup is paired as it's ready where its context emulates focus, which pairing gives it
-          if (page.popup && focusEmulated(state, page)) state.buffer.start(pageHandleOf(state, page))
+          if (focusing) {
+            state.buffer.start(
+              pageHandleOf(state, page).pipe(Effect.ensuring(Deferred.succeed(initialization, undefined)))
+            )
+          }
         }
       }
       return state.buffer.flush

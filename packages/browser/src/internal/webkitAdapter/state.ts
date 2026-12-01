@@ -8,7 +8,7 @@
  * the target's own ids, as WebKit gave them.
  */
 import type * as Cache from "effect/Cache"
-import type * as Deferred from "effect/Deferred"
+import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Option from "effect/Option"
 import type * as Semaphore from "effect/Semaphore"
@@ -62,8 +62,15 @@ export interface PageEntry {
   /** The open dialog's obligation, so that only an open dialog is answered. */
   dialog: Adapter.ObligationId | undefined
   viewportFailure?: Adapter.AdapterError | undefined
-  /** Why the page couldn't keep the focus its context emulates, which its creation fails with. */
+  /**
+   * Why the page couldn't keep the focus its context emulates, which every operation on it but closing it fails with.
+   */
   focusFailure?: Adapter.AdapterError | undefined
+  /**
+   * Done once the adapter's own setup of a page it didn't create, such as a popup's focus, has settled; operations on
+   * the page wait for it.
+   */
+  initialization?: Deferred.Deferred<void> | undefined
   closing: L1Target.CloseReason | undefined
   ended: boolean
 }
@@ -413,8 +420,23 @@ export const placement = (page: PageEntry): Declarations.Placement => ({ page: p
 const pageGone = (state: State, id: L1Target.NavigableId) =>
   Kit.gone({ _tag: "Page", id }, state.endedPages.get(id) ?? new L1Target.Vanished({}))
 
-export const pageOf = (state: State, id: L1Target.NavigableId): Effect.Effect<PageEntry, Adapter.AdapterError> =>
+/** A live page, whether or not its setup settled: for closing it, which works whatever its setup came to. */
+export const livePageOf = (state: State, id: L1Target.NavigableId): Effect.Effect<PageEntry, Adapter.AdapterError> =>
   Kit.lookup(state.ids, state.pages, id, () => pageGone(state, id), (page) => !page.ended)
+
+/** The page once the adapter's setup of it has settled, failing with why where its setup failed. */
+export const initialized = (page: PageEntry): Effect.Effect<PageEntry, Adapter.AdapterError> => {
+  const settled = Effect.suspend(() =>
+    page.focusFailure === undefined ? Effect.succeed(page) : Effect.fail(page.focusFailure)
+  )
+  return Effect.suspend(() =>
+    page.initialization === undefined ? settled : Deferred.await(page.initialization).pipe(Effect.andThen(settled))
+  )
+}
+
+/** A live page to operate on, once its setup has settled. */
+export const pageOf = (state: State, id: L1Target.NavigableId): Effect.Effect<PageEntry, Adapter.AdapterError> =>
+  Effect.flatMap(livePageOf(state, id), initialized)
 
 export const frameById = (state: State, id: L1Target.NavigableId): Effect.Effect<FrameEntry, Adapter.AdapterError> =>
   Kit.lookup(

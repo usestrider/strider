@@ -13,7 +13,14 @@ import * as Page from "../../webkit-stock-protocol/Page.ts"
 import type * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import * as Declarations from "../declarations.ts"
-import { focusPage, pageHandleOf, processOfContext, resizeWindow } from "./automation.ts"
+import {
+  activateWindow,
+  confirmFocus,
+  focusEmulated,
+  pageHandleOf,
+  processOfContext,
+  resizeWindow
+} from "./automation.ts"
 import { overrideCapability } from "./capabilities.ts"
 import * as HostBridge from "./hostBridge.ts"
 import { type PageEntry, placement, type State, type TargetEntry } from "./state.ts"
@@ -63,14 +70,6 @@ const applyPageOverride = (
           if (natural !== undefined) yield* Viewport.confirm(process, handle, natural)
         }
       })
-    case "FocusEmulation":
-      // Released, a page keeps the focus it was given: there's no taking it back short of focusing another
-      return override?._tag === "FocusEmulation" && override.enabled
-        ? Effect.gen(function*() {
-          const handle = yield* pageHandleOf(state, page)
-          yield* focusPage(state, page, handle, yield* processOfContext(state, page.context))
-        })
-        : Effect.void
     default:
       return Effect.void
   }
@@ -190,6 +189,18 @@ const pagesInScope = (state: State, scope: Adapter.DeclarationScope) =>
 const targetsOf = (page: PageEntry) =>
   [page.target, page.provisional].filter((target): target is TargetEntry => target !== undefined && !target.ended)
 
+// Every page the scope's emulated focus covers is given focus, and only then checked, so a page not yet given focus
+// isn't taken for one that lost it. Released, a page keeps the focus it was given: there's no taking it back short of
+// focusing another
+const applyFocus = Effect.fnUntraced(function*(state: State, scope: Adapter.DeclarationScope) {
+  const pages = pagesInScope(state, scope).filter((page) => focusEmulated(state, page))
+  for (const page of pages) {
+    const handle = yield* pageHandleOf(state, page)
+    yield* activateWindow(handle, yield* processOfContext(state, page.context))
+  }
+  yield* confirmFocus(state, pages)
+})
+
 const applyDeclaration = (
   state: State,
   declaration: Adapter.Declaration,
@@ -199,6 +210,7 @@ const applyDeclaration = (
   switch (declaration._tag) {
     case "Override": {
       const kind = declaration.override._tag
+      if (kind === "FocusEmulation") return applyFocus(state, scope)
       return Effect.forEach(pagesInScope(state, scope), (page) => {
         const override = state.registry.overrides(placement(page)).get(kind)
         const applying = pageKinds.has(kind)

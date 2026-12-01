@@ -20,7 +20,17 @@ import * as WebKitAutomation from "../webkitAutomation.ts"
 import { navigateByScript } from "./navigation.ts"
 import { beforeNavigation } from "./network.ts"
 import { promptClosed, promptOpened } from "./obligations.ts"
-import { type ContextEntry, contextOf, frameById, type PageEntry, pageOf, placement, type State } from "./state.ts"
+import {
+  type ContextEntry,
+  contextOf,
+  frameById,
+  initialized,
+  livePageOf,
+  type PageEntry,
+  pageOf,
+  placement,
+  type State
+} from "./state.ts"
 import { withoutFragment } from "./tree.ts"
 import * as Viewport from "./viewport.ts"
 
@@ -116,6 +126,48 @@ export const focusEmulated = (state: State, page: PageEntry): boolean => {
   return focus?._tag === "FocusEmulation" && focus.enabled
 }
 
+const focusRefused = Kit.unsupported(
+  "emulation.focus",
+  "the display's window manager took focus from the context's other pages: emulated focus needs a display with no window manager, such as Xvfb"
+)
+
+/** Gives a page's window the system's focus. */
+export const activateWindow = (
+  handle: Automation.BrowsingContextHandle,
+  process: WebKitAutomation.Process
+) => automationOf(process, Automation.switchToBrowsingContext({ browsingContextHandle: handle }))
+
+/**
+ * Checks that each page still has focus. A page closed meanwhile is passed over; a page whose focus can't be read
+ * fails the check, as one that lost it does, since neither is confirmed.
+ */
+export const confirmFocus = Effect.fnUntraced(function*(state: State, pages: Iterable<PageEntry>) {
+  for (const page of pages) {
+    const handle = state.pageHandles.get(page)
+    if (page.ended || handle === undefined) continue
+    const process = yield* processOfContext(state, page.context)
+    const read = yield* automationOf(
+      process,
+      Automation.evaluateJavaScriptFunction({ browsingContextHandle: handle, function: hasFocus, arguments: [] })
+    ).pipe(Effect.map(({ result }) => resultOf(result)), Effect.result)
+    if (page.ended) continue
+    if (read._tag === "Failure") return yield* Effect.fail(read.failure)
+    if (Option.isNone(read.success) || typeof read.success.value !== "boolean") {
+      return yield* Effect.fail(Kit.unsupported(
+        "emulation.focus",
+        "a page of the context gave no focus state, so its emulated focus couldn't be confirmed"
+      ))
+    }
+    if (!read.success.value) return yield* Effect.fail(focusRefused)
+  }
+})
+
+/** The context's other live pages its emulated focus covers. */
+const otherFocusedPages = (state: State, page: PageEntry) =>
+  [...state.pages.values()].filter((other) =>
+    other !== page && other.context === page.context && !other.ended && focusEmulated(state, other)
+  )
+
 /**
  * Gives the page the system's focus, then checks its context's other focused pages kept theirs. Stock WebKit has no
  * focus emulation, but each page is a window of its own, and on a display with no window manager, such as Xvfb's,
@@ -128,22 +180,8 @@ export const focusPage = Effect.fnUntraced(function*(
   handle: Automation.BrowsingContextHandle,
   process: WebKitAutomation.Process
 ) {
-  yield* automationOf(process, Automation.switchToBrowsingContext({ browsingContextHandle: handle }))
-  for (const other of state.pages.values()) {
-    const otherHandle = state.pageHandles.get(other)
-    if (other === page || other.context !== page.context || other.ended || otherHandle === undefined) continue
-    if (!focusEmulated(state, other)) continue
-    const focused = yield* automationOf(
-      process,
-      Automation.evaluateJavaScriptFunction({ browsingContextHandle: otherHandle, function: hasFocus, arguments: [] })
-    ).pipe(Effect.map(({ result }) => resultOf(result)), Effect.orElseSucceed(() => Option.none()))
-    if (Option.isSome(focused) && focused.value === false) {
-      return yield* Effect.fail(Kit.unsupported(
-        "emulation.focus",
-        "the display's window manager took focus from the context's other pages: emulated focus needs a display with no window manager, such as Xvfb"
-      ))
-    }
-  }
+  yield* activateWindow(handle, process)
+  yield* confirmFocus(state, otherFocusedPages(state, page))
 })
 
 // Once paired: the page's declared viewport and focus, and a watch for its dialogs
@@ -438,7 +476,6 @@ export const createPageLaunched = Effect.fnUntraced(function*(state: State, id: 
     if (Option.isSome(found)) {
       const page = yield* pageOf(state, found.value)
       if (page.viewportFailure !== undefined) return yield* Effect.fail(page.viewportFailure)
-      if (page.focusFailure !== undefined) return yield* Effect.fail(page.focusFailure)
       const viewport = state.registry.overrides(placement(page)).get("Viewport")
       if (viewport?._tag === "Viewport") yield* Viewport.confirm(process, handle, viewport)
       return found.value
@@ -462,7 +499,7 @@ export const createPageLaunched = Effect.fnUntraced(function*(state: State, id: 
 
 export const closePageLaunched = Effect.fnUntraced(
   function*(state: State, id: L1Target.NavigableId, options: Adapter.ClosePage) {
-    const page = yield* pageOf(state, id)
+    const page = yield* livePageOf(state, id)
     if (options.runBeforeUnload) {
       return yield* Effect.fail(
         Kit.unsupported("close.runBeforeUnload", "stock WebKit's Automation closes a page without asking it")
@@ -479,7 +516,7 @@ export const activatePageLaunched = Effect.fnUntraced(function*(state: State, id
   const page = yield* pageOf(state, id)
   const handle = yield* pageHandleOf(state, page)
   const process = yield* processOfContext(state, page.context)
-  yield* automationOf(process, Automation.switchToBrowsingContext({ browsingContextHandle: handle }))
+  yield* activateWindow(handle, process)
 })
 
 /** A navigation the browser starts: Automation's, for a page; a child frame's by script. */
@@ -490,6 +527,7 @@ export const navigateLaunched = Effect.fnUntraced(function*(
   options: Adapter.NavigateOptions
 ) {
   const frame = yield* frameById(state, navigable)
+  yield* initialized(frame.page)
   if (frame.parent !== undefined) return yield* navigateByScript(state, navigable, url, options)
   if (Option.isSome(options.referrer)) {
     return yield* Effect.fail(
