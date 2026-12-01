@@ -2895,7 +2895,9 @@ export const contents = (
               if (
                 yield* isolatedRefused(Expect.toSatisfy(page.locator("#x"), () =>
                   true))
-              ) return
+              ) {
+                return
+              }
               const answered = yield* Deferred.make<void>()
               let finalized = false
               const releases: Array<boolean> = []
@@ -2913,13 +2915,17 @@ export const contents = (
               const satisfying = impl.satisfying.bind(impl)
               const checked = vi.spyOn(impl, "satisfying").mockImplementation((...args) =>
                 satisfying(...args).pipe(
-                  Effect.tap(() => Deferred.succeed(answered, undefined))
+                  Effect.tap(() =>
+                    Deferred.succeed(answered, undefined)
+                  )
                 )
               )
               const release = Runtime.releaseInDocument
               const releasing = vi.spyOn(Runtime, "releaseInDocument").mockImplementation((...args) =>
                 Effect.suspend(() => {
-                  if (args[2].op === "unwatch") releases.push(finalized)
+                  if (args[2].op === "unwatch") {
+                    releases.push(finalized)
+                  }
                   return release(...args)
                 })
               )
@@ -2965,7 +2971,8 @@ export const contents = (
             const page = yield* SharedContext.newPage
             yield* page.goto(fixtureUrl(origin, `<p id="x">waiting</p>`))
             if (
-              yield* isolatedRefused(Expect.toSatisfy(page.locator("#x"), () => true))
+              yield* isolatedRefused(Expect.toSatisfy(page.locator("#x"), () =>
+                true))
             ) {
               return
             }
