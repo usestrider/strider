@@ -10,9 +10,11 @@ import * as Declarations from "../src/internal/declarations.ts"
 import * as Focus from "../src/internal/webkitAdapter/automation.ts"
 import { declare } from "../src/internal/webkitAdapter/declare.ts"
 import * as State from "../src/internal/webkitAdapter/state.ts"
+import * as Tree from "../src/internal/webkitAdapter/tree.ts"
 import * as Targets from "../src/internal/webkitAdapter/targets.ts"
 import type * as WebKitAutomation from "../src/internal/webkitAutomation.ts"
 import * as Protocol from "../src/protocol/Protocol.ts"
+import * as L1Target from "../src/Target.ts"
 import type * as Automation from "../src/webkit-automation-protocol/Automation.ts"
 
 const declaration: Adapter.Declaration = { _tag: "Override", override: { _tag: "FocusEmulation", enabled: true } }
@@ -133,6 +135,33 @@ describe("WebKit focus confirmation", () => {
       assert.isTrue(settled, "failure must settle the gate")
       const operation = yield* State.pageOf(state, popup.id).pipe(Effect.exit)
       assert.strictEqual(operation._tag, "Failure", "settling the gate must preserve the pairing failure")
+    }))
+
+  it.effect("fails an operation waiting on a popup's setup once the popup closes", () =>
+    Effect.gen(function*() {
+      const f = yield* fixture(() => Effect.never)
+      const popup = f.second as State.PageEntry & { pageProxyId: string }
+      popup.initialization = yield* Deferred.make<void>()
+      popup.ready = yield* Deferred.make<void, Adapter.AdapterError>()
+      ;(popup as { main: unknown }).main = { id: popup.id, page: popup, children: new Set(), navigations: new Map() }
+      const state = {
+        ...f.state,
+        frames: new Map(),
+        navigables: new Map(),
+        endedPages: new Map(),
+        pagesByProxy: new Map(),
+        obligations: new Map(),
+        buffer: { emit: () => {}, later: () => {} }
+      } as unknown as State.State
+      const waiting = yield* Effect.forkChild(State.pageOf(state, popup.id))
+      yield* Effect.yieldNow
+      assert.strictEqual(waiting.pollUnsafe(), undefined, "the operation waits for the popup's setup")
+      Tree.endPage(state, popup, new L1Target.PageClosed({ by: "command" }), "closed")
+      yield* Effect.yieldNow
+      const exit = waiting.pollUnsafe()
+      assert.isDefined(exit, "the popup's closing ends the wait, whatever its setup is doing")
+      assert.strictEqual(exit!._tag, "Failure")
+      assert.include(JSON.stringify(exit), "PageClosed")
     }))
 
   it.effect("preserves an evaluation failure while checking another live page", () =>
