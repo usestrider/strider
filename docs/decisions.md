@@ -1829,7 +1829,8 @@ do not probe optional WebSocket hooks. Host commands use a reference captured at
 registrations in that realm and released after their drain or realm destruction. A page-global holder was rejected
 because an earlier page definition could intercept route tokens and commands; this does not make the main-world
 shim a security boundary. Silent emulation, speculative per-realm capacity, blocking dialogs, and
-always-on instrumentation were rejected.
+always-on instrumentation were rejected. A page's own routes rank above its context's in that shared holder, the
+newest matching route of the higher rank answering, as a page's request routes are asked before its context's.
 Optional installation follows [Pay for what you use](#pay-for-what-you-use).
 
 ## Existing-context storage replacement
