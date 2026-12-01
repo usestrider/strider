@@ -729,7 +729,9 @@ export interface ReloadOptions {
    */
   readonly waitUntil?: PageNavigation.LoadState | undefined
   /**
-   * Reload without the HTTP cache.
+   * Reload without the HTTP cache: the document and what it loads are fetched again with
+   * `cache-control: no-cache`. On Firefox, the page's cache is bypassed until the browser starts the reload, then
+   * set back to what the page's routes and overrides say, even if the reload fails or is interrupted.
    *
    * @default false
    */

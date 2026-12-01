@@ -362,7 +362,9 @@ const bypass = (state: State, at: Declarations.Placement) => {
  * Sets the cache behavior the declarations in force say. WebDriver BiDi sets it for the session or for top-level
  * browsing contexts, not for a user context: where a context or the browser wants the cache bypassed, the session
  * bypasses it, so the context's later pages do from their first request, and each page that wants otherwise is set
- * on its own, as the adapter first sees it and again whenever a declaration changes what it wants.
+ * on its own, as the adapter first sees it and again whenever a declaration changes what it wants. A page with a
+ * reload past the cache in flight bypasses it whatever its declarations say, since WebDriver BiDi's reload takes no
+ * other way to.
  */
 export const applyCache = (state: State): Effect.Effect<void, Protocol.ProtocolError> =>
   state.cache.lock.withPermits(1)(Effect.gen(function*() {
@@ -379,7 +381,7 @@ export const applyCache = (state: State): Effect.Effect<void, Protocol.ProtocolE
         state.cache.pages.delete(key)
         continue
       }
-      const wanted = bypass(state, placement(navigable))
+      const wanted = (state.cache.reloads.get(key) ?? 0) > 0 || bypass(state, placement(navigable))
       if (wanted === (state.cache.pages.get(key) ?? session)) continue
       yield* state.send(Network.setCacheBehavior({
         cacheBehavior: wanted ? "bypass" : "default",

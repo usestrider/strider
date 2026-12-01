@@ -317,7 +317,13 @@ export interface State extends Kit.Ending {
    * Setting the session's clears every page's. Its lock keeps one change at a time, each reading the registry
    * once the one before it has been sent.
    */
-  readonly cache: { bypass: boolean; readonly pages: Map<string, boolean>; readonly lock: Semaphore.Semaphore }
+  readonly cache: {
+    bypass: boolean
+    readonly pages: Map<string, boolean>
+    /** The reloads past the cache in flight, by page: each holds its page's cache bypassed until it ends */
+    readonly reloads: Map<string, number>
+    readonly lock: Semaphore.Semaphore
+  }
 }
 
 /** A connection's empty state, with its default context mapped to BiDi's `"default"`. */
@@ -386,7 +392,7 @@ export const make = (options: {
     preloads: [],
     unconfirmedPreloads: [],
     adopting: true,
-    cache: { bypass: false, pages: new Map(), lock: Semaphore.makeUnsafe(1) }
+    cache: { bypass: false, pages: new Map(), reloads: new Map(), lock: Semaphore.makeUnsafe(1) }
   }
   return state
 }
