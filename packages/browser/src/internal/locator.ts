@@ -1203,11 +1203,8 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
             for (let index = 0; index < list.length; index++) {
               if (FileInputImpl.source(list[index]!)._tag !== "Local") continue
               const path = given.files[index]!
-              const info = yield* owner.runtime.fileSystem.value.stat(path).pipe(Effect.option)
-              if (Option.isSome(info) && info.value.type === "Directory") {
-                // A folder for a directory input: refused before anything is sent where the browser can't take one
-                yield* this.requires("Locator.setInputFiles", "upload.folders", id)
-              } else if (Option.isNone(info)) {
+              const exists = yield* owner.runtime.fileSystem.value.exists(path).pipe(Effect.orElseSucceed(() => false))
+              if (!exists) {
                 return yield* Effect.fail(
                   this.error(
                     "Locator.setInputFiles",

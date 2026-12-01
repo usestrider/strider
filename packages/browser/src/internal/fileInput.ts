@@ -3,6 +3,7 @@ import * as Effect from "effect/Effect"
 import * as Encoding from "effect/encoding/Base64"
 import * as Mime from "effect/http/Mime"
 import * as Option from "effect/Option"
+import * as SubscriptionRef from "effect/SubscriptionRef"
 import type * as Diagnostics from "../Diagnostics.ts"
 import type * as FileInput from "../FileInput.ts"
 import * as Locator from "../Locator.ts"
@@ -52,6 +53,34 @@ export interface LocalMade {
 export type TransferFile = Made | LocalMade
 
 /** Select native paths for launched browsers and caller-side transfer for attached browsers. */
+/**
+ * Refuses a local folder, before anything is sent, where the browser takes files only (`upload.folders`). It reads
+ * the path through the captured `FileSystem`; without one, the adapter refuses it at its own boundary.
+ */
+const refuseFolders = Effect.fnUntraced(function*(
+  runtime: Runtime.Runtime,
+  sources: ReadonlyArray<Source>,
+  files: ReadonlyArray<string>
+) {
+  if (Option.isNone(runtime.fileSystem)) return
+  const capabilities = yield* SubscriptionRef.get(runtime.model.adapter.capabilities)
+  const entry = capabilities.entries.find((each) => each.name === "upload.folders")
+  if (entry === undefined || entry.status !== "unsupported") return
+  for (let index = 0; index < files.length; index++) {
+    if (sources[index]!._tag !== "Local") continue
+    const info = yield* runtime.fileSystem.value.stat(files[index]!).pipe(Effect.option)
+    if (Option.isSome(info) && info.value.type === "Directory") {
+      return yield* Effect.fail(
+        new Reason.Unsupported({
+          capability: "upload.folders",
+          backend: runtime.backend,
+          hint: entry.limitations.join("; ") || `${runtime.backend} takes files only`
+        })
+      )
+    }
+  }
+})
+
 export const prepare = Effect.fnUntraced(
   function*(runtime: Runtime.Runtime, files: ReadonlyArray<FileInput.FileInput>) {
     const sources = files.map(source)
@@ -81,13 +110,12 @@ export const prepare = Effect.fnUntraced(
         onSome: (path) => Effect.succeed(path.resolve(given))
       })
     if (paths.length > 0) {
-      return {
-        _tag: "Paths",
-        files: yield* Effect.forEach(
-          paths,
-          (from) => from._tag === "Remote" ? Effect.succeed(from.path) : resolve(from.path)
-        )
-      } as const
+      const files = yield* Effect.forEach(
+        paths,
+        (from) => from._tag === "Remote" ? Effect.succeed(from.path) : resolve(from.path)
+      )
+      yield* refuseFolders(runtime, paths, files)
+      return { _tag: "Paths", files } as const
     }
     const made = yield* Effect.forEach(
       sources,

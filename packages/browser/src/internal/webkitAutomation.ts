@@ -154,6 +154,11 @@ export interface Group {
   readonly launch: (options: ProcessOptions) => Effect.Effect<Process, Launch.LaunchError>
   /** A context's process, by its key. */
   readonly process: (key: string) => Process | undefined
+  /**
+   * Whether a path on the browser's host, which is this machine, is a folder: Automation's file input takes files
+   * only, and sets a folder as one empty, unnamed file
+   */
+  readonly isFolder: (path: string) => Effect.Effect<boolean>
 }
 
 const portRange = [49152, 65535] as const
@@ -693,6 +698,12 @@ export const start: (
     transport: pages.transport,
     first,
     launch: (options) => launch(options),
-    process: (key) => processes.get(key)
+    process: (key) => processes.get(key),
+    isFolder: (path) =>
+      Effect.flatMap(FileSystem.FileSystem, (fs) => fs.stat(path)).pipe(
+        Effect.map((info) => info.type === "Directory"),
+        Effect.orElseSucceed(() => false),
+        Effect.provideContext(context)
+      )
   } satisfies Group
 })

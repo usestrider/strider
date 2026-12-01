@@ -185,8 +185,10 @@ describe("FileInput across a connection", () => {
                 : source === "empty"
                 ? []
                 : FileInput.local(file)
+              // Without a captured FileSystem, a folder can't be told from a file here: the path goes to the adapter,
+              // which refuses it at its own boundary
               const failure = ownership === "launched"
-                ? folder || (source === "unreadable" && operation === "Locator.setInputFiles")
+                ? source === "folder" || (source === "unreadable" && operation === "Locator.setInputFiles")
                 : source === "missing-services" || unreadable || source === "mixed" ||
                   source === "changed-cardinality" ||
                   (source === "no-element" && operation === "FileChooser.choose")
@@ -258,6 +260,8 @@ describe("FileInput across a connection", () => {
                   paths,
                   source === "mixed"
                     ? [file, file]
+                    : source === "folder-without-services"
+                    ? [directory]
                     : [source === "unreadable" ? path.join(directory, "missing.txt") : file]
                 )
                 assert.strictEqual(
