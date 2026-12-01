@@ -979,6 +979,29 @@ describe("Firefox launcher", () => {
           assert.strictEqual(own["ui.allPointerCapabilities"], 6)
         }))
 
+      it.effect("writes the caller's preferences last, over the profile's and Strider's own", () =>
+        Effect.sync(() => {
+          const prefs = FirefoxLauncher.prefsFor({
+            profilePrefs: { "browser.startup.page": 0, "ui.allPointerCapabilities": 2 },
+            prefs: {
+              "browser.startup.page": 1,
+              "ui.primaryPointerCapabilities": 4,
+              "dom.testing.testutils.enabled": false,
+              "layout.css.devPixelsPerPx": "1.5"
+            }
+          })
+          assert.strictEqual(prefs["browser.startup.page"], 1)
+          assert.strictEqual(prefs["ui.primaryPointerCapabilities"], 4)
+          assert.strictEqual(prefs["ui.allPointerCapabilities"], 2)
+          assert.strictEqual(prefs["dom.testing.testutils.enabled"], false)
+          assert.strictEqual(prefs["network.proxy.allow_hijacking_localhost"], true)
+          assert.strictEqual(prefs["layout.css.devPixelsPerPx"], "1.5")
+          // Written last in user.js, so Firefox reads the caller's value after any other
+          assert.isTrue(
+            FirefoxLauncher.userJs(prefs).trimEnd().endsWith(`user_pref("layout.css.devPixelsPerPx", "1.5");`)
+          )
+        }))
+
       it.effect("keeps the preferences a profile of the caller's already sets, and replaces its own", () =>
         Effect.sync(() => {
           const prefs = { "browser.startup.page": 0 }

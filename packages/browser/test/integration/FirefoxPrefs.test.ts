@@ -1,0 +1,41 @@
+/** The preferences a Firefox launch takes, written to the profile's `user.js`, temporary or the caller's own. */
+import * as NodeServices from "@effect/platform-node/NodeServices"
+import * as NodeSocket from "@effect/platform-node/NodeSocket"
+import { assert, describe, layer } from "@effect/vitest"
+import { Browser } from "@usestrider/browser"
+import { Firefox } from "@usestrider/browser/firefox"
+import * as Effect from "effect/Effect"
+import * as FileSystem from "effect/FileSystem"
+import * as Layer from "effect/Layer"
+import { firefox } from "./browsers.ts"
+
+const timeout = 60_000
+const prefs = { "layout.css.devPixelsPerPx": "1.5" }
+
+const devicePixelRatio = Effect.scoped(Effect.gen(function*() {
+  const page = yield* Browser.newPage()
+  return yield* page.evaluateInMainWorld(() => globalThis.devicePixelRatio)
+}))
+
+describe("Firefox launch preferences", () => {
+  layer(Layer.mergeAll(NodeServices.layer, NodeSocket.layerWebSocketConstructor), { excludeTestServices: true })(
+    (it) => {
+      it.effect("sets the caller's preferences in a temporary profile", () =>
+        devicePixelRatio.pipe(
+          Effect.provide(Firefox.layer({ executablePath: firefox.executable, prefs })),
+          Effect.map((ratio) => assert.strictEqual(ratio, 1.5))
+        ), timeout)
+
+      it.effect("sets the caller's preferences in a profile directory of the caller's", () =>
+        Effect.gen(function*() {
+          const fs = yield* FileSystem.FileSystem
+          const profile = yield* fs.makeTempDirectoryScoped({ prefix: "strider-firefox-prefs-" })
+          const ratio = yield* devicePixelRatio.pipe(
+            Effect.provide(Firefox.layer({ executablePath: firefox.executable, userDataDir: profile, prefs }))
+          )
+          assert.strictEqual(ratio, 1.5)
+          assert.include(yield* fs.readFileString(`${profile}/user.js`), `user_pref("layout.css.devPixelsPerPx", "1.5");`)
+        }).pipe(Effect.scoped), timeout)
+    }
+  )
+})
