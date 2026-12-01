@@ -102,25 +102,11 @@ const readiness = (
   if (navigation !== undefined && !navigation.ended && startedAt !== undefined && params.timestamp < startedAt) {
     // Firefox stamps a delayed old-document load with the current navigation's identity.
     // Its timestamp, not its arrival or a matching destination URL, proves it predates that start.
-    if (
-      readiness === "complete" && document.navigation !== bidi && params.url === document.url &&
-      (document.committedAt === undefined || params.timestamp >= document.committedAt)
-    ) {
-      navigation.staleLoad = document.id
-    }
     return
   }
   if (bidi !== null) {
     const documentStart = document.navigationStarts?.get(bidi)
     if (documentStart !== undefined && params.timestamp < documentStart) return
-    // The same delayed load can arrive before the start of the identity it names: keep it for that start.
-    if (
-      navigation === undefined && documentStart === undefined && document.navigation !== bidi &&
-      readiness === "complete" && params.url === document.url &&
-      (document.committedAt === undefined || params.timestamp >= document.committedAt)
-    ) {
-      document.navigable.staleLoad = { bidi, timestamp: params.timestamp, document: document.id }
-    }
     if (document.navigation !== undefined && document.navigation !== bidi && documentStart === undefined) return
   }
   if (readiness === "interactive" && document.complete) {
@@ -138,7 +124,6 @@ const committed = (state: State, navigable: NavigableEntry, params: BrowsingCont
   const bidi = params.navigation ?? `committed:${navigable.bidi}:${url}`
   // A duplicate commit for the current document is not another document or outcome.
   if (navigable.document?.navigation === bidi) return
-  navigable.staleLoad = undefined
   const isError = errorPage(url)
   const known = state.navigations.get(bidi)
   const bound = navigable.commandNavigations.has(bidi)
@@ -211,8 +196,6 @@ const failed = (state: State, navigable: NavigableEntry, params: BrowsingContext
 }
 
 const started = (state: State, navigable: NavigableEntry, params: BrowsingContext.NavigationInfo) => {
-  const early = navigable.staleLoad
-  navigable.staleLoad = undefined
   if (params.navigation === null || state.navigations.has(params.navigation)) return
   const pending = [...new Set(navigable.navigations.values())].filter((entry) => !entry.ended && !entry.sameDocument)
   // Delivery can lag behind a newer start or a commit; old starts cannot replace newer work.
@@ -221,18 +204,16 @@ const started = (state: State, navigable: NavigableEntry, params: BrowsingContex
     pending.some((entry) => [...entry.starts.values()].some((timestamp) => params.timestamp < timestamp))
   ) return
   const previous = pending.length === 1 ? pending[0] : undefined
-  const staleDocument = previous?.staleLoad
-  for (const entry of pending) entry.staleLoad = undefined
   if (
-    previous !== undefined && staleDocument !== undefined && staleDocument === navigable.document?.id &&
-    previous.documentHop !== undefined && navigable.expected.list.length === 0 &&
+    previous !== undefined && previous.documentHop !== undefined && navigable.expected.list.length === 0 &&
     navigable.commandNavigations.size === 0 && navigable.navigationCommands.size <= 1 &&
     (navigable.navigationCommands.size === 0 || navigable.navigationCommands.has(previous.id)) &&
     params.timestamp > Math.max(...previous.starts.values()) &&
     Kit.normalize(previous.url) === Kit.normalize(intended(params.url ?? ""))
   ) {
-    // A delayed load can make Firefox allocate another wire identity without another document request.
-    // Correlate provisionally: a distinct document request for this identity separates it again.
+    // Firefox can restart a navigation under another wire identity without another document request, as after
+    // a delayed old-document load or over an interrupted load; that identity then commits the first one's
+    // response. Correlate provisionally: a distinct document request for this identity separates it again.
     previous.starts.set(params.navigation, params.timestamp)
     navigable.navigations.set(params.navigation, previous)
     state.navigations.set(params.navigation, previous)
@@ -248,10 +229,6 @@ const started = (state: State, navigable: NavigableEntry, params: BrowsingContex
     false
   )
   navigation.starts.set(params.navigation, params.timestamp)
-  if (
-    early !== undefined && early.bidi === params.navigation && early.timestamp < params.timestamp &&
-    early.document === navigable.document?.id
-  ) navigation.staleLoad = early.document
 }
 
 /** Resolves attribution only; no deferred event can start a competing navigation or commit a document. */
@@ -297,7 +274,6 @@ const resolveTerminals = (state: State, navigable: NavigableEntry) => {
       navigable.navigations.delete(bidi)
       if (state.navigations.get(bidi) === navigation) state.navigations.delete(bidi)
       navigation.starts.clear()
-      navigation.staleLoad = undefined
     }
   }
 }

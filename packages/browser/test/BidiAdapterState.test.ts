@@ -2282,7 +2282,7 @@ describe("BidiAdapter state", () => {
     }))
 
   for (const initial of [true, false]) {
-    it.effect(`handles an early stale load ${initial ? "on the initial document" : "followed by a known identity start"}`, () =>
+    it.effect(`correlates a same-URL restart after an early load ${initial ? "on the initial document" : "and a known identity's repeated start"}`, () =>
       Effect.gen(function*() {
         const { facts, page, state } = yield* withPage()
         const url = "http://example.test/next"
@@ -2313,11 +2313,11 @@ describe("BidiAdapter state", () => {
         const ends = facts.filter((fact) => fact._tag === "NavigationEnded").filter((fact) =>
           fact.navigation === navigation.id
         )
-        assert.deepStrictEqual(ends.map((fact) => fact.outcome._tag), [initial ? "Committed" : "Superseded"])
+        assert.deepStrictEqual(ends.map((fact) => fact.outcome._tag), ["Committed"])
       }))
   }
 
-  it.effect("discards an early stale load when its start is older than the active navigation", () =>
+  it.effect("ignores a delayed start older than the active navigation after a load naming it", () =>
     Effect.gen(function*() {
       const { page, state } = yield* withPage()
       const handlers = Navigation.register(Kit.handlers<State.Event>())
@@ -2328,37 +2328,16 @@ describe("BidiAdapter state", () => {
       event("browsingContext.navigationStarted", "current", 20)
       const current = state.navigations.get("current")!
       event("browsingContext.load", "old", 9)
-      assert.isDefined(page.staleLoad)
       event("browsingContext.navigationStarted", "old", 10)
-      assert.isUndefined(page.staleLoad)
       assert.isFalse(state.navigations.has("old"))
       assert.isFalse(current.ended)
-      assert.isUndefined(current.staleLoad)
+      assert.strictEqual(page.document!.url, "http://example.test/")
     }))
-
-  for (const first of ["start", "commit"] as const) {
-    it.effect(`discards a stale load kept for its start when another identity's ${first} comes first`, () =>
-      Effect.gen(function*() {
-        const { page, state } = yield* withPage()
-        const prior = "http://example.test/start"
-        const handlers = Navigation.register(Kit.handlers<State.Event>())
-        const event = (method: string, navigation: string, timestamp: number, url = "http://example.test/next") =>
-          handlers.apply(method, { context: "C1", navigation, url, timestamp }, { state })
-        event("browsingContext.navigationStarted", "prior", 1, prior)
-        event("browsingContext.navigationCommitted", "prior", 2, prior)
-        event("browsingContext.load", "A", 9, prior)
-        assert.deepStrictEqual(page.staleLoad, { bidi: "A", timestamp: 9, document: page.document!.id })
-        event(`browsingContext.navigation${first === "start" ? "Started" : "Committed"}`, "other", 10)
-        assert.isUndefined(page.staleLoad)
-        event("browsingContext.navigationStarted", "A", 11)
-        assert.isUndefined(state.navigations.get("A")!.staleLoad)
-      }))
-  }
 
   for (
     const competition of ["same-URL command", "page request", "fresh load", "other context", "no request"] as const
   ) {
-    it.effect(`preserves supersession after a stale load with ${competition}`, () =>
+    it.effect(`decides a same-URL second start after a load with ${competition}`, () =>
       Effect.gen(function*() {
         const { facts, page, state } = yield* withPage()
         const url = "http://example.test/fixture"
@@ -2389,7 +2368,11 @@ describe("BidiAdapter state", () => {
           fact.navigation === reserved
         )
         assert.lengthOf(ended, 1)
-        assert.strictEqual(ended[0]!.outcome._tag, "Superseded")
+        // Only a second start that commits with no document request of its own is the first one restarted.
+        assert.strictEqual(
+          ended[0]!.outcome._tag,
+          competition === "fresh load" || competition === "other context" ? "Committed" : "Superseded"
+        )
         if (second !== undefined && ended[0]!.outcome._tag === "Superseded") {
           assert.strictEqual(ended[0]!.outcome.by, second)
         }
@@ -2398,7 +2381,7 @@ describe("BidiAdapter state", () => {
       }))
   }
 
-  it.effect("ignores a delayed start older than the active navigation and clears its stale-load evidence", () =>
+  it.effect("ignores a delayed start older than the active navigation", () =>
     Effect.gen(function*() {
       const { facts, page, state } = yield* withPage()
       const handlers = Navigation.register(Kit.handlers<State.Event>())
@@ -2415,7 +2398,6 @@ describe("BidiAdapter state", () => {
       assert.lengthOf(facts.filter((fact) => fact._tag === "NavigationStarted"), 1)
       assert.isEmpty(state.navigations)
       assert.isEmpty(current.starts)
-      assert.isUndefined(current.staleLoad)
       assert.isEmpty(page.navigations)
     }))
 
@@ -2438,7 +2420,6 @@ describe("BidiAdapter state", () => {
       }, { state })
       Tree.removeNavigable(state, page, new Target.PageClosed({ by: "command" }), "test")
       assert.isEmpty(navigation.starts)
-      assert.isUndefined(navigation.staleLoad)
       assert.isEmpty(state.navigations)
     }))
 

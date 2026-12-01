@@ -101,15 +101,6 @@ export interface NavigableEntry extends Kit.NavigableNode<NavigableEntry> {
     | (Kit.Expected & { readonly bidi?: string | undefined; readonly aliases?: ReadonlySet<string> | undefined })
     | undefined
   readonly navigations: Map<string, NavigationEntry>
-  /**
-   * A load for the current document that names a wire identity not started yet: evidence that the load predates
-   * the navigation that identity starts, kept until the next start or commit.
-   */
-  staleLoad?: {
-    readonly bidi: string
-    readonly timestamp: number
-    readonly document: L1Target.DocumentId
-  } | undefined
   /** The documents it had, by URL: what a restore from the back/forward cache restores. */
   readonly past: Map<string, L1Target.DocumentId>
 }
@@ -141,8 +132,6 @@ export interface RealmEntry extends Kit.RealmNode {
 export interface NavigationEntry extends Kit.NavigationNode {
   /** Start timestamps for the wire identities currently correlated with this logical navigation. */
   readonly starts: Map<string, number>
-  /** A load assigned to this navigation that predates its start and belongs to the current document. */
-  staleLoad?: L1Target.DocumentId | undefined
   readonly bidi: string
   readonly navigable: NavigableEntry
   readonly url: string
