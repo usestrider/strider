@@ -58,7 +58,7 @@ export interface Setup {
 
 type Send = <M extends string, P, A>(command: Protocol.Command<M, P, A>) => Effect.Effect<void, Protocol.ProtocolError>
 
-/** A URL pattern no request matches: a scheme nothing uses. */
+/** A URL pattern no request matches: a scheme nothing uses, which keeps a worker's interceptor installed. */
 const nothing = "strider-intercepts-nothing:"
 
 // Requests fail offline, and `navigator.onLine` says so. Throttling is the same command, so the two are applied
@@ -484,19 +484,31 @@ const writeScripts = Effect.fnUntraced(function*(state: State, target: TargetEnt
   }
 })
 
+/** The targets whose `Fetch` domain is enabled. */
+const fetchEnabled = new WeakSet<TargetEntry>()
+
 const applyIntercepts = (
   state: State,
   target: TargetEntry,
   page: PageEntry,
-  on: Send = (command) => command.pipe(Protocol.on(target.session), Effect.asVoid)
-) => writeIntercepts(state, target, placement(page), page.context, on)
+  on?: Send
+) =>
+  writeIntercepts(
+    state,
+    target,
+    placement(page),
+    page.context,
+    on ?? ((command) => command.pipe(Protocol.on(target.session), Effect.asVoid)),
+    on === undefined
+  )
 
 const writeIntercepts = Effect.fnUntraced(function*(
   state: State,
   target: TargetEntry,
   where: Declarations.Placement,
   context: ContextEntry,
-  on: Send
+  on: Send,
+  live = false
 ) {
   const intercepts = state.registry.intercepts(where)
   const proxyAuth = context.proxy?.credentials !== undefined
@@ -519,15 +531,28 @@ const writeIntercepts = Effect.fnUntraced(function*(
       : []),
     ...intercepts.response.map((urlPattern) => ({ urlPattern, requestStage: "Response" as const }))
   ]
-  // Enabled from the target's start and never disabled, with a pattern no request matches while nothing
-  // intercepts. Enabled with no patterns, a page's first request after a route's Fetch.enable replied could go
-  // past the route, about once in forty under load, apparently while the interceptor was installed again; with
-  // the pattern kept, never in 160 (QUIRKS.md, Q46 and Q103). A request paused still has its decision to come.
-  const effective = patterns.length > 0 ? patterns : [{ urlPattern: nothing, requestStage: "Request" as const }]
-  yield* Fetch.enable({
-    patterns: effective,
-    handleAuthRequests: intercepts.auth.length > 0 || challenges || proxyAuth
-  }).pipe(on)
+  // Enabled only while a pattern needs it, since Chromium slows every request while its interceptor is installed,
+  // whatever it pauses. Enabled from disabled, the reply comes before the page has the interceptor: Chromium sends
+  // the frame its new loaders one way, so a request the page starts meanwhile goes past. A command the page answers
+  // after the reply travels behind those loaders, so a live target's declaration waits for one. A worker's
+  // loaders come by another route that no command is known to follow, so a worker keeps its interceptor
+  // installed from its start, with a pattern no request matches (QUIRKS.md, Q46 and Q103)
+  const worker = target.kind !== "page" && target.kind !== "iframe"
+  if (patterns.length === 0 && !worker) {
+    if (fetchEnabled.has(target)) {
+      yield* Fetch.disable().pipe(on)
+      fetchEnabled.delete(target)
+    }
+  } else {
+    yield* Fetch.enable({
+      patterns: patterns.length > 0 ? patterns : [{ urlPattern: nothing, requestStage: "Request" as const }],
+      handleAuthRequests: intercepts.auth.length > 0 || challenges || proxyAuth
+    }).pipe(on)
+    if (live && !worker && !fetchEnabled.has(target)) {
+      yield* Runtime.evaluate({ expression: "0" }).pipe(Protocol.on(target.session), Effect.asVoid)
+    }
+    fetchEnabled.add(target)
+  }
   target.intercepts = key
 })
 

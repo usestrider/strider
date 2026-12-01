@@ -1706,7 +1706,7 @@ describe("CDP restoration cleanup", () => {
             })
           )
           : Effect.sync(() => {
-            if (command.method === "Fetch.enable" || command.method === "Page.setInterceptFileChooserDialog") {
+            if (command.method === "Fetch.disable" || command.method === "Page.setInterceptFileChooserDialog") {
               sent.push(command.method)
             }
             return {}
@@ -1744,7 +1744,7 @@ describe("CDP restoration cleanup", () => {
           yield* Scope.close(lifetime, Exit.void)
           assert.deepStrictEqual(
             sent.sort(),
-            skipped ? [] : ["Fetch.enable", "Page.setInterceptFileChooserDialog"]
+            skipped ? [] : ["Fetch.disable", "Page.setInterceptFileChooserDialog"]
           )
         }))
     )
@@ -1764,10 +1764,10 @@ describe("CDP restoration cleanup", () => {
       const exit = yield* Effect.exit(Contexts.removeUserContext(state, context.id))
       assert.isTrue(Exit.isFailure(exit))
       assert.notStrictEqual(target.intercepts, staleKey, "interception was applied again")
-      assert.deepStrictEqual(sent.sort(), ["Fetch.enable", "Page.setInterceptFileChooserDialog"])
+      assert.deepStrictEqual(sent.sort(), ["Fetch.disable", "Page.setInterceptFileChooserDialog"])
     })))
 
-  for (const rejected of ["Browser.setDownloadBehavior", "Fetch.enable"]) {
+  for (const rejected of ["Browser.setDownloadBehavior", "Fetch.disable"]) {
     it.effect(`restores independent declarations after refused disposal even when ${rejected} rejects`, () =>
       Effect.scoped(Effect.gen(function*() {
         const sent: Array<string> = []
@@ -1803,7 +1803,7 @@ describe("CDP restoration cleanup", () => {
         assert.isTrue(Exit.isFailure(exit))
         assert.include(sent, "Page.setInterceptFileChooserDialog", "file chooser retraction is independent")
         if (rejected === "Browser.setDownloadBehavior") {
-          assert.include(sent, "Fetch.enable", "interception retraction is independent of downloads")
+          assert.include(sent, "Fetch.disable", "interception retraction is independent of downloads")
         }
       })))
   }

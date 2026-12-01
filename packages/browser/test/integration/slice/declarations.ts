@@ -1529,11 +1529,20 @@ export const declarations = (
               assert(Deadline.isTimeout(waited), String(waited))
               return
             }
+            let target = page
+            if (challenges === "partial") {
+              // Chromium cancels challenges only when asked, since pausing every document slows every request: by
+              // default the navigation fails, as the browser's own handling does headless
+              const failed = yield* Effect.flip(page.goto(`${origin}/auth`))
+              assert(Page.isPageError(failed) && failed.reason._tag === "NavigationFailed", String(failed))
+              assert.include(JSON.stringify(failed.reason), "ERR_INVALID_AUTH_CREDENTIALS")
+              target = yield* Browser.newPage({ cancelChallenges: true })
+            }
             // No route, no prompt: the 401 the server sent, as its page
-            const navigation = yield* page.goto(`${origin}/auth`)
+            const navigation = yield* target.goto(`${origin}/auth`)
             assert(navigation._tag === "Committed" && Option.isSome(navigation.response), navigation._tag)
             assert.strictEqual(navigation.response.value.status, 401)
-            yield* page.getByText("who are you?").pipe(Expect.toBeVisible)
+            yield* target.getByText("who are you?").pipe(Expect.toBeVisible)
             // A fetch's challenge too, where the backend pauses every challenge, not a document's alone
             if (challenges === "supported") {
               assert.deepStrictEqual(

@@ -1697,7 +1697,7 @@ describe("Chromium claims", () => {
 
       for (const mode of ["created", "reclaimed with no settings"] as const) {
         it.effect(
-          `a context ${mode} answers an unrouted HTTP challenge with the server's response`,
+          `a context ${mode} that cancels challenges answers an unrouted HTTP challenge with the server's response`,
           () =>
             Effect.gen(function*() {
               const browser = yield* launch
@@ -1726,13 +1726,13 @@ describe("Chromium claims", () => {
               yield* Effect.addFinalizer(() => Scope.close(old, Exit.void))
               const services = yield* Layer.buildWithScope(browser.connect, old)
               const claim = yield* Effect.gen(function*() {
-                const context = yield* api.UserContext.create({ reclaimable: true })
+                const context = yield* api.UserContext.create({ reclaimable: true, cancelChallenges: true })
                 return yield* api.UserContext.claim(context)
               }).pipe(Scope.provide(old), Effect.provide(services))
               yield* handoff(old)
               yield* Effect.scoped(Effect.gen(function*() {
                 const context = mode === "created"
-                  ? yield* api.UserContext.create({ reclaimable: true })
+                  ? yield* api.UserContext.create({ reclaimable: true, cancelChallenges: true })
                   : (yield* api.UserContext.reclaim(claim)).context
                 const page = yield* context.newPage
                 const exit = yield* page.goto(`http://127.0.0.1:${address.port}/auth`).pipe(

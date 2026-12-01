@@ -26,7 +26,7 @@ describe("Chromium route activation", () => {
           assertPinned("Chromium", (yield* Browser.Browser).info.version, chromium.version)
           const { origin } = yield* site
           const page = yield* Browser.newPage()
-          yield* page.goto(`${origin}/hello`)
+          yield* page.goto(`${origin}/hello`, { waitUntil: "load" })
           yield* page.evaluateInMainWorld(() => {
             const results: Array<{ at: number; text: string }> = []
             const started: Array<number> = []
