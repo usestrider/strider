@@ -2308,6 +2308,36 @@ describe("BidiAdapter state", () => {
       assert.isEmpty(page.pendingTerminals)
     }))
 
+  it.effect("releases an early document request when it is evicted without a navigation start", () =>
+    Effect.gen(function*() {
+      const { page, state } = yield* withPage()
+      const handlers = Network.register(Navigation.register(Kit.handlers<State.Event>()))
+      const request = (key: string, navigation: string | null) => {
+        const params = {
+          context: "C1",
+          navigation,
+          timestamp: 1,
+          redirectCount: 0,
+          isBlocked: false,
+          request: {
+            request: key,
+            url: "http://example.test/next",
+            method: "GET",
+            headers: [],
+            destination: navigation === null ? "" : "document",
+            bodySize: 0
+          }
+        }
+        handlers.apply("network.beforeRequestSent", params, { state })
+        handlers.apply("network.fetchError", { ...params, errorText: "NS_BINDING_ABORTED" }, { state })
+      }
+      request("early", "never-started")
+      assert.isTrue(page.earlyDocumentRequests.has("never-started"))
+      for (let index = 0; index < 1000; index++) request(`later-${index}`, null)
+      assert.isFalse(state.requests.has("early"))
+      assert.isFalse(page.earlyDocumentRequests.has("never-started"))
+    }))
+
   for (const order of ["before", "after"] as const) {
     it.effect(`separates a same-URL navigation whose own document request arrives ${order} its start`, () =>
       Effect.gen(function*() {
