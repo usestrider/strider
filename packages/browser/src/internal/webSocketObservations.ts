@@ -299,8 +299,17 @@ export const observe = (
           ),
         { discard: true }
       ).pipe(
-        // What was still open is reported no further
-        Effect.andThen(Effect.forEach([...open.keys()], overflow, { discard: true })),
+        // What was still open is reported no further: it ends as unobserved, not as closed
+        Effect.andThen(Effect.forEach(
+          [...open.entries()],
+          ([realm, sockets]) =>
+            Effect.forEach(
+              [...sockets.keys()],
+              (id) => report(realm, { _tag: "ConnectionUnobserved", connection: connectionId(token, realm, id) }),
+              { discard: true }
+            ),
+          { discard: true }
+        )),
         Effect.ensuring(Scope.close(bridgeScope, Exit.void)),
         Effect.ensuring(Effect.suspend(() => Effect.forEach([...handles.keys()], release, { discard: true }))),
         Effect.ensuring(Scope.close(scope, Exit.void)),

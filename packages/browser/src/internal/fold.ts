@@ -70,7 +70,8 @@ const defaultSettings: Model.ContextSettings = {
 /** How a target's end ends its event streams: normally when it was closed, or with `TargetGone` otherwise. */
 const endOf = (reason: Target.CloseReason): Events.End => ({
   normal: reason._tag === "PageClosed" || reason._tag === "UserContextRemoved" ||
-    reason._tag === "NetworkConnectionClosed" || reason._tag === "NetworkConnectionFailed",
+    reason._tag === "NetworkConnectionClosed" || reason._tag === "NetworkConnectionFailed" ||
+    reason._tag === "NetworkConnectionUnobserved",
   reason
 })
 
@@ -446,6 +447,10 @@ export const make = Effect.fnUntraced(function*(options: {
           reason: new Target.NetworkConnectionClosed({}),
           overflowed: true
         })
+        return
+      }
+      case "ConnectionUnobserved": {
+        yield* endConnection(connection, new Target.NetworkConnectionUnobserved({}))
         return
       }
       case "ConnectionClosed": {

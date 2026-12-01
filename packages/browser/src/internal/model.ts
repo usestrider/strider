@@ -335,6 +335,8 @@ export type ScriptConnectionFact =
   }
   | { readonly _tag: "ConnectionFailed"; readonly connection: NetworkConnection.Id; readonly error: string }
   | { readonly _tag: "ConnectionOverflowed"; readonly connection: NetworkConnection.Id }
+  /** The observation that reported it was removed while it was open. */
+  | { readonly _tag: "ConnectionUnobserved"; readonly connection: NetworkConnection.Id }
   | { readonly _tag: "ConnectionClosed"; readonly connection: NetworkConnection.Id }
 
 /** The events of a page: one channel per kind. */

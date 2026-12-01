@@ -8,6 +8,7 @@
 import { assert, describe, layer } from "@effect/vitest"
 import { Browser, Har, NetworkConnection, type Page, Trace } from "@usestrider/browser"
 import * as Effect from "effect/Effect"
+import * as Fiber from "effect/Fiber"
 import * as Zip from "effect/encoding/Zip"
 import type * as Layer from "effect/Layer"
 import * as Stream from "effect/Stream"
@@ -152,7 +153,7 @@ export const webSocketObservation = (name: string, backend: Layer.Layer<Browser.
         }), timeout)
 
       it.effect(
-        "settles a reported connection after observation removal and the socket closes",
+        "ends a reported connection as unobserved when its observation is removed while it is open",
         () =>
           Effect.gen(function*() {
             const { origin } = yield* site
@@ -162,10 +163,12 @@ export const webSocketObservation = (name: string, backend: Layer.Layer<Browser.
             const opened = yield* NetworkConnection.next(page, { observedBy: "script" })
             yield* page.evaluateInMainWorld(() => (window as any).connect())
             const connection = yield* opened
+            const frames = yield* Effect.forkChild(Stream.runCollect(yield* connection.frames))
             yield* registration.remove
+            // The socket is still open: its frames end, and its close says it was unobserved, not closed
+            yield* Fiber.join(frames)
+            assert.strictEqual((yield* connection.closed)._tag, "NetworkConnectionUnobserved")
             yield* page.evaluateInMainWorld(() => (window as any).release())
-            yield* page.evaluateInMainWorld(() => (window as any).closed)
-            yield* connection.closed
           }),
         timeout
       )
