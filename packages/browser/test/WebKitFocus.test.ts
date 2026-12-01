@@ -1,0 +1,95 @@
+import { assert, describe, it } from "@effect/vitest"
+import * as Effect from "effect/Effect"
+import * as Semaphore from "effect/Semaphore"
+import * as SubscriptionRef from "effect/SubscriptionRef"
+import type * as Adapter from "../src/internal/adapter.ts"
+import * as Kit from "../src/internal/adapterKit.ts"
+import * as Declarations from "../src/internal/declarations.ts"
+import * as Focus from "../src/internal/webkitAdapter/automation.ts"
+import { declare } from "../src/internal/webkitAdapter/declare.ts"
+import type * as State from "../src/internal/webkitAdapter/state.ts"
+import type * as WebKitAutomation from "../src/internal/webkitAutomation.ts"
+import * as Protocol from "../src/protocol/Protocol.ts"
+import type * as Automation from "../src/webkit-automation-protocol/Automation.ts"
+
+const declaration: Adapter.Declaration = { _tag: "Override", override: { _tag: "FocusEmulation", enabled: true } }
+
+const fixture = Effect.fnUntraced(function*(
+  send: (command: Protocol.Command<string, unknown, unknown>) => Effect.Effect<unknown, Protocol.ProtocolError>,
+  enabled = true
+) {
+  const ids = Kit.makeIds()
+  const context = { id: ids.userContext(), browserContextId: "context" } as State.ContextEntry
+  const first = { id: ids.navigable(), context, ended: false } as State.PageEntry
+  const second = { id: ids.navigable(), context, ended: false } as State.PageEntry
+  const handles = ["first", "second"] as Array<Automation.BrowsingContextHandle>
+  const registry = Declarations.make()
+  const scope: Adapter.DeclarationScope = { _tag: "UserContext", context: context.id }
+  if (enabled) registry.add(scope, declaration, ids.registration())
+  const process = { automation: { send } } as unknown as WebKitAutomation.Process
+  const state = {
+    ids,
+    registry,
+    pages: new Map([[first.id, first], [second.id, second]]),
+    pageHandles: new Map([[first, handles[0]!], [second, handles[1]!]]),
+    pairing: yield* Semaphore.make(1),
+    capabilities: yield* SubscriptionRef.make({ entries: [{ name: "emulation.focus", status: "supported" }] }),
+    automation: { process: () => process }
+  } as unknown as State.State
+  return { state, process, first, second, handles, scope }
+})
+
+describe("WebKit focus confirmation", () => {
+  it.effect("preserves an evaluation failure while checking another live page", () =>
+    Effect.gen(function*() {
+      const error = new Protocol.ProtocolError({
+        reason: new Protocol.Rejected({
+          method: "Automation.evaluateJavaScriptFunction",
+          reason: "Unrecognized",
+          code: -32000,
+          description: "JavaScriptError"
+        })
+      })
+      const f = yield* fixture((command) =>
+        command.method === "Automation.switchToBrowsingContext"
+          ? Effect.succeed({})
+          : Effect.fail(error)
+      )
+      const exit = yield* Focus.focusPage(f.state, f.second, f.handles[1]!, f.process).pipe(Effect.exit)
+      assert.strictEqual(exit._tag, "Failure", "a failed measurement does not confirm focus")
+    }))
+
+  it.effect("does not accept an evaluation without a boolean focus result", () =>
+    Effect.gen(function*() {
+      const f = yield* fixture(() => Effect.succeed({ result: "" }))
+      const exit = yield* Focus.focusPage(f.state, f.second, f.handles[1]!, f.process).pipe(Effect.exit)
+      assert.strictEqual(exit._tag, "Failure", "an absent result does not confirm focus")
+    }))
+
+  it.effect("surfaces a popup's recorded focus refusal on its next activation", () =>
+    Effect.gen(function*() {
+      const f = yield* fixture(() => Effect.succeed({}))
+      f.second.focusFailure = Kit.unsupported("emulation.focus", "the display cannot keep every page focused")
+      const exit = yield* Focus.activatePageLaunched(f.state, f.second.id).pipe(Effect.exit)
+      assert.strictEqual(exit._tag, "Failure", "popup initialization must not fail only in a warning")
+    }))
+
+  it.effect("focuses all existing pages before testing that they retained focus", () =>
+    Effect.gen(function*() {
+      const focused = new Set<string>()
+      const f = yield* fixture((command) =>
+        Effect.sync(() => {
+          const handle = (command.params as { browsingContextHandle: string }).browsingContextHandle
+          if (command.method === "Automation.switchToBrowsingContext") {
+            focused.add(handle)
+            return {}
+          }
+          return { result: JSON.stringify(focused.has(handle)) }
+        }), false)
+      // On a display without a window manager, each window keeps focus once activated.
+      const exit = yield* declare(f.state, f.scope, declaration).pipe(Effect.scoped, Effect.exit)
+      assert.strictEqual(exit._tag, "Success")
+      assert.strictEqual(focused.size, 2)
+      assert.strictEqual(f.state.registry.all().length, 0, "release removes the focus declaration")
+    }))
+})
