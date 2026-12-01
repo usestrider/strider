@@ -238,7 +238,9 @@ export const startNavigation = (
   type: Adapter.InitiatedAs,
   sameDocument: boolean,
   /** A command's expectation, already taken; null means no match, undefined takes one here. */
-  taken?: { readonly id: PageNavigation.Id; readonly initiatedAs: Adapter.InitiatedAs } | null
+  taken?: { readonly id: PageNavigation.Id; readonly initiatedAs: Adapter.InitiatedAs } | null,
+  /** Whether it was seen starting; one first seen as it commits started before those in flight. */
+  started = true
 ): NavigationEntry => {
   const bound = navigable.commandNavigations.get(bidi)
   navigable.commandNavigations.delete(bidi)
@@ -259,7 +261,7 @@ export const startNavigation = (
   }
   // An unannounced terminal event can be older than a navigation already in flight,
   // even when its command reply supplied an identity. Only a start supersedes that navigation.
-  if (!sameDocument && taken !== null) {
+  if (!sameDocument && taken !== null && started) {
     // A navigable has one cross-document navigation at a time: a new one replaces the one in flight
     for (const pending of Array.from(navigable.navigations.values())) {
       if (!pending.sameDocument) {

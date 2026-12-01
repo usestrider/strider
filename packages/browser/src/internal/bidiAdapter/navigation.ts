@@ -169,8 +169,9 @@ const committed = (state: State, navigable: NavigableEntry, params: BrowsingCont
     }
     return
   }
+  // A navigation never seen starting began before the ones in flight, so its commit doesn't supersede them
   const navigation = known ??
-    startNavigation(state, navigable, bidi, intended(url), "crossDocument", false, isError ? null : undefined)
+    startNavigation(state, navigable, bidi, intended(url), "crossDocument", false, isError ? null : undefined, false)
   const document = commit(
     state,
     navigable,
