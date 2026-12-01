@@ -1,8 +1,11 @@
 import { assert, describe, it } from "@effect/vitest"
 import { Browser } from "@usestrider/browser"
 import * as Effect from "effect/Effect"
+import * as Exit from "effect/Exit"
+import { runInNewContext } from "node:vm"
 import * as BidiAdapter from "../src/internal/bidiAdapter.ts"
 import * as Contexts from "../src/internal/bidiAdapter/contexts.ts"
+import * as Declare from "../src/internal/bidiAdapter/declare.ts"
 import type { State } from "../src/internal/bidiAdapter/state.ts"
 import * as SystemAccess from "../src/internal/bidiAdapter/systemAccess.ts"
 
@@ -76,5 +79,81 @@ describe("Firefox's privileged channel", () => {
       } as unknown as State
       yield* Contexts.removeUserContext(state, "c1" as never)
       assert.deepStrictEqual(sent, ["observer off", "browser.removeUserContext"])
+    }))
+})
+
+describe("Firefox scripts-off confirmation", () => {
+  it.effect("does not accept a privileged script exception as a closed tab", () =>
+    Effect.gen(function*() {
+      const context = { id: "c1", bidi: "uc-1", removing: false }
+      const page = { id: "p1", bidi: "tab-1", context, removed: false }
+      Object.assign(page, { page })
+      const state = {
+        contexts: new Map([["c1", context]]),
+        navigables: new Map([["tab-1", page]]),
+        navigablesById: new Map([["p1", page]]),
+        systemAccess: { _tag: "Present", chrome: "chrome-1" },
+        registry: {
+          all: () => [],
+          overrides: () => new Map([["JavaScriptEnabled", { _tag: "JavaScriptEnabled", enabled: false }]])
+        },
+        send: () =>
+          Effect.succeed({
+            type: "exception",
+            realm: "r",
+            exceptionDetails: {
+              text: "BrowsingContext.allowJavascript setter failed",
+              lineNumber: 0,
+              columnNumber: 0,
+              exception: { type: "error" },
+              stackTrace: { callFrames: [] }
+            }
+          })
+      } as unknown as State
+      const result = yield* Declare.applyKind(state, "JavaScriptEnabled", { _tag: "Page", page: "p1" as never }).pipe(
+        Effect.exit
+      )
+      assert.isTrue(Exit.isFailure(result), "a failed privileged write must fail the emulation")
+    }))
+
+  it.effect("reads back the switch when the new-tab observer sets it", () =>
+    Effect.gen(function*() {
+      let observer: { observe(bc: unknown): void } | undefined
+      const state = {
+        send: (command: { params: { expression: string } }) =>
+          Effect.sync(() => {
+            const value = runInNewContext(command.params.expression, {
+              window: {},
+              ChromeUtils: { importESModule: () => ({ UserContextManager: { getInternalIdById: () => 7 } }) },
+              Services: {
+                obs: {
+                  addObserver: (value: typeof observer) => {
+                    observer = value
+                  }
+                }
+              }
+            })
+            return { type: "success", realm: "r", result: { type: "boolean", value } }
+          })
+      } as unknown as State
+      yield* SystemAccess.observe(state, "chrome-1" as never, "uc-1", true)
+      let reads = 0
+      let enabled = true
+      const tab = {
+        isContent: true,
+        parent: null,
+        originAttributes: { userContextId: 7 },
+        get allowJavascript() {
+          reads++
+          return enabled
+        },
+        set allowJavascript(value: boolean) {
+          enabled = value
+        }
+      }
+      assert.isDefined(observer)
+      observer!.observe(tab)
+      assert.isFalse(enabled)
+      assert.isAbove(reads, 0, "the observer must confirm the switch before the first document")
     }))
 })
