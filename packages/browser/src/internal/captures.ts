@@ -196,7 +196,8 @@ const animationsStopped = <A, E>(
 
 /**
  * Covers what each locator matches with a box of `color`, in its frame's document, adding each document drawn in
- * to `documents`. A locator that matches nothing masks nothing: a mask isn't a target.
+ * to `documents`, and each that drew a box to `drawn`. A locator that matches nothing masks nothing: a mask isn't a
+ * target.
  */
 const drawMasks = (
   runtime: Runtime.Runtime,
@@ -205,6 +206,7 @@ const drawMasks = (
   color: string,
   token: string,
   documents: Set<Target.DocumentId>,
+  drawn: Set<Target.DocumentId>,
   operation: string,
   record: Operation.Record
 ): Effect.Effect<void, Page.PageError | Target.TargetGone | Deadline.Timeout> =>
@@ -213,6 +215,7 @@ const drawMasks = (
       if (!(locator instanceof LocatorImpl.LocatorImpl) || locator.owner.page.id !== page.id) {
         return yield* Effect.die(new Error("Page.screenshot: a mask's locator belongs to another page"))
       }
+      let target: Target.DocumentId | undefined
       const answer = yield* Runtime.sendRouted(
         runtime,
         page,
@@ -220,10 +223,16 @@ const drawMasks = (
         record.id,
         record.budget.at,
         // Owned before the request can draw, so a capture cut short before the reply still removes its boxes
-        (document) => documents.add(document)
+        (document) => {
+          target = document
+          documents.add(document)
+        }
       ).pipe(Effect.mapError(failed(operation, record)))
       const response = answer.response
-      if (response._tag === "Masked") return
+      if (response._tag === "Masked") {
+        if (response.count > 0 && target !== undefined) drawn.add(target)
+        return
+      }
       if (response._tag === "InvalidColor") {
         return yield* Effect.fail(invalid(operation, record.id, "maskColor", "a CSS color", `${color} isn't one`))
       }
@@ -277,7 +286,7 @@ const applyStyle = (
   })
 
 /**
- * Waits, within the operation's deadline, until each document a capture drew into has rendered a frame with what it
+ * Waits, within the operation's deadline, until each of `documents` has rendered a frame with what the capture
  * drew, since a capture composites the frames each document last rendered: a frame in a renderer process of its
  * own, as a cross-site iframe is in Chromium, doesn't render one for the capture. A document that went has nothing
  * to wait for.
@@ -301,15 +310,16 @@ const painted = (
   )
 
 /**
- * Removes a capture's masks and stylesheet from every document it may have put them in, and waits until each has
- * rendered a frame without them; a document that went took them with it. One that doesn't answer within 5 seconds
- * keeps them, and the capture's own result stays as it is.
+ * Removes a capture's masks and stylesheet from every document it may have put them in, and waits until each of
+ * `drawn` has rendered a frame without them; a document that went took them with it. One that doesn't answer
+ * within 5 seconds keeps them, and the capture's own result stays as it is.
  */
 const removeDrawings = (
   runtime: Runtime.Runtime,
   page: Model.PageEntry,
   token: string,
   documents: ReadonlySet<Target.DocumentId>,
+  drawn: ReadonlySet<Target.DocumentId>,
   id: Diagnostics.OperationId
 ): Effect.Effect<void> =>
   Effect.forEach(
@@ -318,7 +328,9 @@ const removeDrawings = (
       Runtime.sendToDocument(runtime, page, document, { op: "unmask", token }, id).pipe(
         Effect.andThen(Runtime.sendToDocument(runtime, page, document, { op: "unstyle", token }, id)),
         // Rendered without them before the capture returns, so a capture after it that draws nothing can't show them
-        Effect.andThen(Runtime.sendToDocument(runtime, page, document, { op: "painted" }, id)),
+        Effect.andThen(
+          drawn.has(document) ? Runtime.sendToDocument(runtime, page, document, { op: "painted" }, id) : Effect.void
+        ),
         // Interruptible inside the release, so the bound can end it
         Effect.interruptible,
         BrowserClock.timeoutOption(5000),
@@ -483,12 +495,17 @@ export const screenshot = (
       : Effect.suspend(() => {
         const token = `${id}:${++capturesDrawn}`
         return Effect.acquireUseRelease(
-          Effect.sync(() => new Set<Target.DocumentId>()),
-          (documents) =>
+          // Each document the capture may have drawn in, and those it drew what the page shows in: a mask's box, or
+          // the caller's style. The caret's stylesheet alone shows only in the focused field
+          Effect.sync(() => ({ documents: new Set<Target.DocumentId>(), drawn: new Set<Target.DocumentId>() })),
+          ({ documents, drawn }) =>
             Effect.gen(function*() {
               // The style first, since it can move what the element's box and the masks are measured from
               if (css !== "") {
                 yield* applyStyle(runtime, page, css, caret === "hide", token, documents, operation, record)
+                if (options?.style !== undefined && options.style !== "") {
+                  for (const each of documents) drawn.add(each)
+                }
               }
               return yield* still(Effect.gen(function*() {
                 const clip = yield* areaClip
@@ -499,14 +516,15 @@ export const screenshot = (
                   options?.maskColor ?? "#FF00FF",
                   token,
                   documents,
+                  drawn,
                   operation,
                   record
                 )
-                yield* painted(runtime, page, documents, operation, record)
+                yield* painted(runtime, page, drawn, operation, record)
                 return yield* shoot(clip)
               }))
             }),
-          (documents) => removeDrawings(runtime, page, token, documents, id)
+          ({ documents, drawn }) => removeDrawings(runtime, page, token, documents, drawn, id)
         )
       })
     const shoot = Effect.fnUntraced(function*(clip: Option.Option<Box>) {

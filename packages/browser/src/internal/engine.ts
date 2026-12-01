@@ -549,9 +549,8 @@ export type Request =
   | { readonly op: "unstyle"; readonly token: string }
   /**
    * Answers once the document has rendered a frame with what it holds now: after its second animation frame from
-   * the request, by when the first has been painted. A hidden document renders none, so it answers at once, as
-   * does a frame its observer last found outside the top page's viewport, which renders none or few; one not yet
-   * known answers once its observer reports it outside.
+   * the request, by when the first has been painted. A hidden document renders none, so it answers at once, and
+   * a frame outside the top page's viewport, which renders none or few, once its observer reports it there.
    */
   | { readonly op: "painted" }
 
@@ -5512,37 +5511,23 @@ export function engine(render: (root: SnapNode) => string) {
     }
     return count
   }
-  // Whether the document's root is in the top page's viewport, as its observer last reported, from the engine's
-  // first request: a frame outside it renders no frames, or, in Firefox, one a second, so `painted` doesn't wait
-  // on it. Each report that it isn't ends the waits begun before it
-  let view: { readonly root: Element; inView: boolean | undefined; readonly waits: Set<() => void> } | undefined
-  const watchView = () => {
-    const root = dom.documentElement(document)
-    if (root === null || view?.root === root) return
-    const watched = { root, inView: undefined as boolean | undefined, waits: new Set<() => void>() }
-    view?.waits.forEach((done) => done())
-    view = watched
-    new IntersectionObserver((entries) => {
-      const entry = entries[entries.length - 1]
-      if (entry === undefined) return
-      watched.inView = entry.isIntersecting
-      if (!entry.isIntersecting) watched.waits.forEach((done) => done())
-    }).observe(root)
-  }
   const painted = async (): Promise<Response> => {
-    // The first frame's callbacks run before it is painted, and the second's once it has been
+    // The first frame's callbacks run before it is painted, and the second's once it has been. A frame outside the
+    // top page's viewport renders none in Chromium, and one a second in Firefox, so its observer's first report
+    // that it is outside ends the wait
     if (dom.visibilityState(document) === "hidden") return { _tag: "Painted" }
-    watchView()
-    const watched = view
-    if (watched === undefined || watched.inView === false) return { _tag: "Painted" }
+    const root = dom.documentElement(document)
     await new Promise<void>((resolve) => {
       let frame = 0
+      const observer = root === null ? undefined : new IntersectionObserver((entries) => {
+        if (entries.some((entry) => !entry.isIntersecting)) done()
+      })
       const done = () => {
-        watched.waits.delete(done)
+        observer?.disconnect()
         cancelFrame(frame)
         resolve()
       }
-      watched.waits.add(done)
+      if (root !== null) observer!.observe(root)
       frame = onFrame(() => {
         frame = onFrame(done)
       })
@@ -5622,7 +5607,6 @@ export function engine(render: (root: SnapNode) => string) {
   const run = async (text: string): Promise<string> => {
     const request = JSON.parse(text) as Request
     clearTreeCaches()
-    watchView()
     try {
       switch (request.op) {
         case "validationStart":
