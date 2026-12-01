@@ -1071,12 +1071,19 @@ export const toSatisfy = (locator: Locator.ReadonlyLocator, fn: Function, args: 
           )
       }
       // The page's locator handlers: a callback's typed failure fails the expectation with it, and its own
-      // Timeout or TargetGone is the expectation's, as in the other locator expectations
+      // Timeout or TargetGone is the expectation's, as in the other locator expectations; the expectation's own
+      // deadline passing while it waits for them cuts the check off
+      type Handled =
+        | { readonly _tag: "Handled"; readonly ran: boolean }
+        | { readonly _tag: "HandlerFailed"; readonly reason: Reason.LocatorHandlerFailed }
+        | { readonly _tag: "Expired" }
       const handle = dispatch.handle.pipe(
-        Effect.map((ran) => ({ _tag: "Handled" as const, ran })),
+        Effect.map((ran): Handled => ({ _tag: "Handled", ran })),
         Effect.catch((failure) =>
           failure._tag === "Reason" && failure.reason._tag === "LocatorHandlerFailed"
-            ? Effect.succeed({ _tag: "HandlerFailed" as const, reason: failure.reason as Reason.LocatorHandlerFailed })
+            ? Effect.succeed<Handled>({ _tag: "HandlerFailed", reason: failure.reason as Reason.LocatorHandlerFailed })
+            : failure._tag === "Deadline"
+            ? Effect.succeed<Handled>({ _tag: "Expired" })
             : Effect.fail(impl.sendFailure(operation, failure, record))
         )
       )
@@ -1133,6 +1140,7 @@ export const toSatisfy = (locator: Locator.ReadonlyLocator, fn: Function, args: 
             const outcome = yield* handle
             busy = false
             if (outcome._tag === "HandlerFailed") return outcome.reason
+            if (outcome._tag === "Expired") return "expired" as const
           }
           return undefined
         })
@@ -1157,7 +1165,8 @@ export const toSatisfy = (locator: Locator.ReadonlyLocator, fn: Function, args: 
                 : yield* Effect.as(Fiber.interrupt(fiber), undefined)
               return {
                 checked: raced._tag === "Checked" ? raced.checked : Option.none(),
-                failure: reason
+                // The deadline passing while the handlers ran is the check's cut-off, which `checked` says
+                failure: reason === "expired" ? undefined : reason
               }
             })).pipe(Effect.ensuring(stop))
           })
@@ -1172,6 +1181,7 @@ export const toSatisfy = (locator: Locator.ReadonlyLocator, fn: Function, args: 
           // Registered locator handlers run before each check, as they do in the other locator expectations' rounds
           const before = yield* handle
           if (before._tag === "HandlerFailed") return yield* failed(before.reason)
+          if (before._tag === "Expired") return yield* cutOff()
           // A check the expectation's deadline cut off is one that didn't finish
           const { checked, failure: handlerFailure } = yield* check()
           if (handlerFailure !== undefined) return yield* failed(handlerFailure)

@@ -388,7 +388,7 @@ describe("Expect in the page while locator handlers are registered", () => {
       assert.deepStrictEqual(error.history.map((entry) => entry.value), ["about:blank"])
     })).pipe(Effect.provide(Browser.layerTest(""))))
 
-  it.effect("preserves a callback's emitted Timeout when its inherited deadline expires after a check", () =>
+  it.effect("passes a Timeout a round raises after a check through unwrapped", () =>
     Effect.scoped(Effect.gen(function*() {
       const page = yield* Browser.newPage()
       const entered = yield* Deferred.make<void>()
@@ -405,7 +405,8 @@ describe("Expect in the page while locator handlers are registered", () => {
           )
         )
       }).pipe(Operation.named("Callback.wait"))
-      // Isolate delivery of the callback error from the cooperative round's competing outer timer.
+      // The round raises the Timeout itself, not through the handlers' wait, whose own expiry is the round's
+      // deadline: what reaches the expectation as a Timeout is the step's and passes through.
       const pending = yield* ExpectImpl.handlerURL(page, "https://example.test/", undefined, () =>
         ++rounds === 1
           ? Effect.succeed<Engine.Response>({
