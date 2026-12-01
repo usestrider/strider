@@ -1549,7 +1549,8 @@ export const declarations = (
             const page = yield* SharedContext.newPage
             const registered = page.route(
               `${origin}/auth`,
-              () => Route.provideCredentials({ username: "strider", password: Redacted.make("secret") }),
+              () =>
+                Route.provideCredentials({ username: "strider", password: Redacted.make("secret") }),
               {
                 phase: "auth"
               }
@@ -1573,7 +1574,8 @@ export const declarations = (
           }
           yield* Effect.scoped(Effect.gen(function*() {
             const page = yield* SharedContext.newPage
-            yield* page.route(`${origin}/auth`, () => Route.continue, { phase: "auth" })
+            yield* page.route(`${origin}/auth`, () =>
+              Route.continue, { phase: "auth" })
             yield* page.goto(`${origin}/auth`)
             yield* page.getByText("who are you?").pipe(Expect.toBeVisible)
           }))
