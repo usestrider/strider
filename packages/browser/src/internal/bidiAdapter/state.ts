@@ -114,6 +114,13 @@ export interface NavigableEntry extends Kit.NavigableNode<NavigableEntry> {
   } | undefined
   /** The documents it had, by URL: what a restore from the back/forward cache restores. */
   readonly past: Map<string, L1Target.DocumentId>
+  /**
+   * For a new top-level tab whose scripts-off switch is being confirmed: done once the confirmation has decided, and
+   * a defect naming the switch when it found scripts on. `createPage` waits on it.
+   */
+  confirmation?: Deferred.Deferred<void> | undefined
+  /** Whether the last finished write of this tab's scripts switch, through Firefox's privileged channel, set it on. */
+  scriptsWritten?: boolean | undefined
 }
 
 export interface DocumentEntry {

@@ -286,6 +286,7 @@ const applyScriptsSwitch = Effect.fnUntraced(function*(
     if (read !== undefined && read !== enabled) {
       return yield* Effect.die(new Error(`BrowsingContext.allowJavascript stayed ${read} on ${page.bidi}`))
     }
+    page.scriptsWritten = enabled
   }
 })
 
@@ -356,7 +357,9 @@ export const applyKind = (
       }))
     case "JavaScriptEnabled":
       // Firefox's own switch when the launch opened its privileged channel; the standard command otherwise
-      if (state.systemAccess._tag === "Present") return applyScriptsSwitch(state, scope, state.systemAccess.chrome)
+      if (state.systemAccess._tag === "Present") {
+        return SystemAccess.serialized(state, applyScriptsSwitch(state, scope, state.systemAccess.chrome))
+      }
       return state.send(Emulation.setScriptingEnabled({
         enabled: override?._tag === "JavaScriptEnabled" && !override.enabled ? false : null,
         ...where

@@ -486,6 +486,12 @@ export const createPage = Effect.fnUntraced(function*(state: State, id: UserCont
   // again before the command answers, so a setting of its own is sent again now
   state.cache.pages.delete(created.context)
   yield* Kit.protocol(applyCache(state))
+  // In a user context with scripts off, the page is returned once Firefox's switch is confirmed off on it, and a
+  // switch found on is the defect naming it
+  if (navigable.confirmation !== undefined) {
+    yield* Deferred.await(navigable.confirmation)
+    if (navigable.removed) return yield* Effect.fail(Kit.gone({ _tag: "Browser" }, new L1Target.Vanished({})))
+  }
   return navigable.id
 })
 

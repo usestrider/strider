@@ -4,6 +4,7 @@ import * as Cause from "effect/Cause"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
+import * as Fiber from "effect/Fiber"
 import { runInNewContext } from "node:vm"
 import * as BidiAdapter from "../src/internal/bidiAdapter.ts"
 import * as Contexts from "../src/internal/bidiAdapter/contexts.ts"
@@ -87,6 +88,57 @@ describe("Firefox's privileged channel", () => {
       assert.deepStrictEqual(sent, ["observer off", "browser.removeUserContext"])
     }))
 })
+
+/**
+ * A scripts-off context with a new page whose switch reads `true`: the confirmation's answer waits on `gate`, and
+ * `sent` lists the confirmation and each write of the switch in the order the browser got them.
+ */
+const confirming = () => {
+  const facts: Array<{ readonly _tag: string }> = []
+  const sent: Array<string> = []
+  const gate = Deferred.makeUnsafe<void>()
+  const started = Deferred.makeUnsafe<void>()
+  const context = { id: "c1", bidi: "uc-1", removing: false }
+  const page = { id: "p1", bidi: "tab-1", context, removed: false, closing: undefined, parent: undefined }
+  Object.assign(page, { page })
+  const registry = Declarations.make()
+  registry.add({ _tag: "UserContext", context: context.id as never }, {
+    _tag: "Override",
+    override: { _tag: "JavaScriptEnabled", enabled: false }
+  }, "context-off" as never)
+  const answer = (result: unknown) => ({ type: "success", realm: "r", result })
+  const state = {
+    registry,
+    contexts: new Map([["c1", context]]),
+    navigables: new Map([["tab-1", page]]),
+    navigablesById: new Map([["p1", page]]),
+    systemAccess: { _tag: "Present", chrome: "chrome-1" },
+    send: (command: { readonly params: { readonly expression: string } }) => {
+      const expression = command.params.expression
+      if (expression.includes("const observers")) {
+        return Effect.succeed(answer({ type: "boolean", value: expression.includes("if (true)") }))
+      }
+      if (expression.includes("bc.allowJavascript = true")) {
+        sent.push("write on")
+        return Effect.succeed(answer({ type: "boolean", value: true }))
+      }
+      sent.push("confirm")
+      return Deferred.succeed(started, undefined).pipe(
+        Effect.andThen(Deferred.await(gate)),
+        Effect.as(answer({ type: "string", value: "it read back true" }))
+      )
+    },
+    buffer: { run: (facts: () => void) => Effect.sync(facts), emit: (fact: never) => void facts.push(fact) }
+  } as unknown as State
+  return { state, facts, page, sent, gate, started }
+}
+
+/** Declares scripts on for the context, as `declare` does before it applies the declaration. */
+const turnOn = (state: State) =>
+  state.registry.add({ _tag: "UserContext", context: "c1" as never }, {
+    _tag: "Override",
+    override: { _tag: "JavaScriptEnabled", enabled: true }
+  }, "context-on" as never)
 
 describe("Firefox scripts-off confirmation", () => {
   it.effect("does not accept a privileged script exception as a closed tab", () =>
@@ -191,33 +243,35 @@ describe("Firefox scripts-off confirmation", () => {
       assert.include(facts[0]!.description, "tab-1")
     }))
 
-  it.effect("reports a new page ready when its context turned scripts back on while it was confirmed", () =>
+  it.effect("reports a new page ready when a declaration set its switch on before its confirmation", () =>
     Effect.gen(function*() {
-      const facts: Array<{ readonly _tag: string }> = []
-      const context = { id: "c1", bidi: "uc-1", removing: false }
-      const page = { id: "p1", bidi: "tab-1", context, removed: false }
-      let enabled = false
-      const state = {
-        systemAccess: { _tag: "Present", chrome: "chrome-1" },
-        registry: {
-          overrides: () => new Map([["JavaScriptEnabled", { _tag: "JavaScriptEnabled", enabled }]])
-        },
-        send: (command: { params: { expression: string } }) =>
-          Effect.sync(() => {
-            // A declaration turning scripts on lands first, and sets the tab's switch to `true`
-            enabled = true
-            const tab = { allowJavascript: true }
-            const value = runInNewContext(command.params.expression, {
-              window: {},
-              ChromeUtils: { importESModule: () => ({ NavigableManager: { getBrowsingContextById: () => tab } }) }
-            })
-            return { type: "success", realm: "r", result: { type: typeof value, value } }
-          }),
-        buffer: { run: (facts: () => void) => Effect.sync(facts), emit: (fact: never) => void facts.push(fact) }
-      } as unknown as State
-      assert.isTrue(SystemAccess.scriptsOff(state, page as never))
+      const { state, facts, page, sent, gate } = confirming()
+      yield* Deferred.succeed(gate, undefined)
+      turnOn(state)
+      yield* Declare.applyKind(state, "JavaScriptEnabled", { _tag: "UserContext", context: "c1" as never })
       yield* SystemAccess.confirmNewPage(state, page as never)
+      assert.deepStrictEqual(sent, ["write on", "confirm"])
       assert.deepStrictEqual(facts.map((fact) => fact._tag), ["PageReady"])
+    }))
+
+  it.effect("applies a declaration made while a confirmation is pending after it, so the failure stands", () =>
+    Effect.gen(function*() {
+      const { state, facts, page, sent, gate, started } = confirming()
+      const confirmation = yield* SystemAccess.confirmNewPage(state, page as never).pipe(Effect.forkChild)
+      yield* Deferred.await(started)
+      // The registry holds the declaration before its write, which must wait for the confirmation
+      turnOn(state)
+      const applied = yield* Declare.applyKind(state, "JavaScriptEnabled", {
+        _tag: "UserContext",
+        context: "c1" as never
+      }).pipe(Effect.forkChild)
+      for (let i = 0; i < 10; i++) yield* Effect.yieldNow
+      assert.deepStrictEqual(sent, ["confirm"])
+      yield* Deferred.succeed(gate, undefined)
+      yield* Fiber.join(confirmation)
+      yield* Fiber.join(applied)
+      assert.deepStrictEqual(sent, ["confirm", "write on"])
+      assert.deepStrictEqual(facts.map((fact) => fact._tag), ["PageInitializationFailed"])
     }))
 })
 

@@ -400,6 +400,39 @@ export const make = Effect.fnUntraced(function*(options: {
         state.status._tag === "InProgress" ? { ...state, status: { _tag: "Canceled" } } : state
     )
 
+  /**
+   * Pages a backend added held until their `PageReady`: known, so the facts about them fold, but not yet in their
+   * context's pages, the page list or their opener's popups. One whose initialization failed is never published.
+   */
+  const heldPages = new Map<
+    Target.NavigableId,
+    { readonly entry: Model.PageEntry; readonly opener: Option.Option<Model.PageEntry>; url: Url.Url }
+  >()
+
+  /** Reports a page: to its opener, as a popup, and in its context's pages and the page list. */
+  const publishPage = Effect.fnUntraced(
+    function*(entry: Model.PageEntry, opener: Option.Option<Model.PageEntry>, url: Url.Url) {
+      // A popup is reported to its opener, when the backend names one; before the context's pages change, so a
+      // caller woken by that change subscribes after it, as with every event
+      if (Option.isSome(opener)) {
+        const known = placeholder(url) ? Option.none<Url.Url>() : Option.some(url)
+        const event: Model.PopupEvent = { page: entry, url: yield* cell(known) }
+        const published = Events.publish(opener.value.events.popup, event)
+        if (Option.isNone(known)) {
+          popupUrls.set(entry.id, { channel: opener.value.events.popup, entry: published, url: event.url })
+        }
+      }
+      // Forked, since a scope that already closed runs the release at once, and the fold must not wait on the
+      // browser
+      const owner = entry.state.getUnsafe().owner
+      if (Option.isSome(owner)) {
+        yield* Scope.addFinalizer(owner.value, options.release(entry, owner.value)).pipe(Effect.forkIn(modelScope))
+      }
+      yield* update(entry.contextEntry.state, (state) => ({ ...state, pages: [...state.pages, entry] }))
+      yield* update(pageList, (list) => [...list, entry])
+    }
+  )
+
   const endPage = Effect.fnUntraced(function*(page: Model.PageEntry, reason: Target.CloseReason) {
     if (page.contextEntry.timings !== undefined) {
       for (const hop of hops.values()) {
@@ -412,6 +445,7 @@ export const make = Effect.fnUntraced(function*(options: {
       }
     }
     pages.delete(page.id)
+    heldPages.delete(page.id)
     page.contextEntry.storageSources?.origins.delete(page.id)
     if (page.opener === undefined && Option.isSome(page.openerId)) {
       const waiting = awaitingOpener.get(page.openerId.value)
@@ -650,23 +684,21 @@ export const make = Effect.fnUntraced(function*(options: {
             else waiting.add(entry)
           }
           resolveOpener(fact.page, entry)
-          // A popup is reported to its opener, when the backend names one; before the
-          // context's pages change, so a caller woken by that change subscribes after it, as with every event
-          if (Option.isSome(opener)) {
-            const known = placeholder(fact.url) ? Option.none<Url.Url>() : Option.some(fact.url)
-            const event: Model.PopupEvent = { page: entry, url: yield* cell(known) }
-            const published = Events.publish(opener.value.events.popup, event)
-            if (Option.isNone(known)) {
-              popupUrls.set(fact.page, { channel: opener.value.events.popup, entry: published, url: event.url })
-            }
-          }
-          // Forked, since a scope that already closed runs the release at once, and the fold must not wait on the
-          // browser
-          if (Option.isSome(owner)) {
-            yield* Scope.addFinalizer(owner.value, options.release(entry, owner.value)).pipe(Effect.forkIn(modelScope))
-          }
-          yield* update(context.state, (state) => ({ ...state, pages: [...state.pages, entry] }))
-          yield* update(pageList, (list) => [...list, entry])
+          // Known at once, so the facts about it fold, but published only once it is ready when the backend says so
+          if (fact.held === true) heldPages.set(fact.page, { entry, opener, url: fact.url })
+          else yield* publishPage(entry, opener, fact.url)
+          return
+        }
+        case "PageReady": {
+          const held = heldPages.get(fact.page)
+          if (held === undefined) return
+          heldPages.delete(fact.page)
+          yield* publishPage(held.entry, held.opener, held.url)
+          return
+        }
+        case "PageInitializationFailed": {
+          // Never published: a page that failed to initialize is not reported usable
+          heldPages.delete(fact.page)
           return
         }
         case "FrameAdded": {
@@ -694,6 +726,8 @@ export const make = Effect.fnUntraced(function*(options: {
         }
         case "NavigationStarted": {
           // A popup's first navigation says where it was opened to
+          const held = heldPages.get(fact.navigable)
+          if (held !== undefined && placeholder(held.url)) held.url = fact.url
           const pending = popupUrls.get(fact.navigable)
           if (pending !== undefined && !placeholder(fact.url)) {
             popupUrls.delete(fact.navigable)

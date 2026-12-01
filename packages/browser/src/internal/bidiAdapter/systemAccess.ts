@@ -10,8 +10,10 @@
  * @internal
  */
 import * as Cause from "effect/Cause"
+import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
+import * as Semaphore from "effect/Semaphore"
 import * as BrowsingContext from "../../bidi-protocol/BrowsingContext.ts"
 import * as Script from "../../bidi-protocol/Script.ts"
 import type { NavigableEntry, State } from "./state.ts"
@@ -175,41 +177,76 @@ export const confirmTab = (state: State, chrome: BrowsingContext.BrowsingContext
     `new tab ${context}`
   )
 
-/** Whether a new top-level tab opens in a user context with scripts off, which its observer turned off. */
+let locks: WeakMap<State, Semaphore.Semaphore> | undefined
+
+/**
+ * Runs `effect` alone among the writes and confirmations of the scripts switch, so a confirmation compares what it
+ * reads with a setting whose write has finished, never with a declaration the registry holds but hasn't applied.
+ */
+export const serialized = <A, E, R>(state: State, effect: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> => {
+  locks ??= new WeakMap()
+  let lock = locks.get(state)
+  if (lock === undefined) {
+    lock = Semaphore.makeUnsafe(1)
+    locks.set(state, lock)
+  }
+  return lock.withPermits(1)(effect)
+}
+
+/** Whether a new top-level tab opens with scripts off, its own and its user context's declarations together. */
 export const scriptsOff = (state: State, page: NavigableEntry) => {
-  const override = state.registry.overrides({ context: page.context.id }).get("JavaScriptEnabled")
+  const override = state.registry.overrides({ page: page.id, context: page.context.id }).get("JavaScriptEnabled")
   return state.systemAccess._tag === "Present" && override?._tag === "JavaScriptEnabled" && !override.enabled
 }
 
 /**
- * Reports a new top-level tab in a user context with scripts off ready once its switch is confirmed off, or fails
- * it with the defect naming the switch, so no page is handed out running scripts. The answer is judged by what the
- * context wants when it arrives: a context that has turned scripts back on meanwhile has its page ready. A tab gone
- * by then is left to its removal.
+ * Confirms a new top-level tab in a user context with scripts off, which its observer turned off, before the tab
+ * is published or `createPage` returns it: `PageReady` once its switch reads `false`, and otherwise
+ * `PageInitializationFailed` with the defect naming the switch, which `createPage` dies with, so no page is handed
+ * out running scripts. It runs alone among the switch's writes: a failed answer is waived only when a declaration's
+ * write has since set this tab's switch on and read it back, never for a declaration not yet applied. A tab gone by
+ * then is left to its removal.
  */
-export const confirmNewPage = (state: State, page: NavigableEntry) =>
-  (state.systemAccess._tag === "Present"
-    ? confirmTab(state, state.systemAccess.chrome, page.bidi)
-    : Effect.die(
-      new Error(
-        `Firefox's privileged channel closed before BrowsingContext.allowJavascript on ${page.bidi} was confirmed`
-      )
-    )).pipe(
-      Effect.exit,
-      Effect.flatMap((exit) =>
-        state.buffer.run(() => {
-          if (page.removed || (Exit.isSuccess(exit) && exit.value === undefined)) return
-          // A declaration that turned scripts back on while this was pending set the tab and read it back itself
-          if (Exit.isSuccess(exit) || !scriptsOff(state, page)) {
-            state.buffer.emit({ _tag: "PageReady", page: page.id })
-            return
-          }
-          const error = Cause.squash(exit.cause)
-          state.buffer.emit({
-            _tag: "PageInitializationFailed",
-            page: page.id,
-            description: error instanceof Error ? error.message : String(error)
+export const confirmNewPage = (state: State, page: NavigableEntry) => {
+  let failure: unknown
+  return serialized(
+    state,
+    (state.systemAccess._tag === "Present"
+      ? confirmTab(state, state.systemAccess.chrome, page.bidi)
+      : Effect.die(
+        new Error(
+          `Firefox's privileged channel closed before BrowsingContext.allowJavascript on ${page.bidi} was confirmed`
+        )
+      )).pipe(
+        Effect.exit,
+        Effect.flatMap((exit) =>
+          state.buffer.run(() => {
+            if (page.removed || (Exit.isSuccess(exit) && exit.value === undefined)) return
+            // A declaration that turned this tab's scripts on set the switch and read it back itself
+            if (Exit.isSuccess(exit) || page.scriptsWritten === true) {
+              state.buffer.emit({ _tag: "PageReady", page: page.id })
+              return
+            }
+            failure = Cause.squash(exit.cause)
+            state.buffer.emit({
+              _tag: "PageInitializationFailed",
+              page: page.id,
+              description: failure instanceof Error ? failure.message : String(failure)
+            })
           })
-        })
+        )
       )
-    )
+  ).pipe(Effect.onExit((exit) =>
+    Effect.sync(() => {
+      if (page.confirmation === undefined) return
+      Deferred.doneUnsafe(
+        page.confirmation,
+        failure !== undefined
+          ? Effect.die(failure)
+          : Exit.isSuccess(exit)
+          ? Effect.void
+          : Effect.die(new Error(`BrowsingContext.allowJavascript on ${page.bidi} was never confirmed`))
+      )
+    })
+  ))
+}

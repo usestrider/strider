@@ -353,6 +353,7 @@ export const addNavigable = (state: State, info: {
   }
   state.navigables.set(info.context, navigable)
   state.navigablesById.set(navigable.id, navigable)
+  const confirming = parent === undefined && SystemAccess.scriptsOff(state, navigable)
   if (parent === undefined) {
     const openerId = info.originalOpener === null
       ? Option.none<L1Target.NavigableId>()
@@ -369,7 +370,8 @@ export const addNavigable = (state: State, info: {
         : info.originalOpener === null
         ? { _tag: "Created" }
         : { _tag: "Opened", opener: openerId },
-      url: Urls.reported(info.url)
+      url: Urls.reported(info.url),
+      held: confirming
     })
   } else {
     parent.children.add(navigable)
@@ -385,10 +387,12 @@ export const addNavigable = (state: State, info: {
     "bidi:browsingContext.contextCreated"
   )
   // BiDi scopes declarations natively, so a new page is ready as it appears, but for Firefox's scripts-off
-  // switch, which an observer sets outside BiDi: it is ready once the switch is confirmed off
+  // switch, which an observer sets outside BiDi: it is held, published and returned once the switch is confirmed off
   if (parent === undefined) {
-    if (SystemAccess.scriptsOff(state, navigable)) state.buffer.later(SystemAccess.confirmNewPage(state, navigable))
-    else state.buffer.emit({ _tag: "PageReady", page: navigable.id })
+    if (confirming) {
+      navigable.confirmation = Deferred.makeUnsafe<void>()
+      state.buffer.later(SystemAccess.confirmNewPage(state, navigable))
+    } else state.buffer.emit({ _tag: "PageReady", page: navigable.id })
   }
   return navigable
 }

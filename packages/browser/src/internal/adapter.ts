@@ -242,6 +242,11 @@ export type Fact =
     readonly kind: "tab" | "popup"
     readonly origin: PageOrigin
     readonly url: Url.Url
+    /**
+     * The page is published only at its `PageReady`, and never after a `PageInitializationFailed`; until then its
+     * facts fold, but it isn't among its context's pages or its opener's popups.
+     */
+    readonly held?: boolean | undefined
   }
   | { readonly _tag: "PageReady"; readonly page: Target.NavigableId }
   | { readonly _tag: "PageInitializationFailed"; readonly page: Target.NavigableId; readonly description: string }
