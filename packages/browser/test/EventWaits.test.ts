@@ -35,7 +35,9 @@ describe("Event waits at their target's end", () => {
           level: "log",
           text: "last words",
           location: Option.none(),
+          stackTrace: [],
           origin: { _tag: "Page", page: id },
+          frame: Option.some(id),
           source: { _tag: "Page", method: "log" },
           at: 0 as ConsoleMessage.ConsoleMessage["at"],
           timestamp: DateTime.makeUnsafe(0)

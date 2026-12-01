@@ -3,9 +3,15 @@
   "upstream": [
     "event:WebSocket.close"
   ],
-  "status": "missing",
-  "api": [],
-  "notes": "NetworkConnection observes connections, frame streams and a closed effect; it has no arbitrary event dispatcher or immediate boolean closed-state query.",
+  "status": "has",
+  "api": [
+    {
+      "module": "NetworkConnection",
+      "symbol": "NetworkConnection.closed",
+      "url": "/docs/api/browser/NetworkConnection#NetworkConnection.closed"
+    }
+  ],
+  "notes": "A connection's closed waits for its end and gives the reason; the caller already holds the connection it awaits.",
   "capabilities": [],
   "audit": {
     "sources": [

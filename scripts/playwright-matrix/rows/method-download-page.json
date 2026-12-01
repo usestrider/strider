@@ -3,10 +3,18 @@
   "upstream": [
     "method:Download.page"
   ],
-  "status": "missing",
-  "api": [],
-  "notes": "Download exposes bytes, status, completion, saveAs and cancellation. It does not expose this file-path, deletion or originating Page operation.",
-  "capabilities": [],
+  "status": "has",
+  "api": [
+    {
+      "module": "Download",
+      "symbol": "Download.page",
+      "url": "/docs/api/browser/Download#Download.page"
+    }
+  ],
+  "notes": "The handle is the controlled Page where the program controls the page, and an observed handle otherwise.",
+  "capabilities": [
+    "downloads"
+  ],
   "audit": {
     "sources": [
       "packages/browser/src/Download.ts"

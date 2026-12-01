@@ -211,6 +211,159 @@ describe("Locator.toString", () => {
     }).pipe(Effect.scoped, Effect.provide(Browser.layerTest(""))))
 })
 
+describe("Locator.description", () => {
+  it.effect("is None without a label, and the label describe gave", () =>
+    Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      const button = page.getByRole("button")
+      assert.isTrue(Option.isNone(button.description))
+      assert.deepStrictEqual(button.describe("the save button").description, Option.some("the save button"))
+    }).pipe(Effect.scoped, Effect.provide(Browser.layerTest(""))))
+
+  it.effect("holds the last label when describe is called twice", () =>
+    Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      const button = page.locator("#save").describe("first").describe("second")
+      assert.deepStrictEqual(button.description, Option.some("second"))
+    }).pipe(Effect.scoped, Effect.provide(Browser.layerTest(""))))
+
+  it.effect("is None on a locator derived from a described one", () =>
+    Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      const list = page.locator("ul").describe("the list")
+      const derived = [
+        list.nth(1),
+        list.first,
+        list.last,
+        list.filter({ hasText: "x" }),
+        list.locator("li"),
+        list.getByRole("listitem"),
+        list.and(page.locator("ol")),
+        list.or(page.locator("ol"))
+      ]
+      for (const each of derived) assert.isTrue(Option.isNone(each.description), String(each))
+    }).pipe(Effect.scoped, Effect.provide(Browser.layerTest(""))))
+
+  it.effect("reads the same on a readonly locator", () =>
+    Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      const readonly: Locator.ReadonlyLocator = page.locator("#total")
+      assert.isTrue(Option.isNone(readonly.description))
+      const described = readonly.describe("the total")
+      assert.deepStrictEqual(described.description, Option.some("the total"))
+      assert.isTrue(Option.isNone(described.first.description))
+    }).pipe(Effect.scoped, Effect.provide(Browser.layerTest(""))))
+
+  it.effect("prints the label in String(locator)", () =>
+    Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      assert.strictEqual(String(page.locator("#x").describe("the x")), "Locator(the x)")
+    }).pipe(Effect.scoped, Effect.provide(Browser.layerTest(""))))
+})
+
+describe("Locator.locator with a locator", () => {
+  it.effect("prints the other locator as the chain that runs inside each match", () =>
+    Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      assert.strictEqual(
+        String(page.locator("div").locator(page.locator("input"))),
+        `Locator(page.locator("div").locator(page.locator("input")))`
+      )
+      assert.strictEqual(
+        String(page.getByRole("cell").nth(1).within(page.getByRole("row"))),
+        `Locator(page.getByRole("row").locator(page.getByRole("cell").nth(1)))`
+      )
+    }).pipe(Effect.scoped, Effect.provide(Browser.layerTest(""))))
+
+  it.effect("drops the frame the other locator shares with this one, and reads a page locator inside the frame", () =>
+    Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      const frame = page.frame(page.locator("iframe"))
+      assert.strictEqual(
+        String(frame.locator("div").locator(frame.locator("input"))),
+        `Locator(page.frame(page.locator("iframe")).locator("div").locator(page.locator("input")))`
+      )
+      assert.strictEqual(
+        String(frame.locator(frame.locator("input"))),
+        `Locator(page.frame(page.locator("iframe")).locator("input"))`
+      )
+      assert.strictEqual(
+        String(frame.locator(page.locator("div")).locator("input")),
+        `Locator(page.frame(page.locator("iframe")).locator("div").locator("input"))`
+      )
+      assert.strictEqual(
+        String(frame.getByRole("cell").within(frame.getByRole("row"))),
+        `Locator(page.frame(page.locator("iframe")).getByRole("row").locator(page.getByRole("cell")))`
+      )
+    }).pipe(Effect.scoped, Effect.provide(Browser.layerTest(""))))
+
+  it.effect("reads the other locator in a search across frames", () =>
+    Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      const other = yield* Browser.newPage()
+      assert.strictEqual(
+        String(page.anyFrame.locator(page.getByRole("button"))),
+        `Locator(page.anyFrame.getByRole("button"))`
+      )
+      assert.strictEqual(
+        String(page.anyFrame.locator(page.anyFrame.locator("#pay"))),
+        `Locator(page.anyFrame.locator("#pay"))`
+      )
+      assert.throws(() => page.anyFrame.locator(other.locator("input")), /another page/)
+      assert.throws(() => page.anyFrame.locator(page.frame(page.locator("iframe")).locator("x")), /another frame/)
+    }).pipe(Effect.scoped, Effect.provide(Browser.layerTest(""))))
+
+  it.effect("refuses a locator from another page or another frame as a defect", () =>
+    Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      const other = yield* Browser.newPage()
+      const frame = page.frame(page.locator("iframe"))
+      assert.throws(() => page.locator("div").locator(other.locator("input")), /another page/)
+      assert.throws(() => page.locator("input").within(other.locator("div")), /another page/)
+      assert.throws(() => frame.locator(other.locator("input")), /another page/)
+      assert.throws(() => page.locator("div").locator(frame.locator("input")), /another frame/)
+      assert.throws(
+        () => frame.locator("div").locator(page.frame(page.locator("#b")).locator("input")),
+        /another frame/
+      )
+      assert.throws(() => frame.locator(page.frame(page.locator("#b")).locator("input")), /another frame/)
+      assert.throws(() => frame.locator("input").within(page.locator("div")), /another frame/)
+    }).pipe(Effect.scoped, Effect.provide(Browser.layerTest(""))))
+
+  it.effect("names the page it was built from, the same object", () =>
+    Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      assert.strictEqual(page.locator("div").page, page)
+      assert.strictEqual(page.getByRole("button").first.page, page)
+      assert.strictEqual(page.frame(page.locator("iframe")).locator("input").page, page)
+      assert.strictEqual(page.anyFrame.locator("input").page, page)
+      assert.strictEqual(page.locator("input").within(page.locator("div")).page, page)
+    }).pipe(Effect.scoped, Effect.provide(Browser.layerTest(""))))
+})
+
+it.effect("normalize exposes an unnameable element as LocatorError with WrongElement", () =>
+  Effect.gen(function*() {
+    const page = yield* Browser.newPage()
+    const { entry, runtime } = Handles.page(page)
+    const document = Option.getOrThrow(yield* runtime.model.documentOf(entry.id))
+    const sent = vi.spyOn(Runtime, "sendRouted").mockReturnValue(Effect.succeed({
+      routed: { document, hops: [] },
+      response: {
+        _tag: "Final",
+        final: { _tag: "WrongElement", expected: "an element a query can find", element: "div" }
+      }
+    }))
+    yield* Effect.addFinalizer(() => Effect.sync(() => sent.mockRestore()))
+    const error = yield* Effect.flip(page.locator("div").normalize)
+    assert(Locator.isLocatorError(error))
+    assert.strictEqual(error.operation, "Locator.normalize")
+    assert.strictEqual(error.reason._tag, "WrongElement")
+    if (error.reason._tag === "WrongElement") {
+      assert.strictEqual(error.reason.expected, "an element a query can find")
+      assert.strictEqual(error.reason.element, "div")
+    }
+  }).pipe(Effect.scoped, Effect.provide(Browser.layerTest(""))))
+
 describe("Locator.selectText", () => {
   it.effect("uses the owned action path and reports the backend's typed refusal", () =>
     Effect.gen(function*() {
@@ -793,7 +946,8 @@ describe("Locator.blur", () => {
                   point: null,
                   draggable: false,
                   checked: null,
-                  fill: null
+                  fill: null,
+                  selected: null
                 })
               }
             } as const
@@ -1026,7 +1180,8 @@ it.effect("does not acknowledge native fill while its insertion guard is still p
                 point: null,
                 draggable: false,
                 checked: null,
-                fill: request.apply ? "guarded" : null
+                fill: request.apply ? "guarded" : null,
+                selected: null
               })
             }
           } as const
@@ -1106,7 +1261,8 @@ const guardCleanup = Effect.fnUntraced(function*(disarm: "gone" | "missing", end
               point: null,
               draggable: false,
               checked: null,
-              fill: request.apply ? "guarded" : null
+              fill: request.apply ? "guarded" : null,
+              selected: null
             })
           }
         } as const
@@ -1125,7 +1281,10 @@ const guardCleanup = Effect.fnUntraced(function*(disarm: "gone" | "missing", end
     yield* Fiber.join(pending)
     yield* Deferred.await(cleaned)
     if (ends) {
-      yield* connection!.navigate(page.id, "https://example.test/next", { referrer: Option.none() })
+      yield* connection!.navigate(page.id, "https://example.test/next", {
+        referrer: Option.none(),
+        referrerPolicy: Option.none()
+      })
     }
     // Past the cleanup's default budget when nothing ends the document
     yield* TestClock.adjust(ends ? "1 second" : "10 minutes")
@@ -1215,7 +1374,8 @@ for (const boundary of ["unanswered", "set", "type", "guarded", "confirmed"] as 
                   point: null,
                   draggable: false,
                   checked: null,
-                  fill: request.apply ? (boundary === "confirmed" ? "guarded" : boundary) : null
+                  fill: request.apply ? (boundary === "confirmed" ? "guarded" : boundary) : null,
+                  selected: null
                 })
               }
             } as const
@@ -1331,7 +1491,12 @@ it.effect("evaluateAll runs in the realm of the bound nodes' document when a fra
 const syntheticDrag = (from: Locator.Locator, to: Locator.Locator) =>
   Operation.named("Locator.dragTo")(
     Effect.flatMap(Operation.record, (record) =>
-      ((from as any).syntheticDrag(to, undefined, record)) as Effect.Effect<unknown, unknown>)
+      ((from as any).syntheticDrag(
+        to,
+        undefined,
+        record,
+        (hint: string) => () => record.timeout(Option.some(hint))
+      )) as Effect.Effect<unknown, unknown>)
   ).pipe(Effect.flip, Effect.option)
 
 it.effect("a synthetic dragTo runs in the realm of the bound nodes' document when a frame commits during resolution", () =>
@@ -1402,7 +1567,10 @@ it.effect("evaluateAll uses the committed document for an empty match set after 
       const page = yield* Browser.newPage()
       const { entry, runtime } = Handles.page(page)
       const previous = Option.getOrThrow(yield* runtime.model.documentOf(entry.id))
-      acquire = runtime.model.adapter.navigate(entry.id, "https://example.test/committed", { referrer: Option.none() })
+      acquire = runtime.model.adapter.navigate(entry.id, "https://example.test/committed", {
+        referrer: Option.none(),
+        referrerPolicy: Option.none()
+      })
         .pipe(Effect.asVoid, Effect.orDie)
       assert.strictEqual(yield* page.locator(".absent").evaluateAll((elements) => elements.length), 0)
       const committed = Option.getOrThrow(yield* runtime.model.documentOf(entry.id))
@@ -1450,7 +1618,8 @@ it.effect("evaluateAll does not move an empty snapshot to a document committed a
       const { entry, runtime } = Handles.page(page)
       const searched = Option.getOrThrow(yield* runtime.model.documentOf(entry.id))
       beforeReply = runtime.model.adapter.navigate(entry.id, "https://example.test/replacement", {
-        referrer: Option.none()
+        referrer: Option.none(),
+        referrerPolicy: Option.none()
       }).pipe(Effect.asVoid, Effect.orDie)
       yield* page.locator(".absent").evaluateAll((elements) => elements.length)
       const current = Option.getOrThrow(yield* runtime.model.documentOf(entry.id))
@@ -1503,7 +1672,8 @@ describe("an action whose engine call is unanswered at the deadline", () => {
                       point: { x: 1, y: 1 },
                       draggable: false,
                       checked: null,
-                      fill: null
+                      fill: null,
+                      selected: null
                     })
                   }
                 } as const

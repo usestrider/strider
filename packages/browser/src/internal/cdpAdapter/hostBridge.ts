@@ -2,7 +2,6 @@
 import * as Cause from "effect/Cause"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
-import * as Option from "effect/Option"
 import * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
 import * as Page from "../../cdp/Page.ts"
@@ -13,7 +12,6 @@ import type * as Adapter from "../adapter.ts"
 import type * as Kit from "../adapterKit.ts"
 import * as Declarations from "../declarations.ts"
 import * as Operation from "../operation.ts"
-import * as ProtocolClient from "../protocolClient.ts"
 import {
   closingReason,
   contextKey,
@@ -189,7 +187,6 @@ export const prepare = Effect.fnUntraced(
             Target.getTargets().pipe(
               Protocol.on(state.root()),
               Operation.detached,
-              Effect.provideService(ProtocolClient.CommandDeadline, Option.none()),
               Effect.match({
                 onFailure: () => {
                   for (const realm of known.values()) bridge.failed(realm)

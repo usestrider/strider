@@ -11,11 +11,11 @@
 import type * as Config from "effect/Config"
 import * as Effect from "effect/Effect"
 import type * as FileSystem from "effect/FileSystem"
-import * as FetchHttpClient from "effect/http/FetchHttpClient"
 import type * as Layer from "effect/Layer"
 import type * as ChildProcessSpawner from "effect/process/ChildProcessSpawner"
 import * as Socket from "effect/socket/Socket"
 import type * as Browser from "../Browser.ts"
+import type * as Deadline from "../Deadline.ts"
 import * as Adapter from "../internal/adapter.ts"
 import * as BrowserImpl from "../internal/browser.ts"
 import * as CdpAdapter from "../internal/cdpAdapter.ts"
@@ -23,9 +23,11 @@ import * as ChromiumIdentity from "../internal/chromiumIdentity.ts"
 import * as ChromiumLauncher from "../internal/chromiumLauncher.ts"
 import * as Connect from "../internal/connect.ts"
 import * as LaunchOptions from "../internal/launchOptions.ts"
+import * as ProxyHttpClient from "../internal/proxyHttpClient.ts"
 import * as CdpConnection from "../protocol/CdpConnection.ts"
 import * as Protocol from "../protocol/Protocol.ts"
 import type * as Url from "../Url.ts"
+import type * as UserContext from "../UserContext.ts"
 
 /**
  * Launches the Chromium, Chrome, or Edge executable at `executablePath` and provides it as `Browser`.
@@ -87,15 +89,25 @@ export const layer = (
   options: Browser.LaunchOptions
 ): Layer.Layer<
   Browser.Browser,
-  Browser.BrowserError,
+  Browser.BrowserError | UserContext.UserContextError | Deadline.Timeout,
   ChildProcessSpawner.ChildProcessSpawner | FileSystem.FileSystem
 > =>
-  BrowserImpl.layer((sink) =>
-    Effect.flatMap(
-      ChromiumLauncher.launch(LaunchOptions.settings(options)),
-      ({ launched, transport }) =>
-        CdpAdapter.connect(transport, { sink, ownership: "launched", exited: launched.handle.exitCode })
-    )
+  BrowserImpl.layerLaunched(
+    "Chromium",
+    LaunchOptions.launchedDefaultContext(options),
+    ChromiumLauncher.refuseProxy,
+    (sink, proxy) =>
+      Effect.flatMap(
+        ChromiumLauncher.launch({ ...LaunchOptions.settings(options), proxy }),
+        ({ launched, transport }) =>
+          CdpAdapter.connect(transport, {
+            sink,
+            ownership: "launched",
+            exited: launched.handle.exitCode,
+            acceptInsecureCerts: options.defaultContext?.acceptInsecureCerts,
+            proxy
+          })
+      )
   )
 
 /**
@@ -130,7 +142,7 @@ export const layerConfig = (
   options: Config.Wrap<Browser.LaunchOptions>
 ): Layer.Layer<
   Browser.Browser,
-  Browser.BrowserError | Config.ConfigError,
+  Browser.BrowserError | UserContext.UserContextError | Deadline.Timeout | Config.ConfigError,
   ChildProcessSpawner.ChildProcessSpawner | FileSystem.FileSystem
 > => LaunchOptions.fromConfig(options, layer)
 
@@ -145,6 +157,19 @@ export const layerConfig = (
  * the handshake and the lookup. Pages and contexts that were already open stay open after the layer's scope closes.
  * The connection needs a `WebSocketConstructor`, such as `NodeSocket.layerWebSocketConstructor` from
  * `@effect/platform-node`.
+ *
+ * The `/json/version` lookup follows the environment's proxy, read through `Config`: `HTTP_PROXY` for an `http:`
+ * endpoint, which the proxy is asked for in absolute form with the endpoint's `Host`, and `HTTPS_PROXY` for an
+ * `https:` one, reached through a `CONNECT`, with TLS to the endpoint inside the tunnel. The lower-case names come
+ * first. Redirects are followed as `fetch` follows them, up to 20, each asked directly or through the proxy its own
+ * URL calls for; one to another origin drops `Authorization` and `Cookie`. `NO_PROXY` lists the hosts
+ * asked directly, as Playwright reads it: `*` for all of them, `.example.com` for the hosts ending with it but not
+ * `example.com` itself, `*example.com` for every host ending with `example.com`, and `host:port` for one port.
+ * Credentials in a proxy's URL go as `Proxy-Authorization`.
+ *
+ * **Gotchas**
+ *
+ * Only the lookup goes through the proxy: the WebSocket it names is connected to directly.
  *
  * **Example** (Inspecting a tab of a browser started with `--remote-debugging-port=9222`)
  *
@@ -175,7 +200,7 @@ export const layerConnect = (
 ): Layer.Layer<Browser.Browser, Browser.BrowserError, Socket.WebSocketConstructor> =>
   BrowserImpl.layer((sink) =>
     Effect.gen(function*() {
-      const url = yield* Connect.chromiumWebSocket(endpoint, options).pipe(Effect.provide(FetchHttpClient.layer))
+      const url = yield* Connect.chromiumWebSocket(endpoint, options).pipe(Effect.provide(ProxyHttpClient.layer))
       const transport = yield* Connect.webSocket(url, options)
       const sockets = yield* Socket.WebSocketConstructor
       const claimClient = Connect.webSocket(url, options).pipe(

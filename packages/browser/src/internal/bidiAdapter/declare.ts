@@ -292,6 +292,9 @@ export const applyKind = (
     case "CpuThrottling":
       // Refused when declared
       return Effect.void
+    case "ServiceWorkersBypassed":
+      // Firefox can't send requests past a worker; declared only in a new context's options, where none exists yet
+      return Effect.void
   }
 }
 
@@ -483,7 +486,6 @@ export const declare = Effect.fnUntraced(
         const unconfirmed = yield* DeclarationCleanup.Unconfirmed
         const work = release.pipe(
           Operation.detached,
-          Effect.provideService(ProtocolClient.CommandDeadline, Option.none()),
           Effect.provideContext(registrationContext),
           Effect.provideService(DeclarationCleanup.Unconfirmed, unconfirmed),
           Effect.interruptible

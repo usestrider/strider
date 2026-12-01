@@ -106,6 +106,49 @@ describe("Input.singleClick", () => {
   })
 })
 
+describe("Input.click", () => {
+  const presses = (events: ReadonlyArray<Adapter.InputEvent>) =>
+    events.flatMap((event) =>
+      event._tag === "Mouse" ? [`${event.type} ${event.button} ${event.clickCount} ${event.buttons}`] : []
+    )
+
+  it("presses the back and forward buttons as MouseEvent.buttons counts them, 8 and 16", () => {
+    assert.deepStrictEqual(presses(Input.click(Input.make(), { x: 10, y: 20 }, "back", 1)), [
+      "move none 0 0",
+      "down back 1 8",
+      "up back 1 0"
+    ])
+    assert.deepStrictEqual(presses(Input.click(Input.make(), { x: 10, y: 20 }, "forward", 1)), [
+      "move none 0 0",
+      "down forward 1 16",
+      "up forward 1 0"
+    ])
+    assert.isDefined(Input.singleClick(Input.click(Input.make(), { x: 10, y: 20 }, "back", 1)))
+  })
+
+  it("counts each press of a triple click", () => {
+    assert.deepStrictEqual(presses(Input.click(Input.make(), { x: 10, y: 20 }, "left", 3)), [
+      "move none 0 0",
+      "down left 1 1",
+      "up left 1 0",
+      "down left 2 1",
+      "up left 2 0",
+      "down left 3 1",
+      "up left 3 0"
+    ])
+  })
+
+  it("moves in steps from the pointer's position before the press", () => {
+    const state = Input.make()
+    state.position = { x: 0, y: 0 }
+    const events = Input.click(state, { x: 30, y: 60 }, "left", 1, [], 3)
+    assert.deepStrictEqual(
+      events.flatMap((event) => event._tag === "Mouse" ? [[event.type, event.x, event.y]] : []),
+      [["move", 10, 20], ["move", 20, 40], ["move", 30, 60], ["down", 30, 60], ["up", 30, 60]]
+    )
+  })
+})
+
 describe("Input.uncertain", () => {
   const releases = (state: Input.State) =>
     Option.isSome(state.broken)

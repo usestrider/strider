@@ -4,9 +4,15 @@
     "method:BrowserType.launch"
   ],
   "option": "env",
-  "status": "missing",
-  "api": [],
-  "notes": "No per-launch environment option in the public LaunchOptions.",
+  "status": "has",
+  "api": [
+    {
+      "module": "Browser",
+      "symbol": "LaunchOptions",
+      "url": "/docs/api/browser/Browser#LaunchOptions"
+    }
+  ],
+  "notes": "The browser process's whole environment, as in Playwright; stock WebKit still sets the variables its launch needs.",
   "capabilities": [],
   "requirements": []
 }

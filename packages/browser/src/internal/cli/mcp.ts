@@ -85,6 +85,9 @@ const startArgs = (name: string, given: Flags, pid: number): ReadonlyArray<strin
     ...option("state", given.state),
     ...option("fork", given.fork),
     ...option("viewport", given.viewport),
+    // Joined with =, as an argument that starts with -- must be
+    ...given.browserArgs.map((arg) => `--browser-arg=${arg}`),
+    ...(given.headed ? ["--headed"] : []),
     ...option("idle", given.idle),
     ...option("capture", given.capture),
     ...Object.entries(given.secret).flatMap(([secret, variable]) => ["--secret", `${secret}=${variable}`]),

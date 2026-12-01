@@ -49,6 +49,7 @@ import * as Browser from "../../Browser.ts"
 import * as Chromium from "../../chromium/Chromium.ts"
 import * as CurrentSession from "../../cli/CurrentSession.ts"
 import * as Segment from "../../cli/Segment.ts"
+import type * as Deadline from "../../Deadline.ts"
 import * as Firefox from "../../firefox/Firefox.ts"
 import * as Ledger from "../../Ledger.ts"
 import * as Operation from "../../Operation.ts"
@@ -59,6 +60,7 @@ import type * as UserContext from "../../UserContext.ts"
 import * as WebKit from "../../webkit/WebKit.ts"
 import * as Handles from "../handles.ts"
 import * as OperationImpl from "../operation.ts"
+import * as ProxyHttpClient from "../proxyHttpClient.ts"
 import * as Secrets from "../secrets.ts"
 import * as Serialization from "../serialization.ts"
 import * as StorageStates from "../storageState.ts"
@@ -1505,21 +1507,42 @@ const bidiEndpoint = (endpoint: string): string => {
     : endpoint
 }
 
-const browserOf = (flags: {
+/** What a launched session adds to its browser's command line and window: only what the flags gave. */
+const launchOf = (flags: {
+  readonly browserArgs: ReadonlyArray<string>
+  readonly headed: boolean
+}): { readonly args?: ReadonlyArray<string>; readonly headless?: false } => ({
+  ...(flags.browserArgs.length > 0 ? { args: flags.browserArgs } : {}),
+  ...(flags.headed ? { headless: false } as const : {})
+})
+
+export const browserOf = (flags: {
   readonly chromium: Option.Option<string>
   readonly firefox: Option.Option<string>
   readonly webkit: Option.Option<string>
   readonly attach: Option.Option<string>
+  readonly browserArgs: ReadonlyArray<string>
+  readonly headed: boolean
 }): Effect.Effect<Pick<Prepared, "browser" | "connectionEndpoint">, CommandFailed> => {
+  const launch = launchOf(flags)
   const given = [
     ...Option.toArray(
-      Option.map(flags.chromium, (path) => ({ _tag: "Launch", backend: "chromium", executablePath: path }) as const)
+      Option.map(
+        flags.chromium,
+        (path) => ({ _tag: "Launch", backend: "chromium", executablePath: path, ...launch }) as const
+      )
     ),
     ...Option.toArray(
-      Option.map(flags.firefox, (path) => ({ _tag: "Launch", backend: "firefox", executablePath: path }) as const)
+      Option.map(
+        flags.firefox,
+        (path) => ({ _tag: "Launch", backend: "firefox", executablePath: path, ...launch }) as const
+      )
     ),
     ...Option.toArray(
-      Option.map(flags.webkit, (path) => ({ _tag: "Launch", backend: "webkit", executablePath: path }) as const)
+      Option.map(
+        flags.webkit,
+        (path) => ({ _tag: "Launch", backend: "webkit", executablePath: path, ...launch }) as const
+      )
     ),
     // HTTP is detected below; WebSocket classification preserves the existing BiDi handling.
     ...Option.toArray(Option.map(flags.attach, (endpoint) =>
@@ -1527,21 +1550,33 @@ const browserOf = (flags: {
         ? { _tag: "Attach", backend: "chromium", endpoint } as const
         : { _tag: "Attach", backend: "bidi", endpoint: bidiEndpoint(endpoint) } as const))
   ]
-  return given.length === 1
-    ? given[0]!._tag === "Attach" && /^https?:/.test(given[0]!.endpoint)
-      ? Attach.detect(given[0]!.endpoint).pipe(
-        Effect.provide(FetchHttpClient.layer),
-        Effect.provideService(FetchHttpClient.RequestInit, { redirect: "manual" }),
-        Effect.mapError((error) => new CommandFailed({ error: "InvalidInput", message: error.message }))
-      )
-      : Effect.succeed({ browser: given[0]!, connectionEndpoint: undefined })
-    : Effect.fail(
+  if (given.length !== 1) {
+    return Effect.fail(
       new CommandFailed({
         error: "InvalidInput",
         message:
           "A session names its browser: exactly one of --chromium, --firefox, or --webkit with an absolute path, or --attach with an endpoint; strider browsers lists the paths"
       })
     )
+  }
+  const browser = given[0]!
+  if (browser._tag === "Attach" && (flags.browserArgs.length > 0 || flags.headed)) {
+    // An attached browser is already running, with the command line and window it was started with
+    return Effect.fail(
+      new CommandFailed({
+        error: "InvalidInput",
+        message:
+          "--browser-arg and --headed set how a session launches its browser; --attach connects to one already running, so start that browser with them instead"
+      })
+    )
+  }
+  return browser._tag === "Attach" && /^https?:/.test(browser.endpoint)
+    ? Attach.detect(browser.endpoint).pipe(
+      Effect.provide(ProxyHttpClient.layer),
+      Effect.provideService(FetchHttpClient.RequestInit, { redirect: "manual" }),
+      Effect.mapError((error) => new CommandFailed({ error: "InvalidInput", message: error.message }))
+    )
+    : Effect.succeed({ browser, connectionEndpoint: undefined })
 }
 
 const layerOf = (
@@ -1550,7 +1585,7 @@ const layerOf = (
   connectionEndpoint: string | undefined
 ): Layer.Layer<
   Browser.Browser,
-  Browser.BrowserError,
+  Browser.BrowserError | UserContext.UserContextError | Deadline.Timeout,
   | ChildProcessSpawner.ChildProcessSpawner
   | FileSystem.FileSystem
   | Socket.WebSocketConstructor
@@ -1563,7 +1598,12 @@ const layerOf = (
       ? WebKit.layerAttach(browser.endpoint)
       : Bidi.layerConnect(browser.endpoint)
   }
-  const options = { executablePath: browser.executablePath, userDataDir }
+  const options = {
+    executablePath: browser.executablePath,
+    userDataDir,
+    ...(browser.args === undefined ? {} : { args: browser.args }),
+    ...(browser.headless === undefined ? {} : { headless: browser.headless })
+  }
   switch (browser.backend) {
     case "chromium":
       return Chromium.layer(options)
@@ -1573,6 +1613,17 @@ const layerOf = (
       return WebKit.layer(options)
   }
 }
+
+/** An argument as the ready line shows it: quoted when it is empty or has spaces, so each one reads apart. */
+const shownArg = (arg: string) => arg === "" || /\s|"/.test(arg) ? JSON.stringify(arg) : arg
+
+/** What the session's ready line says of how its browser was launched: headed, and the arguments it added. */
+export const launchSpec = (browser: ExportTest.Browser): string =>
+  browser._tag === "Launch"
+    ? `${browser.headless === false ? " · headed" : ""}${
+      browser.args === undefined ? "" : ` · browser args ${browser.args.map(shownArg).join(" ")}`
+    }`
+    : ""
 
 /** The state of a running session, for `--fork`. */
 const forked = (rootDir: string, name: string) =>
@@ -1637,6 +1688,16 @@ export const startFlags = {
   idle: Flag.String("idle").pipe(
     Flag.withDescription("Stop after this duration without commands (default: 1 hour)"),
     Flag.withDefault("1 hour")
+  ),
+  browserArgs: Flag.String("browser-arg").pipe(
+    Flag.withDescription(
+      "Add this argument to the launched browser's command line, as --browser-arg=--accept-lang=fr; repeat for more, in order"
+    ),
+    Flag.atLeast(0)
+  ),
+  headed: Flag.Boolean("headed").pipe(
+    Flag.withDescription("Show the launched browser's window instead of running it headless; WebKit always shows one"),
+    Flag.withDefault(false)
   ),
   ownerPid: Flag.Int("owner-pid").pipe(Flag.withDescription("Stop when this process exits"), Flag.optional),
   secret: Flag.KeyValuePair("secret").pipe(
@@ -1906,9 +1967,10 @@ const serve = Effect.fnUntraced(
       }
     }).pipe(Effect.forkScoped)
     const where = browser._tag === "Launch" ? `at ${browser.executablePath}` : `attached to ${browser.endpoint}`
+    const launched = launchSpec(browser)
     yield* ready(
       yield* Announce,
-      `session ${flags.name} · ${browser.backend} · ${instance.info.product} ${where} · focus ${focus} · idle timeout ${daemon.idleTimeout}${
+      `session ${flags.name} · ${browser.backend} · ${instance.info.product} ${where}${launched} · focus ${focus} · idle timeout ${daemon.idleTimeout}${
         Option.isSome(flags.ownerPid) ? ` · ends with process ${flags.ownerPid.value}` : ""
       }${flags.capture === "strict" ? " · capture strict" : ""}${
         Option.isSome(flags.state)

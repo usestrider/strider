@@ -3,9 +3,17 @@
   "upstream": [
     "method:WebError.location"
   ],
-  "status": "missing",
-  "api": [],
-  "notes": "No corresponding public Strider capability for this member.",
-  "capabilities": [],
+  "status": "has",
+  "api": [
+    {
+      "module": "UncaughtException",
+      "symbol": "UncaughtException",
+      "url": "/docs/api/browser/UncaughtException#UncaughtException"
+    }
+  ],
+  "notes": "`UncaughtException.location`: the top frame's, or for a script that doesn't parse, the script position the browser reports; Firefox reports none for a syntax error.",
+  "capabilities": [
+    "exceptions.location"
+  ],
   "requirements": []
 }
