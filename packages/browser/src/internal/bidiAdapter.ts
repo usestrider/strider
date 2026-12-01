@@ -257,7 +257,10 @@ export const capabilities = (info: Browser.Info, ownership: Adapter.ConnectOptio
       entry("interception.abortReason", "unsupported", ["WebDriver BiDi has one failure for every reason"]),
       entry("interception.redirects", "supported"),
       entry("emulation.viewport", "supported"),
-      entry("emulation.viewport.mobile", "unsupported", ["WebDriver BiDi has no mobile viewport"]),
+      entry("emulation.viewport.mobile", "unsupported", [
+        "Firefox 158 answers unknown command to emulation.setViewportMetaOverride"
+      ]),
+      entry("emulation.viewport.deviceScaleFactor", "supported"),
       entry("emulation.userAgent", "supported"),
       entry("emulation.locale", "supported"),
       entry("emulation.timezone", "supported"),
@@ -278,7 +281,7 @@ export const capabilities = (info: Browser.Info, ownership: Adapter.ConnectOptio
       entry("emulation.serviceWorkers.existing", "unsupported", [
         "Firefox can't send requests past a worker already registered"
       ]),
-      entry("emulation.touch", "unsupported", ["Firefox doesn't implement emulation.setTouchOverride"]),
+      entry("emulation.touch", "unsupported", ["Firefox 158 answers unknown command to emulation.setTouchOverride"]),
       entry("emulation.focus", "unsupported", ["WebDriver BiDi has no focus emulation"]),
       entry("bypassCSP", "unsupported", ["Firefox doesn't implement browsingContext.setBypassCSP"]),
       entry("screenshot.cssScale", "unsupported", ["WebDriver BiDi captures device pixels only"]),

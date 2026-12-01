@@ -219,9 +219,11 @@ names, such as `"iPhone 6"`, aren't in the table, and a name that isn't fails to
 the Chrome version Strider is tested with, in the reduced form `Chrome/155.0.0.0`.
 
 Phones and tablets are mobile and have touch, which only Chromium emulates: Firefox and WebKit refuse them with
-`Unsupported`. WebKit also refuses a device scale other than 1, so `"Laptop with HiDPI screen"` applies on Chromium
-and Firefox, and `"Laptop with touch"` on Chromium only. `"Laptop with MDPI screen"` is the one entry every browser
-applies.
+`Unsupported`. WebKit sets a device scale only as a context is created, in whole numbers, so `"Laptop with HiDPI
+screen"` applies on Chromium and Firefox, and on WebKit when `newContext` or `newPage` is given it. `"Laptop with
+touch"` applies on Chromium only. `"Laptop with MDPI screen"`, at scale 1, applies on every browser when
+`newContext`, `newPage`, or the launch's `defaultContext` is given it, or when `emulate` gives it to a context already
+at scale 1: WebKit refuses it on a context created at scale 2.
 
 ## A base URL
 

@@ -224,6 +224,7 @@ export const capabilities = (
       entry("interception.redirects", "supported"),
       entry("emulation.viewport", "supported"),
       entry("emulation.viewport.mobile", "supported"),
+      entry("emulation.viewport.deviceScaleFactor", "supported"),
       entry("emulation.userAgent", "supported"),
       entry("emulation.locale", "supported"),
       entry("emulation.timezone", "supported"),
