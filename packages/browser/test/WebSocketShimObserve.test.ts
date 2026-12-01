@@ -90,6 +90,18 @@ describe("WebSocket shim observation", () => {
     ])
   })
 
+  it("does not report old sockets to an observer registered after their creation", async () => {
+    const { context, holder, settled, reports } = setup()
+    holder.observe("bridge", "first", "console")
+    const socket = vm.runInContext(`globalThis.ws = new WebSocket("ws://example.com/socket"); ws`, context)
+    socket.readyState = 1
+    await settled()
+    holder.observe("bridge", "second", "console")
+    vm.runInContext(`ws.send("hello")`, context)
+    await settled()
+    assert.deepStrictEqual(reports().filter((report) => report.token === "second"), [])
+  })
+
   it("reports a message over 1 MiB by its size alone, and still delivers it", async () => {
     const { context, holder, sent, settled, reports } = setup()
     holder.observe("bridge", "watch", "console")

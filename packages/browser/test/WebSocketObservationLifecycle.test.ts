@@ -1,0 +1,86 @@
+import { assert, it } from "@effect/vitest"
+import { Browser, Target } from "@usestrider/browser"
+import * as Deferred from "effect/Deferred"
+import * as Effect from "effect/Effect"
+import * as Exit from "effect/Exit"
+import * as Events from "../src/internal/events.ts"
+import * as Handles from "../src/internal/handles.ts"
+import type * as Model from "../src/internal/model.ts"
+import { harness } from "./utils/WebSocketHostHarness.ts"
+
+it.effect("releases queued observation payloads when removal interrupts the consumer", () =>
+  harness((getBridge) =>
+    Effect.gen(function*() {
+      const context = yield* Browser.newContext()
+      const registration = yield* context.observeWebSockets({ implementation: "script" })
+      const bridge = getBridge()
+      const realm = Target.RealmId.make("observation-realm")
+      const started = yield* Deferred.make<void>()
+      const released: Array<number> = []
+      for (const id of [0, 1, 2]) {
+        assert.isTrue(bridge.receive(
+          realm,
+          id === 0
+            ? Deferred.succeed(started, undefined).pipe(Effect.andThen(Effect.never))
+            : Effect.succeed(JSON.stringify({ type: "ready", id: "" })),
+          { _tag: "Worker", realm },
+          {
+            isAlive: () => true,
+            release: Effect.sync(() => {
+              released.push(id)
+            })
+          }
+        ))
+      }
+      yield* Deferred.await(started)
+      yield* registration.remove
+      assert.deepStrictEqual(released.sort(), [0, 1, 2])
+    })
+  ))
+
+it.effect("makes refused socket creation observable to connection subscribers", () =>
+  harness((getBridge) =>
+    Effect.gen(function*() {
+      const context = yield* Browser.newContext()
+      yield* context.observeWebSockets({ implementation: "script" })
+      const entry = Handles.target(context).behind.entry as Model.ContextEntry
+      const connections = yield* Events.collect(entry.events.connection, () => true)
+      const bridge = getBridge()
+      const realm = Target.RealmId.make("observation-realm")
+      const started = yield* Deferred.make<void>()
+      const unblock = yield* Deferred.make<void>()
+      const drained = yield* Deferred.make<void>()
+      const ready = JSON.stringify({ type: "ready", id: "" })
+      assert.isTrue(
+        bridge.receive(
+          realm,
+          Deferred.succeed(started, undefined).pipe(Effect.andThen(Deferred.await(unblock)), Effect.as(ready)),
+          { _tag: "Worker", realm },
+          { isAlive: () => true }
+        )
+      )
+      yield* Deferred.await(started)
+      for (let index = 1; index < 4096; index++) {
+        assert.isTrue(bridge.receive(realm, Effect.succeed(ready), { _tag: "Worker", realm }, { isAlive: () => true }))
+      }
+      assert.isFalse(
+        bridge.receive(
+          realm,
+          Effect.succeed(JSON.stringify({ type: "socketCreated", id: "lost", url: "ws://example.com/" })),
+          { _tag: "Worker", realm },
+          { isAlive: () => true }
+        )
+      )
+      yield* Deferred.succeed(unblock, undefined)
+      // Wait until the bounded backlog has drained, then append a FIFO sentinel after the failure.
+      yield* Effect.yieldNow
+      while (
+        !bridge.receive(realm, Effect.succeed(ready), { _tag: "Worker", realm }, {
+          isAlive: () => true,
+          release: Deferred.succeed(drained, undefined).pipe(Effect.asVoid)
+        })
+      ) yield* Effect.yieldNow
+      yield* Deferred.await(drained)
+      assert.isTrue(Exit.isFailure(yield* Effect.exit(connections)))
+    })
+  ))

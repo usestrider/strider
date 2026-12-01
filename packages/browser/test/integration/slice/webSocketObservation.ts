@@ -59,12 +59,6 @@ const handshakes = (entries: ReadonlyArray<any>) =>
 
 const pingPong = [["send", "ping"], ["receive", "ping"]]
 
-/**
- * Whether the backend's HAR has an entry for a WebSocket's handshake, which its frames go on. Chromium's and
- * WebKit's have none yet, so a recording there holds no WebSocket entry from either source.
- */
-const recordsHandshakes = (name: string) => name === "Firefox"
-
 /** Opens the page's socket, lets it send, and waits for its close. */
 const exchange = Effect.fnUntraced(function*(page: Page.Page) {
   yield* page.evaluateInMainWorld(() => (window as any).connect())
@@ -122,6 +116,57 @@ export const webSocketObservation = (name: string, backend: Layer.Layer<Browser.
         timeout
       )
 
+      it.effect("preserves native send coercion while observing", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const page = yield* Browser.newPage()
+          yield* page.observeWebSockets({ implementation: "script" })
+          yield* page.goto(`${origin}/fixture?html=<title>socket</title>`, { waitUntil: "load" })
+          const result = yield* page.evaluateInMainWorld(() =>
+            new Promise((resolve) => {
+              const socket = new WebSocket("ws://" + location.host + "/ws")
+              let calls = 0
+              let error: string | undefined
+              socket.onopen = () => {
+                try {
+                  socket.send({
+                    toString() {
+                      if (++calls > 1) throw new Error("converted twice")
+                      return "ping"
+                    }
+                  } as any)
+                } catch (caught) {
+                  error = String(caught)
+                }
+              }
+              socket.onmessage = (event) => {
+                socket.close()
+                resolve({ calls, error: error ?? null, received: event.data })
+              }
+            })
+          )
+          assert.deepStrictEqual(result, { calls: 1, error: null, received: "ping" })
+        }), timeout)
+
+      it.effect(
+        "settles a reported connection after observation removal and the socket closes",
+        () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            const page = yield* Browser.newPage()
+            const registration = yield* page.observeWebSockets({ implementation: "script" })
+            yield* page.goto(`${origin}/fixture?html=${encodeURIComponent(opener("/ws", "ping"))}`)
+            const opened = yield* NetworkConnection.next(page, { observedBy: "script" })
+            yield* page.evaluateInMainWorld(() => (window as any).connect())
+            const connection = yield* opened
+            yield* registration.remove
+            yield* page.evaluateInMainWorld(() => (window as any).release())
+            yield* page.evaluateInMainWorld(() => (window as any).closed)
+            yield* connection.closed
+          }),
+        timeout
+      )
+
       it.effect(
         "takes one reporter's connections with the observedBy filter, where the backend has it",
         () =>
@@ -173,8 +218,7 @@ export const webSocketObservation = (name: string, backend: Layer.Layer<Browser.
               yield* recording.exportHar(file)
               return handshakes(JSON.parse(fs.readFileSync(file, "utf8")).log.entries)
             })
-            const once = (observedBy: "script" | undefined) =>
-              recordsHandshakes(name) ? [{ observedBy, messages: pingPong }] : []
+            const once = (observedBy: "script" | undefined) => [{ observedBy, messages: pingPong }]
             assert.deepStrictEqual(yield* read(script, "script.har"), once("script"))
             if (browser !== undefined) assert.deepStrictEqual(yield* read(browser, "browser.har"), once(undefined))
           }),
@@ -205,7 +249,7 @@ export const webSocketObservation = (name: string, backend: Layer.Layer<Browser.
             }))
             assert.deepStrictEqual(
               recorded,
-              recordsHandshakes(name) ? [{ observedBy: native ? undefined : "script", messages: pingPong }] : []
+              [{ observedBy: native ? undefined : "script", messages: pingPong }]
             )
           }),
         timeout
