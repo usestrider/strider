@@ -431,7 +431,8 @@ export interface UserContext extends ObservedUserContext {
    * held to 1024 not yet taken; past that, nothing more of the document is reported until it ends, and the
    * `NetworkConnection` subscriptions on its page or this context whose `kind` and `observedBy` allow a script's
    * WebSocket, whatever their `url`, fail with `EventOverflow`, as do those subscribed later, until the document ends.
-   * The registration's reports are held to 4096 waiting, past which the same subscriptions fail once. Removing it ends the connections it reported that are
+   * The registration's reports are held to 4096 waiting; past that, the document of a report refused is treated the
+   * same way, until it ends or the registration is removed. Removing it ends the connections it reported that are
    * still open: their `frames` end, and `closed` gives `NetworkConnectionUnobserved`. Page scripts can see and
    * interfere with the replacement.
    *

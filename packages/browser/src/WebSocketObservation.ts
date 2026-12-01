@@ -27,8 +27,9 @@
  *   the document ends. The `NetworkConnection` subscriptions on the document's page or its context that could have
  *   taken a script's report fail with `EventOverflow` too: those whose `kind` allows `"webSocket"` and whose
  *   `observedBy` allows `"script"`, whatever their `url`. Ones subscribed later fail at once, until the document ends.
- * - Each registration's reports are held to 4096 waiting at once. Past that, the same subscriptions, and the open
- *   connections' `frames`, fail once, and later reports go on.
+ * - Each registration's reports are held to 4096 waiting at once. A report past that, or one that can't be read,
+ *   may have been any of them, so its document is treated as above: its open connections' `frames` fail, and the
+ *   same subscriptions fail, as do those made later, until the document ends or the registration is removed.
  * - Removing the registration ends the connections it reported that are still open: their `frames` end, and
  *   `closed` gives `NetworkConnectionUnobserved`, since the socket itself may still be open.
  * - Page scripts can see the replacement and interfere with it.
