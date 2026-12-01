@@ -650,6 +650,48 @@ describe("ProtocolClient", () => {
       assert.deepStrictEqual(folded, ["snapshot", "2"])
     }))
 
+  it.effect("folds a session's held events before its end, when it ends before its sync completes", () =>
+    Effect.gen(function*() {
+      const browser = yield* makeBrowser
+      const snapshot = yield* Deferred.make<void>()
+      const folded: Array<string> = []
+      const client = yield* ProtocolClient.make(browser.transport, CdpWire.wire, {
+        fold: (control) => ({
+          events: new Map<string, Protocol.EventDef<string, any>>([
+            [Page.loadEventFired.method, Page.loadEventFired],
+            [Target.attachedToTarget.method, Target.attachedToTarget]
+          ]),
+          apply: (_session, method, params) =>
+            Effect.sync(() => {
+              if (method === Target.attachedToTarget.method) {
+                const session = control.session("S1" as Protocol.SessionKey)!
+                control.sync(
+                  session,
+                  Deferred.await(snapshot).pipe(
+                    Effect.as({ through: 0, apply: Effect.sync(() => folded.push("snapshot")) })
+                  )
+                )
+              } else folded.push(String((params as Page.LoadEventFiredParams).timestamp))
+            }),
+          lost: () => Effect.void,
+          ended: (session, reason) =>
+            Effect.sync(() => {
+              if (session.key !== undefined) folded.push(`${session.key} ${reason.why}`)
+            })
+        })
+      })
+      const page = yield* attach(browser, client, "S1")
+      // As a dedicated worker that logs and closes at once: its events and its detach come in one read, before
+      // the sync that the replies to its gate's commands complete
+      yield* load(browser, 1)
+      yield* load(browser, 2)
+      yield* browser.receive({ method: "Target.detachedFromTarget", params: { sessionId: "S1", targetId: "T-S1" } })
+      yield* browser.delivered
+      yield* Deferred.succeed(snapshot, undefined)
+      yield* page.ended
+      assert.deepStrictEqual(folded, ["snapshot", "1", "2", "S1 detached"])
+    }))
+
   it.effect("waits in drainObserved until the fold has processed what was received", () =>
     Effect.gen(function*() {
       const browser = yield* makeBrowser
