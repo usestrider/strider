@@ -23,6 +23,7 @@ const sent = (headers: Record<string, string> = {}) =>
     url: "https://example.test/send" as Url.Url,
     headers: Headers.fromInput(headers),
     resourceType: "fetch",
+    cause: Option.none(),
     initiator: { _tag: "Unattributed" },
     at: 0 as NetworkRequest.NetworkRequest["at"]
   })
