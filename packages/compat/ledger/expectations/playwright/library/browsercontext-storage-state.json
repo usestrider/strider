@@ -6,9 +6,9 @@
     "browsers": [
       "webkit"
     ],
-    "status": "needsFeature",
-    "matrix": "method-browsercontext-serviceworkers",
-    "reason": "Stock WebKit reports no service workers (workers.service is unsupported), so a page's service worker and its controller change aren't observed; the matrix row says Strider has service workers without a WebKit override"
+    "status": "differentByDesign",
+    "decision": "Capabilities extend through explicit services; emulation stays separate",
+    "reason": "Observes a page's service worker and its controller change. Stock WebKit's inspector lists no service worker, as a target or as a page's worker, so Strider refuses `workers.service` there rather than guess whose a service worker is"
   },
   {
     "tests": [

@@ -25,9 +25,9 @@
       "firefox",
       "webkit"
     ],
-    "status": "needsFeature",
-    "matrix": "event-browsercontext-serviceworker",
-    "reason": "Subscribes to a context's service workers. Strider reports service workers on Chromium only, and asking for them on Firefox and WebKit fails with Unsupported (the `workers.service` capability)"
+    "status": "differentByDesign",
+    "decision": "Capabilities extend through explicit services; emulation stays separate",
+    "reason": "Subscribes to a context's service workers. Firefox reports a service worker's realm with no context or user context, and a subscription to a user context receives none; stock WebKit's inspector lists no service worker. Neither says whose the worker is, so Strider refuses `workers.service` on both rather than guess"
   },
   {
     "tests": [
@@ -37,9 +37,9 @@
       "firefox",
       "webkit"
     ],
-    "status": "needsFeature",
-    "matrix": "event-browsercontext-serviceworker",
-    "reason": "Subscribes to a context's shared workers. Strider reports shared workers on Chromium only, and asking for them on Firefox and WebKit fails with Unsupported (the `workers.shared` capability). The nearest matrix row is the context's service worker stream, which has the same kind of subscription"
+    "status": "differentByDesign",
+    "decision": "Capabilities extend through explicit services; emulation stays separate",
+    "reason": "Subscribes to a context's shared workers. Firefox reports a shared worker's realm with no context or user context, and a subscription to a user context receives none; stock WebKit's inspector lists no shared worker. Neither says whose the worker is, so Strider refuses `workers.shared` on both rather than guess"
   },
   {
     "tests": [
