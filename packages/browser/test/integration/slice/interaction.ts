@@ -4871,6 +4871,36 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
         timeout
       )
 
+      it.effect(
+        "refuses a browser-host folder before the input changes",
+        () =>
+          Effect.gen(function*() {
+            if (yield* supports("upload.folders")) return
+            const folder = yield* folderOnDisk
+            const { url } = yield* fixture(() => `<input id="d" type="file" webkitdirectory>`)
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url)
+              const result = yield* page.locator("#d").setInputFiles(FileInput.remote(FilePath.Remote.make(folder)))
+                .pipe(Effect.exit)
+              if (Exit.isSuccess(result)) {
+                return assert.fail(
+                  `Folder upload succeeded with ${JSON.stringify(yield* page.evaluateInMainWorld(chosenFiles))}`
+                )
+              }
+              const refused = Option.getOrThrow(Cause.findErrorOption(result.cause))
+              assert(
+                Locator.isLocatorError(refused) && refused.reason._tag === "Unsupported" &&
+                  refused.reason.capability === "upload.folders",
+                String(refused)
+              )
+              // Stock WebKit's Automation set a folder as one empty, unnamed file
+              assert.deepStrictEqual(yield* page.evaluateInMainWorld(chosenFiles), [])
+            }))
+          }),
+        timeout
+      )
+
       for (const selector of ["#radio", "#label", "#descendant"]) {
         for (const [checked, trial] of [[true, false], [false, false], [true, true], [false, true]] as const) {
           it.effect(
