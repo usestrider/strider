@@ -147,9 +147,18 @@ describe("integration-only source interception", () => {
       const request = JSON.parse(args[0]!)
       return Effect.succeed({
         _tag: "Value",
-        value: { type: "string", value: JSON.stringify({ _tag: "NotReady", __rendering: request.__rendering }) }
+        value: {
+          type: "string",
+          value: JSON.stringify({
+            _tag: "NotReady",
+            __rendering: request.__rendering,
+            __page: { clock: "page-epoch-ms", start: 1, end: 2, earlier: [], earlierOmitted: 0 }
+          })
+        }
       })
     }
+    const watched: Array<{ backend: unknown; call: any }> = []
+    let stopped = 0
     const callInDocument = new Function(
       "Effect",
       "Option",
@@ -157,14 +166,20 @@ describe("integration-only source interception", () => {
       "call",
       "string",
       "__failureConnection",
-      "const Engine = { missing: \"missing\" }; let __roundSequence = 0;" + code + ";return callInDocument"
+      "__pageCallWatch",
+      "const Engine = { missing: \"missing\", run: \"run\", element: \"element\" }; let __roundSequence = 0;" + code +
+        ";return callInDocument"
     )(
       Effect,
       Option,
       () => Effect.succeed("realm-a"),
       call,
       (s: string) => s,
-      () => (kind: string, payload: any) => entries.push({ kind, payload })
+      () => (kind: string, payload: any) => entries.push({ kind, payload }),
+      (backend: unknown, call: any) => {
+        watched.push({ backend, call })
+        return () => stopped++
+      }
     )
     Effect.runSync(callInDocument({}, "document-a", "run", JSON.stringify({ op: "act", cap: 100 }), "operation-a"))
     Effect.runSync(callInDocument({}, "document-b", "run", JSON.stringify({ op: "act", cap: 50 }), "operation-b"))
@@ -175,9 +190,17 @@ describe("integration-only source interception", () => {
       document: "document-a",
       realm: "realm-a",
       operationId: "operation-a",
+      call: "run",
       cap: 100,
+      page: { clock: "page-epoch-ms", start: 1, end: 2 },
       rendering: { round: 1, events: [], omitted: 0 }
     })
+    expect(typeof replies[0].hostEpochMs).toBe("number")
+    expect(watched.map((entry) => [entry.call.call, entry.call.round])).toEqual([
+      ["run", 1],
+      ["run", 2]
+    ])
+    expect(stopped).toBe(2)
     expect(replies[1]).toMatchObject({
       round: 2,
       document: "document-b",
@@ -396,6 +419,13 @@ describe("failure trace runner lifecycle", () => {
     expect(passing).toHaveLength(1)
     expect(fs.readFileSync(passing[0]!, "utf8")).toContain("Passing.operation")
     expect(fs.readFileSync(passing[0]!, "utf8")).not.toContain("PASS_ONLY")
+    // Page creations leave one compact record each, without their raw traffic
+    const creations = fs.readFileSync(passing[0]!, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line))
+      .filter((entry) => entry.kind === "firefox-page-create").map((entry) => JSON.parse(entry.payload))
+    expect(creations).toEqual([
+      expect.objectContaining({ id: 1, mode: "built", outcome: "created" }),
+      expect.objectContaining({ id: 2, mode: "reused", outcome: "failed" })
+    ])
     for (const file of paths) fs.unlinkSync(file)
   }, 30_000)
 
@@ -572,6 +602,38 @@ describe("a browser shared through layer", () => {
     expect(tests.length).toBe(1)
     expect(contents[0]).toContain("LATER_TEST")
     expect(contents[0]).not.toContain("FIRST_TEST")
+    for (const name of files) fs.unlinkSync(new URL(name, directory))
+  }, 30_000)
+})
+
+describe("a shared browser replaced during a case", () => {
+  it("keeps a later failing test's traffic on the replacement a passing test's body launched", async () => {
+    const { spawnSync } = await import("node:child_process")
+    const directory = failures
+    const run = spawnSync("pnpm", [
+      "exec",
+      "vitest",
+      "--run",
+      "--config",
+      "packages/browser/test/fixtures/failureTrace/vitest.config.ts",
+      "replacedShared.fixture"
+    ], { cwd: new URL("../../../", import.meta.url), encoding: "utf8" })
+    expect(run.status, run.stdout + run.stderr).toBe(1)
+    const files = fixtureFiles(run.stderr)
+    const parse = (name: string) =>
+      fs.readFileSync(new URL(name, directory), "utf8").trimEnd().split("\n").map((line) => JSON.parse(line))
+    const tests = files.filter((name) => name.includes("-test"))
+    expect(tests.length).toBe(1)
+    const payloads = parse(tests[0]!).map((entry) => entry.payload)
+    expect(payloads).toContain("REPLACEMENT_SEND")
+    expect(payloads).toContain("REPLACEMENT_RECEIVE")
+    expect(payloads).not.toContain("REPLACING_TEST")
+    // Its creation is the shared context's, so the failing test's trace links to it rather than repeating it
+    const shared = parse(files.find((name) => name.includes("-shared"))!)
+    expect(shared).toContainEqual(
+      expect.objectContaining({ kind: "connection", payload: expect.stringContaining("replaced-shared") })
+    )
+    expect(shared.map((entry) => entry.payload)).not.toContain("REPLACEMENT_SEND")
     for (const name of files) fs.unlinkSync(new URL(name, directory))
   }, 30_000)
 })

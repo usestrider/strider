@@ -55,6 +55,7 @@ export type Step =
     readonly _tag: "Role"
     readonly role: string
     readonly name: TextMatcher | null
+    readonly description: TextMatcher | null
     readonly includeHidden: boolean
     readonly level?: number | undefined
     readonly checked?: boolean | undefined
@@ -86,6 +87,11 @@ export type Step =
   }
   | { readonly _tag: "And"; readonly other: ReadonlyArray<Step> }
   | { readonly _tag: "Or"; readonly other: ReadonlyArray<Step> }
+  /**
+   * Another locator's steps, run from each element so far, so its `nth`, `first` and `last` count within each one:
+   * every element they find, once, in document order.
+   */
+  | { readonly _tag: "Chain"; readonly steps: ReadonlyArray<Step> }
   /**
    * A frame boundary: the steps before it find an iframe, and those after it resolve in
    * the iframe's document. L1 splits steps at each one before resolution; validation receives the complete query.
@@ -179,6 +185,7 @@ export const appliesInRound = (action: Action): boolean =>
 /** A one-shot read of the one match. */
 export type Read =
   | { readonly _tag: "Text" }
+  | { readonly _tag: "InnerText" }
   | { readonly _tag: "Value" }
   | { readonly _tag: "Html" }
   | { readonly _tag: "Attribute"; readonly name: string }
@@ -202,7 +209,8 @@ export type Expectation =
   | { readonly _tag: "Hidden" }
   | { readonly _tag: "Enabled" }
   | { readonly _tag: "Disabled" }
-  | { readonly _tag: "Checked" }
+  /** The one match is checked, unchecked, or, with `"indeterminate"`, in its mixed state. */
+  | { readonly _tag: "Checked"; readonly expected: "checked" | "unchecked" | "indeterminate" }
   | { readonly _tag: "Focused" }
   | { readonly _tag: "Editable" }
   | { readonly _tag: "Empty" }
@@ -227,6 +235,15 @@ export type Expectation =
   }
   /** The raw class string of one match, or each match in order. */
   | { readonly _tag: "Class"; readonly expected: ReadonlyArray<TextMatcher>; readonly list: boolean }
+  /**
+   * The one match's class list holds each of its entry's names, or with `list`, as many matches as entries, each
+   * holding its entry's names, in order; an empty list holds when nothing matches.
+   */
+  | {
+    readonly _tag: "ContainsClass"
+    readonly expected: ReadonlyArray<ReadonlyArray<string>>
+    readonly list: boolean
+  }
   /**
    * The one match's text contains its entry, or with `list`, the entries are contained in a subsequence of the
    * matches, in order; an empty list holds when nothing matches.
@@ -362,6 +379,9 @@ export type Final = typeof Final.Type
 const Clip = Schema.Struct({ left: Schema.Number, top: Schema.Number, right: Schema.Number, bottom: Schema.Number })
 export type Clip = typeof Clip.Type
 
+/** What a `change` wait counts as a change: every signal, only animation frames, or only DOM mutations. */
+export type ChangeSignals = "all" | "frames" | "mutations"
+
 /** A request to the engine. */
 export type Request =
   | { readonly op: "validationStart"; readonly token: string; readonly full: boolean }
@@ -391,10 +411,22 @@ export type Request =
     readonly apply: boolean
     /** Capture stability for immediate revalidation, or consume the returned token. Expires at the next frame. */
     readonly stability?: string
+    /**
+     * Where the cycle of scroll alignments for a covered target stands, as an earlier round of the action
+     * answered it (`NotReady.alignment`).
+     * @default 0
+     */
+    readonly alignment?: number
   }
   /** Removes the guard an action armed, and says whether it stopped the gesture. */
   | { readonly op: "disarm" }
-  | { readonly op: "fillGuard"; readonly steps: ReadonlyArray<Step>; readonly ancestor: boolean }
+  | {
+    readonly op: "fillGuard"
+    readonly steps: ReadonlyArray<Step>
+    readonly ancestor: boolean
+    /** For an iframe on the way: the identity its lookup answered, which the guarded iframe must still have. */
+    readonly identity?: string
+  }
   | { readonly op: "fillDisarm" }
   /**
    * Inserts text with the editing command in this document's focused element, after a cancelable `beforeinput`
@@ -402,6 +434,12 @@ export type Request =
    */
   | { readonly op: "insert"; readonly text: string; readonly beforeInput: boolean }
   | { readonly op: "read"; readonly steps: ReadonlyArray<Step>; readonly read: Read }
+  /**
+   * The one match, named by the first of the queries a person would write that finds only it in this document:
+   * its test id by `testIdAttribute`, role and name, label, placeholder, alt text, title, text, then CSS from its id
+   * or `name`, then its tag and position.
+   */
+  | { readonly op: "normalize"; readonly steps: ReadonlyArray<Step>; readonly testIdAttribute: string }
   | {
     readonly op: "expect"
     readonly steps: ReadonlyArray<Step>
@@ -416,6 +454,26 @@ export type Request =
     readonly provisional?: boolean | undefined
   }
   | { readonly op: "expectStop"; readonly token: string }
+  /**
+   * A wait for the first change the page makes (a mutation, an `input`, `change` or focus event, an animation frame)
+   * since `token` was armed, or `cap` milliseconds: what a check made outside the engine waits on before it checks
+   * again. It answers at once when the change came before it, and with `token: null` arms only. Either way it arms
+   * the watch `next` names as it answers, for the next wait: the caller names it before sending, so it can release a
+   * watch whose answer never reaches it. Its steps only route it to the document their match is in.
+   * `signals` narrows what counts as a change: `frames` only an animation frame, `mutations` only a mutation.
+   */
+  | {
+    readonly op: "change"
+    readonly steps: ReadonlyArray<Step>
+    readonly token: string | null
+    /** The token the watch armed for the next wait is known by, chosen by the caller. */
+    readonly next: string
+    readonly cap: number
+    /** @default "all" */
+    readonly signals?: ChangeSignals | undefined
+  }
+  /** Releases a watch `change` armed, ending a wait on it without arming another. */
+  | { readonly op: "unwatch"; readonly token: string }
   | { readonly op: "title" }
   | { readonly op: "role"; readonly steps: ReadonlyArray<Step> }
   /**
@@ -431,6 +489,8 @@ export type Request =
     readonly scroll: boolean
     readonly clip?: Clip
     readonly point: { readonly x: number; readonly y: number } | null
+    /** The identity the iframe's lookup answered: the answer says whether the iframe found has it still. */
+    readonly identity?: string
   }
   /**
    * The accessibility tree of the document, or of the one match's subtree, with inferred
@@ -447,10 +507,46 @@ export type Request =
   | { readonly op: "explain"; readonly steps: ReadonlyArray<Step> }
   /** The one match's box in its viewport, and its document's scroll offset. */
   | { readonly op: "rect"; readonly steps: ReadonlyArray<Step> }
-  /** The document's doctype and HTML. */
-  | { readonly op: "html" }
+  /**
+   * Stops the document's animations for a capture, its open shadow roots' included, until every token that stopped
+   * them has resumed (`animationsResume`): a finite one is finished, firing its end events, and an infinite one
+   * cancelled; those that start meanwhile, in roots there then too, are stopped as they start. Answers with the
+   * document's child frame count once a frame's walk finds nothing playing and no new shadow root: after the page's
+   * next animation frame, once the end events' handlers have run, and after each further frame while those
+   * handlers start animations, play them again or attach shadow roots.
+   */
+  | { readonly op: "animationsStop"; readonly token: string }
+  /**
+   * Ends `animationsStop`'s token. When it is the last stop of the document still active, the infinite animations
+   * cancelled play again, and those that start are no longer stopped.
+   */
+  | { readonly op: "animationsResume"; readonly token: string }
+  /**
+   * The document's doctype and HTML. With `includeShadow`, each open shadow root is serialized inside its host as
+   * declarative shadow DOM, a `<template shadowrootmode="open">` before the host's children.
+   */
+  | { readonly op: "html"; readonly includeShadow?: boolean | undefined }
+  /** The part of the document the viewport shows, in the document's CSS pixels, scrollbars excluded. */
+  | { readonly op: "viewport" }
   /** Draws the page's overlays as they now are, over the document, or removes them all when there are none. */
   | { readonly op: "overlay"; readonly overlays: ReadonlyArray<OverlayItem>; readonly hidden: boolean }
+  /**
+   * Covers every element the steps match with a box of `color` over its border box, for a capture: the boxes
+   * stay until `unmask` with the same token.
+   */
+  | { readonly op: "mask"; readonly steps: ReadonlyArray<Step>; readonly color: string; readonly token: string }
+  /** Removes the boxes `mask` drew with this token, and no others. */
+  | { readonly op: "unmask"; readonly token: string }
+  /**
+   * Adopts a stylesheet of `css` into the document and each of its open shadow roots, for a capture: it stays
+   * until `unstyle` with the same token. With `caret`, a focused element whose caret the stylesheet can't hide,
+   * such as one whose own inline declaration is `!important`, gets a transparent caret in its inline style too,
+   * as does each element focused while any capture holds the caret hidden; those come back as they were when the
+   * last such capture is unstyled. A token already styled adds nothing.
+   */
+  | { readonly op: "style"; readonly css: string; readonly caret: boolean; readonly token: string }
+  /** Removes the stylesheet `style` adopted with this token, and no other. */
+  | { readonly op: "unstyle"; readonly token: string }
 
 /** One overlay: the caller's HTML, or a chapter's title card, fading out once it is `leaving`. */
 export type OverlayItem =
@@ -486,6 +582,28 @@ const Point = Schema.Struct({ x: Schema.Number, y: Schema.Number })
  * What the engine answers, decoded from the JSON it returns: where the engine shares the page's world, as on stock
  * WebKit, a page's script can answer in its place, so nothing it says is taken on trust.
  */
+/** A matcher `normalize` generates: always the exact string. */
+const ExactMatcher = Schema.TaggedStruct("String", { value: Schema.String, exact: Schema.Literal(true) })
+
+/** The steps `normalize` generates: one query, or CSS and a position. */
+type NormalizedStep = typeof NormalizedStep.Type
+const NormalizedStep = Schema.Union([
+  Schema.TaggedStruct("TestId", { matcher: ExactMatcher, attribute: Schema.String }),
+  Schema.TaggedStruct("Role", {
+    role: Schema.String,
+    name: Schema.NullOr(ExactMatcher),
+    description: Schema.Null,
+    includeHidden: Schema.Boolean
+  }),
+  Schema.TaggedStruct("Label", { matcher: ExactMatcher }),
+  Schema.TaggedStruct("Placeholder", { matcher: ExactMatcher }),
+  Schema.TaggedStruct("AltText", { matcher: ExactMatcher }),
+  Schema.TaggedStruct("Title", { matcher: ExactMatcher }),
+  Schema.TaggedStruct("Text", { matcher: ExactMatcher }),
+  Schema.TaggedStruct("Css", { selector: Schema.String }),
+  Schema.TaggedStruct("Nth", { index: Schema.Number })
+])
+
 export const Response = Schema.Union([
   Schema.TaggedStruct("Validation", { lines: Schema.Array(Schema.String) }),
   Schema.TaggedStruct("Count", { count: Schema.Number }),
@@ -504,13 +622,17 @@ export const Response = Schema.Union([
     /** For `Checked`: whether it is checked. */
     checked: Schema.NullOr(Schema.Boolean),
     /** For `Fill`: whether the value is to be typed (focused, contents selected) or was set. */
-    fill: Schema.NullOr(Schema.Literals(["type", "set", "guarded"]))
+    fill: Schema.NullOr(Schema.Literals(["type", "set", "guarded"])),
+    /** For `Select`, once applied: the values of the options it selected, in document order. */
+    selected: Schema.NullOr(Schema.Array(Schema.String))
   }),
   Schema.TaggedStruct("NotReady", {
     reason: NotReady,
     /** Each reason seen this round, de-duplicated in order. */
     history: Schema.Array(NotReady),
     scrolled: Schema.Boolean,
+    /** Where the cycle of scroll alignments for a covered target stands, for the action's next round. */
+    alignment: Schema.optionalKey(Schema.Number),
     /**
      * Whether the round recorded reportable evidence in history. An incomplete stability baseline adds none,
      * even with rendered disabled; an observed blocker or established instability does.
@@ -520,15 +642,30 @@ export const Response = Schema.Union([
   Schema.TaggedStruct("Final", { final: Final }),
   Schema.TaggedStruct("Guarded", { blocked: Schema.NullOr(Schema.String) }),
   Schema.TaggedStruct("Overlaid", {}),
+  /**
+   * The document's child frames whose documents have animations to stop, as it answers `animationsStop`: each
+   * frame it can't read, and each it can read with animations in it or a frame under it.
+   */
+  Schema.TaggedStruct("Animations", { frames: Schema.Number }),
+  /** How many elements a `mask` covered, or 0 for `unmask`. */
+  Schema.TaggedStruct("Masked", { count: Schema.Number }),
+  /** A `mask` whose color isn't a CSS color: nothing was drawn. */
+  Schema.TaggedStruct("InvalidColor", {}),
+  /** A `style` adopted, or an `unstyle` removed. */
+  Schema.TaggedStruct("Styled", {}),
   Schema.TaggedStruct("Inserted", { inserted: Schema.Boolean }),
   /** The focused element is the `index`th of the document's frames, in the order a `"iframe, frame"` query finds them. */
   Schema.TaggedStruct("InFrame", { index: Schema.Number }),
   Schema.TaggedStruct("FillGuard", {
     blocked: Schema.NullOr(Schema.String),
     unsafe: Schema.Boolean,
-    accepted: Schema.Boolean
+    accepted: Schema.Boolean,
+    /** Given an identity, whether the iframe guarded has it: the same iframe, holding the same frame. */
+    held: Schema.optionalKey(Schema.Boolean)
   }),
   Schema.TaggedStruct("Read", { value: Schema.NullOr(Schema.Union([Schema.String, Schema.Boolean])) }),
+  /** The steps that find the one match, and only it, in its document: `normalize`'s answer. */
+  Schema.TaggedStruct("Normalized", { steps: Schema.Array(NormalizedStep) }),
   Schema.TaggedStruct("NoMatch", {}),
   Schema.TaggedStruct("Expected", {
     passed: Schema.Boolean,
@@ -541,6 +678,12 @@ export const Response = Schema.Union([
      * much of it is in view.
      */
     provisional: Schema.optional(Schema.Boolean)
+  }),
+  Schema.TaggedStruct("Watching", {
+    /** Whether the page changed since the token waited on was armed; a token this document never armed counts. */
+    changed: Schema.Boolean,
+    /** A watch armed as this answer was made, for the next wait. */
+    token: Schema.String
   }),
   Schema.TaggedStruct("Strict", {
     candidates: Schema.Array(Candidate),
@@ -569,7 +712,9 @@ export const Response = Schema.Union([
     /** Why the iframe isn't hit at the point given (`Covered` or `NoPointerEvents`), or `null` when it is. */
     covered: Schema.NullOr(NotReady),
     /** This document's scroll offset. */
-    scroll: Point
+    scroll: Point,
+    /** Given an identity, whether the iframe found has it: the same iframe, holding the same frame. */
+    held: Schema.optionalKey(Schema.Boolean)
   }),
   Schema.TaggedStruct("Snapshot", { root: SnapNode, generation: Schema.Number }),
   Schema.TaggedStruct("Explained", {
@@ -585,6 +730,9 @@ export const Response = Schema.Union([
   Schema.TaggedStruct("Rect", {
     rect: Schema.Struct({ x: Schema.Number, y: Schema.Number, width: Schema.Number, height: Schema.Number }),
     scroll: Point
+  }),
+  Schema.TaggedStruct("Viewport", {
+    rect: Schema.Struct({ x: Schema.Number, y: Schema.Number, width: Schema.Number, height: Schema.Number })
   }),
   Schema.TaggedStruct("StaleRef", { why: Stale })
 ])
@@ -682,6 +830,14 @@ export function engine(render: (root: SnapNode) => string) {
     clientWidth: getter(Element.prototype, "clientWidth"),
     clientHeight: getter(Element.prototype, "clientHeight"),
     shadowRoot: getter(Element.prototype, "shadowRoot"),
+    attachShadow: method(Element.prototype, "attachShadow"),
+    getHTML: method(Element.prototype, "getHTML"),
+    appendChild: method(Node.prototype, "appendChild"),
+    removeChild: method(Node.prototype, "removeChild"),
+    templateContent: getter(HTMLTemplateElement.prototype, "content"),
+    implementation: getter(Document.prototype, "implementation"),
+    createHTMLDocument: method(DOMImplementation.prototype, "createHTMLDocument"),
+    importNode: method(Document.prototype, "importNode"),
     assignedSlot: getter(Element.prototype, "assignedSlot"),
     getAttribute: method(Element.prototype, "getAttribute"),
     hasAttribute: method(Element.prototype, "hasAttribute"),
@@ -716,8 +872,11 @@ export function engine(render: (root: SnapNode) => string) {
     createElement: method(Document.prototype, "createElement"),
     evaluate: method(Document.prototype, "evaluate"),
     snapshotLength: getter(XPathResult.prototype, "snapshotLength"),
-    snapshotItem: method(XPathResult.prototype, "snapshotItem")
+    snapshotItem: method(XPathResult.prototype, "snapshotItem"),
+    serializeToString: method(XMLSerializer.prototype, "serializeToString")
   }
+  /** The serializer the doctype is read with, made once as the engine loads. */
+  const xmlSerializer = new XMLSerializer()
   /** `document.evaluate`'s result type, read once, like the methods above, so a replaced `XPathResult` can't change it. */
   const ORDERED_NODE_SNAPSHOT_TYPE = XPathResult.ORDERED_NODE_SNAPSHOT_TYPE
   // The labelable elements, each with its own `labels` getter
@@ -882,6 +1041,211 @@ export function engine(render: (root: SnapNode) => string) {
   let drawOverlays: ((request: Extract<Request, { op: "overlay" }>) => Response) | undefined
 
   /**
+   * The element a capture's masks are drawn in, under a closed shadow root of its own: `null` while there are
+   * none. Like the overlays' host, queries, snapshots and the document's HTML leave it out, and it ignores the
+   * pointer.
+   */
+  let maskHost: Element | null = null
+  let maskRoot: ShadowRoot | null = null
+  /** Each capture's boxes, by its token, so one capture's end removes only its own. */
+  const maskBoxes = new Map<string, Array<Element>>()
+  /** Whether a node is one of the library's own drawings, which the page a query sees never includes. */
+  const drawn = (node: Node): boolean => node === overlayHost || node === maskHost
+  const maskDom = {
+    appendChild: method(Node.prototype, "appendChild"),
+    remove: method(Element.prototype, "remove"),
+    setAttribute: method(Element.prototype, "setAttribute"),
+    attachShadow: method(Element.prototype, "attachShadow"),
+    style: getter(HTMLElement.prototype, "style"),
+    setProperty: method(CSSStyleDeclaration.prototype, "setProperty"),
+    getPropertyValue: method(CSSStyleDeclaration.prototype, "getPropertyValue")
+  }
+  const MASK_HOST = "all:initial;position:absolute;left:0;top:0;width:0;height:0;overflow:visible;" +
+    "z-index:2147483647;pointer-events:none;display:block"
+  const mask = (request: Extract<Request, { op: "mask" }>): Response => {
+    // CSS drops a value it can't parse, which would draw an unseen box, so the color is checked by reading it back
+    // from a detached probe before anything is drawn
+    const probe = dom.createElement(document, "div") as HTMLElement
+    maskDom.setProperty(maskDom.style(probe), "background-color", request.color)
+    if (maskDom.getPropertyValue(maskDom.style(probe), "background-color") === "") return { _tag: "InvalidColor" }
+    const found = resolve(request.steps)
+    const root = dom.documentElement(document)
+    if (found.length === 0 || root === null) return { _tag: "Masked", count: 0 }
+    if (maskHost === null || maskRoot === null) {
+      maskHost = dom.createElement(document, "strider-mask")
+      maskRoot = maskDom.attachShadow(maskHost, { mode: "closed" })
+    }
+    // Last in the document, so it stacks over what came before
+    if (dom.parentNode(maskHost) !== root || dom.nextElementSibling(maskHost) !== null) {
+      maskDom.appendChild(root, maskHost)
+    }
+    maskDom.setAttribute(maskHost, "style", MASK_HOST)
+    // Boxes are placed from the host's own place, wherever its containing block puts it, so each stays over its
+    // element in the document, in a full-page capture and past the viewport too
+    const origin = dom.getBoundingClientRect(maskHost)
+    const boxes = maskBoxes.get(request.token) ?? []
+    for (const element of found) {
+      const rect = dom.getBoundingClientRect(element)
+      const box = dom.createElement(document, "div") as HTMLElement
+      maskDom.setAttribute(
+        box,
+        "style",
+        `position:absolute;left:${rect.x - origin.x}px;top:${rect.y - origin.y}px;width:${rect.width}px;` +
+          `height:${rect.height}px;pointer-events:none`
+      )
+      maskDom.setProperty(maskDom.style(box), "background-color", request.color)
+      maskDom.appendChild(maskRoot, box)
+      boxes.push(box)
+    }
+    maskBoxes.set(request.token, boxes)
+    return { _tag: "Masked", count: found.length }
+  }
+  const unmask = (token: string): Response => {
+    for (const box of maskBoxes.get(token) ?? []) maskDom.remove(box)
+    maskBoxes.delete(token)
+    if (maskBoxes.size === 0 && maskHost !== null) {
+      maskDom.remove(maskHost)
+      maskHost = maskRoot = null
+    }
+    return { _tag: "Masked", count: 0 }
+  }
+
+  /**
+   * Each capture's stylesheet, by its token, and the roots it was adopted into. An adopted stylesheet adds no node,
+   * so the document's HTML and queries never see it.
+   */
+  const captureStyles = new Map<
+    string,
+    {
+      readonly sheet: CSSStyleSheet
+      readonly roots: Array<DocumentOrShadowRoot>
+      /** Whether the capture holds the caret hidden. */
+      readonly caret: boolean
+    }
+  >()
+  /**
+   * The page's one inline caret override, shared by every capture that hides the caret: the tokens holding it,
+   * and each element it made transparent, with its inline caret color, priority and `style` attribute before. It
+   * follows focus while held, and puts every element back when the last capture lets go.
+   */
+  const caretTokens = new Set<string>()
+  const caretSaved = new Map<
+    HTMLElement,
+    { readonly value: string; readonly priority: string; readonly attribute: boolean }
+  >()
+  const StyleSheet = CSSStyleSheet
+  const styleDom = {
+    replaceSync: method(CSSStyleSheet.prototype, "replaceSync"),
+    adopted: (root: DocumentOrShadowRoot) =>
+      Object.getOwnPropertyDescriptor(
+        root instanceof ShadowRoot ? ShadowRoot.prototype : Document.prototype,
+        "adoptedStyleSheets"
+      )!,
+    shadowActiveElement: getter(ShadowRoot.prototype, "activeElement"),
+    getPropertyValue: method(CSSStyleDeclaration.prototype, "getPropertyValue"),
+    getPropertyPriority: method(CSSStyleDeclaration.prototype, "getPropertyPriority"),
+    setProperty: method(CSSStyleDeclaration.prototype, "setProperty"),
+    removeProperty: method(CSSStyleDeclaration.prototype, "removeProperty"),
+    removeAttribute: method(Element.prototype, "removeAttribute"),
+    style: getter(HTMLElement.prototype, "style")
+  }
+  /**
+   * The focused element, inside the open shadow roots that hold it: the only one that paints a caret. Each open
+   * shadow root on the way is passed to `visit`.
+   */
+  const deepActiveElement = (visit?: (shadow: ShadowRoot) => void): Element | null => {
+    let element = dom.activeElement(document)
+    for (;;) {
+      const shadow = element === null ? null : dom.shadowRoot(element)
+      const inner = shadow === null ? null : styleDom.shadowActiveElement(shadow)
+      if (inner === null || inner === undefined) return element
+      visit?.(shadow!)
+      element = inner
+    }
+  }
+  /**
+   * Makes the focused element's caret transparent in its inline style when the stylesheet couldn't, as an inline
+   * `!important` color or a stronger `!important` rule keeps it, recording what it was the first time. It is
+   * applied again on every focus, as the page may have changed the inline color since.
+   */
+  const hideFocusedCaret = () => {
+    const element = deepActiveElement(followFocusIn)
+    if (!(element instanceof HTMLElement)) return
+    const color = getComputedStyle(element).caretColor
+    if (color === "transparent" || color === "rgba(0, 0, 0, 0)") return
+    const declaration = styleDom.style(element)
+    if (!caretSaved.has(element)) {
+      caretSaved.set(element, {
+        value: styleDom.getPropertyValue(declaration, "caret-color"),
+        priority: styleDom.getPropertyPriority(declaration, "caret-color"),
+        attribute: dom.hasAttribute(element, "style")
+      })
+    }
+    styleDom.setProperty(declaration, "caret-color", "transparent", "important")
+  }
+  /**
+   * The open shadow roots listened to while the caret is held, besides the document. Focus moving between two
+   * elements of one shadow root never leaves it, as `focusin`'s target and related target both retarget to the
+   * host, so each root focus is in or enters gets a listener of its own.
+   */
+  const caretRoots = new Set<ShadowRoot>()
+  const onFocusIn = () => hideFocusedCaret()
+  const followFocusIn = (shadow: ShadowRoot) => {
+    if (caretRoots.has(shadow)) return
+    caretRoots.add(shadow)
+    dom.addEventListener(shadow, "focusin", onFocusIn, true)
+  }
+  const holdCaret = (token: string) => {
+    if (caretTokens.size === 0) dom.addEventListener(document, "focusin", onFocusIn, true)
+    caretTokens.add(token)
+    hideFocusedCaret()
+  }
+  const releaseCaret = (token: string) => {
+    if (!caretTokens.delete(token) || caretTokens.size > 0) return
+    dom.removeEventListener(document, "focusin", onFocusIn, true)
+    for (const shadow of caretRoots) dom.removeEventListener(shadow, "focusin", onFocusIn, true)
+    caretRoots.clear()
+    // An element that left the document is put back too, so nothing of the capture's stays on it
+    for (const [element, saved] of caretSaved) {
+      const declaration = styleDom.style(element)
+      if (saved.value === "") styleDom.removeProperty(declaration, "caret-color")
+      else styleDom.setProperty(declaration, "caret-color", saved.value, saved.priority)
+      // An element that had no style attribute is left without one
+      if (!saved.attribute && declaration.length === 0) styleDom.removeAttribute(element, "style")
+    }
+    caretSaved.clear()
+  }
+  const style = (request: Extract<Request, { op: "style" }>): Response => {
+    if (captureStyles.has(request.token)) return { _tag: "Styled" }
+    const sheet = new StyleSheet()
+    styleDom.replaceSync(sheet, request.css)
+    const roots: Array<DocumentOrShadowRoot> = [document]
+    for (const element of elementsUnder(document)) {
+      const shadow = dom.shadowRoot(element)
+      if (shadow !== null) roots.push(shadow)
+    }
+    for (const root of roots) {
+      const adopted = styleDom.adopted(root)
+      call(adopted.set!, root, [[...call(adopted.get!, root, []) as ReadonlyArray<CSSStyleSheet>, sheet]])
+    }
+    captureStyles.set(request.token, { sheet, roots, caret: request.caret })
+    if (request.caret) holdCaret(request.token)
+    return { _tag: "Styled" }
+  }
+  const unstyle = (token: string): Response => {
+    const entry = captureStyles.get(token)
+    if (entry === undefined) return { _tag: "Styled" }
+    captureStyles.delete(token)
+    for (const root of entry.roots) {
+      const adopted = styleDom.adopted(root)
+      const sheets = call(adopted.get!, root, []) as ReadonlyArray<CSSStyleSheet>
+      call(adopted.set!, root, [sheets.filter((sheet) => sheet !== entry.sheet)])
+    }
+    if (entry.caret) releaseCaret(token)
+    return { _tag: "Styled" }
+  }
+
+  /**
    * Every element under `root`, in tree order, with each open shadow root's elements after its host. An element
    * root's own open shadow root counts as under it, before its light children.
    */
@@ -898,7 +1262,7 @@ export function engine(render: (root: SnapNode) => string) {
         child = dom.nextElementSibling(child)
       ) {
         // The overlays' host is the library's own drawing, never part of the page a query sees
-        if (child === overlayHost) continue
+        if (drawn(child)) continue
         out.push(child)
         const shadow = dom.shadowRoot(child)
         if (shadow !== null) visit(shadow)
@@ -1608,10 +1972,11 @@ export function engine(render: (root: SnapNode) => string) {
   // Accessible names (accname 1.2)
   /**
    * Where an element's own name came from, of the sources its description could otherwise come from, or `label`
-   * for `aria-label` or `aria-labelledby`.
+   * for `aria-label` or `aria-labelledby`, kept apart for names that count hidden content, as the names are.
    */
   type NameSource = "label" | "native" | "content" | "title"
   const nameSources = new Map<Element, NameSource>()
+  const hiddenNameSources = new Map<Element, NameSource>()
 
   interface NameContext {
     readonly visited: Set<Element>
@@ -1810,12 +2175,14 @@ export function engine(render: (root: SnapNode) => string) {
   /**
    * Records which of the sources HTML-AAM also reads for a description gave the root its own name, however the
    * computation reached it, as through an `aria-labelledby` that names the root itself. Another element's
-   * sources only contribute, and aren't recorded, and neither is a name that counts hidden content, which no
-   * description reads. An `aria-labelledby` that names the root keeps the source its traversal of the root found.
+   * sources only contribute, and aren't recorded. A name that counts hidden content records into its own map,
+   * which the description that counts hidden content reads. An `aria-labelledby` that names the root keeps the
+   * source its traversal of the root found.
    */
   const nameSource = (context: NameContext, element: Element, source: NameSource): void => {
-    if (element !== nameRoot || context.includeHidden) return
-    if (source !== "label" || !nameSources.has(element)) nameSources.set(element, source)
+    if (element !== nameRoot) return
+    const sources = context.includeHidden ? hiddenNameSources : nameSources
+    if (source !== "label" || !sources.has(element)) sources.set(element, source)
   }
 
   /**
@@ -1993,6 +2360,7 @@ export function engine(render: (root: SnapNode) => string) {
   const nameCache = new Map<Element, string>()
   const hiddenNameCache = new Map<Element, string>()
   const descriptionCache = new Map<Element, string>()
+  const hiddenDescriptionCache = new Map<Element, string>()
   /** An element's accessible name, as a flat string. With `includeHidden`, hidden descendants count too. */
   const accessibleName = (element: Element, includeHidden: boolean): string => {
     const cache = includeHidden ? hiddenNameCache : nameCache
@@ -2052,27 +2420,28 @@ export function engine(render: (root: SnapNode) => string) {
    * `aria-describedby` names, when any exists, even if their text is empty; else `aria-description`, when
    * present; else, when it didn't give the name, a table's caption or a button, submit or reset input's value;
    * else a summary element's content, when `aria-label` or `aria-labelledby` gave the name; else the title, when
-   * it isn't the name.
+   * it isn't the name. With `includeHidden`, a hidden element has its description too, and hidden content counts.
    */
-  const accessibleDescription = (element: Element): string => {
-    const cached = descriptionCache.get(element)
+  const accessibleDescription = (element: Element, includeHidden: boolean): string => {
+    const cache = includeHidden ? hiddenDescriptionCache : descriptionCache
+    const cached = cache.get(element)
     if (cached !== undefined) return cached
     const compute = (): string => {
-      if (hiddenFromAccessibility(element)) return ""
-      const referenced = referencedText(element, "aria-describedby", false)
+      if (!includeHidden && hiddenFromAccessibility(element)) return ""
+      const referenced = referencedText(element, "aria-describedby", includeHidden)
       if (referenced !== null) return referenced
       const attribute = dom.getAttribute(element, "aria-description")
       if (attribute !== null) return attribute
-      accessibleName(element, false)
-      const source = nameSources.get(element)
+      accessibleName(element, includeHidden)
+      const source = (includeHidden ? hiddenNameSources : nameSources).get(element)
       // The host language's source, when the element has one and it didn't give the name, wins even when empty.
       if (source !== "native" && source !== "content") {
         if (element instanceof HTMLTableElement) {
           const caption = Array.from(dom.children(element)).find((child) => dom.localName(child) === "caption")
-          if (caption !== undefined) return nameOfElement(caption, referenceContext(caption, false))
+          if (caption !== undefined) return nameOfElement(caption, referenceContext(caption, includeHidden))
         } else if (dom.localName(element) === "summary") {
           if (source === "label") {
-            const context = referenceContext(element, false)
+            const context = referenceContext(element, includeHidden)
             context.visited.add(element)
             return contentOf(element, context)
           }
@@ -2083,7 +2452,7 @@ export function engine(render: (root: SnapNode) => string) {
       return source === "title" ? "" : dom.getAttribute(element, "title") ?? ""
     }
     const description = flatString(compute())
-    descriptionCache.set(element, description)
+    cache.set(element, description)
     return description
   }
 
@@ -2247,7 +2616,7 @@ export function engine(render: (root: SnapNode) => string) {
   const query = (scope: Document | Element, step: Step): Array<Element> => {
     if (step._tag === "XPath") {
       const found = xpathQuery(scope, step.expression)
-      return overlayHost === null ? found : found.filter((element) => element !== overlayHost)
+      return overlayHost === null && maskHost === null ? found : found.filter((element) => !drawn(element))
     }
     const under = scope === document ? documentElements() : elementsUnder(scope)
     switch (step._tag) {
@@ -2292,6 +2661,8 @@ export function engine(render: (root: SnapNode) => string) {
         return under.filter((element) =>
           roleOf(element) === step.role && (step.includeHidden || !hiddenFromAccessibility(element)) &&
           (step.name === null || matches(step.name, collapse(accessibleName(element, step.includeHidden)))) &&
+          (step.description === null ||
+            matches(step.description, collapse(accessibleDescription(element, step.includeHidden)))) &&
           (step.level === undefined || levelOf(element) === step.level) &&
           (step.checked === undefined || checkedState(element).state === step.checked) &&
           (step.pressed === undefined || pressedOf(element) === step.pressed) &&
@@ -2372,6 +2743,9 @@ export function engine(render: (root: SnapNode) => string) {
         case "Or":
           validateSteps(step.other)
           break
+        case "Chain":
+          validateSteps(step.steps)
+          break
       }
     }
   }
@@ -2404,17 +2778,24 @@ export function engine(render: (root: SnapNode) => string) {
           })
           break
         }
+        // Both operands start where this chain started: the document, or the match a `Chain` runs from
         case "And": {
-          const other = new Set(resolve(step.other))
+          const other = new Set(resolve(step.other, from))
           current = current.filter((element) => element instanceof Element && other.has(element))
           break
         }
         case "Or":
           current = treeOrder([
             ...current.filter((scope): scope is Element => scope instanceof Element),
-            ...resolve(step.other)
+            ...resolve(step.other, from)
           ])
           break
+        case "Chain": {
+          const found = new Set<Element>()
+          for (const scope of current) for (const element of resolve(step.steps, [scope])) found.add(element)
+          current = current.length === 1 ? Array.from(found) : treeOrder(found)
+          break
+        }
         case "Ref":
           current = [byRef(step)]
           break
@@ -2877,6 +3258,18 @@ export function engine(render: (root: SnapNode) => string) {
     })
   }
 
+  /**
+   * A covered target in view is scrolled with the next of these alignments, both axes, and checked again on the next
+   * rendering update. `nearest` is left out: it doesn't move an element already in view.
+   */
+  const coverAlignments = ["end", "center", "start"] as const
+  // It leaves `scrolled`, which says the target was scrolled into view, and allows that scroll once a round
+  const scrollAside = (element: Element, state: { alignment: number }) => {
+    const alignment = coverAlignments[state.alignment % coverAlignments.length]!
+    dom.scrollIntoView(element, { block: alignment, inline: alignment, behavior: "instant" })
+    state.alignment = (state.alignment + 1) % coverAlignments.length
+  }
+
   /** Keep integer-coordinate backends inside the fragment whenever it contains an integer point. */
   const fragmentCenter = (min: number, max: number): number => {
     const center = (min + max) / 2
@@ -3064,7 +3457,7 @@ export function engine(render: (root: SnapNode) => string) {
       accepted: current?.accepted ?? false
     }
   }
-  const armFill = (steps: ReadonlyArray<Step>, ancestor: boolean) => {
+  const armFill = (steps: ReadonlyArray<Step>, ancestor: boolean, identity: string | undefined) => {
     fillDisarm()
     const matches = resolve(steps)
     const element = matches.length === 1 ? matches[0]! : null
@@ -3155,7 +3548,13 @@ export function engine(render: (root: SnapNode) => string) {
     // whose handlers may replace the target or change readiness, before installing an insertion guard.
     if (current.blocked === null) { for (const type of types) addEventListener(type, handler, true) }
     fillGuard = current
-    return { _tag: "FillGuard" as const, blocked: current.blocked, unsafe: false, accepted: false }
+    return {
+      _tag: "FillGuard" as const,
+      blocked: current.blocked,
+      unsafe: false,
+      accepted: false,
+      ...(identity === undefined ? {} : { held: element !== null && frameIdentity(element) === identity })
+    }
   }
 
   /**
@@ -3217,6 +3616,7 @@ export function engine(render: (root: SnapNode) => string) {
       seen: new Set<string>(),
       last: { _tag: "NoMatch" } as NotReady,
       scrolled: false,
+      alignment: request.alignment ?? 0,
       frames: 0,
       sampled: false,
       tracked: null as Element | null,
@@ -3240,6 +3640,7 @@ export function engine(render: (root: SnapNode) => string) {
     reason: state.last,
     history: state.history,
     scrolled: state.scrolled,
+    alignment: state.alignment,
     // Sampling a stability baseline is progress, not failure evidence. Only noteAction records evidence.
     checked: state.history.length > 0
   })
@@ -3357,7 +3758,10 @@ export function engine(render: (root: SnapNode) => string) {
         if (point === null) reason = { _tag: "OutsideViewport" }
         else if (checks.receivesPointer) {
           const hit = hitTarget(point.x, point.y)
-          if (hit === null || !flatContains(pointerRecipient(element), hit)) reason = missed(element, hit)
+          if (hit === null || !flatContains(pointerRecipient(element), hit)) {
+            reason = missed(element, hit)
+            if (reason._tag === "Covered" && checks.inViewport) scrollAside(element, state)
+          }
         }
       }
       if (reason === null && element !== undefined && action._tag === "Select") {
@@ -3491,7 +3895,8 @@ export function engine(render: (root: SnapNode) => string) {
       point: null as { x: number; y: number } | null,
       draggable: false,
       checked: null as boolean | null,
-      fill: null as "type" | "set" | "guarded" | null
+      fill: null as "type" | "set" | "guarded" | null,
+      selected: null as ReadonlyArray<string> | null
     }
     switch (action._tag) {
       case "Point": {
@@ -3595,13 +4000,20 @@ export function engine(render: (root: SnapNode) => string) {
       }
       case "Select": {
         const select = element as HTMLSelectElement
-        const options = Array.from(select.options)
-        for (const [index, option] of options.entries()) {
-          option.selected = action.choices.some((choice) => optionMatches(option, index, choice))
+        const chosen = new Set<HTMLOptionElement>()
+        for (const [index, option] of Array.from(select.options).entries()) {
+          const matches = action.choices.some((choice) => optionMatches(option, index, choice))
+          option.selected = matches
+          if (matches) chosen.add(option)
         }
         fire(select, "input")
         fire(select, "change")
-        return answer
+        // The chosen options still selected after the events, by their current value: handlers may have changed
+        // the values and labels the choices matched, or the selection itself
+        const selected = Array.from(select.options).flatMap((option) =>
+          chosen.has(option) && option.selected ? [option.value] : []
+        )
+        return { ...answer, selected }
       }
       default:
         return answer
@@ -3621,6 +4033,12 @@ export function engine(render: (root: SnapNode) => string) {
     switch (request.read._tag) {
       case "Text":
         return { _tag: "Read", value: textOf(element) }
+      case "InnerText":
+        // The HTML elements are those in the HTML namespace, in any realm; the page's `HTMLElement` global can be
+        // replaced, and an adopted element's constructor belongs to another realm.
+        return dom.namespaceURI(element) === "http://www.w3.org/1999/xhtml"
+          ? { _tag: "Read", value: dom.innerText(element as HTMLElement) }
+          : wrong("an HTML element")
       case "Value": {
         const value = valueOf(element)
         return value === null ? wrong("an input, a textarea, or a select") : { _tag: "Read", value }
@@ -3691,7 +4109,7 @@ export function engine(render: (root: SnapNode) => string) {
       return { passed: expected(expectation.expected, title), observed: title }
     }
     if (expectation._tag === "Aria" && expectation.document) {
-      const root = documentNode({ interactivity: false, depth: null })
+      const root = documentNode(walkOf(false, null))
       const matches = matchPattern(expectation.pattern, root)
       return { passed: expectation.not ? !matches : matches, observed: render(root) }
     }
@@ -3754,6 +4172,21 @@ export function engine(render: (root: SnapNode) => string) {
         if (found.length !== 1) return { passed: false, observed: { matches: found.length } }
         return { passed: rawMatches(expectation.expected[0]!, texts[0]!), observed: texts[0] }
       }
+      case "ContainsClass": {
+        const texts = found.map((element) => dom.classList(element).toString())
+        const lists = found.map((element) => Array.from(dom.classList(element)))
+        const holds = (names: ReadonlyArray<string>, list: ReadonlyArray<string>) =>
+          names.every((name) => list.includes(name))
+        if (expectation.list) {
+          return {
+            passed: lists.length === expectation.expected.length &&
+              lists.every((list, index) => holds(expectation.expected[index]!, list)),
+            observed: texts
+          }
+        }
+        if (found.length !== 1) return { passed: false, observed: { matches: found.length } }
+        return { passed: holds(expectation.expected[0]!, lists[0]!), observed: texts[0] }
+      }
       default:
         break
     }
@@ -3765,10 +4198,19 @@ export function engine(render: (root: SnapNode) => string) {
       case "Disabled":
         return { passed: !enabledControl(element), observed: enabledControl(element) ? "enabled" : "disabled" }
       case "Checked": {
-        const checked = checkedOf(element)
+        // Checked and unchecked read what isChecked reads; a mixed state is observed as indeterminate either way
+        const { checked, state } = checkedState(element)
         return {
-          passed: checked === true,
-          observed: checked === null ? "not checkable" : checked ? "checked" : "unchecked"
+          passed: expectation.expected === "indeterminate"
+            ? state === "mixed"
+            : checked === (expectation.expected === "checked"),
+          observed: checked === null
+            ? "not checkable"
+            : state === "mixed"
+            ? "indeterminate"
+            : checked
+            ? "checked"
+            : "unchecked"
         }
       }
       case "Focused": {
@@ -3796,7 +4238,7 @@ export function engine(render: (root: SnapNode) => string) {
       case "AccessibleDescription":
       case "AccessibleErrorMessage": {
         const text = expectation._tag === "AccessibleDescription"
-          ? accessibleDescription(element)
+          ? accessibleDescription(element, false)
           : accessibleErrorMessage(element)
         const matches = accessibleTextMatches(text, expectation.expected, expectation.ignoreCase)
         return { passed: expectation.not ? !matches : matches, observed: text }
@@ -3834,7 +4276,7 @@ export function engine(render: (root: SnapNode) => string) {
         return { passed: expectation.not ? !matches : matches, observed: value }
       }
       case "Aria": {
-        const root = rootNode(element, { interactivity: false, depth: null })
+        const root = rootNode(element, walkOf(false, null))
         const matches = matchPattern(expectation.pattern, root)
         return { passed: expectation.not ? !matches : matches, observed: render(root) }
       }
@@ -4010,6 +4452,106 @@ export function engine(render: (root: SnapNode) => string) {
     })
   }
 
+  /**
+   * Watches armed for `change`: each one stops at its first change signal, which it keeps until a wait reads it, and
+   * is forgotten a minute after it is armed, so one no wait reads holds nothing for long.
+   */
+  interface Watch {
+    changed: boolean
+    /** Settles the wait on this watch: with whether it changed, and whether to arm the next. */
+    waiter: ((changed: boolean, arm: boolean) => void) | undefined
+    stop: () => void
+  }
+  const watches = new Map<string, Watch>()
+  const watchLifetime = 60_000
+  /** Tokens released before their watch was armed, as when a wait was still pending: they are never armed. */
+  const released = new Set<string>()
+  const armWatch = (signals: ChangeSignals, token: string): string => {
+    if (released.delete(token)) return token
+    // A request sent again, as after a reroute, arms its watch once
+    const earlier = watches.get(token)
+    if (earlier !== undefined) {
+      watches.delete(token)
+      earlier.stop()
+    }
+    const EVENTS = signals === "all" ? ["input", "change", "focusin", "focusout"] : []
+    const unlisten = () => {
+      observer.disconnect()
+      for (const type of EVENTS) removeEventListener(type, noticed, true)
+      if (frame !== undefined) cancelFrame(frame)
+    }
+    // The signal is kept until a wait reads it or the watch is forgotten
+    const noticed = () => {
+      unlisten()
+      watch.changed = true
+      watch.waiter?.(true, true)
+    }
+    const observer = new MutationObserver(noticed)
+    if (signals !== "frames") {
+      observer.observe(document, { subtree: true, childList: true, attributes: true, characterData: true })
+    }
+    for (const type of EVENTS) addEventListener(type, noticed, true)
+    const frame = signals === "mutations" ? undefined : onFrame(noticed)
+    // A watch forgotten counts as changed: what happened since is unknown
+    const expiry = setTimer(() => {
+      unlisten()
+      watches.delete(token)
+      watch.waiter?.(true, true)
+    }, watchLifetime)
+    const watch: Watch = {
+      changed: false,
+      waiter: undefined,
+      stop: () => {
+        unlisten()
+        clearTimer(expiry)
+      }
+    }
+    watches.set(token, watch)
+    return token
+  }
+  /** The first change since a token was armed, at once if it came already, or the cap: whether it changed. */
+  const change = (request: Extract<Request, { op: "change" }>): Promise<Response> =>
+    new Promise((resume) => {
+      const answer = (changed: boolean, arm = true) =>
+        resume({ _tag: "Watching", changed, token: arm ? armWatch(request.signals ?? "all", request.next) : "" })
+      if (request.token === null) return answer(false)
+      const watch = watches.get(request.token)
+      // Armed in another document, or forgotten: what changed since is unknown, so it counts as a change
+      if (watch === undefined) return answer(true)
+      if (watch.changed || request.cap <= 0) {
+        watches.delete(request.token)
+        watch.stop()
+        return answer(watch.changed)
+      }
+      let settled = false
+      const timer = setTimer(() => finish(false, true), request.cap)
+      const finish = (changed: boolean, arm: boolean) => {
+        if (settled) return
+        settled = true
+        watches.delete(request.token!)
+        clearTimer(timer)
+        watch.stop()
+        answer(changed, arm)
+      }
+      watch.waiter = finish
+    })
+
+  /** Releases a watch, and ends a wait on it without arming another: its owner has gone. */
+  const unwatch = (token: string): Response => {
+    const watch = watches.get(token)
+    if (watch !== undefined) {
+      watches.delete(token)
+      watch.stop()
+      watch.waiter?.(false, false)
+    } else if (!released.has(token)) {
+      // A token never armed here may still be, by a wait that hasn't answered: it is remembered as long as a watch
+      // would live, then forgotten
+      released.add(token)
+      setTimer(() => released.delete(token), watchLifetime)
+    }
+    return { _tag: "Watching", changed: false, token: "" }
+  }
+
   // Snapshots
   const INTERACTIVE = new Set([
     "button",
@@ -4034,6 +4576,50 @@ export function engine(render: (root: SnapNode) => string) {
   interface Walk {
     readonly interactivity: boolean
     readonly depth: number | null
+    /** The elements each owner owns through `aria-owns`, in its order; an owned element appears only under its owner. */
+    readonly owns: Map<Element, Array<Element>>
+    readonly owned: Set<Element>
+    /** The elements the walk reached, so no element appears twice. */
+    readonly visited: Set<Element>
+  }
+
+  /**
+   * A snapshot's walk, with the document's `aria-owns` ownership read once. An element has one owner, the first in
+   * tree order to name it; an element can't own itself or any element above it, by its flat-tree parents, its owners,
+   * or any mix of the two. Owners are found by reading every element: no DOM API lists a document's open shadow roots
+   * without walking it, so an `[aria-owns]` query per root would walk the document anyway.
+   */
+  const walkOf = (interactivity: boolean, depth: number | null): Walk => {
+    const owns = new Map<Element, Array<Element>>()
+    const owners = new Map<Element, Element>()
+    // Above along either edge: an element's flat-tree parent and its owner both contain it
+    const above = (element: Element, target: Element): boolean => {
+      const seen = new Set<Element>()
+      const pending: Array<Element> = [element]
+      for (let current = pending.pop(); current !== undefined; current = pending.pop()) {
+        if (current === target) return true
+        if (seen.has(current)) continue
+        seen.add(current)
+        const parent = flatParent(current)
+        if (parent !== null) pending.push(parent)
+        const owner = owners.get(current)
+        if (owner !== undefined) pending.push(owner)
+      }
+      return false
+    }
+    for (const owner of documentElements()) {
+      const ids = dom.getAttribute(owner, "aria-owns")
+      if (ids === null) continue
+      for (const id of ids.split(ID_SEPARATOR)) {
+        const target = id === "" ? null : byId(owner, id)
+        if (target === null || owners.has(target) || above(owner, target)) continue
+        owners.set(target, owner)
+        const list = owns.get(owner)
+        if (list === undefined) owns.set(owner, [target])
+        else list.push(target)
+      }
+    }
+    return { interactivity, depth, owns, owned: new Set(owners.keys()), visited: new Set() }
   }
 
   const statesOf = (element: Element, role: string | null): Array<string> => {
@@ -4153,7 +4739,9 @@ export function engine(render: (root: SnapNode) => string) {
     nameCache.clear()
     hiddenNameCache.clear()
     nameSources.clear()
+    hiddenNameSources.clear()
     descriptionCache.clear()
+    hiddenDescriptionCache.clear()
     inertness = undefined
     inertAncestors.clear()
     insideModal.clear()
@@ -4235,12 +4823,15 @@ export function engine(render: (root: SnapNode) => string) {
       pending = ""
       if (text !== "") out.push(textNode(text))
     }
-    const visit = (node: Node, textShown: boolean) => {
+    const visit = (node: Node, textShown: boolean, owned = false) => {
       if (dom.nodeType(node) === 3) {
         if (textShown) pending += dom.textContent(node) ?? ""
         return
       }
-      if (!(node instanceof Element) || SKIPPED.has(dom.localName(node)) || node === overlayHost) return
+      if (!(node instanceof Element) || SKIPPED.has(dom.localName(node)) || drawn(node)) return
+      // An owned element appears under its owner instead of where it is
+      if ((!owned && walk.owned.has(node)) || walk.visited.has(node)) return
+      walk.visited.add(node)
       if (dom.getAttribute(node, "aria-hidden") === "true") return
       if (inert(node)) {
         // An inert ancestor of the topmost modal dialog adds nothing of its own, but the dialog escapes it
@@ -4260,15 +4851,25 @@ export function engine(render: (root: SnapNode) => string) {
         if (shown) pending += cssContent(node, "::before") ?? ""
         for (const child of flatChildNodes(node)) visit(child, shown)
         if (shown) pending += cssContent(node, "::after") ?? ""
+        visitOwned(node)
         return
       }
       flush()
       out.push(made)
     }
+    // The elements an element owns through aria-owns follow its children, unless where they are hides them
+    const visitOwned = (owner: Element) => {
+      for (const owned of walk.owns.get(owner) ?? []) {
+        if (!hiddenFromAccessibility(owned)) visit(owned, true, true)
+      }
+    }
     // Pseudo-element content is part of the text, as it is of a name
     if (parent instanceof Element) pending += cssContent(parent, "::before") ?? ""
     for (const child of flatChildNodes(parent)) visit(child, true)
-    if (parent instanceof Element) pending += cssContent(parent, "::after") ?? ""
+    if (parent instanceof Element) {
+      pending += cssContent(parent, "::after") ?? ""
+      visitOwned(parent)
+    }
     flush()
     return out
   }
@@ -4360,7 +4961,7 @@ export function engine(render: (root: SnapNode) => string) {
 
   const snapshot = (request: Extract<Request, { op: "snapshot" }>): Response => {
     provenance = request.provenance === true
-    const walk: Walk = { interactivity: request.interactivity, depth: request.depth }
+    const walk = walkOf(request.interactivity, request.depth)
     if (request.steps === null) return { _tag: "Snapshot", root: documentNode(walk), generation }
     const found = resolve(request.steps)
     if (found.length > 1) return strict(found)
@@ -4453,7 +5054,7 @@ export function engine(render: (root: SnapNode) => string) {
         break
       }
     }
-    const nearest = anchor === null ? null : render(rootNode(anchor, { interactivity: false, depth: 2 }))
+    const nearest = anchor === null ? null : render(rootNode(anchor, walkOf(false, 2)))
     const suggestions: Array<{ role: string; name: string }> = []
     const last = steps.at(-1)
     if (last !== undefined && last._tag === "Role" && last.name !== null && last.name._tag === "String") {
@@ -4484,29 +5085,173 @@ export function engine(render: (root: SnapNode) => string) {
     }
   }
 
-  const html = (): Response => {
+  const viewport = (): Response => {
+    const visual = globalThis.visualViewport
+    return {
+      _tag: "Viewport",
+      rect: visual
+        ? { x: visual.pageLeft, y: visual.pageTop, width: visual.width, height: visual.height }
+        : {
+          x: scrollX,
+          y: scrollY,
+          width: document.documentElement.clientWidth,
+          height: document.documentElement.clientHeight
+        }
+    }
+  }
+
+  const html = (includeShadow: boolean): Response => {
     const type = dom.doctype(document)
-    const doctype = type === null ? "" : new XMLSerializer().serializeToString(type)
+    const doctype = type === null ? "" : dom.serializeToString(xmlSerializer, type)
     const root = dom.documentElement(document)
     if (root === null) return { _tag: "Read", value: doctype }
-    if (overlayHost === null || !dom.contains(root, overlayHost)) {
-      return { _tag: "Read", value: doctype + dom.outerHTML(root) }
-    }
-    // The overlays' host leaves the page's HTML by node, wherever the page moved it: the document element is
-    // copied into a document with no browsing context, where nothing upgrades, loads or observes, and the host's
+    if (includeShadow) return { _tag: "Read", value: doctype + withShadow(root) }
+    const hosts = [overlayHost, maskHost].filter((host): host is Element => host !== null && dom.contains(root, host))
+    if (hosts.length === 0) return { _tag: "Read", value: doctype + dom.outerHTML(root) }
+    // The library's hosts leave the page's HTML by node, wherever the page moved them: the document element is
+    // copied into a document with no browsing context, where nothing upgrades, loads or observes, and each host's
     // copy, found by its path of child indices, is removed before serializing. The page's tree is never touched
-    const path: Array<number> = []
-    for (let node: Node = overlayHost; node !== root;) {
-      const parent = dom.parentNode(node)!
-      path.unshift(Array.prototype.indexOf.call(dom.childNodes(parent), node))
-      node = parent
+    const paths = hosts.map((host) => {
+      const path: Array<number> = []
+      for (let node: Node = host; node !== root;) {
+        const parent = dom.parentNode(node)!
+        const siblings = dom.childNodes(parent)
+        let index = 0
+        while (siblings[index] !== node) index++
+        path.unshift(index)
+        node = parent
+      }
+      return path
+    })
+    const inert = dom.createHTMLDocument(dom.implementation(document), "")
+    const copy = dom.importNode(inert, root, true) as Element
+    // Every copy is found before any is removed, so one's removal doesn't move another's path
+    const twins = paths.map((path) => {
+      let twin: Node = copy
+      for (const index of path) twin = dom.childNodes(twin)[index]!
+      return twin
+    })
+    for (const twin of twins) remove(twin)
+    return { _tag: "Read", value: doctype + dom.outerHTML(copy) }
+  }
+
+  /** Removes a node of a copy from its parent, if it has one. */
+  const remove = (node: Node): void => {
+    const parent = dom.parentNode(node)
+    if (parent !== null) dom.removeChild(parent, node)
+  }
+
+  /**
+   * `root`'s HTML with each open shadow root inside its host as declarative shadow DOM. The tree is copied into a
+   * document with no browsing context, as `html` copies it, and a copy keeps only the clonable shadow roots: walking
+   * the page's tree and the copy side by side, a template's contents included, each open root the copy lacks is
+   * attached again to its host's copy, with its mode and flags, and filled with copies of its children. The
+   * library's hosts are left out of the copy wherever they are, a shadow root included, and the page's tree is never
+   * touched.
+   */
+  const withShadow = (root: Element): string => {
+    const inert = dom.createHTMLDocument(dom.implementation(document), "")
+    const copy = dom.importNode(inert, root, true) as Element
+    const roots: Array<ShadowRoot> = []
+    const drawnTwins: Array<Node> = []
+    const walk = (node: Node, twin: Node): void => {
+      if (drawn(node)) {
+        drawnTwins.push(twin)
+        return
+      }
+      if (dom.nodeType(node) === Node.ELEMENT_NODE) {
+        const open = dom.shadowRoot(node as Element)
+        if (open !== null) {
+          // A clonable root was copied with its host; any other is attached to the copy and filled here
+          let twinRoot = dom.shadowRoot(twin as Element)
+          if (twinRoot === null) {
+            twinRoot = dom.attachShadow(twin as Element, {
+              mode: "open",
+              delegatesFocus: open.delegatesFocus,
+              slotAssignment: open.slotAssignment,
+              clonable: open.clonable,
+              serializable: open.serializable
+            })
+            for (const child of dom.childNodes(open)) dom.appendChild(twinRoot, dom.importNode(inert, child, true))
+          }
+          roots.push(twinRoot)
+          walk(open, twinRoot)
+        }
+        // A template's contents are a fragment of their own, not its children
+        if (
+          dom.localName(node as Element) === "template" &&
+          dom.namespaceURI(node as Element) === "http://www.w3.org/1999/xhtml"
+        ) {
+          walk(dom.templateContent(node as HTMLTemplateElement), dom.templateContent(twin as HTMLTemplateElement))
+        }
+      }
+      const children = dom.childNodes(node)
+      const twins = dom.childNodes(twin)
+      for (let index = 0; index < children.length; index++) walk(children[index]!, twins[index]!)
     }
-    const inert = document.implementation.createHTMLDocument("")
-    const copy = inert.importNode(root, true)
-    let twin: Node = copy
-    for (const index of path) twin = twin.childNodes[index]!
-    twin.parentNode!.removeChild(twin)
-    return { _tag: "Read", value: doctype + (copy as Element).outerHTML }
+    walk(root, copy)
+    // Every copy is found before any is removed, so one's removal doesn't misalign the walk
+    for (const twin of drawnTwins) remove(twin)
+    // `getHTML` serializes an element's children, so the copy is serialized from a parent of its own
+    const parent = dom.createElement(inert, "div")
+    dom.appendChild(parent, copy)
+    return dom.getHTML(parent, { shadowRoots: roots })
+  }
+
+  /** The queries a person would write for `target`, in order of preference, the first that finds only it. */
+  const normalize = (request: Extract<Request, { op: "normalize" }>): Response => {
+    const found = resolve(request.steps)
+    if (found.length > 1) return strict(found)
+    const target = found[0]
+    if (target === undefined) return { _tag: "NoMatch" }
+    const exact = (value: string) => ({ _tag: "String", value, exact: true }) as const
+    const only = (steps: ReadonlyArray<Step>) => {
+      const matched = resolve(steps)
+      return matched.length === 1 && matched[0] === target
+    }
+    const tag = dom.localName(target)
+    const attribute = (name: string) => {
+      const value = dom.getAttribute(target, name)
+      return value === null || collapse(value) === "" ? null : value
+    }
+    const candidates = function*(): Generator<ReadonlyArray<NormalizedStep>> {
+      const testId = dom.getAttribute(target, request.testIdAttribute)
+      if (testId !== null && testId !== "") {
+        yield [{ _tag: "TestId", matcher: exact(testId), attribute: request.testIdAttribute }]
+      }
+      const role = roleOf(target)
+      if (role !== null && role !== "generic" && role !== "none" && role !== "presentation") {
+        const name = collapse(accessibleName(target, false))
+        yield [{
+          _tag: "Role",
+          role,
+          name: name === "" ? null : exact(name),
+          description: null,
+          includeHidden: false
+        }]
+      }
+      const label = labelTexts(target).find((text) => text !== "")
+      if (label !== undefined) yield [{ _tag: "Label", matcher: exact(label) }]
+      for (const [name, _tag] of [["placeholder", "Placeholder"], ["alt", "AltText"], ["title", "Title"]] as const) {
+        const value = attribute(name)
+        if (value !== null) yield [{ _tag, matcher: exact(collapse(value)) }]
+      }
+      const text = textOf(target)
+      if (text !== "" && text.length <= 80) yield [{ _tag: "Text", matcher: exact(text) }]
+      const id = dom.id(target)
+      if (id !== "") {
+        yield [{ _tag: "Css", selector: /^[A-Za-z_][\w-]*$/.test(id) ? `#${id}` : `[id=${JSON.stringify(id)}]` }]
+      }
+      const name = attribute("name")
+      if (name !== null) yield [{ _tag: "Css", selector: `${tag}[name=${JSON.stringify(name)}]` }]
+      const index = resolve([{ _tag: "Css", selector: tag }]).indexOf(target)
+      if (index >= 0) yield [{ _tag: "Css", selector: tag }, { _tag: "Nth", index }]
+    }
+    for (const steps of candidates()) if (only(steps)) return { _tag: "Normalized", steps }
+    return {
+      _tag: "Final",
+      final: { _tag: "WrongElement", expected: "an element a query can find", element: describe(target) }
+    }
   }
 
   // Every match's count and how many are visible, and the first ten described
@@ -4517,12 +5262,37 @@ export function engine(render: (root: SnapNode) => string) {
     candidates: found.slice(0, 10).map((element) => ({ description: describe(element), visible: visible(element) }))
   })
 
+  // Each iframe's identity with the frame it holds: one id per iframe and window, shared by every lookup and kept
+  // as long as the iframe holds that window, which a navigation keeps and a reinsertion replaces. A new window, or
+  // an engine installed again, gives a new id, so an id names one iframe holding one frame.
+  const iframeWindow = getter(HTMLIFrameElement.prototype, "contentWindow")
+  const frameWindow = getter(HTMLFrameElement.prototype, "contentWindow")
+  const windowOf = (element: Element): WindowProxy | null =>
+    element instanceof HTMLIFrameElement
+      ? iframeWindow(element)
+      : element instanceof HTMLFrameElement
+      ? frameWindow(element)
+      : null
+  const identities = new WeakMap<Element, { readonly window: WindowProxy; readonly id: string }>()
+  const identityEpoch = Math.random().toString(36).slice(2)
+  let identityCount = 0
+  /** The iframe's identity with the window it holds now, or `null` when it holds none. */
+  const frameIdentity = (element: Element): string | null => {
+    const held = windowOf(element)
+    if (held === null) return null
+    const known = identities.get(element)
+    if (known !== undefined && known.window === held) return known.id
+    const id = `${identityEpoch}:${++identityCount}`
+    identities.set(element, { window: held, id })
+    return id
+  }
+
   /**
    * The one match itself, for an evaluation that returns it by value with its node binding: what
    * `setInputFiles`, `Locator.evaluate` and a frame's iframe need. Otherwise a `Response` as JSON text: no match,
    * several, an invalid selector, or, for an iframe, an element that isn't one.
    */
-  const element = (text: string): Element | Array<Element> | string => {
+  const element = (text: string): Element | Array<Element> | readonly [Element, string | null] | string => {
     const request = JSON.parse(text) as {
       readonly steps: ReadonlyArray<Step>
       /** The complete query, before frame routing splits it. */
@@ -4531,6 +5301,8 @@ export function engine(render: (root: SnapNode) => string) {
       readonly frame?: boolean
       /** For an iframe on an action's way: scrolled into view, so its frame renders (QUIRKS.md, Q110). */
       readonly scroll?: boolean
+      /** For an iframe: answer it with its identity, `[element, identity]`, which later requests check. */
+      readonly identify?: boolean
     }
     clearTreeCaches()
     let found: Array<Element>
@@ -4566,7 +5338,7 @@ export function engine(render: (root: SnapNode) => string) {
     if (request.scroll === true && !inViewport(one)) {
       dom.scrollIntoView(one, { block: "center", inline: "center", behavior: "instant" })
     }
-    return one
+    return request.identify === true ? [one, frameIdentity(one)] : one
   }
 
   /** An iframe's content box origin, scrolled into view when asked, and what the pointer would hit at a point. */
@@ -4614,12 +5386,150 @@ export function engine(render: (root: SnapNode) => string) {
         Math.min(bounds.bottom, rect.bottom - parseFloat(style.borderBottomWidth) - parseFloat(style.paddingBottom)) -
         origin.y
     }
-    return { _tag: "Frame", origin, viewport, scrolled, covered, scroll: { x: scrollX, y: scrollY } }
+    return {
+      _tag: "Frame",
+      origin,
+      viewport,
+      scrolled,
+      covered,
+      scroll: { x: scrollX, y: scrollY },
+      ...(request.identity === undefined ? {} : { held: frameIdentity(iframe) === request.identity })
+    }
   }
 
   // Invalid events do not bubble or cross shadow boundaries. Listen on each existing open root,
   // without probing validity or changing page behavior. Each call owns its listeners and deduplication.
   const validationObservers = new Map<string, () => Array<string>>()
+  /**
+   * The document's stopped animations, shared by every capture that stopped them: the captures' tokens, the
+   * animations finished or cancelled, the infinite ones cancelled, and the roots listened to for animations that
+   * start. The cancelled play again, and the listeners go, when the last token resumes.
+   */
+  let animationsStopped:
+    | {
+      readonly tokens: Set<string>
+      readonly cancelled: Set<Animation>
+      readonly roots: Map<Document | ShadowRoot, () => void>
+    }
+    | undefined
+  /** Finishes or cancels the root's animations: whether it stopped any that was playing. */
+  const stopRootAnimations = (root: Document | ShadowRoot, cancelled: Set<Animation>): boolean => {
+    let stopped = false
+    for (const animation of root.getAnimations()) {
+      const playing = animation.playState !== "finished" && animation.playState !== "idle"
+      try {
+        // An animation with no effect or at a playback rate of 0 has no end to reach, and `finish` refuses one
+        // at rate 0, which stays as it is
+        if (
+          animation.effect === null || animation.playbackRate === 0 ||
+          animation.effect.getComputedTiming().endTime !== Infinity
+        ) {
+          animation.finish()
+        } else if (animation.playState !== "idle") {
+          animation.cancel()
+          cancelled.add(animation)
+        }
+        if (playing) stopped = true
+      } catch {
+        // An animation the browser won't finish is left as it is
+      }
+    }
+    return stopped
+  }
+  /**
+   * Stops the animations of the document and of every open shadow root now in it, listening to roots new to it:
+   * whether there was a new root or an animation playing.
+   */
+  const stopAllAnimations = (): boolean => {
+    const stopped = animationsStopped
+    if (stopped === undefined) return false
+    let found = false
+    const visit = (root: Document | ShadowRoot) => {
+      if (!stopped.roots.has(root)) {
+        found = true
+        const listener = () => stopAllAnimations()
+        root.addEventListener("transitionrun", listener)
+        root.addEventListener("animationstart", listener)
+        stopped.roots.set(root, () => {
+          root.removeEventListener("transitionrun", listener)
+          root.removeEventListener("animationstart", listener)
+        })
+      }
+      if (stopRootAnimations(root, stopped.cancelled)) found = true
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT)
+      for (let node = walker.nextNode(); node !== null; node = walker.nextNode()) {
+        const shadow = (node as Element).shadowRoot
+        if (shadow !== null) visit(shadow)
+      }
+    }
+    visit(document)
+    return found
+  }
+  /** Whether the root, or an open shadow root under it, has animations. */
+  const rootAnimated = (root: Document | ShadowRoot): boolean => {
+    if (root.getAnimations().length > 0) return true
+    const walker = (root.ownerDocument ?? root as Document).createTreeWalker(root, NodeFilter.SHOW_ELEMENT)
+    for (let node = walker.nextNode(); node !== null; node = walker.nextNode()) {
+      const shadow = (node as Element).shadowRoot
+      if (shadow !== null && rootAnimated(shadow)) return true
+    }
+    return false
+  }
+  /**
+   * Whether a frame's document has animations to stop: a document the frame can't read, as a cross-origin one,
+   * which has committed; or one it can read with animations, in it or in a frame under it. A frame still loading
+   * shows its initial `about:blank`, which it can read and which has none, so it isn't waited for.
+   */
+  const frameToStop = (frame: Window): boolean => {
+    let child: Document
+    try {
+      child = frame.document
+    } catch {
+      return true
+    }
+    if (rootAnimated(child)) return true
+    for (let index = 0; index < frame.length; index++) {
+      if (frameToStop(frame[index]!)) return true
+    }
+    return false
+  }
+  /** The document's child frames whose documents have animations to stop. */
+  const framesToStop = (): number => {
+    let count = 0
+    for (let index = 0; index < window.length; index++) {
+      if (frameToStop(window[index]!)) count++
+    }
+    return count
+  }
+  const stopAnimations = async (token: string): Promise<Response> => {
+    animationsStopped ??= { tokens: new Set(), cancelled: new Set(), roots: new Map() }
+    animationsStopped.tokens.add(token)
+    stopAllAnimations()
+    // The end events are dispatched as the next frame's animations update, before its animation frame callbacks.
+    // What their handlers started or played again is stopped too, a frame at a time until a walk finds nothing
+    // playing and no new shadow root: a root attached since has no listener yet, and its animations' start events
+    // stop at it, and a Web Animation a handler starts or plays again dispatches no start event at all. A handler
+    // that plays one again each time it finishes keeps it walking until the operation's deadline
+    do await new Promise((resolve) => requestAnimationFrame(resolve))
+    while (stopAllAnimations())
+    return { _tag: "Animations", frames: framesToStop() }
+  }
+  const resumeAnimations = (token: string): Response => {
+    const stopped = animationsStopped
+    if (stopped === undefined || !stopped.tokens.delete(token) || stopped.tokens.size > 0) {
+      return { _tag: "Animations", frames: window.length }
+    }
+    animationsStopped = undefined
+    for (const remove of stopped.roots.values()) remove()
+    for (const animation of stopped.cancelled) {
+      try {
+        animation.play()
+      } catch {
+        // An animation removed from the document has nothing to play
+      }
+    }
+    return { _tag: "Animations", frames: window.length }
+  }
   const observeValidation = (token: string, full: boolean) => {
     validationObservers.get(token)?.()
     const roots: Array<Document | ShadowRoot> = [document]
@@ -4638,7 +5548,9 @@ export function engine(render: (root: SnapNode) => string) {
       nameCache.clear()
       hiddenNameCache.clear()
       nameSources.clear()
+      hiddenNameSources.clear()
       descriptionCache.clear()
+      hiddenDescriptionCache.clear()
       inertness = undefined
       inertAncestors.clear()
       insideModal.clear()
@@ -4692,7 +5604,7 @@ export function engine(render: (root: SnapNode) => string) {
         case "act":
           return JSON.stringify(await act(request))
         case "fillGuard":
-          return JSON.stringify(armFill(request.steps, request.ancestor) satisfies Response)
+          return JSON.stringify(armFill(request.steps, request.ancestor, request.identity) satisfies Response)
         case "fillDisarm":
           return JSON.stringify(fillDisarm() satisfies Response)
         case "insert":
@@ -4701,11 +5613,17 @@ export function engine(render: (root: SnapNode) => string) {
           return JSON.stringify({ _tag: "Guarded", blocked: disarm() } satisfies Response)
         case "read":
           return JSON.stringify(read(request))
+        case "normalize":
+          return JSON.stringify(normalize(request))
         case "expectStop":
           viewportRounds?.get(request.token)?.()
           return JSON.stringify({ _tag: "Expected", passed: false, observed: null, changed: false } satisfies Response)
         case "expect":
           return JSON.stringify(await expect(request))
+        case "change":
+          return JSON.stringify(await change(request))
+        case "unwatch":
+          return JSON.stringify(unwatch(request.token))
         case "title":
           return JSON.stringify({ _tag: "Title", title: dom.title(document) } satisfies Response)
         case "frame":
@@ -4716,10 +5634,24 @@ export function engine(render: (root: SnapNode) => string) {
           return JSON.stringify(explain(request.steps))
         case "rect":
           return JSON.stringify(rect(request.steps))
+        case "animationsStop":
+          return JSON.stringify(await stopAnimations(request.token))
+        case "animationsResume":
+          return JSON.stringify(resumeAnimations(request.token))
         case "html":
-          return JSON.stringify(html())
+          return JSON.stringify(html(request.includeShadow === true))
+        case "viewport":
+          return JSON.stringify(viewport())
         case "overlay":
           return JSON.stringify((drawOverlays ??= makeOverlays())(request))
+        case "mask":
+          return JSON.stringify(mask(request))
+        case "unmask":
+          return JSON.stringify(unmask(request.token))
+        case "style":
+          return JSON.stringify(style(request))
+        case "unstyle":
+          return JSON.stringify(unstyle(request.token))
         case "role":
           return JSON.stringify(
             {

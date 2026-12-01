@@ -24,7 +24,7 @@ const red = Effect.fnUntraced(function*(page: Page.Page) {
 const opened = Effect.fnUntraced(function*(html: string) {
   const served = yield* site
   const page = yield* newPage
-  yield* page.goto(`${served.origin}/fixture?html=${encodeURIComponent(html)}`)
+  yield* page.goto(`${served.origin}/fixture?html=${encodeURIComponent(html)}`, { waitUntil: "load" })
   return page
 })
 
@@ -54,14 +54,14 @@ export const overlays = <R>(it: ReturnType<typeof SharedContext.guard<R>>) => {
   it.effect("excludes a moved overlay host from readHtml", () =>
     Effect.gen(function*() {
       const page = yield* opened("<p>page</p><strider-overlay id='page-owned'>Own</strider-overlay>")
-      const before = yield* page.readHtml
+      const before = yield* page.readHtml()
       const overlay = yield* page.capability(Capability.Overlay)
       yield* overlay.add(square)
       yield* page.evaluateInMainWorld(() => {
         document.body.appendChild(document.documentElement.lastElementChild!)
       })
       assert.strictEqual(yield* page.locator("strider-overlay").count, 1)
-      assert.strictEqual(yield* page.readHtml, before)
+      assert.strictEqual(yield* page.readHtml(), before)
     }))
 
   it.effect("readHtml preserves page markup identical to the overlay host", () =>
@@ -81,7 +81,24 @@ export const overlays = <R>(it: ReturnType<typeof SharedContext.guard<R>>) => {
           expected.outerHTML :
           new XMLSerializer().serializeToString(document.doctype) + expected.outerHTML
       })
-      assert.strictEqual(yield* page.readHtml, expected)
+      assert.strictEqual(yield* page.readHtml(), expected)
+    }))
+
+  it.effect("excludes the overlay host from readHtml with shadow roots, wherever the page moved it", () =>
+    Effect.gen(function*() {
+      const page = yield* opened("<div id='host'><p>light</p></div>")
+      yield* page.evaluateInMainWorld(() => {
+        document.getElementById("host")!.attachShadow({ mode: "open" }).innerHTML = "<span>shadow</span>"
+      })
+      const before = yield* page.readHtml({ includeShadow: true })
+      assert.include(before, `<div id="host"><template shadowrootmode="open"><span>shadow</span></template>`)
+      const overlay = yield* page.capability(Capability.Overlay)
+      yield* overlay.add(square)
+      assert.strictEqual(yield* page.readHtml({ includeShadow: true }), before)
+      yield* page.evaluateInMainWorld(() => {
+        document.getElementById("host")!.shadowRoot!.appendChild(document.documentElement.lastElementChild!)
+      })
+      assert.strictEqual(yield* page.readHtml({ includeShadow: true }), before)
     }))
 
   it.effect("a released overlay chapter cannot erase a later acquisition", () =>
@@ -314,18 +331,31 @@ export const overlays = <R>(it: ReturnType<typeof SharedContext.guard<R>>) => {
         yield* go.click()
         return performance.now() - started
       })
+      // An annotated click shows the red point through its 400 ms wait, so sampling until the click ends, and at
+      // least once, sees it: this reads what is drawn, not how long the click took, which load changes
+      const unannotated = Effect.gen(function*() {
+        yield* page.evaluateInMainWorld(() => {
+          document.title = ""
+        })
+        const click = yield* go.click().pipe(Effect.forkChild)
+        let shown = false
+        do shown = yield* pixelsAt(page, 14, 14, isRed)
+        while (!shown && click.pollUnsafe() === undefined)
+        yield* Fiber.join(click)
+        assert.isFalse(shown)
+        assert.strictEqual(yield* page.title, "clicked")
+      })
       for (const handlerFirst of [true, false]) {
         const handler = yield* Scope.make()
         const actions = yield* Scope.make()
         yield* page.addLocatorHandler(page.locator("#never"), () => Effect.void).pipe(Scope.provide(handler))
-        yield* overlay.actions({ duration: "400 millis" }).pipe(Scope.provide(actions))
+        yield* overlay.actions({ duration: "400 millis", style: { point } }).pipe(Scope.provide(actions))
         assert.isAtLeast(yield* timed, 400)
         yield* Scope.close(handlerFirst ? handler : actions, Exit.void)
-        const between = yield* timed
-        if (handlerFirst) assert.isAtLeast(between, 400)
-        else assert.isBelow(between, 390)
+        if (handlerFirst) assert.isAtLeast(yield* timed, 400)
+        else yield* unannotated
         yield* Scope.close(handlerFirst ? actions : handler, Exit.void)
-        assert.isBelow(yield* timed, 390)
+        yield* unannotated
       }
     }))
 }

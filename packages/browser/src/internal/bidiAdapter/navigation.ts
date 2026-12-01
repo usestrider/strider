@@ -4,6 +4,7 @@
  * navigation, whose outcome the events report; one that never started ends at once.
  */
 import * as Cause from "effect/Cause"
+import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Option from "effect/Option"
 import * as BrowsingContext from "../../bidi-protocol/BrowsingContext.ts"
@@ -11,6 +12,7 @@ import * as Script from "../../bidi-protocol/Script.ts"
 import type * as PageNavigation from "../../PageNavigation.ts"
 import type * as Protocol from "../../protocol/Protocol.ts"
 import type * as L1Target from "../../Target.ts"
+import type * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import * as ProtocolClient from "../protocolClient.ts"
 import * as Urls from "../urls.ts"
@@ -354,6 +356,12 @@ export const register = (handlers: Kit.Handlers<Event>) => {
 /**
  * Sends a navigation command whose navigation was expected as `id`. What the browser doesn't implement fails the
  * operation; any other error, the navigation, which ends at once unless the browser started it (Q233).
+ *
+ * The command also settles when that navigation ends from the browser's events, since its reply then adds nothing:
+ * the reply's identity only binds an expectation not yet taken, and its error only ends a navigation that never
+ * started. Firefox 158 can leave the command unanswered when the previous document's load fires as a failing
+ * navigation starts: it starts the navigation again under another identity and commits the error page under that
+ * one, which settles the navigation but never the command. A reply that comes after the navigation ended is dropped.
  */
 const sendNavigation = (
   state: State,
@@ -364,10 +372,12 @@ const sendNavigation = (
 ) =>
   Effect.suspend(() => {
     navigable.navigationCommands.add(id)
-    return command.pipe(
+    const ended = Deferred.makeUnsafe<void>()
+    navigable.commandEnds.set(id, ended)
+    return Effect.raceFirst(command, Effect.as(Deferred.await(ended), undefined)).pipe(
       Effect.tap((reply) =>
         state.buffer.run(() => {
-          if (navigable.removed || reply.navigation === null) return
+          if (navigable.removed || reply === undefined || reply.navigation === null) return
           const index = navigable.expected.list.findIndex((expected) => expected.id === id)
           if (index < 0) return
           const [expected] = navigable.expected.list.splice(index, 1)
@@ -407,6 +417,7 @@ const sendNavigation = (
       ),
       Effect.ensuring(state.buffer.run(() => {
         navigable.navigationCommands.delete(id)
+        navigable.commandEnds.delete(id)
         resolveTerminals(state, navigable)
       }))
     )
@@ -416,11 +427,16 @@ export const navigate = Effect.fnUntraced(function*(
   state: State,
   id: L1Target.NavigableId,
   url: string,
-  options: { readonly referrer: Option.Option<string> }
+  options: Adapter.NavigateOptions
 ) {
   const navigable = yield* navigableById(state, id)
   if (Option.isSome(options.referrer)) {
     return yield* Effect.fail(Kit.unsupported("navigation.referrer", "WebDriver BiDi's navigate takes no referrer"))
+  }
+  if (Option.isSome(options.referrerPolicy)) {
+    return yield* Effect.fail(
+      Kit.unsupported("navigation.referrerPolicy", "WebDriver BiDi's navigate takes no referrer policy")
+    )
   }
   cancelRestoration(navigable)
   const navigation = Kit.expect(state.ids, navigable.expected, url)

@@ -48,11 +48,12 @@ const asTestAccount = Effect.fn("asTestAccount")(function*(page: Page.Page) {
 | --------------------------- | ------------------------------------------------------------------------ |
 | `Route.fulfill(response)`   | answered with `response`; it never reaches the server                    |
 | `Route.continueWith(change)` | sent on, changed: a function of Effect's `HttpClientRequest`             |
-| `Route.continue`            | sent on as it is                                                         |
+| `Route.continue`            | sent on as it is, with the changes the routes above made                 |
 | [`Route.abort(reason?)`](/docs/api/browser/Route#abort) | fails, as a network error would                                          |
 | `Route.fallthrough`         | asks the next route that matches, or lets the request continue           |
+| [`Route.fallthroughWith(change)`](/docs/api/browser/Route#fallthroughWith) | asks the next route that matches its changed URL, with the request changed, or lets it continue changed |
 
-- A pattern is a glob, a URL, or a `URLPattern`.
+- A pattern is a glob, a URL, or a `URLPattern` string, or a `RegExp` or `URLPattern` object ([patterns](#patterns)).
 - A `data:` or `blob:` URL can't be routed: the browser answers it without the network, so no route sees it.
 - A handler runs in the request phase, before the request is sent, unless given a `phase`.
 - On Chromium, a request already underway without response interception may miss a later response route, even
@@ -64,6 +65,12 @@ const asTestAccount = Effect.fn("asTestAccount")(function*(page: Page.Page) {
 - The page's routes are asked before its context's, the newest first; `fallthrough` passes to the next.
 - A route's handle counts the requests it was asked about in [`hits`](/docs/pages/attaching#access-levels), a
   watchable number.
+- A request header a `continueWith` sets or removes carries to the request's redirects, so the redirect's target
+  gets it too; headers it leaves alone follow the browser's redirect rules. On Chromium and Firefox, while a page
+  has such a request in flight, every request of the page pauses for a round trip, matched or not. On Firefox a
+  redirect with a `Location` that a `redirect: "manual"` fetch doesn't follow keeps that up until the page closes
+  or Strider lets the request go. WebKit pauses only a redirect's first hop, so there the change reaches only that
+  hop.
 - A handler that fails, is interrupted, or times out lets the request continue. So does a decision the browser
   can't apply, which fails with `Unsupported`: a `continueWith` to a new URL on Firefox, which would abort the
   request, or an `abort` reason other than `"failed"` anywhere but Chromium. The failure is logged and reported as
@@ -95,6 +102,53 @@ const retryAfterOutage = Effect.fn("retryAfterOutage")(function*(page: Page.Page
   yield* page.getByText("Order placed").pipe(Expect.toBeVisible)
 })
 ```
+
+A route given `times` handles that many requests, then removes itself, so the routes asked after it take the rest.
+Every request its handler runs for counts, a `fallthrough` too:
+
+```ts
+import { Expect, Page, Route } from "@usestrider/browser"
+import { Effect } from "effect"
+import { HttpServerResponse } from "effect/http"
+
+const failFirstOrder = Effect.fn("failFirstOrder")(function*(page: Page.Page) {
+  yield* page.route(
+    "https://shop.example.com/api/orders",
+    () => Route.fulfill(HttpServerResponse.empty({ status: 503 })),
+    { times: 1 }
+  )
+  yield* page.getByRole("button", { name: "Place order" }).click()
+  yield* page.getByText("Try again").pipe(Expect.toBeVisible)
+  yield* page.getByRole("button", { name: "Try again" }).click()
+  yield* page.getByText("Order placed").pipe(Expect.toBeVisible)
+})
+```
+
+## Patterns
+
+A route's pattern is a [`Url.Filter`](/docs/api/browser/Url#Filter). Besides a string, it can be a `RegExp`,
+tested against the whole URL, or a `URLPattern` object, which can ignore case:
+
+```ts
+import { Page, Route } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const blockMedia = Effect.fn("blockMedia")(function*(page: Page.Page) {
+  yield* page.route(/\.(png|jpe?g|mp4)$/, () => Route.abort())
+  yield* page.route(
+    new URLPattern({ pathname: "/Ads/*" }, { ignoreCase: true }),
+    () => Route.abort()
+  )
+  yield* page.goto("https://shop.example.com")
+})
+```
+
+- The browser can't read a `RegExp` or a `URLPattern` object, so while such a route is registered every request
+  pauses, and Strider tests it against the pattern. Each request waits for that round trip, matched or not. A
+  string pattern can pause fewer, though it can still pause some it doesn't match, such as the URLs under a
+  `URLPattern` string's fixed start.
+- A `RegExp`'s `g` and `y` flags are dropped, so each URL is tested from its start.
+- Neither is joined to the context's [`baseURL`](/docs/pages/contexts#a-base-url), as a relative string pattern is.
 
 ## Routes and the cache
 
@@ -232,7 +286,9 @@ challenges only from credentials set in advance.
 
 `Route.fromHar` makes a handler that answers requests from a HAR file, recorded by
 [`Har.record`](/docs/tools/recordings) or another tool, so the page gets the same answers every run, with no server
-running. Each request is answered from the entry matching its method, URL, and body. Reading the file needs Effect's `FileSystem`, so build the backend's layer
+running. Each request is answered from the entry matching its method, URL, and body; where several do, the one that
+shares the most request headers with it, and of those the latest. The bodies a plain HAR names by `_file` are read
+from beside it, relative to its directory. Reading the file needs Effect's `FileSystem`, so build the backend's layer
 with `Layer.provideMerge(NodeServices.layer)` instead of `Layer.provide`, and the program gets it too:
 
 ```ts

@@ -1,6 +1,15 @@
 /** Deterministic CDP event ordering regressions, without launching a browser. */
 import { assert, describe, it } from "@effect/vitest"
-import { Browser, Capability, Deadline, NetworkRequest, Reason, VideoWriter } from "@usestrider/browser"
+import {
+  Browser,
+  Capability,
+  Deadline,
+  NetworkConnection,
+  NetworkRequest,
+  Reason,
+  Route,
+  VideoWriter
+} from "@usestrider/browser"
 import * as Context from "effect/Context"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
@@ -29,6 +38,78 @@ import * as Protocol from "../src/protocol/Protocol.ts"
 import captured from "./fixtures/redirect-extra-info.ts"
 import { makeBrowser, type Sent } from "./utils/FakeBrowser.ts"
 import { onTestClock, withProtocolScheduler } from "./utils/ProtocolScheduler.ts"
+
+describe("CDP paused worker initialization", () => {
+  it.effect("writes both network overrides before resuming a service worker", () =>
+    Effect.gen(function*() {
+      const browser = yield* makeBrowser
+      const resumed = yield* Deferred.make<void>()
+      const commands: Array<Sent> = []
+      const held: Array<Sent> = []
+      let running = false
+      const reply = (command: Sent) =>
+        browser.receive({
+          id: command.id,
+          sessionId: command.sessionId,
+          result: command.method === "Browser.getVersion"
+            ? {
+              protocolVersion: "1.3",
+              product: "Chrome/155.0.8059.79",
+              revision: "test",
+              userAgent: "HeadlessChrome",
+              jsVersion: "test"
+            }
+            : command.method === "Target.getBrowserContexts"
+            ? { browserContextIds: [], defaultBrowserContextId: "default" }
+            : {}
+        })
+      yield* Effect.gen(function*() {
+        while (true) {
+          const command = yield* browser.next
+          commands.push(command)
+          if (!running && command.sessionId === "SW" && command.method !== "Runtime.runIfWaitingForDebugger") {
+            held.push(command)
+            continue
+          }
+          yield* reply(command)
+          if (command.method === "Runtime.runIfWaitingForDebugger") {
+            running = true
+            yield* Deferred.succeed(resumed, undefined)
+            for (const pending of held.splice(0)) yield* reply(pending)
+          }
+        }
+      }).pipe(Effect.forkScoped)
+      const adapter = yield* CdpAdapter.connect(browser.transport, {
+        ownership: "launched",
+        sink: () => Effect.void
+      })
+      yield* adapter.declare({ _tag: "UserContext", context: adapter.defaultContext }, {
+        _tag: "Override",
+        override: { _tag: "Offline", offline: true }
+      })
+      yield* browser.receive({
+        method: "Target.attachedToTarget",
+        params: {
+          sessionId: "SW",
+          targetInfo: {
+            targetId: "worker",
+            type: "service_worker",
+            title: "",
+            url: "https://worker.test/sw.js",
+            attached: true,
+            browserContextId: "default"
+          },
+          waitingForDebugger: true
+        }
+      })
+      yield* Deferred.await(resumed)
+      const methods = commands.filter((command) => command.sessionId === "SW").map((command) => command.method)
+      const beforeResume = methods.slice(0, methods.indexOf("Runtime.runIfWaitingForDebugger"))
+      yield* browser.lose("test complete")
+      assert.include(beforeResume, "Network.emulateNetworkConditionsByRule")
+      assert.include(beforeResume, "Network.overrideNetworkState")
+    }).pipe(Effect.scoped))
+})
 
 describe("CDP paused page initialization", () => {
   for (
@@ -1525,7 +1606,14 @@ const replyMetrics = (browser: Effect.Success<typeof makeBrowser>, command: Sent
 
 /** A synthetic CDP connection folded into the real public Browser layer. */
 const sentHeaders = Effect.fnUntraced(
-  function*(holdMetrics = false, holdStart = false, holdStop = false, blockStop = false, blockStart = false) {
+  function*(
+    holdMetrics = false,
+    holdStart = false,
+    holdStop = false,
+    blockStop = false,
+    blockStart = false,
+    pdf: { holdPrint?: boolean; holdRead?: boolean } = {}
+  ) {
     const browser = yield* makeBrowser
     const ready = yield* Deferred.make<void>()
     const settled = yield* Queue.unbounded<void>()
@@ -1541,6 +1629,9 @@ const sentHeaders = Effect.fnUntraced(
     const startWriteGate = yield* Deferred.make<void>()
     const captures = yield* Queue.unbounded<Sent>()
     const preparation = yield* Queue.unbounded<Sent>()
+    const pdfCloseDeadlines: Array<Option.Option<number>> = []
+    const pdfWork = yield* Queue.unbounded<Sent>()
+    let pdfReads = 0
     yield* Effect.gen(function*() {
       while (true) {
         const command = yield* browser.next
@@ -1571,8 +1662,16 @@ const sentHeaders = Effect.fnUntraced(
           if (holdStop) continue
         }
         if (holdStart && command.method === "Page.startScreencast") continue
+        if (command.method === "Page.printToPDF" || command.method === "IO.read") {
+          yield* Queue.offer(pdfWork, command)
+          if (command.method === "Page.printToPDF" ? pdf.holdPrint : pdf.holdRead) continue
+        }
         const result = command.method === "Runtime.evaluate"
           ? { result: { type: "number", value: 2 } }
+          : command.method === "Page.printToPDF"
+          ? command.params?.transferMode === "ReturnAsStream" ? { data: "", stream: "pdf-1" } : { data: "JVBERi0=" }
+          : command.method === "IO.read"
+          ? pdfReads++ === 0 ? { data: "JVBERi0=", base64Encoded: true, eof: false } : { data: "1.7", eof: true }
           : command.method === "Browser.getVersion"
           ? {
             protocolVersion: "1.3",
@@ -1604,6 +1703,9 @@ const sentHeaders = Effect.fnUntraced(
       CdpAdapter.connect({
         ...browser.transport,
         send: Effect.fnUntraced(function*(message: string) {
+          if (JSON.parse(message).method === "IO.close") {
+            pdfCloseDeadlines.push(yield* ProtocolClient.CommandDeadline)
+          }
           if (JSON.parse(message).method === "Page.startScreencast" && blockStart) {
             yield* Queue.offer(startWrites, undefined)
             yield* Deferred.await(startWriteGate)
@@ -1682,11 +1784,147 @@ const sentHeaders = Effect.fnUntraced(
       startWriteGate,
       commands,
       screenshotWork,
+      pdfWork,
+      pdfCloseDeadlines,
       preparation,
       facts
     }
   }
 )
+
+describe("Chromium PDF printing", () => {
+  const printing = (commands: ReadonlyArray<Sent>) =>
+    commands.filter((command) =>
+      command.sessionId === "S1" &&
+      (command.method === "Page.printToPDF" || command.method.startsWith("IO.") ||
+        String(command.params?.expression).includes("document.fonts"))
+    ).map((command) =>
+      command.method === "Page.printToPDF"
+        ? [
+          command.method,
+          command.params?.generateTaggedPDF,
+          command.params?.generateDocumentOutline,
+          command.params?.transferMode
+        ]
+        : [command.method]
+    )
+
+  it.effect("sends tagging and the outline explicitly, waiting for fonts unless told not to", () =>
+    Effect.gen(function*() {
+      const h = yield* sentHeaders()
+      const page = yield* h.page.control
+      yield* page.pdf()
+      yield* page.pdf({ tagged: true, outline: true, waitForFonts: false })
+      assert.deepStrictEqual(printing(h.commands), [
+        ["Runtime.evaluate"],
+        ["Page.printToPDF", false, false, undefined],
+        ["Page.printToPDF", true, true, undefined]
+      ])
+    }).pipe(onTestClock))
+
+  it.effect("streams the PDF in the chunks Chromium reads out, and closes its handle", () =>
+    Effect.gen(function*() {
+      const h = yield* sentHeaders()
+      const page = yield* h.page.control
+      const chunks = yield* Stream.runCollect(page.pdfStream({ waitForFonts: false }))
+      assert.deepStrictEqual(chunks.map((chunk) => new TextDecoder().decode(chunk)), ["%PDF-", "1.7"])
+      yield* h.barrier
+      assert.deepStrictEqual(printing(h.commands), [
+        ["Page.printToPDF", false, false, "ReturnAsStream"],
+        ["IO.read"],
+        ["IO.read"],
+        ["IO.close"]
+      ])
+    }).pipe(onTestClock))
+
+  it.effect("closes a PDF handle returned after the print deadline", () =>
+    Effect.gen(function*() {
+      const h = yield* sentHeaders(false, false, false, false, false, { holdPrint: true })
+      const page = yield* h.page.control
+      const pending = yield* Effect.forkScoped(
+        Stream.runDrain(page.pdfStream({ waitForFonts: false })).pipe(Deadline.within("1 second"), Effect.flip)
+      )
+      const print = yield* Queue.take(h.pdfWork)
+      yield* TestClock.adjust("1 second")
+      const error = yield* Fiber.join(pending)
+      assert.strictEqual(error._tag, "Timeout")
+      yield* h.browser.receive({ id: print.id, sessionId: print.sessionId, result: { data: "", stream: "late-pdf" } })
+      yield* h.barrier
+      yield* TestClock.adjust("0 millis")
+      assert.deepStrictEqual(
+        h.commands.filter((command) => command.method === "IO.close").map((command) => command.params?.handle),
+        ["late-pdf"]
+      )
+    }).pipe(onTestClock))
+
+  it.effect("closes a PDF handle outside the print deadline", () =>
+    Effect.gen(function*() {
+      const h = yield* sentHeaders()
+      const page = yield* h.page.control
+      yield* Stream.runForEach(page.pdfStream({ waitForFonts: false }), () => TestClock.adjust("2 seconds")).pipe(
+        Deadline.within("1 second")
+      )
+      yield* h.barrier
+      assert.deepStrictEqual(h.pdfCloseDeadlines, [Option.none()])
+    }).pipe(onTestClock))
+
+  for (const ending of ["failure", "interruption"] as const) {
+    it.effect(`closes a PDF handle after a read ${ending}`, () =>
+      Effect.gen(function*() {
+        const h = yield* sentHeaders(false, false, false, false, false, { holdRead: true })
+        const page = yield* h.page.control
+        const pending = yield* Effect.forkScoped(Effect.exit(Stream.runDrain(page.pdfStream({ waitForFonts: false }))))
+        yield* Queue.take(h.pdfWork)
+        const read = yield* Queue.take(h.pdfWork)
+        if (ending === "failure") {
+          yield* h.browser.receive({
+            id: read.id,
+            sessionId: read.sessionId,
+            error: { code: -32000, message: "read failed" }
+          })
+          assert.isTrue(Exit.isFailure(yield* Fiber.join(pending)))
+        } else {
+          yield* Fiber.interrupt(pending)
+        }
+        yield* h.barrier
+        assert.deepStrictEqual(
+          h.commands.filter((command) => command.method === "IO.close").map((command) => command.params?.handle),
+          ["pdf-1"]
+        )
+      }).pipe(onTestClock))
+  }
+})
+
+describe("Chromium WebSocket ends", () => {
+  const ended = Effect.fnUntraced(function*(error: boolean) {
+    const { browser, page } = yield* sentHeaders()
+    const opened = yield* NetworkConnection.next(page, { kind: "webSocket" })
+    const event = (method: string, params: object) =>
+      browser.receive({ method, sessionId: "S1", params: { requestId: "socket", ...params } })
+    yield* event("Network.webSocketCreated", { url: "ws://127.0.0.1/chat" })
+    const socket = yield* opened
+    if (error) {
+      yield* event("Network.webSocketFrameError", {
+        timestamp: 1,
+        errorMessage: "Error during WebSocket handshake: Unexpected response code: 400"
+      })
+    }
+    yield* event("Network.webSocketClosed", { timestamp: 2 })
+    return yield* socket.closed
+  })
+
+  it.effect("ends a socket that reported an error before its close with the error", () =>
+    Effect.gen(function*() {
+      const reason = yield* ended(true)
+      assert(reason._tag === "NetworkConnectionFailed", reason._tag)
+      assert.strictEqual(reason.error, "Error during WebSocket handshake: Unexpected response code: 400")
+    }))
+
+  it.effect("ends a socket that closed without an error as closed", () =>
+    Effect.gen(function*() {
+      assert.strictEqual((yield* ended(false))._tag, "NetworkConnectionClosed")
+    }))
+})
 
 describe("Chromium public sent-header waiting", () => {
   it.effect("returns the snapshot for a new lookup after eviction while releasing an existing waiter", () =>
@@ -1820,6 +2058,243 @@ describe("Chromium public sent-header waiting", () => {
       assert.strictEqual(timeout.operation, "NetworkRequest.headersSent")
       assert.strictEqual(timeout.phase, "waitingForEvent")
     }).pipe(onTestClock))
+
+  // Chromium orders Fetch events apart from Network events: a route's response-stage pause can arrive after the
+  // request's ExtraInfo but before its Network.requestWillBeSent (Chromium 155.0.8059.79, Linux, headless).
+  it.effect("waits in a response handler whose pause arrives before the request's Network event", () =>
+    Effect.gen(function*() {
+      const { page, send, barrier } = yield* sentHeaders()
+      const url = "http://127.0.0.1:33957/json"
+      const frameId = "76F3487A52CF4F79FE4AD28961E44D32"
+      const observed = yield* Deferred.make<Option.Option<Deadline.Timeout>>()
+      const control = yield* page.control
+      yield* control.route(url, ({ request }) =>
+        Effect.gen(function*() {
+          const timeout = yield* NetworkRequest.headersSent(page, request).pipe(
+            Deadline.within("100 millis"),
+            Effect.match({ onFailure: Option.some, onSuccess: () => Option.none() })
+          )
+          yield* Deferred.succeed(observed, timeout)
+          return yield* Route.continue
+        }), { phase: "response" })
+      const requestHeaders = {
+        Accept: "*/*",
+        Referer: "http://127.0.0.1:33957/hello",
+        "User-Agent": "HeadlessChrome/155.0.0.0"
+      }
+      yield* send({
+        method: "Network.requestWillBeSentExtraInfo",
+        params: {
+          requestId: "26637.3",
+          associatedCookies: [],
+          headers: { ...requestHeaders, Host: "127.0.0.1:33957", Connection: "keep-alive" },
+          connectTiming: { requestTime: 206.996694 }
+        }
+      } as never)
+      yield* send({
+        method: "Network.responseReceivedExtraInfo",
+        params: {
+          requestId: "26637.3",
+          blockedCookies: [],
+          headers: { "content-type": "application/json", "x-test": "yes" },
+          resourceIPAddressSpace: "Loopback",
+          statusCode: 200,
+          headersText: "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nx-test: yes\r\n\r\n",
+          cookiePartitionKeyOpaque: false,
+          exemptedCookies: []
+        }
+      } as never)
+      yield* send({
+        method: "Fetch.requestPaused",
+        params: {
+          requestId: "interception-job-3.0",
+          request: {
+            url,
+            method: "GET",
+            headers: requestHeaders,
+            initialPriority: "High",
+            referrerPolicy: "strict-origin-when-cross-origin"
+          },
+          frameId,
+          resourceType: "XHR",
+          responseStatusCode: 200,
+          responseStatusText: "OK",
+          responseHeaders: [{ name: "content-type", value: "application/json" }, { name: "x-test", value: "yes" }],
+          networkId: "26637.3"
+        }
+      } as never)
+      yield* barrier
+      yield* send({
+        method: "Network.requestWillBeSent",
+        params: {
+          requestId: "26637.3",
+          loaderId: "initial",
+          documentURL: "http://127.0.0.1:33957/hello",
+          request: {
+            url,
+            method: "GET",
+            headers: requestHeaders,
+            mixedContentType: "none",
+            initialPriority: "High",
+            referrerPolicy: "strict-origin-when-cross-origin",
+            isSameSite: true
+          },
+          timestamp: 206.995139,
+          wallTime: 1795492805.070907,
+          initiator: { type: "script" },
+          redirectHasExtraInfo: false,
+          type: "Fetch",
+          frameId,
+          hasUserGesture: false
+        }
+      } as never)
+      yield* barrier
+      yield* TestClock.adjust("100 millis")
+      // The response is still held by the handler, so the browser can't yet have said which headers it sent.
+      const timeout = yield* Deferred.await(observed)
+      assert(Option.isSome(timeout), "headersSent returned before the browser said which headers it sent")
+      assert(Deadline.isTimeout(timeout.value))
+      assert.strictEqual(timeout.value.phase, "waitingForEvent")
+    }).pipe(onTestClock))
+
+  // The same order as above: a route's request is the hop its later Network event reports, not one gone
+  for (const evict of [false, true]) {
+    it.effect(`ends the request a response handler got before the request's Network event${evict ? " after index eviction" : ""}`, () =>
+      Effect.gen(function*() {
+        const { page, send, barrier } = yield* sentHeaders()
+        const url = "http://127.0.0.1:33957/json"
+        const frameId = "76F3487A52CF4F79FE4AD28961E44D32"
+        const scope = yield* Scope.make()
+        const acquired = yield* Deferred.make<
+          Exit.Exit<
+            Effect.Effect<NetworkRequest.End, NetworkRequest.RequestError | Deadline.Timeout>,
+            NetworkRequest.RequestError
+          >
+        >()
+        const routed = yield* Deferred.make<NetworkRequest.NetworkRequest>()
+        const control = yield* page.control
+        yield* control.route(url, ({ request }) =>
+          Effect.gen(function*() {
+            yield* Deferred.succeed(routed, request)
+            yield* Deferred.succeed(
+              acquired,
+              yield* Effect.exit(Scope.provide(NetworkRequest.end(page, request), scope))
+            )
+            return yield* Route.continue
+          }), { phase: "response" })
+        const headers = { Accept: "*/*" }
+        yield* send({
+          method: "Fetch.requestPaused",
+          params: {
+            requestId: "interception-job-3.0",
+            request: { url, method: "GET", headers, initialPriority: "High", referrerPolicy: "no-referrer" },
+            frameId,
+            resourceType: "XHR",
+            responseStatusCode: 200,
+            responseStatusText: "OK",
+            responseHeaders: [{ name: "content-type", value: "application/json" }],
+            networkId: "26637.3"
+          }
+        } as never)
+        yield* barrier
+        const wait = yield* Deferred.await(acquired).pipe(Effect.flatten)
+        yield* send({
+          method: "Network.requestWillBeSent",
+          params: {
+            requestId: "26637.3",
+            loaderId: "initial",
+            documentURL: "http://127.0.0.1:33957/hello",
+            request: { url, method: "GET", headers, initialPriority: "High", referrerPolicy: "no-referrer" },
+            timestamp: 206.995139,
+            wallTime: 1795492805.070907,
+            initiator: { type: "script" },
+            redirectHasExtraInfo: false,
+            type: "Fetch",
+            frameId
+          }
+        } as never)
+        yield* send({
+          method: "Network.loadingFinished",
+          params: { requestId: "26637.3", timestamp: 207.1, encodedDataLength: 0 }
+        } as never)
+        yield* barrier
+        if (evict) {
+          for (let i = 0; i < Fold.maxHops; i++) {
+            yield* send({ ...captured[0]!, params: { ...captured[0]!.params, requestId: `evict-ended-${i}` } } as never)
+          }
+          yield* barrier
+        }
+        const end = yield* wait.pipe(Deadline.within("100 millis"))
+        assert.strictEqual(end._tag, "Finished")
+        assert.strictEqual(end.request.hop, (yield* Deferred.await(routed)).hop)
+        yield* Scope.close(scope, Exit.void)
+      }).pipe(onTestClock))
+  }
+
+  for (const terminal of ["release", "page", "connection"] as const) {
+    it.effect(`settles an issued hop acquisition when its ${terminal} ends`, () =>
+      Effect.gen(function*() {
+        const { browser, page, send, barrier } = yield* sentHeaders()
+        const url = "http://127.0.0.1:33957/json"
+        const frameId = "76F3487A52CF4F79FE4AD28961E44D32"
+        const scope = yield* Scope.make()
+        const acquired = yield* Deferred.make<
+          Exit.Exit<
+            Effect.Effect<NetworkRequest.End, NetworkRequest.RequestError | Deadline.Timeout>,
+            NetworkRequest.RequestError
+          >
+        >()
+        const control = yield* page.control
+        yield* control.route(url, ({ request }) =>
+          Effect.gen(function*() {
+            yield* Deferred.succeed(
+              acquired,
+              yield* Effect.exit(Scope.provide(NetworkRequest.end(page, request), scope))
+            )
+            return yield* Route.continue
+          }), { phase: "response" })
+        const headers = { Accept: "*/*" }
+        yield* send({
+          method: "Fetch.requestPaused",
+          params: {
+            requestId: "interception-job-3.0",
+            request: { url, method: "GET", headers, initialPriority: "High", referrerPolicy: "no-referrer" },
+            frameId,
+            resourceType: "XHR",
+            responseStatusCode: 200,
+            responseStatusText: "OK",
+            responseHeaders: [{ name: "content-type", value: "application/json" }],
+            networkId: "26637.3"
+          }
+        } as never)
+        yield* barrier
+        const wait = yield* Deferred.await(acquired).pipe(Effect.flatten)
+        const fiber = yield* Effect.forkScoped(Effect.flip(wait.pipe(Deadline.within("100 millis"))))
+        yield* TestClock.adjust("0 millis")
+        if (terminal === "release") yield* Scope.close(scope, Exit.void)
+        else if (terminal === "connection") {
+          yield* browser.lose("test disconnect")
+          yield* page.closed
+        } else {
+          yield* browser.receive({
+            method: "Target.detachedFromTarget",
+            params: { sessionId: "S1", targetId: frameId }
+          })
+          yield* page.closed
+        }
+        yield* TestClock.adjust("0 millis")
+        assert.isDefined(fiber.pollUnsafe(), "pending acquisition must settle without waiting for its deadline")
+        const error = yield* Fiber.join(fiber)
+        assert.strictEqual(error._tag, "RequestError")
+        if (error._tag === "RequestError") {
+          assert.strictEqual(error.reason._tag, "ResponseUnavailable")
+          if (error.reason._tag === "ResponseUnavailable") {
+            assert.strictEqual(error.reason.why, terminal === "release" ? "released" : "targetClosed")
+          }
+        }
+        yield* Scope.close(scope, Exit.void)
+      }).pipe(onTestClock))
+  }
 
   for (const terminal of ["fails", "is canceled", "loses its page", "disconnects"] as const) {
     it.effect(`settles without advancing the deadline when a request ${terminal}`, () =>
@@ -1965,10 +2440,10 @@ describe("Chromium capture document replacement", () => {
         const pending = yield* Effect.forkScoped(
           reader.screenshot(
             preparation === "layout"
-              ? { area: "fullPage" }
+              ? { caret: "initial", area: "fullPage" }
               : preparation === "element"
-              ? { area: { element: reader.locator("main") } }
-              : undefined
+              ? { caret: "initial", area: { element: reader.locator("main") } }
+              : { caret: "initial" }
           ).pipe(Effect.flip)
         )
         yield* Queue.take(preparation !== "native" ? h.preparation : h.captures)
@@ -1996,7 +2471,7 @@ describe("Chromium capture document replacement", () => {
     Effect.gen(function*() {
       const h = yield* sentHeaders()
       const page = yield* h.page.control
-      const pending = yield* Effect.forkScoped(page.screenshot())
+      const pending = yield* Effect.forkScoped(page.screenshot({ caret: "initial" }))
       const command = yield* Queue.take(h.captures)
       yield* replyCapture(h.browser, command)
       yield* h.browser.receive(replacementEvent())
@@ -2009,7 +2484,9 @@ describe("Chromium capture document replacement", () => {
       Effect.gen(function*() {
         const h = yield* sentHeaders()
         const page = yield* h.page.control
-        const pending = yield* Effect.forkScoped(Effect.exit(page.screenshot({ omitBackground: true })))
+        const pending = yield* Effect.forkScoped(
+          Effect.exit(page.screenshot({ caret: "initial", omitBackground: true }))
+        )
         const command = yield* Queue.take(h.captures)
         yield* h.browser.receive({
           id: command.id,
@@ -2038,7 +2515,7 @@ describe("Chromium capture document replacement", () => {
     Effect.gen(function*() {
       const h = yield* sentHeaders()
       const page = yield* h.page.control
-      const pending = yield* Effect.forkScoped(page.screenshot().pipe(Effect.flip))
+      const pending = yield* Effect.forkScoped(page.screenshot({ caret: "initial" }).pipe(Effect.flip))
       const command = yield* Queue.take(h.captures)
       yield* h.browser.receive({
         id: command.id,
@@ -2056,7 +2533,7 @@ describe("Chromium capture document replacement", () => {
     Effect.gen(function*() {
       const h = yield* sentHeaders()
       const page = yield* h.page.control
-      const pending = yield* Effect.forkScoped(page.screenshot().pipe(Effect.flip))
+      const pending = yield* Effect.forkScoped(page.screenshot({ caret: "initial" }).pipe(Effect.flip))
       const command = yield* Queue.take(h.captures)
       yield* h.browser.receive(replacementEvent())
       yield* h.browser.receive({
@@ -2074,7 +2551,7 @@ describe("Chromium capture document replacement", () => {
     Effect.gen(function*() {
       const h = yield* sentHeaders()
       const page = yield* h.page.control
-      const pending = yield* Effect.forkScoped(page.screenshot().pipe(Effect.flip))
+      const pending = yield* Effect.forkScoped(page.screenshot({ caret: "initial" }).pipe(Effect.flip))
       yield* Queue.take(h.captures)
       yield* h.browser.receive({ method: "Inspector.targetCrashed", sessionId: "S1", params: {} })
       const error = yield* Fiber.join(pending)
@@ -2086,7 +2563,7 @@ describe("Chromium capture document replacement", () => {
     Effect.gen(function*() {
       const h = yield* sentHeaders()
       const page = yield* h.page.control
-      const pending = yield* Effect.forkScoped(page.screenshot().pipe(Effect.flip))
+      const pending = yield* Effect.forkScoped(page.screenshot({ caret: "initial" }).pipe(Effect.flip))
       const command = yield* Queue.take(h.captures)
       yield* h.browser.receive(replacementEvent())
       yield* replyCapture(h.browser, command)
@@ -2095,7 +2572,7 @@ describe("Chromium capture document replacement", () => {
       assert.strictEqual(error._tag, "PageError")
       if (error._tag === "PageError") assert.strictEqual(error.reason._tag, "CaptureInvalidated")
       // A late reply and the old guard cannot affect a subsequent caller.
-      const next = yield* Effect.forkScoped(page.screenshot())
+      const next = yield* Effect.forkScoped(page.screenshot({ caret: "initial" }))
       yield* replyCapture(h.browser, yield* Queue.take(h.captures))
       assert.deepStrictEqual(Array.from(yield* Fiber.join(next)), [0])
     }).pipe(onTestClock))
@@ -2105,7 +2582,7 @@ describe("Chromium capture document replacement", () => {
       Effect.gen(function*() {
         const h = yield* sentHeaders()
         const page = yield* h.page.control
-        const pending = yield* Effect.forkScoped(page.screenshot())
+        const pending = yield* Effect.forkScoped(page.screenshot({ caret: "initial" }))
         const command = yield* Queue.take(h.captures)
         yield* h.browser.receive({
           sessionId: "S1",
@@ -2127,7 +2604,7 @@ describe("Chromium capture document replacement", () => {
     Effect.gen(function*() {
       const h = yield* sentHeaders()
       const page = yield* h.page.control
-      const pending = yield* Effect.forkScoped(page.screenshot())
+      const pending = yield* Effect.forkScoped(page.screenshot({ caret: "initial" }))
       const command = yield* Queue.take(h.captures)
       const event = replacementEvent()
       yield* h.browser.receive({
@@ -2144,7 +2621,7 @@ describe("Chromium capture document replacement", () => {
     Effect.gen(function*() {
       const h = yield* sentHeaders()
       const page = yield* h.page.control
-      const pending = yield* Effect.forkScoped(page.screenshot().pipe(Effect.flip))
+      const pending = yield* Effect.forkScoped(page.screenshot({ caret: "initial" }).pipe(Effect.flip))
       yield* Queue.take(h.captures)
       const event = replacementEvent()
       yield* h.browser.receive({ ...event, params: { frame: { ...event.params.frame, url: "about:blank" } } })
@@ -2158,7 +2635,7 @@ describe("Chromium capture document replacement", () => {
     Effect.gen(function*() {
       const h = yield* sentHeaders()
       const page = yield* h.page.control
-      const pending = yield* Effect.forkScoped(page.screenshot().pipe(Effect.flip))
+      const pending = yield* Effect.forkScoped(page.screenshot({ caret: "initial" }).pipe(Effect.flip))
       yield* Queue.take(h.captures)
       yield* h.browser.receive({
         method: "Target.detachedFromTarget",
@@ -2173,14 +2650,16 @@ describe("Chromium capture document replacement", () => {
     Effect.gen(function*() {
       const h = yield* sentHeaders()
       const page = yield* h.page.control
-      const pending = yield* Effect.forkScoped(page.screenshot().pipe(Deadline.within("1 second"), Effect.flip))
+      const pending = yield* Effect.forkScoped(
+        page.screenshot({ caret: "initial" }).pipe(Deadline.within("1 second"), Effect.flip)
+      )
       yield* Queue.take(h.captures)
       yield* TestClock.adjust("1 second")
       const error = yield* Fiber.join(pending)
       assert.strictEqual(error._tag, "Timeout")
       yield* h.browser.receive(replacementEvent())
       yield* h.barrier
-      const next = yield* Effect.forkScoped(page.screenshot())
+      const next = yield* Effect.forkScoped(page.screenshot({ caret: "initial" }))
       yield* replyCapture(h.browser, yield* Queue.take(h.captures))
       assert.deepStrictEqual(Array.from(yield* Fiber.join(next)), [0])
     }).pipe(onTestClock))
@@ -2194,7 +2673,7 @@ describe("Chromium empty screenshot errors", () => {
       Effect.gen(function*() {
         const h = yield* sentHeaders(variant === "metrics")
         const page = yield* h.page.control
-        const pending = yield* Effect.forkScoped(page.screenshot().pipe(Effect.flip))
+        const pending = yield* Effect.forkScoped(page.screenshot({ caret: "initial" }).pipe(Effect.flip))
         const command = yield* Queue.take(variant === "metrics" ? h.preparation : h.captures)
         const code = variant === "otherCode" ? -32001 : -32000
         const description = variant === "otherMessage" ? "capture failed" : "Unable to capture screenshot"
@@ -2241,6 +2720,27 @@ describe("Chromium empty screenshot errors", () => {
 })
 
 describe("Chromium screenshot viewport containment", () => {
+  it.effect("multiplies a clip scale by the CSS pixel scale", () =>
+    Effect.gen(function*() {
+      const h = yield* sentHeaders()
+      const ready = h.facts.find((fact) => fact._tag === "PageReady")!
+      assert(ready._tag === "PageReady")
+      const pending = yield* Effect.forkScoped(h.connection.screenshot(ready.page, {
+        format: "png",
+        quality: Option.none(),
+        fullPage: false,
+        scale: "css",
+        omitBackground: false,
+        clipScale: 3,
+        clip: Option.some({ x: 10, y: 20, width: 40, height: 30 })
+      }))
+      const capture = yield* Queue.take(h.captures)
+      // The peer reports devicePixelRatio 2: three output pixels per CSS pixel means native scale 1.5.
+      assert.deepStrictEqual(capture.params?.clip, { x: 10, y: 20, width: 40, height: 30, scale: 1.5 })
+      yield* replyCapture(h.browser, capture)
+      yield* Fiber.join(pending)
+    }).pipe(onTestClock))
+
   for (
     const [name, clip, beyond] of [
       ["scrolled viewport edges", { x: 10, y: 20, width: 800, height: 600 }, false],
@@ -2262,6 +2762,7 @@ describe("Chromium screenshot viewport containment", () => {
           fullPage: false,
           scale: "device",
           omitBackground: false,
+          clipScale: 1,
           clip: Option.some(clip)
         }))
         const capture = yield* Queue.take(h.captures)
@@ -2288,6 +2789,7 @@ describe("Chromium screenshot viewport containment", () => {
           fullPage,
           scale,
           omitBackground: false,
+          clipScale: 1,
           clip: Option.none()
         }))
         const capture = yield* Queue.take(h.captures)
@@ -2304,7 +2806,7 @@ describe("Chromium screenshot renderer readiness", () => {
     Effect.gen(function*() {
       const h = yield* sentHeaders(true)
       const page = yield* h.page.control
-      const pending = yield* Effect.forkScoped(page.screenshot().pipe(Effect.flip))
+      const pending = yield* Effect.forkScoped(page.screenshot({ caret: "initial" }).pipe(Effect.flip))
       const readiness = yield* Queue.take(h.preparation)
       yield* h.browser.receive(replacementEvent())
       yield* h.browser.receive({
@@ -2322,7 +2824,7 @@ describe("Chromium screenshot renderer readiness", () => {
       Effect.gen(function*() {
         const h = yield* sentHeaders(true)
         const page = yield* h.page.control
-        const pending = yield* Effect.forkScoped(page.screenshot().pipe(Effect.flip))
+        const pending = yield* Effect.forkScoped(page.screenshot({ caret: "initial" }).pipe(Effect.flip))
         const readiness = yield* Queue.take(h.preparation)
         if (replace) yield* h.browser.receive(replacementEvent())
         yield* h.browser.receive({ id: readiness.id, sessionId: readiness.sessionId, result: {} })
@@ -2345,6 +2847,7 @@ describe("Chromium screenshot renderer readiness", () => {
         const h = yield* sentHeaders(true)
         const page = yield* h.page.control
         const pending = yield* Effect.forkScoped(page.screenshot({
+          caret: "initial",
           ...(sizing === "fullPage" || sizing === "fullPageCss" ? { area: "fullPage" as const } : {}),
           scale: sizing === "css" || sizing === "fullPageCss" ? "css" : "device"
         }))
@@ -2370,7 +2873,9 @@ describe("Chromium screenshot renderer readiness", () => {
       Effect.gen(function*() {
         const h = yield* sentHeaders(true)
         const page = yield* h.page.control
-        const pending = yield* Effect.forkScoped(Effect.exit(page.screenshot().pipe(Deadline.within("1 second"))))
+        const pending = yield* Effect.forkScoped(
+          Effect.exit(page.screenshot({ caret: "initial" }).pipe(Deadline.within("1 second")))
+        )
         const first = yield* Queue.take(h.screenshotWork)
         assert.strictEqual(first.method, "Page.getLayoutMetrics", "viewport capture must await renderer readiness")
         const readiness = yield* Queue.take(h.preparation)
@@ -2453,6 +2958,32 @@ describe("Chromium video writer lifetime", () => {
       }
     })
 
+  it.effect("refuses invalid video options before starting a screencast or writer", () =>
+    Effect.gen(function*() {
+      let writes = 0
+      const h = yield* sentHeaders().pipe(Effect.provideService(VideoWriter.VideoWriter, {
+        write: (_frames, target) =>
+          Effect.sync(() => {
+            writes++
+            return target.path
+          })
+      }))
+      const page = yield* h.page.control
+      for (
+        const options of [
+          { size: { width: 0, height: 100 } },
+          { fps: Number.NaN },
+          { path: "relative.webm" }
+        ]
+      ) {
+        const failure = yield* page.capability(Capability.Video, options).pipe(Effect.flip)
+        assert(Capability.isCapabilityError(failure))
+        assert.strictEqual(failure.reason._tag, "InvalidInput")
+      }
+      assert.strictEqual(writes, 0)
+      assert.isFalse(h.commands.some((command) => command.method === "Page.startScreencast"))
+    }).pipe(onTestClock))
+
   it.effect("does not retain the acquisition protocol deadline in recording work", () =>
     Effect.gen(function*() {
       const deadline = yield* Deferred.make<Option.Option<number>>()
@@ -2467,7 +2998,9 @@ describe("Chromium video writer lifetime", () => {
         behavior: { _tag: "Allow", directory: "/tmp" }
       })
       const page = yield* h.page.control
-      const video = yield* page.capability(Capability.Video).pipe(Deadline.within("1 second"))
+      const video = yield* page.capability(Capability.Video, { size: { width: 800, height: 600 } }).pipe(
+        Deadline.within("1 second")
+      )
       yield* frame(h, 70)
       const recordedDeadline = yield* Deferred.await(deadline)
       yield* video.file
@@ -2477,6 +3010,23 @@ describe("Chromium video writer lifetime", () => {
         h.ackDeadlines.every(Option.isNone),
         "releasing a pending frame must also clear the acquisition deadline"
       )
+    }).pipe(onTestClock))
+
+  it.effect("prepares default-sized video without acquiring a document realm", () =>
+    Effect.gen(function*() {
+      const h = yield* sentHeaders(true).pipe(Effect.provideService(VideoWriter.VideoWriter, {
+        write: (_frames, target) => Effect.succeed(target.path)
+      }))
+      yield* h.connection.declare({ _tag: "UserContext", context: h.connection.defaultContext }, {
+        _tag: "Downloads",
+        behavior: { _tag: "Allow", directory: "/tmp" }
+      })
+      const page = yield* h.page.control
+      yield* page.capability(Capability.Video).pipe(Effect.forkScoped)
+      // No realm has been announced. Navigation can replace it while the page session survives.
+      const preparation = yield* Queue.take(h.preparation)
+      assert.strictEqual(preparation.method, "Page.getLayoutMetrics")
+      assert.notInclude(h.commands.map((command) => command.method), "Page.createIsolatedWorld")
     }).pipe(onTestClock))
 
   it.effect("keeps idle images until the recording scope closes", () =>
@@ -2496,7 +3046,9 @@ describe("Chromium video writer lifetime", () => {
       })
       const page = yield* h.page.control
       const scope = yield* Scope.make()
-      const video = yield* page.capability(Capability.Video).pipe(Scope.provide(scope))
+      const video = yield* page.capability(Capability.Video, { size: { width: 800, height: 600 } }).pipe(
+        Scope.provide(scope)
+      )
       yield* frame(h, 51, 1000)
       assert.match((yield* Deferred.await(destination)).path, /^\/tmp\/strider-.*\.webm$/)
       const first = yield* Queue.take(written)
@@ -2531,7 +3083,9 @@ describe("Chromium video writer lifetime", () => {
       })
       const page = yield* h.page.control
       const scope = yield* Scope.make()
-      const video = yield* page.capability(Capability.Video).pipe(Scope.provide(scope))
+      const video = yield* page.capability(Capability.Video, { size: { width: 800, height: 600 } }).pipe(
+        Scope.provide(scope)
+      )
       yield* frame(h, 81, 1000)
       assert.strictEqual((yield* Queue.take(written)).at, 0)
       yield* TestClock.adjust("40 millis")
@@ -2565,7 +3119,9 @@ describe("Chromium video writer lifetime", () => {
           // Reusing the page after a complete stop must establish a new clock mapping.
           for (const shift of [0, 3600]) {
             const scope = yield* Scope.make()
-            const video = yield* page.capability(Capability.Video).pipe(Scope.provide(scope))
+            const video = yield* page.capability(Capability.Video, { size: { width: 800, height: 600 } }).pipe(
+              Scope.provide(scope)
+            )
             const clock = yield* BrowserClock.CurrentClock
             const base = typeof epoch === "number"
               ? epoch + shift
@@ -2610,7 +3166,7 @@ describe("Chromium video writer lifetime", () => {
         behavior: { _tag: "Allow", directory: "/tmp" }
       })
       const page = yield* h.page.control
-      const video = yield* page.capability(Capability.Video)
+      const video = yield* page.capability(Capability.Video, { size: { width: 800, height: 600 } })
       yield* frame(h, 52)
       const error = yield* Effect.flip(video.file)
       assert(Capability.isCapabilityError(error))
@@ -2641,7 +3197,9 @@ describe("Chromium video writer lifetime", () => {
         const cast = yield* page.capability(Capability.Screencast).pipe(Scope.provide(castScope))
         yield* cast.frames.pipe(Stream.runDrain, Effect.forkIn(castScope))
         const videoScope = yield* Scope.make()
-        const video = yield* page.capability(Capability.Video).pipe(Scope.provide(videoScope))
+        const video = yield* page.capability(Capability.Video, { size: { width: 800, height: 600 } }).pipe(
+          Scope.provide(videoScope)
+        )
         yield* frame(h, 61)
         yield* Deferred.await(started)
         yield* drain
@@ -2679,7 +3237,9 @@ describe("Chromium video writer lifetime", () => {
         })
         const page = yield* h.page.control
         const scope = yield* Scope.make()
-        const video = yield* page.capability(Capability.Video).pipe(Scope.provide(scope))
+        const video = yield* page.capability(Capability.Video, { size: { width: 800, height: 600 } }).pipe(
+          Scope.provide(scope)
+        )
         yield* drain
         // No Page.screencastFrame arrives before the scope closes, as when the page never paints.
         const closing = yield* Effect.forkScoped(Scope.close(scope, Exit.void))
@@ -2724,7 +3284,9 @@ describe("Chromium video writer lifetime", () => {
           })
           const page = yield* h.page.control
           const recordingScope = yield* Scope.make()
-          const video = yield* page.capability(Capability.Video).pipe(Scope.provide(recordingScope))
+          const video = yield* page.capability(Capability.Video, { size: { width: 800, height: 600 } }).pipe(
+            Scope.provide(recordingScope)
+          )
           const file = yield* Effect.forkScoped(Effect.exit(video.file))
           if (mode !== "empty") {
             yield* frame(h, 71)
@@ -2812,7 +3374,7 @@ describe("Chromium video writer lifetime", () => {
         })
         const page = yield* h.page.control
         const scope = yield* Scope.make()
-        const video = yield* page.capability(Capability.Video).pipe(
+        const video = yield* page.capability(Capability.Video, { size: { width: 800, height: 600 } }).pipe(
           Scope.provide(scope),
           Deadline.withDefaultBudget("2 seconds")
         )
@@ -3781,7 +4343,7 @@ const initScriptPage = Effect.fnUntraced(function*() {
   const browser = yield* makeBrowser
   const ready = yield* Deferred.make<void>()
   const live = new Map<string, string>()
-  const holding = new Set<string>()
+  const holding = new Map<string, number>()
   const held = yield* Queue.unbounded<Effect.Effect<void>>()
   const rejected: Array<string> = []
   let nextIdentifier = 0
@@ -3824,9 +4386,12 @@ const initScriptPage = Effect.fnUntraced(function*() {
   yield* Effect.gen(function*() {
     while (true) {
       const command = yield* browser.next
-      const reply = browser.receive({ id: command.id, sessionId: command.sessionId, ...answer(command) })
-      if (holding.has(command.method)) {
-        holding.delete(command.method)
+      const answered = answer(command)
+      const reply = browser.receive({ id: command.id, sessionId: command.sessionId, ...answered })
+      const holds = holding.get(command.method) ?? 0
+      if (holds > 0) {
+        if (holds === 1) holding.delete(command.method)
+        else holding.set(command.method, holds - 1)
         yield* Queue.offer(held, reply)
         continue
       }
@@ -3859,8 +4424,12 @@ const initScriptPage = Effect.fnUntraced(function*() {
     live,
     /** The identifiers whose removal was rejected because Chromium no longer had them. */
     rejected,
-    /** Holds the reply to the next command of this method; the returned effect waits for it and returns the reply. */
-    hold: (method: string) => Effect.sync(() => holding.add(method)).pipe(Effect.as(Queue.take(held)))
+    /**
+     * Holds the reply to one more command of this method; the returned effect waits for the next held reply, in the
+     * order the commands arrived, and returns it.
+     */
+    hold: (method: string) =>
+      Effect.sync(() => holding.set(method, (holding.get(method) ?? 0) + 1)).pipe(Effect.as(Queue.take(held)))
   }
 })
 
@@ -3884,29 +4453,37 @@ describe("Chromium init-script writes cut short by a deadline", () => {
       assert.deepStrictEqual(h.rejected, [], "a script was removed twice")
     }).pipe(onTestClock))
 
+  // The replacing declaration's caller gives its commands 10 ms. That write's removal gets no reply in time, so the
+  // declaration fails, and its release rewrites the scripts under the same caller's timeout: it asks for the removal
+  // again, and that reply is held too. Holding both leaves no reply to race the real 10 ms timer.
   it.effect("keeps the next declaration working after a remove whose reply also misses CommandTimeout", () =>
     Effect.gen(function*() {
       const h = yield* initScriptPage()
       yield* h.page.addInitScript({ source: "self.first = true" })
       const remove = yield* h.hold("Page.removeScriptToEvaluateOnNewDocument")
+      const reask = yield* h.hold("Page.removeScriptToEvaluateOnNewDocument")
       const replacing = yield* Effect.forkScoped(
         h.page.addInitScript({ source: "self.second = true" }).pipe(
           Protocol.withCommandTimeout("10 millis"),
           Effect.exit
         )
       )
-      const reply = yield* remove
-      // Wait for the independent write's real command timer, not the operation's test clock.
+      const removed = yield* remove
+      const rejectedLate = yield* reask
+      // Wait for the independent writes' real command timers, not the operation's test clock.
       assert(Exit.isFailure(yield* Fiber.join(replacing)))
       // Chromium removed the script; its reply comes after the command wait ended.
-      yield* reply
+      yield* removed
       yield* TestClock.adjust("0 millis")
       const next = yield* Effect.exit(h.page.addInitScript({ source: "self.third = true" }))
       assert(Exit.isSuccess(next), `the next declaration failed: ${Exit.isFailure(next) ? String(next.cause) : ""}`)
-      // Nothing told Strider the removal took effect, so the next write asked again, and Chromium's answer settled it.
-      assert.deepStrictEqual(h.rejected, ["script-1"], "the unanswered removal was not asked again exactly once")
+      // Chromium's rejection of the release's re-ask came after its command wait ended too, so the removal was still
+      // unconfirmed; the next declaration asked once more, and that answer settled it.
+      yield* rejectedLate
+      yield* TestClock.adjust("0 millis")
+      assert.deepStrictEqual(h.rejected, ["script-1", "script-1"], "the unanswered removal was not settled")
       yield* h.page.addInitScript({ source: "self.fourth = true" })
-      assert.deepStrictEqual(h.rejected, ["script-1"], "a settled removal was sent again")
+      assert.deepStrictEqual(h.rejected, ["script-1", "script-1"], "a settled removal was sent again")
     }).pipe(onTestClock))
 
   it.effect("removes on release the script an add whose reply came after the deadline installed", () =>

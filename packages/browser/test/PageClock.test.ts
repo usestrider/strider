@@ -17,6 +17,7 @@ describe("PageClock broadcast", () => {
       let interrupted = false
       let finished = false
       const adapter = {
+        info: { product: "Fake", protocol: "fake" },
         declare: () => Effect.void,
         realm: (id: string) => Effect.succeed(id),
         evaluate: (realm: string, options: { readonly awaitPromise: boolean }) => {
@@ -67,6 +68,7 @@ describe("PageClock broadcast", () => {
     Effect.scoped(Effect.gen(function*() {
       // A page that replaced `JSON.stringify` can make the shim resolve to anything after "threw "
       const adapter = {
+        info: { product: "Fake", protocol: "fake" },
         declare: () => Effect.void,
         realm: (id: string) => Effect.succeed(id),
         evaluate: (_realm: string, options: { readonly awaitPromise: boolean }) =>
@@ -118,7 +120,7 @@ describe("PageClock duration input", () => {
       it.effect(`rejects ${label} in ${operation}`, () =>
         Effect.scoped(Effect.gen(function*() {
           const runtime = {
-            model: { adapter: { declare: () => Effect.void } },
+            model: { adapter: { info: { product: "Fake", protocol: "fake" }, declare: () => Effect.void } },
             timelines: Clock.makeTimelines()
           } as unknown as Runtime.Runtime
           const clock = Clock.make({

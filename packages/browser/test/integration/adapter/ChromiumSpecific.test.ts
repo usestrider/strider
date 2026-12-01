@@ -105,7 +105,10 @@ describe("Chromium adapter, CDP only", () => {
             const adapter = yield* CdpAdapter.connect(transport, { sink: facts.sink, ownership: "launched" })
             assertPinned("Chromium", adapter.info.version, chromium.version)
             const page = yield* adapter.createPage(adapter.defaultContext)
-            const navigation = yield* adapter.navigate(page, `${served.origin}/form`, { referrer: Option.none() })
+            const navigation = yield* adapter.navigate(page, `${served.origin}/form`, {
+              referrer: Option.none(),
+              referrerPolicy: Option.none()
+            })
             const ended = yield* facts.when("NavigationEnded", (fact) => fact.navigation === navigation)
             assert(ended.outcome._tag === "Committed")
             const realm = yield* adapter.realm(ended.outcome.document, { _tag: "Main" })
@@ -282,7 +285,7 @@ describe("Chromium adapter, CDP only", () => {
                   assertPinned("Chromium", browser.info.version, chromium.version)
                   const context = yield* browser.defaultContext.control
                   const page = yield* context.newPage
-                  yield* page.goto(`${served.origin}/hello`)
+                  yield* page.goto(`${served.origin}/hello`, { waitUntil: "load" })
                   if (round === 0) {
                     yield* page.evaluateInMainWorld(() => localStorage.setItem("scope-shutdown", "kept"))
                   } else {
@@ -334,7 +337,7 @@ describe("Chromium adapter, CDP only", () => {
                     assert.lengthOf(yield* browser.defaultContext.pages, candidate ? 0 : 1)
                     const context = yield* browser.defaultContext.control
                     const page = yield* context.newPage
-                    yield* page.goto(`${served.origin}/hello`)
+                    yield* page.goto(`${served.origin}/hello`, { waitUntil: "load" })
                     if (round === 0) {
                       yield* page.evaluateInMainWorld(() => localStorage.setItem("windowless", "kept"))
                       // These raw-launcher controls seed with explicit graceful close; unlike Chromium.layer,
@@ -384,7 +387,7 @@ describe("Chromium adapter, CDP only", () => {
                 const opened = yield* context.newPage
                 yield* opened.close()
                 const page = yield* context.newPage
-                yield* page.goto(`${served.origin}/hello`)
+                yield* page.goto(`${served.origin}/hello`, { waitUntil: "load" })
                 assert.strictEqual(yield* page.evaluateInMainWorld(() => document.cookie), "session=1")
               }).pipe(Effect.provide(backend))
             )
@@ -402,7 +405,10 @@ describe("Chromium adapter, CDP only", () => {
             const adapter = yield* CdpAdapter.connect(transport, { sink: facts.sink, ownership: "launched" })
             assertPinned("Chromium", adapter.info.version, chromium.version)
             const page = yield* adapter.createPage(adapter.defaultContext)
-            const navigation = yield* adapter.navigate(page, `${served.origin}/hello`, { referrer: Option.none() })
+            const navigation = yield* adapter.navigate(page, `${served.origin}/hello`, {
+              referrer: Option.none(),
+              referrerPolicy: Option.none()
+            })
             const ended = yield* facts.when("NavigationEnded", (fact) => fact.navigation === navigation)
             assert(ended.outcome._tag === "Committed")
             const realm = yield* adapter.realm(ended.outcome.document, { _tag: "Main" })
@@ -1180,7 +1186,7 @@ describe("Chromium adapter, CDP only", () => {
           const order: Array<string> = []
           yield* Effect.gen(function*() {
             const page = yield* Browser.newPage()
-            yield* page.goto(`${served.origin}/fixture?html=${encodeURIComponent(dragFixture)}`)
+            yield* page.goto(`${served.origin}/fixture?html=${encodeURIComponent(dragFixture)}`, { waitUntil: "load" })
             yield* page.evaluateInMainWorld(() => {
               ;(window as any).keys = []
               for (const type of ["keydown", "keyup"]) addEventListener(type, () => (window as any).keys.push(type))
@@ -1866,7 +1872,10 @@ describe("Chromium adapter, CDP only", () => {
             assert.lengthOf(created, 1)
             const target = created[0]!
             const url = `${served.origin}/crash-me`
-            const navigation = yield* adapter.navigate(page, url, { referrer: Option.none() })
+            const navigation = yield* adapter.navigate(page, url, {
+              referrer: Option.none(),
+              referrerPolicy: Option.none()
+            })
             yield* facts.when("NavigationEnded", (fact) => fact.navigation === navigation)
             assert.isTrue((yield* targets).some((info) => info.targetId === target.targetId))
             const { sessionId } = yield* Target.attachToTarget({ targetId: target.targetId, flatten: true }).pipe(
@@ -1935,7 +1944,10 @@ describe("Chromium adapter, CDP only", () => {
             const capabilities = yield* SubscriptionRef.get(adapter.capabilities)
             assert.isFalse(capabilities.has("pauseOnStart.popups"))
             const page = yield* adapter.createPage(adapter.defaultContext)
-            const navigation = yield* adapter.navigate(page, `${served.origin}/hello`, { referrer: Option.none() })
+            const navigation = yield* adapter.navigate(page, `${served.origin}/hello`, {
+              referrer: Option.none(),
+              referrerPolicy: Option.none()
+            })
             const ended = yield* facts.when("NavigationEnded", (fact) => fact.navigation === navigation)
             assert.strictEqual(ended.outcome._tag, "Committed")
           }),
@@ -1951,7 +1963,10 @@ describe("Chromium adapter, CDP only", () => {
             const { transport } = yield* ChromiumLauncher.launchWithPort({ executablePath: executable })
             const adapter = yield* CdpAdapter.connect(transport, { sink: facts.sink, ownership: "launched" })
             const page = yield* adapter.createPage(adapter.defaultContext)
-            const navigation = yield* adapter.navigate(page, `${served.origin}/hello`, { referrer: Option.none() })
+            const navigation = yield* adapter.navigate(page, `${served.origin}/hello`, {
+              referrer: Option.none(),
+              referrerPolicy: Option.none()
+            })
             const ended = yield* facts.when("NavigationEnded", (fact) => fact.navigation === navigation)
             assert(ended.outcome._tag === "Committed")
             const document = ended.outcome.document

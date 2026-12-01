@@ -65,7 +65,9 @@ retained traces; do not turn macOS findings into skips.
 For a reviewed timing investigation, dispatch `gh workflow run integration.yml --ref <reviewed-branch> -f retain_diagnostics=true`.
 This selects only the macOS job, running `STRIDER_TRACE_RETAIN_PASSES=1 pnpm test:integration:macos --no-file-parallelism`.
 The uploader runs on success, failure or cancellation and retains the log, commit/OS/Node/browser-pin metadata and
-`.data/integration-failures/` for 14 days. Passing artifacts retain host/engine diagnostics and overflow/attribution markers, rather than raw protocol traffic, with a combined 16 MiB UTF-8 budget per
+`.data/integration-failures/` for 14 days. Passing artifacts retain host/engine diagnostics, overflow/attribution markers, and one `firefox-page-create` record per
+`browsingContext.create` (whether it built a window, reused an idle one, or made a blank tab, and its outcome), rather
+than raw protocol traffic, with a combined 16 MiB UTF-8 budget per
 file, in addition to the recorder's existing failed-scope bounds. Empty passing scopes cost nothing; headers,
 entries, ownership metadata and omission markers are charged their actual UTF-8 sizes. Budget exhaustion is marked
 in the last passing artifact and logged; the retained tail
@@ -135,6 +137,17 @@ and as a `stall-probe` event on the process's connection in the failure trace, w
 probe's own commands are not traced as processes. `adapter/StallProbe.test.ts` shows it on a shell child that never
 answers, with the threshold lowered, and names a `python3` child holding an exclusive `flock` on a `settings.dat` in a
 crash database the test creates.
+
+A page-call probe (`test/integration/pageCallProbe.ts`) snapshots the runner while `STRIDER_MACOS_CRASH_DATABASE`
+is set: `ps -axo pid,ppid,stat,%cpu,time,rss,etime,wchan,command` of every process and `uptime`, each with its own
+5 s timeout and at most 128 KiB of output. It takes one when a call into a Firefox page, an engine round, or a
+`contentWindow` read that finds an iframe's frame, has gone 50 ms without a reply, in parallel and without
+blocking the call: at most one every 20 s in each test process, and none while another is running. The reply disarms
+it. It also takes one for every case that fails, on any backend, as the case finishes and before its trace is saved,
+whatever the interval. Each is written to `.data/macos-crash-reports/page-call-probe-<node pid>-<n>.json`, at most
+256 files per run, and as a `page-call-probe` entry in the case's failure trace, with each command's first 2 KiB.
+It runs no `sample` and stops no process.
+The page-side timing that goes with it is recorded on every backend and platform (`failureTrace.ts`).
 
 The worker test and deliberate-crash test, plus both files' shared contexts, retain their ordinary bounded
 protocol/process histories on passing runs too. These four scopes are independent of the optional 16 MiB

@@ -5,6 +5,7 @@
  * one scoped to a user context intercepts browser-wide and filters here too.
  */
 import * as Effect from "effect/Effect"
+import * as Headers from "effect/http/Headers"
 import * as Option from "effect/Option"
 import * as Redacted from "effect/Redacted"
 import * as BrowsingContext from "../../bidi-protocol/BrowsingContext.ts"
@@ -17,6 +18,7 @@ import * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import * as Declarations from "../declarations.ts"
 import * as Urls from "../urls.ts"
+import * as Carry from "./carry.ts"
 import { bidiHeaders, bytesOf, bytesText, headersOf, originOf, resourceType } from "./mapping.ts"
 import {
   type Event,
@@ -27,6 +29,7 @@ import {
   type RequestEntry,
   type State
 } from "./state.ts"
+import * as Windows from "./windows.ts"
 
 // ── Paused requests ───────────────────────────────────────────────────────────────────────────────────────
 
@@ -84,8 +87,18 @@ export const pause = (
       : Declarations.covers(intercept.scope, where)) &&
     (intercept.globs.length === 0 || intercept.globs.some((glob) => glob.test(params.request.url)))
   )
+  // A later hop of a chain whose headers a continue changed carries the change, applied to the headers the browser
+  // gives this hop
+  const carried = phase === "request" ? state.carried.get(params.request.request)?.change : undefined
   if (!wanted) {
-    state.buffer.later(continued(state, phase, params.request.request, authSource))
+    state.buffer.later(
+      carried === undefined
+        ? continued(state, phase, params.request.request, authSource)
+        : state.send(Network.continueRequest({
+          request: params.request.request,
+          headers: bidiHeaders(Kit.applyHeaderChange(carried, headersOf(params.request.headers)))
+        }))
+    )
     return
   }
   const obligation = state.ids.obligation()
@@ -94,14 +107,18 @@ export const pause = (
     id: obligation,
     request: params.request.request,
     phase,
-    headers: params.request.headers
+    headers: params.request.headers,
+    carried
   })
   state.buffer.emit({
     _tag: "ObligationOpened",
     obligation,
     subject: {
       _tag: "PausedRequest",
-      request,
+      request: carried === undefined ? request : new NetworkRequest.NetworkRequest({
+        ...request,
+        headers: Headers.fromInput(Kit.applyHeaderChange(carried, headersOf(params.request.headers)))
+      }),
       phase,
       response,
       authSource,
@@ -222,13 +239,17 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         // A refused beforeunload prompt keeps the page open, so a later end isn't the close's
         if (obligation.beforeUnload && !params.accepted) {
           const navigable = navigableOf(state, params.context)
-          if (navigable !== undefined) navigable.page.closeRequested = false
+          if (navigable !== undefined) navigable.page.closeRequested = undefined
+          // The blank tab the close added to keep its window goes again, leaving the page alone there
+          const blank = Windows.refused(state, params.context)
+          if (blank !== undefined) state.buffer.later(Windows.close(state, blank))
         }
         state.buffer.emit({
           _tag: "PromptClosed",
           prompt: obligation.prompt,
-          accepted: params.accepted,
-          userText: Option.fromUndefinedOr(params.userText)
+          outcome: params.accepted
+            ? { _tag: "Accepted", text: Option.fromUndefinedOr(params.userText) }
+            : { _tag: "Dismissed" }
         })
         state.buffer.emit({
           _tag: "ObligationEnded",
@@ -285,21 +306,44 @@ const decide = (
       }
       // Firefox aborts a request continued with a new URL
       if (overrides?.url !== undefined) return refused("interception.continueUrl")
-      // Firefox keeps the old Content-Length with a new body, which breaks the request
+      // The route saw the hop with the change it carries, so new headers include it; without them, it still goes
+      const given = overrides?.headers ??
+        (obligation.carried === undefined
+          ? undefined
+          : Kit.applyHeaderChange(obligation.carried, headersOf(obligation.headers)))
+      // Firefox replaces every header with the ones given, so a header-only change keeps the request's
+      // Content-Length, which the decision leaves out; with a new body, it keeps the old one, which breaks the request
+      const length = <H extends { readonly name: string }>(headers: ReadonlyArray<H>) =>
+        headers.filter((header) => header.name.toLowerCase() === "content-length")
       const headers = overrides?.body === undefined
-        ? overrides?.headers === undefined ? undefined : bidiHeaders(overrides.headers)
+        ? given === undefined ? undefined : (() => {
+          const sent = bidiHeaders(given)
+          return length(sent).length > 0 ? sent : [...sent, ...length(obligation.headers)]
+        })()
         : [
-          ...(overrides.headers === undefined ? obligation.headers : bidiHeaders(overrides.headers)).filter((
+          ...(given === undefined ? obligation.headers : bidiHeaders(given)).filter((
             header
           ) => header.name.toLowerCase() !== "content-length"),
           { name: "content-length", value: { type: "string", value: String(overrides.body.length) } } as const
         ]
-      return state.send(Network.continueRequest({
+      const send = state.send(Network.continueRequest({
         request,
         ...(overrides?.method === undefined ? {} : { method: overrides.method }),
         ...(headers === undefined ? {} : { headers }),
         ...(overrides?.body === undefined ? {} : { body: { type: "base64", value: Kit.encodeBase64(overrides.body) } })
       }))
+      // A route's change is measured against the headers it saw, the carried change already applied
+      const seen = obligation.carried === undefined
+        ? headersOf(obligation.headers)
+        : Kit.applyHeaderChange(obligation.carried, headersOf(obligation.headers))
+      const change = given === undefined
+        ? undefined
+        : Kit.composeHeaderChanges(obligation.carried, Kit.headerChange(given, seen))
+      return change === undefined
+        ? send
+        : Carry.carry(state, request, change, state.requests.get(request)?.navigable?.page.bidi).pipe(
+          Effect.andThen(send)
+        )
     }
     case "ContinueResponse":
       return state.send(Network.continueResponse({

@@ -12,7 +12,10 @@ page sent and received.
 Spans time each call and place it inside the step that made it, so a slow or failed run shows which call it was,
 with no logging of your own. Every operation opens a span named for it, such as `Locator.click` or `Page.goto`, with
 attributes such as the page's id, the locator, and a redacted URL. They nest under your `Effect.fn` steps and go to
-whatever tracer Effect has: `effect/observability` exports OTLP, and Effect's DevTools shows them live.
+whatever tracer Effect has: `effect/observability` exports OTLP, and Effect's DevTools shows them live. A dialog or
+file chooser handler's decision is the exception: it opens a top-level span of its own, `Dialog.handle` or
+`FileChooser.handle`, outside the step you registered the handler in, and the operations the handler runs nest
+inside it.
 
 ```ts
 import { NodeHttpClient } from "@effect/platform-node"
@@ -75,7 +78,9 @@ const diagnostics = run.pipe(
 
 `Trace.record` records a page or context for Playwright's trace viewer. Open the file at
 [trace.playwright.dev](https://trace.playwright.dev): each operation is a step under your spans, with console
-output and errors, and optionally screenshots, network, and DOM snapshots.
+output and errors, and optionally screenshots, network, and DOM snapshots. A dialog or file chooser handler's
+decision is a top-level step of its own, after the action that opened the dialog or chooser, with the handler's
+operations inside it.
 
 ```ts
 import { Page, Trace } from "@usestrider/browser"
@@ -97,7 +102,9 @@ const recorded = Effect.fn("recorded")(function*(page: Page.Page) {
 
 Available caller locations link steps to the viewer's Source tab. An operation constructed after its public call
 has returned uses the nearest available enclosing caller frame; runtime stacks and source maps determine how
-precise the location is. Disabled or unavailable stack capture can leave a step without a location.
+precise the location is. Disabled or unavailable stack capture can leave a step without a location. A dialog or
+file chooser handler's decision has no location of its own, since it runs apart from where the handler was
+registered; the operations the handler runs have theirs.
 
 Exports include the local source files referenced by those locations, read when you export. Missing or unreadable
 files are omitted, and remote sources are not fetched. Source paths and contents are included unchanged under every
@@ -157,11 +164,32 @@ const apiFixture = Effect.fn("apiFixture")(function*(page: Page.Page) {
 | `content`  | Bodies                                                                 |
 | ---------- | ---------------------------------------------------------------------- |
 | `"embed"`  | in the `.har` itself                                                   |
-| `"attach"` | the export is one zip of `har.har` and the bodies it names, which `Route.fromHar` reads |
+| `"attach"` | the export is one zip of `har.har` and the bodies it names, which `Route.fromHar` reads; with `resourcesDir`, a plain `.har` and each body a file in that directory |
 | `"omit"`   | left out                                                               |
 
 `include` keeps a [class of secret](#redaction) the export would otherwise redact; `Route.fromHar` matches on
 request bodies, so a fixture for it includes them.
+
+- With `content: "attach"`, a WebSocket's frames, where `webSocketFrames` records them, are a `.jsonl` file, one
+  message a line, which the handshake's `_file` names.
+- `resourcesDir` names its body files relative to the HAR's directory, so it has to be that directory or one
+  inside it, links followed, as the files are when `exportHar` starts (a directory changed while it writes isn't
+  guarded against); any other `content` refuses it. A relative one resolves as the export's path does:
+
+```ts
+import { Har, Page } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const cartFixture = Effect.fn("cartFixture")(function*(page: Page.Page) {
+  const har = yield* Har.record(page, {
+    content: "attach",
+    resourcesDir: "fixtures/cart-bodies"
+  })
+  yield* page.goto("https://shop.example.com/cart")
+  // fixtures/cart.har, whose entries name each body as cart-bodies/<file>
+  yield* har.exportHar("fixtures/cart.har")
+}, Effect.scoped)
+```
 
 - Timings are Strider's own measurements, not the [page clock](/docs/events/page-clock)'s, so they
   compare across browsers.

@@ -56,9 +56,14 @@ export const promptOpened = (
   })
 }
 
-export const promptClosed = (state: State, page: PageEntry, evidence: string) => {
+export const promptClosed = (
+  state: State,
+  page: PageEntry,
+  evidence: string,
+  only?: Adapter.ObligationId | undefined
+) => {
   const id = page.dialog
-  if (id === undefined) return
+  if (id === undefined || (only !== undefined && id !== only)) return
   page.dialog = undefined
   const obligation = state.obligations.get(id)
   if (obligation?._tag !== "Prompt") return
@@ -66,8 +71,14 @@ export const promptClosed = (state: State, page: PageEntry, evidence: string) =>
   state.buffer.emit({
     _tag: "PromptClosed",
     prompt: obligation.prompt,
-    accepted: obligation.answer?.accepted ?? false,
-    userText: obligation.answer?.userText ?? Option.none()
+    // A dialog Strider didn't answer, as one the user closed: WebKit doesn't say how it closed
+    outcome: obligation.answer === undefined
+      ? { _tag: "Unknown" }
+      : obligation.answer.accepted
+      ? { _tag: "Accepted", text: obligation.answer.userText }
+      : { _tag: "Dismissed" },
+    // With no answer of Strider's outstanding, as after Automation rejected one, it closed some other way
+    outside: obligation.answer === undefined
   })
   state.buffer.emit({ _tag: "ObligationEnded", obligation: id, reason: "resolved", evidence })
 }
@@ -273,15 +284,32 @@ export const resolve = Effect.fnUntraced(function*(
           Effect.mapError(() => Kit.unsupported("prompt.respond", "the dialog wasn't a prompt, so it takes no text"))
         )
       }
-      obligation.answer = { accepted: decision._tag === "Accept", userText: Option.fromUndefinedOr(promptText) }
-      yield* automationOf(
-        process,
-        decision._tag === "Accept"
-          ? Automation.acceptCurrentJavaScriptDialog({ browsingContextHandle: handle })
-          : Automation.dismissCurrentJavaScriptDialog({ browsingContextHandle: handle })
-      )
+      // Saved as it is sent, so a close the dialog poll sees before the reply reports it; one Automation rejects
+      // isn't the answer, and after most rejections a later decision is still sent
+      const answer = { accepted: decision._tag === "Accept", userText: Option.fromUndefinedOr(promptText) }
+      obligation.answer = answer
+      yield* (decision._tag === "Accept"
+        ? Automation.acceptCurrentJavaScriptDialog({ browsingContextHandle: handle })
+        : Automation.dismissCurrentJavaScriptDialog({ browsingContextHandle: handle })).pipe(
+          Protocol.on(process.automation),
+          Effect.tapError((error) =>
+            Effect.suspend(() => {
+              if (obligation.answer === answer) obligation.answer = undefined
+              // No dialog is showing, so this one closed some other way: it ends now, closed as `Unknown`, so a
+              // dialog the page opens before the next poll is reported as a new one
+              return error.reason._tag === "Rejected" && error.reason.description === "NoJavaScriptDialog" &&
+                  obligation.page.dialog === id
+                ? state.buffer.run(() =>
+                  promptClosed(state, obligation.page, "webkit:Automation.acceptCurrentJavaScriptDialog")
+                )
+                : Effect.void
+            })
+          ),
+          Kit.protocol
+        )
+      // Only this dialog: if a poll saw it close before the reply, the page may show another by now
       yield* state.buffer.run(() =>
-        promptClosed(state, obligation.page, "webkit:Automation.acceptCurrentJavaScriptDialog")
+        promptClosed(state, obligation.page, "webkit:Automation.acceptCurrentJavaScriptDialog", id)
       )
       return
     }

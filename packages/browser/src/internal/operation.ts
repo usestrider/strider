@@ -22,6 +22,7 @@ import * as Reason from "../Reason.ts"
 import * as Target from "../Target.ts"
 import { AdapterError, now } from "./adapter.ts"
 import * as BrowserClock from "./browserClock.ts"
+import * as ProtocolClient from "./protocolClient.ts"
 import * as Recorders from "./recorders.ts"
 import * as Spans from "./spans.ts"
 
@@ -145,6 +146,8 @@ export const fromAdapter = (
   switch (reason._tag) {
     case "BackendFailure":
       return { _tag: "Reason", reason }
+    case "InvalidInput":
+      throw new Error("InvalidInput must be mapped by the operation whose input it names")
     case "CaptureInvalidated":
       throw new Error("CaptureInvalidated must be mapped by the capture operation")
     case "ViewportMismatch":
@@ -636,13 +639,16 @@ export const apart =
     )
 
 /**
- * Runs `self` apart from the operation that starts it: work that outlives the operation, such as a recording's fibers,
- * reads the deadline in force when it runs, not the operation's, which will have passed, and is no step of it.
+ * Runs `self` apart from the operation that starts it: work that outlives the operation, such as a recording's fibers
+ * or a release, reads the deadline in force when it runs, not the operation's, which will have passed, and is no step
+ * of it. Its commands wait for their replies under the protocol client's own timeout, not the operation's deadline,
+ * which an adapter call bounded by the operation would otherwise pass on to them.
  */
 export const detached = <A, E, R>(self: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> =>
   self.pipe(
     Effect.updateContext((context: Context.Context<R>) => Context.omit(Current)(context) as Context.Context<R>),
-    Effect.provideService(Deadline.CurrentDeadline, Option.none())
+    Effect.provideService(Deadline.CurrentDeadline, Option.none()),
+    Effect.provideService(ProtocolClient.CommandDeadline, Option.none())
   )
 
 /** The frame of whoever called the function that called `trace`. */

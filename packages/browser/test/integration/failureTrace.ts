@@ -71,6 +71,23 @@
  * record opens its own connection, attributed to the test running then; a fold shared between tests records into the
  * test that is running when it applies a fact, or the shared context between tests.
  *
+ * Every engine call and Firefox `contentWindow` read also records when it ran in the page, on the page's epoch clock
+ * (`performance.timeOrigin + performance.now()`, milliseconds; `page-epoch-ms`), beside the host's `Date.now()` at
+ * send and reply (`hostEpochMs`). Both read the runner's wall clock, so on one machine they can be set side by side
+ * to split a slow call into the wait before it ran, its running, and the reply, to within the clocks' drift; they
+ * don't establish order closer than that. `engine-round-reply` carries `page` ({ start, end }) for a `run` round the
+ * runtime sent; a test's own call into the engine gets its reply unchanged.
+ * `install` and `element` calls, whose results are a string and a node, leave theirs in the realm: at most 64, then
+ * an omitted count, taken by the next `run` reply in that realm as `page.earlier` (`element` ones with their round),
+ * so a realm with no later `run` never reports them. `content-window-start` and `content-window-reply` record the
+ * read, its document and the window's context, with `page` from the read's own answer. The page's part adds two clock
+ * reads and a string splice to each call; nothing else is sent.
+ *
+ * In hosted macOS jobs, `pageCallProbe.ts` adds a `page-call-probe` entry with `ps` of every process on the runner
+ * (state, CPU, CPU time, RSS) and `uptime`: to the case in which a call into a Firefox page has gone 50 ms without a
+ * reply, at most once every 20 s in a test process, one at a time, never blocking the call; and to every case that
+ * fails, on any backend, taken as it fails, before its trace is saved. `scripts/integration-macos.md` states its bounds.
+ *
  * In hosted macOS jobs, `stallProbe.ts` adds a `stall-probe` entry to a `--remote-debugging-pipe` child's process
  * connection when its first pipe write has had no byte back for 10 s while it runs: its process tree, `sample` of
  * it and up to six descendants (first 4 KiB each here; up to 128 KiB in its file under `.data/macos-crash-reports/`),
@@ -85,8 +102,9 @@
  * and late cleanup on a pass, independent of the 16 MiB passing quota below; `scripts/integration-macos.md` says when
  * this applies.
  *
- * STRIDER_TRACE_RETAIN_PASSES=1 additionally saves host/engine diagnostic entries (plus overflow/attribution)
- * from passing scopes for an investigation; passing raw protocol traffic is discarded, except for those scopes. Existing per-scope memory,
+ * STRIDER_TRACE_RETAIN_PASSES=1 additionally saves host/engine, `content-window-*`, and `page-call-probe*` diagnostic entries (plus overflow/attribution),
+ * and one `firefox-page-create` record per `browsingContext.create` (built, reused, or blank; created, failed, or
+ * unanswered; its reply time), from passing scopes for an investigation; passing raw protocol traffic is discarded, except for those scopes. Existing per-scope memory,
  * child spool and payload bounds remain in force. Passing artifacts together consume at most 16 MiB UTF-8 per test
  * file, charging the actual serialized UTF-8 bytes of headers, entries and omission markers. Empty and
  * connection-only passing scopes produce no artifact and cost nothing. Ownership entries accompany retained
@@ -224,7 +242,13 @@
  * shared spool and stay shared when collected at suite completion. Concurrent in-process observations stay shared with the
  * active test IDs. Connections created in a test body remain owned by that creator, so late messages from a passing
  * test do not enter another test's trace. Reusing a body-created connection in another test keeps that creator
- * attribution; shared resources should be acquired by setup hooks.
+ * attribution; shared resources should be acquired by setup hooks. A shared resource replaced during a case's body,
+ * as the recycled Firefox is (`slice/recycledBrowser.ts`), is created inside `sharedAcquisition`, so its connections
+ * are the shared context's like a setup hook's. Until it returns, what any connection the shared context owns
+ * carries, such as the launch handshake, is in the shared artifact; afterwards, what they carry while a single test
+ * runs is that test's, and the rest stays shared. Without it, the replacement would belong to the case that launched
+ * it, and once that case passed, its traffic in every later case would be dropped from both artifacts. It changes
+ * ownership only, not the bounds above.
  *
  * Low-level `closed` records contain an initiator and description, not the original Effect Cause or a malformed
  * WebKit frame. They precede the link's first-loss filtering: the first closure is effective, and later closure or
@@ -388,6 +412,7 @@ export class TraceBuffer {
 interface Sink {
   checkpoint?(label: string): string | undefined
   connection(label: string): Record
+  sharedAcquisition?(): () => void
 }
 const key = Symbol.for("strider.integration.failureTrace")
 export const install = (sink: Sink) => {
@@ -400,3 +425,10 @@ export const connection = (label: string): Record =>
 /** Saves an independent recorder checkpoint before a diagnostic stream can displace its bounded tail. */
 export const checkpoint = (label: string): string | undefined =>
   (globalThis as typeof globalThis & { [key]?: Sink })[key]?.checkpoint?.(label)
+
+/**
+ * Connections created until the returned function is called belong to the shared context, as a setup hook's do, even
+ * when created in a test's body: a suite's shared resource replaced during a case, which serves the cases after it.
+ */
+export const sharedAcquisition = (): () => void =>
+  (globalThis as typeof globalThis & { [key]?: Sink })[key]?.sharedAcquisition?.() ?? (() => {})
