@@ -2150,6 +2150,22 @@ export const declarations = (
           }))
         }), timeout)
 
+      it.effect("grants every origin to an origin the context reaches after the grant", () =>
+        Effect.gen(function*() {
+          if (!(yield* supports("permissions.anyOrigin"))) {
+            return
+          }
+          const { crossSite } = yield* site
+          const query = "return navigator.permissions.query({ name: 'notifications' }).then((p) => p.state)"
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            const granted = yield* page.context.grant(["notifications"])
+            assert.strictEqual(yield* run(page, crossSite, query), "granted")
+            yield* granted.remove
+            assert.strictEqual(yield* run(page, crossSite, query), "prompt")
+          }))
+        }), timeout)
+
       it.effect("uses the latest permission declaration across explicit and every-origin settings", () =>
         Effect.gen(function*() {
           if (!(yield* supports("permissions.anyOrigin"))) {
