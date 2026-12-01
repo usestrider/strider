@@ -204,13 +204,13 @@ export const observe = (
       losses.delete(realm)
     }
     /**
-     * Ends what the script can no longer report of a realm's connections: their frames fail. Their ends still come
-     * after a report the host lost, but after the observer is `lost`, only when the realm ends.
-     * A report it lost may have been a socket's creation, so the subscriptions of the realm's page and context that
-     * could have taken it fail too, rather than miss a connection unseen. Once its observer is `lost`, it reports
-     * nothing more of the realm, so those subscribed later fail too, until the realm ends.
+     * Ends what the script can no longer report of a realm's connections: their frames fail, and their ends come only
+     * when the realm ends. A report the observer stopped with, or one the host refused or couldn't read, which may have
+     * been that notice, may also have been a socket's creation, so the subscriptions of the realm's page and context
+     * that could have taken it fail too, rather than miss a connection unseen. Since the observer may report nothing
+     * more of the realm, those subscribed later fail too, until the realm ends or the observation is removed.
      */
-    const overflow = (realm: Target.RealmId, lost = false) =>
+    const overflow = (realm: Target.RealmId) =>
       Effect.sync(() => {
         const owner = runtime.model.realmPage(realm)
         const pages = Option.isSome(owner)
@@ -219,10 +219,6 @@ export const observe = (
           ? entry.state.getUnsafe().pages
           : [page]
         const channels = [entry.events.connection, ...pages.map((each) => each.events.connection)]
-        if (!lost) {
-          for (const channel of channels) Events.overflow(channel, lostConnection)
-          return
-        }
         regain(realm)
         losses.set(realm, channels)
         for (const channel of channels) Events.lose(channel, `${token}:${realm}`, lostConnection)
@@ -234,7 +230,7 @@ export const observe = (
     /** Each realm's lifecycle reports taken and not yet acknowledged. */
     const lifecycles = new Map<Target.RealmId, number>()
     const fold = Effect.fnUntraced(function*(realm: Target.RealmId, value: Report) {
-      if (value.type === "observerOverflow") return yield* overflow(realm, true)
+      if (value.type === "observerOverflow") return yield* overflow(realm)
       if (lifecycleTypes.has(value.type)) {
         const taken = (lifecycles.get(realm) ?? 0) + 1
         lifecycles.set(realm, taken >= acknowledgeEvery ? 0 : taken)
