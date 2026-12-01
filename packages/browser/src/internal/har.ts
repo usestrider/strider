@@ -525,12 +525,15 @@ export const entryOf = (
     ? Option.some(postDataOf(request, requestBody.value, requestHeaders, writing))
     : Option.none()
   const status = Option.match(response, { onNone: () => -1, onSome: (response) => response.status })
-  const messages = recorded.frames.map((frame) => ({
-    type: frame.direction === "sent" ? "send" as const : "receive" as const,
-    time: (clock.wall + (frame.at - clock.monotonic) / 1e6) / 1e3,
-    opcode: frame.payload._tag === "Text" ? 1 : 2,
-    data: frame.payload._tag === "Text" ? frame.payload.text : Encoding.encode(frame.payload.bytes)
-  }))
+  // A message reported by its size alone has no data to write
+  const messages = recorded.frames.flatMap((frame) =>
+    frame.payload._tag === "Omitted" ? [] : [{
+      type: frame.direction === "sent" ? "send" as const : "receive" as const,
+      time: (clock.wall + (frame.at - clock.monotonic) / 1e6) / 1e3,
+      opcode: frame.payload._tag === "Text" ? 1 : 2,
+      data: frame.payload._tag === "Text" ? frame.payload.text : Encoding.encode(frame.payload.bytes)
+    }]
+  )
   // Where bodies are files, a WebSocket's frames are too: one message a line, named by its handshake's `_file`
   if (messages.length > 0 && writing.bodies._tag === "File") {
     content._file = `${writing.bodies.prefix}${request.hop}.jsonl`

@@ -68,6 +68,11 @@ export const navigate = (mark: Navigated): void => {
 export interface End {
   readonly normal: boolean
   readonly reason: Target.CloseReason
+  /**
+   * Whether its source stopped reporting it before it ended, as a page script past its bound: its streams, those
+   * subscribed after too, fail with `EventOverflow` instead.
+   */
+  readonly overflowed?: boolean | undefined
 }
 
 export type Failure = Subscription.EventOverflow | Target.TargetGone | Cause.Done
@@ -215,7 +220,14 @@ export const end = <A>(channel: Channel<A>, how: End): void => {
 
 const close = <A>(channel: Channel<A>, subscriber: Subscriber<A>, how: End): void => {
   subscriber.settled?.()
-  if (subscriber.onEnd !== undefined && subscriber.onEnd(how, Queue.sizeUnsafe(subscriber.queue))) {
+  if (how.overflowed === true) {
+    Queue.failCauseUnsafe(
+      subscriber.queue,
+      Cause.fail(
+        new Subscription.EventOverflow({ bound: subscriber.bound, at: now(), diagnostics: Operation.diagnosticsNow() })
+      )
+    )
+  } else if (subscriber.onEnd !== undefined && subscriber.onEnd(how, Queue.sizeUnsafe(subscriber.queue))) {
     Queue.shutdownUnsafe(subscriber.queue)
   } else if (how.normal) Queue.endUnsafe(subscriber.queue)
   else Queue.failCauseUnsafe(subscriber.queue, Cause.fail(gone(channel.target, how.reason)))

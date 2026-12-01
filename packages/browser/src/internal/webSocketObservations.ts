@@ -1,0 +1,364 @@
+/**
+ * Watching a context's or a page's WebSockets through the page script (`webSocketShim.ts`), whose reports become
+ * the model's connections, as a browser's own reports do.
+ */
+import * as Deferred from "effect/Deferred"
+import * as Duration from "effect/Duration"
+import * as Effect from "effect/Effect"
+import * as Encoding from "effect/encoding/Base64"
+import * as Exit from "effect/Exit"
+import * as Option from "effect/Option"
+import * as Queue from "effect/Queue"
+import * as Result from "effect/Result"
+import * as Schema from "effect/Schema"
+import * as Scope from "effect/Scope"
+import * as Stream from "effect/Stream"
+import * as Deadline from "../Deadline.ts"
+import * as NetworkConnection from "../NetworkConnection.ts"
+import type * as Reason from "../Reason.ts"
+import type * as Target from "../Target.ts"
+import * as Url from "../Url.ts"
+import * as Adapter from "./adapter.ts"
+import * as BrowserClock from "./browserClock.ts"
+import * as Handlers from "./handlers.ts"
+import * as InitScripts from "./initScripts.ts"
+import type * as Model from "./model.ts"
+import * as Operation from "./operation.ts"
+import type * as Runtime from "./runtime.ts"
+import * as Routes from "./webSocketRoutes.ts"
+import * as Shim from "./webSocketShim.ts"
+
+export interface Options {
+  /** Whether dedicated workers' sockets are watched too. */
+  readonly workers?: boolean | undefined
+  /** Whether a document is watched before its own scripts run, or as soon as it can be. */
+  readonly timing?: "beforeAuthorScript" | "bestEffort" | undefined
+}
+
+/** What a connection whose `error` event fired fails with: the event carries no reason. */
+export const errorMessage = "The WebSocket fired an error event, which carries no reason"
+
+/** A report the script sends, as `webSocketShim.ts` writes it. */
+export const Report = Schema.Struct({
+  type: Schema.String,
+  id: Schema.String,
+  url: Schema.optional(Schema.String),
+  direction: Schema.optional(Schema.Literals(["page", "server"])),
+  message: Schema.optional(Schema.Union([
+    Schema.TaggedStruct("Text", { data: Schema.String }),
+    Schema.TaggedStruct("Binary", { data: Schema.String }),
+    Schema.TaggedStruct("Omitted", { size: Schema.Number })
+  ]))
+})
+export type Report = typeof Report.Type
+
+/** A connection's id: unique to the observation and the realm, since each realm's script numbers its own sockets. */
+export const connectionId = (token: string, realm: Target.RealmId, id: string): NetworkConnection.Id =>
+  NetworkConnection.Id.make(`${token}:${realm}:${id}`)
+
+/** The model's fact for one report, or none for a report with nothing to fold, as an open or a malformed one. */
+export const toFact = (
+  token: string,
+  realm: Target.RealmId,
+  report: Report
+): Option.Option<Model.ScriptConnectionFact> => {
+  const connection = connectionId(token, realm, report.id)
+  switch (report.type) {
+    case "socketCreated":
+      return report.url === undefined
+        ? Option.none()
+        : Option.some({ _tag: "ConnectionOpened", connection, kind: "webSocket", url: Url.Url.make(report.url) })
+    case "socketMessage": {
+      const message = report.message
+      if (message === undefined || report.direction === undefined) return Option.none()
+      let payload: NetworkConnection.Frame["payload"]
+      if (message._tag === "Text") payload = { _tag: "Text", text: message.data }
+      else if (message._tag === "Omitted") payload = message
+      else {
+        const bytes = Encoding.decode(message.data)
+        if (Result.isFailure(bytes)) return Option.none()
+        payload = { _tag: "Binary", bytes: bytes.success }
+      }
+      return Option.some({
+        _tag: "ConnectionFrame",
+        connection,
+        frame: new NetworkConnection.Frame({
+          direction: report.direction === "page" ? "sent" : "received",
+          payload,
+          at: Adapter.now()
+        })
+      })
+    }
+    case "socketError":
+      return Option.some({ _tag: "ConnectionFailed", connection, error: errorMessage })
+    case "socketOverflow":
+      return Option.some({ _tag: "ConnectionOverflowed", connection })
+    case "socketClosed":
+      return Option.some({ _tag: "ConnectionClosed", connection })
+    default:
+      return Option.none()
+  }
+}
+
+/** How many message reports of a socket the host takes before it acknowledges them, well inside the script's 256. */
+const acknowledgeEvery = 64
+/** The most reports waiting to be folded at once; past it, a realm's connections overflow. */
+const capacity = 4096
+
+type Item =
+  | {
+    readonly _tag: "Report"
+    readonly realm: Target.RealmId
+    readonly payload: Effect.Effect<string, Adapter.AdapterError>
+    readonly alive: () => boolean
+    readonly release: Effect.Effect<void>
+  }
+  /** The host refused one of the realm's reports, or couldn't read it. */
+  | { readonly _tag: "Failed"; readonly realm: Target.RealmId }
+  | { readonly _tag: "Ended"; readonly realm: Target.RealmId }
+
+/**
+ * Watches the WebSockets of a context's pages, or of one page, for the scope: each socket no route answers becomes
+ * a connection of its page and context, reported by the script. A connection the script stops reporting, past its
+ * bound, or that is still open when the scope closes, fails its `frames` with `EventOverflow`.
+ */
+export const observe = (
+  runtime: Runtime.Runtime,
+  entry: Model.ContextEntry,
+  /** The page to watch, or none for the whole context. */
+  page: Model.PageEntry | undefined,
+  options: Options
+): Effect.Effect<
+  { readonly remove: Effect.Effect<void> },
+  Adapter.AdapterError | Deadline.Timeout | Reason.Unsupported | Target.TargetGone,
+  Scope.Scope
+> =>
+  Effect.gen(function*() {
+    const adapter = runtime.model.adapter
+    if (options.workers) yield* InitScripts.inWorkers(runtime)
+    const environment = yield* Effect.context<never>()
+    const budget = yield* Deadline.DefaultBudget
+    const clock = yield* BrowserClock.CurrentClock
+    const scope = yield* Scope.fork(yield* Effect.scope)
+    const bridgeScope = yield* Scope.fork(scope)
+    const token = crypto.randomUUID()
+    // Unrelated to the token: the page can see the binding's name until the script captures it.
+    const name = `__strider_ws_${crypto.randomUUID().replaceAll("-", "")}`
+    const transport = adapter.info.protocol === "webkit" ? "console" : "binding"
+    const source = Shim.observeSource(name, token, transport, adapter.info.protocol === "bidi")
+    let live = true
+    /** Each realm's reference to its script, and whether it is held yet. */
+    const handles = new Map<Target.RealmId, Adapter.HandleId>()
+    const captured = new Map<Target.RealmId, Deferred.Deferred<void>>()
+    const reference = (realm: Target.RealmId) => {
+      let ready = captured.get(realm)
+      if (ready === undefined) {
+        ready = Deferred.makeUnsafe<void>()
+        captured.set(realm, ready)
+      }
+      return ready
+    }
+    /** Each realm's connections still open, by the script's id, with their message reports not yet acknowledged. */
+    const open = new Map<Target.RealmId, Map<string, { unacknowledged: number }>>()
+    const items = yield* Queue.unbounded<Item>()
+    let waiting = 0
+    const release = (realm: Target.RealmId) => {
+      captured.delete(realm)
+      const handle = handles.get(realm)
+      handles.delete(realm)
+      return handle === undefined ? Effect.void : adapter.releaseHandles([handle]).pipe(Effect.ignore)
+    }
+    const command = (realm: Target.RealmId, value: Record<string, unknown>) =>
+      Effect.suspend(() => {
+        const handle = handles.get(realm)
+        return handle === undefined ? Effect.void : adapter.evaluate(realm, {
+          functionDeclaration: Shim.command(token, value),
+          arguments: [{ _tag: "Handle", handle }],
+          awaitPromise: true,
+          result: "value",
+          userActivation: false
+        }).pipe(Effect.asVoid)
+      })
+    const report = (realm: Target.RealmId, fact: Model.ScriptConnectionFact) =>
+      runtime.model.reportConnection(realm, fact)
+    /** Ends what the script can no longer report of a realm's connections: their frames fail, their ends still come. */
+    const overflow = (realm: Target.RealmId) =>
+      Effect.forEach(
+        [...(open.get(realm)?.keys() ?? [])],
+        (id) => report(realm, { _tag: "ConnectionOverflowed", connection: connectionId(token, realm, id) }),
+        { discard: true }
+      )
+    const fold = Effect.fnUntraced(function*(realm: Target.RealmId, value: Report) {
+      const fact = toFact(token, realm, value)
+      if (Option.isNone(fact)) return
+      let sockets = open.get(realm)
+      if (sockets === undefined) {
+        sockets = new Map()
+        open.set(realm, sockets)
+      }
+      if (fact.value._tag === "ConnectionOpened") sockets.set(value.id, { unacknowledged: 0 })
+      else if (fact.value._tag === "ConnectionClosed") sockets.delete(value.id)
+      yield* report(realm, fact.value)
+      const socket = sockets.get(value.id)
+      if (fact.value._tag !== "ConnectionFrame" || socket === undefined) return
+      if (++socket.unacknowledged < acknowledgeEvery) return
+      const count = socket.unacknowledged
+      socket.unacknowledged = 0
+      yield* command(realm, { type: "observed", id: value.id, count }).pipe(Effect.ignore)
+    })
+    const take = (item: Item): Effect.Effect<void> => {
+      switch (item._tag) {
+        case "Failed":
+          return overflow(item.realm)
+        case "Ended": {
+          // A document that ends takes its sockets with it, whether or not its script could still report their close
+          const sockets = [...(open.get(item.realm)?.keys() ?? [])]
+          open.delete(item.realm)
+          return Effect.forEach(
+            sockets,
+            (id) => report(item.realm, { _tag: "ConnectionClosed", connection: connectionId(token, item.realm, id) }),
+            { discard: true }
+          ).pipe(Effect.andThen(release(item.realm)))
+        }
+        case "Report":
+          return Deferred.await(reference(item.realm)).pipe(
+            Effect.andThen(item.payload),
+            Effect.interruptible,
+            BrowserClock.timeoutOn(clock, Duration.toMillis(budget)),
+            Effect.flatMap((payload) =>
+              Option.isNone(payload) || !item.alive() || !live
+                ? Option.isNone(payload) && item.alive() ? overflow(item.realm) : Effect.void
+                : Schema.decodeUnknownEffect(Report)(JSON.parse(payload.value)).pipe(
+                  Effect.flatMap((value) => fold(item.realm, value))
+                )
+            ),
+            Effect.catchCause((cause) =>
+              !item.alive() || !live
+                ? Effect.void
+                : Handlers.report("WebSocket observation report failed", cause).pipe(
+                  Effect.andThen(overflow(item.realm))
+                )
+            ),
+            Effect.ensuring(Effect.sync(() => waiting--)),
+            Effect.ensuring(item.release)
+          )
+      }
+    }
+    yield* Stream.fromQueue(items).pipe(
+      Stream.runForEach(take),
+      Operation.detached,
+      Effect.provideContext(environment),
+      Effect.forkIn(scope)
+    )
+    const bridge: Adapter.HostBridge = {
+      name,
+      token,
+      scope: bridgeScope,
+      captured: (realm, handle, isAlive) =>
+        Effect.suspend(() => {
+          if (!live || isAlive?.() === false || handles.has(realm)) return adapter.releaseHandles([handle])
+          handles.set(realm, handle)
+          Deferred.doneUnsafe(reference(realm), Effect.void)
+          return Effect.void
+        }),
+      receive: (realm, payload, _origin, ownership) => {
+        if (!live || !ownership.isAlive()) return false
+        if (waiting >= capacity) {
+          Queue.offerUnsafe(items, { _tag: "Failed", realm })
+          return false
+        }
+        waiting++
+        Queue.offerUnsafe(items, {
+          _tag: "Report",
+          realm,
+          payload,
+          alive: ownership.isAlive,
+          release: (ownership.release ?? Effect.void).pipe(Effect.ignore)
+        })
+        return true
+      },
+      failed: (realm) => void Queue.offerUnsafe(items, { _tag: "Failed", realm }),
+      ended: (realm) => {
+        Deferred.doneUnsafe(reference(realm), Effect.void)
+        Queue.offerUnsafe(items, { _tag: "Ended", realm })
+      }
+    }
+    const remove = Effect.suspend(() => {
+      if (!live) return Effect.void
+      live = false
+      return Effect.forEach(
+        [...handles.keys()],
+        (realm) =>
+          command(realm, { type: "remove" }).pipe(
+            Effect.catchCause((cause) => Handlers.report("WebSocket observation removal failed", cause))
+          ),
+        { discard: true }
+      ).pipe(
+        // What was still open is reported no further
+        Effect.andThen(Effect.forEach([...open.keys()], overflow, { discard: true })),
+        Effect.ensuring(Scope.close(bridgeScope, Exit.void)),
+        Effect.ensuring(Effect.suspend(() => Effect.forEach([...handles.keys()], release, { discard: true }))),
+        Effect.ensuring(Scope.close(scope, Exit.void))
+      )
+    }).pipe(Operation.detached)
+    yield* Effect.addFinalizer(() => remove)
+    const declarationScope: Adapter.DeclarationScope = page === undefined
+      ? { _tag: "UserContext", context: entry.id }
+      : { _tag: "Page", page: page.id }
+    yield* adapter.declare(declarationScope, {
+      _tag: "InitScript",
+      source,
+      world: { _tag: "Main" },
+      phase: "environment",
+      workers: options.workers ?? false,
+      timing: options.timing ?? "beforeAuthorScript",
+      after: [],
+      hostBridge: bridge
+    }).pipe(Scope.provide(bridgeScope), Effect.onError(() => remove))
+    // Documents already loaded are watched too, from now on: their sockets already open are not.
+    const current = yield* entry.state.get
+    for (const each of current.pages) {
+      if (page !== undefined && each.id !== page.id) continue
+      const state = yield* each.state.get
+      const documents = [
+        ...(state.status._tag === "Open" ? [state.status.document.id] : []),
+        ...state.frames.flatMap((frame) => Option.toArray(frame.document))
+      ]
+      for (const document of documents) {
+        yield* adapter.realm(document, { _tag: "Main" }).pipe(
+          Effect.flatMap((realm) => {
+            // A route's script already in the document is joined, so routed sockets stay unobserved
+            const routed = Routes.installed(entry, realm)
+            return adapter.evaluate(realm, {
+              functionDeclaration: `(old) => {
+                const holder = old ?? (${Shim.install.toString()})();
+                holder.observe(${JSON.stringify(name)}, ${JSON.stringify(token)}, ${JSON.stringify(transport)});
+                return holder;
+              }`,
+              arguments: routed === undefined ? [] : [{ _tag: "Handle", handle: routed }],
+              awaitPromise: false,
+              result: "handle",
+              userActivation: false
+            }).pipe(
+              Effect.flatMap((result) =>
+                result._tag === "Value" && "handle" in result.value && result.value.handle !== undefined
+                  ? bridge.captured(realm, result.value.handle)
+                  : Effect.die("Watching a loaded document's WebSockets returned no handle")
+              )
+            )
+          }),
+          Effect.catchIf(
+            (error): error is Adapter.AdapterError =>
+              error instanceof Adapter.AdapterError && error.reason._tag === "Gone",
+            () => Effect.void
+          ),
+          Effect.onError(() => remove)
+        )
+      }
+    }
+    return { remove }
+  }).pipe(
+    page === undefined
+      ? Operation.named("UserContext.observeWebSockets", { attributes: { "browser.context.id": entry.id } })
+      : Operation.named("Page.observeWebSockets", { attributes: { "browser.page.id": page.id } })
+  )

@@ -311,9 +311,31 @@ export interface ConnectionEntry {
   readonly url: Url.Url
   readonly openedAt: DateTime.Utc
   readonly page: PageEntry
+  /** Who reported it: the browser's protocol, or a page script that watches the page's sockets. */
+  readonly reportedBy: "browser" | "script"
   readonly frames: Events.Channel<NetworkConnection.Frame>
   readonly closed: Deferred.Deferred<Target.CloseReason>
 }
+
+/**
+ * What a page script reports of a connection, in the realm it runs in: the adapter's connection facts, less the
+ * navigable the realm gives, and an overflow, after which the script reports none of the connection's frames.
+ */
+export type ScriptConnectionFact =
+  | {
+    readonly _tag: "ConnectionOpened"
+    readonly connection: NetworkConnection.Id
+    readonly kind: NetworkConnection.Kind
+    readonly url: Url.Url
+  }
+  | {
+    readonly _tag: "ConnectionFrame"
+    readonly connection: NetworkConnection.Id
+    readonly frame: NetworkConnection.Frame
+  }
+  | { readonly _tag: "ConnectionFailed"; readonly connection: NetworkConnection.Id; readonly error: string }
+  | { readonly _tag: "ConnectionOverflowed"; readonly connection: NetworkConnection.Id }
+  | { readonly _tag: "ConnectionClosed"; readonly connection: NetworkConnection.Id }
 
 /** The events of a page: one channel per kind. */
 export interface PageEvents {
@@ -597,6 +619,11 @@ export interface Model {
   ) => Effect.Effect<void, never, Scope.Scope>
   /** Adds a route to a page or a context for the scope: the most recent is asked first. */
   readonly route: (owner: PageEntry | ContextEntry, route: RouteEntry) => Effect.Effect<void, never, Scope.Scope>
+  /**
+   * Folds what a page script reports of a connection, attributed to the page and context of the realm that reported
+   * it, as the adapter's connection facts are; nothing once the realm is gone.
+   */
+  readonly reportConnection: (realm: Target.RealmId, fact: ScriptConnectionFact) => Effect.Effect<void>
   /** Adds a permission grant in force to a context for the scope. */
   readonly grant: (context: ContextEntry, grant: GrantEntry) => Effect.Effect<void, never, Scope.Scope>
 
@@ -719,6 +746,7 @@ export const make = Effect.fnUntraced(function*() {
         handlePrompts: (page, handler) => fold.register(page, "promptHandlers", handler),
         handleChoosers: (page, handler) => fold.register(page, "chooserHandlers", handler),
         route: fold.route,
+        reportConnection: fold.reportConnection,
         grant: fold.grant,
         own: fold.own,
         release,

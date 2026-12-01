@@ -136,4 +136,25 @@ describe("WebSocket shim observation", () => {
     vm.runInContext(`new WebSocket("ws://example.com/routed")`, context)
     assert.deepStrictEqual(reports().map((envelope) => [envelope.type, envelope.token]), [["create", "route"]])
   })
+
+  it("reports one overflow past 256 unacknowledged messages, then none of the socket's messages", async () => {
+    const { context, holder, sent, settled, reports } = setup()
+    holder.observe("bridge", "watch", "console")
+    const socket = vm.runInContext(`globalThis.ws = new WebSocket("ws://example.com/socket"); ws`, context)
+    socket.readyState = 1
+    socket.dispatchEvent(new Event("open"))
+    vm.runInContext(`for (let i = 0; i < 256; i++) ws.send("m" + i)`, context)
+    await settled()
+    const id = reports()[0]!.id
+    // Acknowledged messages free their room again.
+    await holder.dispatch("watch", { type: "observed", id, count: 10 })
+    vm.runInContext(`for (let i = 256; i < 270; i++) ws.send("m" + i)`, context)
+    socket.dispatchEvent(new MessageEvent("message", { data: "late" }))
+    socket.dispatchEvent(new Closed("close", { code: 1000, reason: "", wasClean: true }))
+    await settled()
+    const types = reports().map((envelope) => envelope.type)
+    assert.strictEqual(types.filter((type) => type === "socketMessage").length, 266)
+    assert.deepStrictEqual(types.slice(-2), ["socketOverflow", "socketClosed"])
+    assert.strictEqual(sent.length, 270)
+  })
 })

@@ -67,6 +67,11 @@ export type Kind = "webSocket" | "eventSource"
 /**
  * One message that crossed a connection.
  *
+ * **Details**
+ *
+ * A payload is `Text` or `Binary`, or `Omitted` with only its size in bytes, when a page script reports the message
+ * and it is over 1 MiB, so the page never copies a large message to report it.
+ *
  * **Example** (Reading a frame's payload)
  *
  * ```ts import.meta.vitest
@@ -75,7 +80,9 @@ export type Kind = "webSocket" | "eventSource"
  * const describe = (frame: NetworkConnection.Frame) =>
  *   frame.payload._tag === "Text"
  *     ? frame.payload.text
- *     : `${frame.payload.bytes.length} bytes`
+ *     : frame.payload._tag === "Binary"
+ *     ? `${frame.payload.bytes.length} bytes`
+ *     : `${frame.payload.size} bytes, not reported`
  * ```
  *
  * @stability unstable
@@ -86,7 +93,8 @@ export class Frame extends Schema.Class<Frame>("@usestrider/browser/NetworkConne
   direction: Schema.Literals(["sent", "received"]),
   payload: Schema.Union([
     Schema.TaggedStruct("Text", { text: Schema.String }),
-    Schema.TaggedStruct("Binary", { bytes: Schema.Uint8Array })
+    Schema.TaggedStruct("Binary", { bytes: Schema.Uint8Array }),
+    Schema.TaggedStruct("Omitted", { size: Schema.Number })
   ]),
   at: MonotonicInstant.MonotonicInstant
 }) {}

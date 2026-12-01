@@ -28,7 +28,14 @@ export const install = (secret?: string) => {
   > = []
   const addListener = global.EventTarget.prototype.addEventListener
   const nativeSend = Native.prototype?.send
+  type Watched = {
+    id: string
+    chain: Promise<void>
+    flows: Map<string, { sizes: Array<number>; bytes: number; overflowed: boolean }>
+  }
   const watchedState = new global.WeakMap()
+  // Until each closes, for the host's acknowledgements.
+  const watchedById = new Map<string, Watched>()
   const getWatched = global.WeakMap.prototype.get.bind(watchedState)
   const setWatched = global.WeakMap.prototype.set.bind(watchedState)
   const sockets = new Map<string, Mock>()
@@ -75,16 +82,44 @@ export const install = (secret?: string) => {
     emit(observer, { type: "ready", id: "" })
   }
   // Reports keep each socket's order, past the asynchronous reading of a Blob.
-  const report = (state: { chain: Promise<void> }, message: any) => {
+  const report = (state: { chain: Promise<void> }, message: any, to?: Array<(typeof observers)[number]>) => {
     state.chain = state.chain.then(async () => {
       const resolved = typeof message === "function" ? await message() : message
-      for (const observer of observers) emit(observer, resolved)
+      for (const observer of to ?? observers) if (observers.includes(observer)) emit(observer, resolved)
     }).catch(() => {})
   }
-  const frame = (state: { id: string; chain: Promise<void> }, direction: "page" | "server", value: any) => {
+  /**
+   * Each observer's message reports of a socket that its host hasn't acknowledged, by their sizes: past 256 of them
+   * or 4 MiB, the observer gets one overflow report and none of the socket's messages after it.
+   */
+  const flowOf = (state: Watched, token: string) => {
+    let flow = state.flows.get(token)
+    if (flow === undefined) {
+      flow = { sizes: [], bytes: 0, overflowed: false }
+      state.flows.set(token, flow)
+    }
+    return flow
+  }
+  const frame = (state: Watched, direction: "page" | "server", value: any) => {
     const bytes = size(value, Infinity)
-    if (bytes > 1048576) {
-      report(state, { type: "socketMessage", id: state.id, direction, message: { _tag: "Omitted", size: bytes } })
+    const omitted = bytes > 1048576
+    const held = omitted ? 0 : bytes
+    const to: Array<(typeof observers)[number]> = []
+    for (const observer of observers) {
+      const flow = flowOf(state, observer.token)
+      if (flow.overflowed) continue
+      if (flow.sizes.length >= 256 || flow.bytes + held > 4194304) {
+        flow.overflowed = true
+        report(state, { type: "socketOverflow", id: state.id }, [observer])
+        continue
+      }
+      flow.sizes.push(held)
+      flow.bytes += held
+      to.push(observer)
+    }
+    if (to.length === 0) return
+    if (omitted) {
+      report(state, { type: "socketMessage", id: state.id, direction, message: { _tag: "Omitted", size: bytes } }, to)
       return
     }
     // A copy, so the page changing a buffer after sending it doesn't change the report.
@@ -93,7 +128,11 @@ export const install = (secret?: string) => {
       : value instanceof global.ArrayBuffer
       ? value.slice(0)
       : value
-    report(state, async () => ({ type: "socketMessage", id: state.id, direction, message: await encode(snapshot) }))
+    report(
+      state,
+      async () => ({ type: "socketMessage", id: state.id, direction, message: await encode(snapshot) }),
+      to
+    )
   }
   const observedSend = function(this: any, value: any) {
     const state = getWatched(this)
@@ -103,8 +142,9 @@ export const install = (secret?: string) => {
     return result
   }
   const watch = (native: any, url: string, protocols: Array<string>) => {
-    const state = { id: `observed-${++watchedNext}`, chain: Promise.resolve() }
+    const state: Watched = { id: `observed-${++watchedNext}`, chain: Promise.resolve(), flows: new Map() }
     setWatched(native, state)
+    watchedById.set(state.id, state)
     report(state, { type: "socketCreated", id: state.id, url, protocols })
     addListener.call(
       native,
@@ -116,7 +156,8 @@ export const install = (secret?: string) => {
     addListener.call(
       native,
       "close",
-      (event: any) =>
+      (event: any) => {
+        watchedById.delete(state.id)
         report(state, {
           type: "socketClosed",
           id: state.id,
@@ -124,6 +165,7 @@ export const install = (secret?: string) => {
           reason: event.reason,
           wasClean: event.wasClean
         })
+      }
     )
     return native
   }
@@ -408,6 +450,13 @@ export const install = (secret?: string) => {
     }
   }
   const dispatch = async (token: string, command: any) => {
+    if (command.type === "observed") {
+      // The host acknowledges the oldest `count` message reports it took of a socket.
+      const flow = watchedById.get(command.id)?.flows.get(token)
+      if (flow === undefined || !Number.isSafeInteger(command.count) || command.count < 0) return
+      for (const held of flow.sizes.splice(0, command.count)) flow.bytes -= held
+      return
+    }
     if (command.type === "remove") {
       const observerIndex = observers.findIndex((observer) => observer.token === token)
       if (observerIndex >= 0) {

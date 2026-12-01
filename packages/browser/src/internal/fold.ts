@@ -140,6 +140,8 @@ export interface Fold {
    * nothing once something has ended it.
    */
   readonly loseConnection: (reason: Target.CloseReason) => Effect.Effect<void>
+  /** Folds a page script's report of a connection, attributed through its realm (`Model.reportConnection`). */
+  readonly reportConnection: (realm: Target.RealmId, fact: Model.ScriptConnectionFact) => Effect.Effect<void>
 }
 
 /** One input: a step of the fold, and who waits for it to be applied. */
@@ -391,6 +393,79 @@ export const make = Effect.fnUntraced(function*(options: {
     Events.end(connection.frames, endOf(reason))
     yield* Deferred.succeed(connection.closed, reason)
   })
+
+  /** Adds a connection a page's browser or script reported, and publishes it to its page and context. */
+  const openConnection = Effect.fnUntraced(function*(
+    page: Model.PageEntry,
+    fact: { readonly connection: NetworkConnection.Id; readonly kind: NetworkConnection.Kind; readonly url: Url.Url },
+    reportedBy: Model.ConnectionEntry["reportedBy"]
+  ) {
+    const context = page.contextEntry
+    const listener = context.storageSources
+    if (listener !== undefined) {
+      const url = URL.parse(fact.url)
+      if (url !== null) {
+        if (url.protocol === "ws:") url.protocol = "http:"
+        else if (url.protocol === "wss:") url.protocol = "https:"
+        if (url.protocol === "http:" || url.protocol === "https:") listener.observe([url.origin], true)
+      }
+    }
+    const connection: Model.ConnectionEntry = {
+      id: fact.connection,
+      kind: fact.kind,
+      url: fact.url,
+      openedAt: DateTime.nowUnsafe(),
+      page,
+      reportedBy,
+      frames: Events.make({ _tag: "Page", id: page.id }, () => context.state.getUnsafe().settings.eventLog),
+      closed: yield* Deferred.make<Target.CloseReason>()
+    }
+    connections.set(fact.connection, connection)
+    publish(ownerOfPage(Option.some(page)), connection, (events) => events.connection, (events) => events.connection)
+  })
+
+  /** A connection's frame, error, overflow or end, whoever reported it. */
+  const connectionFact = Effect.fnUntraced(function*(
+    fact: Exclude<Model.ScriptConnectionFact, { readonly _tag: "ConnectionOpened" }>
+  ) {
+    const connection = connections.get(fact.connection)
+    if (connection === undefined) return
+    switch (fact._tag) {
+      case "ConnectionFrame": {
+        Events.publish(connection.frames, fact.frame)
+        return
+      }
+      case "ConnectionFailed": {
+        connectionErrors.set(fact.connection, fact.error)
+        return
+      }
+      case "ConnectionOverflowed": {
+        // Its frames stop where its reporter stopped; its end is still reported
+        Events.end(connection.frames, {
+          normal: false,
+          reason: new Target.NetworkConnectionClosed({}),
+          overflowed: true
+        })
+        return
+      }
+      case "ConnectionClosed": {
+        const error = connectionErrors.get(fact.connection)
+        yield* endConnection(
+          connection,
+          error === undefined ? new Target.NetworkConnectionClosed({}) : new Target.NetworkConnectionFailed({ error })
+        )
+        return
+      }
+    }
+  })
+
+  /** A page script's report, attributed through the realm that sent it. */
+  const reportConnection = (realm: Target.RealmId, fact: Model.ScriptConnectionFact): Effect.Effect<void> =>
+    Effect.suspend(() => {
+      if (fact._tag !== "ConnectionOpened") return connectionFact(fact)
+      const page = realmOwners.get(realm)?.page ?? Option.none()
+      return Option.isNone(page) ? Effect.void : openConnection(page.value, fact, "script")
+    })
 
   /** Ends a download its context took with it, unless it already ended. */
   const cancelDownload = (download: Model.DownloadEntry) =>
@@ -1036,47 +1111,13 @@ export const make = Effect.fnUntraced(function*(options: {
         case "ConnectionOpened": {
           const page = Option.flatMap(fact.navigable, pageOf)
           if (Option.isNone(page)) return
-          const owner = ownerOfPage(page)
-          const context = page.value.contextEntry
-          const listener = context.storageSources
-          if (listener !== undefined) {
-            const url = URL.parse(fact.url)
-            if (url !== null) {
-              if (url.protocol === "ws:") url.protocol = "http:"
-              else if (url.protocol === "wss:") url.protocol = "https:"
-              if (url.protocol === "http:" || url.protocol === "https:") listener.observe([url.origin], true)
-            }
-          }
-          const connection: Model.ConnectionEntry = {
-            id: fact.connection,
-            kind: fact.kind,
-            url: fact.url,
-            openedAt: DateTime.nowUnsafe(),
-            page: page.value,
-            frames: Events.make({ _tag: "Page", id: page.value.id }, () => context.state.getUnsafe().settings.eventLog),
-            closed: yield* Deferred.make<Target.CloseReason>()
-          }
-          connections.set(fact.connection, connection)
-          publish(owner, connection, (events) => events.connection, (events) => events.connection)
+          yield* openConnection(page.value, fact, "browser")
           return
         }
-        case "ConnectionFrame": {
-          const connection = connections.get(fact.connection)
-          if (connection !== undefined) Events.publish(connection.frames, fact.frame)
-          return
-        }
-        case "ConnectionFailed": {
-          if (connections.has(fact.connection)) connectionErrors.set(fact.connection, fact.error)
-          return
-        }
+        case "ConnectionFrame":
+        case "ConnectionFailed":
         case "ConnectionClosed": {
-          const connection = connections.get(fact.connection)
-          if (connection === undefined) return
-          const error = connectionErrors.get(fact.connection)
-          yield* endConnection(
-            connection,
-            error === undefined ? new Target.NetworkConnectionClosed({}) : new Target.NetworkConnectionFailed({ error })
-          )
+          yield* connectionFact(fact)
           return
         }
         case "DownloadStarted": {
@@ -1333,6 +1374,7 @@ export const make = Effect.fnUntraced(function*(options: {
         if (decider === undefined) deciders.delete(prompt)
         else if (prompts.has(prompt)) deciders.set(prompt, decider)
       })),
+    reportConnection: (realm, fact) => apply(reportConnection(realm, fact)),
     loseConnection: (reason) => apply(loseConnection(reason))
   }
   return self
