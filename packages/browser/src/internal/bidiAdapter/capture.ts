@@ -61,9 +61,14 @@ export const screenshot = Effect.fnUntraced(
         box = { ...clip, x: clip.x - x, y: clip.y - y }
       }
     }
-    const imageSize = css && view !== undefined ? cssSize(view, origin, box) : undefined
-    if (imageSize === null) {
-      return yield* Effect.fail(Kit.undecodable("script.evaluate", "the root element's scroll size"))
+    let imageSize: BrowsingContext.ImageSize | undefined
+    if (css && view !== undefined) {
+      const area = cssArea(view, origin, box)
+      if (area === null) {
+        return yield* Effect.fail(Kit.undecodable("script.evaluate", "the root element's scroll size"))
+      }
+      box = area.box
+      imageSize = area.imageSize
     }
     const { data } = yield* Kit.protocol(state.send(BrowsingContext.captureScreenshot({
       context: navigable.bidi,
@@ -88,52 +93,34 @@ export const cssBelowOne = "Firefox only scales a capture down, so not up to CSS
  */
 type View = readonly [number, number, number, number, number, number | null, number | null]
 
+type Box = { readonly x: number; readonly y: number; readonly width: number; readonly height: number }
+
 /**
- * The largest image size that has Firefox paint a capture at one image pixel per CSS pixel; `undefined` where the
- * device pixels are CSS pixels already, and `null` for a document capture of a page without a root.
+ * A CSS-pixel capture's clip and image size: `null` for a document capture of a page without a root.
  *
  * Firefox paints the area it computes (the viewport, at its rounded inner size, or the root element's scroll size,
- * cut to the clip) at `min(devicePixelRatio, maxWidth / width, maxHeight / height)`, one scale for both sides, then
- * rounds each side. The image is to be each side rounded, as Chromium's is, so the scale is the one nearest 1 that
- * rounds both sides to it, and the largest size is chosen among the whole sizes near it that give such a scale.
+ * cut to the clip) at `min(devicePixelRatio, maxWidth / width, maxHeight / height)`. Only a clip makes that area
+ * fractional, so the clip is cut to the area and its size truncated to whole CSS pixels, at least 1, and the image
+ * size is that size: the scale is then exactly 1, one image pixel per CSS pixel. An area the clip misses is left for
+ * Firefox to refuse.
  */
-const cssSize = (
+const cssArea = (
   view: View,
   origin: "document" | "viewport",
-  box: { readonly x: number; readonly y: number; readonly width: number; readonly height: number } | undefined
-): BrowsingContext.ImageSize | undefined | null => {
-  const [, , innerWidth, innerHeight, ratio, scrollWidth, scrollHeight] = view
-  if (ratio === 1) return undefined
+  box: Box | undefined
+): { readonly box: Box | undefined; readonly imageSize: BrowsingContext.ImageSize | undefined } | null => {
+  const [, , innerWidth, innerHeight, , scrollWidth, scrollHeight] = view
   if (origin === "document" && (scrollWidth === null || scrollHeight === null)) return null
   const width = origin === "viewport" ? Math.round(innerWidth) : scrollWidth!
   const height = origin === "viewport" ? Math.round(innerHeight) : scrollHeight!
-  const w = box === undefined ? width : Math.min(width, box.x + box.width) - Math.max(0, box.x)
-  const h = box === undefined ? height : Math.min(height, box.y + box.height) - Math.max(0, box.y)
-  // An empty area is Firefox's to refuse
-  if (!(w > 0 && h > 0)) return { maxWidth: 1, maxHeight: 1 }
-  const target = { width: Math.max(1, Math.round(w)), height: Math.max(1, Math.round(h)) }
-  const painted = (size: BrowsingContext.ImageSize) => {
-    let scale = ratio
-    if (size.maxWidth !== undefined) scale = Math.min(scale, size.maxWidth / w)
-    if (size.maxHeight !== undefined) scale = Math.min(scale, size.maxHeight / h)
-    return { scale, width: Math.max(1, Math.round(w * scale)), height: Math.max(1, Math.round(h * scale)) }
-  }
-  const low = Math.max((target.width - 0.5) / w, (target.height - 0.5) / h)
-  const high = Math.min((target.width + 0.5) / w, (target.height + 0.5) / h)
-  const near = Math.min(Math.max(1, low), high)
-  const around = (side: number) => [Math.floor(near * side), Math.ceil(near * side)].filter((n) => n >= 1)
-  let best: { size: BrowsingContext.ImageSize; distance: number } | undefined
-  for (const maxWidth of around(w)) {
-    for (const maxHeight of around(h)) {
-      const size = { maxWidth, maxHeight }
-      const result = painted(size)
-      if (result.scale < ratio && result.width === target.width && result.height === target.height) {
-        const distance = Math.abs(result.scale - 1)
-        if (best === undefined || distance < best.distance) best = { size, distance }
-      }
-    }
-  }
-  return best?.size ?? { maxWidth: target.width, maxHeight: target.height }
+  if (box === undefined) return { box, imageSize: { maxWidth: width, maxHeight: height } }
+  const x = Math.max(0, box.x)
+  const y = Math.max(0, box.y)
+  const cutWidth = Math.min(width, box.x + box.width) - x
+  const cutHeight = Math.min(height, box.y + box.height) - y
+  if (!(cutWidth > 0 && cutHeight > 0)) return { box, imageSize: undefined }
+  const whole = { width: Math.max(1, Math.trunc(cutWidth)), height: Math.max(1, Math.trunc(cutHeight)) }
+  return { box: { x, y, ...whole }, imageSize: { maxWidth: whole.width, maxHeight: whole.height } }
 }
 
 export const pdf = Effect.fnUntraced(function*(state: State, id: L1Target.NavigableId, options: Adapter.PdfOptions) {
