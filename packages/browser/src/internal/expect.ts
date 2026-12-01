@@ -1126,7 +1126,7 @@ export const toSatisfy = (locator: Locator.ReadonlyLocator, fn: Function, args: 
        */
       const check = Effect.fnUntraced(function*() {
         const call = cut(impl.satisfying(operation, fn, args))
-        if (!dispatch.handlers) return { checked: yield* call, failure: undefined }
+        if (!dispatch.handlers) return { checked: yield* call, failure: undefined, expired: false }
         const signals = watcher()
         let done = false
         let busy = false
@@ -1163,10 +1163,12 @@ export const toSatisfy = (locator: Locator.ReadonlyLocator, fn: Function, args: 
                 : busy
                 ? yield* Fiber.join(fiber)
                 : yield* Effect.as(Fiber.interrupt(fiber), undefined)
+              // The deadline passing while the handlers ran cuts the check off, even when the function answered
+              // first: the answer can't count, as the handler it may depend on never finished
               return {
                 checked: raced._tag === "Checked" ? raced.checked : Option.none(),
-                // The deadline passing while the handlers ran is the check's cut-off, which `checked` says
-                failure: reason === "expired" ? undefined : reason
+                failure: reason === "expired" ? undefined : reason,
+                expired: reason === "expired"
               }
             })).pipe(Effect.ensuring(stop))
           })
@@ -1183,14 +1185,16 @@ export const toSatisfy = (locator: Locator.ReadonlyLocator, fn: Function, args: 
           if (before._tag === "HandlerFailed") return yield* failed(before.reason)
           if (before._tag === "Expired") return yield* cutOff()
           // A check the expectation's deadline cut off is one that didn't finish
-          const { checked, failure: handlerFailure } = yield* check()
+          const { checked, expired, failure: handlerFailure } = yield* check()
           if (handlerFailure !== undefined) return yield* failed(handlerFailure)
           if (Option.isNone(checked)) return yield* cutOff()
           const outcome = checked.value
+          // An answer that arrived before a handler outlived the deadline is evidence, never success
           if (outcome._tag === "Value") {
             Operation.appendObservation(history, outcome.value)
-            if (outcome.value === true) return
+            if (outcome.value === true && !expired) return
           } else if (!observe(outcome.response)) return yield* failed()
+          if (expired) return yield* cutOff()
           const left = record.left()
           if (left <= 0) return yield* failed()
           // Answers at once when anything changed since the watch was armed, before this check
