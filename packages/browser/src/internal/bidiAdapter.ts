@@ -255,7 +255,7 @@ export const capabilities = (info: Browser.Info, ownership: Adapter.ConnectOptio
         "Firefox refuses network.provideResponse's body and status there as an unsupported operation"
       ]),
       entry("interception.responseHeaders", "supported"),
-      entry("interception.continueUrl", "unsupported", ["Firefox aborts a request continued with a new URL"]),
+      entry("interception.continueUrl", "partial", [Obligations.continueUrlLimit]),
       entry("interception.abortReason", "unsupported", ["WebDriver BiDi has one failure for every reason"]),
       entry("interception.redirects", "supported"),
       entry("emulation.viewport", "supported"),

@@ -7,7 +7,7 @@
       "url": "/docs/api/browser/Route#fallthroughWith"
     }
   ],
-  "notes": "The change's new URL decides which routes below match; Firefox can't send a request to a new URL.",
+  "notes": "The change's new URL decides which routes below match; Firefox sends a new URL only for a navigation that keeps its scheme and host.",
   "capabilities": [
     "interception.continueUrl"
   ],
