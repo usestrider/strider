@@ -32,6 +32,8 @@ export interface Settings {
   readonly profile?: Profile | undefined
   /** The profile's preferences, when a `LaunchProfile` value gives them; otherwise the named profile's. */
   readonly profilePrefs?: Prefs | undefined
+  /** The caller's preferences, written after every other, so their values win. */
+  readonly prefs?: Prefs | undefined
   /** Added after ours. */
   readonly args?: ReadonlyArray<string> | undefined
   /** A profile directory the caller owns, never deleted; otherwise a temporary one. */
@@ -76,14 +78,20 @@ export const headlessPointerPrefs: Prefs = {
   "ui.allPointerCapabilities": 6
 }
 
-/** The preferences a launch writes: the profile's, and when headless, its pointer's, unless the profile sets them. */
+/**
+ * The preferences a launch writes: the profile's, and when headless, its pointer's, unless the profile sets them;
+ * then the caller's, over all of them.
+ */
 export const prefsFor = (options: Settings): Prefs => {
   const profile = {
     ...(options.profilePrefs ?? profilePrefs[options.profile ?? "automation"]),
     ...loopbackProxyPrefs,
     ...testUtilsPrefs
   }
-  return options.headless ?? true ? { ...headlessPointerPrefs, ...profile } : profile
+  return {
+    ...(options.headless ?? true ? { ...headlessPointerPrefs, ...profile } : profile),
+    ...options.prefs
+  }
 }
 
 /**

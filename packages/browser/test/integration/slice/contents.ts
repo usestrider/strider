@@ -5141,10 +5141,12 @@ export const contents = (
                 crossSiteAncestor: Option.none()
               }
             }))
-            if (name === "Chromium") {
+            if (yield* supports("cookies.partitioned")) {
               assert.isTrue(Exit.isSuccess(partitioned))
               const chip = (yield* jar.list).find((cookie) => cookie.name === "chip")!
-              assert.strictEqual(chip.partitionKey._tag, "Partitioned")
+              // Where the list doesn't say which partition a cookie is in, it lists the cookie unpartitioned
+              const reported = yield* fullySupports("cookies.partitioned.reported")
+              assert.strictEqual(chip.partitionKey._tag, reported ? "Partitioned" : "Unpartitioned")
               if (chip.partitionKey._tag === "Partitioned") {
                 assert.strictEqual(chip.partitionKey.topLevelSite, "https://news.example")
               }
@@ -5182,12 +5184,15 @@ export const contents = (
             assert.deepStrictEqual(yield* names, ["keep", "scoped"])
             yield* jar.remove({ path: "/app" })
             assert.deepStrictEqual(yield* names, ["keep"])
-            if (!(yield* fullySupports("cookies.partitioned"))) {
-              const refused = reasonOf(yield* Effect.exit(jar.remove({ partitionKey: { _tag: "Unpartitioned" } })))
+            const refusal = Effect.fnUntraced(function*(capability: string, removed: CookieJar.Match) {
+              const refused = reasonOf(yield* Effect.exit(jar.remove(removed)))
               assert.deepInclude((refused as unknown as CookieJar.CookieJarError).reason, {
                 _tag: "Unsupported",
-                capability: "cookies.partitioned"
+                capability
               })
+            })
+            if (!(yield* supports("cookies.partitioned"))) {
+              yield* refusal("cookies.partitioned", { partitionKey: { _tag: "Unpartitioned" } })
               assert.deepStrictEqual(yield* names, ["keep"])
               return
             }
@@ -5204,6 +5209,29 @@ export const contents = (
             } as const
             yield* jar.set({ ...chip, value: "partitioned", partitionKey: news })
             yield* jar.set({ ...chip, value: "unpartitioned" })
+            if (!(yield* fullySupports("cookies.partitioned.reported"))) {
+              // The list can't say which cookie is unpartitioned, so no remove can name that partition
+              yield* refusal("cookies.partitioned.reported", { partitionKey: { _tag: "Unpartitioned" } })
+              // Nor tell the top-level site's own cookies from those in its partition
+              yield* jar.set({ name: "own", value: "1", scope: { url: "https://news.example/" }, secure: true })
+              yield* refusal("cookies.partitioned.reported", { partitionKey: news })
+              yield* refusal("cookies.partitioned.crossSiteAncestor", {
+                name: "chip",
+                partitionKey: { ...news, crossSiteAncestor: Option.some(true) }
+              })
+              yield* jar.remove({ name: "chip", partitionKey: news })
+              const values = Effect.map(jar.list, (cookies) =>
+                cookies.filter((cookie) =>
+                  cookie.name !== "keep"
+                ).map((cookie) => Redacted.value(cookie.value))
+                  .sort())
+              assert.deepStrictEqual(yield* values, ["1", "unpartitioned"])
+              // With no partition, a remove reaches every one
+              yield* jar.set({ ...chip, value: "partitioned", partitionKey: news })
+              yield* jar.remove({ name: "chip" })
+              assert.deepStrictEqual(yield* values, ["1"])
+              return
+            }
             yield* jar.remove({ name: "chip", partitionKey: news })
             const left = (yield* jar.list).filter((cookie) => cookie.name === "chip")
             assert.deepStrictEqual(left.map((cookie) => [cookie.partitionKey._tag, Redacted.value(cookie.value)]), [[
@@ -5219,6 +5247,51 @@ export const contents = (
             assert.strictEqual((yield* jar.list).filter((cookie) => cookie.name === "chip").length, 2)
             yield* jar.remove({ name: "chip", partitionKey: news })
             assert.strictEqual((yield* jar.list).filter((cookie) => cookie.name === "chip").length, 2)
+          }))
+        }), timeout)
+
+      it.effect("restores a partitioned cookie to its top-level site's frames alone", () =>
+        Effect.gen(function*() {
+          const { crossSite, origin } = yield* site
+          const host = new URL(crossSite).hostname
+          // A cross-site frame's own partition has a cross-site ancestor where the browser keeps the bit
+          const ancestor = yield* fullySupports("cookies.partitioned.crossSiteAncestor")
+          const storageState = new StorageState.StorageState({
+            cookies: [
+              new CookieJar.Cookie({
+                name: CookieJar.Name.make("chip"),
+                value: Redacted.make("1"),
+                domain: CookieJar.Domain.make(host),
+                path: "/",
+                expires: Option.none(),
+                httpOnly: false,
+                secure: true,
+                sameSite: Option.some("none"),
+                partitionKey: {
+                  _tag: "Partitioned",
+                  topLevelSite: Url.Site.make(`http://${new URL(origin).hostname}`),
+                  crossSiteAncestor: ancestor ? Option.some(true) : Option.none()
+                },
+                priority: Option.none()
+              })
+            ],
+            origins: []
+          })
+          yield* Effect.scoped(Effect.gen(function*() {
+            const opened = yield* Effect.exit(Browser.newPage({ storageState }))
+            if (!(yield* supports("cookies.partitioned"))) {
+              assert.isTrue(Exit.isFailure(opened))
+              return
+            }
+            const page = yield* opened
+            const frame = fixtureUrl(
+              crossSite,
+              `<p id="out"></p><script>out.textContent = document.cookie || "none"</script>`
+            )
+            yield* page.goto(fixtureUrl(origin, `<iframe src="${frame}"></iframe>`), { waitUntil: "load" })
+            yield* page.frame(page.locator("iframe")).locator("#out").pipe(Expect.toHaveText("chip=1"))
+            yield* page.goto(frame, { waitUntil: "load" })
+            yield* page.locator("#out").pipe(Expect.toHaveText("none"))
           }))
         }), timeout)
 

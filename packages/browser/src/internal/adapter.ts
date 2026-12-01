@@ -879,7 +879,8 @@ export interface Cookie {
   readonly sameSite: Option.Option<"Strict" | "Lax" | "None">
   /**
    * A partitioned cookie's partition: its top-level site, and whether a cross-site frame set it where the backend
-   * says (`cookies.partitioned`).
+   * says (`cookies.partitioned.crossSiteAncestor`). `None` where the backend doesn't report a listed cookie's
+   * partition (`cookies.partitioned.reported`), except in a list of one partition's cookies.
    */
   readonly partitionKey: Option.Option<{
     readonly topLevelSite: string
@@ -1295,7 +1296,16 @@ export interface AdapterConnection {
     ref: Authenticator
   ) => Effect.Effect<ReadonlyArray<WebAuthn.Credential>, AdapterError>
   readonly updateAuthenticator: (ref: Authenticator, update: AuthenticatorUpdate) => Effect.Effect<void, AdapterError>
-  readonly cookies: (context: UserContext.Id) => Effect.Effect<ReadonlyArray<Cookie>, AdapterError>
+  /**
+   * The context's cookies; with `within`, a top-level site, at least those in that site's partition. Where the
+   * backend doesn't report a listed cookie's partition (`cookies.partitioned.reported`), `within` lists only that
+   * partition and the site's own unpartitioned cookies: a cookie it can tell is in the partition has its key, and one
+   * it can't tell apart has none.
+   */
+  readonly cookies: (
+    context: UserContext.Id,
+    within?: string | undefined
+  ) => Effect.Effect<ReadonlyArray<Cookie>, AdapterError>
   readonly setCookies: (context: UserContext.Id, cookies: ReadonlyArray<Cookie>) => Effect.Effect<void, AdapterError>
   /** Deletes these cookies, each the one of its name, domain, path, and partition. */
   readonly deleteCookies: (
