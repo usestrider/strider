@@ -1,7 +1,10 @@
 /** Overlay handling through public actions and waiting assertions on every backend. */
 import { assert, describe, layer } from "@effect/vitest"
-import { Browser, Deadline, Expect, FileInput } from "@usestrider/browser"
+import { Browser, Deadline, Expect, FileInput, Route } from "@usestrider/browser"
+import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
+import * as Fiber from "effect/Fiber"
+import * as HttpServerResponse from "effect/http/HttpServerResponse"
 import type * as Layer from "effect/Layer"
 import { site } from "../adapter/harness.ts"
 import * as SharedContext from "./sharedContext.ts"
@@ -214,6 +217,103 @@ export const locatorHandlers = (name: string, backend: Layer.Layer<Browser.Brows
           )
           assert(Expect.isExpectationFailed(cased), String(cased))
           assert.strictEqual(cased.condition, "to have the URL /#DONE$/ matching case")
+        }).pipe(Effect.scoped))
+
+      it.effect("waits for the URL's document to reach a load state, with and without handlers", () =>
+        Effect.gen(function*() {
+          const served = yield* site
+          const page = yield* newPage
+          const requested = yield* Deferred.make<void>()
+          const release = yield* Deferred.make<void>()
+          yield* page.route(`${served.origin}/held.css`, () =>
+            Effect.gen(function*() {
+              yield* Deferred.succeed(requested, undefined)
+              yield* Deferred.await(release)
+              return yield* Route.fulfill(HttpServerResponse.text("", { contentType: "text/css" }))
+            }))
+          const url = `${served.origin}/fixture?html=${
+            encodeURIComponent(`<link rel="stylesheet" href="${served.origin}/held.css"><div>Content</div>`)
+          }`
+          yield* Effect.gen(function*() {
+            yield* page.goto(url, { waitUntil: "commit" }).pipe(Effect.forkScoped)
+            yield* Deferred.await(requested)
+            yield* Expect.toHaveURL(page, url, { waitUntil: "domContentLoaded" })
+            // Started before a handler is registered, it watches the model; the one after checks in the page. A
+            // fiber chooses its path when it first runs, so it starts at once rather than after registration
+            const watched = yield* Expect.toHaveURL(page, url, { waitUntil: "load" }).pipe(
+              Effect.forkScoped({ startImmediately: true })
+            )
+            yield* page.addLocatorHandler(page.locator("#never"), () => Effect.void)
+            yield* Expect.toHaveURL(page, url, { waitUntil: "domContentLoaded" })
+            const checked = yield* Expect.toHaveURL(page, url, { waitUntil: "load" }).pipe(Effect.forkScoped)
+            const early = yield* Expect.toHaveURL(page, url, { waitUntil: "load" }).pipe(
+              Deadline.within("200 millis"),
+              Effect.flip
+            )
+            assert(Expect.isExpectationFailed(early), String(early))
+            assert.strictEqual(early.condition, `to have the URL ${JSON.stringify(url)} once its document is loaded`)
+            assert.isUndefined(watched.pollUnsafe())
+            assert.isUndefined(checked.pollUnsafe())
+            yield* Deferred.succeed(release, undefined)
+            yield* Fiber.join(watched)
+            yield* Fiber.join(checked)
+          }).pipe(Effect.ensuring(Deferred.succeed(release, undefined)))
+        }).pipe(Effect.scoped))
+
+      it.effect("rechecks URL readiness after a document is replaced mid-wait", () =>
+        Effect.gen(function*() {
+          const served = yield* site
+          const page = yield* newPage
+          const requested = yield* Deferred.make<void>()
+          const replaced = yield* Deferred.make<void>()
+          const release = yield* Deferred.make<void>()
+          let requests = 0
+          yield* page.route(`${served.origin}/held.css*`, () =>
+            Effect.gen(function*() {
+              yield* Deferred.succeed(++requests === 1 ? requested : replaced, undefined)
+              yield* Deferred.await(release)
+              return yield* Route.fulfill(HttpServerResponse.text("", { contentType: "text/css" }))
+            }))
+          const url = `${served.origin}/fixture?html=${
+            encodeURIComponent(`<link rel="stylesheet" href="${served.origin}/held.css"><div>Content</div>`)
+          }`
+          yield* Effect.gen(function*() {
+            yield* page.goto(url, { waitUntil: "commit" }).pipe(Effect.forkScoped)
+            yield* Deferred.await(requested)
+            yield* Expect.toHaveURL(page, url, { waitUntil: "domContentLoaded" })
+            const expected = /fixture/
+            // Started at once, so it watches the model: a fiber chooses its path when it first runs
+            const watched = yield* Expect.toHaveURL(page, expected, { waitUntil: "load" }).pipe(
+              Effect.forkScoped({ startImmediately: true })
+            )
+            yield* page.addLocatorHandler(page.locator("#never"), () => Effect.void)
+            const checked = yield* Expect.toHaveURL(page, expected, { waitUntil: "load" }).pipe(Effect.forkScoped)
+            yield* page.goto(url.replace("held.css", "held.css?replacement=1"), { waitUntil: "commit" }).pipe(
+              Effect.forkScoped
+            )
+            yield* Deferred.await(replaced)
+            const early = yield* Expect.toHaveURL(page, expected, { waitUntil: "load" }).pipe(
+              Deadline.within("200 millis"),
+              Effect.flip
+            )
+            assert(Expect.isExpectationFailed(early), String(early))
+            assert.isUndefined(watched.pollUnsafe())
+            assert.isUndefined(checked.pollUnsafe())
+            yield* Deferred.succeed(release, undefined)
+            yield* Fiber.join(watched)
+            yield* Fiber.join(checked)
+          }).pipe(Effect.ensuring(Deferred.succeed(release, undefined)))
+        }).pipe(Effect.scoped))
+
+      it.effect("reads URL readiness through a named document element", () =>
+        Effect.gen(function*() {
+          const served = yield* site
+          const page = yield* newPage
+          const url = `${served.origin}/fixture?html=${encodeURIComponent("<form name=\"readyState\"></form>")}`
+          yield* page.goto(url, { waitUntil: "load" })
+          yield* Expect.toHaveURL(page, url, { waitUntil: "load" })
+          yield* page.addLocatorHandler(page.locator("#never"), () => Effect.void)
+          yield* Expect.toHaveURL(page, url, { waitUntil: "load" }).pipe(Deadline.within("1 second"))
         }).pipe(Effect.scoped))
 
       it.effect("supports an always-visible trigger once without disappearance waiting", () =>
