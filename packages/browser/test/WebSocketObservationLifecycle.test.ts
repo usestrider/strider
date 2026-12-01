@@ -4,6 +4,7 @@ import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Option from "effect/Option"
+import * as Adapter from "../src/internal/adapter.ts"
 import * as Events from "../src/internal/events.ts"
 import * as Handles from "../src/internal/handles.ts"
 import type * as Model from "../src/internal/model.ts"
@@ -196,12 +197,18 @@ it.effect("keeps lifecycle loss visible to later subscribers when a report fails
       const entry = Handles.target(context).behind.entry as Model.ContextEntry
       const realm = Target.RealmId.make("observation-realm")
       const drained = yield* Deferred.make<void>()
-      assert.isTrue(getBridge().receive(
-        realm,
-        Effect.fail(new Error("the report could not be read")),
-        { _tag: "Worker", realm },
-        { isAlive: () => true, release: Deferred.succeed(drained, undefined).pipe(Effect.asVoid) }
-      ))
+      assert.isTrue(
+        getBridge().receive(
+          realm,
+          Effect.fail(
+            new Adapter.AdapterError({
+              reason: { _tag: "Unsupported", capability: "report", hint: "the report could not be read" }
+            })
+          ),
+          { _tag: "Worker", realm },
+          { isAlive: () => true, release: Deferred.succeed(drained, undefined).pipe(Effect.asVoid) }
+        )
+      )
       yield* Deferred.await(drained)
       const later = yield* Events.collect(entry.events.connection, (connection) =>
         connection.value.observedBy === "script")
