@@ -362,11 +362,13 @@ An entry with no marker is open.
 - *We:* arm interception on every page of a context the library creates.
 - *Reconsider:* nothing yet.
 - **Kept**: the *We* line is the decision.
+- **Revised**: WebKitGTK 2.54.1's MiniBrowser in automation mode cancels the chooser at once, firing `cancel` on the input, and reports it with Automation's `fileChooserDismissed`.
 
 **Q31. `input.showPicker()` opens a chooser on Chromium, not on WebKit** (Browser). Firefox wasn't probed (Q29 left its picker open).
 - *We:* nothing.
 - *Reconsider:* probe Firefox now that it dismisses.
 - **Kept**: Firefox opens a chooser for `showPicker()` and reports it with `input.fileDialogOpened`; only WebKit doesn't.
+- **Revised**: WebKitGTK 2.54.1's MiniBrowser in automation mode opens a chooser for `showPicker()` under user activation, cancels it, and reports it with Automation's `fileChooserDismissed`, as for a click.
 
 **Q32. WebKit's `downloadCreated` names a frame id that isn't the page's** (Browser).
 - *Seen:* WebKit probe 15.
