@@ -2219,7 +2219,7 @@ export const declarations = (
             const created = Effect.exit(Browser.newPage({ permissions: ["notifications"], focus: "emulated" }))
             const exit = yield* created
             if (!(yield* supports("permissions.anyOrigin")) || !(yield* supports("emulation.focus"))) {
-              // Every origin, and focus emulation, are what WebDriver BiDi and stock WebKit can't do
+              // Every origin is what WebDriver BiDi and stock WebKit can't do, and focus emulation what BiDi can't
               assert(exit._tag === "Failure")
               const error = exit.cause.reasons.find((reason) =>
                 reason._tag === "Fail"
@@ -2268,8 +2268,12 @@ export const declarations = (
             yield* second.goto(fixtureUrl(origin, field))
             // Found among the context's pages, since not every backend can say which page opened it
             yield* first.getByRole("link", { name: "Open popup" }).click()
-            const pages = yield* context.pages.waitFor((pages) => pages.length === 3)
-            const popup = pages.find((page) => page !== first && page !== second)!
+            const pages = yield* context.pages.waitFor((pages) =>
+              pages.length === 3
+            )
+            const popup = pages.find((page) =>
+              page !== first && page !== second
+            )!
             yield* popup.locator("#field").pipe(Expect.toBeAttached)
             // Each page is focused whichever came last: its handler runs, and it matches :focus
             for (const page of [first, second, popup]) {

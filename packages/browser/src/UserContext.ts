@@ -796,7 +796,14 @@ export interface Options {
    * page you create as a tab, not as a window of its own, and keeps focus emulated for the context's life, which
    * makes creating a page and closing a context faster: use it for suites that don't depend on real focus.
    * `"system"` keeps each page you create in a window of its own, so focus and visibility are the browser's.
-   * `Unsupported` on Firefox and WebKit (`emulation.focus`).
+   * On a WebKit Strider launches, `"emulated"` gives each page of the context, and each popup it opens, the
+   * system's focus. `Unsupported` on Firefox, and on a WebKit Strider attaches to (`emulation.focus`).
+   *
+   * **Gotchas**
+   *
+   * On WebKit, every page keeps focus only on a display with no window manager, such as Xvfb. Where a window
+   * manager takes focus from the context's other pages as a page is focused, creating that page fails with
+   * `Unsupported` (`emulation.focus`).
    *
    * @default "system"
    */

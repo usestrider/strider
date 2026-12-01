@@ -27,8 +27,8 @@ import type * as ProtocolClient from "../protocolClient.ts"
 import * as Urls from "../urls.ts"
 import * as Envelope from "../webkitEnvelope.ts"
 import * as WebKitWire from "../webkitWire.ts"
-import { mainRealmOf } from "./console.ts"
 import { focusEmulated, pageHandleOf } from "./automation.ts"
+import { mainRealmOf } from "./console.ts"
 import { configureTarget } from "./declare.ts"
 import {
   type Event,
