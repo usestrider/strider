@@ -707,7 +707,7 @@ An entry with no marker is open.
 - **Kept**: the *We* line is the decision.
 
 **Q117. Only Chromium reports a cookie's partition and priority** (Browser). CDP gives a partitioned (CHIPS) cookie's top-level site and whether a cross-site ancestor set it, and every cookie's priority; Firefox and WebKit report neither, and can't set a partitioned cookie through their protocols.
-- *We:* `priority` is an `Option`; a partitioned cookie is `Unsupported` there (`cookies.partitioned`), and a storage state with one fails a new context with `Incompatible`.
+- *We:* `priority` is an `Option`. On WebKit a partitioned cookie is `Unsupported` (`cookies.partitioned`), and a storage state with one fails a new context with `Incompatible`. Firefox's `storage.setCookie` and `storage.deleteCookies` take the partition's top-level site as `sourceOrigin`, so Strider sets and removes a cookie in its partition there; its `storage.getCookies` says of no cookie which partition it is in, so a listed cookie is `Unpartitioned`, and what needs a listed cookie's partition is `Unsupported` (`cookies.partitioned.reported`), as is a cross-site ancestor (`cookies.partitioned.crossSiteAncestor`).
 - *Reconsider:* when the protocols gain partitions.
 - **Kept**: the *We* line is the decision.
 
