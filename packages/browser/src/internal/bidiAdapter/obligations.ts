@@ -465,5 +465,8 @@ export const pausedRequestBody = Effect.fnUntraced(function*(state: State, id: A
 
 export const pausedResponseBody = (_state: State, _id: Adapter.ObligationId) =>
   Effect.fail(
-    Kit.unsupported("interception.responseBody", "WebDriver BiDi has no body for a response paused as it starts")
+    Kit.unsupported(
+      "interception.responseBody",
+      "Firefox's network.getData doesn't answer for a response paused as it starts until it's continued"
+    )
   )
