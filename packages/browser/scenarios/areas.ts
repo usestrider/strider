@@ -57,7 +57,7 @@ export const workersAndSockets = Effect.fn("workersAndSockets")(function*(page: 
 
 // Reads, capture and evaluation: the result type is what actually arrives
 export const reads = Effect.fn("reads")(function*(page: Page.Page) {
-  const html = yield* page.readHtml
+  const html = yield* page.readHtml()
   const buttonHtml = yield* page.getByRole("button", { name: "Save" }).readHtml
   const pdf = yield* page.pdf({ paper: "a4", landscape: true, background: true })
   const tree = yield* page.snapshot({ sources: "aria", interactiveOnly: true })

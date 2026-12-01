@@ -463,17 +463,24 @@ export const make = (owner: PageOwner): Page.Page => {
         "SourceTitle"
       )
     },
-    get readHtml() {
-      return Effect.gen(function*() {
+    readHtml: Effect.fnUntraced(
+      function*(options?: Page.ReadHtmlOptions | undefined) {
         const record = yield* Operation.record
-        const response = yield* Runtime.send(runtime, entry, { op: "html" }, record.id, record.budget.at).pipe(
+        const response = yield* Runtime.send(
+          runtime,
+          entry,
+          { op: "html", includeShadow: options?.includeShadow ?? false },
+          record.id,
+          record.budget.at
+        ).pipe(
           Effect.mapError(fromSend("Page.readHtml", record))
         )
         return response._tag === "Read" && typeof response.value === "string"
           ? response.value
           : yield* Effect.die(new Error(`Page.readHtml: ${response._tag}`))
-      }).pipe(Operation.named("Page.readHtml", { attributes: { "browser.page.id": entry.id } }))
-    },
+      },
+      Operation.named("Page.readHtml", { attributes: { "browser.page.id": entry.id } })
+    ),
     snapshot: (options) =>
       Effect.gen(function*() {
         const record = yield* Operation.record

@@ -330,7 +330,9 @@ export const launchedCapabilities = (info: Browser.Info, video = false) => {
     "input.sideButtons": ["unsupported", [
       "WebKitGTK's Automation delivers the back and forward buttons as the middle button"
     ]],
-    "input.dragAndDrop": ["unsupported", ["untested with Automation's pointer"]],
+    "input.dragAndDrop": ["unsupported", [
+      "WebKitGTK hands a started drag to GTK's drag and drop, which Automation's synthesized mouse doesn't drive"
+    ]],
     "input.touch": ["unsupported", ["WebKitGTK builds its Automation without touch"]],
     prompts: ["partial", ["a dialog's kind and default text aren't reported"]],
     "prompts.kind": ["unsupported", [

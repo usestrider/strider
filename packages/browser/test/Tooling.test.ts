@@ -872,6 +872,38 @@ describe("Recordings", () => {
       const groupEnd = events.find((event) => event.type === "after" && event.callId === group.callId)
       assert.isAtLeast(groupEnd.endTime, group.startTime)
     }).pipe(Effect.provide(NodeServices.layer)))
+
+  it.effect("records the emulation a context was created with in the trace's header, without its headers", () =>
+    Effect.gen(function*() {
+      const emulated = path.join(directory(), "test-results", "emulated.zip")
+      const plain = path.join(directory(), "test-results", "plain.zip")
+      yield* Effect.scoped(Effect.gen(function*() {
+        const context = yield* Browser.newContext({
+          emulation: {
+            viewport: { width: 500, height: 600, deviceScaleFactor: 2, mobile: false },
+            userAgent: "custom-ua",
+            extraHTTPHeaders: { "x-secret": "secret-header" }
+          }
+        })
+        const page = yield* context.newPage
+        const trace = yield* Trace.record(page)
+        yield* trace.exportTrace(emulated)
+        const other = yield* Browser.newContext()
+        const recorded = yield* Trace.record(other)
+        yield* recorded.exportTrace(plain)
+      })).pipe(Effect.provide(Browser.layerTest("")))
+      const files = yield* unzip(emulated)
+      const header = JSON.parse(files.get("trace.trace")!.split("\n")[0]!)
+      assert.deepStrictEqual(header.options, {
+        viewport: { width: 500, height: 600 },
+        deviceScaleFactor: 2,
+        isMobile: false,
+        userAgent: "custom-ua"
+      })
+      for (const [name, content] of files) assert.notInclude(content, "secret-header", name)
+      const other = JSON.parse((yield* unzip(plain)).get("trace.trace")!.split("\n")[0]!)
+      assert.deepStrictEqual(other.options, {})
+    }).pipe(Effect.provide(NodeServices.layer)))
 })
 
 describe("BrowserToolkit", () => {

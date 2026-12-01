@@ -577,6 +577,9 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
   get readText() {
     return this.readOne("Locator.readText", { _tag: "Text" }, (value) => value as string)
   }
+  get readInnerText() {
+    return this.readOne("Locator.readInnerText", { _tag: "InnerText" }, (value) => value as string)
+  }
   get readValue() {
     return this.readOne("Locator.readValue", { _tag: "Value" }, (value) => value as string)
   }
@@ -1265,7 +1268,8 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         target: Effect.suspend(() => to.pointOf(options?.targetPosition, options?.checks?.rendered)),
         draggable: (record, io) =>
           html === "native"
-            // An HTML drag is a capability: Firefox never drops one, and WebKit's protocol can't
+            // An HTML drag is a capability: Firefox never drops one, and stock WebKit's
+            // Automation can't move one once GTK's drag and drop takes it over
             ? Effect.as(
               this.requires(
                 "Locator.dragTo",

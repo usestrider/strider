@@ -1002,6 +1002,38 @@ export const recordings = (name: string, backend: Layer.Layer<Browser.Browser, u
       )
 
       it.effect(
+        "records the emulation its context was created with in a trace's header, and no secret",
+        () =>
+          Effect.gen(function*() {
+            // Stock WebKit sizes the window at a device scale of 1 and can't set the user agent
+            const deviceScaleFactor = (yield* fullySupports("emulation.viewport")) ? 2 : 1
+            const userAgent = (yield* supports("emulation.userAgent")) ? { userAgent: "custom-ua" } : {}
+            const out = path.join(directory(), "trace.zip")
+            yield* Effect.scoped(Effect.gen(function*() {
+              const context = yield* Browser.newContext({
+                emulation: {
+                  viewport: { width: 500, height: 600, deviceScaleFactor, mobile: false },
+                  ...userAgent,
+                  extraHTTPHeaders: { "x-secret": "secret-header" }
+                }
+              })
+              const page = yield* context.newPage
+              const trace = yield* Trace.record(page)
+              yield* trace.exportTrace(out)
+            }))
+            const files = yield* unzip(out)
+            assert.deepStrictEqual(lines(files.get("trace.trace"))[0].options, {
+              viewport: { width: 500, height: 600 },
+              deviceScaleFactor,
+              isMobile: false,
+              ...userAgent
+            })
+            for (const [name, content] of files) assert.notInclude(text(content), "secret-header", name)
+          }),
+        timeout
+      )
+
+      it.effect(
         "records a dialog handler's decision as a top-level step after the action that opened the dialog",
         () =>
           Effect.scoped(Effect.gen(function*() {
