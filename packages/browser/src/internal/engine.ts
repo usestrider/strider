@@ -813,6 +813,15 @@ export function engine(render: (root: SnapNode) => string) {
       ...args: P[K] extends (...args: infer A) => any ? A : never
     ): P[K] extends (...args: Array<any>) => infer R ? R : never => call(member, receiver, args)
   }
+  // The viewport observer, its constructor and methods taken as the engine loads, as the DOM's members are, so a
+  // page that replaces or patches them afterward changes nothing the engine observes
+  const Observer = IntersectionObserver
+  const intersections = {
+    create: (callback: IntersectionObserverCallback, options?: IntersectionObserverInit) =>
+      new Observer(callback, options),
+    observe: method(IntersectionObserver.prototype, "observe"),
+    disconnect: method(IntersectionObserver.prototype, "disconnect")
+  }
   const dom = {
     nodeType: getter(Node.prototype, "nodeType"),
     nodeName: getter(Node.prototype, "nodeName"),
@@ -3238,21 +3247,21 @@ export function engine(render: (root: SnapNode) => string) {
       const values: Array<boolean | undefined> = []
       const finish = (value: boolean | null) => {
         clearTimer(timer)
-        for (const observer of observers) observer.disconnect()
+        for (const each of observers) intersections.disconnect(each)
         resume(value)
       }
       const timer = setTimer(() => finish(null), Math.max(0, timeout))
       onCancel?.(() => finish(null))
       for (const expanded of [false, true]) {
-        const observer = new IntersectionObserver(([entry]) => {
+        const viewport = intersections.create(([entry]) => {
           if (entry === undefined) return
           const present = entry.intersectionRect.width > 0 && entry.intersectionRect.height > 0
           values[expanded ? 1 : 0] = present
           if (values[0] === true || values[1] === false) finish(false)
           else if (values[0] === false && values[1] === true) finish(true)
         }, { scrollMargin: expanded ? `${margin}px` : "0px" })
-        observers.push(observer)
-        observer.observe(element)
+        observers.push(viewport)
+        intersections.observe(viewport, element)
       }
     })
   }
@@ -4312,11 +4321,11 @@ export function engine(render: (root: SnapNode) => string) {
     requireUnchangedRendering = false
   ): () => void => {
     let active = true
-    let observer: IntersectionObserver | undefined
+    let viewport: IntersectionObserver | undefined
     let frame: number | undefined
     const cancel = () => {
       active = false
-      observer?.disconnect()
+      if (viewport !== undefined) intersections.disconnect(viewport)
       if (frame !== undefined) {
         cancelFrame(frame)
       }
@@ -4336,7 +4345,7 @@ export function engine(render: (root: SnapNode) => string) {
         publish({ passed: false, observed: { matches: 1 } }, true)
         const element = found[0]!
         const rendered = requireUnchangedRendering ? dom.getClientRects(element).length > 0 : undefined
-        observer = new IntersectionObserver((entries) => {
+        viewport = intersections.create((entries) => {
           if (!active) return
           clearTreeCaches()
           try {
@@ -4355,7 +4364,7 @@ export function engine(render: (root: SnapNode) => string) {
             finish(error)
           }
         })
-        observer.observe(element)
+        intersections.observe(viewport, element)
         // Firefox needs a rendering opportunity to deliver intersection observations.
         frame = onFrame(() => {})
       }
@@ -5519,15 +5528,15 @@ export function engine(render: (root: SnapNode) => string) {
     const root = dom.documentElement(document)
     await new Promise<void>((resolve) => {
       let frame = 0
-      const observer = root === null ? undefined : new IntersectionObserver((entries) => {
+      const viewport = root === null ? undefined : intersections.create((entries) => {
         if (entries.some((entry) => !entry.isIntersecting)) done()
       })
       const done = () => {
-        observer?.disconnect()
+        if (viewport !== undefined) intersections.disconnect(viewport)
         cancelFrame(frame)
         resolve()
       }
-      if (root !== null) observer!.observe(root)
+      if (root !== null) intersections.observe(viewport!, root)
       frame = onFrame(() => {
         frame = onFrame(done)
       })
