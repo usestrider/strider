@@ -768,71 +768,81 @@ describe("Recordings", () => {
       assert.isDefined(failure, JSON.stringify(failures))
     }).pipe(Effect.provide(NodeServices.layer)))
 
-  it.effect("redacts observed URLs in an exported expectation message under the strict preset", () =>
-    Effect.gen(function*() {
-      const folder = directory()
-      const actual =
-        "https://observed-user:observed-password@shop.example.com/account?token=secret-token#observed-fragment"
-      const expected =
-        "https://expected-user:expected-password@shop.example.com/done?token=expected-token#expected-fragment"
-      const earlier = Operation.observed("https://shop.example.com/start?token=earlier-token#earlier-fragment")
-      const url = Operation.observed(actual)
-      const error = new Expect.ExpectationFailed({
-        subject: "page N1",
-        condition: `to have the URL ${JSON.stringify(expected)}`,
-        last: Option.some(url),
-        history: [earlier, url],
-        elapsed: Duration.millis(100),
-        checks: { count: 2, triggeredBy: ["initial", "change"] },
-        nearest: Option.none(),
-        suggestions: [],
-        diagnostics: Operation.diagnostics("OP-test" as Diagnostics.OperationId)
-      })
-      yield* Effect.scoped(Effect.gen(function*() {
-        const page = yield* Browser.newPage()
-        const trace = yield* Trace.record(page)
-        const original = yield* Recorders.observe(
-          "Expect.toHaveURL",
-          { "browser.page.id": page.id },
-          false,
-          Effect.fail(error)
-        ).pipe(Effect.flip)
-        assert.strictEqual(original, error)
-        for (const [index, preset] of (["strict", "local", "strict"] as const).entries()) {
-          const out = path.join(folder, `${index}.zip`)
-          yield* trace.exportTrace(out).pipe(Diagnostics.withPreset(preset))
-          const files = yield* unzip(out)
-          const content = files.get("trace.trace")!
-          const failure = content.trim().split("\n").map((line) => JSON.parse(line))
-            .find((event) => event.type === "after" && event.error)?.error
-          if (preset === "local") {
-            assert.include(failure.message, actual)
-            assert.include(failure.message, expected)
-            assert.include(failure.message, "earlier-token#earlier-fragment")
-          } else {
-            assert.include(failure.message, "https://shop.example.com/account?token=REDACTED")
-            assert.include(failure.message, "https://shop.example.com/done?token=REDACTED")
-            assert.include(failure.message, "https://shop.example.com/start?token=REDACTED")
-            for (
-              const secret of [
-                "secret-token",
-                "expected-token",
-                "earlier-token",
-                "observed-user",
-                "observed-password",
-                "expected-user",
-                "expected-password",
-                "observed-fragment",
-                "expected-fragment",
-                "earlier-fragment"
-              ]
-            ) assert.notInclude(content, secret)
+  for (const loadState of [false, true]) {
+    it.effect(`redacts observed URLs in an exported expectation message under the strict preset (load state: ${loadState})`, () =>
+      Effect.gen(function*() {
+        const folder = directory()
+        const actual =
+          "https://observed-user:observed-password@shop.example.com/account?token=secret-token#observed-fragment"
+        const expected =
+          "https://expected-user:expected-password@shop.example.com/done?token=expected-token#expected-fragment"
+        const observedURL = (url: string) => loadState ? { url, readiness: "loading" } : url
+        const suffix = loadState ? " once its document is loaded" : ""
+        const earlier = Operation.observed(
+          observedURL("https://shop.example.com/start?token=earlier-token#earlier-fragment")
+        )
+        const url = Operation.observed(observedURL(actual))
+        const error = new Expect.ExpectationFailed({
+          subject: "page N1",
+          condition: `to have the URL ${JSON.stringify(expected)}${suffix}`,
+          last: Option.some(url),
+          history: [earlier, url],
+          elapsed: Duration.millis(100),
+          checks: { count: 2, triggeredBy: ["initial", "change"] },
+          nearest: Option.none(),
+          suggestions: [],
+          diagnostics: Operation.diagnostics("OP-test" as Diagnostics.OperationId)
+        })
+        yield* Effect.scoped(Effect.gen(function*() {
+          const page = yield* Browser.newPage()
+          const trace = yield* Trace.record(page)
+          const original = yield* Recorders.observe(
+            "Expect.toHaveURL",
+            { "browser.page.id": page.id },
+            false,
+            Effect.fail(error)
+          ).pipe(Effect.flip)
+          assert.strictEqual(original, error)
+          for (const [index, preset] of (["strict", "local", "strict"] as const).entries()) {
+            const out = path.join(folder, `${index}.zip`)
+            yield* trace.exportTrace(out).pipe(Diagnostics.withPreset(preset))
+            const files = yield* unzip(out)
+            const content = files.get("trace.trace")!
+            const failure = content.trim().split("\n").map((line) => JSON.parse(line))
+              .find((event) => event.type === "after" && event.error)?.error
+            if (loadState) {
+              assert.include(failure.message, "once its document is loaded")
+              assert.include(failure.message, "loading")
+            }
+            if (preset === "local") {
+              assert.include(failure.message, actual)
+              assert.include(failure.message, expected)
+              assert.include(failure.message, "earlier-token#earlier-fragment")
+            } else {
+              assert.include(failure.message, "https://shop.example.com/account?token=REDACTED")
+              assert.include(failure.message, "https://shop.example.com/done?token=REDACTED")
+              assert.include(failure.message, "https://shop.example.com/start?token=REDACTED")
+              for (
+                const secret of [
+                  "secret-token",
+                  "expected-token",
+                  "earlier-token",
+                  "observed-user",
+                  "observed-password",
+                  "expected-user",
+                  "expected-password",
+                  "observed-fragment",
+                  "expected-fragment",
+                  "earlier-fragment"
+                ]
+              ) assert.notInclude(content, secret)
+            }
           }
-        }
-        assert.deepStrictEqual(error.last, Option.some(url))
-        assert.strictEqual(error.condition, `to have the URL ${JSON.stringify(expected)}`)
-      })).pipe(Effect.provide(Browser.layerTest("")))
-    }).pipe(Effect.provide(NodeServices.layer)))
+          assert.deepStrictEqual(error.last, Option.some(url))
+          assert.strictEqual(error.condition, `to have the URL ${JSON.stringify(expected)}${suffix}`)
+        })).pipe(Effect.provide(Browser.layerTest("")))
+      }).pipe(Effect.provide(NodeServices.layer)))
+  }
 
   it.effect("records a trace whose steps nest in the caller's spans", () =>
     Effect.gen(function*() {
@@ -861,6 +871,38 @@ describe("Recordings", () => {
       assert.strictEqual(failed.error.name, "PageError")
       const groupEnd = events.find((event) => event.type === "after" && event.callId === group.callId)
       assert.isAtLeast(groupEnd.endTime, group.startTime)
+    }).pipe(Effect.provide(NodeServices.layer)))
+
+  it.effect("records the emulation a context was created with in the trace's header, without its headers", () =>
+    Effect.gen(function*() {
+      const emulated = path.join(directory(), "test-results", "emulated.zip")
+      const plain = path.join(directory(), "test-results", "plain.zip")
+      yield* Effect.scoped(Effect.gen(function*() {
+        const context = yield* Browser.newContext({
+          emulation: {
+            viewport: { width: 500, height: 600, deviceScaleFactor: 2, mobile: false },
+            userAgent: "custom-ua",
+            extraHTTPHeaders: { "x-secret": "secret-header" }
+          }
+        })
+        const page = yield* context.newPage
+        const trace = yield* Trace.record(page)
+        yield* trace.exportTrace(emulated)
+        const other = yield* Browser.newContext()
+        const recorded = yield* Trace.record(other)
+        yield* recorded.exportTrace(plain)
+      })).pipe(Effect.provide(Browser.layerTest("")))
+      const files = yield* unzip(emulated)
+      const header = JSON.parse(files.get("trace.trace")!.split("\n")[0]!)
+      assert.deepStrictEqual(header.options, {
+        viewport: { width: 500, height: 600 },
+        deviceScaleFactor: 2,
+        isMobile: false,
+        userAgent: "custom-ua"
+      })
+      for (const [name, content] of files) assert.notInclude(content, "secret-header", name)
+      const other = JSON.parse((yield* unzip(plain)).get("trace.trace")!.split("\n")[0]!)
+      assert.deepStrictEqual(other.options, {})
     }).pipe(Effect.provide(NodeServices.layer)))
 })
 

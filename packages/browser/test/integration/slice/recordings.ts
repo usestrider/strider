@@ -38,7 +38,7 @@ import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
 import { site } from "../adapter/harness.ts"
-import { fullySupports, supports } from "./capabilities.ts"
+import { fullySupports, keepsCutOffDocumentBody, supports } from "./capabilities.ts"
 import { navigationFailure } from "./navigationFailure.ts"
 import * as SharedContext from "./sharedContext.ts"
 
@@ -526,7 +526,8 @@ export const recordings = (name: string, backend: Layer.Layer<Browser.Browser, u
               const page = yield* Browser.newPage()
               const har = yield* Har.record(page, { content: "embed" })
               const cookieResponse = yield* NetworkResponse.next(page, { url: `${served.origin}/cookie` })
-              yield* page.goto(`${served.origin}/cookie`)
+              // Its load finishes before the page leaves it: one the next navigation cut off has no body on every backend
+              yield* page.goto(`${served.origin}/cookie`, { waitUntil: "load" })
               // The response carries the cookie it sets on every backend: Chromium's in an ExtraInfo (QUIRKS.md, Q158)
               assert.include((yield* cookieResponse).headers["set-cookie"], "flavor=oat")
               yield* page.goto(url)
@@ -575,6 +576,49 @@ export const recordings = (name: string, backend: Layer.Layer<Browser.Browser, u
               { name: "flavor", value: "oat", path: "/" }
             )
           }),
+        timeout
+      )
+
+      it.effect(
+        "records a document the page left before its response ended, with its body where the backend keeps it",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const served = yield* site
+            const query = `?${crypto.randomUUID()}`
+            const url = `${served.origin}/unended${query}`
+            const out = path.join(directory(), "left.har")
+            const page = yield* SharedContext.newPage
+            const har = yield* Har.record(page, { content: "embed" })
+            const sent = yield* NetworkRequest.next(page, { url })
+            // The document commits on its body, which the server sends whole, but its response hasn't ended
+            yield* page.goto(url)
+            const ended = yield* NetworkRequest.end(page, yield* sent)
+            const next = yield* page.goto(yield* fixture("<title>next</title>")).pipe(Effect.forkScoped)
+            const kept = keepsCutOffDocumentBody[name as keyof typeof keepsCutOffDocumentBody]
+            if (!kept) {
+              // The next commit cuts the load off, and its request ends then as aborted, before its response ends
+              yield* Fiber.join(next)
+              const end = yield* ended.pipe(Deadline.within("1 second"))
+              assert.strictEqual(end._tag, "Failed")
+              if (end._tag === "Failed") assert.include(end.failure.errorText, "ABORTED")
+            } else {
+              // A recording on WebKit holds the navigation until the current document's load ends, to read its body
+              // (Q179), so the response ends while the navigation waits
+              yield* Fiber.join(next).pipe(Effect.timeoutOption("1 second"))
+            }
+            yield* Effect.promise(() => fetch(`${served.origin}/end${query}`))
+            yield* Fiber.join(next)
+            if (kept) assert.strictEqual((yield* ended.pipe(Deadline.within("1 second")))._tag, "Finished")
+            yield* har.exportHar(out)
+            const entries: ReadonlyArray<HarEntry> = JSON.parse(fs.readFileSync(out, "utf8")).log.entries
+            const entry = entries.find((entry) => entry.request.url === url)!
+            assert.isDefined(entry, entries.map((entry) => entry.request.url).join(", "))
+            assert.isUndefined(entry._incomplete)
+            assert.strictEqual(
+              entry.response.content.text,
+              kept ? `<title>unended</title><!--${" ".repeat(4096)}-->` : undefined
+            )
+          })),
         timeout
       )
 
@@ -997,6 +1041,38 @@ export const recordings = (name: string, backend: Layer.Layer<Browser.Browser, u
               line.type === "resource-snapshot" && new URL(line.snapshot.request.url).pathname === "/fixture" &&
               line.snapshot.response.status === 200
             ))
+          }),
+        timeout
+      )
+
+      it.effect(
+        "records the emulation its context was created with in a trace's header, and no secret",
+        () =>
+          Effect.gen(function*() {
+            // Stock WebKit sizes the window at a device scale of 1 and can't set the user agent
+            const deviceScaleFactor = (yield* fullySupports("emulation.viewport")) ? 2 : 1
+            const userAgent = (yield* supports("emulation.userAgent")) ? { userAgent: "custom-ua" } : {}
+            const out = path.join(directory(), "trace.zip")
+            yield* Effect.scoped(Effect.gen(function*() {
+              const context = yield* Browser.newContext({
+                emulation: {
+                  viewport: { width: 500, height: 600, deviceScaleFactor, mobile: false },
+                  ...userAgent,
+                  extraHTTPHeaders: { "x-secret": "secret-header" }
+                }
+              })
+              const page = yield* context.newPage
+              const trace = yield* Trace.record(page)
+              yield* trace.exportTrace(out)
+            }))
+            const files = yield* unzip(out)
+            assert.deepStrictEqual(lines(files.get("trace.trace"))[0].options, {
+              viewport: { width: 500, height: 600 },
+              deviceScaleFactor,
+              isMobile: false,
+              ...userAgent
+            })
+            for (const [name, content] of files) assert.notInclude(text(content), "secret-header", name)
           }),
         timeout
       )

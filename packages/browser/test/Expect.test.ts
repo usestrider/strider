@@ -15,9 +15,11 @@ import type * as Adapter from "../src/internal/adapter.ts"
 import * as BrowserImpl from "../src/internal/browser.ts"
 import * as BrowserClock from "../src/internal/browserClock.ts"
 import * as Engine from "../src/internal/engine.ts"
+import type * as Execution from "../src/internal/execution.ts"
 import * as ExpectImpl from "../src/internal/expect.ts"
 import * as Fake from "../src/internal/fake.ts"
 import * as Handles from "../src/internal/handles.ts"
+import * as Operation from "../src/internal/operation.ts"
 import * as Runtime from "../src/internal/runtime.ts"
 
 const observed = { matches: 2, visible: 2 }
@@ -350,6 +352,147 @@ describe("Expect URL call forms", () => {
       const expected: RegExp = runInNewContext("/^about:blank$/")
       yield* Expect.toHaveURL(page, expected)
     })).pipe(Effect.provide(Browser.layerTest(""))))
+})
+
+describe("Expect in the page while locator handlers are registered", () => {
+  it.effect("fails with its checks when its own deadline passes waiting for the handlers after a check", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      const expired = yield* Deferred.make<void>()
+      let rounds = 0
+      const expectation = yield* ExpectImpl.handlerURL(
+        page,
+        "https://example.test/",
+        undefined,
+        (_request, record) =>
+          ++rounds === 1
+            ? Effect.succeed<Engine.Response>({
+              _tag: "Expected",
+              passed: false,
+              observed: "about:blank",
+              changed: false
+            })
+            // The next round waits for another handler's callback past the deadline, as a busy page's would, and
+            // the handlers report their own wait's expiry as the round's deadline
+            : Deferred.await(expired).pipe(
+              Effect.andThen(Effect.fail<Execution.Failure>({
+                _tag: "Deadline",
+                error: record.timeout(Option.some("Waiting for another locator handler"))
+              }))
+            )
+      ).pipe(Deadline.within("100 millis"), Effect.flip, Effect.forkChild)
+      yield* TestClock.adjust("100 millis")
+      yield* Deferred.succeed(expired, undefined)
+      const error = yield* Fiber.join(expectation)
+      assert(Expect.isExpectationFailed(error), String(error))
+      assert.deepStrictEqual(error.history.map((entry) => entry.value), ["about:blank"])
+    })).pipe(Effect.provide(Browser.layerTest(""))))
+
+  it.effect("passes a Timeout a round raises after a check through unwrapped", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      const entered = yield* Deferred.make<void>()
+      let rounds = 0
+      let original: Deadline.Timeout | undefined
+      const callback = Effect.gen(function*() {
+        const record = yield* Operation.record
+        yield* Deferred.succeed(entered, undefined)
+        return yield* record.bound(Effect.never, () => Option.some("callback's own wait")).pipe(
+          Effect.tapError((error) =>
+            Effect.sync(() => {
+              original = error
+            })
+          )
+        )
+      }).pipe(Operation.named("Callback.wait"))
+      // The round raises the Timeout itself, not through the handlers' wait, whose own expiry is the round's
+      // deadline: what reaches the expectation as a Timeout is the step's and passes through.
+      const pending = yield* ExpectImpl.handlerURL(page, "https://example.test/", undefined, () =>
+        ++rounds === 1
+          ? Effect.succeed<Engine.Response>({
+            _tag: "Expected",
+            passed: false,
+            observed: "about:blank",
+            changed: false
+          })
+          : callback.pipe(Effect.andThen(Effect.die("The callback should time out")))).pipe(
+          Deadline.within("100 millis"),
+          Effect.flip,
+          Effect.forkChild
+        )
+      yield* Deferred.await(entered)
+      yield* TestClock.adjust("100 millis")
+      const error = yield* Fiber.join(pending)
+      assert.isDefined(original)
+      assert(Deadline.isTimeout(error), String(error))
+      assert.deepStrictEqual(error.hint, original!.hint)
+    })).pipe(Effect.provide(Browser.layerTest(""))))
+
+  it.effect("keeps a Timeout from a shorter deadline inside a check as the check's own", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      let rounds = 0
+      const error = yield* ExpectImpl.handlerURL(
+        page,
+        "https://example.test/",
+        undefined,
+        (_request, record) =>
+          ++rounds === 1
+            ? Effect.succeed<Engine.Response>({
+              _tag: "Expected",
+              passed: false,
+              observed: "about:blank",
+              changed: false
+            })
+            : Effect.fail(record.timeout(Option.some("a step's own deadline")))
+      ).pipe(
+        Deadline.within("100 millis"),
+        Effect.flip
+      )
+      assert(Deadline.isTimeout(error), String(error))
+    })).pipe(Effect.provide(Browser.layerTest(""))))
+})
+
+describe("Expect.toHaveURL waitUntil", () => {
+  it.effect("an immediately started URL wait selects the model before handler registration", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      const pending = yield* Expect.toHaveURL(page, "https://example.test/", { waitUntil: "load" }).pipe(
+        Effect.forkScoped({ startImmediately: true })
+      )
+      yield* page.addLocatorHandler(page.locator("#never"), () => Effect.die("Model wait invoked a handler"))
+      yield* page.goto("https://example.test/")
+      // The fake has no DOM engine: successful completion must come from the model watcher.
+      yield* Fiber.join(pending)
+    })).pipe(Effect.provide(Browser.layerTest(""))))
+
+  it.live("passes at commit unless set, before the document is ready", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      yield* Expect.toHaveURL(page, "https://example.test/")
+    })).pipe(Effect.provide(Browser.layerTest("-commit"))))
+
+  it.live("fails with the document's readiness when the URL matched but the document wasn't ready", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      yield* Expect.toHaveURL(page, "https://example.test/")
+      const error = yield* Expect.toHaveURL(page, "https://example.test/", { waitUntil: "domContentLoaded" }).pipe(
+        Deadline.within("100 millis"),
+        Effect.flip
+      )
+      assert(Expect.isExpectationFailed(error), String(error))
+      assert.strictEqual(error.condition, `to have the URL "https://example.test/" once its document is interactive`)
+      assert.deepStrictEqual(
+        Option.map(error.last, (entry) => entry.value),
+        Option.some({ url: "https://example.test/", readiness: "loading" })
+      )
+    })).pipe(Effect.provide(Browser.layerTest("-commit"))))
+
+  it.live("passes once the document with the URL is loaded", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      yield* Expect.toHaveURL(page, "https://example.test/", { waitUntil: "load" })
+    })).pipe(Effect.provide(Browser.layerTest("-commit--load"))))
 })
 
 describe("Expect.withChecks", () => {

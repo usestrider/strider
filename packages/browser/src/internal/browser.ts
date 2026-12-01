@@ -42,6 +42,7 @@ import * as StorageState from "../StorageState.ts"
 import * as Target from "../Target.ts"
 import * as Url from "../Url.ts"
 import * as UserContext from "../UserContext.ts"
+import * as WebSocketObservation from "../WebSocketObservation.ts"
 import * as WebSocketRoute from "../WebSocketRoute.ts"
 import * as Access from "./access.ts"
 import type * as Adapter from "./adapter.ts"
@@ -71,6 +72,7 @@ import * as Storage from "./storage.ts"
 import * as StorageStates from "./storageState.ts"
 import * as UrlPattern from "./urlPattern.ts"
 import * as Watchable from "./watchable.ts"
+import * as WebSocketObservations from "./webSocketObservations.ts"
 import * as WebSocketRoutes from "./webSocketRoutes.ts"
 import * as WorkerImpl from "./worker.ts"
 
@@ -260,7 +262,9 @@ const makeContext = (
         (options?.phase ?? "request") as P,
         options?.times
       )) as UserContext.UserContext["route"],
-    routeWebSocket: (pattern, handler, options) => WebSocketRoutes.register(runtime, entry, handler, pattern, options),
+    routeWebSocket: (pattern, handler, options) =>
+      WebSocketRoutes.register(runtime, entry, undefined, handler, pattern, options),
+    observeWebSockets: (options) => WebSocketObservations.register(runtime, entry, undefined, options),
     exposeBinding: (name, schemas, handler) => Bindings.expose(runtime, entry, undefined, name, schemas, handler),
     addInitScript: (script, options) =>
       InitScripts.add({ runtime, scope: declared, operation: "UserContext.addInitScript" }, entry.id, script, options),
@@ -415,6 +419,13 @@ const makeDeniedContext = (
       Effect.fail(
         new WebSocketRoute.WebSocketRouteError({
           reason: notPermitted("UserContext.routeWebSocket"),
+          diagnostics: Operation.diagnostics(id())
+        })
+      ),
+    observeWebSockets: () =>
+      Effect.fail(
+        new WebSocketObservation.WebSocketObservationError({
+          reason: notPermitted("UserContext.observeWebSockets"),
           diagnostics: Operation.diagnostics(id())
         })
       ),
@@ -732,7 +743,8 @@ export const make = Effect.fnUntraced(function*(model: Model.Model) {
             operation,
             new StorageState.Incompatible({
               partitions,
-              hint: `${runtime.backend} can't set a partitioned cookie (cookies.partitioned)`
+              hint: `${runtime.backend} can't set a cookie in these partitions (cookies.partitioned, or ` +
+                `cookies.partitioned.crossSiteAncestor for one with a cross-site ancestor)`
             }),
             id
           ))
@@ -852,6 +864,11 @@ export const make = Effect.fnUntraced(function*(model: Model.Model) {
             acceptInsecureCerts: options?.acceptInsecureCerts ?? false,
             reclaimable,
             focusEmulated: options?.focus === "emulated",
+            // A viewport without a scale declares the default of 1; with no viewport, the context takes the scale of a
+            // viewport for every context
+            deviceScaleFactor: options?.emulation?.viewport === undefined
+              ? undefined
+              : options.emulation.viewport.deviceScaleFactor ?? 1,
             requestTiming: options?.requestTiming,
             requestSizes: options?.requestSizes
           })).pipe(
@@ -980,6 +997,14 @@ export const make = Effect.fnUntraced(function*(model: Model.Model) {
             : contextError(operation, asContextReason(Target.isTargetGone(error) ? error : error.reason), id)
         ))
       }
+      // What a trace's header states of it; a reclaim that fails before it commits restores the earlier setup's
+      const priorCreated = entry.created
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => {
+          if (!committed()) entry.created = priorCreated
+        })
+      )
+      entry.created = Emulation.created(options?.emulation)
       // Added after every declaration the context holds for its life, so it runs before their releases
       yield* Effect.addFinalizer(() =>
         Effect.sync(() => {
@@ -1170,7 +1195,8 @@ export const layer = <E, R>(
  * The layer a backend's launch builds: `layer`, whose default context takes `defaultContext` for the connection's
  * life. An option only creating a context sets is refused before the browser starts, unless the launch has set it
  * and taken it out. A proxy is the launch's to set: it's validated, checked against what the backend's launch can
- * apply (`refuseProxy`), and handed to `connect`.
+ * apply (`refuseProxy`), and handed to `connect`. What else the backend's launch can't apply to the default context is
+ * refused before the browser starts too (`refuseDefault`).
  */
 export const layerLaunched = <E, R>(
   backend: string,
@@ -1180,7 +1206,8 @@ export const layerLaunched = <E, R>(
     Adapter.AdapterConnection,
     E,
     R
-  >
+  >,
+  refuseDefault?: (options: UserContext.Options) => Reason.Unsupported | undefined
 ): Layer.Layer<
   Browser.Browser,
   E | UserContext.UserContextError | Deadline.Timeout,
@@ -1191,7 +1218,7 @@ export const layerLaunched = <E, R>(
     const refuse = (reason: UserContext.UserContextErrorReason) =>
       Effect.flatMap(Operation.record, ({ id }) => Effect.fail(contextError("Browser.launch", reason, id)))
         .pipe(Operation.named("Browser.launch"))
-    const refused = creationOnly(rest, backend)
+    const refused = creationOnly(rest, backend) ?? refuseDefault?.(rest)
     if (refused !== undefined) return yield* refuse(refused)
     let proxy: Adapter.ProxyOptions | undefined
     if (requested !== undefined) {

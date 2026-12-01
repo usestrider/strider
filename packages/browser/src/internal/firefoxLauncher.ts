@@ -32,6 +32,8 @@ export interface Settings {
   readonly profile?: Profile | undefined
   /** The profile's preferences, when a `LaunchProfile` value gives them; otherwise the named profile's. */
   readonly profilePrefs?: Prefs | undefined
+  /** The caller's preferences, written after every other, so their values win. */
+  readonly prefs?: Prefs | undefined
   /** Added after ours. */
   readonly args?: ReadonlyArray<string> | undefined
   /** A profile directory the caller owns, never deleted; otherwise a temporary one. */
@@ -78,7 +80,8 @@ export const headlessPointerPrefs: Prefs = {
 
 /**
  * The preferences a launch writes after the caller's `user.js` lines: the profile's, and when headless, its pointer's,
- * unless the profile sets them. The defaults a caller's line overrides, `untaggedPdfPrefs`, go before those lines.
+ * unless the profile sets them; then the caller's `prefs`, over all of them. The defaults a caller's line or `prefs`
+ * overrides, `untaggedPdfPrefs`, go before those lines.
  */
 export const prefsFor = (options: Settings): Prefs => {
   const profile = {
@@ -86,14 +89,17 @@ export const prefsFor = (options: Settings): Prefs => {
     ...loopbackProxyPrefs,
     ...testUtilsPrefs
   }
-  return options.headless ?? true ? { ...headlessPointerPrefs, ...profile } : profile
+  return {
+    ...(options.headless ?? true ? { ...headlessPointerPrefs, ...profile } : profile),
+    ...options.prefs
+  }
 }
 
 /**
  * Prints untagged PDFs, as Strider asks for and declares on Firefox. With tagging on, Firefox's default, each print
  * builds an accessibility tree of the page's print copy to tag the PDF, and Firefox 158's parent process can refuse
  * the content process's message announcing that tree and kill the content process mid-print. Written before the
- * caller's `user.js` lines, so a line of theirs, or a profile's own preference, sets it otherwise.
+ * caller's `user.js` lines, so a line of theirs, a profile's own preference, or the launch's `prefs` sets it otherwise.
  */
 export const untaggedPdfPrefs: Prefs = { "accessibility.tagged_pdf_output.enabled": false }
 

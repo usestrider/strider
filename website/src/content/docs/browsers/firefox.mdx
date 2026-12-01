@@ -42,8 +42,8 @@ const AdasFirefox = Firefox.layer({
   `TestUtils` global that [`page.collectGarbage`](/docs/api/browser/Page#Page.collectGarbage) calls. A page's own
   scripts can see it too, and a page that removes it, in any of its frames, makes `collectGarbage` fail with
   `Unsupported`.
-- Every launch also writes `accessibility.tagged_pdf_output.enabled` as `false`, unless the profile, or a line of
-  your own in a `userDataDir`'s `user.js`, sets it: Firefox's PDFs are untagged, as
+- Every launch also writes `accessibility.tagged_pdf_output.enabled` as `false`, unless the profile, your
+  [`prefs`](#preferences), or a line of your own in a `userDataDir`'s `user.js` sets it: Firefox's PDFs are untagged, as
   [`page.pdf`](/docs/api/browser/Page#Page.pdf) asks for, and printing builds no accessibility tree for them.
 - No endpoint within 30 seconds fails the layer with [`ConnectionFailed`](/docs/api/browser/Browser#ConnectionFailed), or
   [`ProcessExited`](/docs/api/browser/Browser#ProcessExited) if Firefox exited.
@@ -55,11 +55,34 @@ const AdasFirefox = Firefox.layer({
   background timer throttling, for pages that run side by side.
 - A `userDataDir` of your own is never deleted. Its `user.js` keeps its own preferences; Strider's go in a block
   after them, and its defaults, such as `accessibility.tagged_pdf_output.enabled`, in a block before them, so a line
-  of yours sets them otherwise. Both blocks are replaced at each launch. Firefox saves the preferences a launch writes, the headless pointer
-  preferences included, into the directory's `prefs.js`, so a later launch in that directory keeps them, a launch
+  of yours sets them otherwise. Both blocks are replaced at each launch. Firefox saves the preferences a launch writes,
+  the headless pointer preferences and your `prefs` included, into the directory's `prefs.js`, so a later launch in
+  that directory keeps them, a launch
   with a window too.
 - Closing the layer's scope asks Firefox to quit and waits up to five seconds for it to exit, since Firefox writes
   cookies and localStorage to the profile as it quits. A Firefox still running after that is stopped with signals.
+
+### Preferences
+
+`prefs` sets Firefox preferences of your own, by the names `about:config` lists, to a string, a number, or a boolean
+each. Here, the page is drawn at 1.5 device pixels per CSS pixel:
+
+```ts
+import { NodeServices, NodeSocket } from "@effect/platform-node"
+import { Firefox } from "@usestrider/browser/firefox"
+import { Layer } from "effect"
+
+const ZoomedFirefox = Firefox.layer({
+  executablePath: "/usr/bin/firefox",
+  prefs: { "layout.css.devPixelsPerPx": "1.5" }
+}).pipe(Layer.provide([NodeServices.layer, NodeSocket.layerWebSocketConstructor]))
+```
+
+- They're written to `user.js` after the launch profile's preferences and Strider's own, so where they name the same
+  preference, yours wins. Overriding one of Strider's turns off what it gives: `dom.testing.testutils.enabled: false`
+  makes [`page.collectGarbage`](/docs/api/browser/Page#Page.collectGarbage) fail.
+- Only Firefox's layer takes them; Chromium and WebKit have no preferences to set.
+- In a `userDataDir`, Firefox saves them into `prefs.js` with the rest, so a later launch there keeps them.
 
 ## Pages as windows
 
@@ -170,6 +193,10 @@ messages as its owner frame's, so while a frame has one running, a message from 
 **Stack frames have no script id,** since Firefox sends none, so a console message's or an exception's frames and
 location have `scriptId` `none`. The capability `console.scriptIds` is `unsupported` here.
 
+**Every request's cause is `Other`,** since Firefox reports every request's initiator as `other`, so a request's
+[`cause`](/docs/events/request-origins#the-cause) names no markup or script. The capability
+`requests.cause` is `partial` here.
+
 **[`servedBy`](/docs/events/network#response-sources) is `"cacheOrServiceWorker"`** for both: Firefox can't tell them apart. A script reused from the memory
 cache shows up as a request.
 
@@ -199,7 +226,7 @@ frame's to its right edge as it leaves, so every document it crosses, frames nes
 [`page.mouse`](/docs/pages/actions#the-keyboard-and-the-mouse) move outside the frame isn't sent, and the release is sent at the
 pointer's last point inside it.
 
-**[Routes](/docs/events/routes) do less.** No sending a request to a new URL, no fulfilling at the response phase
+**[Routes](/docs/events/routes) do less.** No sending a request to a new URL unless it is a navigation that keeps its scheme and host, no fulfilling at the response phase
 (changing status and headers works), and no abort reason but `"failed"`: a decision Firefox can't apply fails with
 `Unsupported`, and the request continues as it was.
 

@@ -35,7 +35,7 @@ import type * as PageNavigation from "../PageNavigation.ts"
 import type * as CdpConnection from "../protocol/CdpConnection.ts"
 import type * as Protocol from "../protocol/Protocol.ts"
 import type * as Transport from "../protocol/Transport.ts"
-import type * as Reason from "../Reason.ts"
+import * as Reason from "../Reason.ts"
 import type * as Route from "../Route.ts"
 import type * as Target from "../Target.ts"
 import type * as UncaughtException from "../UncaughtException.ts"
@@ -108,6 +108,15 @@ export const makeIds = (): Ids => {
 
 /** Now, on the live monotonic clock, in nanoseconds. */
 export const now: () => MonotonicInstant.MonotonicInstant = BrowserClock.now
+
+/** What `observeWebSockets`'s page script can't see, the same on every backend (`networkConnections.script`). */
+export const scriptConnectionLimitations: ReadonlyArray<string> = [
+  "explicit script consent; only sockets opened after registration, through the constructor it replaced",
+  "no saved constructors, WebSocketStream, shared or service workers, EventSource, or sockets a route mocks",
+  "messages as the page sends and receives them, not wire frames; one over 1 MiB is Omitted",
+  "a failed handshake has a fixed message; a flood past the report bound fails frames with EventOverflow",
+  "page scripts can see and interfere with the replacement"
+]
 
 // ── Facts ─────────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -210,6 +219,15 @@ export interface NodeBinding {
  * A protocol-neutral observation about the model, in L1's ids. Facts that interpret protocol traffic carry
  * `evidence`: the events behind them.
  */
+/**
+ * How a dialog closed, as the browser reported it: accepted, with the text a prompt was answered with; dismissed; or
+ * unknown, when the backend reports a close but not its answer, as stock WebKit doesn't for one Strider didn't answer.
+ */
+export type PromptOutcome =
+  | { readonly _tag: "Accepted"; readonly text: Option.Option<string> }
+  | { readonly _tag: "Dismissed" }
+  | { readonly _tag: "Unknown" }
+
 export type Fact =
   | {
     readonly _tag: "UserContextAdded"
@@ -314,6 +332,13 @@ export type Fact =
     readonly navigation: PageNavigation.Id
   }
   | { readonly _tag: "RequestSent"; readonly request: NetworkRequest.NetworkRequest }
+  /**
+   * A hop named before its request event, as when a Fetch pause comes before it: the hop's `RequestSent` follows,
+   * or its `HopWithdrawn` if the request event never comes.
+   */
+  | { readonly _tag: "HopIssued"; readonly hop: NetworkRequest.HopId }
+  /** A hop `HopIssued` named whose request event won't come: `targetClosed` when its page or target ended. */
+  | { readonly _tag: "HopWithdrawn"; readonly hop: NetworkRequest.HopId; readonly targetClosed: boolean }
   | { readonly _tag: "HopSizes"; readonly hop: NetworkRequest.HopId; readonly sizes: NetworkRequest.Sizes }
   | { readonly _tag: "HopTiming"; readonly hop: NetworkRequest.HopId; readonly timing: NetworkRequest.Timing }
   | { readonly _tag: "ResponseReceived"; readonly response: NetworkResponse.NetworkResponse }
@@ -373,8 +398,13 @@ export type Fact =
   | {
     readonly _tag: "PromptClosed"
     readonly prompt: Dialog.PromptId
-    readonly accepted: boolean
-    readonly userText: Option.Option<string>
+    readonly outcome: PromptOutcome
+    /**
+     * The adapter knows Strider's answer didn't close the dialog, as when the browser found no dialog to answer, so
+     * the close is attributed to `Outside` whatever decision was recorded. Absent where the browser's close event
+     * can't tell.
+     */
+    readonly outside?: boolean | undefined
   }
   | {
     readonly _tag: "DownloadStarted"
@@ -858,7 +888,8 @@ export interface Cookie {
   readonly sameSite: Option.Option<"Strict" | "Lax" | "None">
   /**
    * A partitioned cookie's partition: its top-level site, and whether a cross-site frame set it where the backend
-   * says (`cookies.partitioned`).
+   * says (`cookies.partitioned.crossSiteAncestor`). `None` where the backend doesn't report a listed cookie's
+   * partition (`cookies.partitioned.reported`), except in a list of one partition's cookies.
    */
   readonly partitionKey: Option.Option<{
     readonly topLevelSite: string
@@ -892,6 +923,11 @@ export interface UserContextOptions {
    * keeps them rendering.
    */
   readonly focusEmulated?: boolean | undefined
+  /**
+   * The device scale factor the context's viewport is declared with as it's created, for a backend that can set one
+   * only as a context starts.
+   */
+  readonly deviceScaleFactor?: number | undefined
   readonly proxy: Option.Option<ProxyOptions>
   /** The loopback port of the context's client certificate proxy, which its HTTPS traffic must go through. */
   readonly certificateProxy?: Option.Option<number> | undefined
@@ -1000,7 +1036,8 @@ export const unsent = (error: AdapterError): AdapterError => new AdapterError({ 
 
 /**
  * An adapter error for a protocol failure. A command the browser doesn't implement is `Unsupported`, named by
- * its method, as every missing capability is; anything else is `Protocol`.
+ * its method, as every missing capability is; a time zone the browser refuses is `InvalidInput` naming
+ * `timezone`; anything else is `Protocol`.
  */
 export const protocolError = (error: Protocol.ProtocolError): AdapterError =>
   new AdapterError({
@@ -1010,8 +1047,24 @@ export const protocolError = (error: Protocol.ProtocolError): AdapterError =>
         capability: error.reason.method,
         hint: "This browser doesn't implement it"
       }
+      : refusedTimeZone(error.reason)
+      ? new Reason.InvalidInput({
+        input: "timezone",
+        expected: "a time zone this browser knows",
+        hint: `the browser refused it: ${error.reason.description}`
+      })
       : { _tag: "Protocol", error }
   })
+
+/**
+ * Whether the browser refused a time zone override's zone as invalid: Chromium's "Invalid timezone id" and
+ * Firefox's `invalid argument`. Strider checks a zone against its own table first, so this is one the browser's
+ * time zone data doesn't have, such as a name newer than it. Any other failure of the command stays a protocol
+ * failure.
+ */
+const refusedTimeZone = (reason: Protocol.ProtocolError["reason"]): reason is Protocol.Rejected =>
+  reason._tag === "Rejected" && reason.reason === "InvalidArgument" &&
+  (reason.method === "Emulation.setTimezoneOverride" || reason.method === "emulation.setTimezoneOverride")
 
 // ── The contract ──────────────────────────────────────────────────────────────────────────────────────────
 
@@ -1252,7 +1305,16 @@ export interface AdapterConnection {
     ref: Authenticator
   ) => Effect.Effect<ReadonlyArray<WebAuthn.Credential>, AdapterError>
   readonly updateAuthenticator: (ref: Authenticator, update: AuthenticatorUpdate) => Effect.Effect<void, AdapterError>
-  readonly cookies: (context: UserContext.Id) => Effect.Effect<ReadonlyArray<Cookie>, AdapterError>
+  /**
+   * The context's cookies; with `within`, a top-level site, at least those in that site's partition. Where the
+   * backend doesn't report a listed cookie's partition (`cookies.partitioned.reported`), `within` lists only that
+   * partition and the site's own unpartitioned cookies: a cookie it can tell is in the partition has its key, and one
+   * it can't tell apart has none.
+   */
+  readonly cookies: (
+    context: UserContext.Id,
+    within?: string | undefined
+  ) => Effect.Effect<ReadonlyArray<Cookie>, AdapterError>
   readonly setCookies: (context: UserContext.Id, cookies: ReadonlyArray<Cookie>) => Effect.Effect<void, AdapterError>
   /** Deletes these cookies, each the one of its name, domain, path, and partition. */
   readonly deleteCookies: (

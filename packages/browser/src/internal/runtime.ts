@@ -119,8 +119,11 @@ export const roundCap = (left: number): number => Math.max(0, left > 1000 ? 1000
 export type SendFailure =
   | Exclude<Operation.Failure, { readonly _tag: "Timeout" }>
   | { readonly _tag: "Reason"; readonly reason: Reason.PromptBlocking }
-  /** The deadline passed; `hint` says why when the page never had a document to send to. */
-  | { readonly _tag: "Deadline"; readonly hint?: string | undefined }
+  /**
+   * The deadline passed; `hint` says why when the page never had a document to send to, and `error` is the
+   * operation's `Timeout` when a wait outside the page ran out.
+   */
+  | { readonly _tag: "Deadline"; readonly hint?: string | undefined; readonly error?: Deadline.Timeout | undefined }
 
 /** The reason for an operation on a page whose open dialog nothing will decide. */
 export const promptBlocking = (prompt: Model.UndecidedPrompt, dispatched: boolean): Reason.PromptBlocking =>
