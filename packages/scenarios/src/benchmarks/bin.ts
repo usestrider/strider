@@ -207,10 +207,12 @@ const captureArguments = (library: string) => {
 }
 // Diagnostic only: the Chromium processes alive right before a shutdown sample, by --type.
 const logTree = (library: string) => {
+  const started = performance.now()
   const types: Record<string, number> = {}
   const visit = (pid: number) => {
     try {
-      const argv = fs.readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0").filter(Boolean)
+      // Chromium rewrites its children's command lines into one space-separated string.
+      const argv = fs.readFileSync(`/proc/${pid}/cmdline`, "utf8").split(/[\0 ]/).filter(Boolean)
       if (path.basename(fs.readlinkSync(`/proc/${pid}/exe`)).includes("chromium")) {
         const type = argv.find((arg) => arg.startsWith("--type="))?.slice(7) ?? "browser"
         const sub = argv.find((arg) => arg.startsWith("--utility-sub-type="))?.slice(19)
@@ -225,7 +227,7 @@ const logTree = (library: string) => {
   }
   visit(process.pid)
   const total = Object.values(types).reduce((a, b) => a + b, 0)
-  process.stdout.write(`\nTREE ${JSON.stringify({ library, total, types })}\n`)
+  process.stdout.write(`\nTREE ${JSON.stringify({ library, total, types, ms: Math.round((performance.now() - started) * 100) / 100 })}\n`)
 }
 const makeRuntime = () =>
   ManagedRuntime.make(
