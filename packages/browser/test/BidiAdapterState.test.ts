@@ -2308,6 +2308,82 @@ describe("BidiAdapter state", () => {
       assert.isEmpty(page.pendingTerminals)
     }))
 
+  for (const order of ["before", "after"] as const) {
+    it.effect(`separates a same-URL navigation whose own document request arrives ${order} its start`, () =>
+      Effect.gen(function*() {
+        const { facts, state } = yield* withPage()
+        const url = "http://example.test/next"
+        const handlers = Network.register(Navigation.register(Kit.handlers<State.Event>()))
+        const event = (method: string, navigation: string, timestamp: number) =>
+          handlers.apply(method, {
+            context: "C1",
+            navigation,
+            url,
+            timestamp,
+            redirectCount: 0,
+            isBlocked: false,
+            request: { request: navigation, url, method: "GET", headers: [], destination: "document", bodySize: 0 }
+          }, { state })
+        event("browsingContext.navigationStarted", "A", 10)
+        const first = state.navigations.get("A")!.id
+        event("network.beforeRequestSent", "A", 11)
+        if (order === "before") event("network.beforeRequestSent", "B", 21)
+        event("browsingContext.navigationStarted", "B", 20)
+        if (order === "after") event("network.beforeRequestSent", "B", 21)
+        event("browsingContext.navigationCommitted", "B", 30)
+        yield* state.buffer.flush
+        const ended = facts.filter((fact) => fact._tag === "NavigationEnded").filter((fact) =>
+          fact.navigation === first
+        )
+        assert.deepStrictEqual(ended.map((fact) => fact.outcome._tag), ["Superseded"])
+      }))
+  }
+
+  it.effect("attributes a redirected error page to the new navigation even when an earlier navigation failed at that URL", () =>
+    Effect.gen(function*() {
+      const { facts, page, state } = yield* withPage()
+      const failing = "https://example.test/untrusted"
+      const url = "http://example.test/redirect"
+      const errorUrl = "about:certerror?e=nssBadCert&u=" + encodeURIComponent(failing)
+      const handlers = Network.register(Navigation.register(Kit.handlers<State.Event>()))
+      const event = (method: string, navigation: string, eventUrl: string, timestamp: number) =>
+        handlers.apply(method, { context: "C1", navigation, url: eventUrl, timestamp }, { state })
+      event("browsingContext.navigationStarted", "old", failing, 1)
+      event("browsingContext.navigationFailed", "old", failing, 2)
+      event("browsingContext.navigationStarted", "new", url, 3)
+      const navigation = state.navigations.get("new")!.id
+      const request = {
+        context: "C1",
+        navigation: "new",
+        timestamp: 4,
+        redirectCount: 0,
+        isBlocked: false,
+        request: { request: "redirect", url, method: "GET", headers: [], destination: "document", bodySize: 0 }
+      }
+      handlers.apply("network.beforeRequestSent", request, { state })
+      handlers.apply("network.responseStarted", {
+        ...request,
+        response: { url, status: 302, statusText: "Found", protocol: "HTTP/1.1", headers: [], fromCache: false }
+      }, { state })
+      handlers.apply("network.beforeRequestSent", {
+        ...request,
+        timestamp: 5,
+        redirectCount: 1,
+        request: { ...request.request, url: failing }
+      }, { state })
+      event("browsingContext.navigationCommitted", "new", errorUrl, 6)
+      yield* state.buffer.flush
+      const committed = facts.find((fact) => fact._tag === "DocumentCommitted" && fact.document === page.document!.id)
+      assert.deepStrictEqual(committed?._tag === "DocumentCommitted" && committed.createdBy, {
+        _tag: "ErrorPage",
+        navigation
+      })
+      const ended = facts.filter((fact) => fact._tag === "NavigationEnded").filter((fact) =>
+        fact.navigation === navigation
+      )
+      assert.deepStrictEqual(ended.map((fact) => fact.outcome._tag), ["Failed"])
+    }))
+
   // Reduced from Firefox 158 following a goto that failed on a self-signed certificate with a second goto: the
   // interrupted command rejects, A starts with its document request and response, and B starts the same URL again
   // with no request of its own and no stale load before it. B commits A's document, and the command replies with A.
