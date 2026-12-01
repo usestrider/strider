@@ -127,4 +127,48 @@ describe("WebKit navigation of a page attached while it loads", () => {
         "the command must commit its own document, not the earlier load of the same URL"
       )
     }))
+
+  // Stock WebKitGTK 2.54.1 commits a commanded about:blank with `Page.frameNavigated` and no
+  // `Network.requestWillBeSent`: an about: URL loads as an empty document, with no resource load
+  it.effect("takes the pending command for an about:blank commit, which has no request", () =>
+    Effect.gen(function*() {
+      const ids = Kit.makeIds()
+      const facts: Array<Adapter.Fact> = []
+      const buffer = yield* Kit.makeFactBuffer((fact) => Effect.sync(() => void facts.push(fact)))
+      const page = { id: ids.navigable(), context: {}, ended: false } as unknown as State.PageEntry
+      const session = { key: "inspector:page-1" } as unknown as State.TargetEntry["session"]
+      const target = { page, session, ended: false } as State.TargetEntry
+      const frame = {
+        frameId: "",
+        id: page.id,
+        page,
+        parent: undefined,
+        children: new Set(),
+        document: undefined,
+        expected: Kit.makeExpectations(),
+        navigations: new Map(),
+        removed: false
+      } as unknown as State.FrameEntry
+      frame.frameId = State.frameKey(target, "F1")
+      const state = {
+        ids,
+        buffer,
+        frames: new Map([[frame.frameId, frame]]),
+        navigables: new Map([[frame.id, frame]]),
+        documents: new Map(),
+        navigations: new Map(),
+        errorLoaders: new Map(),
+        errorPageFor: new Map()
+      } as unknown as State.State
+      const expected = Kit.expect(state.ids, frame.expected, "about:blank")
+      const handlers = Navigation.register(Kit.handlers<State.Event>())
+      handlers.apply("Page.frameNavigated", {
+        frame: { id: "F1", loaderId: "BLANK", url: "about:blank", securityOrigin: "", mimeType: "text/html" }
+      }, { state, target } as unknown as State.Event)
+      yield* buffer.flush
+      const ended = facts.filter((fact): fact is Extract<Adapter.Fact, { _tag: "NavigationEnded" }> =>
+        fact._tag === "NavigationEnded" && fact.navigation === expected
+      )
+      assert.deepStrictEqual(ended.map((fact) => fact.outcome._tag), ["Committed"])
+    }))
 })
