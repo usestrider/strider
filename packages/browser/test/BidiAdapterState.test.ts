@@ -2105,6 +2105,92 @@ describe("BidiAdapter state", () => {
       assert.isEmpty(page.pendingTerminals)
     }))
 
+  // Reduced from Firefox 158 following a goto that failed on a self-signed certificate with a second goto: the
+  // interrupted command rejects, A starts with its document request and response, and B starts the same URL again
+  // with no request of its own and no stale load before it. B commits A's document, and the command replies with A.
+  it.effect("correlates Firefox's restart of a navigation that follows an interrupted one, with no stale load", () =>
+    Effect.gen(function*() {
+      const prior = "http://proxy.test/socket"
+      const failing = "https://proxy.test/"
+      const url = "http://127.0.0.1/socks5-loopback"
+      const entered = [yield* Deferred.make<void>(), yield* Deferred.make<void>()] as const
+      const release = [yield* Deferred.make<void>(), yield* Deferred.make<void>()] as const
+      let calls = 0
+      const { facts, page, state } = yield* withPage({
+        "browsingContext.navigate": Effect.suspend(() => {
+          const call = calls++
+          return Effect.gen(function*() {
+            yield* Deferred.succeed(entered[call]!, undefined)
+            yield* Deferred.await(release[call]!)
+            if (call === 1) return { navigation: "A", url }
+            return yield* Effect.fail(
+              new Protocol.ProtocolError({
+                reason: new Protocol.Rejected({
+                  method: "browsingContext.navigate",
+                  reason: "Unrecognized",
+                  code: "unknown error",
+                  description: "A new navigation interrupted an unfinished navigation"
+                })
+              })
+            )
+          })
+        })
+      })
+      const handlers = Contexts.register(Network.register(Navigation.register(Kit.handlers<State.Event>())))
+      const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+      const info = (navigation: string, timestamp: number, eventUrl = url) => ({
+        context: "C1",
+        navigation,
+        url: eventUrl,
+        timestamp
+      })
+      const request = (navigation: string, id: string, timestamp: number, eventUrl = url) => ({
+        ...info(navigation, timestamp, eventUrl),
+        redirectCount: 0,
+        isBlocked: false,
+        request: { request: id, url: eventUrl, method: "GET", headers: [], destination: "document", bodySize: 0 }
+      })
+      event("browsingContext.navigationStarted", info("prior", 100, prior))
+      event("browsingContext.navigationCommitted", info("prior", 110, prior))
+      const options = { referrer: Option.none(), referrerPolicy: Option.none() }
+      const interrupted = yield* Effect.forkChild(Navigation.navigate(state, page.id, failing, options))
+      yield* Deferred.await(entered[0])
+      event("browsingContext.navigationStarted", info("failing", 395, failing))
+      event("network.beforeRequestSent", request("failing", "certificate", 396, failing))
+      event("network.fetchError", {
+        ...request("failing", "certificate", 403, failing),
+        errorText: "SEC_ERROR_UNKNOWN_ISSUER"
+      })
+      const running = yield* Effect.forkChild(Navigation.navigate(state, page.id, url, options))
+      yield* Deferred.await(entered[1])
+      const reserved = page.expected.list.at(-1)!.id
+      event("browsingContext.navigationFailed", info("failing", 410, failing))
+      yield* Deferred.succeed(release[0], undefined)
+      yield* Fiber.join(interrupted)
+      event("browsingContext.navigationStarted", info("A", 424))
+      event("network.beforeRequestSent", request("A", "document", 425))
+      const response = { url, status: 200, statusText: "OK", protocol: "HTTP/1.1", headers: [], fromCache: false }
+      event("network.responseStarted", { ...request("A", "document", 433), response })
+      event("browsingContext.navigationStarted", info("B", 472))
+      event("network.responseCompleted", { ...request("A", "document", 475), response })
+      event("browsingContext.navigationCommitted", info("B", 486))
+      yield* Deferred.succeed(release[1], undefined)
+      assert.strictEqual(yield* Fiber.join(running), reserved)
+      yield* state.buffer.flush
+      const ends = facts.filter((fact) => fact._tag === "NavigationEnded").filter((fact) =>
+        fact.navigation === reserved
+      )
+      assert.deepStrictEqual(ends.map((fact) => fact.outcome._tag), ["Committed"])
+      const outcome = ends[0]!.outcome
+      if (outcome._tag === "Committed") {
+        assert.strictEqual(outcome.document, page.document!.id)
+        assert.deepStrictEqual(outcome.response, Option.some(state.requests.get("document")!.hop))
+      }
+      assert.strictEqual(page.document!.url, url)
+      assert.isEmpty(page.expected.list)
+      assert.isEmpty(page.commandNavigations)
+    }))
+
   for (const initial of [true, false]) {
     it.effect(`handles an early stale load ${initial ? "on the initial document" : "followed by a known identity start"}`, () =>
       Effect.gen(function*() {
