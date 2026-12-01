@@ -393,7 +393,11 @@ Adapter responsibilities:
     The destination cannot establish continuity alone. A distinct document request for the replacement
     identity establishes competition and splits it into a new logical navigation. Preserve the original request and single outcome across correlated identities;
     reject starts older than an observed newer start or commit. Clear aliases when their
-    navigation and outstanding command correlation end, and on context removal. A committed document retains the
+    navigation and outstanding command correlation end, and on context removal. Firefox can also commit the error
+    page of a failed navigation it was still loading under the identity of the navigation that overlaps it, and then
+    commit that navigation's own document under the same identity: an error page whose destination is the failed
+    navigation's, not the identity's, is the failed navigation's document, and the identity stays pending until its
+    own commit. A committed document retains the
     correlated start bounds for readiness until it is replaced; the retained completed failure keeps its identities
     until error-document attribution is settled.
 - **The initialization gate** (a `Latch`). Configure a target before its scripts run, then publish it as Ready:

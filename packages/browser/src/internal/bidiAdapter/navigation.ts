@@ -122,8 +122,9 @@ const readiness = (
 const committed = (state: State, navigable: NavigableEntry, params: BrowsingContext.NavigationInfo) => {
   const url = params.url ?? ""
   const bidi = params.navigation ?? `committed:${navigable.bidi}:${url}`
-  // A duplicate commit for the current document is not another document or outcome.
-  if (navigable.document?.navigation === bidi) return
+  // A duplicate commit for the current document is not another document or outcome; the same identity committing
+  // another URL is (see the earlier error page below).
+  if (navigable.document?.navigation === bidi && navigable.document.url === url) return
   const isError = errorPage(url)
   const known = state.navigations.get(bidi)
   const bound = navigable.commandNavigations.has(bidi)
@@ -132,6 +133,26 @@ const committed = (state: State, navigable: NavigableEntry, params: BrowsingCont
     (rejected.bidi === bidi || (bidi !== null && rejected.aliases?.has(bidi)) ||
       (rejected.bidi === undefined && navigable.navigationCommands.size === 0 &&
         Kit.normalize(rejected.url) === Kit.normalize(intended(url))))
+  if (
+    isError && known !== undefined && !known.ended && rejected !== undefined && rejected.id !== known.id &&
+    Kit.normalize(intended(url)) !== Kit.normalize(known.url) &&
+    Kit.normalize(intended(url)) === Kit.normalize(rejected.url)
+  ) {
+    // Firefox can commit the error page of an earlier navigation it was still loading under the identity of the
+    // one that overlaps it, then commit that one's own document under the same identity. An error page for the
+    // earlier failure's destination rather than this navigation's is the earlier one's document.
+    commit(
+      state,
+      navigable,
+      url,
+      originOf(url),
+      { _tag: "ErrorPage", navigation: rejected.id },
+      bidi,
+      "bidi:browsingContext.navigationCommitted"
+    )
+    navigable.failedNavigation = undefined
+    return
+  }
   if (isError && known === undefined && !bound) {
     if (
       navigable.pendingTerminals.some((event) =>
