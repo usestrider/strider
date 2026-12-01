@@ -6,6 +6,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices"
 import * as NodeSocket from "@effect/platform-node/NodeSocket"
 import { assert, describe, it, layer } from "@effect/vitest"
 import { Deadline } from "@usestrider/browser"
+import * as Clock from "effect/Clock"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
@@ -22,6 +23,7 @@ import * as Schedule from "effect/Schedule"
 import * as Sink from "effect/Sink"
 import * as Socket from "effect/socket/Socket"
 import * as Stream from "effect/Stream"
+import * as TestClock from "effect/testing/TestClock"
 import { readFile } from "node:fs/promises"
 import { inspect } from "node:util"
 import { vi } from "vitest"
@@ -554,6 +556,85 @@ describe("Chromium launcher", () => {
         assert(error.reason._tag === "ProcessExited")
         assert.deepStrictEqual(error.reason.code, Option.some(3))
         assert.include(error.reason.stderrTail, "broken profile")
+      }))
+
+    it.effect("hands a nonempty exited process group to the release after five seconds", () =>
+      Effect.gen(function*() {
+        const pid = 9000099
+        let groupAlive = true
+        let released = false
+        const kill = process.kill.bind(process)
+        const spy = vi.spyOn(process, "kill").mockImplementation((target, signal) => {
+          if (target !== -pid) return kill(target, signal)
+          if (groupAlive) return true
+          throw Object.assign(new Error("group gone"), { code: "ESRCH" })
+        })
+        const spawner = ChildProcessSpawner.make(() =>
+          Effect.gen(function*() {
+            yield* Effect.addFinalizer(() =>
+              Effect.sync(() => {
+                released = true
+              })
+            )
+            return ChildProcessSpawner.makeHandle({
+              pid: ChildProcessSpawner.ProcessId(pid),
+              exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+              isRunning: Effect.succeed(false),
+              kill: () => Effect.void,
+              stdin: Sink.drain,
+              stdout: Stream.empty,
+              stderr: Stream.empty,
+              all: Stream.empty,
+              getInputFd: () => Sink.drain,
+              getOutputFd: () => Stream.empty,
+              unref: Effect.succeed(Effect.void)
+            })
+          })
+        )
+        const clock = BrowserClock.fromClock(yield* Clock.Clock)
+        const closing = yield* Launch.spawn("/fake/browser", [], "/fake/profile", {}).pipe(
+          Effect.scoped,
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+          Effect.provideService(BrowserClock.CurrentClock, clock),
+          Effect.forkChild
+        )
+        yield* TestClock.adjust("5 seconds")
+        const releasedAtDeadline = released
+        // Let even a broken, uninterruptible poll finish before asserting, without leaving a hanging fiber.
+        groupAlive = false
+        yield* TestClock.adjust("10 millis")
+        yield* Fiber.join(closing).pipe(Effect.ensuring(Effect.sync(() => spy.mockRestore())))
+        assert.isTrue(releasedAtDeadline, "the five-second timeout did not hand cleanup to the process release")
+      }).pipe(Effect.provide(TestClock.layer())))
+
+    it.effect("does not signal a process group again after observing that it is gone", () =>
+      Effect.gen(function*() {
+        let pid: number | undefined
+        let observedGone = false
+        let signaledAfterGone = false
+        const kill = process.kill.bind(process)
+        const spy = vi.spyOn(process, "kill").mockImplementation((target, signal) => {
+          if (pid === undefined || target !== -pid) return kill(target, signal)
+          if (observedGone && signal !== 0) {
+            // The OS may reuse the group ID once the old group is gone. Record the unsafe signal without
+            // delivering it to another process, and let best-effort cleanup finish.
+            signaledAfterGone = true
+            throw Object.assign(new Error("group gone"), { code: "ESRCH" })
+          }
+          try {
+            return kill(target, signal)
+          } catch (error) {
+            if (signal === 0 && (error as NodeJS.ErrnoException).code === "ESRCH") observedGone = true
+            throw error
+          }
+        })
+        yield* Effect.gen(function*() {
+          const launched = yield* Launch.spawn("/bin/sh", ["-c", "sleep 30 >/dev/null 2>&1 & exit 0"], "/tmp", {})
+          pid = Number(launched.handle.pid)
+          yield* launched.handle.exitCode
+        }).pipe(Effect.scoped, Effect.ensuring(Effect.sync(() => spy.mockRestore())))
+        assert.isTrue(observedGone, "cleanup must observe that the original group has gone")
+        assert.isFalse(signaledAfterGone, "cleanup signaled an ID after observing that its process group was gone")
       }))
 
     it.effect("empties an exited browser's process group before the process release runs", () =>
