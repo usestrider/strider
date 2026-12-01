@@ -214,7 +214,10 @@ describe("integration-only source interception", () => {
       ["MISSING_DOCUMENT", "document-missing"],
       ["ENDED_DOCUMENT", "document-ended"],
       ["READY_DOCUMENT", "readiness-reached"],
-      ["LATE_DOCUMENT", "deadline"]
+      ["LATE_DOCUMENT", "deadline"],
+      ["EMPTY_DOCUMENT", "changes-ended"],
+      ["INTERRUPTED_DOCUMENT", "interrupted"],
+      ["COMMIT_DOCUMENT", "no-wait"]
     ])
     const operation = entries.find((entry) => entry.kind === "host-deadline")
     expect(waits[0]).toMatchObject({ operationId: JSON.parse(operation.payload).operationId, waitUntil: "load" })
@@ -241,6 +244,9 @@ describe("integration-only source interception", () => {
   })
   it("fails loudly if a transport changes instead of silently losing capture", () => {
     expect(() => instrument("changed", "/src/protocol/Transport.ts")).toThrow("no longer matches")
+    for (const name of ["navigated", "page", "fold"]) {
+      expect(() => instrument("changed", `/src/internal/${name}.ts`)).toThrow("no longer matches")
+    }
     expect(instrument("unchanged", "/src/internal/model.ts")).toBeUndefined()
   })
 })

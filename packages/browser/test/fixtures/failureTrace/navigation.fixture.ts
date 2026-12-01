@@ -1,5 +1,6 @@
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
+import * as Fiber from "effect/Fiber"
 import * as Option from "effect/Option"
 import * as Stream from "effect/Stream"
 import { expect, it } from "vitest"
@@ -12,7 +13,8 @@ import { modelFact } from "../../integration/navigationProbe.ts"
 const reached = (
   document: string,
   entry: Option.Option<{ changes: Stream.Stream<any>; ended: Deferred.Deferred<Target.CloseReason> }>,
-  deadline: Option.Option<number> = Option.none()
+  deadline: Option.Option<number> = Option.none(),
+  waitUntil: "load" | "commit" = "load"
 ) =>
   Navigated.reached(
     {
@@ -20,7 +22,7 @@ const reached = (
         Option.map(entry, (each) => ({ id: document, state: { changes: each.changes }, ended: each.ended }))
     } as any,
     { _tag: "Committed", id: `navigation-${document}`, document } as any,
-    "load",
+    waitUntil,
     deadline as any
   )
 
@@ -36,6 +38,15 @@ it("failing navigation probe retained", async () => {
     reached("READY_DOCUMENT", Option.some({ changes: Stream.make({ readiness: "complete" }), ended: open }))
   )
   await Effect.runPromise(reached("LATE_DOCUMENT", Option.some({ changes: Stream.never, ended: open }), Option.some(0)))
+  await Effect.runPromise(reached("EMPTY_DOCUMENT", Option.some({ changes: Stream.empty, ended: open })))
+  await Effect.runPromise(Effect.gen(function*() {
+    const subscribed = yield* Deferred.make<void>()
+    const changes = Stream.fromEffect(Deferred.succeed(subscribed, undefined)).pipe(Stream.flatMap(() => Stream.never))
+    const waiting = yield* reached("INTERRUPTED_DOCUMENT", Option.some({ changes, ended: open })).pipe(Effect.forkChild)
+    yield* Deferred.await(subscribed)
+    yield* Fiber.interrupt(waiting)
+  }))
+  await Effect.runPromise(reached("COMMIT_DOCUMENT", Option.none(), Option.none(), "commit"))
   modelFact({ _tag: "DocumentReadiness", document: "READY_DOCUMENT", readiness: "complete" }, {
     documents: new Map([["READY_DOCUMENT", {}]]),
     navigables: []
