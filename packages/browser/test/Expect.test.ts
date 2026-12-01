@@ -2,16 +2,23 @@
 import { assert, describe, it } from "@effect/vitest"
 import { Browser, Condition, Deadline, Expect, type Locator, Target } from "@usestrider/browser"
 import * as Clock from "effect/Clock"
+import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
+import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import * as Option from "effect/Option"
 import { TestClock } from "effect/testing"
 import { runInNewContext } from "node:vm"
+import { vi } from "vitest"
+import type * as Access from "../src/internal/access.ts"
 import type * as Adapter from "../src/internal/adapter.ts"
 import * as BrowserImpl from "../src/internal/browser.ts"
 import * as BrowserClock from "../src/internal/browserClock.ts"
 import * as Engine from "../src/internal/engine.ts"
+import * as ExpectImpl from "../src/internal/expect.ts"
 import * as Fake from "../src/internal/fake.ts"
+import * as Handles from "../src/internal/handles.ts"
+import * as Runtime from "../src/internal/runtime.ts"
 
 const observed = { matches: 2, visible: 2 }
 
@@ -342,5 +349,333 @@ describe("Expect URL call forms", () => {
       const page = yield* Browser.newPage()
       const expected: RegExp = runInNewContext("/^about:blank$/")
       yield* Expect.toHaveURL(page, expected)
+    })).pipe(Effect.provide(Browser.layerTest(""))))
+})
+
+describe("Expect.withChecks", () => {
+  it.effect("checks again every 100 ms unless set", () =>
+    Effect.gen(function*() {
+      const cadence = yield* Effect.service(ExpectImpl.CheckCadence)
+      assert.deepStrictEqual(cadence, { _tag: "Interval", interval: "100 millis" })
+    }))
+
+  for (const interval of [0, -5, Number.POSITIVE_INFINITY, Number.NaN]) {
+    it.effect(`fails an interval of ${interval} with InvalidInput when the expectation runs, before any check`, () =>
+      Effect.gen(function*() {
+        let reads = 0
+        const expectation = Expect.that(Effect.sync(() => ++reads), Condition.make("never", () => false)).pipe(
+          Expect.withChecks(Expect.Checks.interval(interval))
+        )
+        assert.strictEqual(reads, 0)
+        const error = yield* Effect.flip(expectation)
+        assert(Expect.isExpectError(error), String(error))
+        assert.strictEqual(error.reason._tag, "InvalidInput")
+        assert.strictEqual(error.operation, "Expect.withChecks")
+        assert.strictEqual(reads, 0)
+      }))
+  }
+
+  it.live("waits the interval it is given between checks", () =>
+    Effect.gen(function*() {
+      const at: Array<number> = []
+      const error = yield* Expect.that(
+        Effect.sync(() => at.push(Date.now())),
+        Condition.make("never", () => false)
+      ).pipe(Expect.withChecks(Expect.Checks.interval("150 millis")), Deadline.within("500 millis"), Effect.flip)
+      assert(Expect.isExpectationFailed(error), String(error))
+      assert.deepStrictEqual(error.checks.triggeredBy, ["initial", "interval"])
+      assert.isAtMost(at.length, 4)
+      for (let index = 1; index < at.length; index++) assert.isAtLeast(at[index]! - at[index - 1]!, 140)
+    }))
+
+  it.effect("waits again without checking when a mutation wait reaches its cap with no change", () =>
+    Effect.gen(function*() {
+      const clock = BrowserClock.fromClock(yield* Effect.service(Clock.Clock))
+      const caps: Array<number> = []
+      const layer = BrowserImpl.layer((sink) =>
+        Fake.connect([], {
+          info: new Browser.Info(Fake.info),
+          capabilities: new Browser.CapabilitySet({ entries: Fake.capabilities })
+        })(sink).pipe(Effect.map((adapter): Adapter.AdapterConnection => ({
+          ...adapter,
+          realm: () => Effect.succeed("cap-realm" as Target.RealmId),
+          evaluate: Effect.fnUntraced(function*(_realm, call) {
+            const answer = (value: unknown) =>
+              ({ _tag: "Value", value: { type: "string", value: JSON.stringify(value) } }) as const
+            if (call.functionDeclaration === Engine.install) return answer("installed")
+            const argument = call.arguments[0]
+            assert(argument?._tag === "Value" && argument.value.type === "string")
+            const request = JSON.parse(argument.value.value) as Engine.Request
+            if (request.op === "change") {
+              assert.strictEqual(request.signals, "mutations")
+              // No mutation comes: each wait answers unchanged at its cap
+              if (request.token !== null) {
+                caps.push(request.cap)
+                yield* clock.sleep(request.cap)
+              }
+              return answer({ _tag: "Watching", changed: false, token: request.next })
+            }
+            return answer({ _tag: "Watching", changed: false, token: "" })
+          })
+        })))
+      )
+      let reads = 0
+      const error = yield* Effect.scoped(Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        const pending = yield* Expect.that(Effect.sync(() => ++reads), Condition.make("never", () => false)).pipe(
+          Expect.withChecks(Expect.Checks.mutation(page)),
+          Deadline.within("3 seconds"),
+          Effect.flip,
+          Effect.forkChild
+        )
+        yield* TestClock.adjust("4 seconds")
+        return yield* Fiber.join(pending)
+      })).pipe(Effect.provide(layer), Effect.provideService(BrowserClock.CurrentClock, clock))
+      assert(Expect.isExpectationFailed(error), String(error))
+      assert.strictEqual(reads, 1)
+      assert.strictEqual(error.checks.count, 1)
+      assert.isAtLeast(caps.length, 3)
+      assert(caps.every((cap) => cap <= 1000))
+    }))
+
+  it.effect("ends at the deadline on a page that renders no frames", () =>
+    Effect.gen(function*() {
+      const clock = BrowserClock.fromClock(yield* Effect.service(Clock.Clock))
+      const changes: Array<Engine.Request> = []
+      const layer = BrowserImpl.layer((sink) =>
+        Fake.connect([], {
+          info: new Browser.Info(Fake.info),
+          capabilities: new Browser.CapabilitySet({ entries: Fake.capabilities })
+        })(sink).pipe(Effect.map((adapter): Adapter.AdapterConnection => ({
+          ...adapter,
+          realm: () => Effect.succeed("checks-realm" as Target.RealmId),
+          evaluate: Effect.fnUntraced(function*(_realm, call) {
+            const answer = (value: unknown) =>
+              ({ _tag: "Value", value: { type: "string", value: JSON.stringify(value) } }) as const
+            if (call.functionDeclaration === Engine.install) return answer("installed")
+            const argument = call.arguments[0]
+            assert(argument?._tag === "Value" && argument.value.type === "string")
+            const request = JSON.parse(argument.value.value) as Engine.Request
+            if (request.op === "change") {
+              changes.push(request)
+              // The arming answers; a wait for a frame that never comes never does
+              if (request.token !== null && request.cap > 0) return yield* Effect.never
+              return answer({ _tag: "Watching", changed: false, token: `t${changes.length}` })
+            }
+            return answer({ _tag: "Watching", changed: false, token: "" })
+          })
+        })))
+      )
+      const error = yield* Effect.scoped(Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        const pending = yield* Expect.that(Effect.succeed(false), Condition.make("true", (value: boolean) => value))
+          .pipe(
+            Expect.withChecks(Expect.Checks.animationFrame(page)),
+            Deadline.within("500 millis"),
+            Effect.flip,
+            Effect.forkChild
+          )
+        yield* TestClock.adjust("600 millis")
+        return yield* Fiber.join(pending)
+      })).pipe(Effect.provide(layer), Effect.provideService(BrowserClock.CurrentClock, clock))
+      assert(Expect.isExpectationFailed(error), String(error))
+      assert.strictEqual(error.checks.count, 1)
+      assert.deepStrictEqual(error.checks.triggeredBy, ["initial", "change"])
+      assert(changes.length >= 2)
+      assert(changes.every((request) => request.op === "change" && request.signals === "frames"))
+    }))
+})
+
+describe("Expect.withChecks watch ownership", () => {
+  // A browser creates its watch before the protocol delivers the evaluation's reply.
+  const setup = Effect.fnUntraced(function*(delayReply: number, isolatedWorlds = false) {
+    const created = yield* Deferred.make<void>()
+    const active = new Set<string>()
+    let sequence = 0
+    const layer = BrowserImpl.layer((sink) =>
+      Fake.connect([], {
+        info: new Browser.Info(Fake.info),
+        capabilities: new Browser.CapabilitySet({
+          entries: Fake.capabilities.map((entry) =>
+            entry.name === "isolatedWorlds" && isolatedWorlds
+              ? { ...entry, status: "supported", limitations: [] }
+              : entry
+          )
+        })
+      })(sink).pipe(Effect.map((adapter): Adapter.AdapterConnection => ({
+        ...adapter,
+        realm: () => Effect.succeed("ownership-realm" as Target.RealmId),
+        evaluate: Effect.fnUntraced(function*(_realm, call) {
+          const answer = (value: unknown) =>
+            ({ _tag: "Value", value: { type: "string", value: JSON.stringify(value) } }) as const
+          if (call.functionDeclaration === Engine.install) return answer("installed")
+          const argument = call.arguments[0]
+          assert(argument?._tag === "Value" && argument.value.type === "string")
+          const request = JSON.parse(argument.value.value) as Engine.Request
+          if (request.op === "change") {
+            if (request.token !== null) active.delete(request.token)
+            // The page arms the watch the request names
+            const token = (++sequence, request.next)
+            active.add(token)
+            if (sequence === delayReply) {
+              yield* Deferred.succeed(created, undefined)
+              return yield* Effect.never
+            }
+            return answer({ _tag: "Watching", changed: request.token !== null, token })
+          }
+          assert.strictEqual(request.op, "unwatch")
+          if (request.op === "unwatch") active.delete(request.token)
+          return answer({ _tag: "Watching", changed: false, token: "" })
+        })
+      })))
+    )
+    return { active, created, layer }
+  })
+
+  for (const outcome of ["success", "failure"] as const) {
+    it.effect(`releases an acknowledged watch on subject ${outcome}`, () =>
+      Effect.gen(function*() {
+        const { active, layer } = yield* setup(0)
+        yield* Effect.scoped(Effect.gen(function*() {
+          const page = yield* Browser.newPage()
+          const subject = outcome === "success" ? Effect.succeed(true) : Effect.fail("subject failed")
+          const result = yield* Expect.that(subject, Condition.make("true", Boolean)).pipe(
+            Expect.withChecks(Expect.Checks.mutation(page)),
+            Effect.result
+          )
+          assert.strictEqual(result._tag, outcome === "success" ? "Success" : "Failure")
+          assert.strictEqual(active.size, 0)
+        })).pipe(Effect.provide(layer))
+      }))
+  }
+
+  for (const reply of [1, 2]) {
+    it.effect(`releases the watch when interrupted before change reply ${reply} arrives`, () =>
+      Effect.gen(function*() {
+        const { active, created, layer } = yield* setup(reply)
+        yield* Effect.scoped(Effect.gen(function*() {
+          const page = yield* Browser.newPage()
+          const pending = yield* Expect.that(Effect.succeed(false), Condition.make("true", Boolean)).pipe(
+            Expect.withChecks(Expect.Checks.mutation(page)),
+            Effect.forkChild
+          )
+          yield* Deferred.await(created)
+          yield* Fiber.interrupt(pending)
+          assert.strictEqual(active.size, 0, "interruption left a page watch alive")
+        })).pipe(Effect.provide(layer))
+      }))
+  }
+
+  it.effect("toSatisfy releases its watch when interrupted before the arming reply arrives", () =>
+    Effect.gen(function*() {
+      const { active, created, layer } = yield* setup(1, true)
+      yield* Effect.scoped(Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        const pending = yield* page.locator("p").pipe(
+          Expect.toSatisfy(() => false),
+          Effect.forkChild
+        )
+        yield* Deferred.await(created)
+        yield* Fiber.interrupt(pending)
+        assert.strictEqual(active.size, 0, "interruption left toSatisfy's page watch alive")
+      })).pipe(Effect.provide(layer))
+    }))
+
+  it.effect("retains ownership while releasing a watch from a rerouted document", () =>
+    Effect.gen(function*() {
+      const { layer } = yield* setup(0, true)
+      const releasing = yield* Deferred.make<void>()
+      const first = "first-document" as Target.DocumentId
+      const last = "last-document" as Target.DocumentId
+      const active = new Set<Target.DocumentId>()
+      let paused = false
+      // A frame locator can route to another live document while an earlier request is pending.
+      const send = vi.spyOn(Runtime, "sendRouted").mockImplementation((_runtime, _page, request, _id, _at, sending) =>
+        Effect.sync(() => {
+          assert(request.op === "change")
+          for (const document of [first, last]) {
+            sending?.(document)
+            active.add(document)
+          }
+          return {
+            response: { _tag: "Watching", changed: false, token: request.next },
+            routed: { document: last, hops: [] }
+          }
+        })
+      )
+      const release = vi.spyOn(Runtime, "releaseInDocument").mockImplementation((_runtime, document) =>
+        Effect.suspend(() => {
+          if (document === first && !paused) {
+            paused = true
+            // Pause before cleanup reaches the old document; interruption must retain ownership for the finalizer.
+            return Deferred.succeed(releasing, undefined).pipe(
+              Effect.andThen(Effect.sleep("100 millis")),
+              Effect.andThen(Effect.sync(() => {
+                active.delete(document)
+              }))
+            )
+          }
+          active.delete(document)
+          return Effect.void
+        })
+      )
+      yield* Effect.scoped(Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        const pending = yield* page.frame(page.locator("iframe")).locator("p").pipe(
+          Expect.toSatisfy(() => false),
+          Effect.forkChild
+        )
+        yield* Deferred.await(releasing)
+        const stopping = yield* Fiber.interrupt(pending).pipe(Effect.forkChild)
+        yield* TestClock.adjust("100 millis")
+        yield* Fiber.join(stopping)
+        assert.deepStrictEqual([...active], [], "interruption forgot a watch in the earlier document")
+      })).pipe(
+        Effect.provide(layer),
+        Effect.ensuring(Effect.sync(() => {
+          send.mockRestore()
+          release.mockRestore()
+        }))
+      )
+    }))
+
+  it.effect("refuses a released inspect handle before arming a watch or running the subject", () =>
+    Effect.gen(function*() {
+      const { active, layer } = yield* setup(0)
+      yield* Effect.scoped(Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        // A page controlled for its life inspects as itself, with no grant: this handle's grant is released
+        const grant: Access.Grant = {
+          level: "inspect",
+          target: { _tag: "Page", id: page.id },
+          released: () => true,
+          onRelease: () => Effect.void
+        }
+        const borrowed = Object.create(page) as typeof page
+        Handles.registerPage(borrowed, { ...Handles.page(page), grant: Option.some(grant) })
+        let reads = 0
+        const result = yield* Expect.that(Effect.sync(() => ++reads), Condition.make("one", (n: number) => n === 1))
+          .pipe(
+            Expect.withChecks(Expect.Checks.mutation(borrowed)),
+            Effect.result
+          )
+        assert.strictEqual(result._tag, "Failure")
+        if (result._tag === "Failure") {
+          assert.strictEqual(result.failure._tag, "TargetGone")
+          if (result.failure._tag === "TargetGone") assert.strictEqual(result.failure.reason._tag, "AccessReleased")
+        }
+        assert.strictEqual(reads, 0)
+        assert.strictEqual(active.size, 0)
+      })).pipe(Effect.provide(layer))
+    }))
+})
+
+describe("Expect.toBeChecked options", () => {
+  it.effect("dies when indeterminate is combined with checked", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      const options = { checked: true, indeterminate: true } as unknown as Expect.CheckedOptions
+      const exit = yield* page.locator("input").pipe(Expect.toBeChecked(options), Effect.exit)
+      assert(Exit.hasDies(exit), String(exit))
     })).pipe(Effect.provide(Browser.layerTest(""))))
 })

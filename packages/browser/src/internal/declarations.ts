@@ -107,6 +107,10 @@ export interface Registry {
    * where none keeps that kind (QUIRKS.md, Q160 and Q164).
    */
   readonly bodyLimit: (placement: Placement, body: "request" | "response") => Option.Option<number>
+  /** The largest response body a collection in force keeps whole, not streamed, or `None` where none does. */
+  readonly heldBodyLimit: (placement: Placement) => Option.Option<number>
+  /** Whether a collection in force streams a placement's response bodies. */
+  readonly bodyStreams: (placement: Placement) => boolean
 }
 
 export const make = (): Registry => {
@@ -146,6 +150,21 @@ export const make = (): Registry => {
       }
       return limit
     },
+    heldBodyLimit: (placement) => {
+      let limit = Option.none<number>()
+      for (const entry of inScope(placement)) {
+        const declaration = entry.declaration
+        if (
+          declaration._tag === "BodyCollection" && declaration.bodies.includes("response") &&
+          declaration.streamed !== true
+        ) limit = Option.some(Math.max(Option.getOrElse(limit, () => 0), declaration.maxBytes))
+      }
+      return limit
+    },
+    bodyStreams: (placement) =>
+      inScope(placement).some((entry) =>
+        entry.declaration._tag === "BodyCollection" && entry.declaration.streamed === true
+      ),
     overrides: (placement) => {
       const effective = new Map<Adapter.Override["_tag"], Adapter.Override>()
       let headers: Map<number, Readonly<Record<string, string>>> | undefined

@@ -57,7 +57,12 @@ it.effect("keeps the WebKit default console table intact and scopes filtering an
     const make = () => {
       const page = { id: ids.navigable(), context: { id: ids.userContext() }, session } as State.PageEntry
       const target = { page, session } as State.TargetEntry
-      const realm = { id: ids.realm(), target, world: { _tag: "Main" }, document: {} } as State.RealmEntry
+      const realm = {
+        id: ids.realm(),
+        target,
+        world: { _tag: "Main" },
+        document: { frame: { id: page.id } }
+      } as State.RealmEntry
       Object.assign(page, { main: { document: { realms: new Set([realm]) } } })
       page.event = State.eventContext(state, session, page, undefined, undefined)
       target.event = State.eventContext(state, session, page, target, undefined)

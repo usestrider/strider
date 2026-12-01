@@ -1,4 +1,7 @@
-/** Existing-context storage replacement, including closed origins and pre-mutation refusals. */
+/**
+ * Existing-context storage replacement, including closed origins and pre-mutation refusals, and a cookie with an empty
+ * name, each in a context of its own.
+ */
 import { assert, describe, layer } from "@effect/vitest"
 import { Browser, Capability, Expect, Route, StorageState, Url, type UserContext } from "@usestrider/browser"
 import * as Deferred from "effect/Deferred"
@@ -71,7 +74,7 @@ export const storageReplacement = (name: string, backend: Layer.Layer<Browser.Br
             })
             yield* page.close()
             const live = yield* context.newPage
-            yield* live.goto(origin)
+            yield* live.goto(origin, { waitUntil: "load" })
             yield* live.evaluateInMainWorld(() => {
               sessionStorage.setItem("session", "kept")
               ;(globalThis as any).sentinel = 42
@@ -133,7 +136,7 @@ export const storageReplacement = (name: string, backend: Layer.Layer<Browser.Br
             yield* page.goto(top(true))
             const outer = page.frame(page.locator("#outer"))
             yield* outer.frame(outer.locator("#inner")).locator("#value").pipe(Expect.toHaveText("old"))
-            yield* page.goto(origin)
+            yield* page.goto(origin, { waitUntil: "load" })
             yield* context.setStorageState(
               new StorageState.StorageState({
                 cookies: [],
@@ -264,13 +267,46 @@ export const storageReplacement = (name: string, backend: Layer.Layer<Browser.Br
         60000
       )
       it.effect(
+        "sets a cookie with an empty name, sends it as its value alone, and removes it by its empty name",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { origin, served } = yield* site
+            const context = yield* Browser.newContext()
+            yield* context.cookies.set({ name: "named", value: "1", scope: { url: origin } })
+            const set = context.cookies.set({ name: "", value: "unnamed", scope: { url: origin } })
+            if (!(yield* supports("cookies.nameless"))) {
+              const error = yield* Effect.flip(set)
+              if (error._tag !== "CookieJarError") return yield* Effect.die(error)
+              assert.equal(error.reason._tag, "Unsupported")
+              return
+            }
+            yield* set
+            const page = yield* context.newPage
+            const path = "/fixture?html=nameless"
+            yield* page.goto(`${origin}${path}`, { waitUntil: "load" })
+            const sent = served.find((request) => request.path === path)?.headers.cookie
+            assert.deepStrictEqual(sent?.split("; ").sort(), ["named=1", "unnamed"])
+            const read = yield* page.evaluateInMainWorld(() => document.cookie)
+            assert.deepStrictEqual(read.split("; ").sort(), ["named=1", "unnamed"])
+            // Stock WebKit lists a context's cookies through its pages' documents, so the list waits for one
+            assert.deepStrictEqual(
+              (yield* context.cookies.list).map((cookie) => [cookie.name, Redacted.value(cookie.value)]).sort(),
+              [["", "unnamed"], ["named", "1"]]
+            )
+            yield* context.cookies.remove({ name: "" })
+            assert.deepStrictEqual((yield* context.cookies.list).map((cookie) => cookie.name), ["named"])
+            assert.strictEqual(yield* page.evaluateInMainWorld(() => document.cookie), "named=1")
+          })),
+        60000
+      )
+      it.effect(
         "clears initial imported state without changing an untracked sibling context",
         () =>
           Effect.scoped(Effect.gen(function*() {
             const { origin } = yield* site
             const sibling = yield* Browser.newContext()
             const page = yield* sibling.newPage
-            yield* page.goto(origin)
+            yield* page.goto(origin, { waitUntil: "load" })
             yield* page.evaluateInMainWorld(() => {
               localStorage.setItem("initial", "kept")
               document.cookie = "initial=kept; path=/"
@@ -285,7 +321,7 @@ export const storageReplacement = (name: string, backend: Layer.Layer<Browser.Br
             })
             yield* imported.setStorageState(empty)
             const live = yield* imported.newPage
-            yield* live.goto(origin)
+            yield* live.goto(origin, { waitUntil: "load" })
             assert.isNull(yield* live.evaluateInMainWorld(() => localStorage.getItem("initial")))
             assert.lengthOf(yield* imported.cookies.list, 0)
             yield* live.route("http://unvisited.example/private/**", () =>
@@ -315,7 +351,7 @@ export const storageReplacement = (name: string, backend: Layer.Layer<Browser.Br
             assert.equal(denied.reason._tag, "NotPermitted")
             const untracked = yield* Browser.newContext()
             const page = yield* untracked.newPage
-            yield* page.goto(origin)
+            yield* page.goto(origin, { waitUntil: "load" })
             yield* page.evaluateInMainWorld(() => localStorage.setItem("kept", "1"))
             const failure = yield* replace(untracked, empty).pipe(Effect.flip)
             assert.equal(failure._tag, "UserContextError")
@@ -325,7 +361,7 @@ export const storageReplacement = (name: string, backend: Layer.Layer<Browser.Br
             if (!(yield* supports("capability.virtualAuthenticator"))) return
             const context = yield* tracked()
             const live = yield* context.newPage
-            yield* live.goto(origin)
+            yield* live.goto(origin, { waitUntil: "load" })
             yield* live.evaluateInMainWorld(() => localStorage.setItem("held", "1"))
             yield* Effect.scoped(Effect.gen(function*() {
               yield* live.capability(Capability.VirtualAuthenticator)
@@ -383,7 +419,7 @@ export const storageReplacement = (name: string, backend: Layer.Layer<Browser.Br
             const { origin } = yield* site
             const context = yield* tracked()
             const page = yield* context.newPage
-            yield* page.goto(origin)
+            yield* page.goto(origin, { waitUntil: "load" })
             yield* page.evaluateInMainWorld(() => {
               document.cookie = "blocker=kept; path=/"
               localStorage.setItem("blocker", "kept")

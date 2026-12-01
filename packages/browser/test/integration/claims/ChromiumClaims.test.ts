@@ -24,6 +24,7 @@ import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
+import * as FileSystem from "effect/FileSystem"
 import * as Layer from "effect/Layer"
 import * as Logger from "effect/Logger"
 import * as Option from "effect/Option"
@@ -298,7 +299,7 @@ describe("Chromium claims", () => {
             yield* page.evaluateInMainWorld(() => {
               performance.mark("claims-before")
             })
-            yield* page.goto(`${crossSite}/after`)
+            yield* page.goto(`${crossSite}/after`, { waitUntil: "load" })
             yield* page.evaluateInMainWorld(() => {
               performance.mark("claims-after")
             })
@@ -462,6 +463,78 @@ describe("Chromium claims", () => {
         }), 60_000)
 
       it.effect(
+        "keeps caller-owned downloads after reclaiming a context that used temporary downloads",
+        () =>
+          Effect.gen(function*() {
+            const browser = yield* launch
+            const { origin } = yield* serve
+            const fs = yield* FileSystem.FileSystem
+            const directory = yield* fs.makeTempDirectoryScoped()
+            yield* Effect.scoped(Effect.gen(function*() {
+              const original = yield* api.UserContext.create({ reclaimable: true })
+              const claim = yield* api.UserContext.claim(original)
+              const { file, written } = yield* Effect.scoped(Effect.gen(function*() {
+                const { context } = yield* api.UserContext.reclaim(claim, { downloads: { directory } })
+                const page = yield* context.newPage
+                yield* page.goto(`${origin}/defaults`, { waitUntil: "load" })
+                const pending = yield* Download.next(page)
+                yield* page.getByText("Export").click()
+                const file = yield* pending
+                return { file, written: yield* file.path }
+              }))
+              assert.isTrue(yield* fs.exists(written))
+              const afterClose = yield* Effect.exit(file.path)
+              yield* file.delete
+              assert.deepStrictEqual(
+                {
+                  path: Exit.isSuccess(afterClose) ? afterClose.value : undefined,
+                  fileExists: yield* fs.exists(written)
+                },
+                { path: written, fileExists: false }
+              )
+            })).pipe(Effect.provide(browser.connect))
+          }),
+        60_000
+      )
+
+      it.effect(
+        "keeps caller-owned downloads after a failed temporary-directory reclaim",
+        () =>
+          Effect.gen(function*() {
+            const browser = yield* launch
+            const { origin } = yield* serve
+            const fs = yield* FileSystem.FileSystem
+            const directory = yield* fs.makeTempDirectoryScoped()
+            const { file, written } = yield* Effect.scoped(Effect.gen(function*() {
+              const original = yield* api.UserContext.create({ reclaimable: true, downloads: { directory } })
+              const claim = yield* api.UserContext.claim(original)
+              const failed = yield* Effect.scoped(api.UserContext.reclaim(claim, {
+                emulation: { viewport: { width: -1, height: 100 } }
+              })).pipe(Effect.exit)
+              assert.isTrue(Exit.isFailure(failed), "the invalid viewport must reject reclaim")
+              const page = yield* original.newPage
+              yield* page.goto(`${origin}/defaults`, { waitUntil: "load" })
+              const pending = yield* Download.next(page)
+              yield* page.getByText("Export").click()
+              const file = yield* pending
+              return { file, written: yield* file.path }
+            })).pipe(Effect.provide(browser.connect))
+            assert.isTrue(written.startsWith(`${directory}/`), "rollback restores the caller's directory")
+            assert.isTrue(yield* fs.exists(written))
+            const afterClose = yield* Effect.exit(file.path)
+            yield* file.delete
+            assert.deepStrictEqual(
+              {
+                path: Exit.isSuccess(afterClose) ? afterClose.value : undefined,
+                fileExists: yield* fs.exists(written)
+              },
+              { path: written, fileExists: false }
+            )
+          }),
+        60_000
+      )
+
+      it.effect(
         "reclaims a killed client's context, reapplies settings, and owns context cleanup",
         () =>
           Effect.gen(function*() {
@@ -490,7 +563,7 @@ describe("Chromium claims", () => {
                 assert.strictEqual(yield* page.evaluateInMainWorld(() => navigator.language), "fr-FR")
                 assert.strictEqual(yield* page.evaluateInMainWorld(() => sessionStorage.getItem("survivor")), "saved")
                 const fresh = yield* context.newPage
-                yield* fresh.goto(`${origin}/new-context-page`)
+                yield* fresh.goto(`${origin}/new-context-page`, { waitUntil: "load" })
                 assert.strictEqual(yield* fresh.evaluateInMainWorld(() => navigator.language), "fr-FR")
               })
             ).pipe(Effect.provide(browser.connect))
@@ -704,7 +777,7 @@ describe("Chromium claims", () => {
             yield* Effect.scoped(Effect.gen(function*() {
               const { page } = yield* api.Browser.reclaim(claim)
               yield* until(page.title, (title) => title === "settled")
-              yield* page.goto(`${origin}/after-cleanup`)
+              yield* page.goto(`${origin}/after-cleanup`, { waitUntil: "load" })
               assert.strictEqual(yield* page.evaluateInMainWorld(() => Reflect.has(window, "oldRegistration")), false)
               assert.strictEqual(yield* page.evaluateInMainWorld(async () => (await fetch("/held")).status), 200)
             })).pipe(Effect.provide(browser.connect))
@@ -1493,7 +1566,7 @@ describe("Chromium claims", () => {
                 assert.isTrue(declarations.some((d) => d._tag === "FileChooser"))
                 assert.isTrue(declarations.some((d) => d._tag === "Downloads" && d.behavior._tag === "Allow"))
                 const page = yield* context.newPage
-                yield* page.goto(`${origin}/defaults`)
+                yield* page.goto(`${origin}/defaults`, { waitUntil: "load" })
                 assert.strictEqual(
                   yield* page.evaluateInMainWorld(() => {
                     alert("dismiss by default")
@@ -1589,7 +1662,7 @@ describe("Chromium claims", () => {
                 found.pages.some((report) => report.page === page.id && report.found._tag === "Observed")
               )!
               const future = yield* context.newPage
-              yield* future.goto(`${origin}/defaults`)
+              yield* future.goto(`${origin}/defaults`, { waitUntil: "load" })
               assert.deepStrictEqual(
                 declarations,
                 [],

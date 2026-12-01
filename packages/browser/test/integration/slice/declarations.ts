@@ -10,6 +10,7 @@ import {
   Condition,
   Deadline,
   Declaration,
+  Device,
   Expect,
   Page,
   PageClock,
@@ -24,6 +25,7 @@ import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import * as Headers from "effect/http/Headers"
+import * as HttpBody from "effect/http/HttpBody"
 import * as HttpClientRequest from "effect/http/HttpClientRequest"
 import * as HttpServerResponse from "effect/http/HttpServerResponse"
 import type * as Layer from "effect/Layer"
@@ -37,7 +39,14 @@ import type * as net from "node:net"
 import * as os from "node:os"
 import * as path from "node:path"
 import { site, tlsSite } from "../adapter/harness.ts"
-import { cachesFetches, responseRouteInFlight, status, supports, workerFetchesBypassCache } from "./capabilities.ts"
+import {
+  cachesFetches,
+  fullySupports,
+  responseRouteInFlight,
+  status,
+  supports,
+  workerFetchesBypassCache
+} from "./capabilities.ts"
 import * as SharedContext from "./sharedContext.ts"
 
 const timeout = 60_000
@@ -175,7 +184,7 @@ export const declarations = (
         Effect.gen(function*() {
           const { origin } = yield* tlsSite
           const sibling = yield* Browser.newPage()
-          const rejected = yield* sibling.goto(origin).pipe(Effect.flip)
+          const rejected = yield* sibling.goto(origin, { waitUntil: "load" }).pipe(Effect.flip)
           assert(Page.isPageError(rejected) && rejected.reason._tag === "NavigationFailed")
           const options = { acceptInsecureCerts: true, eventLog: 0 }
           if (!(yield* supports("acceptInsecureCerts"))) {
@@ -488,7 +497,7 @@ export const declarations = (
         Effect.gen(function*() {
           const { origin } = yield* site
           const page = yield* SharedContext.newPage
-          yield* page.goto(`${origin}/hello`)
+          yield* page.goto(`${origin}/hello`, { waitUntil: "load" })
           for (let n = 0; n < 10; n++) {
             yield* Effect.scoped(Effect.gen(function*() {
               const route = yield* page.route(`${origin}/hello*`, () =>
@@ -654,6 +663,319 @@ export const declarations = (
                return [await read('/api/user'), await read('/api/user', { method: 'POST' }), await read('/api/other'), echo.headers['x-test'], echo.body]`
             )
             assert.deepStrictEqual(result, [{ from: "context" }, { from: "page" }, { from: "context" }, "1", "changed"])
+          }))
+        }), timeout)
+
+      it.effect("passes a changed request to the routes below, which continue it as changed", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            const seen: Array<unknown> = []
+            yield* page.route(`${origin}/echo*`, (intercepted) =>
+              Effect.gen(function*() {
+                const body = yield* intercepted.requestBody
+                const { headers, method } = intercepted.request
+                seen.push([
+                  method,
+                  headers["x-added"],
+                  headers["x-removed"],
+                  Option.map(body, (bytes) =>
+                    new TextDecoder().decode(bytes))
+                ])
+                return yield* Route.continue
+              }))
+            yield* page.route(`${origin}/echo*`, () =>
+              Route.fallthroughWith((request) =>
+                request.pipe(
+                  HttpClientRequest.setHeader("x-added", "1"),
+                  HttpClientRequest.removeHeader("x-removed"),
+                  HttpClientRequest.setMethod("PUT"),
+                  HttpClientRequest.bodyText("changed")
+                )
+              ))
+            const result = yield* run(
+              page,
+              origin,
+              `const echo = await fetch('/echo', { method: 'POST', headers: { 'x-removed': '1' }, body: 'hello' }).then((r) => r.json());
+               return [echo.method, echo.headers['x-added'], echo.headers['x-removed'] ?? null, echo.body]`
+            )
+            assert.deepStrictEqual(seen, [["PUT", "1", undefined, Option.some("changed")]])
+            assert.deepStrictEqual(result, ["PUT", "1", null, "changed"])
+          }))
+        }), timeout)
+
+      it.effect("preserves content type for later routes and the server after a header-only change", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            const seen: Array<string | undefined> = []
+            yield* page.route(`${origin}/echo*`, ({ request }) => {
+              seen.push(request.headers["content-type"])
+              return Route.continue
+            })
+            yield* page.route(`${origin}/echo*`, () =>
+              Route.fallthroughWith(HttpClientRequest.setHeader("x-added", "yes")))
+            const result = yield* run(
+              page,
+              origin,
+              `const echo = await fetch('/echo', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' }).then((r) => r.json());
+               return [echo.headers['content-type'] ?? null, echo.body, echo.headers['x-added']]`
+            )
+            assert.deepStrictEqual([seen, result], [["application/json"], ["application/json", "{}", "yes"]])
+          }))
+        }), timeout)
+
+      it.effect("removes a body supplied by an earlier route before continuing", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            const bodies: Array<string> = []
+            yield* page.route(`${origin}/echo*`, (intercepted) =>
+              Effect.gen(function*() {
+                const body = yield* intercepted.requestBody
+                bodies.push(Option.match(body, {
+                  onNone: () =>
+                    "",
+                  onSome: (bytes) =>
+                    new TextDecoder().decode(bytes)
+                }))
+                return yield* Route.continue
+              }))
+            yield* page.route(`${origin}/echo*`, () =>
+              Route.fallthroughWith(HttpClientRequest.setBody(HttpBody.empty)))
+            yield* page.route(`${origin}/echo*`, () =>
+              Route.fallthroughWith(HttpClientRequest.bodyText("replacement")))
+            const result = yield* run(
+              page,
+              origin,
+              `return fetch('/echo', { method: 'POST', body: 'original' }).then((r) => r.json()).then((r) => r.body)`
+            )
+            assert.deepStrictEqual([bodies, result], [[""], ""])
+          }))
+        }), timeout)
+
+      it.effect("matches the routes below a changed request against its new URL", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            const seen: Array<string> = []
+            const below = yield* page.route(`${origin}/echo*`, (intercepted) => {
+              seen.push(intercepted.request.url)
+              return Route.continueWith(HttpClientRequest.setHeader("x-last", "1"))
+            })
+            yield* page.route(`${origin}/json*`, () =>
+              Route.fallthroughWith((request) =>
+                request.pipe(
+                  HttpClientRequest.setUrl(`${origin}/echo?moved`),
+                  HttpClientRequest.setHeader("x-first", "1")
+                )
+              ))
+            const result = (yield* run(page, origin, `return fetch('/json').then((r) => r.json())`)) as {
+              readonly url?: string
+              readonly headers?: Record<string, string>
+            }
+            assert.deepStrictEqual(seen, [`${origin}/echo?moved`])
+            assert.strictEqual(yield* below.hits, 1)
+            // A backend that can't send a request to a new URL refuses the change, and the request continues as it was
+            if (yield* supports("interception.continueUrl")) {
+              assert.deepStrictEqual([result.url, result.headers?.["x-first"], result.headers?.["x-last"]], [
+                "/echo?moved",
+                "1",
+                "1"
+              ])
+            } else {
+              assert.deepStrictEqual(result as unknown, { hello: "world" })
+            }
+          }))
+        }), timeout)
+
+      /**
+       * Runs `code` in a page whose route on `/redirect-to` continues with `change`, and reads what the redirect's
+       * target, the site's echo, saw. Where only a redirect's first hop pauses, the change can't reach a later hop,
+       * so the case checks only that the request arrived.
+       */
+      const redirected = Effect.fnUntraced(function*(
+        change: (request: HttpClientRequest.HttpClientRequest) => HttpClientRequest.HttpClientRequest,
+        code: string,
+        expected: ReadonlyArray<unknown>,
+        from?: string
+      ) {
+        const origin = from ?? (yield* site).origin
+        yield* Effect.scoped(Effect.gen(function*() {
+          const page = yield* SharedContext.newPage
+          const routed = yield* page.route(`${origin}/redirect-to**`, () =>
+            Route.continueWith(change))
+          const result = (yield* run(page, origin, code)) as ReadonlyArray<unknown>
+          assert.strictEqual(yield* routed.hits, 1)
+          if (yield* fullySupports("interception.redirects")) {
+            assert.deepStrictEqual(result, expected)
+          } else {
+            assert.strictEqual(result[0], expected[0])
+          }
+        }))
+      })
+
+      it.effect("carries a header a continue sets to the redirect's target", () =>
+        redirected(
+          HttpClientRequest.setHeader("x-set", "1"),
+          `const echo = await fetch('/redirect-to?to=/echo').then((r) => r.json());
+           return [echo.url, echo.headers['x-set'] ?? null]`,
+          ["/echo", "1"]
+        ), timeout)
+
+      it.effect("carries a later route restoring the original header through the next redirect", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            const seen: Array<string | undefined> = []
+            yield* page.route(`${origin}/redirect-to**`, (intercepted) => {
+              const later = new URL(intercepted.request.url).searchParams.has("later")
+              seen.push(intercepted.request.headers["x-chain"])
+              return Route.continueWith(HttpClientRequest.setHeader("x-chain", later ? "original" : "changed"))
+            })
+            const next = `/redirect-to?later=1&to=/echo`
+            const result = yield* run(
+              page,
+              origin,
+              `return fetch('/redirect-to?to=${encodeURIComponent(next)}', {
+              headers: { 'x-chain': 'original' }
+            }).then((r) => r.json()).then((r) => r.headers['x-chain'])`
+            )
+            if (yield* fullySupports("interception.redirects")) {
+              assert.deepStrictEqual(seen, ["original", "changed"])
+              assert.strictEqual(result, "original")
+            }
+          }))
+        }), timeout)
+
+      it.effect("keeps a header a continue removes off the redirect's target", () =>
+        redirected(
+          HttpClientRequest.removeHeader("x-removed"),
+          `const echo = await fetch('/redirect-to?to=/echo', { headers: { 'x-removed': '1' } }).then((r) => r.json());
+           return [echo.url, echo.headers['x-removed'] ?? null]`,
+          ["/echo", null]
+        ), timeout)
+
+      it.effect("carries a set header, but not the body's headers, when a redirect turns a POST into a GET", () =>
+        redirected(
+          HttpClientRequest.setHeader("x-set", "1"),
+          `const echo = await fetch('/redirect-to?status=303&to=/echo', { method: 'POST', headers: { 'content-type': 'text/plain' }, body: 'hello' }).then((r) => r.json());
+           return [echo.url, echo.method, echo.headers['x-set'] ?? null, echo.headers['content-type'] ?? null, echo.body]`,
+          ["/echo", "GET", "1", null, ""]
+        ), timeout)
+
+      it.effect("carries a header a continue sets to a cross-origin redirect's target", () =>
+        Effect.gen(function*() {
+          const { crossSite, origin } = yield* site
+          const code = `const echo = await fetch('/redirect-to?to=${
+            encodeURIComponent(`${crossSite}/echo`)
+          }').then((r) => r.json());
+             return [echo.url, echo.headers.host, echo.headers['x-set'] ?? null, echo.headers.origin ?? null]`
+          // The hop keeps the Origin the browser sends it without a route
+          const unrouted = (yield* Effect.scoped(
+            Effect.flatMap(SharedContext.newPage, (page) =>
+              run(page, origin, code))
+          )) as ReadonlyArray<unknown>
+          yield* redirected(
+            HttpClientRequest.setHeader("x-set", "1"),
+            code,
+            ["/echo", new URL(crossSite).host, "1", unrouted[3]],
+            origin
+          )
+        }), timeout)
+
+      it.effect("ends a changed request's chain with a fulfill, an abort, a failure, or the default", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.route(`${origin}/echo*`, (intercepted) => {
+              const { headers, url } = intercepted.request
+              return url.endsWith("fulfill")
+                ? Route.fulfill(json({ seen: headers["x-chain"] }))
+                : url.endsWith("abort")
+                ? Route.abort()
+                : url.endsWith("fail")
+                ? Effect.fail("no answer")
+                : Route.fallthrough
+            })
+            yield* page.route(`${origin}/echo*`, () =>
+              Route.fallthroughWith(HttpClientRequest.setHeader("x-chain", "1")))
+            const result = yield* run(
+              page,
+              origin,
+              `const read = (url) => fetch(url).then((r) => r.json(), () => 'blocked');
+               return [await read('/echo?fulfill'), await read('/echo?abort'), (await read('/echo?fail')).headers['x-chain'], (await read('/echo?default')).headers['x-chain']]`
+            )
+            assert.deepStrictEqual(result, [{ seen: "1" }, "blocked", "1", "1"])
+          }))
+        }), timeout)
+
+      it.effect(
+        "hands requests to the route under one with times once it has run that often, fallthrough included",
+        () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              yield* page.route(`${origin}/api/**`, () =>
+                Route.fulfill(json({ from: "under" })))
+              let runs = 0
+              const limited = yield* page.route(
+                `${origin}/api/**`,
+                () =>
+                  ++runs === 1 ? Route.fallthrough : Route.fulfill(json({ from: "limited" })),
+                { times: 2 }
+              )
+              const result = yield* run(
+                page,
+                origin,
+                `const read = () => fetch('/api/user').then((r) => r.json()).then((body) => body.from);
+               return [await read(), await read(), await read()]`
+              )
+              assert.deepStrictEqual(result, ["under", "limited", "under"])
+              assert.strictEqual(runs, 2)
+              assert.strictEqual(yield* limited.hits, 2)
+              // Already gone, so removing it again changes nothing
+              yield* limited.remove
+              assert.deepStrictEqual(yield* run(page, origin, `return fetch('/api/user').then((r) => r.json())`), {
+                from: "under"
+              })
+            }))
+          }),
+        timeout
+      )
+
+      it.effect("runs a route with times: 1 for only one of two requests paused at once", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.route(`${origin}/api/**`, () =>
+              Route.fulfill(json({ from: "under" })))
+            let runs = 0
+            const once = yield* page.route(
+              `${origin}/api/**`,
+              () => {
+                runs++
+                return Effect.andThen(Effect.sleep("300 millis"), Route.fulfill(json({ from: "once" })))
+              },
+              { times: 1 }
+            )
+            const result = yield* run(
+              page,
+              origin,
+              `const read = (n) => fetch('/api/' + n).then((r) => r.json()).then((body) => body.from);
+               return (await Promise.all([read(1), read(2)])).sort()`
+            )
+            assert.deepStrictEqual(result, ["once", "under"])
+            assert.strictEqual(runs, 1)
+            assert.strictEqual(yield* once.hits, 1)
           }))
         }), timeout)
 
@@ -939,12 +1261,19 @@ export const declarations = (
             )
             const origin = `http://127.0.0.1:${(server.address() as net.AddressInfo).port}`
             const navigation = yield* page.goto(`${origin}/held`).pipe(Effect.forkChild)
-            yield* Effect.promise(() => arrival).pipe(Effect.timeout("10 seconds"))
-            const route = yield* page.route(`${origin}/cached.js`, () => Route.continue)
+            yield* Effect.promise(() =>
+              arrival
+            ).pipe(Effect.timeout("10 seconds"))
+            const route = yield* page.route(`${origin}/cached.js`, () =>
+              Route.continue)
             release()
             yield* Fiber.join(navigation)
             const out = page.locator("#out")
-            yield* Expect.that(out.readText, Condition.make("finished", (text: string) => text !== "pending"))
+            yield* Expect.that(
+              out.readText,
+              Condition.make("finished", (text: string) =>
+                text !== "pending")
+            )
             assert.deepStrictEqual(JSON.parse(yield* out.readText), [200, 200])
             assert.deepStrictEqual({ routed: yield* route.hits, served }, { routed: 2, served: 2 })
           }),
@@ -958,7 +1287,8 @@ export const declarations = (
             const { origin, served } = yield* site
             yield* Effect.scoped(Effect.gen(function*() {
               const routed = yield* Browser.newContext()
-              yield* routed.route(`${origin}/cached.js*`, () => Route.continue)
+              yield* routed.route(`${origin}/cached.js*`, () =>
+                Route.continue)
               const other = yield* Browser.newContext()
               const page = yield* other.newPage
               const result = yield* run(
@@ -967,7 +1297,9 @@ export const declarations = (
                 `const read = () => fetch('/cached.js?other').then((r) => r.status); return [await read(), await read()]`
               )
               assert.deepStrictEqual(result, [200, 200])
-              const requested = served.filter((request) => request.path === "/cached.js?other")
+              const requested = served.filter((request) =>
+                request.path === "/cached.js?other"
+              )
               assert.strictEqual(requested.length, cachesFetches[name] ? 1 : 2)
             }))
           }),
@@ -1016,8 +1348,10 @@ export const declarations = (
                 password: Redacted.make("secret")
               }
             })
-            yield* canceled.context.route("**", () => Route.fallthrough, { phase: "auth" })
-            const cancel = yield* canceled.route("**", () => Route.continue, { phase: "auth" })
+            yield* canceled.context.route("**", () =>
+              Route.fallthrough, { phase: "auth" })
+            const cancel = yield* canceled.route("**", () =>
+              Route.continue, { phase: "auth" })
             yield* canceled.goto(`${origin}/auth`)
             yield* canceled.getByText("who are you?").pipe(Expect.toBeVisible)
             yield* cancel.remove
@@ -1122,13 +1456,16 @@ export const declarations = (
                   }
                 })
                 server.once("error", reject)
-                server.listen(0, "127.0.0.1", () => resolve(server))
+                server.listen(0, "127.0.0.1", () =>
+                  resolve(server))
               })
             ),
             (server) =>
               Effect.promise(() =>
                 new Promise<void>((resolve) => {
-                  server.close(() => resolve())
+                  server.close(() =>
+                    resolve()
+                  )
                   server.closeAllConnections()
                 })
               )
@@ -1231,7 +1568,7 @@ export const declarations = (
           }))
         }), timeout)
 
-      it.effect("rejects a pattern that doesn't compile", () =>
+      it.effect("rejects a pattern that doesn't compile, and times that isn't a positive integer", () =>
         Effect.gen(function*() {
           yield* Effect.scoped(Effect.gen(function*() {
             const page = yield* SharedContext.newPage
@@ -1240,6 +1577,15 @@ export const declarations = (
                 Route.continue)
             )
             assert(Route.isRouteError(error) && error.reason._tag === "InvalidInput", String(error))
+            for (const times of [0, -1, 1.5, Number.POSITIVE_INFINITY]) {
+              const refused = yield* Effect.flip(page.route("https://example.com/**", () =>
+                Route.continue, { times }))
+              assert(
+                Route.isRouteError(refused) && refused.reason._tag === "InvalidInput" &&
+                  refused.reason.input === "times",
+                String(refused)
+              )
+            }
           }))
         }), timeout)
 
@@ -1600,6 +1946,36 @@ export const declarations = (
           }))
         }), timeout)
 
+      it.effect("gives a page a device's width, scale, user agent, and touch, or fails naming what it can't", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const device = Device.descriptors["Pixel 7"]
+            const page = yield* SharedContext.newPage
+            const emulated = page.emulate(device)
+            // A device's fields are declared in this order, and the first the backend can't apply is named
+            for (const capability of ["emulation.viewport.mobile", "emulation.userAgent", "emulation.touch"]) {
+              if (yield* supports(capability)) {
+                continue
+              }
+              const error = yield* Effect.flip(emulated)
+              assert(Declaration.isDeclarationError(error) && error.reason._tag === "Unsupported", String(error))
+              assert.strictEqual((error.reason as { capability: string }).capability, capability)
+              return
+            }
+            yield* emulated
+            assert.deepStrictEqual(
+              yield* run(
+                page,
+                origin,
+                "return [innerWidth, devicePixelRatio, navigator.userAgent, navigator.maxTouchPoints]",
+                "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+              ),
+              [device.viewport.width, device.viewport.deviceScaleFactor, device.userAgent, 5]
+            )
+          }))
+        }), timeout)
+
       it.effect("emulates each field, or fails naming what the backend can't", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
@@ -1724,6 +2100,73 @@ export const declarations = (
           }))
         }), timeout)
 
+      it.effect("denies a permission, which its change reports, and restores what was in force once removed", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const query = "return navigator.permissions.query({ name: 'notifications' }).then((p) => p.state)"
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            if (!(yield* supports("permissions"))) {
+              const error = yield* Effect.flip(page.context.deny(["notifications"], { origin }))
+              assert(Declaration.isDeclarationError(error) && error.reason._tag === "Unsupported", String(error))
+              return
+            }
+            const browser = yield* Browser.Browser
+            const tabs = yield* browser.pages
+            const observed = (yield* tabs[0]!.control).context
+            const refused = yield* Effect.flip(observed.deny(["notifications"], { origin }))
+            assert(Declaration.isDeclarationError(refused) && refused.reason._tag === "NotPermitted", String(refused))
+            // The page that's open hears the change
+            yield* page.goto(fixtureUrl(
+              origin,
+              `<p id="state">pending</p><script>navigator.permissions.query({ name: 'notifications' }).then((status) => { document.getElementById('state').textContent = status.state; status.onchange = () => { document.getElementById('state').textContent = 'changed ' + status.state } })</script>`
+            ))
+            yield* page.locator("#state").pipe(Expect.toHaveText("prompt"))
+            const denied = yield* page.context.deny(["notifications"], { origin })
+            yield* page.locator("#state").pipe(Expect.toHaveText("changed denied"))
+            assert.strictEqual(yield* run(page, origin, query), "denied")
+            yield* denied.remove
+            assert.strictEqual(yield* run(page, origin, query), "prompt")
+            // A denial over a grant holds while it lives; once it goes, the grant is in force again
+            yield* page.context.grant(["notifications"], { origin })
+            const over = yield* page.context.deny(["notifications"], { origin })
+            assert.strictEqual(yield* run(page, origin, query), "denied")
+            yield* over.remove
+            assert.strictEqual(yield* run(page, origin, query), "granted")
+            const remaining = yield* page.context.deny(["notifications"], { origin })
+            const newest = yield* page.context.grant(["notifications"], { origin })
+            yield* newest.remove
+            assert.strictEqual(yield* run(page, origin, query), "denied")
+            const rejected = yield* Effect.flip(
+              page.context.grant(["notifications", "not-a-permission"], { origin })
+            )
+            assert(
+              Declaration.isDeclarationError(rejected) && rejected.reason._tag === "InvalidInput",
+              String(rejected)
+            )
+            assert.strictEqual(yield* run(page, origin, query), "denied")
+            yield* remaining.remove
+            assert.strictEqual(yield* run(page, origin, query), "granted")
+          }))
+        }), timeout)
+
+      it.effect("uses the latest permission declaration across explicit and every-origin settings", () =>
+        Effect.gen(function*() {
+          if (!(yield* supports("permissions.anyOrigin"))) {
+            return
+          }
+          const { origin } = yield* site
+          const query = "return navigator.permissions.query({ name: 'notifications' }).then((p) => p.state)"
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.context.grant(["notifications"], { origin })
+            const denied = yield* page.context.deny(["notifications"])
+            assert.strictEqual(yield* run(page, origin, query), "denied")
+            yield* denied.remove
+            assert.strictEqual(yield* run(page, origin, query), "granted")
+          }))
+        }), timeout)
+
       // ── Content Security Policy ──
 
       it.effect(
@@ -1821,17 +2264,25 @@ export const declarations = (
             const first = yield* run(
               page,
               origin,
-              `const worker = new Worker(URL.createObjectURL(new Blob(["onmessage = () => postMessage([self.__marked ?? 'none', Date.now()])"], { type: "text/javascript" })))
+              `const worker = new Worker(URL.createObjectURL(new Blob(["const signal = AbortSignal.timeout(1000); onmessage = () => postMessage([self.__marked ?? 'none', Date.now(), self.Temporal?.Now.instant().epochMilliseconds ?? null, signal.aborted, signal.reason?.message ?? null])"], { type: "text/javascript" })))
               window.ask = () => new Promise((resolve) => { worker.onmessage = (event) => resolve(event.data); worker.postMessage(0) })
               return await window.ask()`
             )
-            assert.deepStrictEqual(first, ["yes", start])
+            // `Temporal.Now` and `AbortSignal.timeout` follow the clock there too
+            assert.deepStrictEqual(first, ["yes", start, start, false, null])
             // An operation reaches the worker as it reaches the page's documents
             yield* page.clock.adjust("1 hour")
             const later = yield* page.evaluateInMainWorld(() =>
-              (window as unknown as { ask: () => Promise<[string, number]> }).ask()
+              (window as unknown as { ask: () => Promise<[string, number, number, boolean, string]> }).ask()
             )
-            assert.deepStrictEqual(later, ["yes", start + 3_600_000])
+            // With the browser's own message, which the main-world case reads natively
+            assert.deepStrictEqual(later, [
+              "yes",
+              start + 3_600_000,
+              start + 3_600_000,
+              true,
+              name === "Chromium" ? "signal timed out" : "The operation timed out."
+            ])
             // A script in workers comes after only scripts that run there too
             const documentsOnly = yield* page.addInitScript({ source: "self.__other = 1" })
             const refused = yield* Effect.flip(
@@ -1899,8 +2350,6 @@ export const declarations = (
               ),
               "2030-05-05T05:05:05.000Z"
             )
-            const wrongMode = yield* Effect.flip(page.clock.adjust("1 second"))
-            assert(PageClock.isPageClockError(wrongMode) && wrongMode.reason._tag === "WrongMode")
             const conflict = yield* Effect.flip(
               page.context.clock.install({ mode: "fixed", at: "2030-01-01T00:00:00Z" })
             )
@@ -1969,7 +2418,7 @@ export const declarations = (
           yield* first.context.clock.install({ mode: "controlled", at: 1000 })
           const second = yield* SharedContext.newPage
           const { origin } = yield* site
-          yield* second.goto(fixtureUrl(origin, "<p>second</p>"))
+          yield* second.goto(fixtureUrl(origin, "<p>second</p>"), { waitUntil: "load" })
           yield* first.evaluateInMainWorld(() => {
             setTimeout(() => {
               throw Object.create(null)
@@ -2128,7 +2577,7 @@ export const declarations = (
           yield* Effect.scoped(Effect.gen(function*() {
             const page = yield* SharedContext.newPage
             yield* page.clock.install({ mode: "controlled", at: "2026-01-01T00:00:00Z" })
-            yield* page.goto(fixtureUrl(origin, "<p>clock</p>"))
+            yield* page.goto(fixtureUrl(origin, "<p>clock</p>"), { waitUntil: "load" })
             // A timer hands off through a real task, which sets a timer due within the same adjustment
             yield* page.evaluateInMainWorld(() => {
               const channel = new MessageChannel()
@@ -2154,7 +2603,7 @@ export const declarations = (
           yield* Effect.scoped(Effect.gen(function*() {
             const page = yield* SharedContext.newPage
             yield* page.clock.install({ mode: "controlled", at: "2026-01-01T00:00:00Z" })
-            yield* page.goto(fixtureUrl(origin, "<p>clock</p>"))
+            yield* page.goto(fixtureUrl(origin, "<p>clock</p>"), { waitUntil: "load" })
             yield* page.evaluateInMainWorld(() => {
               const log: Array<string> = []
               Reflect.set(window, "__log", log)
@@ -2276,5 +2725,423 @@ export const declarations = (
             assert.strictEqual(timeOrigin, 1000)
           }))
         }), timeout)
+
+      it.effect("fires a fixed clock's timers on adjust while its wall time stays put", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const page = yield* SharedContext.newPage
+          yield* page.clock.install({ mode: "fixed", at: 5000 })
+          yield* page.evaluateInMainWorld(() => {
+            const fired: Array<number> = []
+            Reflect.set(window, "__fired", fired)
+            setTimeout(() =>
+              fired.push(Date.now()), 60_000)
+          })
+          yield* page.clock.adjust("1 minute")
+          assert.deepStrictEqual(
+            yield* page.evaluateInMainWorld(() => [Reflect.get(window, "__fired"), Date.now()]),
+            [[5000], 5000]
+          )
+        })), timeout)
+
+      it.effect("reports a fixed clock's time from Temporal.Now, in the zone given or the page's own", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.clock.install({ mode: "fixed", at: "2030-05-05T05:05:05.123Z" })
+            const read = yield* run(
+              page,
+              origin,
+              `const Now = globalThis.Temporal?.Now
+              if (Now === undefined) return "Temporal" in globalThis ? "present" : null
+              return [
+                Now.instant().epochMilliseconds,
+                Now.zonedDateTimeISO("Asia/Tokyo").toString(),
+                Now.zonedDateTimeISO().epochMilliseconds,
+                Now.zonedDateTimeISO().timeZoneId === Now.timeZoneId(),
+                Now.plainDateTimeISO("UTC").toString(),
+                Now.plainDateISO("Asia/Tokyo").toString(),
+                Now.plainTimeISO("UTC").toString()
+              ]`
+            )
+            // A browser without Temporal keeps it absent
+            if (read === null) {
+              return
+            }
+            assert.deepStrictEqual(read, [
+              1904187905123,
+              "2030-05-05T14:05:05.123+09:00[Asia/Tokyo]",
+              1904187905123,
+              true,
+              "2030-05-05T05:05:05.123",
+              "2030-05-05",
+              "05:05:05.123"
+            ])
+          }))
+        }), timeout)
+
+      it.effect("aborts AbortSignal.timeout's signal on the clock's timeline, with the browser's TimeoutError", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(fixtureUrl(origin, "<p>clock</p>"), { waitUntil: "load" })
+            // The browser's own message, before the clock replaces it
+            const native = yield* page.evaluateInMainWorld(() =>
+              new Promise<string>((resolve) => {
+                const signal = AbortSignal.timeout(0)
+                signal.onabort = () =>
+                  resolve((signal.reason as DOMException).message)
+              })
+            )
+            yield* page.clock.install({ mode: "controlled", at: 1000 })
+            yield* page.evaluateInMainWorld(() => {
+              Reflect.set(window, "__signal", AbortSignal.timeout(1000))
+            })
+            const read = page.evaluateInMainWorld(() => {
+              const signal = Reflect.get(window, "__signal") as AbortSignal
+              const reason = signal.reason as DOMException | undefined
+              return [
+                signal.aborted,
+                reason instanceof DOMException ? [reason.name, reason.message, reason.code] : null
+              ] as const
+            })
+            yield* page.clock.adjust(999)
+            assert.deepStrictEqual(yield* read, [false, null])
+            yield* page.clock.adjust(1)
+            assert.deepStrictEqual(yield* read, [true, ["TimeoutError", native, 23]])
+          }))
+        }), timeout)
+
+      it.effect("keeps AbortSignal.timeout argument conversion native under the clock", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const page = yield* SharedContext.newPage
+          const read = page.evaluateInMainWorld(() => {
+            const inputs = [
+              -0.5,
+              1n,
+              {
+                valueOf: () =>
+                  1n
+              },
+              NaN,
+              Infinity,
+              -1,
+              0,
+              "2",
+              Number.MAX_SAFE_INTEGER,
+              2 ** 53
+            ]
+            return inputs.map((value) => {
+              try {
+                AbortSignal.timeout(value as number)
+                return "accepted"
+              } catch (error) {
+                return (error as Error).name
+              }
+            })
+          })
+          const native = yield* read
+          yield* page.clock.install({ mode: "controlled", at: 1000 })
+          assert.deepStrictEqual(yield* read, native)
+        })), timeout)
+
+      it.effect("keeps AbortSignal.timeout's native message when the page limits error stacks", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const page = yield* SharedContext.newPage
+          const native = yield* page.evaluateInMainWorld(() =>
+            new Promise<string>((resolve) => {
+              const signal = AbortSignal.timeout(0)
+              signal.onabort = () =>
+                resolve((signal.reason as DOMException).message)
+              Reflect.set(Error, "stackTraceLimit", 0)
+            })
+          )
+          yield* page.clock.install({ mode: "controlled", at: 1000 })
+          yield* page.evaluateInMainWorld(() => {
+            Reflect.set(window, "__signal", AbortSignal.timeout(1))
+          })
+          yield* page.clock.adjust(1)
+          assert.strictEqual(
+            yield* page.evaluateInMainWorld(() =>
+              ((Reflect.get(window, "__signal") as AbortSignal).reason as DOMException).message
+            ),
+            native
+          )
+        })), timeout)
+
+      it.effect("moves AbortSignal.timeout through clock resume, pauseAt and setTime", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const page = yield* SharedContext.newPage
+          yield* page.clock.install({ mode: "controlled", at: 1000 })
+          yield* page.evaluateInMainWorld(() => {
+            Reflect.set(window, "__signals", [AbortSignal.timeout(60_000), AbortSignal.timeout(180_000)])
+          })
+          const read = page.evaluateInMainWorld(() =>
+            (Reflect.get(window, "__signals") as Array<AbortSignal>).map((signal) =>
+              signal.aborted
+            )
+          )
+          yield* page.clock.resume
+          yield* page.clock.pauseAt(121_000)
+          assert.deepStrictEqual(yield* read, [true, false])
+          // A timeout created while paused has an exact deadline on the controlled timeline.
+          yield* page.evaluateInMainWorld(() => {
+            ;(Reflect.get(window, "__signals") as Array<AbortSignal>).push(AbortSignal.timeout(1000))
+          })
+          yield* page.clock.setTime(121_999)
+          assert.deepStrictEqual(yield* read, [true, false, false])
+          yield* page.clock.setTime(122_000)
+          assert.deepStrictEqual(yield* read, [true, false, true])
+        })), timeout)
+
+      it.effect("moves a running clock by an adjustment, firing its timers, and keeps it running", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const page = yield* SharedContext.newPage
+          yield* page.clock.install({ mode: "offset", by: 0 })
+          const read = page.evaluateInMainWorld(() => [Date.now(), performance.now()])
+          const [wallBefore, perfBefore] = yield* read
+          yield* page.evaluateInMainWorld(() => {
+            Reflect.set(window, "__fired", false)
+            setTimeout(() =>
+              Reflect.set(window, "__fired", true), 60_000)
+          })
+          yield* page.clock.adjust("1 hour")
+          const [wall, perf] = yield* read
+          assert(
+            wall! - wallBefore! >= 3_600_000 && wall! - wallBefore! < 3_660_000,
+            `Date.now() moved ${wall! - wallBefore!}`
+          )
+          assert(
+            perf! - perfBefore! >= 3_600_000 && perf! - perfBefore! < 3_660_000,
+            `performance.now() moved ${perf! - perfBefore!}`
+          )
+          assert.strictEqual(
+            yield* page.evaluateInMainWorld(() =>
+              Reflect.get(window, "__fired")
+            ),
+            true
+          )
+          // Still running: a real timer of the page's fires, and the wall time passes with it
+          const passed = yield* page.evaluateInMainWorld(async () => {
+            const before = Date.now()
+            await new Promise((resolve) =>
+              setTimeout(resolve, 100)
+            )
+            return Date.now() - before
+          })
+          assert(passed >= 50 && passed < 60_000, `passed ${passed}`)
+        })), timeout)
+
+      it.effect("fires a running clock's due timers once when its time is set forward", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const page = yield* SharedContext.newPage
+          yield* page.clock.install({ mode: "offset", by: 0 })
+          yield* page.evaluateInMainWorld(() => {
+            Reflect.set(window, "__count", 0)
+            setInterval(() =>
+              Reflect.set(window, "__count", Reflect.get(window, "__count") + 1), 600_000)
+          })
+          const target = Date.now() + 3_600_000
+          yield* page.clock.setTime(target)
+          const [count, wall] = yield* page.evaluateInMainWorld(() => [Reflect.get(window, "__count"), Date.now()])
+          assert.strictEqual(count, 1)
+          assert(wall >= target && wall < target + 60_000, `Date.now() ${wall - target} ms past the time set`)
+        })), timeout)
+
+      it.effect("keeps timer ids, intervals and nested timers through resume and pause", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const page = yield* SharedContext.newPage
+          yield* page.clock.install({ mode: "controlled", at: 1000 })
+          yield* page.evaluateInMainWorld(() => {
+            const fired: Array<string> = []
+            Reflect.set(window, "__fired", fired)
+            Reflect.set(
+              window,
+              "__interval",
+              setInterval(() => {
+                fired.push("interval")
+                setTimeout(() =>
+                  fired.push("nested"), 0)
+              }, 60_000)
+            )
+            Reflect.set(
+              window,
+              "__timeout",
+              setTimeout(() =>
+                fired.push("canceled"), 120_000)
+            )
+          })
+          yield* page.clock.resume
+          yield* page.evaluateInMainWorld(() =>
+            clearInterval(Reflect.get(window, "__timeout"))
+          )
+          yield* page.clock.pauseAt(121_000)
+          yield* page.evaluateInMainWorld(() =>
+            clearTimeout(Reflect.get(window, "__interval"))
+          )
+          const read = page.evaluateInMainWorld(() =>
+            Reflect.get(window, "__fired")
+          )
+          assert.deepStrictEqual(yield* read, ["interval"])
+          yield* page.clock.adjust(1)
+          assert.deepStrictEqual(yield* read, ["interval", "nested"])
+          yield* page.clock.adjust(120_000)
+          assert.deepStrictEqual(yield* read, ["interval", "nested"])
+        })), timeout)
+
+      for (const mode of ["fixed", "offset"] as const) {
+        it.effect(`finishes an adjustment in ${mode} mode with a short interval created by a timer`, () =>
+          Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            const { origin } = yield* site
+            yield* page.goto(fixtureUrl(origin, "<p>clock</p>"), { waitUntil: "load" })
+            yield* page.evaluateInMainWorld(() => {
+              Reflect.set(window, "__realNow", performance.now.bind(performance))
+            })
+            yield* page.clock.install(mode === "fixed" ? { mode, at: 5000 } : { mode, by: 0 })
+            yield* page.evaluateInMainWorld(() => {
+              setTimeout(() => {
+                let count = 0
+                const id = setInterval(() => {
+                  const realNow = Reflect.get(window, "__realNow") as () => number
+                  const end = realNow() + 2
+                  while (realNow() < end) {
+                    /* synchronous page work */
+                  }
+                  // Bound the faulty implementation's catch-up work so the page can still close.
+                  if (++count === 600) {
+                    clearInterval(id)
+                  }
+                }, 1)
+              }, 60_000)
+            })
+            yield* page.clock.adjust(60_010).pipe(Deadline.within("1 second"))
+          })), timeout)
+      }
+
+      it.effect("keeps wall and performance time aligned after running clock setTime callbacks", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const page = yield* SharedContext.newPage
+          const { origin } = yield* site
+          yield* page.goto(fixtureUrl(origin, "<p>clock</p>"), { waitUntil: "load" })
+          yield* page.evaluateInMainWorld(() => {
+            Reflect.set(window, "__realNow", performance.now.bind(performance))
+            Reflect.set(window, "__realWall", Date.now.bind(Date))
+          })
+          yield* page.clock.install({ mode: "offset", by: 0 })
+          const before = yield* page.evaluateInMainWorld(() => {
+            Reflect.set(window, "__count", 0)
+            setTimeout(() => {
+              const realNow = Reflect.get(window, "__realNow") as () => number
+              const end = realNow() + 50
+              while (realNow() < end) {
+                /* synchronous page work */
+              }
+              Reflect.set(window, "__count", 1)
+            }, 60_000)
+            return Date.now() - performance.now()
+          })
+          yield* page.clock.setTime(Date.now() + 120_000)
+          const after = yield* page.evaluateInMainWorld(() =>
+            Date.now() - performance.now()
+          )
+          assert.strictEqual(
+            yield* page.evaluateInMainWorld(() =>
+              Reflect.get(window, "__count")
+            ),
+            1
+          )
+          assert(Math.abs(after - before) < 5, `wall/performance alignment changed by ${after - before} ms`)
+          const offsets = page.evaluateInMainWorld(async () => {
+            const child = document.createElement("iframe")
+            const loaded = new Promise<void>((resolve) => {
+              child.onload = () =>
+                resolve()
+            })
+            child.src = location.href
+            document.body.appendChild(child)
+            await loaded
+            const realWall = Reflect.get(window, "__realWall") as () => number
+            const childDate = (child.contentWindow as unknown as { Date: DateConstructor }).Date
+            const result = [Date.now() - realWall(), childDate.now() - realWall()]
+            child.remove()
+            return result
+          })
+          const forward = yield* offsets
+          assert(Math.abs(forward[0]! - forward[1]!) < 5, `forward offsets: ${forward}`)
+          const [wallBeforeBack, perfBeforeBack] = yield* page.evaluateInMainWorld(() => {
+            Reflect.set(window, "__pending", false)
+            setTimeout(() =>
+              Reflect.set(window, "__pending", true), 60_000)
+            return [Date.now(), performance.now()]
+          })
+          yield* page.clock.setTime(wallBeforeBack! - 60_000)
+          const [wallAfterBack, perfAfterBack, pending] = yield* page.evaluateInMainWorld(() =>
+            [Date.now(), performance.now(), Reflect.get(window, "__pending")] as const
+          )
+          assert(wallAfterBack < wallBeforeBack! - 50_000, `wall time did not move back: ${wallAfterBack}`)
+          assert(
+            perfAfterBack >= perfBeforeBack! && perfAfterBack - perfBeforeBack! < 10_000,
+            `performance time moved on a backward jump: ${perfAfterBack - perfBeforeBack!}`
+          )
+          assert.strictEqual(pending, false)
+          const backward = yield* offsets
+          assert(Math.abs(backward[0]! - backward[1]!) < 5, `backward offsets: ${backward}`)
+        })), timeout)
+
+      it.effect("pauses a running clock at a time, keeping a timer set before the pause controlled", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const page = yield* SharedContext.newPage
+          yield* page.clock.install({ mode: "offset", by: 0 })
+          yield* page.evaluateInMainWorld(() => {
+            Reflect.set(window, "__fired", false)
+            setTimeout(() =>
+              Reflect.set(window, "__fired", true), 90_000)
+          })
+          const at = Date.now() + 60_000
+          yield* page.clock.pauseAt(at)
+          const read = page.evaluateInMainWorld(() => [Date.now(), Reflect.get(window, "__fired")])
+          assert.deepStrictEqual(yield* read, [at, false])
+          yield* Effect.sleep("200 millis")
+          assert.deepStrictEqual(yield* read, [at, false])
+          yield* page.clock.adjust("1 minute")
+          assert.deepStrictEqual(yield* read, [at + 60_000, true])
+        })), timeout)
+
+      it.effect("runs a paused clock again on resume", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const page = yield* SharedContext.newPage
+          yield* page.clock.install({ mode: "offset", by: 0 })
+          const at = Date.now() + 60_000
+          yield* page.clock.pauseAt(at)
+          yield* page.clock.resume
+          const [before, passed] = yield* page.evaluateInMainWorld(async () => {
+            const before = Date.now()
+            await new Promise((resolve) =>
+              setTimeout(resolve, 100)
+            )
+            return [before, Date.now() - before]
+          })
+          assert(before! >= at && before! < at + 60_000, `resumed at ${before! - at} ms past the pause`)
+          assert(passed! >= 50 && passed! < 60_000, `passed ${passed}`)
+        })), timeout)
+
+      it.effect("pauses a fixed clock at a later time, and refuses a time before the clock's", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const page = yield* SharedContext.newPage
+          yield* page.clock.install({ mode: "fixed", at: 5000 })
+          const error = yield* failure(page.clock.pauseAt(1000), "pauseAt(1000) on a clock at 5000")
+          assert(PageClock.isPageClockError(error), String(error))
+          assert.strictEqual(error.reason._tag, "InvalidInput")
+          yield* page.clock.pauseAt(10_000)
+          yield* page.clock.adjust(500)
+          assert.strictEqual(
+            yield* page.evaluateInMainWorld(() =>
+              Date.now()
+            ),
+            10_500
+          )
+        })), timeout)
     })
   })

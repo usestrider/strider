@@ -17,6 +17,7 @@ import * as Stream from "effect/Stream"
 import * as Accessibility from "../../cdp/Accessibility.ts"
 import * as DOM from "../../cdp/DOM.ts"
 import * as Emulation from "../../cdp/Emulation.ts"
+import * as IO from "../../cdp/IO.ts"
 import * as Page from "../../cdp/Page.ts"
 import * as Runtime from "../../cdp/Runtime.ts"
 import * as L1Page from "../../Page.ts"
@@ -30,6 +31,7 @@ import * as BrowserClock from "../browserClock.ts"
 import * as Operation from "../operation.ts"
 import * as ProtocolClient from "../protocolClient.ts"
 import * as Video from "../video.ts"
+import * as VideoOptions from "../videoOptions.ts"
 import { type CaptureGuard, downloadDirectory, pageOf, type State, type TargetEntry } from "./state.ts"
 
 interface Guard {
@@ -105,7 +107,7 @@ export const screenshot = Effect.fnUntraced(
     const page = yield* pageOf(state, id)
     const on = Protocol.on(page.target.session)
     let clip = Option.getOrUndefined(options.clip)
-    let scale = 1
+    let scale = options.clipScale
     const guard = yield* CurrentGuard
     const metrics = yield* layoutMetrics(page.target.session).pipe(
       Effect.catch((error) => {
@@ -134,7 +136,7 @@ export const screenshot = Effect.fnUntraced(
         const ratio = yield* Kit.protocol(
           Runtime.evaluate({ expression: "window.devicePixelRatio", returnByValue: true }).pipe(on)
         )
-        scale = 1 / (typeof ratio.result.value === "number" && ratio.result.value > 0 ? ratio.result.value : 1)
+        scale *= 1 / (typeof ratio.result.value === "number" && ratio.result.value > 0 ? ratio.result.value : 1)
         clip ??= {
           x: metrics.cssVisualViewport.pageX,
           y: metrics.cssVisualViewport.pageY,
@@ -203,31 +205,79 @@ export const screenshot = Effect.fnUntraced(
   }
 )
 
+/** `Page.printToPDF`'s settings for a print, once the page's fonts have loaded if the options ask for that. */
+const printing = Effect.fnUntraced(function*(session: Protocol.ProtocolSession, options: Adapter.PdfOptions) {
+  if (options.waitForFonts) {
+    // A page script that throws from `document.fonts` comes back as `exceptionDetails`, and the page prints without
+    // the wait, as `waitForFonts` documents
+    yield* Kit.protocol(
+      Runtime.evaluate({ expression: Kit.fontsSettled, awaitPromise: true }).pipe(Protocol.on(session))
+    )
+  }
+  return {
+    landscape: options.landscape,
+    printBackground: options.printBackground,
+    scale: options.scale,
+    paperWidth: options.paperWidth,
+    paperHeight: options.paperHeight,
+    marginTop: options.margins.top,
+    marginBottom: options.margins.bottom,
+    marginLeft: options.margins.left,
+    marginRight: options.margins.right,
+    ...(Option.isSome(options.pageRanges) ? { pageRanges: options.pageRanges.value } : {}),
+    ...(Option.isNone(options.header) && Option.isNone(options.footer) ? {} : {
+      displayHeaderFooter: true,
+      // An unset one is empty, not Chromium's own (the date, the title, the URL)
+      headerTemplate: Option.getOrElse(options.header, () => "<span></span>"),
+      footerTemplate: Option.getOrElse(options.footer, () => "<span></span>")
+    }),
+    preferCSSPageSize: options.preferCssPageSize,
+    // Both always sent, so Chromium's embedder never picks them
+    generateTaggedPDF: options.tagged,
+    generateDocumentOutline: options.outline
+  } satisfies Page.PrintToPDFParams
+})
+
 export const pdf = Effect.fnUntraced(function*(state: State, id: L1Target.NavigableId, options: Adapter.PdfOptions) {
   const page = yield* pageOf(state, id)
-  const { data } = yield* Kit.protocol(
-    Page.printToPDF({
-      landscape: options.landscape,
-      printBackground: options.printBackground,
-      scale: options.scale,
-      paperWidth: options.paperWidth,
-      paperHeight: options.paperHeight,
-      marginTop: options.margins.top,
-      marginBottom: options.margins.bottom,
-      marginLeft: options.margins.left,
-      marginRight: options.margins.right,
-      ...(Option.isSome(options.pageRanges) ? { pageRanges: options.pageRanges.value } : {}),
-      ...(Option.isNone(options.header) && Option.isNone(options.footer) ? {} : {
-        displayHeaderFooter: true,
-        // An unset one is empty, not Chromium's own (the date, the title, the URL)
-        headerTemplate: Option.getOrElse(options.header, () => "<span></span>"),
-        footerTemplate: Option.getOrElse(options.footer, () => "<span></span>")
-      }),
-      preferCSSPageSize: options.preferCssPageSize
-    }).pipe(Protocol.on(page.target.session))
-  )
+  const params = yield* printing(page.target.session, options)
+  const { data } = yield* Kit.protocol(Page.printToPDF(params).pipe(Protocol.on(page.target.session)))
   return yield* Kit.decodeBase64(data, "Page.printToPDF")
 })
+
+/** The PDF as Chromium hands it over, a chunk an `IO.read`, its handle closed with the scope. */
+export const pdfStream = Effect.fnUntraced(
+  function*(state: State, id: L1Target.NavigableId, options: Adapter.PdfOptions) {
+    const page = yield* pageOf(state, id)
+    const session = page.target.session
+    const params = yield* printing(session, options)
+    const handle = yield* Effect.uninterruptible(
+      Effect.flatMap(
+        Kit.protocol(Page.printToPDF({ ...params, transferMode: "ReturnAsStream" }).pipe(Protocol.on(session))),
+        ({ stream }) =>
+          stream === undefined
+            ? Effect.fail(Kit.undecodable("Page.printToPDF", "it returned no stream"))
+            : Effect.as(
+              Effect.addFinalizer(() =>
+                Operation.detached(IO.close({ handle: stream }).pipe(Protocol.on(session), Effect.ignore))
+              ),
+              stream
+            )
+      )
+    )
+    return Stream.paginate(undefined, () =>
+      Kit.protocol(IO.read({ handle }).pipe(Protocol.on(session))).pipe(
+        Effect.flatMap((chunk) =>
+          Effect.map(
+            chunk.base64Encoded === true
+              ? Kit.decodeBase64(chunk.data, "IO.read")
+              : Effect.succeed(new TextEncoder().encode(chunk.data)),
+            (bytes) => [bytes.length === 0 ? [] : [bytes], chunk.eof ? Option.none() : Option.some(undefined)] as const
+          )
+        )
+      ))
+  }
+)
 
 /** The full tree, ignored nodes left out and their children given to their parent. */
 export const accessibilityTree = Effect.fnUntraced(function*(state: State, id: L1Target.NavigableId) {
@@ -338,8 +388,7 @@ const ownersOf = Effect.fnUntraced(function*(state: State, session: Protocol.Pro
     return Effect.gen(function*() {
       const run = yield* FiberSet.makeRuntime().pipe(
         Effect.provideService(Scope.Scope, state.cleanupScope),
-        Operation.detached,
-        Effect.provideService(ProtocolClient.CommandDeadline, Option.none())
+        Operation.detached
       )
       const owners: ScreencastOwners = {
         termination: Deferred.makeUnsafe<void, Adapter.AdapterError>(),
@@ -451,7 +500,6 @@ const screencastDeliveries = Effect.fnUntraced(function*(state: State, id: L1Tar
       Effect.asVoid,
       Effect.ignore,
       Operation.detached,
-      Effect.provideService(ProtocolClient.CommandDeadline, Option.none()),
       Effect.provideService(Protocol.CommandTimeout, Duration.seconds(1)),
       Effect.ensuring(Effect.sync(() => {
         owners.stopping = undefined
@@ -591,15 +639,32 @@ export const makeScreencastClock = () => {
 
 /** Video is another session consumer; timing and its lifetime are independent of the caller's acquisition deadline. */
 export const video = Effect.fnUntraced(
-  function*(state: State, id: L1Target.NavigableId, writer: Option.Option<VideoWriter.VideoWriter>) {
+  function*(
+    state: State,
+    id: L1Target.NavigableId,
+    options: Adapter.VideoOptions,
+    writer: Option.Option<VideoWriter.VideoWriter>
+  ) {
     if (Option.isNone(writer)) {
       return yield* Effect.fail(Kit.unsupported("capability.video", "Chromium video requires a VideoWriter service"))
     }
     const page = yield* pageOf(state, id)
-    const directory = downloadDirectory(state, page.context.id)
+    const directory = Option.orElse(options.directory, () => downloadDirectory(state, page.context.id))
     if (Option.isNone(directory)) {
       return yield* Effect.fail(Kit.unsupported("capability.video", "The context must allow downloads to a directory"))
     }
+    // Without a size, the window's layout viewport in CSS pixels, read on the page's session, which a navigation
+    // keeps, unlike a realm
+    const size = Option.isSome(options.size)
+      ? options.size.value
+      : yield* layoutMetrics(page.target.session).pipe(
+        Effect.map((metrics) =>
+          VideoOptions.defaultSize({
+            width: metrics.cssLayoutViewport.clientWidth,
+            height: metrics.cssLayoutViewport.clientHeight
+          })
+        )
+      )
     return yield* Video.record(
       Effect.gen(function*() {
         const frames = yield* screencastDeliveries(state, id)
@@ -622,7 +687,8 @@ export const video = Effect.fnUntraced(
         }
       }),
       writer.value,
-      directory.value
+      directory.value,
+      { size: Option.some(size), fps: options.fps }
     )
   }
 )

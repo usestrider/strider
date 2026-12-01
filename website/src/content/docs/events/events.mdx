@@ -76,10 +76,11 @@ Each module has the verbs above, and filters on fields of its own:
 | [`NetworkRequestEnd`](/docs/events/request-ends) | each request's end: finished, or failed with its reason | `url`, `method`, `resourceType`, `end` |
 | [`NetworkResponse`](/docs/events/network) | responses, with their bodies when asked                      | `url`, `method`, `status`, `body`  |
 | [`ConsoleMessage`](/docs/events/console) | console output, from the page or the browser                 | `level`, `text`                    |
-| `UncaughtException` | errors nothing caught, and rejections nothing handled        | `message`                          |
+| [`UncaughtException`](/docs/events/console#where-a-message-came-from) | errors nothing caught, and rejections nothing handled        | `message`                          |
 | [`BrowserWorker`](/docs/api/browser/BrowserWorker) | workers the page or context started                          | `url`, `kind`                      |
 | [`NetworkConnection`](/docs/api/browser/NetworkConnection) | WebSockets and event sources, with their frames               | `url`, `kind`                      |
 | [`AutoResolution`](/docs/api/browser/AutoResolution) | dialogs, choosers, and requests decided by a default         | `subject`                          |
+| [`DialogClose`](/docs/events/kinds#dialogs-and-file-choosers) | dialogs that closed, and who decided them                    | `kind`, `decidedBy`                |
 
 ## Several outcomes
 

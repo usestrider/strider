@@ -77,6 +77,22 @@ in a directory for the test file, attaching each to the test:
 | `InvalidBaseline` | none                                                                |
 | `InvalidName`     | none                                                                |
 
+A capture hides a focused field's blinking caret, so the caret never makes two captures differ. On a page you
+control, `page.screenshot` also takes `style`, CSS applied to every frame for the length of the capture, which hides
+what changes from run to run, and `caret: "initial"`, which keeps the caret:
+
+```ts
+import { Page } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const captureInbox = Effect.fn("captureInbox")(function*(page: Page.Page) {
+  return yield* page.screenshot({
+    style: "time { visibility: hidden }",
+    caret: "initial"
+  })
+})
+```
+
 Two identical captures mean only that two screenshots agreed, not that the page has stopped rendering. A page whose
 captures keep changing fails at the operation's deadline. A baseline that isn't a PNG, or whose chunks' checksums
 don't match, is invalid.

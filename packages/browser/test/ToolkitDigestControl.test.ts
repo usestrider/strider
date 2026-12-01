@@ -48,7 +48,9 @@ describe("Shared-context digest control", () => {
             level: "error",
             text: label,
             location: Option.none(),
+            stackTrace: [],
             origin,
+            frame: Option.none(),
             source: { _tag: "Page", method: "error" },
             timestamp: DateTime.makeUnsafe(0),
             at: Adapter.now()
@@ -58,6 +60,8 @@ describe("Shared-context digest control", () => {
             name: "Error",
             message: label,
             stack: Option.none(),
+            stackTrace: [],
+            location: Option.none(),
             origin,
             at: Adapter.now()
           })

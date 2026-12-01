@@ -19,16 +19,18 @@ import {
 } from "@usestrider/browser"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
+import * as Fiber from "effect/Fiber"
 import type * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
 import * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
 import * as Tracer from "effect/Tracer"
+import { execFileSync } from "node:child_process"
 import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
 import { site } from "../adapter/harness.ts"
-import { nativeFileModificationTime, supports } from "./capabilities.ts"
+import { beforeUnloadMessage, nativeFileModificationTime, supports } from "./capabilities.ts"
 import * as SharedContext from "./sharedContext.ts"
 
 const timeout = 60_000
@@ -239,7 +241,7 @@ export const tooling = (name: string, backend: Layer.Layer<Browser.Browser, unkn
             fs.writeFileSync(file, "dated")
             fs.utimesSync(file, new Date(978307200000), new Date(978307200000))
             const page = yield* SharedContext.newPage
-            yield* page.goto(url)
+            yield* page.goto(url, { waitUntil: "load" })
             const nativeTime = nativeFileModificationTime[name]
             assert.isDefined(nativeTime, `${name} has a native timestamp expectation`)
             for (const source of ["native", "local"] as const) {
@@ -581,7 +583,9 @@ export const tooling = (name: string, backend: Layer.Layer<Browser.Browser, unkn
                 return
               }
               const staying = yield* Dialog.handle(page, Dialog.dismissAll)
-              const canceled = yield* page.close({ runBeforeUnload: true }).pipe(Effect.flip)
+              const canceled = yield* page.close({ runBeforeUnload: true, reason: "First close refused" }).pipe(
+                Effect.flip
+              )
               assert(canceled._tag === "PageError", String(canceled))
               assert.strictEqual(canceled.reason._tag, "CloseCanceled")
               yield* staying.handled.waitFor((count) => count === 1)
@@ -589,11 +593,44 @@ export const tooling = (name: string, backend: Layer.Layer<Browser.Browser, unkn
               yield* page.getByRole("button", { name: "Edit" }).pipe(Expect.toBeVisible)
               yield* staying.remove
               const leaving = yield* Dialog.handle(page, Dialog.acceptAll)
-              yield* page.close({ runBeforeUnload: true })
+              yield* page.close({ runBeforeUnload: true, reason: "Second close accepted" })
               const closed = yield* page.closed
               assert(closed._tag === "PageClosed", String(closed))
               assert.strictEqual(closed.by, "command")
+              assert.strictEqual(closed.reason, "Second close accepted")
               yield* leaving.handled.waitFor((count) => count === 1)
+            }))
+          }),
+        timeout
+      )
+
+      it.effect(
+        "reports a beforeunload dialog with the browser's message when goto leaves the page",
+        () =>
+          Effect.gen(function*() {
+            // A browser that doesn't name a dialog's kind reports no `BeforeUnload`
+            if (!(yield* supports("prompts.kind"))) return
+            const url = yield* fixture(
+              `<button>Edit</button><script>window.addEventListener("beforeunload", (e) => { e.preventDefault(); e.returnValue = "Unsaved changes" })</script>`
+            )
+            const next = yield* fixture("<p>Left</p>")
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              // A page prompts before unloading only after the user has interacted with it
+              yield* page.getByRole("button", { name: "Edit" }).click()
+              const seen: Array<Dialog.Dialog> = []
+              const leaving = yield* Dialog.handle(page, (dialog) =>
+                Effect.suspend(() => {
+                  seen.push(dialog)
+                  return Dialog.acceptAll(dialog)
+                }))
+              yield* page.goto(next)
+              yield* page.getByText("Left").pipe(Expect.toBeVisible)
+              const message = beforeUnloadMessage[name]
+              assert.isDefined(message, `${name} has an expected beforeunload message`)
+              yield* leaving.handled.waitFor((count) => count === 1)
+              assert.deepStrictEqual(seen.map((dialog) => [dialog._tag, dialog.message]), [["BeforeUnload", message]])
             }))
           }),
         timeout
@@ -622,6 +659,40 @@ export const tooling = (name: string, backend: Layer.Layer<Browser.Browser, unkn
               assert(closed._tag === "PageClosed", String(closed))
               assert.strictEqual(closed.by, "command")
             }))
+          }),
+        timeout
+      )
+
+      it.effect(
+        "fails an expectation the close interrupts with the close's reason, with or without beforeunload",
+        () =>
+          Effect.gen(function*() {
+            const url = yield* fixture(
+              `<button>Edit</button><script>window.addEventListener("beforeunload", () => {})</script>`
+            )
+            const closesWith = (runBeforeUnload: boolean) =>
+              Effect.scoped(Effect.gen(function*() {
+                const page = yield* SharedContext.newPage
+                yield* page.goto(url)
+                const reason = `Done with the page (runBeforeUnload: ${runBeforeUnload})`
+                const waiting = yield* page.getByText("Never shown").pipe(
+                  Expect.toBeVisible,
+                  Effect.flip,
+                  Effect.forkChild({ startImmediately: true })
+                )
+                yield* page.close({ runBeforeUnload, reason })
+                const error = yield* Fiber.join(waiting)
+                assert(error._tag === "TargetGone", String(error))
+                assert(error.reason._tag === "PageClosed", String(error.reason))
+                assert.strictEqual(error.reason.by, "command")
+                assert.strictEqual(error.reason.reason, reason)
+                assert.include(error.message, reason)
+                const closed = yield* page.closed
+                assert(closed._tag === "PageClosed", String(closed))
+                assert.strictEqual(closed.reason, reason)
+              }))
+            yield* closesWith(false)
+            if (yield* supports("close.runBeforeUnload")) yield* closesWith(true)
           }),
         timeout
       )
@@ -776,6 +847,102 @@ export const tooling = (name: string, backend: Layer.Layer<Browser.Browser, unkn
             assert.deepStrictEqual(Array.from(bytes.subarray(0, 4)), [0x1a, 0x45, 0xdf, 0xa3])
           }))
         }), timeout)
+
+      it.effect("sizes a recording by default when the page navigates as it is acquired", () =>
+        Effect.gen(function*() {
+          if (!(yield* supports("capability.video"))) return
+          const before = yield* fixture(`<p>before</p>`)
+          const after = yield* fixture(
+            `<p id="t"></p><script>setInterval(() => t.textContent = Date.now(), 50)</script>`
+          )
+          const [file, viewport] = yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(before)
+            const recording = yield* Effect.scoped(Effect.gen(function*() {
+              const recording = yield* page.capability(Capability.Video)
+              yield* page.goto(after, { waitUntil: "load" })
+              yield* Effect.sleep("800 millis")
+              return recording
+            }))
+            return [yield* recording.file, yield* page.evaluate(() => [innerWidth, innerHeight])] as const
+          }))
+          const video = JSON.parse(execFileSync(process.env["STRIDER_FFPROBE"]!, [
+            "-v",
+            "error",
+            "-show_streams",
+            "-of",
+            "json",
+            file
+          ], { encoding: "utf8" })).streams[0]
+          console.log("Default video size", JSON.stringify({ viewport, width: video.width, height: video.height }))
+          // The viewport fitted into 800 by 800, scaled down, never up
+          const scale = Math.min(1, 800 / viewport[0]!, 800 / viewport[1]!)
+          assert.closeTo(video.width, viewport[0]! * scale, 2)
+          assert.closeTo(video.height, viewport[1]! * scale, 2)
+        }), timeout)
+
+      it.effect(
+        "records to a path at a size and frame rate where the browser writes one",
+        () =>
+          Effect.gen(function*() {
+            if (!(yield* supports("capability.video"))) return
+            const directory = fs.mkdtempSync(path.join(os.tmpdir(), "strider-video-path-"))
+            yield* Effect.addFinalizer(() => Effect.sync(() => fs.rmSync(directory, { recursive: true, force: true })))
+            const target = path.join(directory, "run.webm")
+            const url = yield* fixture(
+              `<p id="t"></p><script>setInterval(() => t.textContent = Date.now(), 50)</script>`
+            )
+            const [file, viewport] = yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              yield* page.goto(url)
+              const recording = yield* Effect.scoped(Effect.gen(function*() {
+                const recording = yield* page.capability(Capability.Video, {
+                  path: target,
+                  size: { width: 320, height: 200 },
+                  fps: 10
+                })
+                yield* Effect.sleep("800 millis")
+                return recording
+              }))
+              return [yield* recording.file, yield* page.evaluate(() => [innerWidth, innerHeight])] as const
+            }))
+            assert.strictEqual(file, target)
+            const probe = JSON.parse(execFileSync(process.env["STRIDER_FFPROBE"]!, [
+              "-v",
+              "error",
+              "-count_frames",
+              "-show_streams",
+              "-show_format",
+              "-of",
+              "json",
+              target
+            ], { encoding: "utf8" }))
+            const video = probe.streams[0]
+            console.log(
+              "Video at a size and frame rate",
+              JSON.stringify({
+                viewport,
+                width: video.width,
+                height: video.height,
+                r_frame_rate: video.r_frame_rate,
+                avg_frame_rate: video.avg_frame_rate,
+                frames: video.nb_read_frames,
+                duration: probe.format.duration
+              })
+            )
+            // Firefox 158 fits the page into the size keeping its aspect ratio, without padding: the file touches
+            // the size on one side and is within it on the other
+            assert.isAtMost(video.width, 320)
+            assert.isAtMost(video.height, 200)
+            assert.isTrue(video.width === 320 || video.height === 200)
+            // Its WebM has no duration; 800 milliseconds at 10 frames a second is about 8 frames, where Firefox's
+            // own rate would give several times that
+            assert.isAtLeast(Number(video.nb_read_frames), 4)
+            assert.isAtMost(Number(video.nb_read_frames), 12)
+            assert.deepStrictEqual(fs.readdirSync(directory), ["run.webm"])
+          }),
+        timeout
+      )
 
       it.effect("opens a span per protocol command, under its operation's, when asked", () =>
         Effect.gen(function*() {

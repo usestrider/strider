@@ -3,6 +3,8 @@
  * ended, with the facts each change makes. Firefox creates a new document's realm before `navigationCommitted`, so
  * a replacement main realm and its sandboxes are held for the next commit, which excludes the old realms.
  */
+import * as Deferred from "effect/Deferred"
+import * as Effect from "effect/Effect"
 import * as Option from "effect/Option"
 import type * as BrowsingContext from "../../bidi-protocol/BrowsingContext.ts"
 import type * as PageNavigation from "../../PageNavigation.ts"
@@ -10,7 +12,9 @@ import * as L1Target from "../../Target.ts"
 import type * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import * as Urls from "../urls.ts"
+import * as Carry from "./carry.ts"
 import type { ContextEntry, DocumentEntry, NavigableEntry, NavigationEntry, RealmEntry, State } from "./state.ts"
+import * as Windows from "./windows.ts"
 
 // ── Ending things ─────────────────────────────────────────────────────────────────────────────────────────
 
@@ -94,6 +98,8 @@ export const endNavigation = (
         )
       }
     }
+    const commandEnd = navigation.navigable.commandEnds.get(navigation.id)
+    if (commandEnd !== undefined) Deferred.doneUnsafe(commandEnd, Effect.void)
     navigation.starts.clear()
     navigation.staleLoad = undefined
     // Outstanding commands and their unresolved terminal correlations still need this identity.
@@ -117,6 +123,7 @@ export const removeNavigable = (
 ) =>
   Kit.removeNavigable(state.buffer, navigable, reason, evidence, (navigable, reason) => {
     cancelRestoration(navigable)
+    if (navigable.page === navigable) Carry.dropPage(state, navigable.bidi)
     for (const [key, request] of state.requests) {
       if (request.navigable === navigable) navigable.context.proxyAttempts?.delete(key)
     }
@@ -138,6 +145,7 @@ export const removeNavigable = (
     state.navigablesById.delete(navigable.id)
     state.mouseCapture.delete(navigable.id)
     state.touchCapture.delete(navigable.id)
+    state.pointerIn.delete(navigable.id)
     if (navigable.document !== undefined) {
       for (const realm of Array.from(navigable.document.realms)) removeRealm(state, realm, reason)
       state.documents.delete(navigable.document.id)
@@ -304,6 +312,8 @@ export const addNavigable = (state: State, info: {
 }, adopted: boolean): NavigableEntry | undefined => {
   const known = state.navigables.get(info.context)
   if (known !== undefined) return known
+  // The adapter's own blank tabs, which keep idle windows for reuse, are never pages
+  if (Windows.hidden(state, info.context)) return undefined
   // Firefox names no user context for a window's context as it goes (QUIRKS.md, Q178): one that never came
   // can't be placed, and isn't adopted
   if (info.userContext === null) return undefined
@@ -324,7 +334,7 @@ export const addNavigable = (state: State, info: {
       return parent?.page ?? navigable
     },
     closing: undefined,
-    closeRequested: false,
+    closeRequested: undefined,
     document: undefined,
     pendingRealms: [],
     restoring: undefined,
@@ -332,6 +342,7 @@ export const addNavigable = (state: State, info: {
     traversalCommands: new Set(),
     expected: Kit.makeExpectations(),
     navigationCommands: new Set(),
+    commandEnds: new Map(),
     commandNavigations: new Map(),
     pendingTerminals: [],
     failedNavigation: undefined,
@@ -377,11 +388,20 @@ export const addNavigable = (state: State, info: {
   return navigable
 }
 
+/** Adds a context and the frames in it, as a rebuild from the tree finds them, returning the context's navigable. */
+export const addTree = (state: State, info: BrowsingContext.Info, adopted: boolean): NavigableEntry | undefined => {
+  const navigable = addNavigable(state, info, adopted)
+  for (const child of info.children ?? []) addTree(state, child, adopted)
+  return navigable
+}
+
 /** Rebuilds from a fresh tree: contexts that are gone end, new ones are adopted. */
 export const reconcile = (state: State, tree: BrowsingContext.GetTreeResult) => {
   const seen = new Set<string>()
   const visit = (info: BrowsingContext.Info) => {
     seen.add(info.context)
+    // A possible blank tab whose creation hasn't answered is held back, with its frames, as its creation event would be
+    if (Windows.hold(state, info, true)) return
     addNavigable(state, info, true)
     for (const child of info.children ?? []) visit(child)
   }

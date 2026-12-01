@@ -59,7 +59,8 @@ by changing the layer.
 | `@usestrider/browser/bidi`      | any WebDriver BiDi endpoint, such as a remote grid              | `layerConnect`                              |
 
 - `layer` launches a browser with a temporary profile, deleted after it exits. The browser exits when the layer's
-  scope closes.
+  scope closes. `temporaryDirectory` names where the profile is made, in place of the system's temporary directory.
+- A launched browser inherits your process's environment unless `env` gives it a whole one of its own.
 - Chromium and Firefox run headless unless `headless: false`. WebKit has no headless mode.
 - A launched browser starts with core dumps off, so a crashed page is reported at once; `coreDumps: true` leaves the
   limit as the host sets it (it does nothing on Windows).
@@ -72,6 +73,21 @@ import { Chromium } from "@usestrider/browser/chromium"
 
 const headless = Chromium.layer({ executablePath: "/usr/bin/chromium" })
 const headed = Chromium.layer({ executablePath: "/usr/bin/chromium", headless: false })
+```
+
+`env` replaces the browser's whole environment, so to leave out a variable, pass your own without it.
+`temporaryDirectory` must be an absolute path:
+
+```ts
+import { Chromium } from "@usestrider/browser/chromium"
+
+const { DISPLAY, ...env } = process.env
+
+const elsewhere = Chromium.layer({
+  executablePath: "/usr/bin/chromium",
+  env: { ...env, TZ: "Asia/Tokyo" },
+  temporaryDirectory: "/mnt/scratch"
+})
 ```
 
 ## Paths from configuration
