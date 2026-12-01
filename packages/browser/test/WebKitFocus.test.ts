@@ -9,7 +9,8 @@ import * as Kit from "../src/internal/adapterKit.ts"
 import * as Declarations from "../src/internal/declarations.ts"
 import * as Focus from "../src/internal/webkitAdapter/automation.ts"
 import { declare } from "../src/internal/webkitAdapter/declare.ts"
-import type * as State from "../src/internal/webkitAdapter/state.ts"
+import * as State from "../src/internal/webkitAdapter/state.ts"
+import * as Targets from "../src/internal/webkitAdapter/targets.ts"
 import type * as WebKitAutomation from "../src/internal/webkitAutomation.ts"
 import * as Protocol from "../src/protocol/Protocol.ts"
 import type * as Automation from "../src/webkit-automation-protocol/Automation.ts"
@@ -42,6 +43,98 @@ const fixture = Effect.fnUntraced(function*(
 })
 
 describe("WebKit focus confirmation", () => {
+  it.effect("closes a paired popup while its focus setup is still waiting for a reply", () =>
+    Effect.gen(function*() {
+      const focusing = yield* Deferred.make<void>()
+      const release = yield* Deferred.make<void>()
+      const sent: Array<string> = []
+      const f = yield* fixture((command) => {
+        sent.push(command.method)
+        switch (command.method) {
+          case "Automation.getBrowsingContexts":
+            return Effect.succeed({ contexts: [{ handle: "second" }] })
+          case "Automation.evaluateJavaScriptFunction":
+            return Effect.succeed({ result: "1" })
+          case "Automation.switchToBrowsingContext":
+            return Deferred.succeed(focusing, undefined).pipe(Effect.andThen(Deferred.await(release)), Effect.as({}))
+          default:
+            return Effect.succeed({})
+        }
+      })
+      f.second.target = {
+        ended: false,
+        session: { send: () => Effect.succeed({ result: { value: 1 } }) }
+      } as unknown as State.TargetEntry
+      f.state.pageHandles.delete(f.second)
+      const state = { ...f.state, pairedHandles: new Set() } as State.State
+      yield* Focus.pageHandleOf(state, f.second).pipe(Effect.forkChild)
+      yield* Deferred.await(focusing)
+      assert.strictEqual(state.pageHandles.get(f.second), "second", "the popup's identity is already known")
+      yield* Focus.closePageLaunched(state, f.second.id, { runBeforeUnload: false }).pipe(Effect.forkChild)
+      yield* Effect.yieldNow
+      assert.include(sent, "Automation.closeBrowsingContext", "closing must not wait for focus setup to finish")
+    }))
+
+  it.effect("keeps a popup pairing failure when its initialization gate settles", () =>
+    Effect.gen(function*() {
+      const error = new Protocol.ProtocolError({
+        reason: new Protocol.Rejected({
+          method: "Automation.getBrowsingContexts",
+          reason: "Unrecognized",
+          code: -32000,
+          description: "InternalError"
+        })
+      })
+      const f = yield* fixture(() => Effect.fail(error))
+      const popup = {
+        ...f.second,
+        popup: true,
+        ready: yield* Deferred.make<void, Adapter.AdapterError>(),
+        main: { id: f.second.id, children: new Set() }
+      } as State.PageEntry
+      const target = {
+        page: popup,
+        ended: false,
+        session: {
+          key: "popup",
+          send: () => Effect.succeed({ result: { value: 1 } }),
+          sendSequenced: () =>
+            Effect.succeed({
+              result: {
+                frameTree: { frame: { id: "frame", loaderId: "loader", url: "about:blank", securityOrigin: "" } }
+              },
+              received: 0
+            })
+        }
+      } as unknown as State.TargetEntry
+      popup.target = target
+      f.state.pages.set(popup.id, popup)
+      let setup: Effect.Effect<unknown, unknown> | undefined
+      const state = {
+        ...f.state,
+        frames: new Map(),
+        navigations: new Map(),
+        documents: new Map(),
+        buffer: {
+          emit: () => {},
+          flush: Effect.void,
+          start: (effect: Effect.Effect<unknown, unknown>) => {
+            setup = effect
+          }
+        }
+      } as unknown as State.State
+      const snapshot = yield* Targets.snapshot(state, target, true, Effect.void)
+      yield* snapshot.apply
+      assert.isDefined(setup)
+      const pairing = yield* Effect.exit(setup!)
+      assert.strictEqual(pairing._tag, "Failure", "the Automation pairing command was rejected")
+      assert.include(JSON.stringify(pairing), "InternalError")
+      const settled = yield* Deferred.isDone(popup.initialization!)
+      assert.isTrue(settled, "failure must settle the gate")
+      const operation = yield* State.pageOf(state, popup.id).pipe(Effect.exit)
+      assert.strictEqual(operation._tag, "Failure", "settling the gate must preserve the pairing failure")
+    }))
+
   it.effect("preserves an evaluation failure while checking another live page", () =>
     Effect.gen(function*() {
       const error = new Protocol.ProtocolError({
