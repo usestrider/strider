@@ -15,7 +15,6 @@ import { site } from "./harness.ts"
 
 const backend = Chromium.layer({ executablePath: chromium.executable }).pipe(Layer.provide(NodeServices.layer))
 
-// The page's own clock and Node's share the system's wall clock; each stamps with sub-millisecond precision
 const now = () => performance.timeOrigin + performance.now()
 
 describe("Chromium route activation", () => {
@@ -41,6 +40,19 @@ describe("Chromium route activation", () => {
             )
           }, 2)
         })
+        // The page's time origin and Node's are each converted to wall time once, so they differ by a few
+        // milliseconds: the offset is measured over the fastest of a few round trips, and its error is bounded by half
+        let offset = 0
+        let slack = Infinity
+        for (let n = 0; n < 10; n++) {
+          const before = now()
+          const stamp = yield* page.evaluateInMainWorld(() => performance.timeOrigin + performance.now())
+          const after = now()
+          if ((after - before) / 2 < slack) {
+            slack = (after - before) / 2
+            offset = stamp - (before + after) / 2
+          }
+        }
         for (let sample = 0; sample < 30; sample++) {
           const declared = yield* Effect.scoped(Effect.gen(function*() {
             yield* page.route(`${origin}/json*`, () => Route.fulfill(HttpServerResponse.text("routed")))
@@ -53,7 +65,7 @@ describe("Chromium route activation", () => {
           yield* Effect.sleep("30 millis")
           const results = yield* page.evaluateInMainWorld(() => (globalThis as any).__results.splice(0))
           const missed = (results as Array<{ at: number; text: string }>).filter((result) =>
-            result.at > declared && result.at < removed - 5 && result.text !== "routed"
+            result.at - offset > declared + slack && result.at - offset < removed - 5 && result.text !== "routed"
           )
           assert.deepStrictEqual(missed, [], `sample ${sample}: requests started after the route was declared`)
           assert.isTrue(
