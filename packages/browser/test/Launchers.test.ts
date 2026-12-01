@@ -882,6 +882,22 @@ describe("Firefox launcher", () => {
           assert.strictEqual(FirefoxLauncher.profileUserJs("", {}), "")
         }))
 
+      it.effect("keeps a caller's single-quoted PDF tagging preference", () =>
+        Effect.sync(() => {
+          const pref = "accessibility.tagged_pdf_output.enabled"
+          const mine = `user_pref('${pref}', true);\n`
+          const prefs = FirefoxLauncher.prefsBeside(mine, FirefoxLauncher.prefsFor({}))
+          assert.notProperty(prefs, pref)
+        }))
+
+      it.effect("keeps the PDF tagging default when a caller's preference is commented out", () =>
+        Effect.sync(() => {
+          const pref = "accessibility.tagged_pdf_output.enabled"
+          const mine = `/*\nuser_pref("${pref}", true);\n*/\n`
+          const prefs = FirefoxLauncher.prefsBeside(mine, FirefoxLauncher.prefsFor({}))
+          assert.strictEqual(prefs[pref], false)
+        }))
+
       it.effect("prints untagged PDFs, unless the profile or the caller's user.js sets it", () =>
         Effect.sync(() => {
           const pref = "accessibility.tagged_pdf_output.enabled"
