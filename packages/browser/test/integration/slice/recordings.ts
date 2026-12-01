@@ -579,6 +579,39 @@ export const recordings = (name: string, backend: Layer.Layer<Browser.Browser, u
       )
 
       it.effect(
+        "records the body of a document the page left before its response ended",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const served = yield* site
+            const query = `?${crypto.randomUUID()}`
+            const url = `${served.origin}/unended${query}`
+            const out = path.join(directory(), "left.har")
+            const page = yield* SharedContext.newPage
+            const har = yield* Har.record(page, { content: "embed" })
+            const sent = yield* NetworkRequest.next(page, { url })
+            // The document commits on its body, which the server sends whole, but its response hasn't ended
+            yield* page.goto(url)
+            const ended = yield* NetworkRequest.end(page, yield* sent)
+            const next = yield* page.goto(yield* fixture("<title>next</title>")).pipe(Effect.forkScoped)
+            // The left document's response ends once the next document has committed. A recording on WebKit holds a
+            // navigation until the current document's load ends, to read its body (Q179), so there it ends while
+            // the navigation waits.
+            yield* Fiber.join(next).pipe(Effect.timeoutOption("1 second"))
+            yield* Effect.promise(() => fetch(`${served.origin}/end${query}`))
+            yield* Fiber.join(next)
+            // Its end, where the browser reports one, is in the recording before the export
+            yield* ended.pipe(Deadline.within("1 second"), Effect.ignore)
+            yield* har.exportHar(out)
+            const entries: ReadonlyArray<HarEntry> = JSON.parse(fs.readFileSync(out, "utf8")).log.entries
+            const entry = entries.find((entry) => entry.request.url === url)!
+            assert.isDefined(entry, entries.map((entry) => entry.request.url).join(", "))
+            assert.isUndefined(entry._incomplete)
+            assert.strictEqual(entry.response.content.text, `<title>unended</title><!--${" ".repeat(4096)}-->`)
+          })),
+        timeout
+      )
+
+      it.effect(
         "writes the bodies beside a minimal HAR in one zip, for the URLs asked for",
         () =>
           Effect.gen(function*() {
