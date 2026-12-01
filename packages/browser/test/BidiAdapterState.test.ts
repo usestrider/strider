@@ -1996,6 +1996,50 @@ describe("BidiAdapter state", () => {
       assert.isEmpty(page.pendingTerminals)
     }))
 
+  for (const pendingReply of [true, false]) {
+    it.effect(`keeps same-millisecond committed document readiness with the command reply ${pendingReply ? "pending" : "received"}`, () =>
+      Effect.gen(function*() {
+        const url = "data:text/html,Ready"
+        const entered = yield* Deferred.make<void>()
+        const release = yield* Deferred.make<void>()
+        const { facts, page, state } = yield* withPage({
+          "browsingContext.navigate": Effect.gen(function*() {
+            yield* Deferred.succeed(entered, undefined)
+            yield* Deferred.await(release)
+            return { navigation: "fast", url }
+          })
+        })
+        const handlers = Navigation.register(Kit.handlers<State.Event>())
+        const event = (method: string) =>
+          handlers.apply(method, { context: "C1", navigation: "fast", url, timestamp: 10 }, { state })
+        const running = yield* Effect.forkChild(
+          Navigation.navigate(state, page.id, url, { referrer: Option.none(), referrerPolicy: Option.none() })
+        )
+        yield* Deferred.await(entered)
+        event("browsingContext.navigationStarted")
+        event("browsingContext.navigationCommitted")
+        if (!pendingReply) {
+          yield* Deferred.succeed(release, undefined)
+          yield* Fiber.join(running)
+        }
+        event("browsingContext.domContentLoaded")
+        event("browsingContext.load")
+        yield* state.buffer.flush
+        assert.deepStrictEqual(
+          facts.filter((fact) => fact._tag === "DocumentReadiness"),
+          [
+            { _tag: "DocumentReadiness", document: page.document!.id, readiness: "interactive" },
+            { _tag: "DocumentReadiness", document: page.document!.id, readiness: "complete" }
+          ]
+        )
+        assert.isTrue(page.document!.complete)
+        if (pendingReply) {
+          yield* Deferred.succeed(release, undefined)
+          yield* Fiber.join(running)
+        }
+      }))
+  }
+
   // Reduced from Firefox 158's recorded 204: its timestamps are whole milliseconds, so the stale load tagged A can carry
   // A's start time exactly, whether it arrives after that start or before it. B then starts the same navigation again.
   for (const order of ["after", "before"] as const) {
