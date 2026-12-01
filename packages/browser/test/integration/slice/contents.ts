@@ -4198,6 +4198,59 @@ export const contents = (
           }))
         }), timeout)
 
+      it.effect("rounds a fractional CSS screenshot clip at CSS scale", () =>
+        Effect.gen(function*() {
+          if (!(yield* supports("screenshot.cssScale")) || !(yield* fullySupports("emulation.viewport"))) {
+            return
+          }
+          yield* Effect.scoped(Effect.gen(function*() {
+            const context = yield* Browser.newContext({
+              emulation: { viewport: { width: 400, height: 300, deviceScaleFactor: 2, mobile: false } }
+            })
+            const page = yield* context.newPage
+            const image = yield* page.screenshot({
+              area: { clip: cssRect({ x: 10.25, y: 20.25, width: 50.25, height: 50.25 }) },
+              scale: "css"
+            })
+            assert.deepStrictEqual(pngSize(image), { width: 50, height: 50 })
+          }))
+        }), timeout)
+
+      it.effect("keeps CSS screenshot dimensions when the device scale is below one", () =>
+        Effect.gen(function*() {
+          if (!(yield* supports("screenshot.cssScale")) || !(yield* fullySupports("emulation.viewport"))) {
+            return
+          }
+          yield* Effect.scoped(Effect.gen(function*() {
+            const context = yield* Browser.newContext({
+              emulation: { viewport: { width: 400, height: 300, deviceScaleFactor: 0.5, mobile: false } }
+            })
+            const page = yield* context.newPage
+            assert.deepStrictEqual(pngSize(yield* page.screenshot({ scale: "css" })), { width: 400, height: 300 })
+          }))
+        }), timeout)
+
+      it.effect("captures a rootless viewport in CSS pixels", () =>
+        Effect.gen(function*() {
+          if (!(yield* supports("screenshot.cssScale"))) {
+            return
+          }
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.evaluateInMainWorld(() =>
+              document.documentElement.remove()
+            )
+            const device = pngSize(yield* page.screenshot())
+            const ratio = yield* page.evaluateInMainWorld(() =>
+              devicePixelRatio
+            )
+            assert.deepStrictEqual(pngSize(yield* page.screenshot({ scale: "css" })), {
+              width: device.width / ratio,
+              height: device.height / ratio
+            })
+          }))
+        }), timeout)
+
       it.effect("cuts a clip to the part the viewport shows when it isn't to go beyond it", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
