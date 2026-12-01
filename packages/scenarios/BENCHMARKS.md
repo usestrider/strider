@@ -864,6 +864,22 @@ Timestamp calls, record allocation, generator resumption and added promise bookk
 head/base totals bound the observed instrumentation effect, not an independent universal correction. Supported
 navigation defaults still differ. These measurements attribute this workload, and establish no optimization.
 
+### Every-origin permission diagnostic (Firefox)
+
+Dispatch `benchmarks.yml` with `workload=bench`, `only=every-origin-diagnostic`, `browser=firefox` and `runs` a
+multiple of four; it is the one comparison that runs on the pinned Firefox, since the cost it measures is
+Firefox's alone. WebDriver BiDi sets a permission for one origin, so while any context has a permission set for
+every origin, Strider pauses every request in the browser and sets the permission for each document's origin before
+the request goes on. Head alone is measured; base is retained for provenance.
+
+Strider only, in three variants per round, rotated through a Latin square after three warmup rounds: `none`, no
+context has a permission for every origin; `own`, the page's context granted `notifications` for every origin; and
+`other`, another context did. Each sample opens its contexts and page outside timing, then times `goto` to `load`
+of a local page with 100 uncacheable subresources (40 images, 30 scripts, 30 stylesheets) and a same-origin iframe,
+and checks they all loaded. `own` and `other` are each paired with `none` of the same round. The summary gives each
+variant's median and the paired ratios with 95% intervals; `every-origin-diagnostic/` retains the samples, the
+script and its hash.
+
 ### Hosted navigation phase diagnostic
 
 Dispatch `benchmarks.yml` from the diagnostic tooling branch with `workload=bench`,

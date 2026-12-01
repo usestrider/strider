@@ -23,7 +23,17 @@ const runs = Number(values.runs)
 if (!Number.isSafeInteger(runs) || runs < 4 || runs > 1000 || runs % 4 !== 0) {
   throw new Error("--runs must be a multiple of 4 between 4 and 1000")
 }
-if (values.browser !== "chromium") throw new Error("Paired comparisons currently support only pinned stock Chromium")
+const everyOriginMode = values.workload === "bench" && values.only === "every-origin-diagnostic"
+// The every-origin diagnostic measures a cost Firefox alone has; every other comparison runs on Chromium
+if (values.browser !== (everyOriginMode ? "firefox" : "chromium")) {
+  throw new Error(
+    everyOriginMode
+      ? "The every-origin diagnostic runs only on pinned Firefox"
+      : "Paired comparisons currently support only pinned stock Chromium"
+  )
+}
+const engine = values.browser as "chromium" | "firefox"
+const browserVariable = engine === "firefox" ? "STRIDER_FIREFOX" : "STRIDER_CHROMIUM"
 if (!["bench", "scenarios"].includes(values.workload)) {
   throw new Error("--workload must be bench or scenarios")
 }
@@ -60,7 +70,7 @@ const report = {
     cpus: os.cpus(),
     memory: os.totalmem(),
     kernel: os.release(),
-    browser: process.env["STRIDER_CHROMIUM"] ?? null,
+    browser: process.env[browserVariable] ?? null,
     browserHash: null as string | null,
     browserRealPath: null as string | null,
     browserVersion: null as string | null,
@@ -119,8 +129,8 @@ try {
       }
     }
   }
-  const executable = process.env["STRIDER_CHROMIUM"]
-  if (!executable) throw new Error("STRIDER_CHROMIUM must name the pinned browser executable")
+  const executable = process.env[browserVariable]
+  if (!executable) throw new Error(`${browserVariable} must name the pinned browser executable`)
   report.environment.browserRealPath = fs.realpathSync(executable)
   report.environment.browserHash = hash(report.environment.browserRealPath)
   if (process.env["STRIDER_ENVIRONMENT"] !== "nix-integration") {
@@ -131,8 +141,8 @@ try {
   const pins = JSON.parse(
     fs.readFileSync(path.join(roots.driver, "packages/browser/test/integration/browsers.json"), "utf8")
   )
-  if (!version.split(/\s+/).includes(pins.chromium.version)) {
-    throw new Error(`Browser version mismatch: expected Chromium ${pins.chromium.version}, got ${version}`)
+  if (!version.split(/\s+/).includes(pins[engine].version)) {
+    throw new Error(`Browser version mismatch: expected ${engine} ${pins[engine].version}, got ${version}`)
   }
   save()
   if (values.workload === "bench" && values.only === "navigation-diagnostic") {
@@ -144,6 +154,9 @@ try {
   } else if (phaseMode) {
     const { phaseDiagnostic } = await import("./phase-diagnostic.ts")
     phaseDiagnostic({ roots, output, runs })
+  } else if (everyOriginMode) {
+    const { everyOriginDiagnostic } = await import("./every-origin-diagnostic.ts")
+    everyOriginDiagnostic({ roots, output, runs })
   } else if (roleMode) {
     const { roleDiagnostic } = await import("./role-engine.ts")
     await roleDiagnostic({ roots, output, runs })
@@ -291,6 +304,8 @@ try {
       ? fs.readFileSync(path.join(output, "launch-summary.md"), "utf8")
       : phaseMode && fs.existsSync(path.join(output, "phase-summary.md"))
       ? fs.readFileSync(path.join(output, "phase-summary.md"), "utf8")
+      : everyOriginMode && fs.existsSync(path.join(output, "every-origin-summary.md"))
+      ? fs.readFileSync(path.join(output, "every-origin-summary.md"), "utf8")
       : roleMode && fs.existsSync(path.join(output, "role-summary.md"))
       ? fs.readFileSync(path.join(output, "role-summary.md"), "utf8")
       : [
