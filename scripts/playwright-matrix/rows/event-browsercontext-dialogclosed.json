@@ -3,13 +3,21 @@
   "upstream": [
     "event:BrowserContext.dialogClosed"
   ],
-  "status": "missing",
-  "api": [],
-  "notes": "No corresponding UserContext operation/event. Its public API provides pages/workers, cookies, clock, storage export, routes, scripts, scoped emulation and grants; it does not implement this contract.",
-  "capabilities": [],
+  "status": "has",
+  "api": [
+    {
+      "module": "DialogClose",
+      "symbol": "stream",
+      "url": "/docs/api/browser/DialogClose#stream"
+    }
+  ],
+  "notes": "DialogClose.stream, next and history take a UserContext: each close names the Dialog, its outcome as the browser reported it, and who decided it (Handler, Policy, or Outside). Subscribe before the triggering action.",
+  "capabilities": [
+    "prompts"
+  ],
   "audit": {
     "sources": [
-      "packages/browser/src/UserContext.ts"
+      "packages/browser/src/DialogClose.ts"
     ],
     "scope": "Public declarations and implementation inspected; capability comparison preserves the notes on waiting, errors and identity."
   },

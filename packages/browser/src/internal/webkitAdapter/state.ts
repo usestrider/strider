@@ -193,7 +193,7 @@ export type ObligationEntry =
     readonly id: Adapter.ObligationId
     readonly prompt: Dialog.PromptId
     readonly page: PageEntry
-    /** The answer sent, reported when the dialog closes. */
+    /** The answer sent, reported when the dialog closes; cleared when Automation rejects it. */
     answer: { readonly accepted: boolean; readonly userText: Option.Option<string> } | undefined
   }
 

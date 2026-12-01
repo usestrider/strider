@@ -113,6 +113,20 @@ export interface HandledPromptEvent {
   readonly at: MonotonicInstant.MonotonicInstant
 }
 
+/** Who decided a dialog: a handler, the context's policy, or something outside Strider, such as the user. */
+export type DialogDecider =
+  | { readonly _tag: "Handler" }
+  | { readonly _tag: "Policy"; readonly policy: DialogPolicy }
+  | { readonly _tag: "Outside" }
+
+/** A dialog that closed, with how it closed and who decided it. */
+export interface DialogCloseEvent {
+  readonly prompt: PromptEvent
+  readonly outcome: Adapter.PromptOutcome
+  readonly decidedBy: DialogDecider
+  readonly at: MonotonicInstant.MonotonicInstant
+}
+
 /** A registered handler, as the model asks it: `Dialog.handle` or `FileChooser.handle`. */
 export interface Handler<A> {
   /** The registration `handle` returned for it. */
@@ -299,6 +313,7 @@ export interface PageEvents {
   readonly dialog: Events.Channel<PromptEvent>
   /** Dialogs a handler decided; the policy's decisions are `autoResolution`'s. */
   readonly handledDialog: Events.Channel<HandledPromptEvent>
+  readonly dialogClose: Events.Channel<DialogCloseEvent>
   readonly fileChooser: Events.Channel<FileChooserEvent>
   readonly autoResolution: Events.Channel<AutoResolutionEvent>
   readonly navigation: Events.Channel<NavigationEvent>
@@ -316,6 +331,7 @@ export interface PageEvents {
 /** The events of a context: the kinds its modules take a context for. */
 export interface ContextEvents {
   readonly autoResolution: Events.Channel<AutoResolutionEvent>
+  readonly dialogClose: Events.Channel<DialogCloseEvent>
   readonly navigation: Events.Channel<NavigationEvent>
   readonly lifecycle: Events.Channel<PageLifecycle.PageLifecycle>
   readonly request: Events.Channel<NetworkRequest.NetworkRequest>
