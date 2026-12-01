@@ -174,6 +174,13 @@ export const errorPage = (
   return refused.id
 }
 
+/**
+ * Whether WebKit loads a URL as an empty document, with no resource load and so no `Network.requestWillBeSent`: a
+ * URL of the `about:` scheme, the only one WebKit registers as an empty document's
+ * (`LegacySchemeRegistry::shouldLoadURLSchemeAsEmptyDocument`, read by `DocumentLoader::maybeLoadEmpty`).
+ */
+const loadsWithoutRequest = (url: string) => /^about:/i.test(url)
+
 export const startNavigation = (
   state: State,
   frame: FrameEntry,
@@ -181,11 +188,15 @@ export const startNavigation = (
   url: string,
   type: Adapter.InitiatedAs,
   sameDocument: boolean,
-  /** Whether its start was seen. One first seen as it commits takes no command's expectation: its URL isn't evidence. */
+  /**
+   * Whether its start was seen. One first seen as it commits takes a command's expectation only for a URL WebKit
+   * loads without a request, whose commit is the only evidence there is; any other load's request would have started
+   * it, so its URL alone isn't evidence that it is the command's.
+   */
   started = true
 ): NavigationEntry => {
   // A blank document takes only an expectation to about:blank: it's the error page, or a frame's first document
-  const expected = !started ||
+  const expected = (!started && !loadsWithoutRequest(url)) ||
       (Kit.normalize(url) === "about:blank" &&
         !frame.expected.list.some((expected) => Kit.normalize(expected.url) === "about:blank"))
     ? undefined
