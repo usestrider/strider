@@ -229,8 +229,9 @@ export const requestSizes = (name: string, backend: Layer.Layer<Browser.Browser,
               yield* har.exportHar(out)
             }))
             const entries: ReadonlyArray<{
-              readonly request: { readonly url: string }
+              readonly request: { readonly url: string; readonly headersSize: number }
               readonly response: {
+                readonly headersSize: number
                 readonly bodySize: number
                 readonly _transferSize: number
                 readonly content: { readonly size: number; readonly compression?: number }
@@ -245,6 +246,17 @@ export const requestSizes = (name: string, backend: Layer.Layer<Browser.Browser,
               assert.strictEqual(bodySize, Option.getOrElse(counted.responseBodySize, () => -1), path)
               assert.strictEqual(bodySize, (yield* bodyCounted(path)) ? entity[path]! : -1, path)
               assert.strictEqual(_transferSize, Option.getOrElse(counted.responseTransferSize, () => -1), path)
+              // The header blocks as the backend counted them on the wire, or -1 where it doesn't
+              assert.strictEqual(
+                entry.request.headersSize,
+                Option.getOrElse(counted.requestHeadersSize, () => -1),
+                `${path} request`
+              )
+              assert.strictEqual(
+                entry.response.headersSize,
+                Option.getOrElse(counted.responseHeadersSize, () => -1),
+                `${path} response`
+              )
               // Stock WebKit keeps no content for an empty response, so the HAR has no body to measure
               if (entity[path]! === 0) assert.include([0, -1], content.size, path)
               else assert.strictEqual(content.size, text.length, path)
