@@ -1,7 +1,8 @@
 /**
  * A context's declarations on the workers that have no page, a service worker and a shared worker, through every
  * backend: its routes, network emulation, extra headers and user agent apply to their requests, and its network
- * events report them, a service worker's script load included.
+ * events report them, a service worker's script load included; and its locale, user agent and time zone reach what
+ * those workers and a dedicated worker read of them.
  */
 import { assert, describe, layer } from "@effect/vitest"
 import {
@@ -30,21 +31,38 @@ const timeout = 60_000
  * The service worker's script: it imports `/imported.js`, takes control at once, and answers a message on its port
  * with the outcome of a `fetch` it makes itself.
  */
-const serviceWorker = `importScripts('/imported.js');
+const serviceWorker = `importScripts('/imported.js', '/probe.js');
 self.addEventListener('install', () => self.skipWaiting());
 self.addEventListener('activate', (event) => event.waitUntil(self.clients.claim()));
 self.addEventListener('message', (event) => {
   const { path, init } = event.data;
+  if (path === "/probe") return void probe().then((found) => event.ports[0].postMessage(found));
   if (path === "/console") console.log("worker arguments", { value: 42 });
   fetch(path, init).then((r) => r.text()).then((text) => 'ok:' + text, (error) => 'failed:' + error.message)
     .then((outcome) => event.ports[0].postMessage(outcome));
 });`
 
-const sharedWorker = `self.onconnect = (event) => {
+const sharedWorker = `importScripts('/probe.js');
+self.onconnect = (event) => {
   const port = event.ports[0];
-  port.onmessage = (message) => fetch(message.data).then((r) => r.text()).then((text) => 'ok:' + text,
+  port.onmessage = (message) => message.data === "/probe" ? probe().then((found) => port.postMessage(found)) : fetch(message.data).then((r) => r.text()).then((text) => 'ok:' + text,
     (error) => 'failed:' + error.message).then((outcome) => port.postMessage(outcome));
 };`
+
+/**
+ * What a worker reads of its context's emulation, from `probe()`: its navigator's languages and user agent, its
+ * `Intl` locale and time zone, and the headers of a `fetch` it makes itself.
+ */
+const probe = `self.probe = () => fetch('/headers').then((r) => r.json()).then((headers) => {
+  const options = Intl.DateTimeFormat().resolvedOptions();
+  return { languages: [...navigator.languages], language: navigator.language, userAgent: navigator.userAgent,
+    locale: options.locale, timeZone: options.timeZone, userAgentHeader: headers['user-agent'] ?? null,
+    acceptLanguageHeader: headers['accept-language'] ?? null };
+});`
+
+/** A dedicated worker's script, which answers any message with its `probe()`. */
+const dedicatedWorker = `importScripts('/probe.js');
+self.onmessage = () => probe().then((found) => postMessage(found));`
 
 /** The rest of each server's `/held` body, by its host, sent when the case releases it. */
 const held = new Map<string, () => void>()
@@ -57,6 +75,8 @@ const handler: http.RequestListener = (request, response) => {
   if (request.url === "/sw.js") send("text/javascript", serviceWorker)
   else if (request.url === "/imported.js") send("text/javascript", "self.imported = true;")
   else if (request.url === "/shared.js") send("text/javascript", sharedWorker)
+  else if (request.url === "/probe.js") send("text/javascript", probe)
+  else if (request.url === "/dedicated.js") send("text/javascript", dedicatedWorker)
   else if (request.url === "/data") send("text/plain", "network")
   else if (request.url === "/held") {
     response.writeHead(200, { "content-type": "text/plain", "cache-control": "no-store" })
@@ -109,6 +129,47 @@ const fromServiceWorker = (page: Page.Page, path: string, init?: { method: strin
     registration.active!.postMessage({ path: input.path, init: input.init }, [channel.port2])
     return await reply
   }, { path, init: init ?? null })
+
+/** What `probe()` reads in a page or a worker. */
+interface Probed {
+  readonly languages: ReadonlyArray<string>
+  readonly language: string
+  readonly userAgent: string
+  readonly locale: string
+  readonly timeZone: string
+  readonly userAgentHeader: string | null
+  readonly acceptLanguageHeader: string | null
+}
+
+/** What `probe()` reads in the page itself and in a worker of the kind given that the page starts. */
+const probeIn = (page: Page.Page, kind: "dedicated" | "shared" | "service") =>
+  page.evaluateInMainWorld(async (kind) => {
+    const script = document.createElement("script")
+    script.src = "/probe.js"
+    await new Promise((resolve) => {
+      script.onload = resolve
+      document.head.append(script)
+    })
+    const own = await (Reflect.get(window, "probe") as () => Promise<unknown>)()
+    const worker = await new Promise((resolve) => {
+      if (kind === "dedicated") {
+        const worker = new Worker("/dedicated.js")
+        worker.onmessage = (event) => resolve(event.data)
+        worker.postMessage("probe")
+      } else if (kind === "shared") {
+        const worker = new SharedWorker("/shared.js")
+        worker.port.onmessage = (event) => resolve(event.data)
+        worker.port.postMessage("/probe")
+      } else {
+        void navigator.serviceWorker.register("/sw.js").then(() => navigator.serviceWorker.ready).then((ready) => {
+          const channel = new MessageChannel()
+          channel.port1.onmessage = (event) => resolve(event.data)
+          ready.active!.postMessage({ path: "/probe", init: null }, [channel.port2])
+        })
+      }
+    })
+    return { page: own, worker }
+  }, kind) as Effect.Effect<{ readonly page: Probed; readonly worker: Probed }, unknown>
 
 /** A fresh context with the options given, a page of it, and a server of the case's own. */
 const open = Effect.fnUntraced(function*(options?: UserContext.Options) {
@@ -174,6 +235,43 @@ export const serviceWorkers = (name: string, backend: Layer.Layer<Browser.Browse
           }),
         timeout
       )
+
+      // A worker reads its context's locale, user agent and time zone as its page does: in its navigator, its `Intl`
+      // and the headers of its own requests
+      const emulatesIn = (kind: "dedicated" | "shared" | "service") =>
+        it.effect(
+          `emulates its context's locale, user agent and time zone in a ${kind} worker`,
+          () =>
+            Effect.gen(function*() {
+              if (kind !== "dedicated" && !(yield* reachesWorkers)) return
+              const locale = yield* supports("emulation.locale")
+              const userAgent = yield* supports("emulation.userAgent")
+              const timezone = yield* supports("emulation.timezone")
+              const { origin, page } = yield* open({
+                emulation: {
+                  ...(locale ? { locale: "ru-RU" } : {}),
+                  ...(userAgent ? { userAgent: "Strider-Worker/1" } : {}),
+                  ...(timezone ? { timezone: "Asia/Tokyo" } : {})
+                }
+              })
+              yield* page.goto(`${origin}/`, { waitUntil: "load" })
+              const probed = yield* probeIn(page, kind)
+              const expected = {
+                ...(locale ? { languages: ["ru-RU"], language: "ru-RU", locale: "ru-RU" } : {}),
+                ...(locale ? { acceptLanguageHeader: probed.page.acceptLanguageHeader } : {}),
+                ...(userAgent ? { userAgent: "Strider-Worker/1", userAgentHeader: "Strider-Worker/1" } : {}),
+                ...(timezone ? { timeZone: "Asia/Tokyo" } : {})
+              }
+              const pick = (found: Probed) =>
+                Object.fromEntries(Object.keys(expected).map((key) => [key, found[key as keyof Probed]]))
+              assert.deepStrictEqual(pick(probed.page), expected, "the page")
+              assert.deepStrictEqual(pick(probed.worker), expected, `the ${kind} worker`)
+            }),
+          timeout
+        )
+      emulatesIn("dedicated")
+      emulatesIn("shared")
+      emulatesIn("service")
 
       it.effect(
         "reports a service worker's script load and its imports in its context's network events",
