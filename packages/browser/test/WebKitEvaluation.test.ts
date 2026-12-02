@@ -395,6 +395,74 @@ describe("WebKit image encoding lifecycle", () => {
       }).pipe(Effect.scoped, Effect.timeout("1 second")))
   }
 
+  for (const outcome of ["failure", "interruption"] as const) {
+    it.live(`releases a large function's staged parts after ${outcome} while staging`, () =>
+      Effect.gen(function*() {
+        const f = yield* fixture()
+        const maps: Array<Map<unknown, unknown>> = []
+        class ObservedMap extends Map<unknown, unknown> {
+          constructor() {
+            super()
+            maps.push(this)
+          }
+        }
+        const helper = runInNewContext(Utility.source, { Map: ObservedMap })
+        const staging = yield* Deferred.make<void>()
+        let stages = 0
+        let key: unknown
+        Object.assign(f.realm, {
+          session: {
+            send: Effect.fnUntraced(
+              function*(command: { params: { functionDeclaration: string; arguments: Array<{ value: unknown }> } }) {
+                const params = command.params
+                if (params.functionDeclaration !== Utility.stage) {
+                  runInNewContext(`(${params.functionDeclaration})`).apply(
+                    helper,
+                    params.arguments.map((arg) => arg.value)
+                  )
+                  return { result: { type: "undefined" } }
+                }
+                // The first part arrives at once; the others are still on their way when the upload ends
+                if (stages++ > 0) return yield* Effect.never
+                key = params.arguments[0]!.value
+                runInNewContext(`(${params.functionDeclaration})`).apply(
+                  helper,
+                  params.arguments.map((arg) => arg.value)
+                )
+                yield* Deferred.succeed(staging, undefined)
+                if (outcome === "interruption") return yield* Effect.never
+                return yield* Effect.fail(
+                  new Protocol.ProtocolError({
+                    reason: new Protocol.Rejected({
+                      method: "Runtime.callFunctionOn",
+                      reason: "Unrecognized",
+                      code: -32000,
+                      description: "stage refused"
+                    })
+                  })
+                )
+              }
+            )
+          }
+        })
+        const fiber = yield* Effect.forkChild(Effect.result(Evaluation.evaluate(f.state, f.id, {
+          functionDeclaration: `() => ${JSON.stringify("x".repeat(200_000))}.length`,
+          arguments: [],
+          result: "value",
+          group: undefined,
+          awaitPromise: true,
+          userActivation: false
+        })))
+        yield* Deferred.await(staging)
+        if (outcome === "interruption") yield* Fiber.interrupt(fiber)
+        else yield* Fiber.join(fiber)
+        assert.strictEqual(maps.reduce((total, map) => total + map.size, 0), 0)
+        // A part that arrives after its release is dropped
+        helper.stage(key, 1, "late")
+        assert.strictEqual(maps.reduce((total, map) => total + map.size, 0), 0)
+      }).pipe(Effect.scoped, Effect.timeout("1 second")))
+  }
+
   it.live("reports a realm destroyed during encoding as Gone", () =>
     Effect.gen(function*() {
       const f = yield* fixture()
