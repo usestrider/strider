@@ -205,6 +205,29 @@ export const events = (name: string, backend: Layer.Layer<Browser.Browser, unkno
           }))
         }), timeout)
 
+      it.effect("reports a popup's initial about:blank document as parsed", () =>
+        Effect.gen(function*() {
+          if (yield* popupsRefused()) return
+          const { url } = yield* fixture(() =>
+            `<button onclick="window.open('about:blank')">Blank</button><button onclick="window.open()">Empty</button>`
+          )
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url)
+            for (const name of ["Blank", "Empty"]) {
+              const popups = yield* Popup.next(page)
+              yield* page.activate
+              yield* page.getByText(name).click()
+              const popup = yield* popups
+              const status = yield* popup.status.waitFor((status) =>
+                status._tag === "Open" && status.document.readiness !== "loading"
+              ).pipe(Deadline.within("1 second"))
+              assert(status._tag === "Open", name)
+              assert.strictEqual(status.url, "about:blank", name)
+            }
+          }))
+        }), timeout)
+
       it.effect("names the event a late next missed", () =>
         Effect.gen(function*() {
           if (yield* popupsRefused()) return
