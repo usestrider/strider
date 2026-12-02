@@ -384,6 +384,13 @@ export const setInputFilesLaunched = Effect.fnUntraced(function*(
   node: Adapter.NodeBinding,
   files: ReadonlyArray<string>
 ) {
+  if (state.automation !== undefined) {
+    for (const file of files) {
+      if (yield* state.automation.isFolder(file)) {
+        return yield* Effect.fail(Kit.unsupported("upload.folders", "WebKit's Automation file input takes files only"))
+      }
+    }
+  }
   const { frameHandle, handle, nodeHandle, process } = yield* nodeHandleOf(state, node)
   yield* automationOf(
     process,

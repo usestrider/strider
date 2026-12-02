@@ -730,7 +730,12 @@ export interface ReloadOptions {
    */
   readonly waitUntil?: PageNavigation.LoadState | undefined
   /**
-   * Reload without the HTTP cache.
+   * Reload without the HTTP cache: the document and what it and its frames load as the reload loads them are fetched
+   * from the server again, not taken from the cache. Chromium and Firefox ask for them with
+   * `cache-control: no-cache`; stock WebKit sends that header for the document, not always for what its frames load.
+   * On Firefox, the page's cache is bypassed until the browser has started the reload, then set back to what the
+   * page's routes and overrides say, whether the reload succeeds, fails, or is interrupted; a restore that fails is
+   * logged as a warning, and the page keeps bypassing the cache until its next cache setting is sent.
    *
    * @default false
    */
@@ -1382,12 +1387,13 @@ export interface Page extends ReadonlyPage {
    *
    * On Chromium, readiness is what the browser reports of the replaced document, so it is reached with
    * JavaScript disabled too, and a navigation during the wait ends it. Firefox and WebKit don't report the
-   * replacement, so there readiness comes from a temporary listener in the page; Strider can't turn JavaScript off
-   * on either through emulation, so the listener runs under every emulation setting they support. It is removed with a separate one-second cleanup budget, and cleanup
+   * replacement, so there readiness comes from a temporary listener Strider adds to the page from its own script
+   * context, which runs with JavaScript disabled too (on WebKit, which has no such context, from the page's own,
+   * where JavaScript can't be disabled). It is removed with a separate one-second cleanup budget, and cleanup
    * failures are recorded in diagnostics. Interruption or a deadline stops waiting; it does not undo the
    * replacement or stop scripts and requests already started. Earlier resource requests can continue to delay
    * load after another replacement; choose parsing readiness when those requests need not finish. A navigation
-   * during the call can fail with `TargetGone`. Page scripts can tamper with the main-world document methods.
+   * during the call can fail with `TargetGone`. On WebKit, page scripts can tamper with the main-world document methods.
    * Avoid concurrent replacements.
    *
    * **Example** (Rendering an HTML fixture)

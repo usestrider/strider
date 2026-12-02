@@ -35,6 +35,7 @@ import {
   navigableOf,
   type State
 } from "./state.ts"
+import * as SystemAccess from "./systemAccess.ts"
 import { addNavigable, addTree, endNavigation, removeNavigable } from "./tree.ts"
 import * as Windows from "./windows.ts"
 
@@ -88,7 +89,16 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     })
     .on(BrowsingContext.downloadWillBegin, (params, { state }) => {
       const navigable = navigableOf(state, params.context)
-      const download: DownloadEntry = { id: state.ids.download(), path: undefined }
+      const behavior = navigable === undefined ? Option.none() : state.registry.downloads(navigable.context.id)
+      const download: DownloadEntry = {
+        id: state.ids.download(),
+        path: undefined,
+        ended: false,
+        context: params.context,
+        url: params.url,
+        timestamp: params.timestamp,
+        folder: Option.isSome(behavior) && behavior.value._tag === "Allow" ? behavior.value.directory : undefined
+      }
       state.downloads.set(params.download, download)
       state.downloadsById.set(download.id, download)
       if (navigable !== undefined) {
@@ -114,6 +124,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       const download = state.downloads.get(params.download)
       if (download === undefined) return
       state.downloads.delete(params.download)
+      download.ended = true
       if (params.status === "complete") {
         download.path = "filepath" in params && params.filepath !== null ? params.filepath : undefined
         state.buffer.emit({
@@ -367,6 +378,13 @@ export const removeUserContext = Effect.fnUntraced(function*(state: State, id: U
   if (context.removing) return
   context.removing = true
   return yield* Effect.gen(function*() {
+    // Its observer, which turns scripts off in its new tabs, goes with it
+    if (state.systemAccess._tag === "Present") {
+      yield* Cleanup.report(
+        Cleanup.bounded(Kit.protocol(SystemAccess.observe(state, state.systemAccess.chrome, context.bidi, false))),
+        "Firefox's scripts-off observer for a removed context could not be removed"
+      )
+    }
     yield* Kit.protocol(state.send(BrowserBidi.removeUserContext({ userContext: context.bidi })))
     // The command closes the context's navigables before it answers, and their `contextDestroyed` events come
     // before the reply on the one connection: once they are folded, its pages have ended, so the context ends now
@@ -478,6 +496,12 @@ export const createPage = Effect.fnUntraced(function*(state: State, id: UserCont
   // again before the command answers, so a setting of its own is sent again now
   state.cache.pages.delete(created.context)
   yield* Kit.protocol(applyCache(state))
+  // In a user context with scripts off, the page is returned once Firefox's switch is confirmed off on it, and a
+  // switch found on is the defect naming it
+  if (navigable.confirmation !== undefined) {
+    yield* Deferred.await(navigable.confirmation)
+    if (navigable.removed) return yield* Effect.fail(Kit.gone({ _tag: "Browser" }, new L1Target.Vanished({})))
+  }
   return navigable.id
 })
 
@@ -580,8 +604,45 @@ const downloadOf = (state: State, id: Download.Id) =>
 export const downloadPath = (state: State, id: Download.Id) =>
   Effect.map(downloadOf(state, id), (download) => Option.fromUndefinedOr(download.path))
 
+/**
+ * Cancels a download through Firefox's privileged channel, where the launch opened it: one already ended stays as
+ * it ended, and BiDi's `downloadEnd` reports the cancel. A download Firefox doesn't list exactly once, by its tab,
+ * URL, start time and the folder Strider set, fails as `BackendFailure` and nothing is canceled.
+ */
 export const cancelDownload = (state: State, id: Download.Id) =>
-  Effect.flatMap(
-    downloadOf(state, id),
-    () => Effect.fail(Kit.unsupported("downloads.cancel", "WebDriver BiDi has no command to cancel a download"))
-  )
+  Effect.flatMap(downloadOf(state, id), (download) => {
+    const access = state.downloadAccess
+    if (access._tag !== "Present") {
+      return Effect.fail(Kit.unsupported("downloads.cancel", SystemAccess.cancelHint(access)))
+    }
+    if (download.ended) return Effect.void
+    const refused = (hint: string) =>
+      Effect.fail(
+        new Adapter.AdapterError({
+          reason: new Reason.BackendFailure({ kind: "Rejected", method: "Download.finalize", hint })
+        })
+      )
+    if (download.folder === undefined) {
+      return refused(
+        "the download has no folder Strider set, so Firefox's download list can't tell it from another; nothing was canceled"
+      )
+    }
+    return Kit.protocol(
+      SystemAccess.cancelDownload(state, access.chrome, {
+        context: download.context,
+        url: download.url,
+        timestamp: download.timestamp,
+        folder: download.folder
+      })
+    ).pipe(Effect.flatMap((result) => {
+      if (result.type === "exception") {
+        return Effect.die(new Error(`Firefox's Download.finalize threw ${result.exceptionDetails.text}`))
+      }
+      const answer = result.result.type === "string" ? result.result.value : result.result.type
+      return answer === "canceled" || answer === "ended"
+        ? Effect.void
+        : refused(
+          `${answer} downloads in Firefox's download list match its tab, URL, folder and start time, where one should; nothing was canceled`
+        )
+    }))
+  })

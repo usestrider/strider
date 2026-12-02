@@ -391,6 +391,7 @@ export type ObligationEntry =
     readonly _tag: "FileChooser"
     readonly id: Adapter.ObligationId
     readonly target: TargetEntry
+    readonly document: DocumentEntry | undefined
     readonly backendNodeId: number | undefined
   }
 
