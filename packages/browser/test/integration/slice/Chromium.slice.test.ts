@@ -12,6 +12,7 @@ import { assertPinned, chromium } from "../browsers.ts"
 import { anyFrame } from "./anyFrame.ts"
 import { attaching, chromiumAttachable } from "./attaching.ts"
 import { baseUrl } from "./baseUrl.ts"
+import { childFrames } from "./childFrames.ts"
 import { clientCertificates } from "./clientCertificates.ts"
 import { contents } from "./contents.ts"
 import { deadlines } from "./deadlines.ts"
@@ -80,3 +81,4 @@ responseSecurityCases("Chromium", backend)
 serviceWorkers("Chromium", backend)
 serviceWorkerBlocking("Chromium", backend)
 baseUrl("Chromium", backend)
+childFrames("Chromium", backend)
