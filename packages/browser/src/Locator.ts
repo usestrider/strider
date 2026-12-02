@@ -1263,7 +1263,10 @@ export interface DispatchEventOptions {
    */
   readonly trial?: boolean | undefined
   /**
-   * The native constructor in the target document. No constructor is emulated.
+   * The native constructor in the target document. No constructor is emulated:
+   * stock WebKit (WebKitGTK, built without device orientation) has no
+   * `DeviceOrientationEvent` or `DeviceMotionEvent`, so selecting either there
+   * fails with `Unsupported`.
    *
    * @default "Event"
    */
