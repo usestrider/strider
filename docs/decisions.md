@@ -600,19 +600,21 @@ correlation is released on completion or interruption, and all correlation state
 The one retained completed failure is not a live reservation and is cleared when its document arrives or a normal
 commit supersedes it after outstanding correlation finishes. No public operation or policy is added.
 
-BiDi wire navigation identities do not alone prove logical supersession. A delayed load whose timestamp predates
-an active start, or shares its millisecond, the resolution of Firefox's timestamps, and whose URL belongs to the current document can cause Firefox to allocate another identity.
-That load may arrive before the start it names, for a committed or an initial document; it is kept until the next
-start of any identity or the next commit, and counts only if that start is the identity's own and no earlier, so the
-correlation does not depend on the order the load and the start arrive in.
-With an existing document request, the same destination and no competing reservation, correlate that next start
-with the active logical navigation. A distinct document request for the new identity separates the navigations;
-command reservations always retain their separate ownership. This keeps request, commit and terminal outcome
-consistent without delaying observations. Starts older than an observed start or commit cannot supersede it.
+BiDi wire navigation identities do not alone prove logical supersession. Firefox can restart a navigation under
+another identity that sends no document request of its own and commits the first identity's response, as after a
+delayed load of the current document or over an interrupted load. A later start for the same destination, while
+one navigation is active with its document request and no competing reservation, is that navigation restarted:
+correlate it with the active logical navigation. A distinct document request for the new identity separates the
+navigations, since a real second navigation fetches its own document, even when Firefox sends that request before
+the identity's start; command reservations always retain their
+separate ownership. This keeps request, commit and terminal outcome consistent without delaying observations.
+A load stamped no later than a start of the identity it names belongs to the document before that start, since
+Firefox's timestamps are whole milliseconds. Starts older than an observed start or commit cannot supersede it.
 Release live aliases with their navigation's terminal correlation; document readiness keeps the correlated start
 bounds for the document's lifetime, and the retained completed failure keeps its identities until attribution.
 Rejected: treating every new wire identity as
-supersession, matching destinations alone, and using response status, retries or longer deadlines to hide the error.
+supersession, matching destinations alone, requiring one trigger of the restart (a delayed load) as evidence for it,
+and using response status, retries or longer deadlines to hide the error.
 
 
 
@@ -2188,6 +2190,17 @@ have to read wherever a HAR points. The check is of the files as they are when t
 starts, and a directory changed while they are read or written isn't guarded against: Effect's portable
 `FileSystem` can't open a file without following links, or relative to a directory already checked, so guarding at
 the moment of use, which no second check could do, was rejected.
+
+## Firefox launches print untagged PDFs
+
+Every Firefox Strider launches writes `accessibility.tagged_pdf_output.enabled` as `false`, whatever the launch profile,
+unless the profile, the launch's `prefs`, or a line of the caller's own in a kept profile's `user.js` sets it. With
+tagging on, Firefox's default, each print starts the accessibility service in the content process and builds an
+accessibility tree of the page's print copy to tag the PDF, although the BiDi adapter asks for an untagged one and
+declares tagged PDFs unsupported. Firefox 158's parent process can refuse the message announcing that tree and kill the
+content process mid-print. Turning accessibility off in every process (`accessibility.force_disabled`) was rejected: it
+would also stop screen readers on a Firefox launched with a window. Retrying a failed print was rejected: the print
+would still build the tree.
 
 ## Firefox launches expose `TestUtils` so pages can collect garbage
 
