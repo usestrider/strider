@@ -36,8 +36,11 @@ const free = (address: string) =>
 
 describe("proxy fixture ports", () => {
   const fixtures = [
-    ["HTTP proxy", proxy({ username: "proxy-user", password: "proxy-secret" })],
-    ["SOCKS proxy", socks()]
+    [
+      "HTTP proxy",
+      proxy({ username: "proxy-user", password: "proxy-secret" }).pipe(Effect.map((local) => local.address))
+    ],
+    ["SOCKS proxy", socks().pipe(Effect.map((local) => local.address))]
   ] as const
   for (const [name, fixture] of fixtures) {
     it.effect(`keeps a closed ${name}'s port bound while ProxyPorts lives, so no later proxy gets its address`, () =>
@@ -45,7 +48,7 @@ describe("proxy fixture ports", () => {
         const ports = yield* Scope.make()
         const layer = Layer.buildWithScope(ProxyPorts.layer, ports)
         const context = yield* layer
-        const address = yield* Effect.scoped(fixture.pipe(Effect.map((local) => local.address))).pipe(
+        const address = yield* Effect.scoped(fixture).pipe(
           Effect.provideContext(context)
         )
         assert.isFalse(yield* free(address), `${address} was released before the browser's lifetime ended`)
@@ -55,7 +58,7 @@ describe("proxy fixture ports", () => {
 
     it.effect(`releases a ${name}'s port with its own scope without ProxyPorts`, () =>
       Effect.gen(function*() {
-        const address = yield* Effect.scoped(fixture.pipe(Effect.map((local) => local.address)))
+        const address = yield* Effect.scoped(fixture)
         assert.isTrue(yield* free(address))
       }))
   }
