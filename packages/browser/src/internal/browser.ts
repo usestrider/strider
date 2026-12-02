@@ -959,8 +959,8 @@ export const make = Effect.fnUntraced(function*(model: Model.Model) {
       // headless (QUIRKS.md, Q95 and Q252). By default only where pausing challenges pauses nothing else: on
       // Chromium it pauses every document, which keeps request interception on and slows every request
       const fully = capabilities.some((entry) => entry.name === "network.challenges" && entry.status === "supported")
-      const cancelsChallenges = !adopt && reports("network.challenges") && (options?.cancelChallenges ?? fully)
-      if (cancelsChallenges) {
+      const cancelsChallenges = reports("network.challenges") && (options?.cancelChallenges ?? fully)
+      if (cancelsChallenges && !adopt) {
         yield* adapter.declare(scope, { _tag: "Challenges", retiring: () => retiring }).pipe(Effect.catch(failed))
       }
       if (asked === "deny") {
@@ -987,8 +987,8 @@ export const make = Effect.fnUntraced(function*(model: Model.Model) {
           entry.cancelsChallenges = priorChallenges
         })
       )
-      // An adopted context's declarations aren't this setup's, so it keeps what its claim said
-      if (!adopt) entry.cancelsChallenges = cancelsChallenges
+      // An adopted context declares nothing here, but it records what its claim said, so a later claim keeps it
+      entry.cancelsChallenges = cancelsChallenges
       entry.downloads = asked !== "deny" && Option.isSome(downloads)
         ? { path: downloads.value, temporary: asked === "temporary" }
         : undefined
