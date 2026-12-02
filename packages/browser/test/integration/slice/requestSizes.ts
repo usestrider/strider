@@ -9,6 +9,7 @@ import type * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
 import * as fs from "node:fs"
 import * as http from "node:http"
+import * as http2 from "node:http2"
 import * as os from "node:os"
 import * as path from "node:path"
 import { gzipSync } from "node:zlib"
@@ -115,6 +116,49 @@ export const requestSizes = (name: string, backend: Layer.Layer<Browser.Browser,
   describe(`${name} request sizes`, () => {
     layer(SharedContext.layer(backend), { excludeTestServices: true, timeout: 60_000 })((suite) => {
       const it = SharedContext.guard(suite)
+      it.effect("counts an HTTP/2 compressed body without frame bytes", () =>
+        Effect.gen(function*() {
+          const fixture = (name: string) =>
+            fs.readFileSync(path.join(import.meta.dirname, "../../fixtures/client-certificates", name))
+          const server = http2.createSecureServer({ key: fixture("server-key.pem"), cert: fixture("server.pem") })
+          const sessions = new Set<http2.ServerHttp2Session>()
+          server.on("session", (session) => {
+            sessions.add(session)
+            session.on("close", () => sessions.delete(session))
+          })
+          server.on("stream", (stream: http2.ServerHttp2Stream) => {
+            stream.respond({
+              ":status": 200,
+              "content-type": "text/plain",
+              "content-encoding": "gzip",
+              "cache-control": "no-store"
+            })
+            stream.end(compressed)
+          })
+          yield* Effect.addFinalizer(() =>
+            Effect.sync(() => {
+              for (const session of sessions) session.destroy()
+              server.close()
+            })
+          )
+          yield* Effect.promise(() => new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve)))
+          const address = server.address()
+          assert(address !== null && typeof address !== "string")
+          const url = `https://127.0.0.1:${address.port}/`
+          const context = yield* Browser.newContext({ requestSizes: true, acceptInsecureCerts: true })
+          const page = yield* context.newPage
+          const sent = yield* NetworkRequest.next(page, { url })
+          yield* page.goto(url, { waitUntil: "load" })
+          const request = yield* sent
+          yield* ended(page, request)
+          const sizes = yield* NetworkRequest.sizes(page, request)
+          if (yield* supports("network.sizes.responseBody")) {
+            if (Option.isSome(sizes.responseBodySize)) {
+              assert.strictEqual(sizes.responseBodySize.value, compressed.length)
+            } else assert.isFalse(yield* fullySupports("network.sizes.responseBody"))
+          }
+        }).pipe(Effect.scoped), 60_000)
+
       it.effect(
         "distinguishes compressed entity, transferred and decoded bytes, including known empty bodies",
         () =>
