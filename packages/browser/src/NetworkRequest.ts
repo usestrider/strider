@@ -80,6 +80,11 @@ export type HopId = typeof HopId.Type
 /**
  * Schema for what kind of resource a request loads.
  *
+ * **Details**
+ *
+ * A WebSocket's handshake is a `"webSocket"` request, which its 101 response ends; its messages are the
+ * `NetworkConnection`'s. Firefox names the handshake by its `http:` URL, Chromium and WebKit by its `ws:` one.
+ *
  * @stability unstable
  * @category schemas
  * @since 0.1.0

@@ -109,8 +109,8 @@ export interface Options {
    * `{ implementation: "script" }` as a page script reports them, on every backend, Firefox included. The script
    * watches the recording's target for as long as it records, as `observeWebSockets` does, with the same options,
    * defaults and limits, which its Gotchas list (`WebSocketObservation`): a context's recording on WebKit, or on an
-   * attached Chromium, needs `timing: "bestEffort"`. Chromium's and WebKit's recordings have no entry for a
-   * WebSocket's handshake yet, so the script's frames are recorded only on Firefox for now.
+   * attached Chromium, needs `timing: "bestEffort"`. Either way, the frames go on the entry of the socket's
+   * handshake, a request answered 101.
    *
    * @default false
    */
@@ -241,8 +241,12 @@ export interface Recording extends Declaration.Registration {
  *   the page's `WebSocket` constructor while the recording runs: it sees only sockets opened after the recording
  *   starts, through that constructor, reports messages rather than wire frames, and leaves out a message over 1 MiB.
  *   `observeWebSockets`' Gotchas (`WebSocketObservation`) give the rest. Its entries carry `_observedBy: "script"`.
- *   It takes `observeWebSockets`' `workers` and `timing` too. Chromium's and WebKit's recordings have no entry for a
- *   WebSocket's handshake yet, so the script's frames, which attach to one, are recorded only on Firefox for now.
+ *   It takes `observeWebSockets`' `workers` and `timing` too.
+ * - A page script reports a socket's messages to Strider after the page has them, so an export right after the page
+ *   sees its socket close can miss the last ones, as on WebKit: wait for the script's `NetworkConnection` to close
+ *   first.
+ * - A WebSocket's handshake entry is named by the socket's `ws:` URL on Chromium and WebKit, and by its `http:` URL
+ *   on Firefox, as each browser reports it.
  * - Each recording takes one source's frames, so a socket that both the browser and a page script report, as on
  *   Chromium while `observeWebSockets` is in place, is recorded once: by the browser's report with `true`, and by
  *   the script's with `{ implementation: "script" }`.
