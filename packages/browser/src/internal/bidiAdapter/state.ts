@@ -119,6 +119,12 @@ export interface NavigableEntry extends Kit.NavigableNode<NavigableEntry> {
   scriptsWritten?: boolean | undefined
 }
 
+/** A reload past the cache holding its page's cache bypassed: its navigation once expected, and its document once committed. */
+export interface CacheHold {
+  navigation: PageNavigation.Id | undefined
+  document: L1Target.DocumentId | undefined
+}
+
 export interface DocumentEntry {
   readonly id: L1Target.DocumentId
   readonly navigable: NavigableEntry
@@ -343,8 +349,13 @@ export interface State extends Kit.Ending {
     bypass: boolean | "unknown"
     /** Each page's own setting where it differs from the session's, or is `"unknown"` as `bypass` is */
     readonly pages: Map<string, boolean | "unknown">
-    /** The reloads past the cache in flight, by page: each holds its page's cache bypassed until it ends */
-    readonly reloads: Map<string, number>
+    /**
+     * The reload past the cache that holds each page's cache bypassed, by page, until its navigation's document
+     * loads, the navigation ends otherwise or is replaced, the page closes, or the reload is interrupted
+     */
+    readonly reloads: Map<string, CacheHold>
+    /** Restorations a released hold started from the fold that haven't finished */
+    releasing: number
     readonly lock: Semaphore.Semaphore
   }
 }
@@ -422,7 +433,7 @@ export const make = (options: {
     adopting: true,
     systemAccess: SystemAccess.notAllowed,
     downloadAccess: SystemAccess.notAllowed,
-    cache: { bypass: false, pages: new Map(), reloads: new Map(), lock: Semaphore.makeUnsafe(1) }
+    cache: { bypass: false, pages: new Map(), reloads: new Map(), releasing: 0, lock: Semaphore.makeUnsafe(1) }
   }
   return state
 }

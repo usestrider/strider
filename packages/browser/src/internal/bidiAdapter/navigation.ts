@@ -6,6 +6,7 @@
 import * as Cause from "effect/Cause"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
+import * as Exit from "effect/Exit"
 import * as Option from "effect/Option"
 import * as BrowsingContext from "../../bidi-protocol/BrowsingContext.ts"
 import * as Script from "../../bidi-protocol/Script.ts"
@@ -20,6 +21,7 @@ import * as Cleanup from "./cleanup.ts"
 import { applyCache } from "./declare.ts"
 import { errorPage, errorText, intended, originOf } from "./mapping.ts"
 import {
+  type CacheHold,
   type Event,
   navigableById,
   type NavigableEntry,
@@ -28,7 +30,15 @@ import {
   type RealmEntry,
   type State
 } from "./state.ts"
-import { cancelRestoration, commit, endNavigation, startNavigation } from "./tree.ts"
+import {
+  cancelRestoration,
+  commit,
+  endCacheHold,
+  endNavigation,
+  releaseCacheHold,
+  settleCache,
+  startNavigation
+} from "./tree.ts"
 
 // ── Events ────────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -118,7 +128,11 @@ const readiness = (
     document.complete = false
     state.buffer.emit({ _tag: "DocumentOpened", document: document.id, generation: document.generation })
   }
-  if (readiness === "complete") document.complete = true
+  if (readiness === "complete") {
+    document.complete = true
+    // A reload past the cache holds it until its document has loaded, with every frame the page created as it did
+    releaseCacheHold(state, document.navigable, (hold) => hold.document === document.id)
+  }
   state.buffer.emit({ _tag: "DocumentReadiness", document: document.id, readiness })
 }
 
@@ -452,6 +466,7 @@ export const navigate = Effect.fnUntraced(function*(
     )
   }
   cancelRestoration(navigable)
+  yield* settleCache(state, navigable)
   const navigation = Kit.expect(state.ids, navigable.expected, url)
   return yield* sendNavigation(
     state,
@@ -467,38 +482,59 @@ export const reload = Effect.fnUntraced(
     const navigable = yield* navigableById(state, id)
     const url = navigable.document?.url ?? ""
     cancelRestoration(navigable)
-    const send = Effect.suspend(() =>
-      sendNavigation(
-        state,
-        navigable,
-        Kit.expect(state.ids, navigable.expected, url, "reload"),
-        url,
-        // Firefox 158 refuses `ignoreCache` whatever its value, so it is never sent
-        state.send(BrowsingContext.reload({ context: navigable.bidi, wait: "none" }))
-      )
-    )
-    if (!options.ignoreCache) return yield* send
-    // The page bypasses the cache while the reload is in flight, and returns to what its declarations say once
-    // no reload past the cache holds it, whether the reload succeeds, fails or is interrupted
-    const reloads = state.cache.reloads
-    return yield* Effect.acquireUseRelease(
-      Effect.sync(() => reloads.set(navigable.bidi, (reloads.get(navigable.bidi) ?? 0) + 1)),
-      () => Effect.andThen(Kit.protocol(applyCache(state)), send),
-      () =>
-        Effect.andThen(
-          Effect.sync(() => {
-            const held = (reloads.get(navigable.bidi) ?? 1) - 1
-            if (held > 0) reloads.set(navigable.bidi, held)
-            else reloads.delete(navigable.bidi)
-          }),
-          Cleanup.report(
+    yield* settleCache(state, navigable)
+    if (!options.ignoreCache) return yield* sendReload(state, navigable, url)
+    // Firefox 158 sets the cache behavior a frame takes as the frame is created, so the page bypasses the cache from
+    // before the command until the reloaded document has loaded, with every frame it created, or the navigation ends
+    // otherwise or is replaced, the page closes, or the reload fails or is interrupted before its navigation is known
+    const hold: CacheHold = { navigation: undefined, document: undefined }
+    const owns = (held: CacheHold) => held === hold
+    state.cache.reloads.set(navigable.bidi, hold)
+    return yield* Effect.andThen(
+      Kit.protocol(applyCache(state)),
+      sendReload(state, navigable, url, (navigation) => hold.navigation = navigation)
+    ).pipe(
+      Effect.onExit((exit) =>
+        Exit.isSuccess(exit)
+          ? state.buffer.run(() => {
+            // A navigation the command never started, which ended at once, leaves no event to end the hold
+            if (hold.document === undefined && !pending(navigable, exit.value)) releaseCacheHold(state, navigable, owns)
+          })
+          : endCacheHold(state, navigable, owns)
+          ? Cleanup.report(
             Cleanup.bounded(applyCache(state)),
             `BiDi could not restore the cache behavior of ${navigable.bidi} after a reload past the cache`
           )
-        )
+          : Effect.void
+      )
     )
   }
 )
+
+const sendReload = (
+  state: State,
+  navigable: NavigableEntry,
+  url: string,
+  expected?: (navigation: PageNavigation.Id) => void
+) =>
+  Effect.suspend(() => {
+    const navigation = Kit.expect(state.ids, navigable.expected, url, "reload")
+    expected?.(navigation)
+    return sendNavigation(
+      state,
+      navigable,
+      navigation,
+      url,
+      // Firefox 158 refuses `ignoreCache` whatever its value, so it is never sent
+      state.send(BrowsingContext.reload({ context: navigable.bidi, wait: "none" }))
+    )
+  })
+
+/** Whether a navigation is still to start or in flight on the navigable. */
+const pending = (navigable: NavigableEntry, id: PageNavigation.Id) =>
+  navigable.expected.list.some((expected) => expected.id === id) ||
+  [...navigable.commandNavigations.values()].some((expected) => expected.id === id) ||
+  [...navigable.navigations.values()].some((navigation) => navigation.id === id && !navigation.ended)
 
 export const traverse = Effect.fnUntraced(function*(state: State, id: L1Target.NavigableId, delta: number) {
   const navigable = yield* navigableById(state, id)
@@ -507,6 +543,7 @@ export const traverse = Effect.fnUntraced(function*(state: State, id: L1Target.N
   const ambiguous = navigable.restorationAmbiguous || navigable.restoring !== undefined ||
     navigable.traversalCommands.size > 0
   cancelRestoration(navigable)
+  yield* settleCache(state, navigable)
   const navigation = Kit.expect(state.ids, navigable.expected, "", "traversal")
   if (ambiguous) Kit.unexpect(navigable.expected, navigation)
   let replied = false

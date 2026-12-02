@@ -3,9 +3,9 @@
 ---
 
 `page.reload({ bypassCache: true })` now works on Firefox, which refuses WebDriver BiDi's `ignoreCache`: the page's
-cache is bypassed until the browser starts the reload, then set back to what its routes and overrides say, even if
-the reload fails or is interrupted, and a failed restore is logged as a warning. The document and what it loads
-are fetched from the server again.
+cache is bypassed until the reloaded document has loaded, with the frames it creates, then set back to what its
+routes and overrides say; sooner if the reload fails, is interrupted, or is replaced by another navigation. A
+failed restore is logged as a warning. The document and what it and its frames load are fetched from the server again.
 
 `Protocol.Unsupported` has an optional `description`, the browser's own message.
 
