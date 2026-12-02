@@ -2888,6 +2888,79 @@ export const engine = (backend: Backend) =>
             ])
           }), timeout)
 
+        it.effect(
+          "finds the options of a closed select by role, named by their content, unless the select is hidden",
+          () =>
+            Effect.gen(function*() {
+              const { send } = yield* open(
+                backend,
+                `<select id="shown"><option>Hi</option><option>&nbsp;HTML</option></select>
+<select style="display:none"><option>Gone</option></select>`
+              )
+              // A dropdown's options have no box, but they are in the accessibility tree while their select is
+              assert.strictEqual(count(yield* send({ op: "count", steps: [role("option")] })), 2)
+              assert.strictEqual(count(yield* send({ op: "count", steps: [role("option", text("HTML", true))] })), 1)
+              assert.strictEqual(count(yield* send({ op: "count", steps: [role("option", text("Gone"))] })), 0)
+              assert.strictEqual(count(yield* send({ op: "count", steps: [role("option", null, true)] })), 3)
+              const snapshot = yield* send({
+                op: "snapshot",
+                steps: [{ _tag: "Css", selector: "#shown" }],
+                interactivity: false,
+                depth: null
+              })
+              assert(snapshot._tag === "Snapshot")
+              assert.deepStrictEqual(
+                snapshot.root.children.map((child) => [child.role, child.name]),
+                [
+                  [{ _tag: "Aria", role: "option" }, { _tag: "Accessible", value: "Hi" }],
+                  [{ _tag: "Aria", role: "option" }, { _tag: "Accessible", value: "HTML" }]
+                ]
+              )
+            }),
+          timeout
+        )
+
+        it.effect("matches role tokens ASCII case-insensitively", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(backend, `<div role="Button">Mixed</div><div role="LINK x">Upper</div>`)
+            assert.strictEqual(count(yield* send({ op: "count", steps: [role("button", text("Mixed", true))] })), 1)
+            assert.strictEqual(count(yield* send({ op: "count", steps: [role("link", text("Upper", true))] })), 1)
+          }), timeout)
+
+        it.effect("names and describes from references set as elements", () =>
+          Effect.gen(function*() {
+            const { send, call } = yield* open(
+              backend,
+              `<span id="label">Remove item</span><span id="note">Cannot be undone</span><button id="go">−</button>`
+            )
+            const set = yield* call(
+              `() => {
+  const button = document.getElementById("go")
+  button.ariaLabelledByElements = [document.getElementById("label")]
+  button.ariaDescribedByElements = [document.getElementById("note")]
+  // The browser reflects the references, so the attributes name no ids
+  return "ariaLabelledByElements" in Element.prototype && "ariaDescribedByElements" in Element.prototype &&
+    button.getAttribute("aria-labelledby") === "" && button.getAttribute("aria-describedby") === ""
+}`,
+              []
+            )
+            assert(set._tag === "Value", set._tag === "Exception" ? set.text : "")
+            assert.deepStrictEqual(set.value, { type: "boolean", value: true })
+            assert.strictEqual(
+              count(yield* send({ op: "count", steps: [role("button", text("Remove item", true))] })),
+              1
+            )
+            assert.strictEqual(
+              count(
+                yield* send({
+                  op: "count",
+                  steps: [{ ...role("button"), description: text("Cannot be undone", true) }]
+                })
+              ),
+              1
+            )
+          }), timeout)
+
         it.effect("names from a reference skip its hidden descendants unless the reference itself is hidden", () =>
           Effect.gen(function*() {
             const { send } = yield* open(
