@@ -5626,7 +5626,9 @@ export const contents = (
           const jar = page.context.cookies
           // Browsers refuse SameSite=None without Secure, so the cookie is kept only if the https scope makes it Secure
           yield* jar.set({ name: "embed", value: "1", scope: { url: "https://shop.example/" }, sameSite: "none" })
-          const cookie = (yield* jar.list).find((each) => each.name === "embed")
+          const cookie = (yield* jar.list).find((each) =>
+            each.name === "embed"
+          )
           assert.isDefined(cookie)
           assert.isTrue(cookie.secure)
           assert.deepStrictEqual(cookie.sameSite, Option.some("none"))
@@ -5690,7 +5692,9 @@ export const contents = (
             assert.deepStrictEqual(yield* page.localStorage.get("missing"), Option.none())
             yield* page.localStorage.set("b", Redacted.make("2"))
             assert.strictEqual(
-              yield* page.evaluateInMainWorld(() => localStorage.getItem("b")),
+              yield* page.evaluateInMainWorld(() =>
+                localStorage.getItem("b")
+              ),
               "2"
             )
             assert.deepStrictEqual(
