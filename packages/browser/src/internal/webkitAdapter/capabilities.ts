@@ -359,7 +359,11 @@ export const launchedCapabilities = (info: Browser.Info, video = false) => {
     "prompts.kind": ["unsupported", [
       "every dialog is Unknown: stock WebKit's Automation says one is open, not which kind"
     ]],
-    "close.runBeforeUnload": ["unsupported", ["stock WebKit's Automation closes a page without asking it"]],
+    // `WebPageProxy::runBeforeUnloadConfirmPanel` allows every automated page to unload, as WebDriver dismisses
+    // beforeunload prompts implicitly
+    "close.runBeforeUnload": ["unsupported", [
+      "stock WebKit answers leave for every automated page, so the beforeunload prompt never opens"
+    ]],
     "navigation.referrer": ["unsupported", ["stock WebKit's Automation navigates with no referrer of the caller's"]],
     "navigation.referrerPolicy": ["unsupported", [
       "stock WebKit's Automation navigates with no policy of the caller's"

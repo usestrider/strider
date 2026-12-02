@@ -602,9 +602,15 @@ export const createPageLaunched = Effect.fnUntraced(function*(state: State, id: 
 export const closePageLaunched = Effect.fnUntraced(
   function*(state: State, id: L1Target.NavigableId, options: Adapter.ClosePage) {
     const page = yield* livePageOf(state, id)
+    // WebKit answers every beforeunload prompt of an automated page with leave, before any dialog opens
+    // (`WebPageProxy::runBeforeUnloadConfirmPanel`), as WebDriver dismisses such prompts implicitly on close and
+    // navigation, so no handler can keep the page
     if (options.runBeforeUnload) {
       return yield* Effect.fail(
-        Kit.unsupported("close.runBeforeUnload", "stock WebKit's Automation closes a page without asking it")
+        Kit.unsupported(
+          "close.runBeforeUnload",
+          "stock WebKit answers leave for every automated page, so the beforeunload prompt never opens"
+        )
       )
     }
     const handle = yield* knownPageHandleOf(state, page)
