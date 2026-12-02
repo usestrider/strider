@@ -11,6 +11,7 @@ import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Option from "effect/Option"
+import * as Semaphore from "effect/Semaphore"
 import * as Protocol from "../../protocol/Protocol.ts"
 import * as L1Target from "../../Target.ts"
 import * as Console from "../../webkit-stock-protocol/Console.ts"
@@ -18,6 +19,7 @@ import * as Runtime from "../../webkit-stock-protocol/Runtime.ts"
 import * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import * as Groups from "../objectGroups.ts"
+import * as Operation from "../operation.ts"
 import * as Utility from "../webkitUtility.ts"
 import {
   anchorGroup,
@@ -284,8 +286,67 @@ export const forgetRealm = (state: State, id: L1Target.RealmId) =>
 
 // ── Evaluation ────────────────────────────────────────────────────────────────────────────────────────────
 
-/** The last key a function staged in parts was given: unique across realms, so concurrent stagings never meet. */
+/** The last key parts were staged under: unique across realms, so concurrent stagings never meet. */
 let staged = 0
+
+/** Each realm's turn to take a key and send its first part, so its helper sees an upload's keys in order. */
+const opening = new WeakMap<RealmEntry, Semaphore.Semaphore>()
+
+/**
+ * Runs `use` with `parts` staged in a realm's helper under a new key, which it is given. The parts belong to the
+ * upload: when staging or `use` fails or is interrupted, they are released, as cleanup no deadline cuts short. `use`
+ * takes them once it reaches the page. The release runs apart from the caller, which never waits on it: a page whose
+ * thread is busy answers neither the upload nor it.
+ *
+ * The helper refuses a part for a key it holds nothing for, at or below the highest it released, so a released
+ * upload stays released with nothing kept for it. That holds because the inspector runs a target's commands in the
+ * order they were sent: a realm's keys are taken in turn, each with its first part sent and answered before the
+ * next is taken, and the release is sent only once every part's send has finished or been interrupted, after which
+ * none can be sent.
+ */
+const withStaged = <A, E, R>(
+  state: State,
+  realm: RealmEntry,
+  helper: string,
+  parts: ReadonlyArray<string>,
+  concurrency: number | "unbounded",
+  use: (key: number) => Effect.Effect<A, E, R>
+) => {
+  let turn = opening.get(realm)
+  if (turn === undefined) opening.set(realm, turn = Semaphore.makeUnsafe(1))
+  let key = 0
+  const on = <M extends string, P, A>(command: Protocol.Command<M, P, A>) =>
+    inRealm(
+      state,
+      realm,
+      Protocol.on(command, realm.session).pipe(Effect.mapError(Kit.realmFailure(realm, closingOf(state, realm))))
+    )
+  const stage = (index: number) =>
+    Runtime.callFunctionOn({
+      objectId: helper as Runtime.RemoteObjectId,
+      functionDeclaration: Utility.stage,
+      arguments: [{ value: key }, { value: index }, { value: parts[index] }]
+    }).pipe(on)
+  return Effect.suspend(() => {
+    key = ++staged
+    return parts.length === 0 ? Effect.void : stage(0)
+  }).pipe(
+    turn.withPermits(1),
+    Effect.andThen(Effect.forEach(parts.slice(1), (_, index) => stage(index + 1), { concurrency, discard: true })),
+    Effect.andThen(Effect.suspend(() => use(key))),
+    Effect.onExit((exit) =>
+      Exit.isSuccess(exit) || key === 0 ? Effect.void : Effect.sync(() =>
+        state.buffer.start(
+          Runtime.callFunctionOn({
+            objectId: helper as Runtime.RemoteObjectId,
+            functionDeclaration: Utility.release,
+            arguments: [{ value: key }]
+          }).pipe(on, Operation.detached)
+        )
+      )
+    )
+  )
+}
 
 export const evaluate = Effect.fnUntraced(function*(
   state: State,
@@ -320,34 +381,29 @@ export const evaluate = Effect.fnUntraced(function*(
         }))
       // A declaration too large for one inspector message is staged in the helper in parts, then compiled there
       const parts = Utility.parts(call.functionDeclaration)
-      const key = parts === undefined ? undefined : ++staged
-      if (parts !== undefined) {
-        yield* Effect.forEach(parts, (text, index) =>
-          Runtime.callFunctionOn({
-            objectId: helper as Runtime.RemoteObjectId,
-            functionDeclaration: Utility.stage,
-            arguments: [{ value: key }, { value: index }, { value: text }]
-          }).pipe(on), { concurrency: "unbounded", discard: true })
-      }
-      const reply = yield* Runtime.callFunctionOn({
-        objectId: (anchor ?? helper) as Runtime.RemoteObjectId,
-        functionDeclaration: key !== undefined
-          ? anchor === undefined
-            ? Utility.callStaged(call.result, call.awaitPromise)
-            : Utility.callStagedBeside(call.result, call.awaitPromise)
-          : anchor === undefined
-          ? Utility.call(call.functionDeclaration, call.result, call.awaitPromise)
-          : Utility.callBeside(call.functionDeclaration, call.result, call.awaitPromise),
-        arguments: [
-          ...(anchor === undefined ? [] : [{ objectId: helper as Runtime.RemoteObjectId }]),
-          ...(key === undefined ? [] : [{ value: key }]),
-          { value: call.arguments.map((argument) => argument._tag === "Value" ? "v" : "h") },
-          ...args
-        ],
-        awaitPromise: call.awaitPromise,
-        returnByValue: false,
-        emulateUserGesture: call.userActivation
-      }).pipe(on)
+      const send = (key: number | undefined) =>
+        Runtime.callFunctionOn({
+          objectId: (anchor ?? helper) as Runtime.RemoteObjectId,
+          functionDeclaration: key !== undefined
+            ? anchor === undefined
+              ? Utility.callStaged(call.result, call.awaitPromise)
+              : Utility.callStagedBeside(call.result, call.awaitPromise)
+            : anchor === undefined
+            ? Utility.call(call.functionDeclaration, call.result, call.awaitPromise)
+            : Utility.callBeside(call.functionDeclaration, call.result, call.awaitPromise),
+          arguments: [
+            ...(anchor === undefined ? [] : [{ objectId: helper as Runtime.RemoteObjectId }]),
+            ...(key === undefined ? [] : [{ value: key }]),
+            { value: call.arguments.map((argument) => argument._tag === "Value" ? "v" : "h") },
+            ...args
+          ],
+          awaitPromise: call.awaitPromise,
+          returnByValue: false,
+          emulateUserGesture: call.userActivation
+        }).pipe(on)
+      const reply = yield* (parts === undefined
+        ? send(undefined)
+        : withStaged(state, realm, helper, parts, "unbounded", send))
       const document = realm.document
       const handleOf = (object: Runtime.RemoteObject): Adapter.RemoteValue => {
         const type = remoteType(object)
@@ -413,6 +469,58 @@ export const evaluate = Effect.fnUntraced(function*(
       } satisfies Adapter.RemoteResult
     })
   )
+})
+
+/**
+ * An image re-encoded in a realm by the browser's own encoder (`webkitUtility.ts`, `encodeImage`), from its base64
+ * and type to `type`, at a quality from 0 to 1. Its base64 goes in parts, as a large function does: one inspector
+ * message carries at most 128 KiB to the page. A browser that can't, or writes another type, is `Unsupported` as
+ * `capability`, with the browser's reason.
+ */
+export const encodeImage = Effect.fnUntraced(function*(
+  state: State,
+  id: L1Target.RealmId,
+  image: { readonly base64: string; readonly type: string },
+  type: string,
+  quality: number | undefined,
+  capability: string
+) {
+  const realm = yield* realmOf(state, id)
+  yield* initialized(realm.target.page)
+  const reply = yield* inRealm(
+    state,
+    realm,
+    Effect.gen(function*() {
+      const helper = yield* Cache.get(state.helpers, id)
+      const realmGone = Kit.realmFailure(realm, closingOf(state, realm))
+      const on = <M extends string, P, A>(command: Protocol.Command<M, P, A>) =>
+        inRealm(state, realm, Protocol.on(command, realm.session).pipe(Effect.mapError(realmGone)))
+      const parts: Array<string> = []
+      for (let at = 0; at < image.base64.length; at += Utility.base64PartLength) {
+        parts.push(image.base64.slice(at, at + Utility.base64PartLength))
+      }
+      return yield* withStaged(state, realm, helper, parts, 8, (key) =>
+        Runtime.callFunctionOn({
+          objectId: helper as Runtime.RemoteObjectId,
+          functionDeclaration: Utility.encodeImage,
+          arguments: [
+            { value: key },
+            { value: image.type },
+            { value: type },
+            quality === undefined ? {} : { value: quality }
+          ],
+          awaitPromise: true,
+          returnByValue: true
+        }).pipe(on))
+    })
+  )
+  if (reply.wasThrown === true || typeof reply.result.value !== "string") {
+    const reason = reply.result.description ?? Kit.textOf(reply.result)
+    return yield* Effect.fail(
+      Kit.unsupported(capability, `stock WebKit couldn't encode ${type} in the page: ${reason}`)
+    )
+  }
+  return yield* Kit.decodeBase64(reply.result.value, "Runtime.callFunctionOn")
 })
 
 /** A console message's arguments, each object with a handle the model owns, and their release. */

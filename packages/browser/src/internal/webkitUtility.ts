@@ -15,6 +15,17 @@
  *   compiles different text, checking that it made a function whose source is the joined text; one that returns a
  *   function with the same source isn't detected.
  *
+ * - Parts belong to their upload, which releases them (`release`) when it fails or is interrupted before the call
+ *   that takes them. A realm's uploads take increasing keys, and each sends its first part, and has it answered,
+ *   before the next key is taken; its release goes only once none of its parts can still be sent. The inspector
+ *   runs a target's commands in the order they were sent, so a key the helper holds no parts for, at or below the
+ *   highest released, has ended, and a part for it is refused.
+ * - `encodeImage` re-encodes an image staged in parts as base64 (`stage`), such as a PNG `Page.snapshotRect`
+ *   wrote, with the browser's own encoder: decoded from its bytes with `createImageBitmap`, drawn on an
+ *   `OffscreenCanvas` and written by its `convertToBlob`. Nothing is fetched, so the page's Content-Security-Policy
+ *   has nothing to block. It refuses a blob of another type than asked for, as a browser writes PNG for a type
+ *   its encoder lacks.
+ *
  * The helper captures the intrinsics it uses when it is installed, so a page that later replaces
  * `JSON.stringify` or `Array.prototype` doesn't change what it returns; a page that replaced them before can.
  * It lives in a closure, never on a global, so a page can't reach it.
@@ -48,8 +59,68 @@ export const source = String.raw`(() => {
   const trim = String.prototype.trim
   const functionSource = Function.prototype.toString
   const compile = eval
+  // The encoder's built-ins, or why there are none: whatever the page made of them, the helper installs, and only
+  // encodeImage refuses
+  const encoder = (() => {
+    try {
+      const getPrototypeOf = Object.getPrototypeOf
+      const describe = Object.getOwnPropertyDescriptor
+      const member = (object, name, kind) => {
+        for (let at = object; at !== null && at !== undefined; at = getPrototypeOf(at)) {
+          const found = describe(at, name)
+          if (found !== undefined) return found[kind]
+        }
+        return undefined
+      }
+      const found = {
+        Uint8Array,
+        charCodeAt: String.prototype.charCodeAt,
+        fromCharCode: String.fromCharCode,
+        Blob: typeof Blob === "function" ? Blob : undefined,
+        fromBase64: member(Uint8Array, "fromBase64", "value"),
+        toBase64: member(Uint8Array.prototype, "toBase64", "value"),
+        decodeText: typeof atob === "function" ? atob : undefined,
+        encodeText: typeof btoa === "function" ? btoa : undefined,
+        makeBitmap: typeof createImageBitmap === "function" ? createImageBitmap : undefined,
+        closeBitmap: typeof ImageBitmap === "function" ? member(ImageBitmap.prototype, "close", "value") : undefined,
+        Canvas: typeof OffscreenCanvas === "function" ? OffscreenCanvas : undefined,
+        drawImage: typeof OffscreenCanvasRenderingContext2D === "function"
+          ? member(OffscreenCanvasRenderingContext2D.prototype, "drawImage", "value")
+          : undefined
+      }
+      if (found.Blob !== undefined) {
+        found.blobType = member(found.Blob.prototype, "type", "get")
+        found.blobBytes = member(found.Blob.prototype, "arrayBuffer", "value")
+      }
+      if (found.Canvas !== undefined) {
+        found.getContext = member(found.Canvas.prototype, "getContext", "value")
+        found.convertToBlob = member(found.Canvas.prototype, "convertToBlob", "value")
+      }
+      if (typeof found.fromBase64 !== "function") found.fromBase64 = undefined
+      if (typeof found.toBase64 !== "function") found.toBase64 = undefined
+      const missing = []
+      for (const name of ["Uint8Array", "charCodeAt", "fromCharCode", "Blob", "blobType", "blobBytes", "makeBitmap", "closeBitmap", "Canvas", "getContext", "convertToBlob", "drawImage"]) {
+        if (typeof found[name] !== "function") missing.push(name)
+      }
+      if (found.fromBase64 === undefined && found.decodeText === undefined) missing.push("atob")
+      if (found.toBase64 === undefined && found.encodeText === undefined) missing.push("btoa")
+      return missing.length === 0
+        ? found
+        : "The page has no usable " + apply(join, missing, [", "]) + " to encode an image with"
+    } catch (error) {
+      // What the page threw may not convert to a string, as an object without a prototype doesn't
+      try {
+        return "The page's image built-ins couldn't be read: " + String(error)
+      } catch {
+        return "The page's image built-ins couldn't be read"
+      }
+    }
+  })()
   const batches = new Map()
   const staged = new Map()
+  // The highest key released: a key at or below it that holds no parts has ended for good, since an upload's first
+  // part reaches the helper before any later key's, and its release after all its parts
+  let releasedThrough = 0
   let batchId = 0
 
   const tag = (value) => apply(toStringTag, value, []).slice(8, -1)
@@ -160,6 +231,23 @@ export const source = String.raw`(() => {
 
   const deserialize = ${Argument.decoder}
 
+  const bytesOf = (base64) => {
+    if (encoder.fromBase64 !== undefined) return apply(encoder.fromBase64, encoder.Uint8Array, [base64])
+    const text = apply(encoder.decodeText, undefined, [base64])
+    const bytes = new encoder.Uint8Array(text.length)
+    for (let i = 0; i < text.length; i++) bytes[i] = apply(encoder.charCodeAt, text, [i])
+    return bytes
+  }
+
+  const base64Of = (bytes) => {
+    if (encoder.toBase64 !== undefined) return apply(encoder.toBase64, bytes, [])
+    const chunks = []
+    for (let i = 0; i < bytes.length; i += 0x8000) {
+      chunks.push(apply(encoder.fromCharCode, undefined, bytes.subarray(i, i + 0x8000)))
+    }
+    return apply(encoder.encodeText, undefined, [apply(join, chunks, [""])])
+  }
+
   const encode = (value) => {
     const nodes = []
     const serialized = serialize(value, new SetType(), nodes, 0)
@@ -183,8 +271,32 @@ export const source = String.raw`(() => {
     },
     stage(key, index, text) {
       let parts = staged.get(key)
-      if (parts === undefined) staged.set(key, parts = [])
+      if (parts === undefined) {
+        if (key <= releasedThrough) return
+        staged.set(key, parts = [])
+      }
       parts[index] = text
+    },
+    release(key) {
+      staged.delete(key)
+      if (key > releasedThrough) releasedThrough = key
+    },
+    encodeImage(key, from, type, quality) {
+      const parts = staged.get(key) || []
+      staged.delete(key)
+      if (typeof encoder === "string") throw new ErrorType(encoder)
+      const source = new encoder.Blob([bytesOf(apply(join, parts, [""]))], { type: from })
+      return apply(then, apply(encoder.makeBitmap, undefined, [source]), [(bitmap) => {
+        const canvas = new encoder.Canvas(bitmap.width, bitmap.height)
+        apply(encoder.drawImage, apply(encoder.getContext, canvas, ["2d"]), [bitmap, 0, 0])
+        apply(encoder.closeBitmap, bitmap, [])
+        const options = quality === undefined ? { type } : { type, quality }
+        return apply(then, apply(encoder.convertToBlob, canvas, [options]), [(blob) => {
+          const written = apply(encoder.blobType, blob, [])
+          if (written !== type) throw new ErrorType("The browser's encoder wrote " + written + ", not " + type)
+          return apply(then, apply(encoder.blobBytes, blob, []), [(buffer) => base64Of(new encoder.Uint8Array(buffer))])
+        }])
+      }])
     },
     compile(key) {
       const parts = staged.get(key) || []
@@ -278,6 +390,19 @@ export const parts = (fn: string): ReadonlyArray<string> | undefined => {
 
 /** The function declaration that stages a part of a function, called on the helper with its key, index and text. */
 export const stage = "function(key, index, text) { this.stage(key, index, text) }"
+
+/** The function declaration that releases the parts staged under a key, called on the helper with the key. */
+export const release = "function(key) { this.release(key) }"
+
+/**
+ * The function declaration that re-encodes an image staged in parts, called on the helper with its key, its type,
+ * the type to write and the quality, from 0 to 1, or `undefined` for the encoder's own; it resolves to the image's
+ * base64.
+ */
+export const encodeImage = "function(key, from, type, quality) { return this.encodeImage(key, from, type, quality) }"
+
+/** The most characters of base64 a staged part takes: they are ASCII, so once JSON-encoded twice, as many bytes. */
+export const base64PartLength = partBytes
 
 /** As `call`, for a function staged in parts, called with its key before the argument kinds. */
 export const callStaged = (mode: "value" | "handle", awaitResult: boolean): string =>

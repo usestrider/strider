@@ -197,8 +197,8 @@ export const FrameTree: Schema.Codec<FrameTree, FrameTreeEncoded> = Schema.Struc
  *
  * `quality` exists only for JPEG and WebP, as an integer from 0 through 100: `{ format: "webp", quality: 80 }`. Any
  * other quality, or a format other than `"png"`, `"jpeg"`, or `"webp"`, fails the capture with `InvalidInput`.
- * Stock WebKit captures PNG only, and refuses JPEG and WebP as `Unsupported`. Settings that change the page during
- * the capture need control access: `ControlScreenshotOptions`.
+ * Stock WebKit captures PNG, and writes JPEG and WebP by re-encoding that PNG in the page with its own encoder.
+ * Settings that change the page during the capture need control access: `ControlScreenshotOptions`.
  *
  * Every capture hides the blinking caret of a focused field, so two captures of the same page give the same
  * image. For its length, it adopts a stylesheet that makes the caret transparent into each frame's document and
@@ -453,7 +453,8 @@ export type ControlScreenshotOptions = ScreenshotOptions & {
  * **Details**
  *
  * PNG is lossless and takes no quality. JPEG and WebP are lossy and need one: a higher quality keeps more detail in a
- * larger image. Stock WebKit captures PNG only, and refuses JPEG and WebP as `Unsupported`.
+ * larger image. Stock WebKit captures PNG, and writes JPEG and WebP by re-encoding that PNG in the page with its own
+ * encoder, which takes longer for a large capture.
  *
  * **Example** (Capturing the viewport as WebP)
  *

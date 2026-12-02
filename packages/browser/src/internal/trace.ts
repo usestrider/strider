@@ -30,7 +30,6 @@ import * as Queue from "effect/Queue"
 import * as Schema from "effect/Schema"
 import * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
-import * as SubscriptionRef from "effect/SubscriptionRef"
 import type * as Tracer from "effect/Tracer"
 import * as Capability from "../Capability.ts"
 import type * as ConsoleMessage from "../ConsoleMessage.ts"
@@ -615,11 +614,8 @@ export const start = Effect.fnUntraced(function*(
           Effect.scoped
         )
         : Effect.gen(function*() {
-          // JPEG, or PNG where the backend's screenshots are PNG only (`screenshot.format`)
-          const formats = (yield* SubscriptionRef.get(runtime.model.adapter.capabilities)).entries.find((entry) =>
-            entry.name === "screenshot.format"
-          )
-          const format = formats === undefined || formats.status === "supported" ? "jpeg" : "png"
+          // JPEG where the browser writes it itself, or PNG: stock WebKit's JPEG would run its encoder in the page
+          const format = runtime.model.adapter.writesJpeg ? "jpeg" : "png"
           const options: Adapter.ScreenshotOptions = format === "jpeg"
             ? { ...png, format: "jpeg", quality: Option.some(50) }
             : png

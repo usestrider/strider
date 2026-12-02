@@ -1,5 +1,5 @@
 /** Reply evidence for evaluations explicitly sent as writes, independently of read-only engine queries. */
-import { assert, describe, it } from "@effect/vitest"
+import { assert, describe, expect, it } from "@effect/vitest"
 import { Protocol } from "@usestrider/browser/protocol"
 import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
@@ -112,6 +112,47 @@ describe("Evaluation dispatch evidence", () => {
 })
 
 describe("Evaluation argument reconstruction", () => {
+  for (const builtin of ["Uint8Array", "Blob"] as const) {
+    it(`keeps ordinary evaluation working when reading ${builtin} throws an unprintable value`, () => {
+      const result = runInNewContext(`(() => {
+        Object.defineProperty(globalThis, ${JSON.stringify(builtin)}, {
+          get() { throw Object.create(null) }
+        })
+        const helper = ${Utility.source}
+        return helper.run(() => 42, [], [], "value", false)
+      })()`)
+      assert.include(result, "\"value\":42")
+    })
+  }
+
+  it("does not revive a released upload after more than 256 other releases", () => {
+    const maps: Array<Map<unknown, unknown>> = []
+    class ObservedMap extends Map<unknown, unknown> {
+      constructor() {
+        super()
+        maps.push(this)
+      }
+    }
+    const helper = runInNewContext(Utility.source, { Map: ObservedMap })
+    helper.stage(1, 0, "first")
+    helper.release(1)
+    for (let key = 2; key <= 257; key++) helper.release(key)
+    helper.stage(1, 1, "late")
+    assert.strictEqual(maps.reduce((total, map) => total + map.size, 0), 0)
+  })
+
+  it("keeps ordinary evaluation working with a Blob subclass installed by the page", () => {
+    const result = runInNewContext(
+      `(() => {
+      globalThis.Blob = class extends Blob {}
+      const helper = ${Utility.source}
+      return helper.run(() => 42, [], [], "value", false)
+    })()`,
+      { Blob }
+    )
+    assert.include(result, "\"value\":42")
+  })
+
   it("keeps interleaved staged functions separate and uses intrinsics captured before replacement", () => {
     const results = runInNewContext(`(() => {
       const helper = ${Utility.source}
@@ -198,5 +239,53 @@ describe("Evaluation.exception", () => {
   it("reads an object's name and message from the browser's text", () => {
     const read = thrown("Uncaught TypeError: boom", { type: "object" })
     assert.deepStrictEqual([read.name, read.message], ["TypeError", "boom"])
+  })
+})
+
+describe("WebKit image encoder", () => {
+  const encoder = (written?: string) => {
+    const qualities: Array<number | undefined> = []
+    class Bitmap {
+      width = 1
+      height = 1
+      close() {}
+    }
+    class Context {
+      drawImage() {}
+    }
+    class Canvas {
+      getContext() {
+        return new Context()
+      }
+      async convertToBlob(options: { type: string; quality?: number }) {
+        qualities.push(options.quality)
+        return new Blob([new Uint8Array([1, 2, 3])], { type: written ?? options.type })
+      }
+    }
+    const helper = runInNewContext(Utility.source, {
+      Blob,
+      atob,
+      btoa,
+      ImageBitmap: Bitmap,
+      createImageBitmap: async () => new Bitmap(),
+      OffscreenCanvas: Canvas,
+      OffscreenCanvasRenderingContext2D: Context
+    })
+    return { helper, qualities }
+  }
+
+  it("preserves both quality endpoints and the encoder default", async () => {
+    const { helper, qualities } = encoder()
+    for (const quality of [0, 1, undefined]) {
+      helper.stage(1, 0, "AAAA")
+      assert.strictEqual(await helper.encodeImage(1, "image/png", "image/jpeg", quality), "AQID")
+    }
+    assert.deepStrictEqual(qualities, [0, 1, undefined])
+  })
+
+  it("rejects a blob whose MIME type differs from the requested format", async () => {
+    const { helper } = encoder("image/png")
+    helper.stage(1, 0, "AAAA")
+    await expect(helper.encodeImage(1, "image/png", "image/jpeg", 1)).rejects.toThrow("wrote image/png, not image/jpeg")
   })
 })

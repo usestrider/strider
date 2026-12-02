@@ -1148,6 +1148,11 @@ export interface AdapterConnection {
    * off too, or from the page's where the backend makes no worlds.
    */
   readonly reportsDocumentOpen: boolean
+  /**
+   * Whether the browser writes a JPEG screenshot itself, running nothing in the page. A trace's polled frames are
+   * JPEG only where it does, and PNG elsewhere, so polling never runs an encoder in the traced page.
+   */
+  readonly writesJpeg: boolean
   /** The default context: it exists for the whole connection. */
   readonly defaultContext: UserContext.Id
   /** Waits as long as the connection lives. */
