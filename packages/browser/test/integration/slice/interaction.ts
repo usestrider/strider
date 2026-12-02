@@ -6244,6 +6244,29 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           }))
         }), timeout)
 
+      it.effect(
+        "taps a link whose navigation stays pending, sending its request and returning",
+        () =>
+          Effect.gen(function*() {
+            if (!(yield* supports("input.touch"))) return
+            const served = yield* site
+            // The server never answers the link, so the navigation the tap starts stays pending until the scope closes
+            yield* Effect.asVoid(served.hold("/never-answers"))
+            const page = yield* newPage
+            if (yield* supports("emulation.touch")) yield* page.emulate({ touch: true })
+            yield* page.goto(fixtureUrl(served.origin, `<a id="a" href="/never-answers">link</a>`), {
+              waitUntil: "load"
+            })
+            const tapped = yield* Effect.forkChild(Effect.exit(page.locator("#a").tap()))
+            const sent = yield* served.requested("/never-answers").pipe(Effect.timeoutOption("5 seconds"))
+            const returned = yield* Fiber.join(tapped).pipe(Effect.timeoutOption("5 seconds"))
+            assert(Option.isSome(sent), "the server never saw the link's request")
+            assert(Option.isSome(returned), "the tap didn't return")
+            yield* returned.value
+          }).pipe(Effect.scoped),
+        timeout
+      )
+
       it.effect("selects a paragraph with a triple click", () =>
         Effect.gen(function*() {
           const { url } = yield* fixture(() =>
