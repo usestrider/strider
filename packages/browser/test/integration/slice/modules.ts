@@ -1520,6 +1520,39 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
           }))
         }), timeout)
 
+      it.effect("reports a dedicated worker's script response, with its body, on the page that started it", () =>
+        Effect.gen(function*() {
+          const { origin, url } = yield* fixture(() => button("Work", "window.worker = new Worker('/worker.js')"))
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url)
+            const script = yield* NetworkResponse.next(page, {
+              url: `${origin}/worker.js`,
+              body: (message) => message.text
+            })
+            yield* page.getByText("Work").click()
+            const response = yield* script.pipe(Deadline.within("5 seconds"))
+            assert.strictEqual(response.status, 200)
+            assert.strictEqual(response.body, `console.log("from the worker"); postMessage("ready")`)
+          }))
+        }), timeout)
+
+      it.effect("reports the response a dedicated worker's redirected script lands on", () =>
+        Effect.gen(function*() {
+          const { origin, url } = yield* fixture(() =>
+            button("Work", "window.worker = new Worker('/redirect-to?to=/worker.js')")
+          )
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url)
+            const hop = yield* NetworkResponse.next(page, { url: `${origin}/redirect-to?to=/worker.js` })
+            const landed = yield* NetworkResponse.next(page, { url: `${origin}/worker.js` })
+            yield* page.getByText("Work").click()
+            assert.strictEqual((yield* hop.pipe(Deadline.within("5 seconds"))).status, 302)
+            assert.strictEqual((yield* landed.pipe(Deadline.within("5 seconds"))).status, 200)
+          }))
+        }), timeout)
+
       it.effect("says at once that an event stream's body never finishes", () =>
         Effect.gen(function*() {
           const { origin, url } = yield* fixture(() => button("Listen", "window.source = new EventSource('/events')"))
