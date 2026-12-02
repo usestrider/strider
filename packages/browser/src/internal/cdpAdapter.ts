@@ -124,6 +124,9 @@ export const capabilities = (
           : ["Chromium pauses popups only browser-wide, so an attached browser's popups aren't paused"]
       ),
       entry("input.native", "supported"),
+      entry("upload.folders", "supported", [
+        "a launched browser's folder selects the files under it; an attached browser's is read as a file, `FileUnreadable`"
+      ]),
       entry("webSocketRouting", "partial", ["explicit script consent; admission ceilings; main-world WebSocket only"]),
       entry("interception.request", "supported"),
       entry("interception.response", "supported"),

@@ -30,6 +30,7 @@ import type * as ProtocolClient from "../protocolClient.ts"
 import * as Urls from "../urls.ts"
 import { configureTarget, configureWorker, type Setup, workerCache } from "./declare.ts"
 import * as HostBridge from "./hostBridge.ts"
+import * as Input from "./input.ts"
 import { frameUrl, targetKind } from "./mapping.ts"
 import {
   closingReason,
@@ -333,9 +334,21 @@ const snapshot = Effect.fnUntraced(function*(
   adopted: boolean,
   configure: boolean,
   waiting = false,
-  release = Effect.void
+  release = Effect.void,
+  paused = waiting
 ): Effect.fn.Return<ProtocolClient.Synced, Protocol.ProtocolError, Scope.Scope> {
   const on = Protocol.on(target.session)
+  // The folder watch goes in every document a page or frame target creates, before the page's scripts, and in the
+  // ones a running target already has (`folderWatchScript` in input.ts). A target paused before its first document
+  // has none, and a frame target paused there would answer an evaluation only once it resumes. A target that
+  // refuses the script still sets folders: the wait installs the watch as it's armed, behind the page's listeners.
+  const watch = configure && page !== undefined && (target.kind === "page" || target.kind === "iframe")
+    ? Option.some(Page.addScriptToEvaluateOnNewDocument({
+      source: Input.folderWatchScript,
+      worldName: Input.utilityWorld.name,
+      ...(paused ? {} : { runImmediately: true })
+    }))
+    : Option.none()
   const read = Effect.sync(() => {
     if (page !== undefined && target.kind === "page") Deferred.doneUnsafe(page.treeRead, Effect.void)
   })
@@ -377,6 +390,7 @@ const snapshot = Effect.fnUntraced(function*(
       replies.push((yield* target.session.start(Runtime.enable(), scope)).pipe(Effect.asVoid))
       // What the browser writes to the console itself comes only through the Log domain
       yield* enable(Log.enable())
+      if (Option.isSome(watch)) replies.push((yield* target.session.start(watch.value, scope)).pipe(Effect.ignore))
       // Browser-owned workers must not wait on a second session here.
       replies.push((yield* target.session.start(autoAttach, scope)).pipe(Effect.asVoid))
       const written = page === undefined ? Effect.void : configureTarget(state, target, page, setup)
@@ -399,7 +413,8 @@ const snapshot = Effect.fnUntraced(function*(
         Network.enable({}).pipe(on),
         page?.context.ignoreCertificateErrors
           ? Security.setIgnoreCertificateErrors({ ignore: true }).pipe(on)
-          : Effect.void
+          : Effect.void,
+        Option.isSome(watch) ? watch.value.pipe(on, Effect.ignore) : Effect.void
       ], { concurrency: "unbounded", discard: true })
       const tree = yield* target.session.sendSequenced(Page.getFrameTree())
       yield* read
@@ -450,7 +465,8 @@ const gate = Effect.fnUntraced(
       adopted,
       true,
       staged,
-      release
+      release,
+      waiting
     ).pipe(
       staged ? Effect.onError(() => resumed ? Effect.void : release) : Effect.ensuring(release),
       Effect.scoped
