@@ -4,13 +4,16 @@ import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Fiber from "effect/Fiber"
 import { TestClock } from "effect/testing"
+import { runInNewContext } from "node:vm"
 import * as Kit from "../src/internal/adapterKit.ts"
 import * as Engine from "../src/internal/engine.ts"
 import * as ProtocolClient from "../src/internal/protocolClient.ts"
 import * as Evaluation from "../src/internal/webkitAdapter/evaluation.ts"
 import type * as State from "../src/internal/webkitAdapter/state.ts"
 import * as Envelope from "../src/internal/webkitEnvelope.ts"
+import * as Utility from "../src/internal/webkitUtility.ts"
 import * as WebKitWire from "../src/internal/webkitWire.ts"
+import * as Protocol from "../src/protocol/Protocol.ts"
 import * as Target from "../src/Target.ts"
 import { makeBrowser } from "./utils/FakeBrowser.ts"
 
@@ -79,7 +82,7 @@ const fixture = Effect.fnUntraced(function*(stage = "call", retireInReply = fals
   const retire = Effect.sync(() => {
     Kit.removeRealm(buffer, realm, new Target.RealmDestroyed({}), () => {})
   }).pipe(Effect.andThen(buffer.flush))
-  return { run, retire, sent, realm, buffer, calls: () => calls, interrupted: () => interrupted }
+  return { state, id, run, retire, sent, realm, buffer, calls: () => calls, interrupted: () => interrupted }
 })
 
 describe("WebKit evaluation retirement", () => {
@@ -333,4 +336,80 @@ describe("WebKit evaluation packets", () => {
       assert.strictEqual(sizes.length, 1)
       assert.include(sent, "(() => 1)")
     }).pipe(Effect.scoped))
+})
+
+describe("WebKit image encoding lifecycle", () => {
+  for (const outcome of ["failure", "interruption"] as const) {
+    it.live(`releases uploaded image parts after ${outcome} while staging`, () =>
+      Effect.gen(function*() {
+        const f = yield* fixture()
+        const maps: Array<Map<unknown, unknown>> = []
+        class ObservedMap extends Map<unknown, unknown> {
+          constructor() {
+            super()
+            maps.push(this)
+          }
+        }
+        const helper = runInNewContext(Utility.source, { Map: ObservedMap })
+        const staged = yield* Deferred.make<void>()
+        Object.assign(f.realm, {
+          session: {
+            send: Effect.fnUntraced(
+              function*(command: { params: { functionDeclaration: string; arguments: Array<{ value: unknown }> } }) {
+                const params = command.params
+                const fn = runInNewContext(`(${params.functionDeclaration})`)
+                fn.apply(helper, params.arguments.map((arg) => arg.value))
+                if (params.functionDeclaration === Utility.stage) {
+                  yield* Deferred.succeed(staged, undefined)
+                  if (outcome === "failure") {
+                    return yield* Effect.fail(
+                      new Protocol.ProtocolError({
+                        reason: new Protocol.Rejected({
+                          method: "Runtime.callFunctionOn",
+                          reason: "Unrecognized",
+                          code: -32000,
+                          description: "stage refused"
+                        })
+                      })
+                    )
+                  }
+                  return yield* Effect.never
+                }
+                return { result: { type: "undefined" } }
+              }
+            )
+          }
+        })
+        const fiber = yield* Effect.forkChild(Effect.result(Evaluation.encodeImage(
+          f.state,
+          f.id,
+          { base64: "AAAA", type: "image/png" },
+          "image/jpeg",
+          1,
+          "screenshot.format"
+        )))
+        yield* Deferred.await(staged)
+        if (outcome === "interruption") yield* Fiber.interrupt(fiber)
+        else yield* Fiber.join(fiber)
+        assert.strictEqual(maps.reduce((total, map) => total + map.size, 0), 0)
+      }).pipe(Effect.scoped, Effect.timeout("1 second")))
+  }
+
+  it.live("reports a realm destroyed during encoding as Gone", () =>
+    Effect.gen(function*() {
+      const f = yield* fixture()
+      const fiber = yield* Effect.forkChild(Effect.result(Evaluation.encodeImage(
+        f.state,
+        f.id,
+        { base64: "", type: "image/png" },
+        "image/jpeg",
+        0,
+        "screenshot.format"
+      )))
+      yield* Deferred.await(f.sent)
+      yield* f.retire
+      const result = yield* Fiber.join(fiber)
+      assert.strictEqual(result._tag, "Failure")
+      if (result._tag === "Failure") assert.strictEqual(result.failure.reason._tag, "Gone")
+    }).pipe(Effect.scoped, Effect.timeout("1 second")))
 })
