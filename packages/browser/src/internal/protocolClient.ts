@@ -195,9 +195,11 @@ export interface FoldControl {
   ) => void
   /**
    * The session attached under a key, as the fold knows it: the last one attached by the message the worker is
-   * handling or one before it, found until the fold has heard of its end. So the fold finds a session when it
-   * folds the session's attach even if its end was already received, and the session that attach announced even
-   * if a later one has reused its key.
+   * handling or one before it, found until the fold has heard of its end. While an event folds, that message is the
+   * event, whether it folds at once, live during a sync, or held and replayed after the sync succeeds or fails; while
+   * a snapshot is applied, it is the snapshot's `through`. So the fold finds a session when it folds the session's
+   * attach even if its end was already received, and the session that attach announced even if a later one has
+   * reused its key.
    */
   readonly session: (key: Protocol.SessionKey) => Session | undefined
   /** The session attached under a key, as the reader knows it: not found once its end is received. */

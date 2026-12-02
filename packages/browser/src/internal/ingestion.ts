@@ -104,7 +104,8 @@ export interface Options {
   ) => (params: unknown) => Effect.Effect<unknown, Protocol.ProtocolError>
   /**
    * The session the fold knows by a key as of a receive sequence: the last one attached through it, which stays
-   * until the fold has heard of its end.
+   * until the fold has heard of its end. The sequence is that of the event being folded, a snapshot's `through`
+   * while it is applied, the end or overload being handled, or else the last message handled.
    */
   readonly session: (key: Protocol.SessionKey, through: number) => Session | undefined
   /** The session the reader knows by a key: gone as soon as its end is received. */
@@ -170,7 +171,8 @@ export const make: (options: Options) => Effect.Effect<Ingestion, never, Scope.S
     // The connection's barrier: what the reader has queued, what the worker has handled, and who waits on it.
     let queued = 0
     let handled = 0
-    // The receive sequence of the message the worker is handling, which the fold's session lookup reads
+    // The receive sequence the fold's session lookup resolves as of: the event being folded, the end or overload
+    // being handled, or a snapshot's `through` while it is applied; otherwise the last message handled
     let handling: number | undefined
     let catchUps: Array<{ readonly through: number; readonly done: Deferred.Deferred<void> }> = []
     const control: FoldControl = {
@@ -372,8 +374,24 @@ export const make: (options: Options) => Effect.Effect<Ingestion, never, Scope.S
       yield* fold.lost(ingest.session, integrity)
     })
 
-    // Folds one event; one that won't decode makes the session's model unavailable.
-    const foldEvent = Effect.fnUntraced(function*(event: QueuedEvent) {
+    // Runs work with the fold's session lookup resolving as of a receive sequence.
+    const asOf = <A, E, R>(received: number, effect: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> =>
+      Effect.suspend(() => {
+        const previous = handling
+        handling = received
+        return Effect.ensuring(
+          effect,
+          Effect.sync(() => {
+            handling = previous
+          })
+        )
+      })
+
+    // Folds one event, resolving sessions as of it whether it is folded at once or replayed after a sync; one that
+    // won't decode makes the session's model unavailable.
+    const foldEvent = (event: QueuedEvent) => asOf(event.received, foldEventNow(event))
+
+    const foldEventNow = Effect.fnUntraced(function*(event: QueuedEvent) {
       const accepts = fold?.eventScopes?.get(event.method)
       if (accepts !== undefined && !accepts(event.ingest.session)) return undefined
       const decode = foldDecoders.get(event.method)
@@ -438,7 +456,8 @@ export const make: (options: Options) => Effect.Effect<Ingestion, never, Scope.S
         case "Overloaded":
           return yield* lose(ingest, work.failure)
         case "Synced": {
-          yield* work.synced.apply
+          // The snapshot is the state as of its `through`, so it resolves sessions as of then
+          yield* asOf(work.synced.through, work.synced.apply)
           // With another sync pending, its snapshot will replace this one: the held events are folded on this
           // one, and kept to fold again on the next
           const last = ingest.syncs === 1
@@ -515,13 +534,9 @@ export const make: (options: Options) => Effect.Effect<Ingestion, never, Scope.S
         Effect.flatMap((work) =>
           work._tag === "Run" || work._tag === "Synced" || work._tag === "SyncFailed"
             ? process(work)
-            : Effect.suspend(() => {
-              handling = work.received
-              return process(work)
-            }).pipe(Effect.andThen(Effect.sync(() => {
-              handling = undefined
-              handle(work.received)
-            })))
+            : (work._tag === "Event" ? process(work) : asOf(work.received, process(work))).pipe(
+              Effect.andThen(Effect.sync(() => handle(work.received)))
+            )
         ),
         Effect.forever
       ),
