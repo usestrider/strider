@@ -170,7 +170,8 @@ export const slice = (
         Effect.gen(function*() {
           const served = yield* site
           const stalled = "/fixture?html=stalled&superseded-goto"
-          yield* served.hold(stalled)
+          // Its answer is held until the scope closes
+          yield* served.hold(stalled).pipe(Effect.asVoid)
           const next = yield* fixture("<title>next</title>")
           yield* Effect.scoped(Effect.gen(function*() {
             const page = yield* SharedContext.newPage
