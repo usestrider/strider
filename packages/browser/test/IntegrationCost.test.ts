@@ -1,0 +1,304 @@
+import { assert, describe, it } from "@effect/vitest"
+import type { Snapshot } from "../../../scripts/integration-budget.ts"
+import {
+  changedLines,
+  imports,
+  type Listed,
+  marker,
+  measure,
+  namePattern,
+  noChanges,
+  type Plan,
+  renderReport,
+  select,
+  spread,
+  testCalls,
+  touchedCalls,
+  upsertComment
+} from "../../../scripts/integration-cost.ts"
+
+const shared = [
+  "import { it } from \"@effect/vitest\"",
+  "export const slice = (name: string) => {",
+  "  describe(`${name} slice`, () => {",
+  "    it.effect(\"clicks a button\", () =>",
+  "      Effect.gen(function*() {",
+  "        const label = \")\" // a parenthesis in a string",
+  "        yield* click(label)",
+  "      }))",
+  "    it.effect(`reads ${\"a\"} title`, () => Effect.void)",
+  "    it(name, () => {})",
+  "  })",
+  "}",
+  ""
+].join("\n")
+
+const snapshot = (files: Array<Snapshot["files"][number]>): Snapshot => ({ files } as unknown as Snapshot)
+
+describe("integration cost", () => {
+  describe("selecting cases", () => {
+    it("reads the new side's touched lines from a zero-context diff", () => {
+      const diff = [
+        "diff --git a/x.ts b/x.ts",
+        "--- a/x.ts",
+        "+++ b/x.ts",
+        "@@ -3 +3 @@",
+        "@@ -10,0 +11,2 @@",
+        "@@ -20,2 +21,0 @@",
+        "diff --git a/gone.ts b/gone.ts",
+        "+++ /dev/null",
+        "@@ -1,3 +0,0 @@"
+      ].join("\n")
+      assert.deepStrictEqual(Array.from(changedLines(diff)), [["x.ts", [[3, 3], [11, 12], [21, 21]]]])
+    })
+
+    it("finds test calls by their closing parenthesis, past strings and comments, with their titles", () => {
+      const calls = testCalls(shared)
+      assert.deepStrictEqual(calls.map((c) => [c.start, c.end]), [[4, 8], [9, 9], [10, 10]])
+      assert.isTrue(calls[0]!.title!.test("Firefox slice > clicks a button"))
+      assert.isFalse(calls[0]!.title!.test("Firefox slice > clicks a button twice"))
+      assert.isTrue(calls[1]!.title!.test("Firefox slice > reads a title"))
+      assert.isUndefined(calls[2]!.title)
+    })
+
+    it("takes the innermost touched call, and reports a touched one without a literal title", () => {
+      const { titles, untitled } = touchedCalls(
+        new Map([["slice/shared.ts", [[7, 7], [10, 10]]], ["README.md", [[1, 1]]]]),
+        (file) => file === "slice/shared.ts" ? shared : "it(\"x\", () => {})"
+      )
+      assert.deepStrictEqual(Array.from(titles.keys()), ["slice/shared.ts"])
+      assert.strictEqual(titles.get("slice/shared.ts")!.length, 1)
+      assert.isTrue(titles.get("slice/shared.ts")![0]!.test("Chromium slice > clicks a button"))
+      assert.deepStrictEqual(untitled, ["slice/shared.ts:10"])
+    })
+
+    it("resolves a module's relative imports", () => {
+      const source =
+        "import { a } from \"./shared.ts\"\nimport * as B from \"../browsers.ts\"\nimport x from \"effect\"\n"
+      assert.deepStrictEqual(imports("t/slice/Firefox.test.ts", source), ["t/slice/shared.ts", "t/browsers.ts"])
+    })
+
+    it("measures a new file whole, a new case by name, a case changed here or in an imported module, and lists removals", () => {
+      const listed = (job: "firefox" | "other", file: string, name: string): Listed => ({ job, file, name })
+      const base = [
+        listed("firefox", "slice/Firefox.test.ts", "Firefox slice > clicks a button"),
+        listed("firefox", "slice/Firefox.test.ts", "Firefox slice > types"),
+        listed("firefox", "slice/Firefox.test.ts", "Firefox slice > gone"),
+        listed("other", "Proxy.test.ts", "proxy > routes")
+      ]
+      const head = [
+        ...base.filter((c) => !c.name.endsWith("gone")),
+        listed("firefox", "slice/Firefox.test.ts", "Firefox slice > scrolls"),
+        listed("firefox", "FirefoxNew.test.ts", "new > one"),
+        listed("firefox", "FirefoxNew.test.ts", "new > two")
+      ]
+      const touched = new Map([["slice/shared.ts", [/(?:^| > )clicks a button$/]], ["Proxy.test.ts", [/x$/]]])
+      const { removed, targets } = select(
+        head,
+        base,
+        touched,
+        (file) => file === "slice/Firefox.test.ts" ? ["slice/shared.ts"] : []
+      )
+      assert.deepStrictEqual(targets, [
+        { job: "firefox", file: "slice/Firefox.test.ts", name: "Firefox slice > clicks a button", kind: "changed" },
+        { job: "firefox", file: "slice/Firefox.test.ts", name: "Firefox slice > scrolls", kind: "new" },
+        { job: "firefox", file: "FirefoxNew.test.ts", kind: "new" }
+      ])
+      assert.deepStrictEqual(removed, [listed("firefox", "slice/Firefox.test.ts", "Firefox slice > gone")])
+    })
+
+    it("selects cases by their own titles, escaped", () => {
+      assert.strictEqual(namePattern(["a > b (c)", "d > b (c)", "e > f.g"]), "b \\(c\\)|f\\.g")
+    })
+  })
+
+  describe("statistics", () => {
+    it("gives the median and the range", () => {
+      assert.deepStrictEqual(spread([3, 1, 2]), { min: 1, median: 2, max: 3 })
+      assert.deepStrictEqual(spread([4, 1, 2, 3]), { min: 1, median: 2.5, max: 4 })
+      assert.isUndefined(spread([]))
+    })
+
+    it("times passed runs only, counting the others by outcome", () => {
+      const plan: Plan = {
+        head: "h",
+        base: "b",
+        mergeBase: "m",
+        pr: 1,
+        targets: [
+          { job: "firefox", file: "a.ts", name: "a > one", kind: "new" },
+          { job: "firefox", file: "b.ts", kind: "new" },
+          { job: "firefox", file: "a.ts", name: "a > two", kind: "changed" }
+        ],
+        removed: [],
+        notes: []
+      }
+      const caseRun = (one: string, ms: number) =>
+        snapshot([{
+          project: "integration",
+          file: "a.ts",
+          executionMs: 9000,
+          errors: [],
+          tests: [{ name: "a > one", outcome: one, durationMs: ms }, {
+            name: "a > two",
+            outcome: "passed",
+            durationMs: 3000
+          }]
+        }])
+      const fileRun = snapshot([{
+        project: "integration",
+        file: "b.ts",
+        outcome: "passed",
+        executionMs: 5000,
+        errors: []
+      }])
+      const nightly = {
+        firefox: snapshot([{
+          project: "integration",
+          file: "a.ts",
+          executionMs: 1,
+          errors: [],
+          tests: [{ name: "a > two", outcome: "passed", durationMs: 2500 }]
+        }])
+      }
+      const measured = measure(plan, [
+        { job: "firefox", kind: "cases", snapshot: caseRun("passed", 1000) },
+        { job: "firefox", kind: "cases", snapshot: caseRun("failed", 1200) },
+        { job: "firefox", kind: "cases", snapshot: undefined },
+        { job: "firefox", kind: "files", snapshot: fileRun }
+      ], nightly)
+      assert.deepStrictEqual(measured.map((m) => [m.seconds, m.outcomes, m.nightly]), [
+        [[1], { passed: 1, failed: 1, "not run": 1 }, undefined],
+        [[5], { passed: 1 }, undefined],
+        [[3, 3], { passed: 2, "not run": 1 }, 2.5]
+      ])
+    })
+  })
+
+  describe("the report", () => {
+    const plan: Plan = {
+      head: "0123456789abcdef",
+      base: "b",
+      mergeBase: "fedcba9876543210",
+      pr: 7,
+      targets: [
+        { job: "firefox", file: "packages/browser/test/integration/a.ts", name: "a > one", kind: "new" },
+        { job: "firefox", file: "packages/browser/test/integration/a.ts", name: "a > two", kind: "changed" },
+        { job: "webkit", file: "packages/browser/test/integration/WebKitNew.test.ts", kind: "new" }
+      ],
+      removed: [{ job: "firefox", file: "packages/browser/test/integration/a.ts", name: "a > old" }],
+      notes: ["A changed case at `x.ts:3` has no literal title to select it by."]
+    }
+    const nightly = {
+      run: 99,
+      url: "https://github.com/o/r/actions/runs/99",
+      elapsed: { firefox: 1000, webkit: 1199 },
+      aggregate: 3290,
+      issues: { other: "job failure" },
+      snapshots: {
+        firefox: snapshot([{
+          project: "integration",
+          file: "packages/browser/test/integration/a.ts",
+          executionMs: 1,
+          errors: [],
+          tests: [{ name: "a > old", outcome: "passed", durationMs: 500 }, {
+            name: "a > two",
+            outcome: "passed",
+            durationMs: 2000
+          }]
+        }])
+      }
+    }
+    const measured = [
+      { target: plan.targets[0]!, seconds: [1, 2, 3], outcomes: { passed: 3 }, nightly: undefined },
+      { target: plan.targets[1]!, seconds: [3, 3, 3], outcomes: { passed: 3 }, nightly: 2 },
+      { target: plan.targets[2]!, seconds: [], outcomes: { failed: 3 }, nightly: undefined }
+    ]
+
+    it("names each case with its median and range per job, and the totals against the goals", () => {
+      const report = renderReport({ plan, runs: 3, measured, nightly, notes: [] })
+      assert.isTrue(report.startsWith(marker))
+      assert.include(report, "| firefox | a > one (`integration/a.ts`) | new | 2.00 | 1.00–3.00 | 3 passed |  |")
+      assert.include(report, "| firefox | a > two (`integration/a.ts`) | changed | 3.00 | 3.00 | 3 passed | 2.00 |")
+      assert.include(report, "| webkit | `integration/WebKitNew.test.ts` (whole file) | new | — | — | 3 failed |  |")
+      assert.include(report, "- firefox: a > old (`integration/a.ts`): 0.50 s")
+      // firefox adds 1–3 s for the new case and 1 s for the changed one, less 0.5 s removed
+      assert.include(
+        report,
+        "| firefox | 2.00 / 3.00 / 4.00 | 0.50 | 1000.00 | 1001.50–1003.50 | under goal (1200 s elapsed) |"
+      )
+      assert.include(
+        report,
+        "| webkit (partial) | 0.00 / 0.00 / 0.00 | 0.00 | 1199.00 | 1199.00 | under goal (1200 s elapsed) |"
+      )
+      assert.include(
+        report,
+        "| **Aggregate file execution** (partial) | 2.00 / 3.00 / 4.00 | 0.50 | 3290.00 | 3291.50–3293.50 | under goal (3300 s) |"
+      )
+      assert.include(report, "[Nightly](https://github.com/o/r/actions/runs/99)")
+      assert.include(report, "has no literal title")
+      assert.include(report, "- The last scheduled nightly's other job: job failure.")
+    })
+
+    it("says when the nightly's totals are unavailable", () => {
+      const report = renderReport({
+        plan,
+        runs: 3,
+        measured,
+        nightly: undefined,
+        notes: ["No measurements came back from the webkit job."]
+      })
+      assert.include(report, "| firefox (partial) | 2.00 / 3.00 / 4.00 | 0.00 | unavailable | — | — |")
+      assert.include(report, "- No measurements came back from the webkit job.")
+      assert.include(report, "last scheduled nightly's totals were unavailable")
+    })
+  })
+
+  describe("the comment", () => {
+    const stub = (comments: Array<{ id: number; body: string }>) => {
+      const calls: Array<Array<string>> = []
+      const gh = (args: Array<string>) => {
+        calls.push(args)
+        return args.includes("--slurp") ? JSON.stringify([comments]) : "{}"
+      }
+      return { calls, gh }
+    }
+
+    it("creates the marked comment when there's none", () => {
+      const { calls, gh } = stub([{ id: 1, body: "unrelated" }])
+      assert.strictEqual(upsertComment(gh, "o/r", 7, `${marker}\nreport`, "h"), "created")
+      assert.deepStrictEqual(calls[1], [
+        "api",
+        "--method",
+        "POST",
+        "repos/o/r/issues/7/comments",
+        "-f",
+        `body=${marker}\nreport`
+      ])
+    })
+
+    it("edits the marked comment on a later run instead of adding one", () => {
+      const { calls, gh } = stub([{ id: 1, body: "unrelated" }, { id: 2, body: `${marker}\nold` }])
+      assert.strictEqual(upsertComment(gh, "o/r", 7, `${marker}\nnew`, "h"), "updated")
+      assert.deepStrictEqual(calls[1], [
+        "api",
+        "--method",
+        "PATCH",
+        "repos/o/r/issues/comments/2",
+        "-f",
+        `body=${marker}\nnew`
+      ])
+      assert.strictEqual(calls.length, 2)
+    })
+
+    it("without integration changes, adds nothing, and turns an earlier report into one line", () => {
+      const none = stub([])
+      assert.strictEqual(upsertComment(none.gh, "o/r", 7, undefined, "0123456789abcdef"), "none")
+      assert.strictEqual(none.calls.length, 1)
+      const earlier = stub([{ id: 2, body: `${marker}\nold` }])
+      assert.strictEqual(upsertComment(earlier.gh, "o/r", 7, undefined, "0123456789abcdef"), "updated")
+      assert.deepStrictEqual(earlier.calls[1]!.at(-1), `body=${noChanges("0123456789abcdef")}`)
+      assert.strictEqual(noChanges("0123456789abcdef").trim().split("\n").length, 2)
+    })
+  })
+})

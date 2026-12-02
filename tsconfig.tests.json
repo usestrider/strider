@@ -12,7 +12,8 @@
     "./packages/browser/test/integration/browsers.json",
     "./packages/tools/*/test/**/*.ts",
     "./packages/tools/docs/src/matrix-evidence.ts",
-    "./scripts/integration-budget.ts"
+    "./scripts/integration-budget.ts",
+    "./scripts/integration-cost.ts"
   ],
   "exclude": ["**/node_modules/**", "**/dist/**"],
   "compilerOptions": {
