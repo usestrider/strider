@@ -2576,6 +2576,106 @@ describe("BidiAdapter state", () => {
       assert.isEmpty(page.commandNavigations)
     }))
 
+  // Firefox 158 over BiDi, from a launched context's proxy case: a goto to a host that doesn't resolve, then a goto
+  // sent a millisecond after its fetch error, before Firefox has loaded the error page or answered the command. Firefox
+  // fails the first navigation as interrupted, starts the second, aborts its document request after a 200, commits the
+  // first one's error page under the second's identity, and fails the second command with the first one's error.
+  // Nothing else arrives for the context.
+  it.effect("settles a failed navigation and the goto overlapping it when Firefox's error page wins the race", () =>
+    Effect.gen(function*() {
+      const prior = "http://127.0.0.1/"
+      const failing = "http://proxied.test/"
+      const url = "http://127.0.0.1/again"
+      const dnsError = "about:neterror?e=dnsNotFound&u=http%3A//proxied.test/&c=UTF-8&captivePortalState=unknown&a="
+      const entered = [yield* Deferred.make<void>(), yield* Deferred.make<void>()] as const
+      const release = [yield* Deferred.make<void>(), yield* Deferred.make<void>()] as const
+      const rejected = (description: string) =>
+        new Protocol.ProtocolError({
+          reason: new Protocol.Rejected({
+            method: "browsingContext.navigate",
+            reason: "Unrecognized",
+            code: "unknown error",
+            description
+          })
+        })
+      let calls = 0
+      const { facts, page, state } = yield* withPage({
+        "browsingContext.navigate": Effect.suspend(() => {
+          const call = calls++
+          return Effect.gen(function*() {
+            yield* Deferred.succeed(entered[call]!, undefined)
+            yield* Deferred.await(release[call]!)
+            return yield* Effect.fail(
+              rejected(
+                call === 0 ? "A new navigation interrupted an unfinished navigation" : "NS_ERROR_UNKNOWN_HOST"
+              )
+            )
+          })
+        })
+      })
+      const handlers = Contexts.register(Network.register(Navigation.register(Kit.handlers<State.Event>())))
+      const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+      const info = (navigation: string, timestamp: number, eventUrl = url) => ({
+        context: "C1",
+        navigation,
+        url: eventUrl,
+        timestamp
+      })
+      const request = (navigation: string, id: string, timestamp: number, eventUrl = url) => ({
+        ...info(navigation, timestamp, eventUrl),
+        redirectCount: 0,
+        isBlocked: false,
+        request: { request: id, url: eventUrl, method: "GET", headers: [], destination: "document", bodySize: 0 }
+      })
+      const endsOf = (navigation: PageNavigation.Id) =>
+        facts.filter((fact) => fact._tag === "NavigationEnded").filter((fact) => fact.navigation === navigation)
+      event("browsingContext.navigationStarted", info("prior", 100, prior))
+      event("browsingContext.navigationCommitted", info("prior", 110, prior))
+      const options = { referrer: Option.none(), referrerPolicy: Option.none() }
+      const first = yield* Effect.forkChild(Navigation.navigate(state, page.id, failing, options))
+      yield* Deferred.await(entered[0])
+      const failed = page.expected.list.at(-1)!.id
+      event("browsingContext.navigationStarted", info("F", 702, failing))
+      event("network.beforeRequestSent", request("F", "dns", 743, failing))
+      event("network.fetchError", { ...request("F", "dns", 840, failing), errorText: "NS_ERROR_UNKNOWN_HOST" })
+      yield* state.buffer.flush
+      // Firefox is still running the navigation: its error page hasn't loaded, its command hasn't answered
+      assert.isEmpty(endsOf(failed))
+      const running = yield* Effect.forkChild(Navigation.navigate(state, page.id, url, options))
+      yield* Deferred.await(entered[1])
+      const reserved = page.expected.list.at(-1)!.id
+      event("browsingContext.navigationFailed", info("F", 842, failing))
+      yield* Deferred.succeed(release[0], undefined)
+      yield* Fiber.join(first)
+      event("browsingContext.navigationStarted", info("E", 843))
+      event("network.beforeRequestSent", request("E", "document", 843))
+      const response = { url, status: 200, statusText: "OK", protocol: "HTTP/1.1", headers: [], fromCache: false }
+      event("network.responseStarted", { ...request("E", "document", 844), response })
+      event("network.fetchError", { ...request("E", "document", 845), errorText: "NS_BINDING_ABORTED" })
+      event("browsingContext.navigationCommitted", info("E", 950, dnsError))
+      yield* Deferred.succeed(release[1], undefined)
+      assert.strictEqual(yield* Fiber.join(running), reserved)
+      yield* state.buffer.flush
+      const failedEnds = endsOf(failed)
+      assert.deepStrictEqual(failedEnds.map((fact) => fact.outcome._tag), ["Failed"])
+      const failedOutcome = failedEnds[0]!.outcome
+      if (failedOutcome._tag === "Failed") assert.strictEqual(failedOutcome.error, "NS_ERROR_UNKNOWN_HOST")
+      const errorDocument = facts.filter((fact) => fact._tag === "DocumentCommitted").at(-1)!
+      assert.strictEqual(errorNavigation(facts, errorDocument), failed)
+      // The overlapping goto's own request was aborted and its command failed: it ends with that failure
+      const ends = endsOf(reserved)
+      assert.deepStrictEqual(ends.map((fact) => fact.outcome._tag), ["Failed"])
+      const outcome = ends[0]!.outcome
+      if (outcome._tag === "Failed") {
+        assert.strictEqual(outcome.error, "NS_ERROR_UNKNOWN_HOST")
+        assert.isTrue(Option.isNone(outcome.errorDocument))
+      }
+      assert.strictEqual(page.document!.url, dnsError)
+      assert.isEmpty(page.expected.list)
+      assert.isEmpty(page.commandNavigations)
+      assert.isEmpty(page.pendingTerminals)
+    }))
+
   for (const initial of [true, false]) {
     it.effect(`correlates a same-URL restart after an early load ${initial ? "on the initial document" : "and a known identity's repeated start"}`, () =>
       Effect.gen(function*() {
