@@ -11,5 +11,4 @@ The new `UserContext.Options` field `cancelChallenges` cancels an HTTP authentic
 the page gets the server's response. It defaults to `true` on Firefox and `false` on Chromium. This changes
 Chromium's default: a navigation to a page whose challenge no route answers now fails with
 `net::ERR_INVALID_AUTH_CREDENTIALS` instead of committing at the server's `401`. Pass `cancelChallenges: true` to keep
-the old behavior. A reclaimed context keeps the setting it was claimed with, unless the reclaim
-sets it.
+the old behavior. A reclaimed context keeps the setting it was claimed with, unless the reclaim sets it.
