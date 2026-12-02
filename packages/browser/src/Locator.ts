@@ -2110,8 +2110,9 @@ export interface Locator extends ReadonlyLocator {
    *
    * The values are those of the chosen options that are still selected once `input` and `change` have run, read
    * as they are then, in document order. The action selects every matching option on a `<select>` with
-   * `multiple`, and only the matching option that comes last on one without it, so that gives one value; an empty
-   * list of choices deselects every option and gives `[]`. Event handlers can change what the action selected, so
+   * `multiple`, and only the matching option that comes first in the document on one without it, so that gives one
+   * value; an empty list of choices deselects every option, leaving a `<select>` without `multiple` with no option
+   * selected, and gives `[]`. Event handlers can change what the action selected, so
    * the list can be shorter, or empty, when one selects another option. A `trial` selects nothing and gives `[]`.
    *
    * The options are chosen from an isolated world of Strider's, with `input` and `change` dispatched as for a

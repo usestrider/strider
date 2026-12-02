@@ -58,7 +58,7 @@ so a click with either fails with `Unsupported` there.
 On Chromium, a page doesn't see the pointer move into a cross-site frame: its element keeps `:hover` and gets no
 `mouseleave` ([Chromium's differences](/docs/browsers/chromium#differences)).
 
-`selectOption` succeeds with the values of the options it selected that are still selected once its `input` and `change` events have run, in document order. On a `<select>` without `multiple` the action selects only the matching option that comes last in the document, and an empty list of choices deselects everything and gives `[]`. An event handler that selects another option leaves that option out, so the list can be empty:
+`selectOption` succeeds with the values of the options it selected that are still selected once its `input` and `change` events have run, in document order. On a `<select>` without `multiple` the action selects only the matching option that comes first in the document, and an empty list of choices deselects everything, leaving no option selected, and gives `[]`. An event handler that selects another option leaves that option out, so the list can be empty:
 
 ```ts
 import { Page } from "@usestrider/browser"
