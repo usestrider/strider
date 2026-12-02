@@ -88,11 +88,17 @@ const heldFor = (state: State, target: TargetEntry, params: Fetch.RequestPausedP
 
 /**
  * Whether a pause was caught only by the pattern a frame's session has to hold a shared worker's main script
- * (`writeIntercepts`): a request of type `Other` as it starts that no route or authentication pattern wants.
+ * (`writeIntercepts`): a request of type `Other` as it starts that no route or authentication pattern wants. A
+ * later write's catch-all can be in effect while an earlier write that added the pattern awaits its reply, so a
+ * pause that catch-all wants is excluded too: a hop of a redirect chain on this target carrying a header change,
+ * and any pause in a context with proxy credentials.
  */
 const onlyForWorkerScripts = (state: State, target: TargetEntry, params: Fetch.RequestPausedParams) => {
   if (target.holdsWorkerScripts !== true || params.resourceType !== "Other") return false
   if (params.responseStatusCode !== undefined || params.responseErrorReason !== undefined) return false
+  if (params.networkId !== undefined && state.carried.get(params.networkId)?.target === target) return false
+  const proxy = target.page?.context.proxy ?? state.workerContexts.get(target)?.proxy
+  if (proxy?.credentials !== undefined) return false
   const where = placementOf(state, target)
   if (where === undefined) return false
   const intercepts = state.registry.intercepts(where)
