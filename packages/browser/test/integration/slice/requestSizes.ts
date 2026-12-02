@@ -13,7 +13,7 @@ import * as os from "node:os"
 import * as path from "node:path"
 import { gzipSync } from "node:zlib"
 import * as Handles from "../../../src/internal/handles.ts"
-import { supports } from "./capabilities.ts"
+import { fullySupports, supports } from "./capabilities.ts"
 import * as SharedContext from "./sharedContext.ts"
 
 const text = "x".repeat(4096)
@@ -104,6 +104,13 @@ const ended = (page: Page.ObservedPage, request: NetworkRequest.NetworkRequest) 
     Effect.timeout("5 seconds")
   )
 
+// Whether the backend counts a path's body: where it counts bodies only in part, as stock WebKit does, it has no
+// count of a chunked, content-coded one
+const bodyCounted = Effect.fnUntraced(function*(path: string) {
+  if (!(yield* supports("network.sizes.responseBody"))) return false
+  return path !== "/chunked" || (yield* fullySupports("network.sizes.responseBody"))
+})
+
 export const requestSizes = (name: string, backend: Layer.Layer<Browser.Browser, unknown>) =>
   describe(`${name} request sizes`, () => {
     layer(SharedContext.layer(backend), { excludeTestServices: true, timeout: 60_000 })((suite) => {
@@ -136,7 +143,7 @@ export const requestSizes = (name: string, backend: Layer.Layer<Browser.Browser,
                   Option.some(entity[path]!)
                 )
               } else assert.deepStrictEqual(sizes.responseBodyEncodedSize, Option.none())
-              if (yield* supports("network.sizes.responseBody")) {
+              if (yield* bodyCounted(path)) {
                 // The body's own length, content-coded, without the chunked framing it was sent in
                 const body = Option.getOrThrow(sizes.responseBodySize)
                 assert.strictEqual(body, entity[path]!, path)
@@ -192,7 +199,7 @@ export const requestSizes = (name: string, backend: Layer.Layer<Browser.Browser,
               // The body's own length without its chunked framing, or -1 where the backend doesn't count it, as HAR
               // has it
               assert.strictEqual(bodySize, Option.getOrElse(counted.responseBodySize, () => -1), path)
-              assert.strictEqual(bodySize, (yield* supports("network.sizes.responseBody")) ? entity[path]! : -1, path)
+              assert.strictEqual(bodySize, (yield* bodyCounted(path)) ? entity[path]! : -1, path)
               assert.strictEqual(_transferSize, Option.getOrElse(counted.responseTransferSize, () => -1), path)
               // Stock WebKit keeps no content for an empty response, so the HAR has no body to measure
               if (entity[path]! === 0) assert.include([0, -1], content.size, path)

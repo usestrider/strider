@@ -44,18 +44,19 @@ header evidence without inventing final totals. Missing values prove neither com
 | `requestHeadersSize` | None | None | Native sent headers |
 | `requestBodySize` | None | None | Native sent body |
 | `responseHeadersSize` | None | Native received headers | Native received headers |
-| `responseBodySize` | None | HTTP/1.1 response total minus headers | Native received body, including transfer framing |
+| `responseBodySize` | None | Native content-encoded entity size | Native received body; decoded size where chunked; None where chunked and content-coded |
 | `responseBodyEncodedSize` | None | Native content-encoded entity size | None |
 | `responseBodyDecodedSize` | Native decoded chunks on completion | None | Native decoded entity size |
-| `responseTransferSize` | Native received response total | Native received response total | Native headers plus transferred body |
+| `responseTransferSize` | Native received response total | Native received response total | Native headers plus received body, framing included |
 
-The transferred body can include HTTP chunk framing; the encoded entity excludes that framing. Neither is
-the decoded body size. Firefox's decoded field remains unavailable because the browser reports zero for
+The response body is the body as sent, content-coded, without its HTTP chunk framing; the response total
+includes that framing. Neither is the decoded body size. Stock WebKit counts a chunked body only with its
+framing, so its response headers select the count: its decoded size where a chunked response has no content
+coding, and `None` where it has one. Firefox's decoded field remains unavailable because the browser reports zero for
 nonempty bodies. Chromium's encoded chunk counts do not reliably identify encoded entity length.
 
 Totals describe browser HTTP accounting, excluding the request and TCP/TLS overhead. Native header accounting
-can differ between protocols. Sums and differences use valid same-hop native counters; Firefox's body split
-is exposed only for HTTP/1.1, where that accounting has been established. No count is inferred from serialized
+can differ between protocols. Sums and differences use valid same-hop native counters. No count is inferred from serialized
 headers, Content-Length, or decoded text.
 
 Redirect hops keep separate observations. Chromium and stock WebKit redirect totals are unavailable; Firefox

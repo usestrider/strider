@@ -76,7 +76,7 @@ export const capabilities = (
       entry("network.sizes.request", "unsupported", ["no proven native sent-byte counts"]),
       entry("browser.close", "supported"),
       entry("network.sizes.responseHeaders", "supported"),
-      entry("network.sizes.responseBody", "partial"),
+      entry("network.sizes.responseBody", "supported"),
       entry("network.sizes.encoded", "supported"),
       entry("network.sizes.decoded", "unsupported"),
       entry("network.bodyChunks", "unsupported", ["a streamed body is read whole once it has loaded"]),

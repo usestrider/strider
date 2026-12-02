@@ -354,7 +354,10 @@ export type Fact =
     readonly hop: NetworkRequest.HopId
     /** The response's bytes as transferred, headers and all; `None` where the backend doesn't report them. */
     readonly transferBytes: Option.Option<number>
-    /** The response body's bytes as transferred, before decoding; `None` where the backend doesn't report them. */
+    /**
+     * The response body's own length, content-coded, without transfer framing; `None` where the backend doesn't
+     * report it.
+     */
     readonly bodyBytes: Option.Option<number>
     /** The response's protocol, where the backend says it only as the response ends (WebKit). */
     readonly httpVersion?: string | undefined
