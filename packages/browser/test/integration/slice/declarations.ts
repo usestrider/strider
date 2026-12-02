@@ -667,6 +667,29 @@ export const declarations = (
           }))
         }), timeout)
 
+      it.effect("gives a fulfilled raw body with no length the length of its bytes", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            // 20 bytes, typed, and with no content-length of the caller's
+            const body = "<p>twenty bytes!</p>"
+            yield* page.route(`${origin}/sized`, () =>
+              Route.fulfill(HttpServerResponse.raw(new TextEncoder().encode(body), { contentType: "text/html" })))
+            const navigation = yield* page.goto(`${origin}/sized`)
+            assert(navigation._tag === "Committed" && Option.isSome(navigation.response), navigation._tag)
+            assert.strictEqual(navigation.response.value.headers["content-length"], "20")
+            assert.deepStrictEqual(
+              yield* run(
+                page,
+                origin,
+                `return fetch('/sized').then(async (r) => [r.headers.get('content-length'), (await r.text()).length])`
+              ),
+              ["20", 20]
+            )
+          }))
+        }), timeout)
+
       it.effect("passes a changed request to the routes below, which continue it as changed", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
