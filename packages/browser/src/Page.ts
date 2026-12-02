@@ -1097,13 +1097,6 @@ export interface ReadonlyPage extends ObservedPage, Locator.Queries<Locator.Read
    * from each frame that answers within 5 seconds. A headed browser shows the change for that long, and the
    * page's scripts can see it.
    *
-   * On Chromium, a frame from another site draws in a process of its own, and the capture takes the last frame
-   * it drew. So before capturing, the screenshot waits for each such frame to draw twice, which shows what the
-   * page and the capture changed in it, such as the capture's style and masks. A frame Chromium doesn't draw,
-   * because it is off screen, not displayed or of no size, isn't waited for. The wait adds about one frame
-   * to a screenshot of a page with such frames, and nothing to one without. A frame that keeps its renderer
-   * busy delays the screenshot, within its deadline.
-   *
    * **Gotchas**
    *
    * Every Chromium screenshot first reads renderer layout metrics, including viewport captures. This adds a
