@@ -24,7 +24,10 @@ const queueKey = `Symbol.for("@usestrider/browser/fileChoosers")`
  * The page-world script that queues each input a trusted `cancel` reaches, with when and whether it takes several
  * files. A page's own `cancel` isn't trusted, and is left out. The window's listener sees an input in the document; an
  * input a script opens with `click` or `showPicker`, which may be in no document, is listened to itself. `cancel`
- * isn't composed, so an input inside a shadow root that no script opens never reaches the window's listener.
+ * isn't composed, so an input inside a shadow root never reaches the window's listener: one a click reaches, which is
+ * composed, is listened to itself from the window's `click` listener. An input inside a closed shadow root is hidden
+ * from that listener's `composedPath`, so a chooser it opens, other than by a script's `click` or `showPicker`, is
+ * reported without its input.
  *
  * `click` and `showPicker` are replaced where the browser defines them, with their own descriptor's flags, so a page
  * sees the same properties; what it can observe is the replacement itself: its source (`toString`), and its frame on
@@ -36,13 +39,16 @@ export const source = `(() => { const key = ${queueKey}; if (Object.hasOwn(windo
   `const record = (event) => { const input = event.target; if (!event.isTrusted || seen.has(event) || ` +
   `!(input instanceof HTMLInputElement) || input.type !== "file") return; seen.add(event); ` +
   `queue.push({ at: performance.timeOrigin + performance.now(), multiple: input.multiple, input }) }; ` +
+  `const watch = (input) => { if (!watched.has(input)) { watched.add(input); input.addEventListener("cancel", record, true) } }; ` +
   `window.addEventListener("cancel", record, true); ` +
+  `window.addEventListener("click", (event) => { const input = event.composedPath()[0]; ` +
+  `if (input instanceof HTMLInputElement && input.type === "file" && input.getRootNode() instanceof ShadowRoot) watch(input) }, true); ` +
   `for (const name of ["click", "showPicker"]) { let owner = HTMLInputElement.prototype; ` +
   `while (owner && !Object.hasOwn(owner, name)) owner = Object.getPrototypeOf(owner); if (!owner) continue; ` +
   `const descriptor = Object.getOwnPropertyDescriptor(owner, name); const original = descriptor.value; ` +
   `if (typeof original !== "function") continue; ` +
   `Object.defineProperty(owner, name, { ...descriptor, value: { [name](...args) { ` +
-  `if (this instanceof HTMLInputElement && !watched.has(this)) { watched.add(this); this.addEventListener("cancel", record, true) } ` +
+  `if (this instanceof HTMLInputElement) watch(this); ` +
   `return Reflect.apply(original, this, args) } }[name] }) } })();`
 
 const evaluate = (realm: RealmEntry, expression: string, returnByValue: boolean) =>

@@ -264,9 +264,15 @@ export const resolve = Effect.fnUntraced(function*(
     }
     case "FileChooser": {
       // The browser cancelled the chooser as it opened: only chosen files are left to set. Automation makes no node
-      // handle for an element outside its document, so files for one aren't sent; a refused decision leaves the
-      // chooser open for the next
-      if (decision._tag === "SetFiles" && obligation.element !== undefined) {
+      // handle for an element outside its document, so files for one aren't sent, nor for a chooser whose input
+      // wasn't identified; a refused decision leaves the obligation for the cancel that follows
+      if (decision._tag === "SetFiles") {
+        if (obligation.element === undefined) {
+          return yield* Effect.fail(Kit.unsupported(
+            "fileChooser",
+            "the chooser's input wasn't identified: an input inside a closed shadow root is found only when a script opens it with click or showPicker"
+          ))
+        }
         if (!(yield* isConnectedLaunched(state, obligation.element))) {
           return yield* Effect.fail(Kit.unsupported(
             "fileChooser.detachedInput",

@@ -364,7 +364,7 @@ export const launchedCapabilities = (info: Browser.Info, video = false) => {
     ]],
     fileChooser: ["partial", [
       "the input gets a cancel event as the chooser opens, before any decision, and chosen files arrive after it",
-      "the input isn't reported for one inside a shadow root"
+      "the input isn't reported for one inside a closed shadow root unless a script opens it with click or showPicker, and files for its chooser are refused"
     ]],
     "fileChooser.detachedInput": ["unsupported", [
       "files given by path can't be set on an input that isn't in the document: stock WebKit's Automation makes no node handle for a disconnected element"

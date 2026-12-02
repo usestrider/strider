@@ -402,6 +402,25 @@ export const tooling = (name: string, backend: Layer.Layer<Browser.Browser, unkn
           }))
         }), timeout)
 
+      it.effect("gives files to a chooser an input inside a shadow root opens", () =>
+        Effect.gen(function*() {
+          if (!(yield* supports("fileChooser"))) return
+          const url = yield* fixture(`<div id="host"></div><p id="out">none</p><script>
+            const root = document.getElementById("host").attachShadow({ mode: "open" })
+            root.innerHTML = '<input type="file" aria-label="File">'
+            root.querySelector("input").onchange = (event) => {
+              document.getElementById("out").textContent = event.target.files[0].name
+            }
+          </script>`)
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            yield* FileChooser.handle(page, FileChooser.choose(FileInput.local(import.meta.filename)))
+            yield* page.getByLabel("File").click()
+            yield* page.locator("#out").pipe(Expect.toHaveText("tooling.ts"))
+          }))
+        }), timeout)
+
       it.effect("gives files to a chooser an input in a cross-site frame opens", () =>
         Effect.gen(function*() {
           if (!(yield* supports("fileChooser"))) return

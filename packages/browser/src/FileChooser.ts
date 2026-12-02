@@ -14,6 +14,9 @@
  *   `next`, `stream`, `history`, and `handle` fail with `Unsupported`, and the chooser is left to the browser.
  * - On launched stock WebKit, files given by path to an input that isn't in the document are refused
  *   (`fileChooser.detachedInput`), and the chooser is canceled and reported as an `AutoResolution`.
+ * - On launched stock WebKit, a chooser whose input wasn't identified, one inside a closed shadow root that no
+ *   script opens with `click` or `showPicker`, is reported without its input, and files for it are refused
+ *   (`fileChooser`): the chooser is canceled and reported as an `AutoResolution`.
  *
  * @stability unstable
  * @since 0.1.0

@@ -155,7 +155,7 @@ describe("Stock WebKit, launched in automation mode", () => {
             fixtureUrl(
               served.origin,
               `<div id="host"></div><button>Pick</button><p id="out">none</p><script>
-            const root = document.getElementById("host").attachShadow({ mode: "open" })
+            const root = document.getElementById("host").attachShadow({ mode: "closed" })
             root.innerHTML = '<label for="file">File</label><input id="file" type="file">'
             document.querySelector("button").onclick = () => root.querySelector("label").click()
             root.querySelector("input").onchange = (event) => {
@@ -166,7 +166,8 @@ describe("Stock WebKit, launched in automation mode", () => {
             { waitUntil: "load" }
           )
           yield* FileChooser.handle(page, FileChooser.choose(FileInput.local(import.meta.filename)))
-          // A label activates the shadow input without calling its wrapped click method.
+          // A label activates the input without calling its wrapped click method, and a closed shadow root hides
+          // the input from the window's click listener
           const resolution = yield* AutoResolution.next(page, { subject: "FileChooser" })
           yield* page.getByRole("button", { name: "Pick", exact: true }).click()
           assert.strictEqual((yield* resolution).decision, "cancel")
