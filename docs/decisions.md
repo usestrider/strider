@@ -126,7 +126,12 @@ resume, or withholding Fetch decisions until the snapshot, both of which can dea
 
 
 **`PageAdded` comes before `PageReady`.** L1 needs a page's id while its gate runs, for declarations scoped to the
-page and for its opener's `Popup` event. So a page isn't held back until its gate finishes.
+page and for its opener's `Popup` event. So a page isn't held back until its gate finishes, with one exception: on
+Firefox, a new tab in a context with scripts off is added held until its `BrowsingContext.allowJavascript` switch
+reads back off, and published only at `PageReady`; if that confirmation fails, the page is never published, the
+waiters on it fail with a defect naming the switch, and the tab is closed. A page a caller can reach while its scripts
+may be on would break the guarantee a context opts into when it turns them off. Rejected: publishing it at once, as
+other pages are.
 
 **On CDP, popups are paused browser-wide or not at all.** Only auto-attach pauses a target before its scripts run.
 Discovering targets and attaching on `targetCreated` comes too late, so pausing per opener isn't possible.
@@ -1442,6 +1447,18 @@ and restarting the native stream for an idle join, which disrupts existing consu
 ## Capabilities extend through explicit services; emulation stays separate
 
 A capability is native or `Unsupported`: native support uses a browser channel Strider speaks, and the capability table records why unavailable support is refused. A backend gains support only through an optional service explicitly provided to its browser layer, with the table reflecting that service and the caller's capability handle unchanged; Chromium's optional `VideoWriter` is the existing precedent. An emulation must be a separate capability with documented fidelity limits. A fallback between native and emulated capabilities must be the caller's explicit choice, and its result must identify which one it acquired. Separate capabilities preserve the meaning of native support while optional services let callers supply backend extensions consistently. Rejected: silent emulation fallback, which hides a fidelity drop and violates nothing implicit; and refusing all layering, which leaves callers to build inconsistent extensions themselves. Emulated authenticator and fallback APIs remain unbuilt, with their shapes undecided. This rule adds no Firefox channel: virtual authenticator acquisition on launched and attached Firefox remains `Unsupported`.
+
+## Firefox turns scripts off through its own switch, only when the launch allows system access
+
+Firefox has no WebDriver BiDi command to turn scripts off (`emulation.setScriptingEnabled` is unimplemented, Mozilla
+bug 1982564), so Strider sets Firefox's own per-tab switch, `BrowsingContext.allowJavascript`, through its privileged
+channel, and only on a launch whose caller names `Firefox.LaunchOptions.allowSystemAccess`. It is the one
+non-standard channel Strider speaks, kept to fixed scripts for this one setting, and it gives Firefox's own behavior
+(scripts actually off, `<noscript>` shown), not an emulation; a check at connect reports the capability unsupported,
+naming what is missing, when a Firefox release removes the internals it relies on. Rejected: opening the channel on
+every launch (it turns the remote endpoint into a way to run code as the user, which no caller should get unasked);
+waiting until Firefox implements the command (no one at Mozilla is working on it); and a CSP header through
+interception (an emulation, which the rule above keeps a separate capability). Media emulation doesn't use the channel.
 
 ## Video files use an optional writer service
 

@@ -74,6 +74,8 @@ export interface UndecidedPrompt {
 export interface PopupEvent {
   readonly page: PageEntry
   readonly url: Readable<Option.Option<Url.Url>>
+  /** Why the popup failed to initialize, when it did: it is never published, and a wait for it dies with this. */
+  readonly failure?: string | undefined
 }
 
 /** A dialog, as the adapter reported it. */

@@ -1582,6 +1582,16 @@
           "traits": {
             "status": "stable"
           }
+        },
+        "moz:scope": {
+          "type": {
+            "_tag": "Literal",
+            "value": "chrome"
+          },
+          "optional": true,
+          "traits": {
+            "status": "stable"
+          }
         }
       },
       "traits": {

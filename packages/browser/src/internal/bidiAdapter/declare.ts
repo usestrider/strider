@@ -27,6 +27,7 @@ import * as Cleanup from "./cleanup.ts"
 import * as HostBridge from "./hostBridge.ts"
 import { bidiHeaders, coveringPattern } from "./mapping.ts"
 import { placement, scopeParams, type State } from "./state.ts"
+import * as SystemAccess from "./systemAccess.ts"
 
 /** Where a document's preload scripts keep which of them ran. */
 const ranKey = "@usestrider/browser/initScripts/ran"
@@ -250,6 +251,45 @@ const applyViewport = Effect.fnUntraced(function*<E>(
   }
 })
 
+/**
+ * Turns scripts off or on through Firefox's own per-tab switch, over its privileged channel: an observer per user
+ * context for the tabs it opens later, and the switch on each open top-level tab, as the registry resolves the
+ * setting for it. Each switch is read back; one that didn't take is a defect, never a page that runs scripts.
+ */
+const applyScriptsSwitch = Effect.fnUntraced(function*(
+  state: State,
+  scope: Adapter.DeclarationScope,
+  chrome: BrowsingContext.BrowsingContext
+) {
+  const off = (override: Adapter.Override | undefined) => override?._tag === "JavaScriptEnabled" && !override.enabled
+  if (scope._tag !== "Page") {
+    for (const context of state.contexts.values()) {
+      if (scope._tag === "UserContext" && scope.context !== context.id) continue
+      const wanted = !context.removing &&
+        off(state.registry.overrides({ context: context.id }).get("JavaScriptEnabled"))
+      const observing = yield* SystemAccess.observe(state, chrome, context.bidi, wanted)
+      if (observing !== wanted) {
+        return yield* Effect.die(
+          new Error(`Firefox's browsing-context-attached observer for user context ${context.bidi} didn't take`)
+        )
+      }
+    }
+  }
+  for (const page of state.navigables.values()) {
+    if (
+      page.parent !== undefined || page.removed || page.closing !== undefined || page.context.removing ||
+      !Declarations.covers(scope, placement(page))
+    ) continue
+    const enabled = !off(state.registry.overrides(placement(page)).get("JavaScriptEnabled"))
+    const read = yield* SystemAccess.setTab(state, chrome, page.bidi, enabled)
+    // A tab Firefox says it no longer knows is closing; any other value than the one set means scripts may still run
+    if (read !== undefined && read !== enabled) {
+      return yield* Effect.die(new Error(`BrowsingContext.allowJavascript stayed ${read} on ${page.bidi}`))
+    }
+    page.scriptsWritten = enabled
+  }
+})
+
 /** Reconciles surviving resources after a close/removal failed, independently for each native target. */
 export const recoverViewport = (state: State, scope: Adapter.DeclarationScope) =>
   Cleanup.owned(
@@ -316,6 +356,10 @@ export const applyKind = (
         ...where
       }))
     case "JavaScriptEnabled":
+      // Firefox's own switch when the launch opened its privileged channel; the standard command otherwise
+      if (state.systemAccess._tag === "Present") {
+        return SystemAccess.serialized(state, applyScriptsSwitch(state, scope, state.systemAccess.chrome))
+      }
       return state.send(Emulation.setScriptingEnabled({
         enabled: override?._tag === "JavaScriptEnabled" && !override.enabled ? false : null,
         ...where
@@ -421,7 +465,7 @@ const addIntercept = Effect.fnUntraced(function*(
 })
 
 /** What Firefox can't do, refused before anything is declared. */
-const refusal = (declaration: Adapter.Declaration): Adapter.AdapterError | undefined => {
+const refusal = (state: State, declaration: Adapter.Declaration): Adapter.AdapterError | undefined => {
   if (declaration._tag !== "Override") return undefined
   const override = declaration.override
   switch (override._tag) {
@@ -442,9 +486,9 @@ const refusal = (declaration: Adapter.Declaration): Adapter.AdapterError | undef
     case "Touch":
       return Kit.unsupported("emulation.touch", "Firefox 158 answers unknown command to emulation.setTouchOverride")
     case "JavaScriptEnabled":
-      return override.enabled
+      return override.enabled || state.systemAccess._tag === "Present"
         ? undefined
-        : Kit.unsupported("emulation.javaScript.disabled", "Firefox doesn't implement emulation.setScriptingEnabled")
+        : Kit.unsupported("emulation.javaScript.disabled", SystemAccess.hint(state.systemAccess))
     case "FocusEmulation":
       return Kit.unsupported("emulation.focus", "WebDriver BiDi has no focus emulation")
     case "NetworkConditions":
@@ -523,7 +567,7 @@ const releaseDeclaration = (
 
 export const declare = Effect.fnUntraced(
   function*(state: State, scope: Adapter.DeclarationScope, declaration: Adapter.Declaration) {
-    const refused = refusal(declaration)
+    const refused = refusal(state, declaration)
     if (refused !== undefined) return yield* Effect.fail(refused)
     if (declaration._tag === "InitScript" && declaration.hostBridge !== undefined) {
       yield* HostBridge.prepare(state, scope, declaration.hostBridge)
