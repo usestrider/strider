@@ -180,6 +180,21 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
           }))
         }), timeout)
 
+      it.effect("saves a download into directories that don't exist yet", () =>
+        Effect.gen(function*() {
+          if (yield* refused("downloads", (page) => Download.next(page))) return
+          const { url } = yield* fixture(() => `<a href="/download" download>Export</a>`)
+          const saved = path.join(temporary(), "these", "are", "new", "export.csv")
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url)
+            const download = yield* Download.next(page)
+            yield* page.getByText("Export").click()
+            yield* (yield* download).saveAs(saved)
+            assert.strictEqual(fs.readFileSync(saved, "utf8"), "hello, download")
+          }))
+        }), timeout)
+
       it.effect("reads a download's bytes, and its file goes with its context", () =>
         Effect.gen(function*() {
           if (yield* refused("downloads", (page) => Download.next(page))) return
