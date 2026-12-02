@@ -38,11 +38,24 @@ export const { history, next, stream } = EventModule.make<
     // A backend that can't say which page opened a page reports no popups (QUIRKS.md, Q212)
     return Filters.requires(behind.runtime, operation, "popups.opener").pipe(
       Effect.andThen(Filters.url(operation, filter?.url, BaseUrl.of(behind.entry))),
-      Effect.map((matches) => ({
-        channel: behind.entry.events.popup,
-        accepts: accepts(matches),
-        deliver: (event: Model.PopupEvent) => behind.runtime.observed(event.page) as Page.Page
-      }))
+      Effect.map((matches) => {
+        const deliver = (event: Model.PopupEvent) => behind.runtime.observed(event.page) as Page.Page
+        return {
+          channel: behind.entry.events.popup,
+          // A popup that failed to initialize is never one to take, but it ends a wait whatever its filter, as
+          // the defect that says why
+          accepts: (entry: Events.Entry<Model.PopupEvent>) =>
+            entry.value.failure === undefined && accepts(matches)(entry),
+          waitsFor: (entry: Events.Entry<Model.PopupEvent>) =>
+            entry.value.failure !== undefined || accepts(matches)(entry),
+          deliver,
+          delivery: {
+            deliver: (event: Model.PopupEvent) =>
+              event.failure === undefined ? Effect.sync(() => deliver(event)) : Effect.die(new Error(event.failure)),
+            unfinished: () => ""
+          }
+        }
+      })
     )
   }
 })

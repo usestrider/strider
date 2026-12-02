@@ -109,6 +109,15 @@ export const makeIds = (): Ids => {
 /** Now, on the live monotonic clock, in nanoseconds. */
 export const now: () => MonotonicInstant.MonotonicInstant = BrowserClock.now
 
+/** What `observeWebSockets`'s page script can't see, the same on every backend (`networkConnections.script`). */
+export const scriptConnectionLimitations: ReadonlyArray<string> = [
+  "explicit script consent; only sockets opened after registration, through the constructor it replaced",
+  "no saved constructors, WebSocketStream, shared or service workers, EventSource, or sockets a route mocks",
+  "messages as the page sends and receives them, not wire frames; one over 1 MiB is Omitted",
+  "a failed handshake has a fixed message; a flood past the report bound fails frames with EventOverflow",
+  "page scripts can see and interfere with the replacement"
+]
+
 // ── Facts ─────────────────────────────────────────────────────────────────────────────────────────────────
 
 /** A realm's world. */
@@ -242,6 +251,13 @@ export type Fact =
     readonly kind: "tab" | "popup"
     readonly origin: PageOrigin
     readonly url: Url.Url
+    /**
+     * The page is published only at its `PageReady`, and never after a `PageInitializationFailed`; until then its
+     * facts fold, but it isn't among its context's pages or its opener's popups, and its context's event channels
+     * receive nothing of it: what it produced is released at `PageReady` and dropped at the failure, which ends a
+     * wait on its opener's popups with the failure.
+     */
+    readonly held?: boolean | undefined
   }
   | { readonly _tag: "PageReady"; readonly page: Target.NavigableId }
   | { readonly _tag: "PageInitializationFailed"; readonly page: Target.NavigableId; readonly description: string }
@@ -879,7 +895,8 @@ export interface Cookie {
   readonly sameSite: Option.Option<"Strict" | "Lax" | "None">
   /**
    * A partitioned cookie's partition: its top-level site, and whether a cross-site frame set it where the backend
-   * says (`cookies.partitioned`).
+   * says (`cookies.partitioned.crossSiteAncestor`). `None` where the backend doesn't report a listed cookie's
+   * partition (`cookies.partitioned.reported`), except in a list of one partition's cookies.
    */
   readonly partitionKey: Option.Option<{
     readonly topLevelSite: string
@@ -913,6 +930,11 @@ export interface UserContextOptions {
    * keeps them rendering.
    */
   readonly focusEmulated?: boolean | undefined
+  /**
+   * The device scale factor the context's viewport is declared with as it's created, for a backend that can set one
+   * only as a context starts.
+   */
+  readonly deviceScaleFactor?: number | undefined
   readonly proxy: Option.Option<ProxyOptions>
   /** The loopback port of the context's client certificate proxy, which its HTTPS traffic must go through. */
   readonly certificateProxy?: Option.Option<number> | undefined
@@ -1122,7 +1144,8 @@ export interface AdapterConnection {
   /**
    * Whether the protocol reports a `document.open()` in a page, ordered after the old document's readiness and
    * before its replacement's, so `setContent` can wait for the replacement's readiness in the model. Where it
-   * doesn't, `setContent` waits on a listener in the page, which needs the page's scripts to run.
+   * doesn't, `setContent` waits on a listener it registers from its own world, which runs with the page's scripts
+   * off too, or from the page's where the backend makes no worlds.
    */
   readonly reportsDocumentOpen: boolean
   /** The default context: it exists for the whole connection. */
@@ -1290,7 +1313,16 @@ export interface AdapterConnection {
     ref: Authenticator
   ) => Effect.Effect<ReadonlyArray<WebAuthn.Credential>, AdapterError>
   readonly updateAuthenticator: (ref: Authenticator, update: AuthenticatorUpdate) => Effect.Effect<void, AdapterError>
-  readonly cookies: (context: UserContext.Id) => Effect.Effect<ReadonlyArray<Cookie>, AdapterError>
+  /**
+   * The context's cookies; with `within`, a top-level site, at least those in that site's partition. Where the
+   * backend doesn't report a listed cookie's partition (`cookies.partitioned.reported`), `within` lists only that
+   * partition and the site's own unpartitioned cookies: a cookie it can tell is in the partition has its key, and one
+   * it can't tell apart has none.
+   */
+  readonly cookies: (
+    context: UserContext.Id,
+    within?: string | undefined
+  ) => Effect.Effect<ReadonlyArray<Cookie>, AdapterError>
   readonly setCookies: (context: UserContext.Id, cookies: ReadonlyArray<Cookie>) => Effect.Effect<void, AdapterError>
   /** Deletes these cookies, each the one of its name, domain, path, and partition. */
   readonly deleteCookies: (

@@ -70,6 +70,7 @@ import * as Storage from "./storage.ts"
 import * as Tags from "./tags.ts"
 import * as Urls from "./urls.ts"
 import * as Watchable from "./watchable.ts"
+import * as WebSocketObservations from "./webSocketObservations.ts"
 import * as WebSocketRoutes from "./webSocketRoutes.ts"
 
 const PageTypeId = "~@usestrider/browser/Page"
@@ -566,8 +567,9 @@ export const make = (owner: PageOwner): Page.Page => {
         const waitUntil = options?.waitUntil ?? "load"
         const key = `__strider_setContent_${record.id}`
         // Where the protocol reports the write's `document.open()`, the replacement's readiness is the model's,
-        // which needs no script in the page; where it doesn't, it is a listener's in the page, on a backend that
-        // can't turn the page's scripts off
+        // which needs no script in the page; where it doesn't, it is a listener's, registered and awaited from
+        // Strider's own world, whose listeners the browser calls even when the page's scripts are off (Firefox's
+        // per-tab switch calls none registered from the page's). A backend without worlds uses the page's
         const write = adapter.reportsDocumentOpen
           ? Effect.gen(function*() {
             const realm = yield* Evaluation.pageRealm(runtime, entry, { _tag: "Main" }, record.id, record.budget.at)
@@ -616,7 +618,8 @@ export const make = (owner: PageOwner): Page.Page => {
             if (Option.isNone(reached)) return yield* Effect.fail({ _tag: "Deadline" as const })
           })
           : Effect.gen(function*() {
-            const realm = yield* Evaluation.pageRealm(runtime, entry, { _tag: "Main" }, record.id, record.budget.at)
+            const world = yield* Runtime.ownWorld(runtime, Runtime.utilityWorld)
+            const realm = yield* Evaluation.pageRealm(runtime, entry, world, record.id, record.budget.at)
             const call = (
               fn: Function,
               args: ReadonlyArray<Adapter.LocalValue>,
@@ -801,6 +804,7 @@ export const make = (owner: PageOwner): Page.Page => {
       )) as Page.Page["route"],
     routeWebSocket: (pattern, handler, options) =>
       WebSocketRoutes.register(runtime, entry.contextEntry, entry, handler, pattern, options),
+    observeWebSockets: (options) => WebSocketObservations.register(runtime, entry.contextEntry, entry, options),
     addLocatorHandler: (locator, handler, options) => LocatorHandlers.add(locatorOwner, locator, handler, options),
     exposeBinding: (name, schemas, handler) =>
       Bindings.expose(runtime, entry.contextEntry, entry, name, schemas, handler),

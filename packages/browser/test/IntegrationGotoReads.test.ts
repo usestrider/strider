@@ -20,6 +20,10 @@
  * The check doesn't follow calls: a read inside a function the case calls, or a caller in another file, isn't seen
  * at the call. It matches names, not bindings, so a reassigned variable or a page passed through a container other
  * than a `const` of effects isn't followed, and it reads a loop's body once, not its next iteration.
+ *
+ * A separate adapter check catches a literal markup evaluation in the next effect after waiting for
+ * `NavigationEnded`, ignoring intervening synchronous assertions. It does not follow helper calls or prove that
+ * an intervening effect waits for readiness; those paths still need review.
  */
 import { assert, describe, it } from "@effect/vitest"
 import { readdirSync, readFileSync } from "node:fs"
@@ -484,5 +488,45 @@ Effect.gen(function*() {
 
   it("finds no case that reads the page right after a bare goto", () => {
     assert.deepStrictEqual(files(integration).flatMap((path) => flagged(path)), [])
+  })
+
+  it("finds no immediate markup evaluation after a raw adapter navigation ends", () => {
+    const findings: Array<string> = []
+    for (const path of files(integration + "adapter/")) {
+      const source = ts.createSourceFile(path, readFileSync(path, "utf8"), ts.ScriptTarget.Latest, true)
+      const walk = (node: ts.Node): void => {
+        if (ts.isBlock(node)) {
+          let ended = false
+          for (const statement of node.statements) {
+            // Only consecutive effects in this block: ordinary assertions between them do not wait.
+            const yields = within(statement, ts.isYieldExpression)
+            if (yields.length === 0) continue
+            if (ended) {
+              const markup = within(
+                statement,
+                (child) =>
+                  ts.isCallExpression(child) && ts.isIdentifier(child.expression) &&
+                  child.expression.text === "evaluate" && child.arguments.some((argument) =>
+                    ts.isStringLiteralLike(argument) &&
+                    /document\.(?:body|title|querySelector|getElementById)/.test(argument.text)
+                  )
+              )
+              if (markup.length > 0) {
+                const line = source.getLineAndCharacterOfPosition(statement.getStart(source)).line + 1
+                findings.push(`${relative(root, path)}:${line}, markup read after NavigationEnded`)
+              }
+            }
+            ended = within(statement, (child) =>
+              ts.isCallExpression(child) && ts.isPropertyAccessExpression(child.expression) &&
+              child.expression.name.text === "when" && child.arguments.some((argument) =>
+                ts.isStringLiteral(argument) && argument.text === "NavigationEnded"
+              )).length > 0
+          }
+        }
+        ts.forEachChild(node, walk)
+      }
+      walk(source)
+    }
+    assert.deepStrictEqual(findings, [])
   })
 })

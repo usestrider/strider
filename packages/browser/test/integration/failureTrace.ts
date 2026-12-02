@@ -57,6 +57,20 @@
  * The existing Node preload applies the same interception in supported children, with origin PID/local sequence;
  * the child/runtime capture exclusions below still apply. No production source or ordinary execution is instrumented.
  *
+ * `navigationProbe.ts` records how a navigation's wait for its document's readiness ended. `host-navigation-settled`
+ * is the navigation a page's `goto`, `reload`, `back` or `forward`, or a frame's `goto`, settled on (its id, outcome and document) as it starts
+ * that wait. `host-navigation-wait` is the branch that ended a wait, `goto`'s or `PageNavigation.next`'s:
+ * `no-wait` (a `commit` wait, or an outcome other than `Committed`), `document-missing` (the model didn't hold the
+ * document), `document-ended` (with the reason), `readiness-reached` (with the readiness), `changes-ended` (the
+ * document's state ended without one), `deadline` or `interrupted`, with the operation id where the wait ran inside
+ * an operation, and `started` and `now`. `host-model-fact` is each `DocumentCommitted`, `DocumentOpened`,
+ * `DocumentReadiness` and `NavigationEnded` the model's fold applies, as it begins applying it, with the document and
+ * navigation ids, the readiness or outcome, and whether the model knew the document (or, for a commit, its navigable)
+ * before it. `started`, `now` and the fact's `now` are host live monotonic nanoseconds, as the operation entries'
+ * are, so they order the model's view against the wait; a wait's `deadline` is on the operation's own clock. Each
+ * record opens its own connection, attributed to the test running then; a fold shared between tests records into the
+ * test that is running when it applies a fact, or the shared context between tests.
+ *
  * Every engine call and Firefox `contentWindow` read also records when it ran in the page, on the page's epoch clock
  * (`performance.timeOrigin + performance.now()`, milliseconds; `page-epoch-ms`), beside the host's `Date.now()` at
  * send and reply (`hostEpochMs`). Both read the runner's wall clock, so on one machine they can be set side by side

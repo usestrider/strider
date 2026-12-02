@@ -11,13 +11,14 @@
       "url": "/docs/api/browser/Download#Download.cancel"
     }
   ],
-  "notes": "Download data is scoped; remote files may require explicit local download capability.",
+  "notes": "Download data is scoped; remote files may require explicit local download capability. Firefox cancels only when launched with allowSystemAccess, through its own download list.",
   "capabilities": [
     "downloads.cancel"
   ],
   "audit": {
     "sources": [
-      "packages/browser/src/Download.ts"
+      "packages/browser/src/Download.ts",
+      "packages/browser/src/internal/bidiAdapter/systemAccess.ts"
     ],
     "scope": "Public declarations and implementation inspected; capability comparison preserves the notes on waiting, errors and identity."
   },

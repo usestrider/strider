@@ -67,11 +67,17 @@ describe("integration-only source interception", () => {
     }
   })
   it("instruments rendering rounds and host deadline selection only in the recorder build", () => {
-    for (const name of ["engine", "runtime", "operation"]) {
+    for (const name of ["engine", "runtime", "operation", "navigated", "page", "fold"]) {
       const url = new URL(`../src/internal/${name}.ts`, import.meta.url)
       const source = fs.readFileSync(url, "utf8")
       const output = instrument(source, url.pathname)!
-      expect(output.code).toContain(name === "engine" ? "__rendering" : "__failureConnection")
+      expect(output.code).toContain(
+        name === "engine"
+          ? "__rendering"
+          : ["navigated", "page", "fold"].includes(name)
+          ? "__navigationProbe."
+          : "__failureConnection"
+      )
       expect(output.code.split("\n").length).toBe(source.split("\n").length)
       expect(source).not.toContain("__rendering")
     }
@@ -203,8 +209,67 @@ describe("integration-only source interception", () => {
       rendering: { round: 2 }
     })
   })
+  it("records which branch ended a navigation's readiness wait in a failure trace", async () => {
+    const { spawnSync } = await import("node:child_process")
+    const run = spawnSync("pnpm", [
+      "exec",
+      "vitest",
+      "--run",
+      "--config",
+      "packages/browser/test/fixtures/failureTrace/vitest.config.ts",
+      "packages/browser/test/fixtures/failureTrace/navigation.fixture.ts"
+    ], {
+      cwd: new URL("../../../", import.meta.url),
+      encoding: "utf8"
+    })
+    expect(run.status, run.stdout + run.stderr).toBe(1)
+    const files = fixtureFiles(run.stderr).filter((name) =>
+      name.startsWith("navigation.fixture") && name.includes("-test")
+    )
+    expect(files).toHaveLength(1)
+    const entries = fs.readFileSync(new URL(files[0]!, failures), "utf8").split("\n").filter(Boolean).map((line) =>
+      JSON.parse(line)
+    )
+    const waits = entries.filter((entry) => entry.kind === "host-navigation-wait").map((entry) =>
+      JSON.parse(entry.payload)
+    )
+    expect(waits.map((wait) => [wait.document, wait.branch])).toEqual([
+      ["MISSING_DOCUMENT", "document-missing"],
+      ["ENDED_DOCUMENT", "document-ended"],
+      ["READY_DOCUMENT", "readiness-reached"],
+      ["LATE_DOCUMENT", "deadline"],
+      ["EMPTY_DOCUMENT", "changes-ended"],
+      ["INTERRUPTED_DOCUMENT", "interrupted"],
+      ["COMMIT_DOCUMENT", "no-wait"]
+    ])
+    const operation = entries.find((entry) => entry.kind === "host-deadline")
+    expect(waits[0]).toMatchObject({ operationId: JSON.parse(operation.payload).operationId, waitUntil: "load" })
+    expect(waits[1]).toMatchObject({ reason: { _tag: "DocumentReplaced" }, operationId: null })
+    expect(waits[2]).toMatchObject({ readiness: "complete" })
+    expect(waits[3]).toMatchObject({ deadline: 0 })
+    for (const wait of waits) expect(wait.now).toBeGreaterThanOrEqual(wait.started)
+    const facts = entries.filter((entry) => entry.kind === "host-model-fact").map((entry) => JSON.parse(entry.payload))
+    expect(facts).toEqual([expect.objectContaining({
+      fact: "DocumentReadiness",
+      document: "READY_DOCUMENT",
+      readiness: "complete",
+      documentKnown: true,
+      clock: "host-live-monotonic-ns"
+    })])
+    for (const name of fixtureFiles(run.stderr)) fs.unlinkSync(new URL(name, failures))
+  }, 30_000)
+  it("records the model's navigation facts from the fold, before it applies them", () => {
+    const url = new URL("../src/internal/fold.ts", import.meta.url)
+    const output = instrument(fs.readFileSync(url, "utf8"), url.pathname)!.code
+    expect(output).toContain(
+      "__navigationProbe.modelFact(fact, { documents, navigables: [pages, frames] }); switch (fact._tag) {"
+    )
+  })
   it("fails loudly if a transport changes instead of silently losing capture", () => {
     expect(() => instrument("changed", "/src/protocol/Transport.ts")).toThrow("no longer matches")
+    for (const name of ["navigated", "page", "fold"]) {
+      expect(() => instrument("changed", `/src/internal/${name}.ts`)).toThrow("no longer matches")
+    }
     expect(instrument("unchanged", "/src/internal/model.ts")).toBeUndefined()
   })
 })

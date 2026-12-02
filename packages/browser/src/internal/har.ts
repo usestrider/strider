@@ -31,6 +31,7 @@ import * as FiberSet from "effect/FiberSet"
 import * as Option from "effect/Option"
 import * as Queue from "effect/Queue"
 import * as Scope from "effect/Scope"
+import * as Stream from "effect/Stream"
 import * as SubscriptionRef from "effect/SubscriptionRef"
 import type * as Types from "effect/Types"
 import type * as Deadline from "../Deadline.ts"
@@ -50,6 +51,7 @@ import * as Operation from "./operation.ts"
 import * as Recordings from "./recordings.ts"
 import type * as Runtime from "./runtime.ts"
 import * as Version from "./version.ts"
+import * as WebSocketObservations from "./webSocketObservations.ts"
 
 /** One hop, as recorded: its request, the model's hop, and what the recording read as it ended. */
 export interface Recorded {
@@ -61,6 +63,8 @@ export interface Recorded {
   requestBody: Option.Option<Option.Option<Uint8Array>>
   /** A WebSocket's frames, on its handshake's entry. */
   readonly frames: Array<NetworkConnection.Frame>
+  /** Which source reported the frames: none until a connection is matched to the handshake. */
+  observedBy: Option.Option<NetworkConnection.ObservedBy>
   /** Done once the hop has ended and its bodies, if any, were read. */
   readonly done: Deferred.Deferred<void>
 }
@@ -71,7 +75,8 @@ export interface Settings {
   /** Whether requests' bodies are read, which only an export that can include them needs. */
   readonly requestBodies: boolean
   readonly matches: (url: string) => boolean
-  readonly webSocketFrames: boolean
+  /** Whose WebSocket frames are recorded, the browser's or the page script's, or none. */
+  readonly webSocketFrames: NetworkConnection.ObservedBy | undefined
   readonly inFlightAtStop: "wait" | "markIncomplete"
 }
 
@@ -123,6 +128,9 @@ export const collect = (
 const hasBody = (status: number) =>
   !(status >= 300 && status < 400) && status !== 204 && status !== 205 && status !== 101
 
+/** A WebSocket's URL with the scheme its handshake request would have, so either form compares equal. */
+const socketUrl = (url: string): string => url.replace(/^ws(s?):/, "http$1:")
+
 /** Starts recording a page's or context's requests for the scope: a child scope of it, which `stop` closes. */
 export const start = (
   runtime: Runtime.Runtime,
@@ -172,6 +180,7 @@ export const start = (
           body: Option.none(),
           requestBody: Option.none(),
           frames: [],
+          observedBy: Option.none(),
           done: Deferred.makeUnsafe<void>()
         }
         entries.push(recorded)
@@ -180,23 +189,50 @@ export const start = (
         yield* SubscriptionRef.set(count, entries.length)
       }
     }).pipe(Effect.ignore, Operation.detached, Effect.forkIn(own))
-    if (settings.webSocketFrames) {
+    if (settings.webSocketFrames !== undefined) {
+      // One source only, so where both report a socket its frames are recorded once
       const connections = yield* Events.recorded(
         target.events.connection,
-        (entry) => entry.value.kind === "webSocket" && settings.matches(entry.value.url)
+        (entry) =>
+          entry.value.kind === "webSocket" && entry.value.observedBy === settings.webSocketFrames &&
+          (WebSocketObservations.isLost(entry.value) || settings.matches(entry.value.url))
       ).pipe(Scope.provide(own))
+      // Each handshake takes one connection's frames
+      const claimed = new Set<Recorded>()
+      // A handshake is the connection's when it has its URL and came from its page, and its frame where that is known
+      const unclaimed = (connection: Model.ConnectionEntry, url: string) =>
+        entries.find((each) => {
+          if (claimed.has(each) || each.request.resourceType !== "webSocket" || socketUrl(each.request.url) !== url) {
+            return false
+          }
+          const frame = NetworkRequest.frame(each.request)
+          if (connection.frame !== undefined && !Option.contains(frame, connection.frame)) return false
+          // A handshake whose hop names no page belongs to the page of its frame, the page's own for a main frame
+          const page = Option.flatMap(each.hop, (hop) => hop.page).pipe(
+            Option.map((page) => page.id),
+            Option.orElse(() => connection.frame === undefined ? frame : Option.some(connection.page.id))
+          )
+          return Option.contains(page, connection.page.id)
+        })
+      const attach = Effect.fnUntraced(function*(connection: Model.ConnectionEntry) {
+        const frames = yield* Events.recorded(connection.frames, () => true).pipe(Scope.provide(own))
+        // A page script reports its socket as it is created, before the browser reports the handshake's request
+        const url = socketUrl(connection.url)
+        const handshake = unclaimed(connection, url) ?? (yield* SubscriptionRef.changes(count).pipe(
+          Stream.map(() => unclaimed(connection, url)),
+          Stream.filter((each): each is Recorded => each !== undefined),
+          Stream.runHead,
+          Effect.map(Option.getOrUndefined)
+        ))
+        if (handshake === undefined) return
+        claimed.add(handshake)
+        handshake.observedBy = Option.some(connection.observedBy)
+        while (true) handshake.frames.push((yield* Queue.take(frames)).value)
+      })
       yield* Effect.gen(function*() {
         while (true) {
           const connection = (yield* Queue.take(connections)).value
-          // The frames go on the latest handshake to the connection's URL
-          const handshake = entries.findLast((each) =>
-            each.request.url === connection.url && each.request.resourceType === "webSocket"
-          )
-          if (handshake === undefined) continue
-          const frames = yield* Events.recorded(connection.frames, () => true).pipe(Scope.provide(own))
-          yield* Effect.gen(function*() {
-            while (true) handshake.frames.push((yield* Queue.take(frames)).value)
-          }).pipe(Effect.ignore, Operation.detached, Effect.forkIn(own))
+          yield* attach(connection).pipe(Effect.ignore, Operation.detached, Effect.forkIn(own))
         }
       }).pipe(Effect.ignore, Operation.detached, Effect.forkIn(own))
     }
@@ -525,12 +561,15 @@ export const entryOf = (
     ? Option.some(postDataOf(request, requestBody.value, requestHeaders, writing))
     : Option.none()
   const status = Option.match(response, { onNone: () => -1, onSome: (response) => response.status })
-  const messages = recorded.frames.map((frame) => ({
-    type: frame.direction === "sent" ? "send" as const : "receive" as const,
-    time: (clock.wall + (frame.at - clock.monotonic) / 1e6) / 1e3,
-    opcode: frame.payload._tag === "Text" ? 1 : 2,
-    data: frame.payload._tag === "Text" ? frame.payload.text : Encoding.encode(frame.payload.bytes)
-  }))
+  // A message reported by its size alone has no data to write
+  const messages = recorded.frames.flatMap((frame) =>
+    frame.payload._tag === "Omitted" ? [] : [{
+      type: frame.direction === "sent" ? "send" as const : "receive" as const,
+      time: (clock.wall + (frame.at - clock.monotonic) / 1e6) / 1e3,
+      opcode: frame.payload._tag === "Text" ? 1 : 2,
+      data: frame.payload._tag === "Text" ? frame.payload.text : Encoding.encode(frame.payload.bytes)
+    }]
+  )
   // Where bodies are files, a WebSocket's frames are too: one message a line, named by its handshake's `_file`
   if (messages.length > 0 && writing.bodies._tag === "File") {
     content._file = `${writing.bodies.prefix}${request.hop}.jsonl`
@@ -591,7 +630,9 @@ export const entryOf = (
     ...Option.match(frame, { onNone: () => ({}), onSome: (frame) => ({ _frameref: frame }) }),
     ...(Option.isSome(response) ? { _servedBy: response.value.servedBy } : {}),
     ...(Option.isNone(end) ? { _incomplete: true } : {}),
-    ...(messages.length === 0 || writing.bodies._tag === "File" ? {} : { _webSocketMessages: messages })
+    ...(messages.length === 0 || writing.bodies._tag === "File" ? {} : { _webSocketMessages: messages }),
+    // Only the page script's reports are marked, so a browser's recording reads as it always has
+    ...(Option.contains(recorded.observedBy, "script") ? { _observedBy: "script" as const } : {})
   }
   return {
     entry,

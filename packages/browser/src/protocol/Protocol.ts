@@ -907,7 +907,9 @@ export class EventOverflow extends Schema.Error<EventOverflow>("@usestrider/brow
  */
 export class Unsupported extends Schema.Error<Unsupported>("@usestrider/browser/protocol/Protocol/Unsupported")({
   _tag: Schema.tag("Unsupported"),
-  method: Schema.String
+  method: Schema.String,
+  /** The browser's own message, where its reply gave one. */
+  description: Schema.optional(Schema.String)
 }) {
   override get message(): string {
     return `${this.method} is unsupported`

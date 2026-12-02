@@ -156,6 +156,7 @@ const recorded = (sent: NetworkRequest.NetworkRequest, body: Uint8Array | undefi
   body: Option.none(),
   requestBody: Option.some(Option.fromUndefinedOr(body)),
   frames: [],
+  observedBy: Option.none(),
   done: Deferred.makeUnsafe<void>()
 })
 
@@ -561,6 +562,7 @@ describe("A HAR an export writes", () => {
       body: Option.some(bodies.response),
       requestBody: Option.some(Option.some(bodies.request)),
       frames: [],
+      observedBy: Option.none(),
       done: Deferred.makeUnsafe<void>()
     }
   }

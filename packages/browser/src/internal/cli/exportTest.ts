@@ -152,9 +152,10 @@ const literal = (text: string) =>
   JSON.stringify(text).slice(1, -1).replace(/\\"/g, `"`).replace(/`|\$\{/g, (match) => `\\${match}`)
 
 /**
- * A session's context's focus: emulated where the backend has focus emulation, which WebDriver BiDi and stock
- * WebKit haven't, so every page keeps rendering while another is in front (QUIRKS.md, Q19). Stock WebKit's pages are
- * windows of their own. The daemon and the exported test agree.
+ * A session's context's focus: emulated where the backend has focus emulation, which WebDriver BiDi hasn't, so
+ * every page keeps rendering while another is in front (QUIRKS.md, Q19). Stock WebKit's pages are windows of their
+ * own, which render behind another, and its emulation holds only with no window manager, which a session's display
+ * may have, so it keeps the system's. The daemon and the exported test agree.
  */
 export const focusFor = (browser: Browser): "emulated" | "system" =>
   browser.backend === "chromium" ? "emulated" : "system"

@@ -77,7 +77,11 @@ export const handle = <E, R>(
         handler,
         pending: toPending,
         scopedDecision: true,
-        decision: (chosen, chooser): Effect.Effect<Adapter.Decision | Handlers.Staged, unknown, Scope.Scope> => {
+        decision: (
+          chosen,
+          chooser,
+          obligation
+        ): Effect.Effect<Adapter.Decision | Handlers.Staged, unknown, Scope.Scope> => {
           if (!isDecision(chosen) || !("files" in chosen)) {
             return Effect.die(
               new Error("FileChooser.handle: the handler returned something that isn't a FileChooser decision")
@@ -89,7 +93,12 @@ export const handle = <E, R>(
             FileInputImpl.prepare(runtime, files),
             (given): Effect.Effect<Adapter.Decision | Handlers.Staged, unknown, Scope.Scope> =>
               given._tag === "Paths"
-                ? Effect.succeed<Adapter.Decision>({ _tag: "SetFiles", files: given.files })
+                // The browser sets the paths, under the handler's deadline: on Chromium a folder's files arrive
+                // only after the command's reply, and the decision waits for them
+                ? Effect.succeed<Handlers.Staged>({
+                  _tag: "Staged",
+                  apply: setPaths(runtime, obligation, given.files)
+                })
                 // Made files are set on the chooser's input by the page, and the chooser is let go
                 : Option.match(chooser.element, {
                   onNone: (): Effect.Effect<Handlers.Staged, unknown> =>
@@ -117,6 +126,11 @@ export const handle = <E, R>(
       Effect.flatMap(Access.track(grant))
     )
   })
+
+const setPaths = (runtime: Runtime.Runtime, obligation: Adapter.ObligationId, files: ReadonlyArray<string>) => {
+  const decision: Adapter.Decision = { _tag: "SetFiles", files }
+  return Effect.as(runtime.model.adapter.resolve(obligation, decision), decision)
+}
 
 const prepareMade = Effect.fnUntraced(function*(
   runtime: Runtime.Runtime,

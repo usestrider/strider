@@ -36,6 +36,7 @@ import * as Protocol from "../protocol/Protocol.ts"
 import * as SocketConnector from "../protocol/SocketConnector.ts"
 import * as Transport from "../protocol/Transport.ts"
 import * as Reason from "../Reason.ts"
+import type * as UserContext from "../UserContext.ts"
 import * as Automation from "../webkit-automation-protocol/Automation.ts"
 import type * as Adapter from "./adapter.ts"
 import * as BrowserClock from "./browserClock.ts"
@@ -124,6 +125,33 @@ export interface ProcessOptions {
   readonly timeZone?: string | undefined
   /** Whether the session accepts certificates it can't verify, a capability of the session. */
   readonly acceptInsecureCerts?: boolean | undefined
+  /** The device scale factor, a whole number, which WebKitGTK takes at launch (`GDK_SCALE`); 1 otherwise. */
+  readonly deviceScaleFactor?: number | undefined
+}
+
+/** Whether WebKitGTK can launch at a device scale: a whole number from 1, since `GDK_SCALE` takes no fraction. */
+export const isLaunchScale = (scale: number): boolean => Number.isInteger(scale) && scale >= 1
+
+/**
+ * The device scale a process launches at, which its `GDK_SCALE` is set to over any environment: the one asked for,
+ * which its caller has checked (`isLaunchScale`), and 1 otherwise.
+ */
+export const launchScale = (options: ProcessOptions): number => options.deviceScaleFactor ?? 1
+
+/** Why stock WebKit refuses a device scale factor other than its context's. */
+export const wholeScales =
+  "a whole number, set as the context is created: each context's MiniBrowser takes its scale at launch (GDK_SCALE)"
+
+/** Refuses a default context whose viewport's scale its process can't launch at, before the browser starts. */
+export const refuseDefault = (options: UserContext.Options): Reason.Unsupported | undefined => {
+  const scale = options.emulation?.viewport?.deviceScaleFactor
+  return scale === undefined || isLaunchScale(scale)
+    ? undefined
+    : new Reason.Unsupported({
+      capability: "emulation.viewport.deviceScaleFactor",
+      backend: "WebKit",
+      hint: wholeScales
+    })
 }
 
 /** A context's browser process, and its Automation session. */
@@ -132,6 +160,8 @@ export interface Process {
   readonly closed: Effect.Effect<Transport.ConnectionLost>
   /** The context's id in the envelope: `default` for the first process. */
   readonly key: string
+  /** The device scale it was launched at (`launchScale`), which nothing changes after. */
+  readonly deviceScaleFactor: number
   readonly browserName: string
   readonly browserVersion: string
   /** The Automation session's root, for the generated `Automation` commands. */
@@ -154,6 +184,11 @@ export interface Group {
   readonly launch: (options: ProcessOptions) => Effect.Effect<Process, Launch.LaunchError>
   /** A context's process, by its key. */
   readonly process: (key: string) => Process | undefined
+  /**
+   * Whether a path on the browser's host, which is this machine, is a folder: Automation's file input takes files
+   * only, and sets a folder as one empty, unnamed file
+   */
+  readonly isFolder: (path: string) => Effect.Effect<boolean>
 }
 
 const portRange = [49152, 65535] as const
@@ -341,6 +376,7 @@ const spawnProcess = Effect.fnUntraced(function*(
         environment: settings.env,
         env: {
           WEBKIT_INSPECTOR_SERVER: `127.0.0.1:${port}`,
+          GDK_SCALE: String(launchScale(options)),
           ...(options.proxy === undefined ? {} : proxyEnvironment(options.proxy)),
           ...(options.proxy === undefined ? {} : {
             no_proxy: [...Proxy.loopback, ...options.proxy.bypass].join(","),
@@ -631,6 +667,7 @@ const startProcess = Effect.fnUntraced(function*(
 
   return {
     key,
+    deviceScaleFactor: launchScale(options),
     kill: launched.handle.kill({ killSignal: "SIGKILL" }).pipe(Effect.ignore),
     closed: Deferred.await(ended),
     browserName: browser.browserName,
@@ -693,6 +730,12 @@ export const start: (
     transport: pages.transport,
     first,
     launch: (options) => launch(options),
-    process: (key) => processes.get(key)
+    process: (key) => processes.get(key),
+    isFolder: (path) =>
+      Effect.flatMap(FileSystem.FileSystem, (fs) => fs.stat(path)).pipe(
+        Effect.map((info) => info.type === "Directory"),
+        Effect.orElseSucceed(() => false),
+        Effect.provideContext(context)
+      )
   } satisfies Group
 })

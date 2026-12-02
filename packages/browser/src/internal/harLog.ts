@@ -5,7 +5,7 @@
  *   order an export writes them in. A field neither side uses, such as `comment`, isn't declared: decoding drops it.
  * - **Extensions** start with `_`, as the format asks, and are optional, so a HAR another tool wrote still decodes.
  *   Playwright's, which its trace viewer reads: `_monotonicTime`, `_resourceType`, `_frameref`, `_transferSize`,
- *   `_failureText`, `_file` and `_webSocketMessages`. Ours: `_servedBy`, `_incomplete`, and a request body's
+ *   `_failureText`, `_file` and `_webSocketMessages`. Ours: `_servedBy`, `_incomplete`, `_observedBy` (`"script"` where a page script reported the frames), and a request body's
  *   `_encoding`, as HAR's `postData` has no `encoding` of its own for a body that isn't text.
  */
 import * as Schema from "effect/Schema"
@@ -124,7 +124,8 @@ export const Entry = Schema.Struct({
   _frameref: Schema.optionalKey(Schema.String),
   _servedBy: Schema.optionalKey(Schema.String),
   _incomplete: Schema.optionalKey(Schema.Boolean),
-  _webSocketMessages: Schema.optionalKey(Schema.Array(WebSocketMessage))
+  _webSocketMessages: Schema.optionalKey(Schema.Array(WebSocketMessage)),
+  _observedBy: Schema.optionalKey(Schema.Literal("script"))
 })
 
 export type Entry = typeof Entry.Type
