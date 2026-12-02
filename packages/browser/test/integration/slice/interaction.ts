@@ -6244,6 +6244,43 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           }))
         }), timeout)
 
+      it.effect(
+        "taps with the browser's identifier for a first touch where the backend can",
+        () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<button id="t">Touch</button>${out}<script>const seen = []; const record = (event) => { const touch = event.type === 'touchstart' ? event.touches[0] : event.changedTouches[0]; seen.push({ type: event.type, identifier: touch.identifier, radiusX: touch.radiusX, force: touch.force }); ${
+                say("JSON.stringify(seen)")
+              } }; document.getElementById('t').addEventListener('touchstart', record); document.getElementById('t').addEventListener('touchend', record)</script>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              const tapped = page.locator("#t").tap()
+              if (!(yield* supports("input.touch"))) {
+                const error = yield* Effect.flip(tapped)
+                assert(Locator.isLocatorError(error) && error.reason._tag === "Unsupported", String(error))
+                assert.strictEqual(error.reason.capability, "input.touch")
+                return
+              }
+              yield* tapped
+              yield* page.locator("#out").pipe(Expect.toContainText("touchend"))
+              const seen: ReadonlyArray<{ type: string; identifier: number; radiusX: number; force: number }> = JSON
+                .parse(yield* page.locator("#out").readText)
+              console.log(`tap touches: ${JSON.stringify(seen)}`)
+              // Over CDP the tap names its point's id, which Chromium reports as the identifier, so a first touch's is 0
+              // as the browser numbers its own; WebDriver BiDi's pointer actions name no id, and Firefox numbers a touch
+              // source's from 2.
+              const identifier = name === "Chromium" ? 0 : 2
+              assert.deepStrictEqual(seen.map(({ identifier, type }) => ({ type, identifier })), [
+                { type: "touchstart", identifier },
+                { type: "touchend", identifier }
+              ])
+            }))
+          }),
+        timeout
+      )
+
       it.effect("selects a paragraph with a triple click", () =>
         Effect.gen(function*() {
           const { url } = yield* fixture(() =>
