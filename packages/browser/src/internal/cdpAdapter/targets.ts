@@ -366,6 +366,9 @@ const snapshot = Effect.fnUntraced(function*(
     flatten: true,
     filter: [{ type: "service_worker", exclude: true }, { type: "shared_worker", exclude: true }, {}]
   })
+  // Diagnostic only: the page adopted at connect (the startup page) gets no Runtime, Log, auto-attach or
+  // declarations, to bound what deferring that work could recover at launch.
+  const skipStartup = adopted && target.kind === "page"
   const initialized = waiting
     ? Effect.gen(function*(): Effect.fn.Return<InitialSnapshot, Protocol.ProtocolError, Scope.Scope> {
       const scope = yield* Effect.scope
@@ -395,13 +398,13 @@ const snapshot = Effect.fnUntraced(function*(
       if (page?.context.ignoreCertificateErrors) yield* enable(Security.setIgnoreCertificateErrors({ ignore: true }))
       const tree = yield* target.session.start(Page.getFrameTree(), scope)
       // Runtime's replay follows the tree on the wire, so its contexts survive the snapshot's boundary.
-      replies.push((yield* target.session.start(Runtime.enable(), scope)).pipe(Effect.asVoid))
+      if (!skipStartup) replies.push((yield* target.session.start(Runtime.enable(), scope)).pipe(Effect.asVoid))
       // What the browser writes to the console itself comes only through the Log domain
-      yield* enable(Log.enable())
+      if (!skipStartup) yield* enable(Log.enable())
       if (Option.isSome(watch)) replies.push((yield* target.session.start(watch.value, scope)).pipe(Effect.ignore))
       // Browser-owned workers must not wait on a second session here.
-      replies.push((yield* target.session.start(autoAttach, scope)).pipe(Effect.asVoid))
-      const written = page === undefined ? Effect.void : configureTarget(state, target, page, setup)
+      if (!skipStartup) replies.push((yield* target.session.start(autoAttach, scope)).pipe(Effect.asVoid))
+      const written = page === undefined || skipStartup ? Effect.void : configureTarget(state, target, page, setup)
       const writeFailure = yield* written.pipe(Effect.flip, Effect.option)
       yield* release
       const [snapshot, , declarationFailure] = yield* Effect.all([
@@ -426,10 +429,16 @@ const snapshot = Effect.fnUntraced(function*(
       ], { concurrency: "unbounded", discard: true })
       const tree = yield* target.session.sendSequenced(Page.getFrameTree())
       yield* read
-      yield* Effect.all([Runtime.enable().pipe(on), Log.enable().pipe(on)], { concurrency: "unbounded", discard: true })
-      yield* autoAttach.pipe(on)
-      const failure = yield* (configure && page !== undefined ? configureTarget(state, target, page) : Effect.void)
-        .pipe(Effect.flip, Effect.option)
+      if (!skipStartup) {
+        yield* Effect.all([Runtime.enable().pipe(on), Log.enable().pipe(on)], {
+          concurrency: "unbounded",
+          discard: true
+        })
+        yield* autoAttach.pipe(on)
+      }
+      const failure =
+        yield* (configure && page !== undefined && !skipStartup ? configureTarget(state, target, page) : Effect.void)
+          .pipe(Effect.flip, Effect.option)
       return { ...tree, failure }
     })
   const { result, received, failure } = yield* initialized
