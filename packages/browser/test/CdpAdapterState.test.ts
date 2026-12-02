@@ -4679,3 +4679,50 @@ it.effect("carries redirected Other headers while an earlier worker-script patte
       headers: [{ name: "x-chain", value: "1" }]
     })
   }).pipe(Effect.scoped))
+
+it.effect("registers proxy authentication for an Other pause while an earlier worker-script pattern write awaits its reply", () =>
+  Effect.gen(function*() {
+    const firstSent = yield* Deferred.make<void>()
+    const firstReply = yield* Deferred.make<void>()
+    const continued: Array<unknown> = []
+    let writes = 0
+    const wire = {
+      ...session,
+      start: () => Effect.succeed(Effect.succeed({})),
+      send: (command: { method: string; params: unknown }) => {
+        if (command.method === "Fetch.enable" && ++writes === 1) {
+          return Deferred.succeed(firstSent, undefined).pipe(Effect.andThen(Deferred.await(firstReply)), Effect.as({}))
+        }
+        if (command.method === "Fetch.continueRequest") continued.push(command.params)
+        return Effect.succeed({})
+      }
+    } as unknown as ProtocolClient.Session
+    const { state, page, target } = yield* withPage(wire)
+    Object.assign(target, { page })
+    state.targets.set(wire, target)
+    const writing = yield* Declare.declare(state, { _tag: "UserContext", context: page.context.id }, {
+      _tag: "Intercept",
+      patterns: [`${origin}/routed`],
+      phases: ["request"]
+    }).pipe(Effect.forkChild)
+    yield* Deferred.await(firstSent)
+    assert.isTrue(target.holdsWorkerScripts)
+    page.context.proxy = {
+      scheme: "http",
+      server: "proxy.test:8080",
+      bypass: [],
+      credentials: { username: "proxy-user", password: Redacted.make("fixture-password") }
+    }
+    Obligations.register(Kit.handlers<State.Event>()).apply("Fetch.requestPaused", {
+      requestId: "beacon",
+      networkId: "beacon-network",
+      frameId: "T1",
+      resourceType: "Other",
+      request: sent(`${origin}/beacon`).request
+    }, { state, target })
+    yield* state.buffer.flush
+    assert.deepStrictEqual(target.proxyAuth?.get("beacon"), { networkId: "beacon-network", attempted: false })
+    assert.deepStrictEqual(continued, [])
+    yield* Deferred.succeed(firstReply, undefined)
+    yield* Fiber.join(writing)
+  }).pipe(Effect.scoped))
