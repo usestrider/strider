@@ -99,6 +99,7 @@ shouldn't change how a site behaves. So:
 What does run in the main world is what the caller declared, their init scripts, the page clock and the read of
 `Expect.toHaveJSProperty`, which asks for a property the page's scripts set, and, on stock
 WebKit alone, the library's own engine and reads, because its inspector makes no other world (QUIRKS.md, Q194).
+Where a backend has no isolated world, a caller's isolated `evaluate` is refused rather than moved to the main world.
 
 **The design is checked as compiled code.** A compiler checks what prose can't:
 
