@@ -1,9 +1,11 @@
 /**
  * HAR replay: a route handler that answers requests from a recorded HAR.
  *
- * - **Reading.** The file is read once, as the handler is made: a HAR, or the zip `content: "attach"` writes,
- *   told apart by the zip's signature, never by the file's extension. It is decoded with the schema an export
- *   writes with (`harLog.ts`), so one that isn't HAR 1.2 fails as the handler is made. Bodies come from an
+ * - **Reading.** The file is read once, as the handler is made: a HAR, or a zip such as `content: "attach"`
+ *   writes, told apart by the zip's signature, never by the file's extension. A zip's HAR is its one entry whose
+ *   name ends in `.har`, in any case, so another tool's zip reads too; one with none, or more than one, fails as
+ *   the handler is made. The HAR is decoded with the schema an export writes with (`harLog.ts`), so one that
+ *   isn't HAR 1.2 fails as the handler is made. Bodies come from an
  *   entry's `text`, base64 where its `encoding` (a response's) or `_encoding` (a request's) says so, or the file
  *   its `_file` names: in the zip, or for a plain HAR beside it, relative to its directory. A plain HAR's files
  *   are all read as the handler is made, and one outside its directory, or one that can't be read, fails it then.
@@ -58,13 +60,20 @@ const read = Effect.fnUntraced(function*(path: string) {
         }))
       )
     )
-    const found = files.get("har.har")
-    if (found === undefined) {
+    // The zip's HAR is its one entry named `*.har`, in any case: `har.har` in Strider's export, any such name in
+    // another tool's or one renamed by hand. None, or more than one, is refused rather than one picked
+    const hars = Array.from(files.keys()).filter((name) => name.toLowerCase().endsWith(".har"))
+    if (hars.length !== 1) {
+      const held = files.size === 0 ? "nothing" : Array.from(files.keys()).join(", ")
       return yield* Effect.fail(
-        new Reason.InvalidInput({ input: "path", expected: "a HAR, or a zip holding har.har", hint: path })
+        new Reason.InvalidInput({
+          input: "path",
+          expected: "a HAR, or a zip holding one entry named *.har",
+          hint: `${path} holds ${held}`
+        })
       )
     }
-    har = found
+    har = files.get(hars[0]!)!
   }
   const log = yield* Schema.decodeUnknownEffect(HarLog.LogJson)(new TextDecoder().decode(har)).pipe(
     Effect.mapError((error) =>
