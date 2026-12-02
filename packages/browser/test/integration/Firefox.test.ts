@@ -132,7 +132,20 @@ describe("Firefox over WebDriver BiDi", () => {
           const bidi = yield* BidiConnection.make(transport)
           yield* Session.new_({ capabilities: {} }).pipe(Protocol.on(bidi.session))
           const written = yield* fs.readFileString(`${profile}/user.js`)
-          assert.isTrue(written.startsWith(mine), written)
+          // The launch defaults come before the caller's lines, which a line of theirs overrides, and the launch
+          // profile's block after them
+          const defaults = `// End of Strider's launch defaults\n`
+          assert.isTrue(written.startsWith(`// Strider's launch defaults`), written)
+          assert.include(
+            written.slice(0, written.indexOf(defaults)),
+            `user_pref("accessibility.tagged_pdf_output.enabled", false);`
+          )
+          assert.strictEqual(written.indexOf(mine), written.indexOf(defaults) + defaults.length, written)
+          assert.strictEqual(written.indexOf(mine), written.lastIndexOf(mine), written)
+          assert.isTrue(
+            written.slice(written.indexOf(mine) + mine.length).startsWith(`// Strider's launch profile`),
+            written
+          )
           assert.include(written, `user_pref("app.update.disabledForTesting", true);`)
         }).pipe(Effect.scoped), timeout)
 
