@@ -50,7 +50,7 @@ import * as os from "node:os"
 import * as path from "node:path"
 import * as Handles from "../../../src/internal/handles.ts"
 import { site } from "../adapter/harness.ts"
-import { fullySupports, requestCausesInPart, status, supports } from "./capabilities.ts"
+import { fullySupports, preflightReported, requestCausesInPart, status, supports } from "./capabilities.ts"
 import { navigationFailure } from "./navigationFailure.ts"
 import * as SharedContext from "./sharedContext.ts"
 
@@ -102,6 +102,40 @@ const refusal = (exit: Exit.Exit<unknown, unknown>) => {
   assert(Page.isPageError(error), String(error))
   return error.reason
 }
+
+/**
+ * A site of its own that answers a CORS preflight for any origin, header and method, and `/data` with `{}` for any
+ * origin: its origin, a port apart from the fixture's, so a fetch with a custom header is preflighted, and the
+ * methods it was sent, in order.
+ */
+const corsSite = Effect.acquireRelease(
+  Effect.callback<{ server: http.Server; origin: string; methods: Array<string> }>((resume) => {
+    const methods: Array<string> = []
+    const server = http.createServer((request, response) => {
+      methods.push(request.method ?? "GET")
+      const allow = { "access-control-allow-origin": "*" }
+      if (request.method === "OPTIONS") {
+        response.writeHead(204, {
+          ...allow,
+          "access-control-allow-headers": "*",
+          "access-control-allow-methods": "*"
+        })
+        return response.end()
+      }
+      response.writeHead(200, { ...allow, "content-type": "application/json" })
+      response.end("{}")
+    })
+    server.listen(0, "127.0.0.1", () => {
+      const { port } = server.address() as net.AddressInfo
+      resume(Effect.succeed({ server, origin: `http://127.0.0.1:${port}`, methods }))
+    })
+  }),
+  ({ server }) =>
+    Effect.callback<void>((resume) => {
+      server.closeAllConnections()
+      server.close(() => resume(Effect.void))
+    })
+)
 
 /**
  * A site of its own whose `/file` is a download: the whole body at once (`hold: false`), or its headers and a first
@@ -1260,6 +1294,51 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
                 line: 5
               })
               assert.strictEqual(caller.stackTrace.at(-1)?.line, 7, "called from the script's top level")
+            }))
+          }),
+        timeout
+      )
+
+      it.effect(
+        "reports a cross-origin fetch's CORS preflight to the page whose fetch it precedes",
+        () =>
+          Effect.gen(function*() {
+            const { methods: sent, origin: api } = yield* corsSite
+            const { url } = yield* fixture(() => "<p>preflight</p>")
+            const reported = yield* status("requests.cause")
+            const partial = reported === "partial" ? requestCausesInPart[name] : undefined
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              const answered = yield* NetworkResponse.next(page, { method: "GET", url: `${api}/data` })
+              const fetched = yield* page.evaluateInMainWorld(
+                (target: string) => fetch(target, { headers: { "x-probe": "1" } }).then((response) => response.text()),
+                `${api}/data`
+              )
+              assert.strictEqual(fetched, "{}", "the preflight passed and the fetch was answered")
+              assert.deepStrictEqual(sent, ["OPTIONS", "GET"], "the browser sent a preflight")
+              const response = yield* answered
+              const requests = (yield* NetworkRequest.history(page, { url: `${api}/data` })).entries
+              const responses = (yield* NetworkResponse.history(page, { url: `${api}/data` })).entries
+              const methods = requests.map((request) => request.method)
+              assert.include(methods, "GET", "the fetch is in the page's requests")
+              assert.include(responses.map((entry) => entry.hop), response.hop)
+              if (!preflightReported[name]) {
+                assert.deepStrictEqual(methods, ["GET"], `${name} reports no preflight, only the fetch`)
+                assert.lengthOf(responses, 1, "and only the fetch's response")
+                return
+              }
+              const preflight = requests.find((request) => request.method === "OPTIONS")
+              assert.isDefined(preflight, `the preflight is in the page's requests: ${JSON.stringify(methods)}`)
+              assert(preflight.initiator._tag === "Document", `the page made it, not ${preflight.initiator._tag}`)
+              assert.strictEqual(preflight.initiator.navigable, page.id, "the page's frame")
+              assert.deepStrictEqual(
+                preflight.cause,
+                Option.some<NetworkRequest.Cause>(partial === "other" ? { _tag: "Other" } : { _tag: "Preflight" })
+              )
+              const preflightResponse = responses.find((entry) => entry.hop === preflight.hop)
+              assert.isDefined(preflightResponse, "its response is in the page's responses")
+              assert.strictEqual(preflightResponse.status, 204)
             }))
           }),
         timeout

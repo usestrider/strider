@@ -159,6 +159,16 @@ export const requestCausesInPart: Readonly<Record<string, "other" | "noColumn">>
 }
 
 /**
+ * Whether a backend reports a CORS preflight as a request of its own: stock WebKit sends the `OPTIONS` request but
+ * reports none, so its `requests.cause` is partial.
+ */
+export const preflightReported: Readonly<Record<"Chromium" | "Firefox" | "WebKit", boolean>> = {
+  Chromium: true,
+  Firefox: true,
+  WebKit: false
+}
+
+/**
  * Whether a capture shows what was changed in a cross-site frame just before it, such as the capture's own style:
  * Chromium draws such a frame in a process of its own and captures what that process last drew.
  */
