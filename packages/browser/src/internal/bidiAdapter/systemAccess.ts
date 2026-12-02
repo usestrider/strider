@@ -80,6 +80,7 @@ const checkScript = `(() => {
       || missing("Services.obs.addObserver", () => typeof Services.obs.addObserver === "function"),
     missing("Downloads.sys.mjs", () => typeof ${downloads}.getList === "function")
       || missing("Download.prototype.finalize", () => typeof ${downloadCore}.prototype.finalize === "function")
+      || missing("BrowsingContext.get", () => typeof BrowsingContext.get === "function")
       || missing("NavigableManager.getIdForBrowsingContext", () => typeof ${navigables}.getIdForBrowsingContext === "function")
       || missing("PathUtils.parent", () => typeof PathUtils.parent === "function")
   ])
