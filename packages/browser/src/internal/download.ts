@@ -18,6 +18,7 @@ import * as Reason from "../Reason.ts"
 import * as Target from "../Target.ts"
 import type * as Model from "./model.ts"
 import * as Operation from "./operation.ts"
+import { dirname } from "./paths.ts"
 import type * as Runtime from "./runtime.ts"
 import * as Watchable from "./watchable.ts"
 
@@ -177,7 +178,10 @@ export const make = (runtime: Runtime.Runtime, entry: Model.DownloadEntry): Down
         yield* lock.withPermits(1)(Effect.suspend(() =>
           deleted
             ? Effect.fail(deletedFailure("Download.saveAs"))
-            : fs.copyFile(path, to).pipe(Effect.catch((error) => unreadable("Download.saveAs", error.message)))
+            : fs.makeDirectory(dirname(to), { recursive: true }).pipe(
+              Effect.andThen(fs.copyFile(path, to)),
+              Effect.catch((error) => unreadable("Download.saveAs", error.message))
+            )
         ))
       }).pipe(
         Operation.named("Download.saveAs", { attributes: { "browser.download.id": entry.id, "browser.path": to } })
