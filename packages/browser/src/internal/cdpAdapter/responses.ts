@@ -70,7 +70,7 @@ export const release = (state: State, request: RequestEntry) => {
   if (held === undefined) return
   request.held = undefined
   emitResponse(state, request, held.response)
-  for (const fact of held.after) state.buffer.emit(fact)
+  for (const report of held.after) report()
 }
 
 /**

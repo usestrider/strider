@@ -337,7 +337,7 @@ export interface RequestEntry {
    * A response that said `hasExtraInfo`, held until its `ExtraInfo` arrives, with the facts that came after it
    * (QUIRKS.md, Q158).
    */
-  held: { readonly response: Network.Response; readonly after: Array<Adapter.Fact> } | undefined
+  held: { readonly response: Network.Response; readonly after: Array<() => void> } | undefined
 }
 
 export type ObligationEntry =

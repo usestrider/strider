@@ -441,27 +441,31 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       // A request the next commit already ended stays failed
       if (request === undefined || Deferred.isDoneUnsafe(request.finished)) return
       const sizes = request.frame?.page.context.requestSizes?.get(request.hop)
-      // A still-held response lacks final raw-header evidence (including a possible 304).
-      const counted = request.network && request.held === undefined
-      if (sizes !== undefined && counted) {
-        state.buffer.emit({
-          _tag: "HopSizes",
-          hop: request.hop,
-          sizes: Sizes.cdp(params.encodedDataLength, sizes.decoded)
-        })
-      }
       request.frame?.page.context.requestTiming?.get(request.hop)?.finish(params.timestamp)
       request.frame?.page.context.requestTiming?.delete(request.hop)
       request.frame?.page.context.requestSizes?.delete(request.hop)
-      const finished: Adapter.Fact = {
-        _tag: "RequestFinished",
-        hop: request.hop,
-        ...(counted ? Sizes.transferred(Sizes.cdp(params.encodedDataLength, undefined)) : Sizes.unknown),
-        at: Adapter.now()
+      // Counted only for a response the network sent, which a held response's `ExtraInfo` still has to say: a 304
+      // is the cache's. So a load that finishes before it, as an image's or a small response's can, is reported
+      // as the response is, with its bytes counted then
+      const at = Adapter.now()
+      const finish = () => {
+        const counted = request.network
+        if (sizes !== undefined && counted) {
+          state.buffer.emit({
+            _tag: "HopSizes",
+            hop: request.hop,
+            sizes: Sizes.cdp(params.encodedDataLength, sizes.decoded)
+          })
+        }
+        state.buffer.emit({
+          _tag: "RequestFinished",
+          hop: request.hop,
+          ...(counted ? Sizes.transferred(Sizes.cdp(params.encodedDataLength, undefined)) : Sizes.unknown),
+          at
+        })
       }
-      // An image's `ExtraInfo` can come after its load finished
-      if (request.held !== undefined) request.held.after.push(finished)
-      else state.buffer.emit(finished)
+      if (request.held !== undefined) request.held.after.push(finish)
+      else finish()
       Deferred.doneUnsafe(request.finished, Effect.void)
       state.retire(requestKey(target, params.requestId))
     })
