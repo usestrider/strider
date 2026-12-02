@@ -4122,6 +4122,45 @@ export const contents = (
           }))
         }), timeout)
 
+      it.effect("captures the whole-pixel rectangle enclosing an element's fractional box", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(
+              fixtureUrl(
+                origin,
+                `<!DOCTYPE html><body style="margin:0">` +
+                  // Edges 10.25 to 60.76 and 5.1 to 26.9: enclosed by 10 to 61 and 5 to 27
+                  `<div id="fraction" style="position:absolute;left:10.25px;top:5.1px;width:50.51px;height:21.8px;background:red"></div>` +
+                  // Edges 20.4 to 72.7 and 40.3 to 62.5: rounding each of left and width drops the right column
+                  `<div id="offset" style="position:absolute;left:20.4px;top:40.3px;width:52.3px;height:22.2px;background:green"></div>` +
+                  // A 100px square turned 200 degrees: its box is about 128.17px square, from 85.9 to 214.1
+                  `<div id="rotated" style="position:absolute;left:100px;top:100px;width:100px;height:100px;background:blue;transform:rotate(200deg)"></div>` +
+                  `</body>`
+              ),
+              { waitUntil: "load" }
+            )
+            const ratio = yield* page.evaluateInMainWorld(() =>
+              devicePixelRatio
+            )
+            const size = (selector: string) =>
+              Effect.map(page.screenshot({ area: { element: page.locator(selector) } }), pngSize)
+            assert.deepStrictEqual(
+              {
+                fraction: yield* size("#fraction"),
+                offset: yield* size("#offset"),
+                rotated: yield* size("#rotated")
+              },
+              {
+                fraction: { width: 51 * ratio, height: 22 * ratio },
+                offset: { width: 53 * ratio, height: 23 * ratio },
+                rotated: { width: 130 * ratio, height: 130 * ratio }
+              }
+            )
+          }))
+        }), timeout)
+
       it.effect("captures in CSS pixels and without a background where the backend can", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
@@ -4828,11 +4867,7 @@ export const contents = (
             const hook = vi.spyOn(adapter, "screenshot").mockImplementation(() =>
               Deferred.succeed(ready, undefined).pipe(Effect.andThen(Effect.never))
             )
-            yield* Effect.addFinalizer(() =>
-              Effect.sync(() =>
-                hook.mockRestore()
-              )
-            )
+            yield* Effect.addFinalizer(() => Effect.sync(() => hook.mockRestore()))
             const pending = yield* page.screenshot().pipe(Effect.forkChild)
             yield* Deferred.await(ready)
             yield* page.locator("#second").focus()
@@ -4903,7 +4938,9 @@ export const contents = (
               { waitUntil: "load" }
             )
             yield* page.locator("#field").focus()
-            const ratio = yield* page.evaluateInMainWorld(() => devicePixelRatio)
+            const ratio = yield* page.evaluateInMainWorld(() =>
+              devicePixelRatio
+            )
             // Each capture of the field's box, a blink apart, so a caret that shows in any of them is seen
             for (let i = 0; i < 6; i++) {
               const png = yield* page.screenshot()
