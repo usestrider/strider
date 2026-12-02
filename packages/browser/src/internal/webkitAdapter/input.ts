@@ -375,6 +375,18 @@ export const contentFrameLaunched = Effect.fnUntraced(function*(state: State, no
   return Option.some(matched.value.id)
 })
 
+/** Whether a node is in its document, where Automation can find it. */
+export const isConnectedLaunched = Effect.fnUntraced(function*(state: State, node: Adapter.NodeBinding) {
+  const document = yield* documentOf(state, node.document)
+  const target = yield* targetOf(document.frame.page)
+  const { result } = yield* Runtime.callFunctionOn({
+    objectId: node.binding as Runtime.RemoteObjectId,
+    functionDeclaration: "function() { return this.isConnected }",
+    returnByValue: true
+  }).pipe(Protocol.on(target.session), Effect.mapError(Kit.protocolError))
+  return result.value === true
+})
+
 /**
  * A file input's files, through the element Automation finds by its path: nothing is clicked, and the element's
  * identity is confirmed by a temporary mark (`nodeHandleOf`).

@@ -194,6 +194,11 @@ export const capabilities = (info: Browser.Info, ownership: Adapter.ConnectOptio
             "an attached session leaves file choosers to the browser, since a session's prompt settings are the whole browser's and dismissing would cancel the user's own"
           ]
       ),
+      ownership === "launched"
+        ? entry("fileChooser.detachedInput", "supported")
+        : entry("fileChooser.detachedInput", "unsupported", [
+          "an attached session leaves file choosers to the browser"
+        ]),
       entry("downloads", "supported"),
       entry("downloads.progress", "unsupported", ["WebDriver BiDi reports a download's start and end only"]),
       entry("downloads.cancel", "unsupported", ["WebDriver BiDi has no command to cancel a download"]),

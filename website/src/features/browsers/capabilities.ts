@@ -79,6 +79,7 @@ export const groups: ReadonlyArray<{ readonly label: string; readonly names: Rea
       prompts: "Dialogs",
       "prompts.kind": "Which kind a dialog is",
       fileChooser: "File choosers",
+      "fileChooser.detachedInput": "Files for a chooser whose input isn't in the document",
       downloads: "Downloads",
       "downloads.progress": "A download's progress",
       "downloads.cancel": "Canceling a download",

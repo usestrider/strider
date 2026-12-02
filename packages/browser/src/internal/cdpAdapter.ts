@@ -184,6 +184,7 @@ export const capabilities = (
       entry("input.touch", "supported"),
       entry("close.runBeforeUnload", "supported"),
       entry("fileChooser", "supported"),
+      entry("fileChooser.detachedInput", "supported"),
       entry("downloads", "supported"),
       entry("downloads.progress", "supported"),
       entry("downloads.cancel", "supported"),

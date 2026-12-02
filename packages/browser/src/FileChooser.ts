@@ -12,6 +12,8 @@
  *   decision; the files a handler chooses still arrive after it, with `input` and `change` (`fileChooser`).
  * - On a backend without the `fileChooser` capability, such as attached stock WebKit, no chooser is reported:
  *   `next`, `stream`, `history`, and `handle` fail with `Unsupported`, and the chooser is left to the browser.
+ * - On launched stock WebKit, files given by path to an input that isn't in the document are refused
+ *   (`fileChooser.detachedInput`), and the chooser is canceled and reported as an `AutoResolution`.
  *
  * @stability unstable
  * @since 0.1.0

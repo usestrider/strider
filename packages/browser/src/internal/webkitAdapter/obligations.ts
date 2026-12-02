@@ -13,7 +13,7 @@ import * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import * as Urls from "../urls.ts"
 import { automationOf, knownPageHandleOf, processOfContext } from "./automation.ts"
-import { setInputFilesLaunched } from "./input.ts"
+import { isConnectedLaunched, setInputFilesLaunched } from "./input.ts"
 import { bodyOf, servedBy } from "./network.ts"
 import { type Event, type PageEntry, type RequestEntry, requestKey, type State, type TargetEntry } from "./state.ts"
 
@@ -263,11 +263,19 @@ export const resolve = Effect.fnUntraced(function*(
       return
     }
     case "FileChooser": {
-      state.obligations.delete(id)
-      // The browser cancelled the chooser as it opened: only chosen files are left to set
+      // The browser cancelled the chooser as it opened: only chosen files are left to set. Automation makes no node
+      // handle for an element outside its document, so files for one aren't sent; a refused decision leaves the
+      // chooser open for the next
       if (decision._tag === "SetFiles" && obligation.element !== undefined) {
+        if (!(yield* isConnectedLaunched(state, obligation.element))) {
+          return yield* Effect.fail(Kit.unsupported(
+            "fileChooser.detachedInput",
+            "stock WebKit's Automation makes no node handle for an input that isn't in the document"
+          ))
+        }
         yield* setInputFilesLaunched(state, obligation.element, decision.files)
       }
+      state.obligations.delete(id)
       yield* state.buffer.run(() =>
         state.buffer.emit({
           _tag: "ObligationEnded",

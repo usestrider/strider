@@ -25,15 +25,23 @@ const queueKey = `Symbol.for("@usestrider/browser/fileChoosers")`
  * files. A page's own `cancel` isn't trusted, and is left out. The window's listener sees an input in the document; an
  * input a script opens with `click` or `showPicker`, which may be in no document, is listened to itself. `cancel`
  * isn't composed, so an input inside a shadow root that no script opens never reaches the window's listener.
+ *
+ * `click` and `showPicker` are replaced where the browser defines them, with their own descriptor's flags, so a page
+ * sees the same properties; what it can observe is the replacement itself: its source (`toString`), and its frame on
+ * the stack of an error thrown inside it. The queue is a non-enumerable property of the window under a registered
+ * symbol.
  */
 export const source = `(() => { const key = ${queueKey}; if (Object.hasOwn(window, key)) return; const queue = []; ` +
   `Object.defineProperty(window, key, { value: queue }); const seen = new WeakSet(), watched = new WeakSet(); ` +
   `const record = (event) => { const input = event.target; if (!event.isTrusted || seen.has(event) || ` +
   `!(input instanceof HTMLInputElement) || input.type !== "file") return; seen.add(event); ` +
   `queue.push({ at: performance.timeOrigin + performance.now(), multiple: input.multiple, input }) }; ` +
-  `window.addEventListener("cancel", record, true); const proto = HTMLInputElement.prototype; ` +
-  `for (const name of ["click", "showPicker"]) { const original = proto[name]; if (typeof original !== "function") continue; ` +
-  `Object.defineProperty(proto, name, { configurable: true, enumerable: true, writable: true, value: { [name](...args) { ` +
+  `window.addEventListener("cancel", record, true); ` +
+  `for (const name of ["click", "showPicker"]) { let owner = HTMLInputElement.prototype; ` +
+  `while (owner && !Object.hasOwn(owner, name)) owner = Object.getPrototypeOf(owner); if (!owner) continue; ` +
+  `const descriptor = Object.getOwnPropertyDescriptor(owner, name); const original = descriptor.value; ` +
+  `if (typeof original !== "function") continue; ` +
+  `Object.defineProperty(owner, name, { ...descriptor, value: { [name](...args) { ` +
   `if (this instanceof HTMLInputElement && !watched.has(this)) { watched.add(this); this.addEventListener("cancel", record, true) } ` +
   `return Reflect.apply(original, this, args) } }[name] }) } })();`
 
