@@ -56,6 +56,8 @@ const handler: http.RequestListener = (request, response) => {
     response.end(body)
   }
   if (request.url === "/sw.js") send("text/javascript", serviceWorker)
+  // A service worker that controls no page, so nothing keeps it running once it is unregistered
+  else if (request.url === "/idle-sw.js") send("text/javascript", "")
   else if (request.url === "/imported.js") send("text/javascript", "self.imported = true;")
   else if (request.url === "/shared.js") send("text/javascript", sharedWorker)
   else if (request.url === "/data") send("text/plain", "network")
@@ -255,12 +257,12 @@ export const serviceWorkers = (name: string, backend: Layer.Layer<Browser.Browse
           const { context, origin, page } = yield* open()
           yield* page.goto(`${origin}/`, { waitUntil: "load" })
           const started = yield* BrowserWorker.next(context, { kind: "service" })
-          yield* register(page)
-          const worker = yield* started
           yield* page.evaluateInMainWorld(async () => {
-            const registration = await navigator.serviceWorker.ready
+            const registration = await navigator.serviceWorker.register("/idle-sw.js")
+            await navigator.serviceWorker.ready
             await registration.unregister()
           })
+          const worker = yield* started
           const ended = yield* worker.closed.pipe(Effect.timeoutOption("5 seconds"))
           assert(Option.isSome(ended), "the unregistered service worker is still running")
         }), timeout)
