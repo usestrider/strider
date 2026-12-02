@@ -180,15 +180,30 @@ export interface FoldControl {
   /**
    * Syncs a session. `sync` runs in a fiber of its own while the session's events are held; once it succeeds,
    * its snapshot is applied in the worker and the held events after it are folded. A sync that fails ends the
-   * session with `modelUnavailable`. `live` selects events the snapshot does not represent, whose decisions must
-   * be folded while syncing so the browser can produce the snapshot. They are never replayed.
+   * session with `modelUnavailable`. A session that ends during its sync keeps its end until the sync is done, and
+   * its held events are folded first: on the snapshot, or on their own if the sync fails, unless folding them loses
+   * integrity again, when the rest are dropped. A resync isn't started once the end is received, though a first sync
+   * is. Overlapping syncs apply their snapshots as they complete, each with every held event after it folded on
+   * top. `live` selects events the
+   * snapshot does not represent, whose decisions must be folded while syncing so the browser can produce the
+   * snapshot. They are never replayed.
    */
   readonly sync: (
     session: Session,
     sync: Effect.Effect<Synced, unknown>,
     live?: (method: string) => boolean
   ) => void
+  /**
+   * The session attached under a key, as the fold knows it: the last one attached by the message the worker is
+   * handling or one before it, found until the fold has heard of its end. While an event folds, that message is the
+   * event, whether it folds at once, live during a sync, or held and replayed after the sync succeeds or fails; while
+   * a snapshot is applied, it is the snapshot's `through`. So the fold finds a session when it folds the session's
+   * attach even if its end was already received, and the session that attach announced even if a later one has
+   * reused its key.
+   */
   readonly session: (key: Protocol.SessionKey) => Session | undefined
+  /** The session attached under a key, as the reader knows it: not found once its end is received. */
+  readonly received: (key: Protocol.SessionKey) => Session | undefined
   /**
    * Runs an effect in the worker, after every event received so far, and waits for it: for what an operation
    * learns from a reply rather than an event, so that it reaches the model in order. If the connection ends
@@ -217,7 +232,10 @@ export interface Fold {
    * Until it is synced, its events are held.
    */
   readonly lost: (session: Session, failure: IntegrityFailure) => Effect.Effect<void>
-  /** The session ended, after every event received before the end was folded and published. */
+  /**
+   * The session ended, after every event received before the end was folded and published, except those dropped
+   * when its model became unavailable and couldn't be synced again before the end.
+   */
   readonly ended: (session: Session, reason: Protocol.SessionEnded) => Effect.Effect<void>
 }
 
@@ -449,6 +467,10 @@ export const make: (
   const validation = yield* Protocol.CurrentValidation
   const pending = new Map<number, Pending>()
   const sessions = new Map<Protocol.SessionKey, SessionState>()
+  // The sessions the fold hasn't heard the end of, by key, oldest first, with the receive sequence of the message
+  // that attached each: the reader removes an ended session from `sessions` at once, but the fold may yet fold its
+  // attach, and a later session may reuse its key meanwhile
+  const folding = new Map<Protocol.SessionKey, Array<{ readonly state: SessionState; readonly attached: number }>>()
   const run = yield* FiberSet.makeRuntime()
   const states = new WeakMap<Session, SessionState>()
   let nextId = 1
@@ -460,7 +482,15 @@ export const make: (
     fold: options?.fold,
     limits: options?.limits ?? defaultLimits,
     decoder: (codec, method) => decoder(codec, method, validation),
-    session: (key) => sessions.get(key)?.handle,
+    session: (key, through) => folding.get(key)?.findLast((entry) => entry.attached <= through)?.state.handle,
+    received: (key) => sessions.get(key)?.handle,
+    released: (session) => {
+      const state = states.get(session)
+      if (state?.key === undefined) return
+      const same = folding.get(state.key)?.filter((other) => other.state !== state)
+      if (same === undefined || same.length === 0) folding.delete(state.key)
+      else folding.set(state.key, same)
+    },
     end: (session, why) => {
       const state = states.get(session)
       if (state !== undefined) end(state, why)
@@ -785,7 +815,10 @@ export const make: (
       ingest: ingestion.track(handle, parent !== undefined, received)
     }
     parent?.children.add(state)
-    if (key !== undefined) sessions.set(key, state)
+    if (key !== undefined) {
+      sessions.set(key, state)
+      folding.set(key, [...(folding.get(key) ?? []), { state, attached: received }])
+    }
     states.set(handle, state)
     return state
   }

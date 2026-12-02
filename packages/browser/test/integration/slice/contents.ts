@@ -45,7 +45,7 @@ import * as Protocol from "../../../src/protocol/Protocol.ts"
 import { pngRegion } from "../../pngRegion.ts"
 import { site } from "../adapter/harness.ts"
 import { animations } from "./animations.ts"
-import { consoleMethodReads, fullySupports, status, supports } from "./capabilities.ts"
+import { consoleMethodReads, crossSiteFrameCaptured, fullySupports, status, supports } from "./capabilities.ts"
 import { consoleCalls } from "./consoleCalls.ts"
 import { garbage } from "./garbage.ts"
 import { overlays } from "./overlays.ts"
@@ -102,6 +102,18 @@ const viewportEdge = `<body style="margin:0;height:3000px;background:white">` +
 const pngSize = (png: Uint8Array) => {
   const view = new DataView(png.buffer, png.byteOffset, png.byteLength)
   return { width: view.getUint32(16), height: view.getUint32(20) }
+}
+
+/** A JPEG's size, from its first start-of-frame marker. */
+const jpegSize = (jpeg: Uint8Array) => {
+  const view = new DataView(jpeg.buffer, jpeg.byteOffset, jpeg.byteLength)
+  for (let at = 2; at + 9 < jpeg.length; at += 2 + view.getUint16(at + 2)) {
+    const marker = jpeg[at + 1]!
+    if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
+      return { width: view.getUint16(at + 7), height: view.getUint16(at + 5) }
+    }
+  }
+  return { width: 0, height: 0 }
 }
 
 /** The alpha of a PNG's first pixel: 255 without an alpha channel. Row 0's first pixel is its raw bytes, whatever the filter. */
@@ -673,17 +685,19 @@ export const contents = (
           })
           const methods = (entries: ReadonlyArray<ConsoleMessage.ConsoleMessage>) =>
             entries.map((entry) => entry.source._tag === "Page" ? entry.source.method : entry.source.category)
-          const done = yield* ConsoleMessage.next(page, { text: "page done" })
+          const done = yield* ConsoleMessage.next(page, { text: "page done" }).pipe(Deadline.within("5 seconds"))
           yield* page.goto(fixtureUrl(origin, `<script>${calls};console.log('page done')</script>`))
-          yield* done.pipe(Deadline.within("5 seconds"))
+          yield* done
           const fromPage = (yield* ConsoleMessage.history(page)).entries
           assert.deepStrictEqual(methods(fromPage), expected, "from the page")
-          const workerDone = yield* ConsoleMessage.next(page, { text: "worker done" })
+          const workerDone = yield* ConsoleMessage.next(page, { text: "worker done" }).pipe(
+            Deadline.within("5 seconds")
+          )
           yield* page.evaluateInMainWorld(
             (source) => void new Worker(URL.createObjectURL(new Blob([source]))),
             `${calls};console.log('worker done');self.close()`
           )
-          yield* workerDone.pipe(Deadline.within("5 seconds"))
+          yield* workerDone
           const fromWorker = (yield* ConsoleMessage.history(page)).entries.slice(fromPage.length)
           assert.deepStrictEqual(methods(fromWorker), expected, "from a dedicated worker")
         }), timeout)
@@ -3150,7 +3164,7 @@ export const contents = (
                   Expect.toSatisfy(() =>
                     true
                   ),
-                  Deadline.within("300 millis")
+                  Deadline.within("1 second")
                 )
               )
             ) as unknown as Expect.ExpectationFailed
@@ -3161,7 +3175,7 @@ export const contents = (
               yield* Effect.exit(
                 page.getByRole("button", { name: "Sav", exact: true }).pipe(
                   Expect.toSatisfy(() => true),
-                  Deadline.within("300 millis")
+                  Deadline.within("1 second")
                 )
               )
             ) as unknown as Expect.ExpectationFailed
@@ -4067,17 +4081,10 @@ export const contents = (
             assert.deepStrictEqual(inner, { width: 50 * ratio, height: 40 * ratio })
             const full = pngSize(yield* page.screenshot({ area: "fullPage" }))
             assert.strictEqual(full.height, (1500 + 80 + 200 + 1000) * ratio + (full.height % ratio))
-            const jpeg = yield* Effect.exit(page.screenshot({ format: "jpeg", quality: 50 }))
-            if (yield* fullySupports("screenshot.format")) {
-              assert(Exit.isSuccess(jpeg), String(jpeg))
-              assert.deepStrictEqual([...jpeg.value.subarray(0, 2)], [0xff, 0xd8])
-            } else {
-              // A backend that writes PNG only says so: stock WebKit's `snapshotRect`
-              assert.deepInclude((reasonOf(jpeg) as unknown as Page.PageError).reason, {
-                _tag: "Unsupported",
-                capability: "screenshot.format"
-              })
-            }
+            // Every backend writes JPEG: stock WebKit re-encodes its PNG with its own encoder, as it does WebP
+            const jpeg = yield* page.screenshot({ format: "jpeg", quality: 50 })
+            assert.deepStrictEqual([...jpeg.subarray(0, 3)], [0xff, 0xd8, 0xff])
+            assert.deepStrictEqual(jpegSize(jpeg), viewport)
             const webp = yield* Effect.exit(page.screenshot({ format: "webp", quality: 50 }))
             if (yield* fullySupports("screenshot.format")) {
               assert(Exit.isSuccess(webp), String(webp))
@@ -4923,15 +4930,98 @@ export const contents = (
               { waitUntil: "load" }
             )
             yield* page.frame(page.locator("#frame")).locator("p").pipe(Expect.toBeVisible)
+            const frame = yield* page.frame(page.locator("#frame")).resolve
             const ratio = yield* page.evaluateInMainWorld(() => devicePixelRatio)
             const at = (png: Uint8Array, x: number, y: number) =>
               pngRegion(png, { x: x * ratio, y: y * ratio, width: 1, height: 1 })[0]
-            const styled = yield* page.screenshot({ style: "body { background: rgb(0,255,0) !important }" })
+            // The frame's document has the style while the capture is taken, on every backend
+            const located = page.locator("body")
+            assert(located instanceof LocatorImpl)
+            const adapter = located.owner.runtime.model.adapter
+            const capture = adapter.screenshot.bind(adapter)
+            const held = yield* Deferred.make<void>()
+            const release = yield* Deferred.make<void>()
+            const hook = vi.spyOn(adapter, "screenshot").mockImplementation((...args) =>
+              Deferred.succeed(held, undefined).pipe(
+                Effect.andThen(Deferred.await(release)),
+                Effect.andThen(capture(...args))
+              )
+            )
+            yield* Effect.addFinalizer(() => Effect.sync(() => hook.mockRestore()))
+            const pending = yield* page.screenshot({ style: "body { background: rgb(0,255,0) !important }" }).pipe(
+              Effect.forkChild
+            )
+            yield* Deferred.await(held)
+            const during = yield* frame.evaluateInMainWorld(() => getComputedStyle(document.body).backgroundColor)
+            yield* Deferred.succeed(release, undefined)
+            const styled = yield* Fiber.join(pending)
+            hook.mockRestore()
+            assert.strictEqual(during, "rgb(0, 255, 0)")
             assert.deepStrictEqual(at(styled, 150, 20), [0, 255, 0, 255])
-            assert.deepStrictEqual(at(styled, 150, 140), [0, 255, 0, 255])
+            // Chromium draws a cross-site frame in a process of its own and captures what that process last drew,
+            // which may not have the style yet
+            const crossSiteDrawn = crossSiteFrameCaptured[name]
+            if (crossSiteDrawn) assert.deepStrictEqual(at(styled, 150, 140), [0, 255, 0, 255])
             const after = yield* page.screenshot()
             assert.deepStrictEqual(at(after, 150, 20), [255, 255, 255, 255])
-            assert.deepStrictEqual(at(after, 150, 140), [255, 255, 255, 255])
+            if (crossSiteDrawn) assert.deepStrictEqual(at(after, 150, 140), [255, 255, 255, 255])
+            assert.strictEqual(
+              yield* frame.evaluateInMainWorld(() => getComputedStyle(document.body).backgroundColor),
+              "rgb(255, 255, 255)"
+            )
+          }))
+        }), timeout)
+
+      for (const ancestorStyle of ["display:none", "margin-top:3000px"] as const) {
+        it.effect(`captures a cross-site frame nested under ${ancestorStyle}`, () =>
+          Effect.gen(function*() {
+            const { crossSite, origin } = yield* site
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              const inner = fixtureUrl(origin, "<p>nested</p>")
+              const outer = fixtureUrl(crossSite, `<iframe src="${inner}"></iframe>`)
+              yield* page.goto(fixtureUrl(origin, `<iframe style="${ancestorStyle}" src="${outer}"></iframe>`), {
+                waitUntil: "load"
+              })
+              yield* page.evaluateInMainWorld(() =>
+                new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))
+              )
+              const png = yield* page.screenshot().pipe(Deadline.within("5 seconds"))
+              assert.isAbove(png.length, 0)
+            }))
+          }), timeout)
+      }
+
+      it.effect("captures a cross-site frame whose page replaces requestAnimationFrame", () =>
+        Effect.gen(function*() {
+          const { crossSite, origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            const inner = fixtureUrl(crossSite, "<p>inner</p><script>window.requestAnimationFrame = () => 0</script>")
+            yield* page.goto(fixtureUrl(origin, `<iframe src="${inner}"></iframe>`), { waitUntil: "load" })
+            const png = yield* page.screenshot().pipe(Deadline.within("5 seconds"))
+            assert.isAbove(png.length, 0)
+          }))
+        }), timeout)
+
+      it.effect("captures a settled visibility-hidden cross-site frame", () =>
+        Effect.gen(function*() {
+          const { crossSite, origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(
+              fixtureUrl(
+                origin,
+                `<iframe style="visibility:hidden" src="${fixtureUrl(crossSite, "<p>inner</p>")}"></iframe>`
+              ),
+              { waitUntil: "load" }
+            )
+            // Let the parent draw the hidden frame before asking for a capture.
+            yield* page.evaluateInMainWorld(() =>
+              new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))
+            )
+            const png = yield* page.screenshot().pipe(Deadline.within("5 seconds"))
+            assert.isAbove(png.length, 0)
           }))
         }), timeout)
 
@@ -5308,7 +5398,10 @@ export const contents = (
               ),
               "plain=1"
             )
-            assert.include(yield* page.evaluateInMainWorld(() => document.cookie), "safe=3")
+            assert.include(
+              yield* page.evaluateInMainWorld(() => document.cookie),
+              "safe=3"
+            )
             yield* jar.remove({ name: "token" })
             assert.deepStrictEqual(names(yield* jar.list), ["other", "plain", "safe"])
             const partitioned = yield* Effect.exit(jar.set({
