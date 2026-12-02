@@ -1098,6 +1098,11 @@ export interface ReadonlyLocator
    * Calls `fn` in the isolated world with the one match as its first argument, and returns the result by
    * value.
    *
+   * **Gotchas**
+   *
+   * Fails with `Unsupported` on WebKit, which has no isolated worlds (`isolatedWorlds`). A locator has no
+   * main-world counterpart; `Page.evaluateInMainWorld` can find the element itself.
+   *
    * **Example** (Reading an image's natural width)
    *
    * ```ts import.meta.vitest
@@ -1128,7 +1133,8 @@ export interface ReadonlyLocator
    *
    * Arguments and results use the same serialization as `evaluate`; DOM nodes cannot return by value. Functions
    * must be self-contained. No array handle is retained. Requires inspect access and isolated-world support;
-   * backends without isolated worlds fail with `Unsupported`.
+   * backends without isolated worlds, such as WebKit, fail with `Unsupported`. A locator has no main-world
+   * counterpart; `Page.evaluateInMainWorld` can find the elements itself.
    *
    * **Example** (Reading all product names together)
    *
@@ -1631,7 +1637,8 @@ export interface Locator extends ReadonlyLocator {
    *
    * **Gotchas**
    *
-   * Fails with `Unsupported` on WebKit, which has no isolated worlds (`isolatedWorlds`).
+   * Fails with `Unsupported` on WebKit, which has no isolated worlds (`isolatedWorlds`). A locator has no
+   * main-world counterpart; `Page.evaluateInMainWorld` can find the element itself.
    *
    * **Example** (Holding a canvas's drawing context)
    *

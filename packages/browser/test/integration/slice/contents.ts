@@ -161,6 +161,70 @@ const evaluator = Effect.fnUntraced(function*(page: Page.Page) {
     isolated ? page.evaluate(fn, ...args) : page.evaluateInMainWorld(fn, ...args)
 })
 
+/** Firefox's refusal to turn scripts off names the launch option that would let it. */
+const assertNamesTheOption = <A, E>(exit: Exit.Exit<A, E>) =>
+  assert.include(String((reasonOf(exit)?.reason as { readonly hint?: string } | undefined)?.hint), "allowSystemAccess")
+
+/** Shared with the Firefox file that launches with `allowSystemAccess`. */
+export const javaScriptDisabledLoad = Effect.fnUntraced(function*(name: "Chromium" | "Firefox" | "WebKit") {
+  const { origin } = yield* site
+  yield* Effect.scoped(Effect.gen(function*() {
+    const created = yield* Browser.newContext({ emulation: { javaScript: "disabled" } }).pipe(Effect.exit)
+    if (!(yield* supports("emulation.javaScript.disabled"))) {
+      assert.deepInclude(reasonOf(created)?.reason as unknown, {
+        _tag: "Unsupported",
+        capability: "emulation.javaScript.disabled"
+      })
+      if (name === "Firefox") assertNamesTheOption(created)
+      return
+    }
+    assert(Exit.isSuccess(created), "a context with JavaScript disabled opens")
+    const page = yield* created.value.newPage
+    yield* page.goto(fixtureUrl(origin, "<title>Base</title>"), { waitUntil: "load" })
+    const loaded = yield* page.setContent(
+      `<title>Loaded</title><script>document.title = "Script ran"</script>`,
+      { waitUntil: "load" }
+    ).pipe(
+      Deadline.within("5 seconds"),
+      Effect.exit
+    )
+    assert.strictEqual(yield* page.title, "Loaded")
+    const parsed = yield* page.setContent(
+      `<title>Parsed</title><script>document.title = "Script ran"</script>`,
+      { waitUntil: "domContentLoaded" }
+    ).pipe(
+      Deadline.within("5 seconds"),
+      Effect.exit
+    )
+    assert.strictEqual(yield* page.title, "Parsed")
+    assert.isTrue(Exit.isSuccess(loaded), `setContent with load settles: ${loaded}`)
+    assert.isTrue(Exit.isSuccess(parsed), `setContent with domContentLoaded settles: ${parsed}`)
+  }))
+})
+
+/** Shared with the Firefox file that launches with `allowSystemAccess`. */
+export const javaScriptDisabledNavigation = Effect.fnUntraced(function*(name: "Chromium" | "Firefox" | "WebKit") {
+  const { origin } = yield* site
+  yield* Effect.scoped(Effect.gen(function*() {
+    const created = yield* Browser.newContext({ emulation: { javaScript: "disabled" } }).pipe(Effect.exit)
+    if (!(yield* supports("emulation.javaScript.disabled"))) {
+      assert.deepInclude(reasonOf(created)?.reason as unknown, {
+        _tag: "Unsupported",
+        capability: "emulation.javaScript.disabled"
+      })
+      if (name === "Firefox") assertNamesTheOption(created)
+      return
+    }
+    assert(Exit.isSuccess(created), "a context with JavaScript disabled opens")
+    const page = yield* created.value.newPage
+    yield* page.goto(
+      fixtureUrl(origin, `<title>Static</title><script>document.title = "Script ran"</script>`),
+      { waitUntil: "load" }
+    )
+    assert.strictEqual(yield* page.title, "Static")
+  }))
+})
+
 export const contents = (
   name: "Chromium" | "Firefox" | "WebKit",
   backend: Layer.Layer<Browser.Browser, unknown>
@@ -898,62 +962,10 @@ export const contents = (
         }), timeout)
 
       it.effect("setContent reaches load and domContentLoaded with JavaScript disabled", () =>
-        Effect.gen(function*() {
-          const { origin } = yield* site
-          yield* Effect.scoped(Effect.gen(function*() {
-            const created = yield* Browser.newContext({ emulation: { javaScript: "disabled" } }).pipe(Effect.exit)
-            if (!(yield* supports("emulation.javaScript.disabled"))) {
-              assert.deepInclude(reasonOf(created)?.reason as unknown, {
-                _tag: "Unsupported",
-                capability: "emulation.javaScript.disabled"
-              })
-              return
-            }
-            assert(Exit.isSuccess(created), "a context with JavaScript disabled opens")
-            const page = yield* created.value.newPage
-            yield* page.goto(fixtureUrl(origin, "<title>Base</title>"), { waitUntil: "load" })
-            const loaded = yield* page.setContent(
-              `<title>Loaded</title><script>document.title = "Script ran"</script>`,
-              { waitUntil: "load" }
-            ).pipe(
-              Deadline.within("5 seconds"),
-              Effect.exit
-            )
-            assert.strictEqual(yield* page.title, "Loaded")
-            const parsed = yield* page.setContent(
-              `<title>Parsed</title><script>document.title = "Script ran"</script>`,
-              { waitUntil: "domContentLoaded" }
-            ).pipe(
-              Deadline.within("5 seconds"),
-              Effect.exit
-            )
-            assert.strictEqual(yield* page.title, "Parsed")
-            assert.isTrue(Exit.isSuccess(loaded), `setContent with load settles: ${loaded}`)
-            assert.isTrue(Exit.isSuccess(parsed), `setContent with domContentLoaded settles: ${parsed}`)
-          }))
-        }), timeout)
+        javaScriptDisabledLoad(name), timeout)
 
       it.effect("a context with JavaScript disabled runs no script on a page it navigates", () =>
-        Effect.gen(function*() {
-          const { origin } = yield* site
-          yield* Effect.scoped(Effect.gen(function*() {
-            const created = yield* Browser.newContext({ emulation: { javaScript: "disabled" } }).pipe(Effect.exit)
-            if (!(yield* supports("emulation.javaScript.disabled"))) {
-              assert.deepInclude(reasonOf(created)?.reason as unknown, {
-                _tag: "Unsupported",
-                capability: "emulation.javaScript.disabled"
-              })
-              return
-            }
-            assert(Exit.isSuccess(created), "a context with JavaScript disabled opens")
-            const page = yield* created.value.newPage
-            yield* page.goto(
-              fixtureUrl(origin, `<title>Static</title><script>document.title = "Script ran"</script>`),
-              { waitUntil: "load" }
-            )
-            assert.strictEqual(yield* page.title, "Static")
-          }))
-        }), timeout)
+        javaScriptDisabledNavigation(name), timeout)
 
       it.effect("a context with JavaScript enabled runs a navigated page's script", () =>
         Effect.gen(function*() {
@@ -2346,10 +2358,14 @@ export const contents = (
               "function"
             )
             assert.deepStrictEqual(
-              yield* page.evaluateInMainWorld(() => (Reflect.get(window, "__counts") as () => [number, number])()),
+              yield* page.evaluateInMainWorld(() =>
+                (Reflect.get(window, "__counts") as () => [number, number])()
+              ),
               [1, 0]
             )
-            const primitive = yield* page.evaluateHandleInMainWorld(() => 7)
+            const primitive = yield* page.evaluateHandleInMainWorld(() =>
+              7
+            )
             assert.strictEqual((yield* primitive.properties).size, 0)
             yield* data.release
             const released = yield* Effect.exit(Effect.scoped(data.properties))
@@ -2396,7 +2412,9 @@ export const contents = (
             // Without isolated worlds the call itself is refused before its arguments are
             assert.strictEqual(crossed?.reason?._tag, worlds ? "NotSerializable" : "Unsupported")
             // The preview comes from the call that made the handle
-            const number = yield* page.evaluateHandleInMainWorld(() => 42)
+            const number = yield* page.evaluateHandleInMainWorld(() =>
+              42
+            )
             assert.strictEqual(String(number), `JSHandle(${number.realm} 42)`)
             const text = yield* page.evaluateHandleInMainWorld(() => "hi")
             assert.strictEqual(String(text), `JSHandle(${text.realm} "hi")`)

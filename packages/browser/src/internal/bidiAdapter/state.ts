@@ -28,6 +28,7 @@ import * as Declarations from "../declarations.ts"
 import type * as ProtocolClient from "../protocolClient.ts"
 import * as Retired from "../retired.ts"
 import * as Carry from "./carry.ts"
+import * as SystemAccess from "./systemAccess.ts"
 
 // ── Entries ───────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -103,16 +104,19 @@ export interface NavigableEntry extends Kit.NavigableNode<NavigableEntry> {
     | undefined
   readonly navigations: Map<string, NavigationEntry>
   /**
-   * A load for the current document that names a wire identity not started yet: evidence that the load predates
-   * the navigation that identity starts, kept until the next start or commit.
+   * Document requests that arrived under a wire identity before that identity's `navigationStarted`, by identity,
+   * with the URLs of their hops: the navigation it starts takes them as its own.
    */
-  staleLoad?: {
-    readonly bidi: string
-    readonly timestamp: number
-    readonly document: L1Target.DocumentId
-  } | undefined
+  readonly earlyDocumentRequests: Map<string, { readonly request: RequestEntry; readonly urls: Set<string> }>
   /** The documents it had, by URL: what a restore from the back/forward cache restores. */
   readonly past: Map<string, L1Target.DocumentId>
+  /**
+   * For a new top-level tab whose scripts-off switch is being confirmed: done once the confirmation has decided, and
+   * a defect naming the switch when it found scripts on. `createPage` waits on it.
+   */
+  confirmation?: Deferred.Deferred<void> | undefined
+  /** Whether the last finished write of this tab's scripts switch, through Firefox's privileged channel, set it on. */
+  scriptsWritten?: boolean | undefined
 }
 
 export interface DocumentEntry {
@@ -142,8 +146,6 @@ export interface RealmEntry extends Kit.RealmNode {
 export interface NavigationEntry extends Kit.NavigationNode {
   /** Start timestamps for the wire identities currently correlated with this logical navigation. */
   readonly starts: Map<string, number>
-  /** A load assigned to this navigation, stamped no later than its start, that belongs to the current document. */
-  staleLoad?: L1Target.DocumentId | undefined
   readonly bidi: string
   readonly navigable: NavigableEntry
   readonly url: string
@@ -151,6 +153,8 @@ export interface NavigationEntry extends Kit.NavigationNode {
   /** A move through history, which may restore a document from the back/forward cache. */
   readonly traversal: boolean
   documentHop: NetworkRequest.HopId | undefined
+  /** Where it has gone, normalized: its URL and each hop of its document request, redirects included. */
+  readonly destinations: Set<string>
   status: number | undefined
 }
 
@@ -162,7 +166,8 @@ export interface RequestEntry {
   redirects: number
   hop: NetworkRequest.HopId
   readonly navigable: NavigableEntry | undefined
-  readonly navigation: NavigationEntry | undefined
+  /** For a document request, its navigation; one that arrived before its navigation's start takes it at the start. */
+  navigation: NavigationEntry | undefined
   /** How the current hop started, from its `network.beforeRequestSent`, which its later phases' snapshots read. */
   cause: Option.Option<NetworkRequest.Cause>
   /** The current hop's completion; a successor gets a fresh latch. */
@@ -316,6 +321,8 @@ export interface State extends Kit.Ending {
   >
   /** Contexts reported now existed before the connection: they are adopted. */
   adopting: boolean
+  /** Firefox's privileged channel, found at connect when the launch named `allowSystemAccess`. */
+  systemAccess: SystemAccess.Status
   /**
    * The cache behavior last set: the session's, and each page's where it differs from it, by browsing context.
    * Setting the session's clears every page's. Its lock keeps one change at a time, each reading the registry
@@ -381,6 +388,11 @@ export const make = (options: {
       if (request === undefined || !Deferred.isDoneUnsafe(request.finished)) return
       requests.delete(key)
       for (let hop = 0; hop <= request.redirects; hop++) hops.delete(options.ids.hop(request.id, hop))
+      // A document request whose navigation never started leaves with it, whatever the navigable does next
+      const early = request.navigable?.earlyDocumentRequests
+      if (early !== undefined) {
+        for (const [bidi, entry] of early) if (entry.request === request) early.delete(bidi)
+      }
       // A redirect a fetch doesn't follow completes as a followed one does, so its carried change ends here
       Carry.drop(state, key)
     }),
@@ -398,6 +410,7 @@ export const make = (options: {
     preloads: [],
     unconfirmedPreloads: [],
     adopting: true,
+    systemAccess: SystemAccess.notAllowed,
     cache: { bypass: false, pages: new Map(), reloads: new Map(), lock: Semaphore.makeUnsafe(1) }
   }
   return state

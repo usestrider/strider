@@ -386,17 +386,21 @@ Adapter responsibilities:
   - CDP: out-of-process-iframe swaps (`frameDetached{swap}` followed by an iframe target), while prerender activation and its document/realm transfer are not implemented.
   - WebKit: provisional pages (`didCommitProvisionalTarget`).
   - BiDi: route events to sessions client-side, because the wire carries no subscription id. Navigation identities
-    are evidence, not logical navigation ids. Firefox can assign a delayed load to a newer start and then issue a
-    replacement start without a second document request. Correlate the replacement only when that load's timestamp
-    predates the active start or shares its millisecond, the resolution of Firefox's timestamps, its URL identifies the current document, the active navigation has a document request,
-    and no competing command reservation exists. The load can also arrive before the start of the identity it
-    names: when it is for the current document, including an initial document no navigation committed, and no
-    earlier than that document's commit, keep it on the navigable until the next start of any identity, known or
-    not, or the next commit. Count it only if that next start is its identity's own and no earlier. The destination URL
-    must also agree, but cannot establish continuity alone. A distinct document request for the replacement
-    identity establishes competition and splits it into a new logical navigation. Preserve the original request and single outcome across correlated identities;
-    reject starts older than an observed newer start or commit. Clear aliases and stale-load evidence when their
-    navigation and outstanding command correlation end, and on context removal. A committed document retains the
+    are evidence, not logical navigation ids. Firefox can restart a navigation under a newer identity, as after a
+    delayed load of the current document or over an interrupted load, without a second document request; the newer
+    identity commits the first one's response. Correlate a later start with the active navigation when it is the
+    only one, it has a document request, its destination URL agrees, and no competing command reservation exists.
+    A load stamped no later than a start of the identity it names, the same millisecond included (the resolution of
+    Firefox's timestamps), belongs to the document before that start, not to the navigation.
+    The destination cannot establish continuity alone. A distinct document request for the replacement
+    identity establishes competition and splits it into a new logical navigation, whether it arrives after the
+    identity's start or before it, when the start takes it as its own. Preserve the original request and single outcome across correlated identities;
+    reject starts older than an observed newer start or commit. Clear aliases when their
+    navigation and outstanding command correlation end, and on context removal. Firefox can also commit the error
+    page of a failed navigation it was still loading under the identity of the navigation that overlaps it, and then
+    commit that navigation's own document under the same identity: an error page whose destination is the failed
+    navigation's, and none of the identity's own (its URL or a hop of its document request, redirects included), is
+    the failed navigation's document, and the identity stays pending until its own commit. A committed document retains the
     correlated start bounds for readiness until it is replaced; the retained completed failure keeps its identities
     until error-document attribution is settled.
 - **The initialization gate** (a `Latch`). Configure a target before its scripts run, then publish it as Ready:
@@ -634,7 +638,7 @@ Adapter responsibilities:
 - **The layers**: `Chromium.layer`, `Firefox.layer`, `WebKit.layer`, and their `layerConfig` launch, connect with `ownership: "launched"`, build the model, and provide `Browser`. `Firefox.layer` needs `Socket.WebSocketConstructor` too.
 - **`NotBuilt`** (`src/internal/notBuilt.ts`): every member the interfaces declare that isn't built fails as `Effect.die(new NotBuilt({ member }))`, naming it, and so does an option that isn't (`newContext` with `storageState`, `emulation`, `permissions`, or emulated focus; `goto` with `accept`; `close` with `runBeforeUnload`; an action with `modifiers`).
 - **Settled while building.**
-  - A page is open from its first commit. `createPage` replies once the page is ready, so `PageReady` adds nothing yet. A closed page keeps its last URL, so `url` still reads after `closed`.
+  - A page is open from its first commit. `createPage` replies once the page is ready. A backend may add a page held (`PageAdded` with `held`), as Firefox does a new tab in a context with scripts off until its `BrowsingContext.allowJavascript` switch reads back off: its facts fold, but it is in no context's pages, the page list or its opener's popups, and what it produces reaches only its own channels; its context's events wait with it. `PageReady` publishes it and then releases those events in order. `PageInitializationFailed` drops them, keeps the page out of every context channel until it ends, dies a wait on its opener's popups and `createPage` with the defect naming the switch, and the adapter closes the tab under cleanup's bound. A closed page keeps its last URL, so `url` still reads after `closed`.
   - Prompts are folded: an owned context decides its dialogs from the start.
   - `getByText` doesn't search the document's `head`.
   - A `Timeout` whose every observation was `NoMatch` has the phase `resolving`, not `waitingForCondition`: nothing was ever there to wait on.
@@ -743,7 +747,7 @@ Adapter responsibilities:
 - **Adapters.**
   - The contract gained `requestBody(obligation)` (CDP's `postDataEntries`, or `Network.getRequestPostData` for a large one; WebKit's `postData`; BiDi's `network.getData` from a request data collector declared with each request-phase intercept) and `pausedResponseBody(obligation)` (CDP's `Fetch.getResponseBody`; `Unsupported` elsewhere). A `Fail` decision carries any `Route.AbortReason`.
   - The CDP adapter's auth intercept is fixed: the registry kept an auth intercept's patterns as response-stage ones, so Chromium paused the `401` as a response and never asked; auth patterns now pause at the request stage, where a request no request-phase intercept wants continues at once, and `Fetch.authRequired` is the obligation. A navigation a route failed with `aborted` ends. A paused request takes the resource type its network events gave it.
-  - The BiDi adapter refuses a continue with a URL, a response-phase fulfill, an abort reason, a mobile viewport, an unavailable position, media, touch, disabled JavaScript, focus emulation, throttling, and a CPU slowdown, as `Unsupported` under the capability that names each; a new body is sent with its own `Content-Length`.
+  - The BiDi adapter refuses a continue with a URL, a response-phase fulfill, an abort reason, a mobile viewport, an unavailable position, media, touch, disabled JavaScript (unless Firefox was launched with `allowSystemAccess`, which turns it off through Firefox's per-tab `BrowsingContext.allowJavascript`), focus emulation, throttling, and a CPU slowdown, as `Unsupported` under the capability that names each; a new body is sent with its own `Content-Length`.
   - The WebKit adapter refuses touch, an unavailable position, an abort reason, throttling, and a CPU slowdown.
   - **Challenges** (since built, Q252): a declaration kind, `Challenges`, which every context the library creates declares unless `network.challenges` is `unsupported`, so a challenge no route answers reaches the model, which cancels it. The CDP adapter pauses every document at the request stage with `handleAuthRequests`, and its `Fetch.authRequired` is the obligation, as an auth route's is; other requests aren't paused, so a subresource's challenge isn't asked about (Q254). The BiDi adapter adds an `authRequired` intercept for every URL, the session's, since an intercept can't name a user context, and a challenge in a context that didn't declare it continues with `default`. The WebKit adapter refuses it (Q255).
   - New capability entries: `interception.responseBody`, `interception.responseFulfill`, `interception.continueUrl`, `interception.abortReason`, `interception.redirects`, `permissions.anyOrigin`, and one per emulated field (`emulation.viewport` and the rest).
@@ -1017,7 +1021,7 @@ Adapter responsibilities:
   - `screenshot` is `Page.snapshotRect`, PNG at the device's scale;
   - cookies are `Page.getCookies`, `setCookie`, and `deleteCookie`, through any open page;
   - an adopted page's `document.readyState` is asked as its first target is set up (Q201).
-- **The engine's world** (`Runtime.engineWorld`, `Runtime.ownWorld`). Where `isolatedWorlds` is `unsupported`, the engine, the trace capture, `inspect`'s setup, and the storage reads run in the main world (Q194); a caller's `evaluate` is refused.
+- **The engine's world** (`Runtime.engineWorld`, `Runtime.ownWorld`). Where `isolatedWorlds` is `unsupported`, the engine, the trace capture, `inspect`'s setup, and the storage reads run in the main world (Q194); a caller's `evaluate` is refused. On WebKitGTK 2.54.1 the inspector reports only `normal` execution contexts, one per frame, never `internal` or `user`, before or after `Automation.evaluateJavaScriptFunction` runs in a frame, and after a navigation; a `contextId` it hasn't reported is refused (`Missing injected script for given executionContextId`). Automation's function runs in the page's world too: it sees the page's globals, the page sees what it sets, and it fails once the page deletes `window.Node`. So there is no world to build isolated realms on. A main-world fallback for the isolated `evaluate` was rejected, since page scripts could see and change it with nothing at the call site to say so; a caller's function runs in the page's world only through a main-world call it chooses, such as `evaluateInMainWorld` or `evaluateHandleInMainWorld`, and an opt-in fallback would go through the explicit capability-fallback design.
 - **Refused input says nothing was sent:** an action whose `dispatchInput` fails `Unsupported` reports `dispatch: NotSent`, on every backend.
 - **`WebKit.layerAttach(endpoint, options?)`** takes an `http:` or `https:` endpoint; `options.headers` go with the list's requests and each handshake.
 - **The test machine.** `flake.nix` pins WebKitGTK 2.54.1 (`browsers.json`, `webkitgtk`) and names its MiniBrowser in `STRIDER_WEBKITGTK` and Xvfb in `STRIDER_XVFB`. `test/integration/stockWebKit.ts` starts Xvfb on a display it picks (`-displayfd`), and the MiniBrowser with its inspector on a free port, a profile, and XDG directories of its own, and scripts allowed to open windows (Q202).

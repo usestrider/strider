@@ -251,6 +251,13 @@ export type Fact =
     readonly kind: "tab" | "popup"
     readonly origin: PageOrigin
     readonly url: Url.Url
+    /**
+     * The page is published only at its `PageReady`, and never after a `PageInitializationFailed`; until then its
+     * facts fold, but it isn't among its context's pages or its opener's popups, and its context's event channels
+     * receive nothing of it: what it produced is released at `PageReady` and dropped at the failure, which ends a
+     * wait on its opener's popups with the failure.
+     */
+    readonly held?: boolean | undefined
   }
   | { readonly _tag: "PageReady"; readonly page: Target.NavigableId }
   | { readonly _tag: "PageInitializationFailed"; readonly page: Target.NavigableId; readonly description: string }
@@ -1137,7 +1144,8 @@ export interface AdapterConnection {
   /**
    * Whether the protocol reports a `document.open()` in a page, ordered after the old document's readiness and
    * before its replacement's, so `setContent` can wait for the replacement's readiness in the model. Where it
-   * doesn't, `setContent` waits on a listener in the page, which needs the page's scripts to run.
+   * doesn't, `setContent` waits on a listener it registers from its own world, which runs with the page's scripts
+   * off too, or from the page's where the backend makes no worlds.
    */
   readonly reportsDocumentOpen: boolean
   /** The default context: it exists for the whole connection. */
