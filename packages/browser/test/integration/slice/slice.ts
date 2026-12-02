@@ -166,6 +166,25 @@ export const slice = (
           }))
         }), timeout)
 
+      it.effect("fails a goto that a later goto replaces before its response arrives as superseded", () =>
+        Effect.gen(function*() {
+          const served = yield* site
+          const stalled = "/fixture?html=stalled&superseded-goto"
+          yield* served.hold(stalled)
+          const next = yield* fixture("<title>next</title>")
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            const first = yield* page.goto(`${served.origin}${stalled}`).pipe(Effect.forkScoped)
+            yield* served.requested(stalled)
+            const second = yield* page.goto(next)
+            assert(second._tag === "Committed", String(second))
+            const failed = yield* Fiber.join(first).pipe(Deadline.within("1 second"), Effect.flip)
+            assert(failed._tag === "PageError", String(failed))
+            assert.strictEqual(failed.reason._tag, "NavigationSuperseded", failed.message)
+            assert.strictEqual(yield* page.title, "next")
+          }))
+        }), timeout)
+
       it.effect("fails at once on a URL whose scheme the browser can't navigate to", () =>
         Effect.gen(function*() {
           const served = yield* site
@@ -288,7 +307,11 @@ export const slice = (
                 document.readyState
               )
             ).pipe(
-              Effect.repeat({ until: (state) => state === "complete", schedule: Schedule.spaced("10 millis") })
+              Effect.repeat({
+                until: (state) =>
+                  state === "complete",
+                schedule: Schedule.spaced("10 millis")
+              })
             )
             assert.strictEqual(sent(childScript).length, 2, "the cached child script is fetched again")
             if (reloadAsksFramesForFresh[name as keyof typeof reloadAsksFramesForFresh] ?? true) {
@@ -313,7 +336,9 @@ export const slice = (
             yield* Effect.scoped(Effect.gen(function*() {
               const release = yield* served.hold(doc)
               const reload = yield* Effect.forkChild(page.reload({ bypassCache: true, waitUntil: "load" }))
-              yield* Effect.suspend(() => sent().length < 2 ? Effect.fail("not yet") : Effect.void).pipe(
+              yield* Effect.suspend(() =>
+                sent().length < 2 ? Effect.fail("not yet") : Effect.void
+              ).pipe(
                 Effect.retry(Schedule.spaced("10 millis"))
               )
               yield* Fiber.interrupt(reload)
