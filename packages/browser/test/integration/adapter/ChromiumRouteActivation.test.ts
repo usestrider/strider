@@ -164,6 +164,31 @@ describe("Chromium route activation", () => {
       60_000
     )
 
+    it.effect(
+      "routes the first request a document starts after a route declared as it commits, 200 samples",
+      () =>
+        Effect.scoped(Effect.gen(function*() {
+          const site_ = yield* site
+          const { origin } = site_
+          const page = yield* Browser.newPage()
+          const escaped: Array<number> = []
+          for (let sample = 0; sample < 200; sample++) {
+            yield* Effect.scoped(Effect.gen(function*() {
+              yield* page.goto(`${origin}/hello?s=${sample}`, { waitUntil: "commit" })
+              yield* page.route(`${origin}/json*`, () => Route.fulfill(HttpServerResponse.text("routed")))
+              const text = yield* page.evaluateInMainWorld(
+                (n) => fetch(`/json?s=${n}`, { cache: "no-store" }).then((response) => response.text()),
+                sample
+              )
+              if (text !== "routed") escaped.push(sample)
+            }))
+            yield* page.goto("about:blank")
+          }
+          assert.deepStrictEqual(escaped, [], "samples whose request escaped the route")
+        })),
+      60_000
+    )
+
     // Pins Chromium's ordering: the page's script resumes as a dialog returns before the interceptor reaches the page,
     // so a route added while a dialog is open, on a page with no route yet, misses the request that script starts
     it.effect(
