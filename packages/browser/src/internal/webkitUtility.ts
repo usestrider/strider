@@ -16,7 +16,10 @@
  *   function with the same source isn't detected.
  *
  * - Parts belong to their upload, which releases them (`release`) when it fails or is interrupted before the call
- *   that takes them; a part that arrives for a released key is dropped.
+ *   that takes them. A realm's uploads take increasing keys, and each sends its first part, and has it answered,
+ *   before the next key is taken; its release goes only once none of its parts can still be sent. The inspector
+ *   runs a target's commands in the order they were sent, so a key the helper holds no parts for, at or below the
+ *   highest released, has ended, and a part for it is refused.
  * - `encodeImage` re-encodes an image staged in parts as base64 (`stage`), such as a PNG `Page.snapshotRect`
  *   wrote, with the browser's own encoder: decoded from its bytes with `createImageBitmap`, drawn on an
  *   `OffscreenCanvas` and written by its `convertToBlob`. Nothing is fetched, so the page's Content-Security-Policy
@@ -56,9 +59,6 @@ export const source = String.raw`(() => {
   const trim = String.prototype.trim
   const functionSource = Function.prototype.toString
   const compile = eval
-  const Uint8ArrayType = Uint8Array
-  const charCodeAt = String.prototype.charCodeAt
-  const fromCharCode = String.fromCharCode
   // The encoder's built-ins, or why there are none: whatever the page made of them, the helper installs, and only
   // encodeImage refuses
   const encoder = (() => {
@@ -73,6 +73,9 @@ export const source = String.raw`(() => {
         return undefined
       }
       const found = {
+        Uint8Array,
+        charCodeAt: String.prototype.charCodeAt,
+        fromCharCode: String.fromCharCode,
         Blob: typeof Blob === "function" ? Blob : undefined,
         fromBase64: member(Uint8Array, "fromBase64", "value"),
         toBase64: member(Uint8Array.prototype, "toBase64", "value"),
@@ -96,7 +99,7 @@ export const source = String.raw`(() => {
       if (typeof found.fromBase64 !== "function") found.fromBase64 = undefined
       if (typeof found.toBase64 !== "function") found.toBase64 = undefined
       const missing = []
-      for (const name of ["Blob", "blobType", "blobBytes", "makeBitmap", "closeBitmap", "Canvas", "getContext", "convertToBlob", "drawImage"]) {
+      for (const name of ["Uint8Array", "charCodeAt", "fromCharCode", "Blob", "blobType", "blobBytes", "makeBitmap", "closeBitmap", "Canvas", "getContext", "convertToBlob", "drawImage"]) {
         if (typeof found[name] !== "function") missing.push(name)
       }
       if (found.fromBase64 === undefined && found.decodeText === undefined) missing.push("atob")
@@ -105,14 +108,19 @@ export const source = String.raw`(() => {
         ? found
         : "The page has no usable " + apply(join, missing, [", "]) + " to encode an image with"
     } catch (error) {
-      return "The page's image built-ins couldn't be read: " + String(error)
+      // What the page threw may not convert to a string, as an object without a prototype doesn't
+      try {
+        return "The page's image built-ins couldn't be read: " + String(error)
+      } catch {
+        return "The page's image built-ins couldn't be read"
+      }
     }
   })()
   const batches = new Map()
   const staged = new Map()
-  // Keys whose parts were released, so a part already on its way when its upload ended is dropped: the latest only,
-  // as a late part follows its release closely
-  const released = new SetType()
+  // The highest key released: a key at or below it that holds no parts has ended for good, since an upload's first
+  // part reaches the helper before any later key's, and its release after all its parts
+  let releasedThrough = 0
   let batchId = 0
 
   const tag = (value) => apply(toStringTag, value, []).slice(8, -1)
@@ -224,10 +232,10 @@ export const source = String.raw`(() => {
   const deserialize = ${Argument.decoder}
 
   const bytesOf = (base64) => {
-    if (encoder.fromBase64 !== undefined) return apply(encoder.fromBase64, Uint8ArrayType, [base64])
+    if (encoder.fromBase64 !== undefined) return apply(encoder.fromBase64, encoder.Uint8Array, [base64])
     const text = apply(encoder.decodeText, undefined, [base64])
-    const bytes = new Uint8ArrayType(text.length)
-    for (let i = 0; i < text.length; i++) bytes[i] = apply(charCodeAt, text, [i])
+    const bytes = new encoder.Uint8Array(text.length)
+    for (let i = 0; i < text.length; i++) bytes[i] = apply(encoder.charCodeAt, text, [i])
     return bytes
   }
 
@@ -235,7 +243,7 @@ export const source = String.raw`(() => {
     if (encoder.toBase64 !== undefined) return apply(encoder.toBase64, bytes, [])
     const chunks = []
     for (let i = 0; i < bytes.length; i += 0x8000) {
-      chunks.push(apply(fromCharCode, undefined, bytes.subarray(i, i + 0x8000)))
+      chunks.push(apply(encoder.fromCharCode, undefined, bytes.subarray(i, i + 0x8000)))
     }
     return apply(encoder.encodeText, undefined, [apply(join, chunks, [""])])
   }
@@ -262,15 +270,16 @@ export const source = String.raw`(() => {
       return nodes
     },
     stage(key, index, text) {
-      if (released.has(key)) return
       let parts = staged.get(key)
-      if (parts === undefined) staged.set(key, parts = [])
+      if (parts === undefined) {
+        if (key <= releasedThrough) return
+        staged.set(key, parts = [])
+      }
       parts[index] = text
     },
     release(key) {
       staged.delete(key)
-      released.add(key)
-      if (released.size > 256) released.delete(apply(setIteratorNext, apply(setValues, released, []), []).value)
+      if (key > releasedThrough) releasedThrough = key
     },
     encodeImage(key, from, type, quality) {
       const parts = staged.get(key) || []
@@ -285,7 +294,7 @@ export const source = String.raw`(() => {
         return apply(then, apply(encoder.convertToBlob, canvas, [options]), [(blob) => {
           const written = apply(encoder.blobType, blob, [])
           if (written !== type) throw new ErrorType("The browser's encoder wrote " + written + ", not " + type)
-          return apply(then, apply(encoder.blobBytes, blob, []), [(buffer) => base64Of(new Uint8ArrayType(buffer))])
+          return apply(then, apply(encoder.blobBytes, blob, []), [(buffer) => base64Of(new encoder.Uint8Array(buffer))])
         }])
       }])
     },
