@@ -19,7 +19,8 @@ import {
   Popup,
   Route,
   Subscription,
-  Target
+  Target,
+  Trace
 } from "@usestrider/browser"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
@@ -511,6 +512,36 @@ export const events = (name: string, backend: Layer.Layer<Browser.Browser, unkno
                 Array.from(all).map((each) => each._tag),
                 kinds ? ["Alert", "Confirm"] : ["Unknown", "Unknown"]
               )
+            }))
+          }),
+        timeout
+      )
+
+      it.effect(
+        "returns from a script that raises an alert in a popup it opens, with the network recorded",
+        () =>
+          Effect.gen(function*() {
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* Browser.newPage()
+              // Recording the network keeps response bodies, which a new page is configured for as it attaches
+              yield* Trace.record(page.context, {
+                screenshots: "off",
+                screencast: "off",
+                domSnapshots: false,
+                network: true
+              })
+              const closes = yield* DialogClose.next(page.context)
+              // The popup is about:blank in the opener's process, so the alert holds the script until it is answered
+              const returned = yield* page.evaluateInMainWorld(() => {
+                const popup = window.open("")!
+                popup.alert("hello")
+                popup.close()
+                return 1
+              }).pipe(Page.withUserGesture)
+              assert.strictEqual(returned, 1)
+              const close = yield* closes
+              assert.strictEqual(close.dialog.message, "hello")
+              assert.strictEqual(close.decidedBy._tag, "Policy")
             }))
           }),
         timeout
