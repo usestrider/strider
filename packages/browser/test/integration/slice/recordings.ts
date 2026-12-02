@@ -710,7 +710,7 @@ export const recordings = (name: string, backend: Layer.Layer<Browser.Browser, u
             const [entry]: ReadonlyArray<HarEntry & { readonly startedDateTime: string }> = JSON.parse(
               fs.readFileSync(out, "utf8")
             ).log.entries
-            const startedAt = Date.parse(entry.startedDateTime)
+            const startedAt = Date.parse(entry!.startedDateTime)
             assert.isTrue(
               startedAt < unblockedAt - 100,
               `started ${startedAt - unblockedAt} ms from the host's unblocking`
