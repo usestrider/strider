@@ -827,6 +827,90 @@ export const recordings = (name: string, backend: Layer.Layer<Browser.Browser, u
         timeout
       )
 
+      it.effect("records the request a route changed, as it was sent", () =>
+        Effect.gen(function*() {
+          const served = yield* site
+          const out = path.join(directory(), "changed.har")
+          // A backend that can't send a fetch to a new URL refuses the whole change, so there only the rest changes
+          const target = (yield* fullySupports("interception.continueUrl")) ? "/echo?to" : "/echo?from"
+          const sent = yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* Browser.newPage()
+            const har = yield* Har.record(page, { content: "embed", url: "**/echo*", inFlightAtStop: "wait" })
+            yield* page.goto(`${served.origin}/cookie`, { waitUntil: "load" })
+            yield* page.route("**/echo?from", () =>
+              Route.continueWith((request) =>
+                request.pipe(
+                  HttpClientRequest.setUrl(`${served.origin}${target}`),
+                  HttpClientRequest.setMethod("POST"),
+                  HttpClientRequest.setHeader("x-changed", "yes"),
+                  HttpClientRequest.bodyText("changed=1")
+                )
+              ))
+            const sent = yield* page.evaluateInMainWorld(() => fetch("/echo?from").then((response) => response.json()))
+            yield* har.entries.waitFor((count) => count === 1)
+            yield* har.exportHar(out, { include: ["requestBodies"] })
+            return sent as { readonly method: string; readonly url: string; readonly body: string }
+          }))
+          // The site got the changed request
+          assert.deepStrictEqual([sent.method, sent.url, sent.body], ["POST", target, "changed=1"])
+          const [entry]: ReadonlyArray<
+            HarEntry & {
+              readonly request: { readonly method: string; readonly postData?: { readonly text: string } }
+            }
+          > = JSON.parse(fs.readFileSync(out, "utf8")).log.entries
+          assert.deepStrictEqual(
+            [
+              entry!.request.url,
+              entry!.request.method,
+              entry!.request.headers.find((header) => header.name.toLowerCase() === "x-changed")?.value,
+              entry!.request.postData?.text
+            ],
+            [`${served.origin}${target}`, "POST", "yes", "changed=1"]
+          )
+        }), timeout)
+
+      it.effect(
+        "replays a HAR recorded through a route that changed the request, without the route",
+        () =>
+          Effect.gen(function*() {
+            const served = yield* site
+            const file = path.join(directory(), "routed.har")
+            const target = (yield* fullySupports("interception.continueUrl")) ? "/echo?to" : "/echo?from"
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* Browser.newPage()
+              const har = yield* Har.record(page, { content: "embed", url: "**/echo*", inFlightAtStop: "wait" })
+              yield* page.goto(`${served.origin}/cookie`, { waitUntil: "load" })
+              yield* page.route("**/echo?from", () =>
+                Route.continueWith((request) =>
+                  request.pipe(
+                    HttpClientRequest.setUrl(`${served.origin}${target}`),
+                    HttpClientRequest.bodyText("11")
+                  )
+                ))
+              yield* page.evaluateInMainWorld(() => fetch("/echo?from", { method: "POST", body: "1" }).then(() => true))
+              yield* har.entries.waitFor((count) => count === 1)
+              yield* har.exportHar(file, { include: ["requestBodies"] })
+            }))
+            // The recording's answer, told apart from the site's
+            const log = JSON.parse(fs.readFileSync(file, "utf8"))
+            for (const entry of log.log.entries) entry.response.content.text = "recorded"
+            fs.writeFileSync(file, JSON.stringify(log))
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* Browser.newPage()
+              yield* page.goto(`${served.origin}/cookie`)
+              yield* page.route("**/echo*", yield* Route.fromHar(file).pipe(Effect.provide(NodeFileSystem.layer)))
+              // The request as the route sent it is the one the recording answers
+              const answer = yield* page.evaluateInMainWorld(
+                (url: string) =>
+                  fetch(url, { method: "POST", body: "11" }).then((response) => response.text(), () => "failed"),
+                target
+              )
+              assert.strictEqual(answer, "recorded")
+            }))
+          }),
+        timeout
+      )
+
       it.effect(
         "writes an attached HAR's bodies into resourcesDir and replays them from there",
         () =>
