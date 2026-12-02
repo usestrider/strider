@@ -3152,7 +3152,7 @@ export const contents = (
                   Expect.toSatisfy(() =>
                     true
                   ),
-                  Deadline.within("300 millis")
+                  Deadline.within("1 second")
                 )
               )
             ) as unknown as Expect.ExpectationFailed
@@ -3163,7 +3163,7 @@ export const contents = (
               yield* Effect.exit(
                 page.getByRole("button", { name: "Sav", exact: true }).pipe(
                   Expect.toSatisfy(() => true),
-                  Deadline.within("300 millis")
+                  Deadline.within("1 second")
                 )
               )
             ) as unknown as Expect.ExpectationFailed
