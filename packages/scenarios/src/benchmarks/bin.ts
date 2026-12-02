@@ -56,7 +56,7 @@ if (config.help) {
 `)
   process.exit(0)
 }
-if (config.only !== undefined && !names.includes(config.only)) throw new Error(`Unknown benchmark: ${config.only}`)
+if (config.only !== undefined && !config.only.split(",").every((name) => names.includes(name))) throw new Error(`Unknown benchmark: ${config.only}`)
 if (process.env["STRIDER_ENVIRONMENT"] !== "nix-integration" || !process.env["STRIDER_CHROMIUM"]) {
   throw new Error("Run `pnpm bench`, which enters the pinned Nix integration environment")
 }
