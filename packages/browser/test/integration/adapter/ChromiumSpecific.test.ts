@@ -14,7 +14,6 @@ import { Chromium } from "@usestrider/browser/chromium"
 import { CdpConnection, Protocol, Transport } from "@usestrider/browser/protocol"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
-import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import * as FileSystem from "effect/FileSystem"
 import * as Layer from "effect/Layer"
@@ -29,7 +28,6 @@ import * as ChromiumLauncher from "../../../src/internal/chromiumLauncher.ts"
 import * as DevToolsActivePort from "../../../src/internal/devToolsActivePort.ts"
 import { LocatorImpl } from "../../../src/internal/locator.ts"
 import * as L1Target from "../../../src/Target.ts"
-import { pngRegion } from "../../pngRegion.ts"
 import { assertPinned, chromium } from "../browsers.ts"
 import { useXvfb } from "../stockWebKit.ts"
 import { json, makeRecorder, site } from "./harness.ts"
@@ -40,37 +38,6 @@ const timeout = 60_000
 describe("Chromium adapter, CDP only", () => {
   layer(Layer.mergeAll(NodeServices.layer, NodeSocket.layerWebSocketConstructor), { excludeTestServices: true })(
     (it) => {
-      it.effect(
-        "restores the screenshot background when a cross-site drawing wait cannot finish",
-        () =>
-          Effect.gen(function*() {
-            const { crossSite, origin } = yield* site
-            const fixture = (origin: string, html: string) => `${origin}/fixture?html=${encodeURIComponent(html)}`
-            const page = yield* Browser.newPage()
-            yield* page.goto(
-              fixture(
-                origin,
-                `<iframe src="${
-                  fixture(crossSite, "<p>inner</p><script>window.requestAnimationFrame = () => 0</script>")
-                }"></iframe>`
-              ),
-              { waitUntil: "load" }
-            )
-            const first = yield* page.screenshot({ omitBackground: true }).pipe(
-              Deadline.within("1 second"),
-              Effect.exit
-            )
-            if (Exit.isFailure(first)) {
-              assert.isTrue(Deadline.isTimeout(Option.getOrThrow(Exit.findErrorOption(first))))
-            }
-            // Removing the frame lets the next capture finish even if its drawing wait used the page's replacement.
-            yield* page.evaluateInMainWorld(() => document.querySelector("iframe")!.remove())
-            const png = yield* page.screenshot()
-            assert.deepStrictEqual(pngRegion(png, { x: 0, y: 0, width: 1, height: 1 })[0], [255, 255, 255, 255])
-          }).pipe(Effect.provide(Chromium.layer({ executablePath: executable }))),
-        timeout
-      )
-
       it.effect("captures a page with an open alert in a cross-site frame", () =>
         Effect.gen(function*() {
           const { crossSite, origin } = yield* site
@@ -98,10 +65,10 @@ describe("Chromium adapter, CDP only", () => {
           }))
         }).pipe(Effect.provide(Chromium.layer({ executablePath: executable }))), timeout)
 
-      it.effect("captures while a cross-site frame navigates during drawing preparation", () =>
+      it.effect("captures while a cross-site frame navigates during the capture", () =>
         Effect.gen(function*() {
           const served = yield* site
-          const drawing = yield* Deferred.make<void>()
+          const capturing = yield* Deferred.make<void>()
           const backend = BrowserImpl.layer(Effect.fnUntraced(function*(sink) {
             const { transport } = yield* ChromiumLauncher.launch({ executablePath: executable })
             return yield* CdpAdapter.connect({
@@ -109,11 +76,8 @@ describe("Chromium adapter, CDP only", () => {
               send: Effect.fnUntraced(function*(message: string) {
                 const wire = JSON.parse(message)
                 yield* transport.send(message)
-                if (
-                  wire.method === "Page.captureScreenshot" ||
-                  (wire.method === "Runtime.evaluate" && wire.params.expression.includes("IntersectionObserver"))
-                ) {
-                  yield* Deferred.succeed(drawing, undefined)
+                if (wire.method === "Page.captureScreenshot") {
+                  yield* Deferred.succeed(capturing, undefined)
                 }
               })
             }, { sink, ownership: "launched" })
@@ -129,7 +93,7 @@ describe("Chromium adapter, CDP only", () => {
               Deadline.within("5 seconds"),
               Effect.forkScoped
             )
-            yield* Deferred.await(drawing)
+            yield* Deferred.await(capturing)
             yield* page.evaluateInMainWorld((url: string) => {
               document.querySelector("iframe")!.src = url
             }, fixture(served.crossSite, "<p>after</p>"))

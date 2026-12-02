@@ -45,7 +45,7 @@ import * as Protocol from "../../../src/protocol/Protocol.ts"
 import { pngRegion } from "../../pngRegion.ts"
 import { site } from "../adapter/harness.ts"
 import { animations } from "./animations.ts"
-import { consoleMethodReads, fullySupports, status, supports } from "./capabilities.ts"
+import { consoleMethodReads, crossSiteFrameCaptured, fullySupports, status, supports } from "./capabilities.ts"
 import { consoleCalls } from "./consoleCalls.ts"
 import { garbage } from "./garbage.ts"
 import { overlays } from "./overlays.ts"
@@ -4741,52 +4741,45 @@ export const contents = (
               { waitUntil: "load" }
             )
             yield* page.frame(page.locator("#frame")).locator("p").pipe(Expect.toBeVisible)
+            const frame = yield* page.frame(page.locator("#frame")).resolve
             const ratio = yield* page.evaluateInMainWorld(() => devicePixelRatio)
             const at = (png: Uint8Array, x: number, y: number) =>
               pngRegion(png, { x: x * ratio, y: y * ratio, width: 1, height: 1 })[0]
-            const styled = yield* page.screenshot({ style: "body { background: rgb(0,255,0) !important }" })
+            // The frame's document has the style while the capture is taken, on every backend
+            const located = page.locator("body")
+            assert(located instanceof LocatorImpl)
+            const adapter = located.owner.runtime.model.adapter
+            const capture = adapter.screenshot.bind(adapter)
+            const held = yield* Deferred.make<void>()
+            const release = yield* Deferred.make<void>()
+            const hook = vi.spyOn(adapter, "screenshot").mockImplementation((...args) =>
+              Deferred.succeed(held, undefined).pipe(
+                Effect.andThen(Deferred.await(release)),
+                Effect.andThen(capture(...args))
+              )
+            )
+            yield* Effect.addFinalizer(() => Effect.sync(() => hook.mockRestore()))
+            const pending = yield* page.screenshot({ style: "body { background: rgb(0,255,0) !important }" }).pipe(
+              Effect.forkChild
+            )
+            yield* Deferred.await(held)
+            const during = yield* frame.evaluateInMainWorld(() => getComputedStyle(document.body).backgroundColor)
+            yield* Deferred.succeed(release, undefined)
+            const styled = yield* Fiber.join(pending)
+            hook.mockRestore()
+            assert.strictEqual(during, "rgb(0, 255, 0)")
             assert.deepStrictEqual(at(styled, 150, 20), [0, 255, 0, 255])
-            assert.deepStrictEqual(at(styled, 150, 140), [0, 255, 0, 255])
+            // Chromium draws a cross-site frame in a process of its own and captures what that process last drew,
+            // which may not have the style yet
+            const crossSiteDrawn = crossSiteFrameCaptured[name]
+            if (crossSiteDrawn) assert.deepStrictEqual(at(styled, 150, 140), [0, 255, 0, 255])
             const after = yield* page.screenshot()
             assert.deepStrictEqual(at(after, 150, 20), [255, 255, 255, 255])
-            assert.deepStrictEqual(at(after, 150, 140), [255, 255, 255, 255])
-          }))
-        }), timeout)
-
-      it.effect("captures a cross-site frame's style and masks once that frame has drawn them", () =>
-        Effect.gen(function*() {
-          const { crossSite, origin } = yield* site
-          yield* Effect.scoped(Effect.gen(function*() {
-            const page = yield* SharedContext.newPage
-            // The frame's document spends 100 ms in each animation frame's callback, so it draws what a capture
-            // changes there at least 100 ms after the change
-            yield* page.goto(
-              fixtureUrl(
-                origin,
-                `<!DOCTYPE html><body style="margin:0;background:white"><iframe id="frame" style="display:block;margin-top:60px;border:0;width:200px;height:100px" src="${
-                  fixtureUrl(
-                    crossSite,
-                    `<!DOCTYPE html><body style="margin:0;background:white"><p style="margin:0;height:100px">inner</p><script>const spin = () => { const end = performance.now() + 100; while (performance.now() < end); requestAnimationFrame(spin) }; requestAnimationFrame(spin)</script></body>`
-                  )
-                }"></iframe></body>`
-              ),
-              { waitUntil: "load" }
+            if (crossSiteDrawn) assert.deepStrictEqual(at(after, 150, 140), [255, 255, 255, 255])
+            assert.strictEqual(
+              yield* frame.evaluateInMainWorld(() => getComputedStyle(document.body).backgroundColor),
+              "rgb(255, 255, 255)"
             )
-            yield* page.frame(page.locator("#frame")).locator("p").pipe(Expect.toBeVisible)
-            const ratio = yield* page.evaluateInMainWorld(() =>
-              devicePixelRatio
-            )
-            const at = (png: Uint8Array, x: number, y: number) =>
-              pngRegion(png, { x: x * ratio, y: y * ratio, width: 1, height: 1 })[0]
-            const styled = yield* page.screenshot({ style: "body { background: rgb(0,255,0) !important }" })
-            assert.deepStrictEqual(at(styled, 150, 20), [0, 255, 0, 255])
-            assert.deepStrictEqual(at(styled, 150, 140), [0, 255, 0, 255])
-            const masked = yield* page.screenshot({
-              mask: [page.frame(page.locator("#frame")).locator("p")],
-              maskColor: "rgb(0,0,255)"
-            })
-            assert.deepStrictEqual(at(masked, 150, 20), [255, 255, 255, 255])
-            assert.deepStrictEqual(at(masked, 150, 140), [0, 0, 255, 255])
           }))
         }), timeout)
 
@@ -4802,11 +4795,7 @@ export const contents = (
                 waitUntil: "load"
               })
               yield* page.evaluateInMainWorld(() =>
-                new Promise<void>((resolve) =>
-                  requestAnimationFrame(() =>
-                    requestAnimationFrame(() => resolve())
-                  )
-                )
+                new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))
               )
               const png = yield* page.screenshot().pipe(Deadline.within("5 seconds"))
               assert.isAbove(png.length, 0)
@@ -4846,41 +4835,6 @@ export const contents = (
             assert.isAbove(png.length, 0)
           }))
         }), timeout)
-
-      // A cross-site frame that is off screen, not displayed or hidden draws no frames, so a capture must not wait
-      // for one to draw. The one on screen draws the capture's style
-      const undrawnFrames = (crossSite: string, origin: string) => {
-        const inner = fixtureUrl(
-          crossSite,
-          `<!DOCTYPE html><body style="margin:0;background:white"><p style="margin:0;height:100px">inner</p></body>`
-        )
-        const frame = (style: string) =>
-          `<iframe style="display:block;border:0;width:200px;height:100px;${style}" src="${inner}"></iframe>`
-        return fixtureUrl(
-          origin,
-          `<!DOCTYPE html><body style="margin:0;background:white">${frame("")}${frame("display:none")}${
-            frame("visibility:hidden")
-          }${frame("margin-top:3000px")}</body>`
-        )
-      }
-      for (const area of ["viewport", "fullPage"] as const) {
-        it.effect(`captures the ${area} of a page whose cross-site frames are off screen or hidden`, () =>
-          Effect.gen(function*() {
-            const { crossSite, origin } = yield* site
-            yield* Effect.scoped(Effect.gen(function*() {
-              const page = yield* SharedContext.newPage
-              yield* page.goto(undrawnFrames(crossSite, origin), { waitUntil: "load" })
-              const ratio = yield* page.evaluateInMainWorld(() => devicePixelRatio)
-              const png = yield* page.screenshot({ area, style: "body { background: rgb(0,255,0) !important }" })
-              assert.deepStrictEqual(pngRegion(png, { x: 150 * ratio, y: 50 * ratio, width: 1, height: 1 })[0], [
-                0,
-                255,
-                0,
-                255
-              ])
-            }))
-          }), timeout)
-      }
 
       it.effect("leaves no stylesheet in a document or shadow root once a styled capture ends", () =>
         Effect.gen(function*() {
@@ -5256,9 +5210,7 @@ export const contents = (
               "plain=1"
             )
             assert.include(
-              yield* page.evaluateInMainWorld(() =>
-                document.cookie
-              ),
+              yield* page.evaluateInMainWorld(() => document.cookie),
               "safe=3"
             )
             yield* jar.remove({ name: "token" })

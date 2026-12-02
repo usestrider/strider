@@ -147,3 +147,13 @@ export const requestCausesInPart: Readonly<Record<string, "other" | "noColumn">>
   Firefox: "other",
   WebKit: "noColumn"
 }
+
+/**
+ * Whether a capture shows what was changed in a cross-site frame just before it, such as the capture's own style:
+ * Chromium draws such a frame in a process of its own and captures what that process last drew.
+ */
+export const crossSiteFrameCaptured: Readonly<Record<"Chromium" | "Firefox" | "WebKit", boolean>> = {
+  Chromium: false,
+  Firefox: true,
+  WebKit: true
+}
