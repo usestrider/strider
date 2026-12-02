@@ -13,11 +13,80 @@ import type * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import * as Urls from "../urls.ts"
 import * as Carry from "./carry.ts"
-import type { ContextEntry, DocumentEntry, NavigableEntry, NavigationEntry, RealmEntry, State } from "./state.ts"
+import * as Cleanup from "./cleanup.ts"
+import { applyCache } from "./declare.ts"
+import type {
+  CacheHold,
+  ContextEntry,
+  DocumentEntry,
+  NavigableEntry,
+  NavigationEntry,
+  RealmEntry,
+  State
+} from "./state.ts"
 import * as SystemAccess from "./systemAccess.ts"
 import * as Windows from "./windows.ts"
 
 // ── Ending things ─────────────────────────────────────────────────────────────────────────────────────────
+
+/**
+ * Ends the reload past the cache holding the navigable's cache bypassed, if `owns` it: true when one ended. The
+ * cache behavior it leaves is owed until a `restoreCache` started after it completes.
+ */
+export const endCacheHold = (
+  state: State,
+  navigable: NavigableEntry,
+  owns: (hold: CacheHold) => boolean = () => true
+): boolean => {
+  const hold = state.cache.reloads.get(navigable.bidi)
+  if (hold === undefined || !owns(hold)) return false
+  state.cache.reloads.delete(navigable.bidi)
+  state.cache.ended++
+  return true
+}
+
+/**
+ * Sets the cache behavior the declarations say, and once it is in force records the holds ended before it as
+ * restored. One that fails or is interrupted records nothing, so the next navigation command restores it again.
+ */
+export const restoreCache = (state: State) =>
+  Effect.suspend(() => {
+    const through = state.cache.ended
+    return Effect.andThen(
+      applyCache(state),
+      Effect.sync(() => {
+        if (through > state.cache.restored) state.cache.restored = through
+      })
+    )
+  })
+
+/**
+ * Ends the hold from the fold, and returns the page to what its declarations say once the fold is delivered. A
+ * navigation command Strider sends waits for that first (`settleCache`), so it never starts under a hold that ended.
+ */
+export const releaseCacheHold = (state: State, navigable: NavigableEntry, owns?: (hold: CacheHold) => boolean) => {
+  if (!endCacheHold(state, navigable, owns)) return
+  state.buffer.later(
+    restoreCache(state).pipe(
+      Effect.catch((error) =>
+        Cleanup.sessionEnded(error) ? Effect.void : Effect.logWarning(
+          `BiDi could not restore the cache behavior of ${navigable.bidi} after a reload past the cache`,
+          error
+        )
+      )
+    )
+  )
+}
+
+/**
+ * Before a navigation command: ends the page's hold, which the navigation replaces, and restores the cache behavior
+ * every ended hold leaves unless it is known in force.
+ */
+export const settleCache = (state: State, navigable: NavigableEntry) =>
+  Effect.suspend(() => {
+    endCacheHold(state, navigable)
+    return state.cache.restored < state.cache.ended ? Kit.protocol(restoreCache(state)) : Effect.void
+  })
 
 /**
  * The id a navigable not yet known will take, so a popup listed before its opener can name it, held for as long as
@@ -88,6 +157,12 @@ export const endNavigation = (
       if (outcome._tag === "SameDocument") finishRestoration(navigation.navigable)
       else cancelRestoration(navigation.navigable)
     }
+    // A reload past the cache holds it until its document loads; any other outcome ends the hold
+    const hold = state.cache.reloads.get(navigation.navigable.bidi)
+    if (hold?.navigation === navigation.id) {
+      if (outcome._tag === "Committed") hold.document = outcome.document
+      else releaseCacheHold(state, navigation.navigable)
+    }
     if (outcome._tag === "Failed" && Option.isNone(outcome.errorDocument)) {
       navigation.navigable.failedNavigation = {
         id: navigation.id,
@@ -123,6 +198,7 @@ export const removeNavigable = (
 ) =>
   Kit.removeNavigable(state.buffer, navigable, reason, evidence, (navigable, reason) => {
     cancelRestoration(navigable)
+    state.cache.reloads.delete(navigable.bidi)
     if (navigable.page === navigable) Carry.dropPage(state, navigable.bidi)
     for (const [key, request] of state.requests) {
       if (request.navigable === navigable) navigable.context.proxyAttempts?.delete(key)
@@ -264,6 +340,8 @@ export const startNavigation = (
   // An unannounced terminal event can be older than a navigation already in flight,
   // even when its command reply supplied an identity. Only a start supersedes that navigation.
   if (!sameDocument && taken !== null) {
+    // Another navigation of the page ends a reload's hold on the cache, which the reload's own keeps
+    releaseCacheHold(state, navigable, (hold) => hold.navigation !== navigation.id)
     // A navigable has one cross-document navigation at a time: a new one replaces the one in flight
     for (const pending of Array.from(navigable.navigations.values())) {
       if (!pending.sameDocument) {
