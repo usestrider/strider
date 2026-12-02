@@ -1372,6 +1372,48 @@ describe("Chromium claims", () => {
           assert.deepStrictEqual(exit.value, ["Unknown"])
         }), 90_000)
 
+      it.effect("a claim after Unknown context recovery keeps cancelChallenges", () =>
+        Effect.gen(function*() {
+          const browser = yield* launch.pipe(Effect.map(staleTargetMetadata))
+          const { origin } = yield* serve
+          const baseline = yield* targetBaseline(browser)
+          const old = yield* Scope.make()
+          yield* Effect.addFinalizer(() => Scope.close(old, Exit.void))
+          const services = yield* Layer.buildWithScope(browser.connect, old)
+          const { claim, target } = yield* Effect.gen(function*() {
+            const context = yield* api.UserContext.create({
+              reclaimable: true,
+              dialogs: "leaveOpen",
+              cancelChallenges: true
+            })
+            const page = yield* context.newPage
+            const target = yield* newTarget(browser, baseline)
+            yield* page.goto(`${origin}/context-blocked`)
+            return { claim: yield* api.UserContext.claim(context), target }
+          }).pipe(Scope.provide(old), Effect.provide(services))
+          yield* handoff(old)
+          const { sessionId } = yield* Target.attachToTarget({ targetId: target.targetId, flatten: true }).pipe(
+            Protocol.on(browser.observer.browser)
+          )
+          const session = yield* browser.observer.session(sessionId)
+          const CdpPage = yield* Effect.promise(() => import("@usestrider/browser/cdp/Page"))
+          yield* CdpPage.enable().pipe(Protocol.on(session))
+          const opened = yield* Stream.runHead(yield* session.subscribe(CdpPage.javascriptDialogOpening)).pipe(
+            Effect.forkChild
+          )
+          yield* Runtime.evaluate({ expression: "setTimeout(() => confirm('blocked'), 0); undefined" }).pipe(
+            Protocol.on(session)
+          )
+          yield* Fiber.join(opened)
+          yield* Effect.scoped(Effect.gen(function*() {
+            const { context, found } = yield* api.UserContext.reclaim(claim, { observationTimeout: 100 })
+            assert.deepStrictEqual(found.pages.map((page) => page.found._tag), ["Unknown"])
+            // Another handoff must carry the same setting even though recovery couldn't apply declarations.
+            const next = yield* api.UserContext.claim(context)
+            assert.strictEqual(next, claim, "the next claim must preserve the context's challenge setting")
+          })).pipe(Effect.provide(browser.connect))
+        }), 60_000)
+
       it.effect("context SIGKILL recovery leaves a proved-open dialog untouched", () =>
         Effect.gen(function*() {
           const browser = yield* launch.pipe(Effect.map(staleTargetMetadata))
