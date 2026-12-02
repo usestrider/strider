@@ -643,6 +643,41 @@ export const conformance = (backend: Backend) =>
             assert.isTrue(yield* evaluate(world, page, "() => navigator.userActivation.isActive", true))
           }), timeout)
 
+        it.effect("evaluates a primitive as a handle to its value, which passes back as the same value", () =>
+          Effect.gen(function*() {
+            const world = yield* setup(backend)
+            const { page } = yield* newPage(world)
+            yield* gotoLoaded(world, page, `${world.site.origin}/form`)
+            const realm = yield* mainRealm(world, page)
+            const primitives: ReadonlyArray<readonly [string, Adapter.RemoteValue]> = [
+              ["Infinity", { type: "number", value: "Infinity" }],
+              ["-Infinity", { type: "number", value: "-Infinity" }],
+              ["NaN", { type: "number", value: "NaN" }],
+              ["-0", { type: "number", value: "-0" }],
+              ["7n", { type: "bigint", value: "7" }],
+              ["null", { type: "null" }],
+              ["undefined", { type: "undefined" }]
+            ]
+            for (const [source, expected] of primitives) {
+              const held = yield* world.adapter.evaluate(realm, {
+                functionDeclaration: `() => ${source}`,
+                arguments: [],
+                awaitPromise: false,
+                result: "handle",
+                userActivation: false
+              })
+              assert.deepStrictEqual(held, { _tag: "Value", value: expected }, source)
+              const same = yield* world.adapter.evaluate(realm, {
+                functionDeclaration: `(held) => Object.is(held, ${source})`,
+                arguments: [{ _tag: "Value", value: expected }],
+                awaitPromise: false,
+                result: "value",
+                userActivation: false
+              })
+              assert.deepStrictEqual(same, { _tag: "Value", value: { type: "boolean", value: true } }, source)
+            }
+          }), timeout)
+
         it.effect("dispatches input: a click and typing", () =>
           Effect.gen(function*() {
             const world = yield* setup(backend)
@@ -828,7 +863,9 @@ export const conformance = (backend: Backend) =>
             }
             // A node returned from one world is an argument in another
             if (yield* supports(world, "isolatedWorlds")) {
-              const committed = world.facts.all("DocumentCommitted").filter((fact) => fact.navigable === page).at(-1)!
+              const committed = world.facts.all("DocumentCommitted").filter((fact) =>
+                fact.navigable === page
+              ).at(-1)!
               const isolated = yield* world.adapter.realm(committed.document, {
                 _tag: "Isolated",
                 name: "conformance"
@@ -1528,7 +1565,8 @@ export const conformance = (backend: Backend) =>
             assert.deepStrictEqual(result.value, { type: "string", value: "Strider" })
             const closed = yield* world.facts.when("PromptClosed")
             assert.strictEqual(closed.outcome._tag, "Accepted")
-            yield* world.facts.when("ObligationEnded", (fact) => fact.obligation === opened.obligation)
+            yield* world.facts.when("ObligationEnded", (fact) =>
+              fact.obligation === opened.obligation)
           }), timeout)
 
         it.effect("intercepts requests: fulfill, fail, continue with new headers", () =>
@@ -1544,7 +1582,8 @@ export const conformance = (backend: Backend) =>
             const fulfilled = yield* evaluate(world, page, "() => fetch('/json').then((r) => r.text())").pipe(
               Effect.forkChild
             )
-            const first = yield* world.facts.when("ObligationOpened", (fact) => fact.subject._tag === "PausedRequest")
+            const first = yield* world.facts.when("ObligationOpened", (fact) =>
+              fact.subject._tag === "PausedRequest")
             assert(first.subject._tag === "PausedRequest")
             assert.strictEqual(first.subject.request.url, `${world.site.origin}/json`)
             yield* world.adapter.resolve(first.obligation, {
