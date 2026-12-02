@@ -119,6 +119,15 @@ for (
         60_000
       )
 
+      it.effect("routes a link-local destination through the proxy", () =>
+        Effect.gen(function*() {
+          const local = yield* proxy()
+          const page = yield* Browser.newPage(options(local.address))
+          // The proxy answers 502 for any host but proxy.test; a direct connection to the address has no route
+          yield* page.goto("http://169.254.3.4/link-local").pipe(Deadline.within("5 seconds"), Effect.exit)
+          assert.isTrue(local.requests.some((request) => request.url === "http://169.254.3.4/link-local"))
+        }), 60_000)
+
       it.effect("routes HTTPS through CONNECT and retains certificate verification", () =>
         Effect.gen(function*() {
           const secure = yield* tlsSite
