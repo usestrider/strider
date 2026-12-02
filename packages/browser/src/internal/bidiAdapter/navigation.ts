@@ -227,6 +227,7 @@ const started = (state: State, navigable: NavigableEntry, params: BrowsingContex
     pending.some((entry) => [...entry.starts.values()].some((timestamp) => params.timestamp < timestamp))
   ) return
   // A document request this identity sent before its start is its own, so it separates it from any other
+  // pending navigation to the same URL, which would otherwise take this start as its restart
   const early = navigable.earlyDocumentRequests.get(params.navigation)
   navigable.earlyDocumentRequests.delete(params.navigation)
   const previous = pending.length === 1 ? pending[0] : undefined
@@ -301,10 +302,6 @@ const resolveTerminals = (state: State, navigable: NavigableEntry) => {
     if (matchesFailure) navigable.failedNavigation = undefined
   }
   if (navigable.navigationCommands.size === 0 && navigable.pendingTerminals.length === 0) {
-    // An early document request whose identity never started is forgotten once the request is
-    for (const [bidi, early] of navigable.earlyDocumentRequests) {
-      if (state.requests.get(early.request.bidi) !== early.request) navigable.earlyDocumentRequests.delete(bidi)
-    }
     for (const [bidi, navigation] of navigable.navigations) {
       if (!navigation.ended) continue
       navigable.navigations.delete(bidi)

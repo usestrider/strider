@@ -366,6 +366,11 @@ export const make = (options: {
       if (request === undefined || !Deferred.isDoneUnsafe(request.finished)) return
       requests.delete(key)
       for (let hop = 0; hop <= request.redirects; hop++) hops.delete(options.ids.hop(request.id, hop))
+      // A document request whose navigation never started leaves with it, whatever the navigable does next
+      const early = request.navigable?.earlyDocumentRequests
+      if (early !== undefined) {
+        for (const [bidi, entry] of early) if (entry.request === request) early.delete(bidi)
+      }
       // A redirect a fetch doesn't follow completes as a followed one does, so its carried change ends here
       Carry.drop(state, key)
     }),
