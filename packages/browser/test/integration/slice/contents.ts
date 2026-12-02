@@ -4918,11 +4918,7 @@ export const contents = (
             const hook = vi.spyOn(adapter, "screenshot").mockImplementation(() =>
               Deferred.succeed(ready, undefined).pipe(Effect.andThen(Effect.never))
             )
-            yield* Effect.addFinalizer(() =>
-              Effect.sync(() =>
-                hook.mockRestore()
-              )
-            )
+            yield* Effect.addFinalizer(() => Effect.sync(() => hook.mockRestore()))
             const pending = yield* page.screenshot().pipe(Effect.forkChild)
             yield* Deferred.await(ready)
             yield* page.locator("#second").focus()
@@ -4993,7 +4989,9 @@ export const contents = (
               { waitUntil: "load" }
             )
             yield* page.locator("#field").focus()
-            const ratio = yield* page.evaluateInMainWorld(() => devicePixelRatio)
+            const ratio = yield* page.evaluateInMainWorld(() =>
+              devicePixelRatio
+            )
             // Each capture of the field's box, a blink apart, so a caret that shows in any of them is seen
             for (let i = 0; i < 6; i++) {
               const png = yield* page.screenshot()
