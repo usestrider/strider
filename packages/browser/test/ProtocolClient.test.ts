@@ -973,6 +973,58 @@ describe("ProtocolClient", () => {
       assert.strictEqual(attached[2], second)
     }))
 
+  it.effect("resolves a replayed attach as of itself when the parent's sync fails after the key is reused", () =>
+    Effect.gen(function*() {
+      const browser = yield* makeBrowser
+      const failure = yield* Deferred.make<void, string>()
+      const attached: Array<ProtocolClient.Session | undefined> = []
+      let control!: ProtocolClient.FoldControl
+      const client = yield* ProtocolClient.make(browser.transport, CdpWire.wire, {
+        fold: (value) => {
+          control = value
+          return {
+            events: new Map([[Target.attachedToTarget.method, Target.attachedToTarget]]),
+            apply: (parent, _method, params) =>
+              Effect.sync(() => {
+                const key = (params as Target.AttachedToTargetParams).sessionId as string as Protocol.SessionKey
+                const session = control.session(key)
+                if (key === "P") {
+                  control.sync(
+                    session!,
+                    Deferred.await(failure).pipe(Effect.as({ through: 0, apply: Effect.void }))
+                  )
+                } else if (parent.key === "P") attached.push(session)
+              }),
+            lost: () => Effect.void,
+            ended: () => Effect.void
+          }
+        }
+      })
+      const child = (method: string, params: object) => browser.receive({ method, params, sessionId: "P" })
+      const attachChild = child("Target.attachedToTarget", {
+        sessionId: "S1",
+        targetInfo: { targetId: "T-S1", type: "worker", title: "", url: "about:blank", attached: true },
+        waitingForDebugger: false
+      })
+      const parent = yield* attach(browser, client, "P")
+      // The parent's sync holds the child's attach and detach, and then the parent's end. The key is reused by a
+      // session attached at the root, which outlives the parent.
+      yield* attachChild
+      yield* child("Target.detachedFromTarget", { sessionId: "S1", targetId: "T-S1" })
+      yield* browser.delivered
+      const second = yield* attach(browser, client, "S1")
+      yield* browser.receive({ method: "Target.detachedFromTarget", params: { sessionId: "P", targetId: "T-P" } })
+      yield* browser.delivered
+      assert.deepStrictEqual(attached, [])
+      // With no snapshot, the held attach folds on its own, as of itself: it never finds the session that reused its
+      // key, even though that one is still attached
+      yield* Deferred.fail(failure, "the target is gone")
+      yield* parent.ended
+      assert.strictEqual(client.session("S1" as Protocol.SessionKey), second)
+      assert.strictEqual(attached.length, 1)
+      assert.notStrictEqual(attached[0], second)
+    }))
+
   it.effect("keeps held events in the model when two pending syncs complete after the end", () =>
     Effect.gen(function*() {
       const browser = yield* makeBrowser
