@@ -338,6 +338,33 @@ export const launchedDefaultContext = (
         }).pipe(Effect.scoped), timeout)
     })
 
+    it.effect("closes every page of the launch, its startup page included, and opens and drives a new one", () =>
+      Effect.gen(function*() {
+        const origin = `http://127.0.0.1:${yield* plain}`
+        const context = yield* Layer.build(launch({}))
+        yield* Effect.gen(function*() {
+          const browser = yield* Browser.Browser
+          const defaultContext = yield* browser.defaultContext.control
+          yield* defaultContext.pages.waitFor((pages) =>
+            pages.length > 0
+          )
+          // Every page the browser has: the startup page is its only tab, so closing it closes the last one
+          for (const page of yield* defaultContext.pages) {
+            yield* page.close()
+            assert.strictEqual(
+              yield* page.closed.pipe(Effect.map((reason) =>
+                reason._tag
+              )),
+              "PageClosed"
+            )
+          }
+          assert.deepStrictEqual(yield* browser.pages, [])
+          const page = yield* Browser.newPage()
+          assert.strictEqual(yield* load(page, `${origin}/`), "hello")
+          assert.strictEqual(yield* page.getByText("hi").readText, "hi")
+        }).pipe(Effect.provide(context))
+      }).pipe(Effect.scoped), timeout)
+
     it.effect("refuses a creation-only option the backend can't set at launch", () =>
       Effect.gen(function*() {
         const error = yield* Layer.build(launch({ requestTiming: true })).pipe(Effect.flip)
