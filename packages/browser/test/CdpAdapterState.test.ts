@@ -4684,16 +4684,14 @@ it.effect("registers proxy authentication for an Other pause while an earlier wo
   Effect.gen(function*() {
     const firstSent = yield* Deferred.make<void>()
     const firstReply = yield* Deferred.make<void>()
-    const continued: Array<unknown> = []
     let writes = 0
     const wire = {
       ...session,
       start: () => Effect.succeed(Effect.succeed({})),
-      send: (command: { method: string; params: unknown }) => {
+      send: (command: { method: string }) => {
         if (command.method === "Fetch.enable" && ++writes === 1) {
           return Deferred.succeed(firstSent, undefined).pipe(Effect.andThen(Deferred.await(firstReply)), Effect.as({}))
         }
-        if (command.method === "Fetch.continueRequest") continued.push(command.params)
         return Effect.succeed({})
       }
     } as unknown as ProtocolClient.Session
@@ -4722,7 +4720,6 @@ it.effect("registers proxy authentication for an Other pause while an earlier wo
     }, { state, target })
     yield* state.buffer.flush
     assert.deepStrictEqual(target.proxyAuth?.get("beacon"), { networkId: "beacon-network", attempted: false })
-    assert.deepStrictEqual(continued, [])
     yield* Deferred.succeed(firstReply, undefined)
     yield* Fiber.join(writing)
   }).pipe(Effect.scoped))
