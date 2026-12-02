@@ -211,10 +211,20 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         }, "bidi:network.fetchError")
       } else if (params.errorText.includes("ABORTED")) {
         navigation.documentAborted = true
-      } else {
-        // Firefox hasn't finished the navigation: its error page is still to commit and its command to answer. A
-        // navigation sent now would race that error page, so the failure ends it once Firefox has
+      } else if (navigation.navigable.navigationCommands.has(navigation.id)) {
+        // Firefox hasn't finished a navigation whose command is unanswered: its error page is still to commit, and
+        // a navigation sent now would race it. The navigation ends at that commit, `navigationFailed`, or the
+        // command's reply, whichever comes first.
         navigation.fetchFailed = params.errorText
+      } else {
+        // With no command, Firefox may send nothing more: a request a route failed, or a redirect to a scheme it
+        // shows no error page for. An error page that still commits is reported as the document it created
+        endNavigation(
+          state,
+          navigation,
+          { _tag: "Failed", error: params.errorText, errorDocument: Option.none() },
+          "bidi:network.fetchError"
+        )
       }
     })
 
