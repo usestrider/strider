@@ -127,7 +127,12 @@ resume, or withholding Fetch decisions until the snapshot, both of which can dea
 
 
 **`PageAdded` comes before `PageReady`.** L1 needs a page's id while its gate runs, for declarations scoped to the
-page and for its opener's `Popup` event. So a page isn't held back until its gate finishes.
+page and for its opener's `Popup` event. So a page isn't held back until its gate finishes, with one exception: on
+Firefox, a new tab in a context with scripts off is added held until its `BrowsingContext.allowJavascript` switch
+reads back off, and published only at `PageReady`; if that confirmation fails, the page is never published, the
+waiters on it fail with a defect naming the switch, and the tab is closed. A page a caller can reach while its scripts
+may be on would break the guarantee a context opts into when it turns them off. Rejected: publishing it at once, as
+other pages are.
 
 **On CDP, popups are paused browser-wide or not at all.** Only auto-attach pauses a target before its scripts run.
 Discovering targets and attaching on `targetCreated` comes too late, so pausing per opener isn't possible.
@@ -596,19 +601,21 @@ correlation is released on completion or interruption, and all correlation state
 The one retained completed failure is not a live reservation and is cleared when its document arrives or a normal
 commit supersedes it after outstanding correlation finishes. No public operation or policy is added.
 
-BiDi wire navigation identities do not alone prove logical supersession. A delayed load whose timestamp predates
-an active start, or shares its millisecond, the resolution of Firefox's timestamps, and whose URL belongs to the current document can cause Firefox to allocate another identity.
-That load may arrive before the start it names, for a committed or an initial document; it is kept until the next
-start of any identity or the next commit, and counts only if that start is the identity's own and no earlier, so the
-correlation does not depend on the order the load and the start arrive in.
-With an existing document request, the same destination and no competing reservation, correlate that next start
-with the active logical navigation. A distinct document request for the new identity separates the navigations;
-command reservations always retain their separate ownership. This keeps request, commit and terminal outcome
-consistent without delaying observations. Starts older than an observed start or commit cannot supersede it.
+BiDi wire navigation identities do not alone prove logical supersession. Firefox can restart a navigation under
+another identity that sends no document request of its own and commits the first identity's response, as after a
+delayed load of the current document or over an interrupted load. A later start for the same destination, while
+one navigation is active with its document request and no competing reservation, is that navigation restarted:
+correlate it with the active logical navigation. A distinct document request for the new identity separates the
+navigations, since a real second navigation fetches its own document, even when Firefox sends that request before
+the identity's start; command reservations always retain their
+separate ownership. This keeps request, commit and terminal outcome consistent without delaying observations.
+A load stamped no later than a start of the identity it names belongs to the document before that start, since
+Firefox's timestamps are whole milliseconds. Starts older than an observed start or commit cannot supersede it.
 Release live aliases with their navigation's terminal correlation; document readiness keeps the correlated start
 bounds for the document's lifetime, and the retained completed failure keeps its identities until attribution.
 Rejected: treating every new wire identity as
-supersession, matching destinations alone, and using response status, retries or longer deadlines to hide the error.
+supersession, matching destinations alone, requiring one trigger of the restart (a delayed load) as evidence for it,
+and using response status, retries or longer deadlines to hide the error.
 
 
 
@@ -1442,6 +1449,18 @@ and restarting the native stream for an idle join, which disrupts existing consu
 
 A capability is native or `Unsupported`: native support uses a browser channel Strider speaks, and the capability table records why unavailable support is refused. A backend gains support only through an optional service explicitly provided to its browser layer, with the table reflecting that service and the caller's capability handle unchanged; Chromium's optional `VideoWriter` is the existing precedent. An emulation must be a separate capability with documented fidelity limits. A fallback between native and emulated capabilities must be the caller's explicit choice, and its result must identify which one it acquired. Separate capabilities preserve the meaning of native support while optional services let callers supply backend extensions consistently. Rejected: silent emulation fallback, which hides a fidelity drop and violates nothing implicit; and refusing all layering, which leaves callers to build inconsistent extensions themselves. Emulated authenticator and fallback APIs remain unbuilt, with their shapes undecided. This rule adds no Firefox channel: virtual authenticator acquisition on launched and attached Firefox remains `Unsupported`.
 
+## Firefox turns scripts off through its own switch, only when the launch allows system access
+
+Firefox has no WebDriver BiDi command to turn scripts off (`emulation.setScriptingEnabled` is unimplemented, Mozilla
+bug 1982564), so Strider sets Firefox's own per-tab switch, `BrowsingContext.allowJavascript`, through its privileged
+channel, and only on a launch whose caller names `Firefox.LaunchOptions.allowSystemAccess`. It is the one
+non-standard channel Strider speaks, kept to fixed scripts for this one setting, and it gives Firefox's own behavior
+(scripts actually off, `<noscript>` shown), not an emulation; a check at connect reports the capability unsupported,
+naming what is missing, when a Firefox release removes the internals it relies on. Rejected: opening the channel on
+every launch (it turns the remote endpoint into a way to run code as the user, which no caller should get unasked);
+waiting until Firefox implements the command (no one at Mozilla is working on it); and a CSP header through
+interception (an emulation, which the rule above keeps a separate capability). Media emulation doesn't use the channel.
+
 ## Video files use an optional writer service
 
 `VideoWriter` consumes timestamped JPEG or PNG images and a destination with fixed dimensions, and completes with
@@ -2172,6 +2191,17 @@ have to read wherever a HAR points. The check is of the files as they are when t
 starts, and a directory changed while they are read or written isn't guarded against: Effect's portable
 `FileSystem` can't open a file without following links, or relative to a directory already checked, so guarding at
 the moment of use, which no second check could do, was rejected.
+
+## Firefox launches print untagged PDFs
+
+Every Firefox Strider launches writes `accessibility.tagged_pdf_output.enabled` as `false`, whatever the launch profile,
+unless the profile, the launch's `prefs`, or a line of the caller's own in a kept profile's `user.js` sets it. With
+tagging on, Firefox's default, each print starts the accessibility service in the content process and builds an
+accessibility tree of the page's print copy to tag the PDF, although the BiDi adapter asks for an untagged one and
+declares tagged PDFs unsupported. Firefox 158's parent process can refuse the message announcing that tree and kill the
+content process mid-print. Turning accessibility off in every process (`accessibility.force_disabled`) was rejected: it
+would also stop screen readers on a Firefox launched with a window. Retrying a failed print was rejected: the print
+would still build the tree.
 
 ## Firefox launches expose `TestUtils` so pages can collect garbage
 

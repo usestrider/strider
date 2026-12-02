@@ -48,7 +48,7 @@ Interruption and deadlines stop waiting without undoing the replacement or stopp
 started; a later call can replace the HTML again. A navigation during the call can fail it with `TargetGone`; on Chromium, one while it waits for readiness ends the wait, and the call returns. Don't run two replacements on one page at
 once.
 
-On Chromium, readiness is what the browser reports of the replaced document, so `setContent` reaches it with JavaScript disabled. Firefox and WebKit don't report the replacement, so there it waits on a temporary listener in the page; Strider can't turn JavaScript off on either through emulation, so that listener runs under every emulation setting they support.
+On Chromium, readiness is what the browser reports of the replaced document, so `setContent` reaches it with JavaScript disabled. Firefox and WebKit don't report the replacement, so there it waits on a temporary listener. On Firefox, Strider adds it from its own isolated world, which runs even with JavaScript disabled (Firefox turns scripts off only when launched with `allowSystemAccess`). WebKit has no isolated world for it, so there the listener is in the page's own world, where page scripts can tamper with it, and WebKit can't disable JavaScript.
 
 Earlier resource requests can keep delaying load after another replacement. Choose parsing readiness when those
 requests need not finish; replacing the DOM does not cancel them.

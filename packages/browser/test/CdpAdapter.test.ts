@@ -302,7 +302,10 @@ describe("CDP paused page initialization", () => {
           assert.isBelow(sent.indexOf("Page.getFrameTree"), sent.indexOf("Runtime.enable"))
           // The capture script calls the bridge's binding, so the binding exists before any script is installed.
           if (bridged) {
-            assert.isBelow(sent.indexOf("Runtime.addBinding"), sent.indexOf("Page.addScriptToEvaluateOnNewDocument"))
+            assert.isBelow(
+              sent.indexOf("Runtime.addBinding"),
+              commands.filter((command) => command.sessionId === "S1").findIndex(declaredScript)
+            )
           }
           // A page that doesn't attach at about:blank is not measured before resume: its renderer may exist only
           // once its first request is routed
@@ -313,7 +316,7 @@ describe("CDP paused page initialization", () => {
             sent.indexOf("Runtime.runIfWaitingForDebugger")
           )
           assert.include(facts.map((fact) => fact._tag), rejected ? "PageInitializationFailed" : "PageReady")
-          const firstScript = commands.find((command) => command.method === "Page.addScriptToEvaluateOnNewDocument")!
+          const firstScript = commands.find((command) => declaredScript(command))!
           yield* Scope.close(scripts, Exit.void).pipe(Effect.provideService(Cleanup.Confirm, true))
           assert.isTrue(commands.some((command) =>
             command.method === "Page.removeScriptToEvaluateOnNewDocument" &&
@@ -447,8 +450,7 @@ describe("CDP paused page initialization", () => {
         onPage.filter((command) => command.method === "Runtime.runIfWaitingForDebugger").length,
         1
       )
-      const installed = (from: number, to: number) =>
-        onPage.slice(from, to).filter((command) => command.method === "Page.addScriptToEvaluateOnNewDocument")
+      const installed = (from: number, to: number) => onPage.slice(from, to).filter(declaredScript)
       const gateScripts = installed(0, replacing)
       assert.deepStrictEqual(gateScripts.map((command) => command.params?.worldName), [undefined, "isolated"])
       assert.include(initial, "Runtime.addBinding")
@@ -1588,6 +1590,10 @@ describe("CDP adapter redirect headers", () => {
     }
   }
 })
+
+// A script a declaration installs, not the folder watch every page and frame target gets in the utility world
+const declaredScript = (command: Sent) =>
+  command.method === "Page.addScriptToEvaluateOnNewDocument" && command.params?.worldName !== "__strider_utility__"
 
 const metrics = {
   cssLayoutViewport: { pageX: 0, pageY: 0, clientWidth: 800, clientHeight: 600 },
@@ -4351,6 +4357,7 @@ const initScriptPage = Effect.fnUntraced(function*() {
   let nextIdentifier = 0
   const answer = (command: Sent): object => {
     if (command.method === "Page.addScriptToEvaluateOnNewDocument") {
+      if (!declaredScript(command)) return { result: { identifier: `watch-${command.id}` } }
       const identifier = `script-${++nextIdentifier}`
       live.set(identifier, command.params?.source as string)
       return { result: { identifier } }

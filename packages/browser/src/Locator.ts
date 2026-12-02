@@ -2146,7 +2146,21 @@ export interface Locator extends ReadonlyLocator {
    * with remote paths; attached local files can combine with bytes. Mixing native paths and transferred files
    * fails with `InvalidInput` before changing selection. Multiple files for an input without `multiple` also
    * fail with `InvalidInput` before selection or events change. An empty list clears the input. Stock WebKit currently appends native paths on
-   * multiple inputs rather than replacing an existing selection. See `FileInput.local` for deployment caveats.
+   * multiple inputs rather than replacing an existing selection. A launched browser's local folder selects the
+   * files under it, with their paths from the folder, where the capability `upload.folders` says so (Chromium);
+   * Firefox and stock WebKit fail it, or a `remote` folder, with `Unsupported` before the input changes. It returns
+   * once the input holds the new files, a folder's included. See `FileInput.local` for deployment caveats.
+   *
+   * **Gotchas**
+   *
+   * On Chromium, a folder's files arrive once the browser has listed the folder, and the call learns that from the
+   * input's `input`, `change`, or `cancel` event. Strider's own listener sees these before the page's, except in
+   * the cases below. There, a page listener that stops the event leaves the call to fail with `Deadline.Timeout` at
+   * its deadline, although the input holds the files: a `cancel` from an input in a shadow tree, stopped on the
+   * input's root (Chromium fires it, in place of `input` and `change`, only when it declines to list the folder);
+   * any of the three events from an input under a closed shadow root, stopped on the input's root; a document that
+   * was open before Strider attached to the browser, or that `document.open()` replaced, where the page's listener
+   * was added first; and a page or frame that refused Strider's setup script.
    *
    * **Example** (Uploading a receipt)
    *

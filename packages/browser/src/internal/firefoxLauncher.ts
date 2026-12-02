@@ -36,6 +36,8 @@ export interface Settings {
   readonly prefs?: Prefs | undefined
   /** Added after ours. */
   readonly args?: ReadonlyArray<string> | undefined
+  /** Passes `--remote-allow-system-access`, opening the privileged channel the BiDi adapter uses. @default false */
+  readonly allowSystemAccess?: boolean | undefined
   /** A profile directory the caller owns, never deleted; otherwise a temporary one. */
   readonly userDataDir?: string | undefined
   /** Where the temporary profile is made; the system's temporary directory otherwise. */
@@ -62,6 +64,7 @@ export const argsFor = (options: Settings, profile: string): ReadonlyArray<strin
   ...(options.headless ?? true ? ["--headless"] : []),
   "--remote-debugging-port=0",
   "--no-remote",
+  ...(options.allowSystemAccess === true ? ["--remote-allow-system-access"] : []),
   "--profile",
   profile,
   ...(options.args ?? []),
@@ -79,8 +82,9 @@ export const headlessPointerPrefs: Prefs = {
 }
 
 /**
- * The preferences a launch writes: the profile's, and when headless, its pointer's, unless the profile sets them;
- * then the caller's, over all of them.
+ * The preferences a launch writes after the caller's `user.js` lines: the profile's, and when headless, its pointer's,
+ * unless the profile sets them; then the caller's `prefs`, over all of them. The defaults a caller's line or `prefs`
+ * overrides, `untaggedPdfPrefs`, go before those lines.
  */
 export const prefsFor = (options: Settings): Prefs => {
   const profile = {
@@ -93,6 +97,14 @@ export const prefsFor = (options: Settings): Prefs => {
     ...options.prefs
   }
 }
+
+/**
+ * Prints untagged PDFs, as Strider asks for and declares on Firefox. With tagging on, Firefox's default, each print
+ * builds an accessibility tree of the page's print copy to tag the PDF, and Firefox 158's parent process can refuse
+ * the content process's message announcing that tree and kill the content process mid-print. Written before the
+ * caller's `user.js` lines, so a line of theirs, a profile's own preference, or the launch's `prefs` sets it otherwise.
+ */
+export const untaggedPdfPrefs: Prefs = { "accessibility.tagged_pdf_output.enabled": false }
 
 /**
  * Lets a context's proxy carry loopback traffic, which a client certificate context needs for local sites. Every
@@ -111,23 +123,37 @@ export const userJs = (prefs: Prefs): string =>
   Object.entries(prefs).map(([name, value]) => `user_pref(${JSON.stringify(name)}, ${JSON.stringify(value)});\n`)
     .join("")
 
-const blockStart = "// Strider's launch profile, written at each launch: edit outside this block"
-const blockEnd = "// End of Strider's launch profile"
+const defaultsBlock = {
+  start: "// Strider's launch defaults, written at each launch: a line below sets them otherwise",
+  end: "// End of Strider's launch defaults"
+}
+const profileBlock = {
+  start: "// Strider's launch profile, written at each launch: edit outside this block",
+  end: "// End of Strider's launch profile"
+}
+
+/** A `user.js`'s lines outside a block of Strider's. */
+const outside = (lines: ReadonlyArray<string>, block: typeof profileBlock): ReadonlyArray<string> => {
+  const start = lines.indexOf(block.start)
+  const end = lines.indexOf(block.end, start)
+  return start === -1 || end === -1 ? lines : [...lines.slice(0, start), ...lines.slice(end + 1)]
+}
+
+/** A block of Strider's that sets preferences, or nothing when it sets none. */
+const blockOf = (block: typeof profileBlock, prefs: Prefs): string => {
+  const lines = userJs(prefs)
+  return lines === "" ? "" : `${block.start}\n${lines}${block.end}\n`
+}
 
 /**
- * A profile's `user.js` with the launch profile's preferences in a block of their own, after the lines it had: a
- * profile directory you own keeps its preferences, and a later launch replaces the block instead of adding another.
+ * A profile's `user.js` around the lines it had: the defaults in a block before them, and the launch profile's
+ * preferences in a block after them. Firefox applies `user.js` in order, the last line for a preference winning, so a
+ * line of a profile directory you own overrides a default, and the launch profile's preferences override it. A later
+ * launch replaces both blocks instead of adding others.
  */
-export const profileUserJs = (existing: string, prefs: Prefs): string => {
-  const lines = existing.split("\n")
-  const start = lines.indexOf(blockStart)
-  const end = lines.indexOf(blockEnd, start)
-  const kept = (start === -1 || end === -1 ? lines : [...lines.slice(0, start), ...lines.slice(end + 1)])
-    .join("\n")
-    .replace(/\n+$/, "")
-  const block = userJs(prefs)
-  if (block === "") return kept === "" ? "" : `${kept}\n`
-  return `${kept === "" ? "" : `${kept}\n`}${blockStart}\n${block}${blockEnd}\n`
+export const profileUserJs = (existing: string, prefs: Prefs, defaults: Prefs = {}): string => {
+  const kept = outside(outside(existing.split("\n"), defaultsBlock), profileBlock).join("\n").replace(/\n+$/, "")
+  return `${blockOf(defaultsBlock, defaults)}${kept === "" ? "" : `${kept}\n`}${blockOf(profileBlock, prefs)}`
 }
 
 /** Launches Firefox and connects to its WebDriver BiDi endpoint. */
@@ -143,9 +169,9 @@ export const launch = Effect.fnUntraced(function*(options: Options) {
   const args = argsFor(options, profile)
   yield* Effect.annotateCurrentSpan({
     "browser.launch.args": args,
-    "browser.launch.prefs": JSON.stringify(prefs)
+    "browser.launch.prefs": JSON.stringify({ ...untaggedPdfPrefs, ...prefs })
   })
-  yield* fs.writeFileString(`${profile}/user.js`, profileUserJs(existing, prefs)).pipe(
+  yield* fs.writeFileString(`${profile}/user.js`, profileUserJs(existing, prefs, untaggedPdfPrefs)).pipe(
     Effect.catch((error) =>
       Launch.fail(
         new Browser.ConnectionFailed({ stage: "refused", hint: `Couldn't write the profile: ${error.message}` }),

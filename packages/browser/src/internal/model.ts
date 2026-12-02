@@ -74,6 +74,8 @@ export interface UndecidedPrompt {
 export interface PopupEvent {
   readonly page: PageEntry
   readonly url: Readable<Option.Option<Url.Url>>
+  /** Why the popup failed to initialize, when it did: it is never published, and a wait for it dies with this. */
+  readonly failure?: string | undefined
 }
 
 /** A dialog, as the adapter reported it. */
@@ -135,7 +137,7 @@ export interface Handler<A> {
    * Asks the handler, in its own scope, with its own budget: `None` when it failed, was interrupted or ran
    * out of time, so the policy decides.
    */
-  readonly decide: (subject: A) => Effect.Effect<Option.Option<Adapter.Decision>>
+  readonly decide: (subject: A, obligation: Adapter.ObligationId) => Effect.Effect<Option.Option<Adapter.Decision>>
 }
 
 /** A request paused for a decision. */

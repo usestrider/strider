@@ -290,6 +290,16 @@ export const handle = <E, R>(
  * the browser to identify the chooser input; otherwise the decision fails with `Unsupported`. See `FileInput.local`
  * for deployment caveats and the known stock WebKit native replacement limitation.
  *
+ * On Chromium, a folder's files arrive once the browser has listed the folder, and the handler's decision learns
+ * that from the input's `input`, `change`, or `cancel` event, within the handler's deadline. Strider's own listener
+ * sees these before the page's, except in the cases below. There, a page listener that stops the event leaves the
+ * decision to fail with `Deadline.Timeout` at the handler's deadline, reported as a handler's failure is, although
+ * the input holds the files: a `cancel` from an input in a shadow tree, stopped on the input's root (Chromium fires
+ * it, in place of `input` and `change`, only when it declines to list the folder); any of the three events from an
+ * input under a closed shadow root, stopped on the input's root; a document that was open before Strider attached
+ * to the browser, or that `document.open()` replaced, where the page's listener was added first; and a page or
+ * frame that refused Strider's setup script.
+ *
  * **Example** (Choosing two photos)
  *
  * ```ts import.meta.vitest

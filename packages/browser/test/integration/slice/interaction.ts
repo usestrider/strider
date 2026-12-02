@@ -10,6 +10,7 @@ import {
   Deadline,
   Dialog,
   Expect,
+  FileChooser,
   FileInput,
   FilePath,
   Keyboard,
@@ -31,8 +32,12 @@ import type * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
 import * as Redacted from "effect/Redacted"
 import * as Scope from "effect/Scope"
+import * as fs from "node:fs"
+import * as os from "node:os"
+import * as path from "node:path"
 import * as Adapter from "../../../src/internal/adapter.ts"
 import * as BoundedAdapter from "../../../src/internal/boundedAdapter.ts"
+import { folderWatchScript } from "../../../src/internal/cdpAdapter/input.ts"
 import * as Engine from "../../../src/internal/engine.ts"
 import { LocatorImpl } from "../../../src/internal/locator.ts"
 import * as InternalOperation from "../../../src/internal/operation.ts"
@@ -4809,6 +4814,368 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             assert.deepStrictEqual(renamed, ["renamed"])
           }))
         }), timeout)
+
+      /** A folder holding `a.txt` and `sub/b.txt`, removed with the scope. */
+      const folderOnDisk = Effect.gen(function*() {
+        const folder = fs.mkdtempSync(path.join(os.tmpdir(), "strider-folder-"))
+        yield* Effect.addFinalizer(() => Effect.sync(() => fs.rmSync(folder, { recursive: true, force: true })))
+        fs.writeFileSync(path.join(folder, "a.txt"), "a")
+        fs.mkdirSync(path.join(folder, "sub"))
+        fs.writeFileSync(path.join(folder, "sub", "b.txt"), "bb")
+        return folder
+      })
+      const chosenFiles = () =>
+        [...(document.getElementById("d") as HTMLInputElement).files!]
+          .map((file) => [file.webkitRelativePath, file.size] as const)
+          .sort(([a], [b]) => a.localeCompare(b))
+
+      it.effect(
+        "sets a folder on a directory input: the files under it, with their paths from the folder",
+        () =>
+          Effect.gen(function*() {
+            if (!(yield* supports("upload.folders"))) return
+            const folder = yield* folderOnDisk
+            const { url } = yield* fixture(() => `<input id="d" type="file" webkitdirectory>`)
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url)
+              yield* page.locator("#d").setInputFiles(FileInput.local(folder))
+              const name = path.basename(folder)
+              assert.deepStrictEqual(yield* page.evaluateInMainWorld(chosenFiles), [
+                [`${name}/a.txt`, 1],
+                [`${name}/sub/b.txt`, 2]
+              ])
+            }))
+          }),
+        timeout
+      )
+
+      it.effect(
+        "sets a folder when the page stops change events during capture",
+        () =>
+          Effect.gen(function*() {
+            if (!(yield* supports("upload.folders"))) return
+            const folder = yield* folderOnDisk
+            const { url } = yield* fixture(() =>
+              `<input id="d" type="file" webkitdirectory><script>
+                document.addEventListener('change', event => event.stopImmediatePropagation(), true)
+              </script>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url)
+              const result = yield* page.locator("#d").setInputFiles(FileInput.local(folder)).pipe(Effect.exit)
+              const name = path.basename(folder)
+              assert.deepStrictEqual(yield* page.evaluateInMainWorld(chosenFiles), [
+                [`${name}/a.txt`, 1],
+                [`${name}/sub/b.txt`, 2]
+              ])
+              assert.isTrue(Exit.isSuccess(result), "The input holds its files, but setting them failed")
+            }))
+          }),
+        timeout
+      )
+
+      it.effect(
+        "sets a folder when a shadow root stops change events during capture",
+        () =>
+          Effect.gen(function*() {
+            if (!(yield* supports("upload.folders"))) return
+            const folder = yield* folderOnDisk
+            const { url } = yield* fixture(() =>
+              `<div id="host"></div><script>
+                const root = document.getElementById('host').attachShadow({mode: 'open'});
+                root.innerHTML = '<input id="d" type="file" webkitdirectory>';
+                root.addEventListener('change', event => {
+                  window.changes = (window.changes ?? 0) + 1;
+                  event.stopImmediatePropagation();
+                }, true);
+              </script>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url)
+              const result = yield* page.locator("#d").setInputFiles(FileInput.local(folder)).pipe(Effect.exit)
+              assert.strictEqual(
+                yield* page.evaluateInMainWorld(() =>
+                  (document.getElementById("host")!.shadowRoot!.querySelector("#d") as HTMLInputElement).files!.length
+                ),
+                2
+              )
+              assert.isTrue(Exit.isSuccess(result), "The shadow input holds its files, but setting them failed")
+              // The call returns once the page's own `change` listener has run, though `input` settled the wait
+              assert.strictEqual(yield* page.evaluateInMainWorld(() => (window as { changes?: number }).changes), 1)
+            }))
+          }),
+        timeout
+      )
+
+      it.effect(
+        "sets a folder after document.open replaces the document",
+        () =>
+          Effect.gen(function*() {
+            if (!(yield* supports("upload.folders"))) return
+            const folder = yield* folderOnDisk
+            const { url } = yield* fixture(() => `<p>before replacement</p>`)
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              yield* page.evaluateInMainWorld(() => {
+                document.open()
+                document.write("<input id=\"d\" type=\"file\" webkitdirectory>")
+                document.close()
+              })
+              const result = yield* page.locator("#d").setInputFiles(FileInput.local(folder)).pipe(Effect.exit)
+              const name = path.basename(folder)
+              assert.deepStrictEqual(yield* page.evaluateInMainWorld(chosenFiles), [
+                [`${name}/a.txt`, 1],
+                [`${name}/sub/b.txt`, 2]
+              ])
+              assert.isTrue(Exit.isSuccess(result), "The replacement input holds its files, but setting them failed")
+            }))
+          }),
+        timeout
+      )
+
+      it.effect(
+        "keeps folder waits in one shadow root until each input finishes",
+        () =>
+          Effect.gen(function*() {
+            if (!(yield* supports("upload.folders"))) return
+            const folder = yield* folderOnDisk
+            const { url } = yield* fixture(() =>
+              `<div id="host"></div><script>
+                host.attachShadow({mode: 'open'}).innerHTML =
+                  '<input id="a" type="file" webkitdirectory><input id="b" type="file" webkitdirectory>';
+                window.folderEvents = [];
+                for (const type of ['input','change','cancel']) host.shadowRoot.addEventListener(type, event => folderEvents.push([event.type,event.target.id]));
+              </script>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url)
+              yield* page.locator("#a").setInputFiles(FileInput.local(folder))
+              yield* page.locator("#b").setInputFiles(FileInput.local(folder))
+              yield* page.evaluateInMainWorld(() => {
+                Reflect.set(window, "folderEvents", [])
+              })
+              // Exercise the production watch with overlapping waits, independently of the locator input permit.
+              // Completion still comes from Chromium's native events, not synthetic events or timers.
+              yield* page.evaluate((source) => {
+                globalThis.eval(source)
+                const watch = Reflect.get(globalThis, "__striderFolderWatch") as (input: Element) => Promise<void>
+                const root = document.getElementById("host")!.shadowRoot!
+                const state = { a: 0, b: 0, first: Promise.resolve(), second: Promise.resolve() }
+                state.first = Promise.all([
+                  watch(root.querySelector("#a")!).then(() => state.a++),
+                  watch(root.querySelector("#a")!).then(() => state.a++)
+                ]).then(() => {})
+                state.second = watch(root.querySelector("#b")!).then(() => {
+                  state.b++
+                })
+                Reflect.set(globalThis, "folderWaitReview", state)
+              }, folderWatchScript)
+              yield* page.locator("#a").setInputFiles(FileInput.local(folder))
+              assert.deepStrictEqual(yield* page.evaluateInMainWorld(() => Reflect.get(window, "folderEvents")), [
+                ["input", "a"],
+                ["change", "a"]
+              ])
+              assert.deepStrictEqual(
+                yield* page.evaluate(async () => {
+                  const state = Reflect.get(globalThis, "folderWaitReview") as {
+                    a: number
+                    b: number
+                    first: Promise<void>
+                  }
+                  await state.first
+                  return [state.a, state.b]
+                }),
+                [2, 0]
+              )
+              yield* page.locator("#b").setInputFiles(FileInput.local(folder))
+              assert.deepStrictEqual(
+                yield* page.evaluate(async () => {
+                  const state = Reflect.get(globalThis, "folderWaitReview") as {
+                    a: number
+                    b: number
+                    second: Promise<void>
+                  }
+                  await state.second
+                  return [state.a, state.b]
+                }),
+                [2, 1]
+              )
+              assert.deepStrictEqual(yield* page.evaluateInMainWorld(() => Reflect.get(window, "folderEvents")), [
+                ["input", "a"],
+                ["change", "a"],
+                ["input", "b"],
+                ["change", "b"]
+              ])
+            }))
+          }),
+        timeout
+      )
+
+      it.effect(
+        "keeps folder waits independent beneath a closed shadow root",
+        () =>
+          Effect.gen(function*() {
+            if (!(yield* supports("upload.folders")) || !(yield* supports("fileChooser"))) return
+            const folder = yield* folderOnDisk
+            const { url } = yield* fixture(() =>
+              `<div id="host"></div><button id="a">A</button><button id="b">B</button>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              // The input's own root is open; its closed ancestor hides it from the window's event path.
+              yield* page.evaluate((source) => {
+                globalThis.eval(source)
+                const outer = document.getElementById("host")!.attachShadow({ mode: "closed" })
+                const host = outer.appendChild(document.createElement("div"))
+                const root = host.attachShadow({ mode: "open" })
+                root.innerHTML =
+                  "<input id=\"first\" type=\"file\" webkitdirectory><input id=\"second\" type=\"file\" webkitdirectory>"
+                const a = root.querySelector<HTMLInputElement>("#first")!
+                const b = root.querySelector<HTMLInputElement>("#second")!
+                document.getElementById("a")!.addEventListener("click", () => a.click())
+                document.getElementById("b")!.addEventListener("click", () => b.click())
+                const watch = Reflect.get(globalThis, "__striderFolderWatch") as (input: Element) => Promise<void>
+                const state = { a: 0, b: 0, first: Promise.resolve(), second: Promise.resolve(), inputs: [a, b] }
+                state.first = Promise.all([watch(a).then(() => state.a++), watch(a).then(() => state.a++)]).then(
+                  () => {}
+                )
+                state.second = watch(b).then(() => {
+                  state.b++
+                })
+                Reflect.set(globalThis, "closedFolderWait", state)
+              }, folderWatchScript)
+              yield* FileChooser.handle(page, FileChooser.choose(FileInput.local(folder)))
+              yield* page.locator("#a").click()
+              assert.deepStrictEqual(
+                yield* page.evaluate(async () => {
+                  const state = Reflect.get(globalThis, "closedFolderWait")
+                  await state.first
+                  return [state.a, state.b, ...state.inputs.map((input: HTMLInputElement) => input.files!.length)]
+                }),
+                [2, 0, 2, 0]
+              )
+              yield* page.locator("#b").click()
+              assert.deepStrictEqual(
+                yield* page.evaluate(async () => {
+                  const state = Reflect.get(globalThis, "closedFolderWait")
+                  await state.second
+                  return [state.a, state.b, ...state.inputs.map((input: HTMLInputElement) => input.files!.length)]
+                }),
+                [2, 1, 2, 2]
+              )
+            }))
+          }),
+        timeout
+      )
+
+      it.effect(
+        "answers a folder chooser after its files are selected",
+        () =>
+          Effect.gen(function*() {
+            if (!(yield* supports("upload.folders")) || !(yield* supports("fileChooser"))) return
+            const folder = yield* folderOnDisk
+            const { url } = yield* fixture(() =>
+              `<input id="d" type="file" webkitdirectory onchange="out.textContent = this.files.length"><output id="out"></output>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url)
+              const handler = yield* FileChooser.handle(page, FileChooser.choose(FileInput.local(folder)))
+              yield* page.locator("#d").click()
+              yield* page.locator("#out").pipe(Expect.toHaveText("2"))
+              assert.strictEqual(yield* handler.handled, 1)
+              const name = path.basename(folder)
+              assert.deepStrictEqual(yield* page.evaluateInMainWorld(chosenFiles), [
+                [`${name}/a.txt`, 1],
+                [`${name}/sub/b.txt`, 2]
+              ])
+            }))
+          }),
+        timeout
+      )
+
+      it.effect(
+        "holds every file of a large folder once setting it returns",
+        () =>
+          Effect.gen(function*() {
+            if (!(yield* supports("upload.folders"))) return
+            // Chromium lists a folder after it answers the command, so a folder this size is still being listed
+            // when the reply comes
+            const folder = fs.mkdtempSync(path.join(os.tmpdir(), "strider-folder-"))
+            yield* Effect.addFinalizer(() => Effect.sync(() => fs.rmSync(folder, { recursive: true, force: true })))
+            for (let i = 0; i < 500; i++) fs.writeFileSync(path.join(folder, `${i}.txt`), "")
+            const { url } = yield* fixture(() => `<input id="d" type="file" webkitdirectory>`)
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url)
+              yield* page.locator("#d").setInputFiles(FileInput.local(folder))
+              assert.strictEqual(
+                yield* page.evaluateInMainWorld(() => (document.getElementById("d") as HTMLInputElement).files!.length),
+                500
+              )
+            }))
+          }),
+        timeout
+      )
+
+      it.effect(
+        "refuses a folder where the browser can't take one, before the input changes",
+        () =>
+          Effect.gen(function*() {
+            if (yield* supports("upload.folders")) return
+            const folder = yield* folderOnDisk
+            const { url } = yield* fixture(() => `<input id="d" type="file" webkitdirectory>`)
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url)
+              const refused = yield* page.locator("#d").setInputFiles(FileInput.local(folder)).pipe(Effect.flip)
+              assert(
+                Locator.isLocatorError(refused) && refused.reason._tag === "Unsupported" &&
+                  refused.reason.capability === "upload.folders",
+                String(refused)
+              )
+              // Stock WebKit's Automation set a folder as one empty, unnamed file
+              assert.deepStrictEqual(yield* page.evaluateInMainWorld(chosenFiles), [])
+            }))
+          }),
+        timeout
+      )
+
+      it.effect(
+        "refuses a browser-host folder before the input changes",
+        () =>
+          Effect.gen(function*() {
+            if (yield* supports("upload.folders")) return
+            const folder = yield* folderOnDisk
+            const { url } = yield* fixture(() => `<input id="d" type="file" webkitdirectory>`)
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url)
+              const result = yield* page.locator("#d").setInputFiles(FileInput.remote(FilePath.Remote.make(folder)))
+                .pipe(Effect.exit)
+              if (Exit.isSuccess(result)) {
+                return assert.fail(
+                  `Folder upload succeeded with ${JSON.stringify(yield* page.evaluateInMainWorld(chosenFiles))}`
+                )
+              }
+              const refused = Option.getOrThrow(Cause.findErrorOption(result.cause))
+              assert(
+                Locator.isLocatorError(refused) && refused.reason._tag === "Unsupported" &&
+                  refused.reason.capability === "upload.folders",
+                String(refused)
+              )
+              // Stock WebKit's Automation set a folder as one empty, unnamed file
+              assert.deepStrictEqual(yield* page.evaluateInMainWorld(chosenFiles), [])
+            }))
+          }),
+        timeout
+      )
 
       for (const selector of ["#radio", "#label", "#descendant"]) {
         for (const [checked, trial] of [[true, false], [false, false], [true, true], [false, true]] as const) {
