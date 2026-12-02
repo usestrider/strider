@@ -29,7 +29,7 @@ interface Artifact {
   created_at: string
   workflow_run: { id: number; head_sha: string }
 }
-interface Snapshot {
+export interface Snapshot {
   selection: { group: string; job: string }
   startedAt: string
   updatedAt: string
@@ -42,7 +42,14 @@ interface Snapshot {
   unhandledErrors: number
   counts: { failed: number; pending: number }
   summedFileExecutionMs: number
-  files: Array<{ project: string; file: string; executionMs: number | null; errors: Array<string> }>
+  files: Array<{
+    project: string
+    file: string
+    outcome?: string
+    executionMs: number | null
+    errors: Array<string>
+    tests?: Array<{ name: string; outcome: string; durationMs: number | null }>
+  }>
 }
 export interface Evidence {
   run: Run
@@ -55,16 +62,20 @@ const time = (value: string | null) => value === null ? NaN : Date.parse(value)
 const finite = (n: unknown): n is number => typeof n === "number" && Number.isFinite(n) && n >= 0
 const comparison = (seconds: number, goal: number) => seconds <= goal ? "under goal" : "over goal"
 
-export function renderBudget(evidence: Evidence): string {
+/** One Linux job's totals; `elapsed` and `execution` are seconds, null where the evidence doesn't give them. */
+export interface JobTotals {
+  name: typeof jobs[number]
+  job: Job | undefined
+  elapsed: number | null
+  execution: number | null
+  snapshot: Snapshot | undefined
+  issues: Array<string>
+}
+
+/** Each Linux job's totals, and their aggregate file execution when every job's evidence is complete. */
+export function summarize(evidence: Evidence): { rows: Array<JobTotals>; aggregate: number | null } {
   const { run } = evidence
-  const lines = [
-    "## Linux integration operating goals",
-    "",
-    `Run ${run.id}, attempt ${run.run_attempt}, commit \`${run.head_sha}\`. Informational only; no hard gate.`,
-    "",
-    "| Linux job | GitHub elapsed s / 1200 s | File execution s | Evidence |",
-    "| --- | ---: | ---: | --- |"
-  ]
+  const rows: Array<JobTotals> = []
   let aggregate = 0
   let complete = true
   const files = new Set<string>()
@@ -129,18 +140,35 @@ export function renderBudget(evidence: Evidence): string {
     }
     if (issues.length) complete = false
     else aggregate += execution!
+    rows.push({ name, job: identity ? job : undefined, elapsed, execution, snapshot, issues })
+  }
+  return { rows, aggregate: complete ? aggregate : null }
+}
+
+export function renderBudget(evidence: Evidence): string {
+  const { run } = evidence
+  const lines = [
+    "## Linux integration operating goals",
+    "",
+    `Run ${run.id}, attempt ${run.run_attempt}, commit \`${run.head_sha}\`. Informational only; no hard gate.`,
+    "",
+    "| Linux job | GitHub elapsed s / 1200 s | File execution s | Evidence |",
+    "| --- | ---: | ---: | --- |"
+  ]
+  const { rows, aggregate } = summarize(evidence)
+  for (const { name, job, elapsed, execution, issues } of rows) {
     const elapsedText = elapsed === null
       ? "unavailable"
       : `${elapsed.toFixed(3)} (${issues.length ? "comparison unavailable" : comparison(elapsed, 1200)})`
     lines.push(
-      `| ${name}${identity ? ` (job ${job.id})` : ""} | ${elapsedText} | ${execution?.toFixed(3) ?? "unavailable"} | ${
+      `| ${name}${job ? ` (job ${job.id})` : ""} | ${elapsedText} | ${execution?.toFixed(3) ?? "unavailable"} | ${
         issues.join("; ") || "complete, passed"
       } |`
     )
   }
   lines.push(
     "",
-    complete
+    aggregate !== null
       ? `Aggregate file execution: **${aggregate.toFixed(3)} s / 3300 s (${comparison(aggregate, 3300)})**.`
       : "Aggregate file execution: **unavailable — missing, partial, failed or mismatched evidence; no under-goal conclusion**.",
     "",
@@ -165,50 +193,57 @@ export async function main(archive?: string) {
       ]))
     }
   } else {
-    const repo = process.env.GITHUB_REPOSITORY!
-    const id = process.env.GITHUB_RUN_ID!
-    const attempt = process.env.GITHUB_RUN_ATTEMPT!
-    const api = (endpoint: string) => JSON.parse(execFileSync("gh", ["api", endpoint], { encoding: "utf8" }))
-    const pages = (endpoint: string, key: string) =>
-      (JSON.parse(
-        execFileSync("gh", ["api", `${endpoint}?per_page=100`, "--paginate", "--slurp"], { encoding: "utf8" })
-      ) as Array<Record<string, Array<never>>>).flatMap((p) => p[key]!)
-    evidence = {
-      run: api(`repos/${repo}/actions/runs/${id}/attempts/${attempt}`),
-      jobs: pages(`repos/${repo}/actions/runs/${id}/attempts/${attempt}/jobs`, "jobs"),
-      artifacts: pages(`repos/${repo}/actions/runs/${id}/artifacts`, "artifacts"),
-      snapshots: {},
-      errors: {}
-    }
-    const dir = mkdtempSync(join(tmpdir(), "integration-budget-"))
-    try {
-      for (
-        const a of evidence.artifacts.filter((a) => jobs.some((j) => a.name === `integration-log-${j}`) && !a.expired)
-      ) {
-        try {
-          const zip = join(dir, `${a.id}.zip`)
-          writeFileSync(
-            zip,
-            execFileSync("gh", ["api", `repos/${repo}/actions/artifacts/${a.id}/zip`], { maxBuffer: 64 * 1024 * 1024 })
-          )
-          const name = a.name.slice("integration-log-".length)
-          evidence.snapshots[String(a.id)] = JSON.parse(
-            execFileSync("unzip", ["-p", zip, `.data/integration-timings/full/${name}/timings.json`], {
-              encoding: "utf8",
-              maxBuffer: 16 * 1024 * 1024
-            })
-          )
-        } catch {
-          evidence.errors![String(a.id)] = "artifact download or timing parse failed"
-        }
-      }
-    } finally {
-      rmSync(dir, { recursive: true, force: true })
-    }
+    evidence = fetchEvidence(
+      process.env.GITHUB_REPOSITORY!,
+      process.env.GITHUB_RUN_ID!,
+      process.env.GITHUB_RUN_ATTEMPT!
+    )
   }
   const report = renderBudget(evidence)
   console.log(report)
   if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, report)
+}
+
+/** A run attempt's jobs, artifacts and full timing snapshots, through `gh`. */
+export function fetchEvidence(repo: string, id: string | number, attempt: string | number): Evidence {
+  const api = (endpoint: string) => JSON.parse(execFileSync("gh", ["api", endpoint], { encoding: "utf8" }))
+  const pages = (endpoint: string, key: string) =>
+    (JSON.parse(
+      execFileSync("gh", ["api", `${endpoint}?per_page=100`, "--paginate", "--slurp"], { encoding: "utf8" })
+    ) as Array<Record<string, Array<never>>>).flatMap((p) => p[key]!)
+  const evidence: Evidence = {
+    run: api(`repos/${repo}/actions/runs/${id}/attempts/${attempt}`),
+    jobs: pages(`repos/${repo}/actions/runs/${id}/attempts/${attempt}/jobs`, "jobs"),
+    artifacts: pages(`repos/${repo}/actions/runs/${id}/artifacts`, "artifacts"),
+    snapshots: {},
+    errors: {}
+  }
+  const dir = mkdtempSync(join(tmpdir(), "integration-budget-"))
+  try {
+    for (
+      const a of evidence.artifacts.filter((a) => jobs.some((j) => a.name === `integration-log-${j}`) && !a.expired)
+    ) {
+      try {
+        const zip = join(dir, `${a.id}.zip`)
+        writeFileSync(
+          zip,
+          execFileSync("gh", ["api", `repos/${repo}/actions/artifacts/${a.id}/zip`], { maxBuffer: 64 * 1024 * 1024 })
+        )
+        const name = a.name.slice("integration-log-".length)
+        evidence.snapshots[String(a.id)] = JSON.parse(
+          execFileSync("unzip", ["-p", zip, `.data/integration-timings/full/${name}/timings.json`], {
+            encoding: "utf8",
+            maxBuffer: 16 * 1024 * 1024
+          })
+        )
+      } catch {
+        evidence.errors![String(a.id)] = "artifact download or timing parse failed"
+      }
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+  return evidence
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
