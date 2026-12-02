@@ -5,9 +5,11 @@
  */
 import * as NodeServices from "@effect/platform-node/NodeServices"
 import { assert, describe, layer } from "@effect/vitest"
-import { Browser, Route } from "@usestrider/browser"
+import { Browser, Dialog, type Page, Route } from "@usestrider/browser"
 import { Chromium } from "@usestrider/browser/chromium"
+import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
+import * as Fiber from "effect/Fiber"
 import * as HttpServerResponse from "effect/http/HttpServerResponse"
 import * as Layer from "effect/Layer"
 import { assertPinned, chromium } from "../browsers.ts"
@@ -16,6 +18,23 @@ import { site } from "./harness.ts"
 const backend = Chromium.layer({ executablePath: chromium.executable }).pipe(Layer.provide(NodeServices.layer))
 
 const now = () => performance.timeOrigin + performance.now()
+
+// The page's time origin and Node's are each converted to wall time once, so they differ by a few milliseconds: the
+// offset is measured over the fastest of a few round trips, and its error is bounded by half
+const clockOffset = Effect.fnUntraced(function*(page: Page.Page) {
+  let offset = 0
+  let slack = Infinity
+  for (let n = 0; n < 10; n++) {
+    const before = now()
+    const stamp = yield* page.evaluateInMainWorld(() => performance.timeOrigin + performance.now())
+    const after = now()
+    if ((after - before) / 2 < slack) {
+      slack = (after - before) / 2
+      offset = stamp - (before + after) / 2
+    }
+  }
+  return { offset, slack }
+})
 
 describe("Chromium route activation", () => {
   layer(backend, { excludeTestServices: true, timeout: 60_000 })((it) => {
@@ -50,19 +69,7 @@ describe("Chromium route activation", () => {
               )
             }, 2)
           })
-          // The page's time origin and Node's are each converted to wall time once, so they differ by a few
-          // milliseconds: the offset is measured over the fastest of a few round trips, and its error is bounded by half
-          let offset = 0
-          let slack = Infinity
-          for (let n = 0; n < 10; n++) {
-            const before = now()
-            const stamp = yield* page.evaluateInMainWorld(() => performance.timeOrigin + performance.now())
-            const after = now()
-            if ((after - before) / 2 < slack) {
-              slack = (after - before) / 2
-              offset = stamp - (before + after) / 2
-            }
-          }
+          const { offset, slack } = yield* clockOffset(page)
           for (let sample = 0; sample < 30; sample++) {
             yield* page.evaluateInMainWorld(() => {
               ;(globalThis as any).__paused = false
@@ -104,6 +111,91 @@ describe("Chromium route activation", () => {
               `sample ${sample}: no request started under the route`
             )
           }
+        })),
+      60_000
+    )
+
+    it.effect(
+      "returns while a navigation is held, and routes every request the old document starts after it",
+      () =>
+        Effect.scoped(Effect.gen(function*() {
+          const site_ = yield* site
+          const { origin } = site_
+          const page = yield* Browser.newPage()
+          yield* page.goto(`${origin}/hello`, { waitUntil: "load" })
+          const { offset, slack } = yield* clockOffset(page)
+          // The old document keeps fetching, each request stamped with the time it started, until the new one commits
+          yield* page.evaluateInMainWorld(() => {
+            setInterval(() => {
+              void fetch(`/json?a&t=${performance.timeOrigin + performance.now()}`, { cache: "no-store" }).catch(
+                () => {}
+              )
+            }, 2)
+          })
+          const release = yield* site_.hold("/hello?held")
+          const navigating = yield* page.goto(`${origin}/hello?held`, { waitUntil: "commit" }).pipe(Effect.forkChild)
+          yield* site_.requested("/hello?held")
+          yield* Effect.sleep("30 millis")
+          let routed = 0
+          // Chromium answers no command on the page until the held navigation commits: the route returns before it
+          yield* page.route(`${origin}/json*`, () =>
+            Effect.sync(() => routed++).pipe(Effect.andThen(Route.fulfill(HttpServerResponse.text("routed")))))
+          const declared = now()
+          yield* Effect.sleep("300 millis")
+          const releasing = now()
+          yield* release
+          yield* Fiber.join(navigating)
+          const escaped = site_.served.filter((request) => {
+            if (!request.path.startsWith("/json?a&")) {
+              return false
+            }
+            const started = Number(new URLSearchParams(request.path.slice("/json?".length)).get("t")) - offset
+            return started > declared + slack && started < releasing - slack
+          })
+          assert.deepStrictEqual(
+            escaped.map((request) =>
+              request.path
+            ),
+            [],
+            "requests started after the route returned"
+          )
+          assert.isAbove(routed, 0, "no request reached the route while the navigation was held")
+        })),
+      60_000
+    )
+
+    // Pins Chromium's ordering: the page's script resumes as a dialog returns before the interceptor reaches the page,
+    // so a route added while a dialog is open, on a page with no route yet, misses the request that script starts
+    it.effect(
+      "returns while a dialog is open, and misses the request the page starts as the dialog returns",
+      () =>
+        Effect.scoped(Effect.gen(function*() {
+          const site_ = yield* site
+          const { origin } = site_
+          const page = yield* Browser.newPage()
+          yield* page.goto(`${origin}/hello`, { waitUntil: "load" })
+          const opened = yield* Deferred.make<void>()
+          const answer = yield* Deferred.make<void>()
+          yield* Dialog.handle(page, (dialog) =>
+            Deferred.succeed(opened, undefined).pipe(
+              Effect.andThen(Deferred.await(answer)),
+              Effect.andThen(Dialog.acceptAll(dialog))
+            ))
+          yield* page.evaluateInMainWorld(() => {
+            setTimeout(() => {
+              alert("held")
+              void fetch("/json?dialog", { cache: "no-store" }).catch(() => {})
+            }, 0)
+          })
+          yield* Deferred.await(opened)
+          let routed = 0
+          yield* page.route(
+            `${origin}/json*`,
+            () => Effect.sync(() => routed++).pipe(Effect.andThen(Route.fulfill(HttpServerResponse.text("routed"))))
+          )
+          yield* Deferred.succeed(answer, undefined)
+          yield* site_.requested("/json?dialog")
+          assert.strictEqual(routed, 0)
         })),
       60_000
     )
