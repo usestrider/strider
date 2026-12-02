@@ -365,6 +365,11 @@ Attached connections copy local contents using captured file-system and path
 with bytes on attached connections, or with [remote paths](/docs/api/browser/FileInput#remote) on launched ones.
 A selection cannot combine native paths and transferred contents; it fails before replacing the previous files.
 
+Only Chromium, launched, takes a folder, for an input with `webkitdirectory`: it selects the files under it.
+Firefox and stock WebKit take files only, so a folder there, local or remote, through an input or a file chooser,
+is refused as `Unsupported` naming the capability `upload.folders`, before the input changes. An attached browser
+reads a local folder as a file, which fails with `FileUnreadable`.
+
 An upload through a file chooser, not an input, is answered with
 [`FileChooser.handle`](/docs/events/kinds#dialogs-and-file-choosers).
 

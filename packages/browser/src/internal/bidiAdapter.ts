@@ -119,6 +119,9 @@ export const capabilities = (
       ]),
       entry("input.native", "unsupported", ["WebDriver actions, not native input"]),
       entry("input.webdriver", "supported"),
+      entry("upload.folders", "unsupported", [
+        "WebDriver BiDi's input.setFiles takes files only: Firefox answers a folder with `unsupported operation`"
+      ]),
       entry("webSocketRouting", "partial", ["explicit script consent; admission ceilings; main-world WebSocket only"]),
       entry("interception.request", "supported"),
       entry("interception.response", "supported"),

@@ -52,7 +52,11 @@ export interface Options<S, P, D, E, R> {
   /** What the handler is given for an obligation. */
   readonly pending: (subject: S) => P
   /** The adapter's decision for what the handler returned about an obligation, or why it isn't one. */
-  readonly decision: (chosen: D, subject: S) => Effect.Effect<Adapter.Decision | Staged, unknown, Scope.Scope>
+  readonly decision: (
+    chosen: D,
+    subject: S,
+    obligation: Adapter.ObligationId
+  ) => Effect.Effect<Adapter.Decision | Staged, unknown, Scope.Scope>
   /**
    * Own a temporary scope for internal preparation through staged application.
    * @default false
@@ -144,7 +148,7 @@ export const register = <S, P, D, E, R>(
     }
     const registration: Model.Handler<S> = {
       registration: registered,
-      decide: Effect.fnUntraced(function*(subject: S) {
+      decide: Effect.fnUntraced(function*(subject: S, obligation: Adapter.ObligationId) {
         // The user handler, preparation and application share one deadline and one scope-owned fiber.
         const at = (clock.now() + Duration.toMillis(budget) * 1e6) as MonotonicInstant.MonotonicInstant
         const described = `${options.name}: the handler of ${id} didn't decide the ${options.noun(subject)}`
@@ -161,7 +165,7 @@ export const register = <S, P, D, E, R>(
           if (expired()) return undefined
           // Internal preparation owns resources through staged application; the user handler keeps its registration scope.
           const deciding = Effect.gen(function*() {
-            const decision = yield* options.decision(chosen.value, subject).pipe(Effect.exit)
+            const decision = yield* options.decision(chosen.value, subject, obligation).pipe(Effect.exit)
             if (Exit.isFailure(decision)) {
               return { _tag: "Failed", phase: "decision", cause: decision.cause } as const
             }

@@ -16,6 +16,8 @@ import type * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import * as ProtocolClient from "../protocolClient.ts"
 import * as Urls from "../urls.ts"
+import * as Cleanup from "./cleanup.ts"
+import { applyCache } from "./declare.ts"
 import { errorPage, errorText, intended, originOf } from "./mapping.ts"
 import {
   type Event,
@@ -455,18 +457,35 @@ export const reload = Effect.fnUntraced(
     const navigable = yield* navigableById(state, id)
     const url = navigable.document?.url ?? ""
     cancelRestoration(navigable)
-    const navigation = Kit.expect(state.ids, navigable.expected, url, "reload")
-    return yield* sendNavigation(
-      state,
-      navigable,
-      navigation,
-      url,
-      state.send(BrowsingContext.reload({
-        context: navigable.bidi,
-        // Firefox 158 refuses the argument whatever its value, so it is sent only to bypass the cache
-        ...(options.ignoreCache ? { ignoreCache: true } : {}),
-        wait: "none"
-      }))
+    const send = Effect.suspend(() =>
+      sendNavigation(
+        state,
+        navigable,
+        Kit.expect(state.ids, navigable.expected, url, "reload"),
+        url,
+        // Firefox 158 refuses `ignoreCache` whatever its value, so it is never sent
+        state.send(BrowsingContext.reload({ context: navigable.bidi, wait: "none" }))
+      )
+    )
+    if (!options.ignoreCache) return yield* send
+    // The page bypasses the cache while the reload is in flight, and returns to what its declarations say once
+    // no reload past the cache holds it, whether the reload succeeds, fails or is interrupted
+    const reloads = state.cache.reloads
+    return yield* Effect.acquireUseRelease(
+      Effect.sync(() => reloads.set(navigable.bidi, (reloads.get(navigable.bidi) ?? 0) + 1)),
+      () => Effect.andThen(Kit.protocol(applyCache(state)), send),
+      () =>
+        Effect.andThen(
+          Effect.sync(() => {
+            const held = (reloads.get(navigable.bidi) ?? 1) - 1
+            if (held > 0) reloads.set(navigable.bidi, held)
+            else reloads.delete(navigable.bidi)
+          }),
+          Cleanup.report(
+            Cleanup.bounded(applyCache(state)),
+            `BiDi could not restore the cache behavior of ${navigable.bidi} after a reload past the cache`
+          )
+        )
     )
   }
 )

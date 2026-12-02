@@ -730,7 +730,12 @@ export interface ReloadOptions {
    */
   readonly waitUntil?: PageNavigation.LoadState | undefined
   /**
-   * Reload without the HTTP cache.
+   * Reload without the HTTP cache: the document and what it and its frames load as the reload loads them are fetched
+   * from the server again, not taken from the cache. Chromium and Firefox ask for them with
+   * `cache-control: no-cache`; stock WebKit sends that header for the document, not always for what its frames load.
+   * On Firefox, the page's cache is bypassed until the browser has started the reload, then set back to what the
+   * page's routes and overrides say, whether the reload succeeds, fails, or is interrupted; a restore that fails is
+   * logged as a warning, and the page keeps bypassing the cache until its next cache setting is sent.
    *
    * @default false
    */
