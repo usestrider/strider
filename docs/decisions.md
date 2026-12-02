@@ -2163,6 +2163,12 @@ too, though only control can opt out. Rejected: showing the caret by default, as
 capture of a focused field to chance on Chromium; and a `<style>` element per document, which `readHtml` and queries
 would see, where an adopted stylesheet adds no node.
 
+On Chromium, a frame from another site draws in a renderer of its own, and a capture shows that frame as it last drew
+rather than wait for its renderer to draw the stylesheet and the masks: a frame Chromium doesn't draw, such as a
+`visibility: hidden` one, would never draw, and the wait would hold every capture to its deadline. The capability
+table marks `screenshot.crossSiteFrames` partial on Chromium. Rejected: waiting for each frame's renderer to draw
+before the capture.
+
 ## A covered target is scrolled to another alignment
 
 When a pointer action's ReceivesPointer check finds its target covered and the InViewport check is on, the engine
