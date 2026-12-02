@@ -9,7 +9,9 @@
  * of `HttpClientRequest`. The page's routes are asked before its context's, the most recent first.
  * A route is in force for requests that start after its declaration returns. On Chromium, a request already
  * underway without response interception may miss a later response route. Existing response pauses select
- * the current routes by precedence.
+ * the current routes by precedence. On Chromium, a route added while a dialog is open, on a page with no route
+ * yet, can miss the request the page's script starts as that dialog returns, such as a `fetch` right after
+ * `alert`; requests that start later are routed.
  *
  * **Gotchas**
  *
@@ -651,8 +653,9 @@ export const fromHar: (
  * - An `auth` route fails with `Unsupported` on WebKit, which answers challenges only from credentials set in
  *   advance (`interception.auth`).
  * - Without an `auth` route, a challenge in a context Strider created gets the server's response, such as its `401`
- *   page, on Chromium and Firefox. On Chromium only a document's does: a `fetch`'s or an image's waits on the
- *   browser's prompt until it times out (`network.challenges`).
+ *   page, on Firefox. On Chromium a navigation fails with `net::ERR_INVALID_AUTH_CREDENTIALS` instead, unless the
+ *   context was created with `cancelChallenges: true`; then a document's challenge gets the server's response,
+ *   while a `fetch`'s or an image's waits on the browser's prompt until it times out (`network.challenges`).
  *
  * **Example** (Signing in to a page behind HTTP authentication)
  *
