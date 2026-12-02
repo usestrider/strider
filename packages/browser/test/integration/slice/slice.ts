@@ -203,6 +203,19 @@ export const slice = (
           }))
         }), timeout)
 
+      it.effect("commits about:blank as the command's navigation", () =>
+        Effect.gen(function*() {
+          const url = yield* fixture("<p>site</p>")
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            const navigation = yield* page.goto("about:blank")
+            assert(navigation._tag === "Committed", String(navigation))
+            assert(Option.isNone(navigation.response), "about:blank has no network response")
+            assert.strictEqual(yield* page.url, "about:blank")
+          }))
+        }), timeout)
+
       it.effect("reloads past the cache when asked, for the document and what it loads, and only that once", () =>
         Effect.gen(function*() {
           const served = yield* site

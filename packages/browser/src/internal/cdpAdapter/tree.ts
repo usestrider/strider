@@ -221,9 +221,14 @@ export const startNavigation = (
   loaderId: string,
   url: string,
   type: Adapter.InitiatedAs,
-  sameDocument: boolean
+  sameDocument: boolean,
+  /**
+   * Whether its start was seen. One first seen as it commits takes no command's expectation and supersedes nothing:
+   * a missing start is evidence of neither.
+   */
+  started = true
 ): NavigationEntry => {
-  const expected = Kit.take(frame.expected, url)
+  const expected = started ? Kit.take(frame.expected, url) : undefined
   const navigation: NavigationEntry = {
     id: expected?.id ?? state.ids.navigation(),
     frame,
@@ -237,7 +242,7 @@ export const startNavigation = (
     failed: undefined,
     ended: false
   }
-  if (!sameDocument) {
+  if (!sameDocument && started) {
     // A frame has one cross-document navigation at a time: a new one replaces the one in flight
     for (const pending of frame.navigations.values()) {
       if (!pending.sameDocument) {

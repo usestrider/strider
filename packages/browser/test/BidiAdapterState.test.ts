@@ -6048,6 +6048,107 @@ describe("BiDi carried header lifetime", () => {
     }))
 })
 
+describe("BiDi navigation of a page attached while it loads", () => {
+  it.effect("binds an unannounced commit by reply identity without taking another reservation", () =>
+    Effect.gen(function*() {
+      const url = "http://same.example/"
+      const { facts, page, state } = yield* withPage({
+        "browsingContext.navigate": { navigation: "own", url }
+      })
+      const own = yield* Navigation.navigate(state, page.id, url, {
+        referrer: Option.none(),
+        referrerPolicy: Option.none()
+      })
+      const other = Kit.expect(state.ids, page.expected, url)
+      const handlers = Navigation.register(Kit.handlers<State.Event>())
+      handlers.apply("browsingContext.navigationCommitted", {
+        context: page.bidi,
+        navigation: "own",
+        url,
+        timestamp: 1
+      }, { state })
+      yield* state.buffer.flush
+      const ended = facts.filter((fact) => fact._tag === "NavigationEnded")
+      assert.lengthOf(ended, 1)
+      assert.strictEqual(ended[0]!.navigation, own)
+      const outcome = ended[0]!.outcome
+      assert(outcome._tag === "Committed")
+      assert.strictEqual(outcome.document, page.document!.id)
+      assert.deepStrictEqual(page.expected.list.map((expected) => expected.id), [other])
+      assert.isEmpty(page.commandNavigations)
+    }))
+
+  // Synthetic ordering, not captured Firefox traffic: a navigation that started before the adapter subscribed
+  // commits after a later one has started
+  it.effect("does not supersede a later navigation when an earlier one it never saw start commits", () =>
+    Effect.gen(function*() {
+      const { facts, page, state } = yield* withPage({})
+      const handlers = Navigation.register(Kit.handlers<State.Event>())
+      handlers.apply("browsingContext.navigationStarted", {
+        context: page.bidi,
+        navigation: "later",
+        url: "http://later.example/",
+        timestamp: 2
+      }, { state })
+      handlers.apply("browsingContext.navigationCommitted", {
+        context: page.bidi,
+        navigation: "earlier",
+        url: "http://earlier.example/",
+        timestamp: 3
+      }, { state })
+      handlers.apply("browsingContext.navigationCommitted", {
+        context: page.bidi,
+        navigation: "later",
+        url: "http://later.example/",
+        timestamp: 4
+      }, { state })
+      yield* state.buffer.flush
+      const started = facts.find((fact) => fact._tag === "NavigationStarted" && fact.url === "http://later.example/")
+      assert(started !== undefined && started._tag === "NavigationStarted")
+      const ended = facts.filter((fact): fact is Extract<Adapter.Fact, { _tag: "NavigationEnded" }> =>
+        fact._tag === "NavigationEnded" && fact.navigation === started.navigation
+      )
+      assert.deepStrictEqual(ended.map((fact) => fact.outcome._tag), ["Committed"])
+    }))
+
+  it.effect("does not take a pending command for an earlier commit to the same URL", () =>
+    Effect.gen(function*() {
+      const { facts, page, state } = yield* withPage({})
+      const handlers = Navigation.register(Kit.handlers<State.Event>())
+      const expected = Kit.expect(state.ids, page.expected, "http://later.example/")
+      handlers.apply("browsingContext.navigationCommitted", {
+        context: page.bidi,
+        navigation: "earlier",
+        url: "http://later.example/",
+        timestamp: 3
+      }, { state })
+      handlers.apply("browsingContext.navigationStarted", {
+        context: page.bidi,
+        navigation: "later",
+        url: "http://later.example/",
+        timestamp: 3.5
+      }, { state })
+      handlers.apply("browsingContext.navigationCommitted", {
+        context: page.bidi,
+        navigation: "later",
+        url: "http://later.example/",
+        timestamp: 4
+      }, { state })
+      yield* state.buffer.flush
+      const ended = facts.filter((fact): fact is Extract<Adapter.Fact, { _tag: "NavigationEnded" }> =>
+        fact._tag === "NavigationEnded" && fact.navigation === expected
+      )
+      assert.deepStrictEqual(ended.map((fact) => fact.outcome._tag), ["Committed"])
+      const outcome = ended[0]!.outcome
+      assert(outcome._tag === "Committed")
+      assert.strictEqual(
+        outcome.document,
+        page.document!.id,
+        "the command must commit its own document, not the earlier load of the same URL"
+      )
+    }))
+})
+
 it.effect("reports a failed cache restore after a bypassing reload", () => {
   const warnings: Array<unknown> = []
   return Effect.gen(function*() {

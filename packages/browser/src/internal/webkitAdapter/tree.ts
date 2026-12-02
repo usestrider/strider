@@ -180,17 +180,33 @@ export const errorPage = (
   return refused.id
 }
 
+/**
+ * Whether a URL's commit may be a command's though no `Network.requestWillBeSent` started it: an `about:` URL. The
+ * `about:` scheme is the only one WebKit loads on its empty-document path (`DocumentLoader::maybeLoadEmpty`,
+ * through `LegacySchemeRegistry::shouldLoadURLSchemeAsEmptyDocument`), which makes no resource load, as for
+ * `about:blank`. WebKitGTK 2.54.1 cancels `about:` URLs other than `about:blank` and `about:srcdoc` before that
+ * path (`shouldCancelLoadingAboutURL`), and loads an iframe's `srcdoc` from substitute data instead.
+ */
+const loadsWithoutRequest = (url: string) => /^about:/i.test(url)
+
 export const startNavigation = (
   state: State,
   frame: FrameEntry,
   loaderId: string,
   url: string,
   type: Adapter.InitiatedAs,
-  sameDocument: boolean
+  sameDocument: boolean,
+  /**
+   * Whether its start was seen. One first seen as it commits takes a command's expectation only for a URL WebKit
+   * loads without a request, whose commit is the only evidence there is; any other load's request would have started
+   * it, so its URL alone isn't evidence that it is the command's.
+   */
+  started = true
 ): NavigationEntry => {
   // A blank document takes only an expectation to about:blank: it's the error page, or a frame's first document
-  const expected = Kit.normalize(url) === "about:blank" &&
-      !frame.expected.list.some((expected) => Kit.normalize(expected.url) === "about:blank")
+  const expected = (!started && !loadsWithoutRequest(url)) ||
+      (Kit.normalize(url) === "about:blank" &&
+        !frame.expected.list.some((expected) => Kit.normalize(expected.url) === "about:blank"))
     ? undefined
     : Kit.take(frame.expected, url)
   return startNavigationAs(
@@ -200,7 +216,8 @@ export const startNavigation = (
     loaderId,
     url,
     expected?.initiatedAs ?? type,
-    sameDocument
+    sameDocument,
+    started
   )
 }
 
@@ -211,7 +228,9 @@ export const startNavigationAs = (
   loaderId: string,
   url: string,
   type: Adapter.InitiatedAs,
-  sameDocument: boolean
+  sameDocument: boolean,
+  /** Whether its start was seen. One first seen as it commits supersedes nothing: a missing start isn't evidence. */
+  started = true
 ): NavigationEntry => {
   const navigation: NavigationEntry = {
     id,
@@ -224,7 +243,7 @@ export const startNavigationAs = (
     attachment: false,
     ended: false
   }
-  if (!sameDocument) {
+  if (!sameDocument && started) {
     // A frame has one cross-document navigation at a time: a new one replaces the one in flight
     for (const pending of Array.from(frame.navigations.values())) {
       if (!pending.sameDocument) {

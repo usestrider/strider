@@ -53,8 +53,11 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         )
         return
       }
+      // A commit with no document request seen, such as one sent before the network domain was enabled, or an
+      // about: URL, which loads without one, is no evidence that it replaced the navigations in flight. Only an about:
+      // URL's commit can be a command's (`startNavigation`)
       const navigation = state.navigations.get(loader) ??
-        startNavigation(state, frame, loader, f.url, "crossDocument", false)
+        startNavigation(state, frame, loader, f.url, "crossDocument", false, false)
       const document = commit(
         state,
         frame,
