@@ -1562,7 +1562,8 @@ describe("Chromium claims", () => {
                 })
                 const { context, found } = yield* api.UserContext.reclaim(claim)
                 assert.isTrue(found.pages.every((page) => page.found._tag === "Observed"))
-                assert.isTrue(declarations.some((d) => d._tag === "Challenges"))
+                // Chromium cancels challenges only for a context that asks, and this one was created without it
+                assert.isFalse(declarations.some((d) => d._tag === "Challenges"))
                 assert.isTrue(declarations.some((d) => d._tag === "FileChooser"))
                 assert.isTrue(declarations.some((d) => d._tag === "Downloads" && d.behavior._tag === "Allow"))
                 const page = yield* context.newPage
