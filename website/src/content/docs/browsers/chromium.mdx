@@ -163,9 +163,21 @@ include `Cookie`. Use [`NetworkRequest.headersSent`](/docs/events/network#sent-h
 **A navigated-away page's body is dropped,** unless a [HAR recording](/docs/tools/recordings#har-files) or a
 subscription with [`body`](/docs/events/network#decoding-bodies) collects it.
 
-**Only a document's challenge is answered without a route.** A navigation to a page behind HTTP authentication gets
-the server's `401` page, as on Firefox, but a `fetch`, an image, or a script behind it waits on Chromium's own prompt
-until it times out. An [`auth` route](/docs/events/routes#http-authentication) on its URL answers it.
+**A challenge no route answers fails the navigation.** A navigation to a page behind HTTP authentication fails with
+`net::ERR_INVALID_AUTH_CREDENTIALS`, and a `fetch`, an image, or a script behind it waits on Chromium's own prompt
+until it times out. An [`auth` route](/docs/events/routes#http-authentication) on its URL answers it. A context created
+with `cancelChallenges: true` gets the server's `401` page for a navigation instead, as on Firefox, at the cost of
+pausing every document it loads, which makes every request a little slower:
+
+```ts
+import { Browser } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const program = Effect.fn("program")(function*() {
+  const page = yield* Browser.newPage({ cancelChallenges: true })
+  return yield* page.goto("https://example.com/private")
+})
+```
 
 **[Routes](/docs/events/routes) see CORS preflights,** the `OPTIONS` requests, on Chromium only. A route that fakes a
 cross-origin API must let them through, and answer with the headers CORS needs:
