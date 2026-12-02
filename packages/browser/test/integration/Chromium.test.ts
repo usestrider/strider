@@ -26,6 +26,7 @@ import * as ChromiumLauncher from "../../src/internal/chromiumLauncher.ts"
 import * as DevToolsActivePort from "../../src/internal/devToolsActivePort.ts"
 import * as ProtocolClient from "../../src/internal/protocolClient.ts"
 import { assertPinned, chromium } from "./browsers.ts"
+import { freePort, listening } from "./ports.ts"
 import { fixtures, record } from "./record.ts"
 
 const executable = chromium.executable
@@ -104,6 +105,24 @@ describe("Chromium over CDP", () => {
               const launch = spans.find((span) => span.name === "Chromium.launch")
               assert(launch !== undefined)
               assert.include(JSON.stringify(Object.fromEntries(launch.attributes)), "primaryHoverType=2")
+            }),
+          timeout
+        )
+      }
+
+      for (const debugging of ["pipe", "port"] as const) {
+        it.effect(
+          `listens on the debugging port the caller's args set, launched over the ${debugging}`,
+          () =>
+            Effect.gen(function*() {
+              const port = yield* freePort
+              const launcher = debugging === "pipe" ? ChromiumLauncher.launch : ChromiumLauncher.launchWithPort
+              const { transport } = yield* launcher({
+                executablePath: executable,
+                args: [`--remote-debugging-port=${port}`]
+              })
+              yield* Browser.getVersion().pipe(Protocol.on((yield* CdpConnection.make(transport)).browser))
+              assert.isTrue(yield* listening(port), `nothing listens on ${port}`)
             }),
           timeout
         )

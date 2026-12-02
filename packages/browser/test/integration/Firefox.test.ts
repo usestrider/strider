@@ -12,6 +12,7 @@ import { Browser as StriderBrowser } from "@usestrider/browser"
 import * as BrowsingContext from "@usestrider/browser/bidi-protocol/BrowsingContext"
 import * as Script from "@usestrider/browser/bidi-protocol/Script"
 import * as Session from "@usestrider/browser/bidi-protocol/Session"
+import { Firefox } from "@usestrider/browser/firefox"
 import { BidiConnection, Protocol } from "@usestrider/browser/protocol"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
@@ -25,6 +26,7 @@ import * as BrowserImpl from "../../src/internal/browser.ts"
 import * as FirefoxLauncher from "../../src/internal/firefoxLauncher.ts"
 import * as ProtocolClient from "../../src/internal/protocolClient.ts"
 import { assertPinned, firefox } from "./browsers.ts"
+import { freePort, listening } from "./ports.ts"
 import { fixtures, record } from "./record.ts"
 import { useXvfb } from "./stockWebKit.ts"
 
@@ -121,6 +123,15 @@ describe("Firefox over WebDriver BiDi", () => {
           }),
         timeout
       )
+
+      it.effect("listens on the debugging port the caller's args set", () =>
+        Effect.gen(function*() {
+          const port = yield* freePort
+          yield* Layer.build(
+            Firefox.layer({ executablePath: executable, args: [`--remote-debugging-port=${port}`] })
+          )
+          assert.isTrue(yield* listening(port), `nothing listens on ${port}`)
+        }), timeout)
 
       it.effect("keeps the preferences a profile directory of the caller's sets", () =>
         Effect.gen(function*() {
