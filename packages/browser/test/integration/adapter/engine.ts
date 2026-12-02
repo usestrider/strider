@@ -3064,9 +3064,14 @@ export const engine = (backend: Backend) =>
             const { send } = yield* open(backend, `<div>One</div><div>Two</div><div>Three</div>`)
             const snapshot = yield* send({ op: "snapshot", steps: null, interactivity: false, depth: null })
             assert(snapshot._tag === "Snapshot")
-            assert.deepStrictEqual(snapshot.root.children.map((child) => child.name), [
-              { _tag: "Accessible", value: "One Two Three" }
-            ])
+            assert.deepStrictEqual(
+              snapshot.root.children.map((child) =>
+                child.name
+              ),
+              [
+                { _tag: "Accessible", value: "One Two Three" }
+              ]
+            )
           }), timeout)
 
         it.effect("a closed details gives only its summary, in a snapshot and in a name that references it", () =>
