@@ -116,6 +116,11 @@ const namesOf = (response: Engine.Response) => {
   return response.roles.map((each) => each.name)
 }
 const marked: Engine.Request = { op: "role", steps: [{ _tag: "Css", selector: "[data-t]" }] }
+// The roles of the elements marked data-t, in document order
+const rolesOf = (response: Engine.Response) => {
+  assert(response._tag === "Roles", JSON.stringify(response))
+  return response.roles.map((each) => each.role)
+}
 
 // Count real rendering callbacks in the engine's realm, optionally changing the fixture at a chosen frame.
 // This checks the sampling contract without depending on the machine's frame rate or wall-clock latency.
@@ -2885,6 +2890,112 @@ export const engine = (backend: Backend) =>
               // Inside another control's label, a control contributes its value
               { role: "checkbox", name: "Flash 5 times" },
               { role: "textbox", name: "" }
+            ])
+          }), timeout)
+
+        it.effect("gives an svg the img role", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(backend, `<svg data-t width="10" height="10"></svg>`)
+            assert.deepStrictEqual(rolesOf(yield* send(marked)), ["img"])
+          }), timeout)
+
+        it.effect("makes an input a combobox only when its list names a datalist", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<input data-t list="choices"><datalist id="choices"><option value="a"></datalist>
+<input data-t list="missing">
+<input data-t type="search" list="other"><p id="other">Not a datalist</p>`
+            )
+            assert.deepStrictEqual(rolesOf(yield* send(marked)), ["combobox", "textbox", "searchbox"])
+          }), timeout)
+
+        it.effect("keeps header and footer generic inside a sectioning element or its explicit role", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<header data-t>Site</header>
+<aside><footer data-t>Aside</footer></aside>
+<div role="main"><header data-t>Main</header></div>
+<div role="region" aria-label="R"><footer data-t>Region</footer></div>
+<article role="none"><header data-t>Not an article</header></article>`
+            )
+            assert.deepStrictEqual(rolesOf(yield* send(marked)), [
+              "banner",
+              "generic",
+              "generic",
+              "generic",
+              "banner"
+            ])
+          }), timeout)
+
+        it.effect("gives th its header role from scope, or from its row and table", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<table><tr><th data-t scope="colgroup">A</th><th data-t scope="rowgroup">B</th></tr></table>
+<table><tr><th data-t>Name</th><td>Ada</td></tr><tr><th>Born</th><td>1815</td></tr></table>
+<table><tr><th data-t>Alone</th></tr></table>
+<table><tr><th data-t>One</th><th>Two</th></tr><tr><td>1</td><td>2</td></tr></table>`
+            )
+            assert.deepStrictEqual(rolesOf(yield* send(marked)), [
+              "columnheader",
+              "rowheader",
+              "rowheader",
+              null,
+              "columnheader"
+            ])
+          }), timeout)
+
+        it.effect(
+          "keeps img with an empty alt an img when it has a title, is focusable or has a global ARIA attribute",
+          () =>
+            Effect.gen(function*() {
+              const { send } = yield* open(
+                backend,
+                `<span id="d">Described</span>
+<img data-t alt="">
+<img data-t alt="" title="Title">
+<img data-t alt="" tabindex="0">
+<img data-t alt="" aria-describedby="d">
+<img data-t alt="" aria-label="">`
+              )
+              assert.deepStrictEqual(rolesOf(yield* send(marked)), ["presentation", "img", "img", "img", "img"])
+            }),
+          timeout
+        )
+
+        it.effect("makes form and section landmarks only from aria-label or aria-labelledby", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<h2 id="h">News</h2>
+<form data-t title="Sign in"></form>
+<form data-t aria-label="Sign in"></form>
+<section data-t title="News"></section>
+<section data-t aria-labelledby="h"></section>`
+            )
+            assert.deepStrictEqual(rolesOf(yield* send(marked)), [null, "form", "generic", "region"])
+          }), timeout)
+
+        it.effect("gives file inputs the button role and date and time inputs the textbox role", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<input data-t type="file">
+<input data-t type="date">
+<input data-t type="datetime-local">
+<input data-t type="time">
+<input data-t type="password">
+<input data-t type="color">`
+            )
+            assert.deepStrictEqual(rolesOf(yield* send(marked)), [
+              "button",
+              "textbox",
+              "textbox",
+              "textbox",
+              null,
+              null
             ])
           }), timeout)
 
