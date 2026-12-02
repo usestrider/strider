@@ -36,6 +36,7 @@ import {
   endCacheHold,
   endNavigation,
   releaseCacheHold,
+  restoreCache,
   settleCache,
   startNavigation
 } from "./tree.ts"
@@ -395,7 +396,9 @@ const sendNavigation = (
   navigable: NavigableEntry,
   id: PageNavigation.Id,
   url: string,
-  command: Effect.Effect<BrowsingContext.NavigateResult, Protocol.ProtocolError>
+  command: Effect.Effect<BrowsingContext.NavigateResult, Protocol.ProtocolError>,
+  /** The evidence that a reply naming no navigation, with none started by the time it is folded, started none. */
+  noNavigation?: string
 ) =>
   Effect.suspend(() => {
     navigable.navigationCommands.add(id)
@@ -410,6 +413,19 @@ const sendNavigation = (
           const [expected] = navigable.expected.list.splice(index, 1)
           navigable.commandNavigations.set(reply.navigation, expected!)
         })
+      ),
+      Effect.tap((reply) =>
+        noNavigation === undefined || reply === undefined || reply.navigation !== null || navigable.removed
+          ? Effect.void
+          : Kit.neverStarted(state.buffer, {
+            drained: state.root().drainObserved,
+            expectations: navigable.expected,
+            navigable: navigable.id,
+            navigation: id,
+            url,
+            error: "the browser started no navigation",
+            evidence: noNavigation
+          })
       ),
       Effect.as(id),
       Effect.catch((error) =>
@@ -502,7 +518,7 @@ export const reload = Effect.fnUntraced(
           })
           : endCacheHold(state, navigable, owns)
           ? Cleanup.report(
-            Cleanup.bounded(applyCache(state)),
+            Cleanup.bounded(restoreCache(state)),
             `BiDi could not restore the cache behavior of ${navigable.bidi} after a reload past the cache`
           )
           : Effect.void
@@ -526,7 +542,10 @@ const sendReload = (
       navigation,
       url,
       // Firefox 158 refuses `ignoreCache` whatever its value, so it is never sent
-      state.send(BrowsingContext.reload({ context: navigable.bidi, wait: "none" }))
+      state.send(BrowsingContext.reload({ context: navigable.bidi, wait: "none" })),
+      // Firefox announces a reload's start before it answers, so a reply naming none, with none started, is one
+      // that never started
+      "bidi:browsingContext.reload replied with no navigation"
     )
   })
 

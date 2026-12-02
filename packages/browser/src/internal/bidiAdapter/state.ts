@@ -354,8 +354,9 @@ export interface State extends Kit.Ending {
      * loads, the navigation ends otherwise or is replaced, the page closes, or the reload is interrupted
      */
     readonly reloads: Map<string, CacheHold>
-    /** Restorations a released hold started from the fold that haven't finished */
-    releasing: number
+    /** How many holds have ended, and through which of them the cache behavior they leave is known in force */
+    ended: number
+    restored: number
     readonly lock: Semaphore.Semaphore
   }
 }
@@ -433,7 +434,7 @@ export const make = (options: {
     adopting: true,
     systemAccess: SystemAccess.notAllowed,
     downloadAccess: SystemAccess.notAllowed,
-    cache: { bypass: false, pages: new Map(), reloads: new Map(), releasing: 0, lock: Semaphore.makeUnsafe(1) }
+    cache: { bypass: false, pages: new Map(), reloads: new Map(), ended: 0, restored: 0, lock: Semaphore.makeUnsafe(1) }
   }
   return state
 }
