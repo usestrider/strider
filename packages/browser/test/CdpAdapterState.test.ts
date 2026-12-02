@@ -4621,3 +4621,61 @@ it.effect("keeps an extra Other pause unattributed when an earlier interception 
     assert.strictEqual(state.pendingAttribution.size, 0)
     assert.strictEqual(state.obligations.size, 0)
   }).pipe(Effect.scoped))
+
+it.effect("carries redirected Other headers while an earlier worker-script pattern write awaits its reply", () =>
+  Effect.gen(function*() {
+    const firstSent = yield* Deferred.make<void>()
+    const firstReply = yield* Deferred.make<void>()
+    const redirected = yield* Deferred.make<unknown>()
+    let writes = 0
+    const wire = {
+      ...session,
+      start: () => Effect.succeed(Effect.succeed({})),
+      send: (command: { method: string; params: { requestId?: string } }) => {
+        if (command.method === "Fetch.enable" && ++writes === 1) {
+          return Deferred.succeed(firstSent, undefined).pipe(Effect.andThen(Deferred.await(firstReply)), Effect.as({}))
+        }
+        if (command.method === "Fetch.continueRequest" && command.params.requestId === "redirect") {
+          return Deferred.succeed(redirected, command.params).pipe(Effect.as({}))
+        }
+        return Effect.succeed({})
+      }
+    } as unknown as ProtocolClient.Session
+    const { state, page, target } = yield* withPage(wire)
+    Object.assign(target, { page })
+    state.targets.set(wire, target)
+    const writing = yield* Declare.declare(state, { _tag: "UserContext", context: page.context.id }, {
+      _tag: "Intercept",
+      patterns: [`${origin}/original`],
+      phases: ["request"]
+    }).pipe(Effect.forkChild)
+    yield* Deferred.await(firstSent)
+    const handlers = Obligations.register(Kit.handlers<State.Event>())
+    handlers.apply("Fetch.requestPaused", {
+      requestId: "original",
+      networkId: "chain",
+      frameId: "T1",
+      resourceType: "Other",
+      request: sent(`${origin}/original`).request
+    }, { state, target })
+    yield* Obligations.resolve(state, [...state.obligations.keys()][0]!, {
+      _tag: "Continue",
+      overrides: Option.some({ headers: { "x-chain": "1" } })
+    })
+    handlers.apply("Fetch.requestPaused", {
+      requestId: "redirect",
+      redirectedRequestId: "original",
+      networkId: "chain",
+      frameId: "T1",
+      resourceType: "Other",
+      request: { ...sent(`${origin}/redirect`).request, headers: {} }
+    }, { state, target })
+    yield* state.buffer.flush
+    const continued = yield* Deferred.await(redirected)
+    yield* Deferred.succeed(firstReply, undefined)
+    yield* Fiber.join(writing)
+    assert.deepStrictEqual(continued, {
+      requestId: "redirect",
+      headers: [{ name: "x-chain", value: "1" }]
+    })
+  }).pipe(Effect.scoped))
