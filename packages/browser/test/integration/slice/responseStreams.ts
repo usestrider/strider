@@ -9,6 +9,7 @@ import type * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
 import * as Stream from "effect/Stream"
 import * as http from "node:http"
+import { site as frames } from "../adapter/harness.ts"
 import { supports } from "./capabilities.ts"
 import * as SharedContext from "./sharedContext.ts"
 
@@ -284,6 +285,25 @@ export const responseStreams = (name: string, backend: Layer.Layer<Browser.Brows
                 assert.deepInclude(error.reason, { _tag: "BodyUnavailable", why: "evicted" })
               }
             }
+          }),
+        timeout
+      )
+
+      it.effect(
+        "decodes the body of a cross-site iframe's document",
+        () =>
+          Effect.gen(function*() {
+            // `/frames` holds a same-site `/child` and a cross-site one, which Chromium runs out of process
+            const { crossSite, origin } = yield* frames
+            const page = yield* SharedContext.newPage
+            const next = yield* NetworkResponse.next(page, {
+              url: `${crossSite}/child`,
+              body: (message) => message.text
+            })
+            yield* page.goto(`${origin}/frames`, { waitUntil: "load" })
+            const response = yield* next
+            assert.strictEqual(response.status, 200)
+            assert.include(response.body, `child of ${new URL(crossSite).host}`)
           }),
         timeout
       )
