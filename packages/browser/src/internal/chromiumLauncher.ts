@@ -92,7 +92,6 @@ export const argsFor = (options: Settings, userDataDir: string, debugging: "pipe
   ...proxyArgs(options.proxy),
   ...(options.args ?? []),
   "--no-sandbox",
-  "--no-startup-window",
   debugging === "pipe" ? "--remote-debugging-pipe" : "--remote-debugging-port=0",
   `--user-data-dir=${userDataDir}`,
   "about:blank"
