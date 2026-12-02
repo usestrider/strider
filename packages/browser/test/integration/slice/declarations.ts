@@ -1132,6 +1132,43 @@ export const declarations = (
           }))
         }), timeout)
 
+      // A fulfilled document's type and charset come from its Content-Type, as a served one's do
+      const fulfilledDocument = Effect.fnUntraced(function*(body: string, headers: Record<string, string>) {
+        const { origin } = yield* site
+        const page = yield* SharedContext.newPage
+        yield* page.route(`${origin}/fulfilled`, () =>
+          Route.fulfill(HttpServerResponse.raw(new Response(new TextEncoder().encode(body), { headers }))))
+        yield* page.goto(`${origin}/fulfilled`, { waitUntil: "load" })
+        return yield* page.evaluateInMainWorld(() => ({
+          contentType: document.contentType,
+          characterSet: document.characterSet,
+          title: document.title,
+          text: document.body.innerText
+        }))
+      })
+
+      it.effect("shows a fulfilled document that has no Content-Type", () =>
+        Effect.gen(function*() {
+          const seen = yield* Effect.scoped(fulfilledDocument("<p>untyped</p>", {}))
+          assert.include(seen.text, "untyped")
+        }), timeout)
+
+      it.effect("reads a fulfilled document's type from a Content-Type with a space before its parameters", () =>
+        Effect.gen(function*() {
+          const seen = yield* Effect.scoped(
+            fulfilledDocument("<title>spaced</title><p>typed</p>", { "content-type": "text/html ; charset=utf-8" })
+          )
+          assert.deepStrictEqual([seen.contentType, seen.title], ["text/html", "spaced"])
+        }), timeout)
+
+      it.effect("decodes a fulfilled document in the charset its Content-Type names", () =>
+        Effect.gen(function*() {
+          const seen = yield* Effect.scoped(
+            fulfilledDocument("<p>Correct length \u{1F4CF}?</p>", { "content-type": "text/html; charset=utf-8" })
+          )
+          assert.deepStrictEqual([seen.characterSet, seen.text], ["UTF-8", "Correct length \u{1F4CF}?"])
+        }), timeout)
+
       it.effect("routes an exact origin written without its trailing slash", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
