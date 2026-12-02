@@ -828,6 +828,64 @@ export const recordings = (name: string, backend: Layer.Layer<Browser.Browser, u
       )
 
       it.effect(
+        "replays each recorded body with its own answer in another context, from an attached zip",
+        () =>
+          Effect.gen(function*() {
+            const served = yield* site
+            const file = path.join(directory(), "bodies.zip")
+            const post = (page: Page.Page, body: string) =>
+              page.evaluateInMainWorld(
+                (body) =>
+                  fetch("/echo", { method: "POST", body }).then(
+                    (response) => response.json().then((echoed: { body: string }) => echoed.body),
+                    (error: Error) => `failed: ${error.message}`
+                  ),
+                body
+              )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const context = yield* Browser.newContext()
+              const page = yield* context.newPage
+              // The whole context, every request, as the bodies' own files in the zip
+              const har = yield* Har.record(context, { content: "attach", inFlightAtStop: "wait" })
+              yield* page.goto(`${served.origin}/cookie`, { waitUntil: "load" })
+              for (const body of ["1", "2", "3"]) assert.strictEqual(yield* post(page, body), body)
+              yield* har.exportHar(file, { include: ["requestBodies"] })
+            }))
+            const files = yield* unzip(file)
+            interface Posted {
+              readonly request: {
+                readonly method: string
+                readonly postData?: { readonly text?: string; readonly _file?: string }
+              }
+              readonly response: { readonly status: number }
+            }
+            const entries: ReadonlyArray<Posted> = JSON.parse(text(files.get("har.har"))).log.entries
+            // Each POST the page made, with its body and status, every one answered before the export
+            const recorded = entries.filter((entry) => entry.request.method === "POST").map((entry) => {
+              const postData = entry.request.postData
+              const body = postData?._file === undefined ? postData?.text : text(files.get(postData._file))
+              return `${body} ${entry.response.status}`
+            })
+            assert.deepStrictEqual(recorded, ["1 200", "2 200", "3 200"])
+            yield* Effect.scoped(Effect.gen(function*() {
+              const context = yield* Browser.newContext()
+              const page = yield* context.newPage
+              yield* context.route(
+                "**",
+                yield* Route.fromHar(file, { notFound: "abort" }).pipe(Effect.provide(NodeFileSystem.layer))
+              )
+              yield* page.goto(`${served.origin}/cookie`, { waitUntil: "load" })
+              const answers: Array<string> = []
+              for (const body of ["1", "2", "3", "4"]) answers.push(yield* post(page, body))
+              // A body the recording doesn't hold matches no entry, so its request is aborted
+              assert.deepStrictEqual(answers.slice(0, 3), ["1", "2", "3"])
+              assert.match(answers[3]!, /^failed: /)
+            }))
+          }),
+        timeout
+      )
+
+      it.effect(
         "writes an attached HAR's bodies into resourcesDir and replays them from there",
         () =>
           Effect.gen(function*() {
