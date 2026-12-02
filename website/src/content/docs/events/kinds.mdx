@@ -181,6 +181,23 @@ const undecidedDialogs = Effect.fn("undecidedDialogs")(function*(page: Page.Page
 })
 ```
 
+Each close the browser reports is a `DialogClose` event, however the dialog was decided: it says how it closed and
+who decided, a handler, the policy, or something outside Strider, such as the user. A dialog still open when its
+page closes or crashes reports no close:
+
+```ts
+import { DialogClose, Page } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const confirmed = Effect.fn("confirmed")(function*(page: Page.Page) {
+  const closed = yield* DialogClose.next(page, { kind: "Confirm" })
+  yield* page.getByRole("button", { name: "Delete account" }).click()
+  const close = yield* closed
+  yield* Effect.log(`${close.outcome._tag}, decided by ${close.decidedBy._tag}`)
+  return close.outcome._tag === "Accepted"
+})
+```
+
 File choosers work the same way: register a handler with `FileChooser.handle` before the click that opens one:
 
 ```ts

@@ -21,10 +21,13 @@ import * as DeclarationCleanup from "../declarationCleanup.ts"
 import * as Declarations from "../declarations.ts"
 import * as Operation from "../operation.ts"
 import * as ProtocolClient from "../protocolClient.ts"
+import * as TimeZone from "../timeZone.ts"
+import * as Shim from "../webSocketShim.ts"
 import * as Cleanup from "./cleanup.ts"
 import * as HostBridge from "./hostBridge.ts"
 import { bidiHeaders, coveringPattern } from "./mapping.ts"
 import { placement, scopeParams, type State } from "./state.ts"
+import * as SystemAccess from "./systemAccess.ts"
 
 /** Where a document's preload scripts keep which of them ran. */
 const ranKey = "@usestrider/browser/initScripts/ran"
@@ -70,6 +73,59 @@ const removePreloads = Effect.fnUntraced(function*(state: State, scripts: State[
   return retained
 })
 
+/** The secret a session's routing preload scripts find a document's shim with, made once per session. */
+const secrets = new WeakMap<State, string>()
+
+/**
+ * Registers WebSocket routing's preload scripts, one for each scope, with the routes of that scope. A document
+ * shares one routing holder among them, so the host reaches every route through it, whatever order they run in and
+ * whichever registration they come from: a reconciliation adds the new scripts before it removes the old, so a
+ * document created in between runs both. Each script asks the constructor of a shim already in the document for its
+ * holder with a secret only the session's scripts hold, and installs a shim only if none answers; nothing is put on
+ * the page global. Each then removes from the holder the routes the host no longer had when it was registered, so an
+ * older script's run leaves none behind once the newer scripts have run.
+ */
+const addRoutingScripts = Effect.fnUntraced(function*(
+  state: State,
+  entries: ReadonlyArray<
+    Declarations.Registered & { declaration: Extract<Adapter.Declaration, { _tag: "InitScript" }> }
+  >,
+  next: Array<State["preloads"][number]>
+) {
+  let secret = secrets.get(state)
+  if (secret === undefined) {
+    secret = `strider-routing:${crypto.randomUUID()}`
+    secrets.set(state, secret)
+  }
+  const groups = new Map<string, Array<(typeof entries)[number]>>()
+  for (const entry of entries) {
+    if (entry.declaration.hostBridge === undefined) continue
+    const key = JSON.stringify(entry.scope)
+    groups.set(key, [...groups.get(key) ?? [], entry])
+  }
+  const live = entries.flatMap((entry) =>
+    entry.declaration.hostBridge !== undefined && Shim.isRoute(entry.declaration.source)
+      ? [entry.declaration.hostBridge.token]
+      : []
+  )
+  for (const routes of groups.values()) {
+    const scope = routes[0]!.scope
+    const routing = routes.some((route) => Shim.isRoute(route.declaration.source))
+    const bridges = routes.map((route) => route.declaration.hostBridge!)
+    const bindings = bridges.map((bridge, index) => `globalThis[${JSON.stringify(bridge.name)}] = sends[${index}];`)
+      .join("\n")
+    const body = routes.map((route) => route.declaration.source).join("\n")
+    const prologue = routing ? Shim.join(secret) : `let ${Shim.holder};`
+    const epilogue = routing ? Shim.retain(live) : ""
+    const { script } = yield* state.send(Script.addPreloadScript({
+      functionDeclaration: `(...sends) => { ${prologue} ${bindings} ${body} ${epilogue} }`,
+      arguments: bridges.map(HostBridge.channel),
+      ...scopeParams(state, scope)
+    }))
+    next.push({ script, declaration: routes[0]!.id, owners: routes.map((route) => route.id) })
+  }
+})
+
 /**
  * Registers the preload scripts for the scopes in order, environment phase first and broader scopes first. Any
  * change registers them all again, which only affects documents created after it.
@@ -97,25 +153,12 @@ const reconcileScripts = Effect.fnUntraced(function*(state: State) {
   const previous = state.preloads
   const next: Array<State["preloads"][number]> = []
   const installed = yield* Effect.gen(function*() {
-    const routingScopes = new Set<string>()
+    let routed = false
     for (const entry of entries) {
       if (entry.declaration.hostBridge !== undefined) {
-        const key = JSON.stringify(entry.scope)
-        if (routingScopes.has(key)) continue
-        routingScopes.add(key)
-        const routes = entries.filter((candidate) =>
-          candidate.declaration.hostBridge !== undefined && JSON.stringify(candidate.scope) === key
-        )
-        const bridges = routes.map((route) => route.declaration.hostBridge!)
-        const bindings = bridges.map((bridge, index) => `globalThis[${JSON.stringify(bridge.name)}] = sends[${index}];`)
-          .join("\n")
-        const body = routes.map((route) => route.declaration.source).join("\n")
-        const { script } = yield* state.send(Script.addPreloadScript({
-          functionDeclaration: `(...sends) => { let __strider_webSocketRouting__; ${bindings} ${body} }`,
-          arguments: bridges.map(HostBridge.channel),
-          ...scopeParams(state, entry.scope)
-        }))
-        next.push({ script, declaration: entry.id, owners: routes.map((route) => route.id) })
+        if (routed) continue
+        routed = true
+        yield* addRoutingScripts(state, entries, next)
         continue
       }
       // Each script is a preload of its own, so what ran is kept where the next can look: a script runs only
@@ -160,6 +203,12 @@ const applyScripts = Effect.fnUntraced(function*(state: State) {
   yield* lock.withPermits(1)(reconcileScripts(state))
 })
 
+/** A time zone as written, which the declaration checked, in the form Firefox takes. */
+const zoneForBidi = (timeZone: string) => {
+  const zone = TimeZone.parse(timeZone)
+  return zone === undefined ? timeZone : TimeZone.bidi(zone)
+}
+
 /**
  * Updates viewport defaults for future pages, then resolves existing pages through the registry. BiDi's user
  * context command overwrites existing page settings, and clearing a page restores the browser default rather
@@ -202,6 +251,45 @@ const applyViewport = Effect.fnUntraced(function*<E>(
   }
 })
 
+/**
+ * Turns scripts off or on through Firefox's own per-tab switch, over its privileged channel: an observer per user
+ * context for the tabs it opens later, and the switch on each open top-level tab, as the registry resolves the
+ * setting for it. Each switch is read back; one that didn't take is a defect, never a page that runs scripts.
+ */
+const applyScriptsSwitch = Effect.fnUntraced(function*(
+  state: State,
+  scope: Adapter.DeclarationScope,
+  chrome: BrowsingContext.BrowsingContext
+) {
+  const off = (override: Adapter.Override | undefined) => override?._tag === "JavaScriptEnabled" && !override.enabled
+  if (scope._tag !== "Page") {
+    for (const context of state.contexts.values()) {
+      if (scope._tag === "UserContext" && scope.context !== context.id) continue
+      const wanted = !context.removing &&
+        off(state.registry.overrides({ context: context.id }).get("JavaScriptEnabled"))
+      const observing = yield* SystemAccess.observe(state, chrome, context.bidi, wanted)
+      if (observing !== wanted) {
+        return yield* Effect.die(
+          new Error(`Firefox's browsing-context-attached observer for user context ${context.bidi} didn't take`)
+        )
+      }
+    }
+  }
+  for (const page of state.navigables.values()) {
+    if (
+      page.parent !== undefined || page.removed || page.closing !== undefined || page.context.removing ||
+      !Declarations.covers(scope, placement(page))
+    ) continue
+    const enabled = !off(state.registry.overrides(placement(page)).get("JavaScriptEnabled"))
+    const read = yield* SystemAccess.setTab(state, chrome, page.bidi, enabled)
+    // A tab Firefox says it no longer knows is closing; any other value than the one set means scripts may still run
+    if (read !== undefined && read !== enabled) {
+      return yield* Effect.die(new Error(`BrowsingContext.allowJavascript stayed ${read} on ${page.bidi}`))
+    }
+    page.scriptsWritten = enabled
+  }
+})
+
 /** Reconciles surviving resources after a close/removal failed, independently for each native target. */
 export const recoverViewport = (state: State, scope: Adapter.DeclarationScope) =>
   Cleanup.owned(
@@ -240,7 +328,7 @@ export const applyKind = (
       }))
     case "TimeZone":
       return state.send(Emulation.setTimezoneOverride({
-        timezone: override?._tag === "TimeZone" ? override.timeZone : null,
+        timezone: override?._tag === "TimeZone" ? zoneForBidi(override.timeZone) : null,
         ...where
       }))
     case "Geolocation":
@@ -268,6 +356,10 @@ export const applyKind = (
         ...where
       }))
     case "JavaScriptEnabled":
+      // Firefox's own switch when the launch opened its privileged channel; the standard command otherwise
+      if (state.systemAccess._tag === "Present") {
+        return SystemAccess.serialized(state, applyScriptsSwitch(state, scope, state.systemAccess.chrome))
+      }
       return state.send(Emulation.setScriptingEnabled({
         enabled: override?._tag === "JavaScriptEnabled" && !override.enabled ? false : null,
         ...where
@@ -314,15 +406,20 @@ const bypass = (state: State, at: Declarations.Placement) => {
  * Sets the cache behavior the declarations in force say. WebDriver BiDi sets it for the session or for top-level
  * browsing contexts, not for a user context: where a context or the browser wants the cache bypassed, the session
  * bypasses it, so the context's later pages do from their first request, and each page that wants otherwise is set
- * on its own, as the adapter first sees it and again whenever a declaration changes what it wants.
+ * on its own, as the adapter first sees it and again whenever a declaration changes what it wants. A page with a
+ * reload past the cache in flight bypasses it whatever its declarations say, since WebDriver BiDi's reload takes no
+ * other way to.
  */
 export const applyCache = (state: State): Effect.Effect<void, Protocol.ProtocolError> =>
   state.cache.lock.withPermits(1)(Effect.gen(function*() {
     const session = [...state.contexts.values()].some((context) =>
       !context.removing && bypass(state, { context: context.id })
     )
+    // A setting is recorded only once its command is answered: until then the browser may have applied it or not,
+    // so it is unknown, and the next call sends it again
     if (session !== state.cache.bypass) {
       state.cache.pages.clear()
+      state.cache.bypass = "unknown"
       yield* state.send(Network.setCacheBehavior({ cacheBehavior: session ? "bypass" : "default" }))
       state.cache.bypass = session
     }
@@ -331,8 +428,9 @@ export const applyCache = (state: State): Effect.Effect<void, Protocol.ProtocolE
         state.cache.pages.delete(key)
         continue
       }
-      const wanted = bypass(state, placement(navigable))
+      const wanted = (state.cache.reloads.get(key) ?? 0) > 0 || bypass(state, placement(navigable))
       if (wanted === (state.cache.pages.get(key) ?? session)) continue
+      state.cache.pages.set(key, "unknown")
       yield* state.send(Network.setCacheBehavior({
         cacheBehavior: wanted ? "bypass" : "default",
         contexts: [navigable.bidi]
@@ -367,13 +465,16 @@ const addIntercept = Effect.fnUntraced(function*(
 })
 
 /** What Firefox can't do, refused before anything is declared. */
-const refusal = (declaration: Adapter.Declaration): Adapter.AdapterError | undefined => {
+const refusal = (state: State, declaration: Adapter.Declaration): Adapter.AdapterError | undefined => {
   if (declaration._tag !== "Override") return undefined
   const override = declaration.override
   switch (override._tag) {
     case "Viewport":
       return override.mobile
-        ? Kit.unsupported("emulation.viewport.mobile", "WebDriver BiDi has no mobile viewport")
+        ? Kit.unsupported(
+          "emulation.viewport.mobile",
+          "Firefox 158 answers unknown command to emulation.setViewportMetaOverride"
+        )
         : undefined
     case "Geolocation":
       return Option.isNone(override.position)
@@ -383,11 +484,11 @@ const refusal = (declaration: Adapter.Declaration): Adapter.AdapterError | undef
     case "Media":
       return Kit.unsupported("emulation.media", "Firefox doesn't implement emulation.setMediaFeaturesOverride")
     case "Touch":
-      return Kit.unsupported("emulation.touch", "Firefox doesn't implement emulation.setTouchOverride")
+      return Kit.unsupported("emulation.touch", "Firefox 158 answers unknown command to emulation.setTouchOverride")
     case "JavaScriptEnabled":
-      return override.enabled
+      return override.enabled || state.systemAccess._tag === "Present"
         ? undefined
-        : Kit.unsupported("emulation.javaScript.disabled", "Firefox doesn't implement emulation.setScriptingEnabled")
+        : Kit.unsupported("emulation.javaScript.disabled", SystemAccess.hint(state.systemAccess))
     case "FocusEmulation":
       return Kit.unsupported("emulation.focus", "WebDriver BiDi has no focus emulation")
     case "NetworkConditions":
@@ -466,7 +567,7 @@ const releaseDeclaration = (
 
 export const declare = Effect.fnUntraced(
   function*(state: State, scope: Adapter.DeclarationScope, declaration: Adapter.Declaration) {
-    const refused = refusal(declaration)
+    const refused = refusal(state, declaration)
     if (refused !== undefined) return yield* Effect.fail(refused)
     if (declaration._tag === "InitScript" && declaration.hostBridge !== undefined) {
       yield* HostBridge.prepare(state, scope, declaration.hostBridge)

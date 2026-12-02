@@ -30,6 +30,7 @@ import * as OperationImpl from "./internal/operation.ts"
 import * as ReasonCause from "./internal/reasonCause.ts"
 import * as Locator from "./Locator.ts"
 import * as Page from "./Page.ts"
+import type * as PageNavigation from "./PageNavigation.ts"
 import * as Reason from "./Reason.ts"
 import type * as Target from "./Target.ts"
 import * as Watchable from "./Watchable.ts"
@@ -1214,6 +1215,12 @@ export const toMatchAria: DualMatcher<
  * `ignoreCase: false` clears it; left out, a string matches case and a regular expression keeps its flags. Case is
  * folded without regard to the browser's locale.
  *
+ * `waitUntil` also waits for the page's current document to reach a load state: `"commit"` checks the URL alone,
+ * `"domContentLoaded"` waits until the document's HTML is parsed too, and `"load"` until its resources, such as
+ * stylesheets and images, have loaded. Both are checked again whenever either changes, so a document that replaces
+ * another while the expectation waits starts over. With a load state, each observation the failure reports is the
+ * URL with its document's `readiness`: `"loading"`, `"interactive"`, or `"complete"`.
+ *
  * **Example** (Landing on the account page after signing in)
  *
  * ```ts import.meta.vitest
@@ -1223,6 +1230,18 @@ export const toMatchAria: DualMatcher<
  * const signIn = Effect.fn("signIn")(function*(page: Page.Page) {
  *   yield* page.getByRole("button", { name: "Sign in" }).click()
  *   yield* page.pipe(Expect.toHaveURL(/\/account$/))
+ * })
+ * ```
+ *
+ * **Example** (Waiting for the account page to finish loading)
+ *
+ * ```ts import.meta.vitest
+ * import { Expect, Page } from "@usestrider/browser"
+ * import { Effect } from "effect"
+ *
+ * const signIn = Effect.fn("signIn")(function*(page: Page.Page) {
+ *   yield* page.getByRole("button", { name: "Sign in" }).click()
+ *   yield* page.pipe(Expect.toHaveURL(/\/account$/, { waitUntil: "load" }))
  * })
  * ```
  *
@@ -1237,6 +1256,8 @@ export const toHaveURL: DualMatcher<
     options?: {
       /** Compares without regard to case, replacing a regular expression's `i` flag. @default undefined */
       readonly ignoreCase?: boolean | undefined
+      /** The load state the page's document must reach once the URL matches. @default "commit" */
+      readonly waitUntil?: PageNavigation.LoadState | undefined
     } | undefined
   ]
 > = dual(
@@ -1244,7 +1265,7 @@ export const toHaveURL: DualMatcher<
   (
     page: Page.ReadonlyPage,
     expected: string | RegExp,
-    options?: { readonly ignoreCase?: boolean | undefined } | undefined
+    options?: ExpectImpl.URLOptions | undefined
   ) => ExpectImpl.toHaveURL(page, expected, options)
 )
 
@@ -1578,9 +1599,10 @@ const ExpectationFailedTypeId = "~@usestrider/browser/Expect/ExpectationFailed"
  *
  * - When a locator handler's callback fails with a typed error, `handlerFailure` is set, and holds that error as
  *   `error`, unchanged and unserialized; `message` names the handler's failure rather than the unmet condition.
- *   Narrow `error` yourself: it can be any value the callback failed with. A callback that exceeds the deadline
- *   fails the expectation with `Deadline.Timeout` instead, and a callback that loses its page fails with
- *   `TargetGone`; neither is wrapped here.
+ *   Narrow `error` yourself: it can be any value the callback failed with. A callback that runs out of a shorter
+ *   deadline of its own fails the expectation with that `Deadline.Timeout`, and a callback that loses its page
+ *   fails with `TargetGone`; neither is wrapped here. When the expectation's own deadline passes while a callback
+ *   runs, the expectation fails with this error, its observations, and no `handlerFailure`.
  * - `history` contains observed values and diagnostic error entries, with repeats in a row dropped;
  *   `last` is its final entry. For locator expectations, page values must reach Strider before the deadline.
  *   If neither a page value nor a diagnostic error is recorded, `history` is empty and `last` is `Option.none()`.

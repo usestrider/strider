@@ -1931,6 +1931,96 @@ describe("BidiAdapter state", () => {
       }))
   }
 
+  // Reduced from Firefox 158's recorded traffic: a navigate sent as the previous document's load fires, to a host
+  // that doesn't resolve, never gets its reply. Firefox restarts the navigation under a second identity, or tags the
+  // old load with an identity it never starts, and commits the error page; the command stays unanswered.
+  for (const sequence of ["restarted", "single start", "replied"] as const) {
+    it.effect(`ends a navigation to an unresolvable host from its error page when Firefox ${sequence === "replied" ? "replies" : `never replies, ${sequence}`}`, () =>
+      Effect.gen(function*() {
+        const prior = "http://proxy.test/apex"
+        const url = "http://sub.proxy.test/subdomain"
+        const errorUrl = "about:neterror?e=dnsNotFound&u=" + encodeURIComponent(url)
+        const entered = yield* Deferred.make<void>()
+        const release = yield* Deferred.make<void>()
+        const { facts, page, state } = yield* withPage({
+          "browsingContext.navigate": Effect.gen(function*() {
+            yield* Deferred.succeed(entered, undefined)
+            yield* Deferred.await(release)
+            if (sequence !== "replied") return yield* Effect.never
+            return yield* Effect.fail(
+              new Protocol.ProtocolError({
+                reason: new Protocol.Rejected({
+                  method: "browsingContext.navigate",
+                  reason: "Unrecognized",
+                  code: "unknown error",
+                  description: "NS_ERROR_UNKNOWN_HOST"
+                })
+              })
+            )
+          })
+        })
+        const handlers = Contexts.register(Network.register(Navigation.register(Kit.handlers<State.Event>())))
+        const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+        const info = (navigation: string, timestamp: number, at = url) => ({
+          context: "C1",
+          navigation,
+          url: at,
+          timestamp
+        })
+        // The previous goto resolved at its commit, before its document's load
+        event("browsingContext.navigationStarted", info("prior", 1, prior))
+        event("browsingContext.navigationCommitted", info("prior", 2, prior))
+        event("browsingContext.domContentLoaded", info("prior", 3, prior))
+        const running = yield* Effect.forkChild(
+          Navigation.navigate(state, page.id, url, { referrer: Option.none(), referrerPolicy: Option.none() })
+        )
+        yield* Deferred.await(entered)
+        const reserved = page.expected.list[0]!.id
+        event("browsingContext.navigationFailed", info("prior", 9, prior))
+        const request = {
+          ...info("A", 11),
+          redirectCount: 0,
+          isBlocked: false,
+          request: { request: "request", url, method: "GET", headers: [], destination: "document", bodySize: 0 }
+        }
+        if (sequence === "restarted") {
+          event("browsingContext.navigationStarted", info("A", 10))
+          event("network.beforeRequestSent", request)
+          event("browsingContext.load", info("A", 8, prior))
+          event("browsingContext.navigationStarted", info("B", 12))
+          event("network.fetchError", { ...request, timestamp: 13, errorText: "NS_ERROR_UNKNOWN_HOST" })
+          event("browsingContext.navigationCommitted", info("B", 14, errorUrl))
+          event("browsingContext.domContentLoaded", info("B", 15, errorUrl))
+        } else {
+          event("browsingContext.load", info("unseen", 8, prior))
+          event("browsingContext.navigationStarted", info("A", 10))
+          event("network.beforeRequestSent", request)
+          event("network.fetchError", { ...request, timestamp: 13, errorText: "NS_ERROR_UNKNOWN_HOST" })
+          event("browsingContext.navigationCommitted", info("A", 14, errorUrl))
+          event("browsingContext.domContentLoaded", info("A", 15, errorUrl))
+        }
+        if (sequence === "replied") yield* Deferred.succeed(release, undefined)
+        yield* state.buffer.flush
+        // The command settles without its reply, or with it, and waits on nothing else: no clock advances here
+        const settled = yield* Fiber.await(running).pipe(Effect.timeoutOption("1 second"), Effect.forkChild)
+        yield* TestClock.adjust("1 second")
+        const exit = yield* Fiber.join(settled)
+        assert.isTrue(Option.isSome(exit) && Exit.isSuccess(exit.value))
+        assert.strictEqual(Option.isSome(exit) && Exit.isSuccess(exit.value) && exit.value.value, reserved)
+        const ends = facts.filter((fact) => fact._tag === "NavigationEnded").filter((fact) =>
+          fact.navigation === reserved
+        )
+        assert.lengthOf(ends, 1)
+        assert.strictEqual(ends[0]!.outcome._tag, "Failed")
+        assert.strictEqual(page.document!.url, errorUrl)
+        const errorDocument = facts.filter((fact) => fact._tag === "DocumentCommitted").at(-1)!
+        assert.strictEqual(errorNavigation(facts, errorDocument), reserved)
+        assert.isEmpty(page.expected.list)
+        assert.isEmpty(page.navigationCommands)
+        assert.isEmpty(page.pendingTerminals)
+      }))
+  }
+
   // Reduced from Firefox 158's recorded 204 sent before the previous page's load: the stale load,
   // tagged A, arrives before A's start, and B then starts the same navigation again.
   it.effect("correlates Firefox's stale load that arrives before the start it names", () =>
@@ -1996,6 +2086,119 @@ describe("BidiAdapter state", () => {
       assert.isEmpty(page.commandNavigations)
       assert.isEmpty(page.pendingTerminals)
     }))
+
+  for (const pendingReply of [true, false]) {
+    it.effect(`keeps same-millisecond committed document readiness with the command reply ${pendingReply ? "pending" : "received"}`, () =>
+      Effect.gen(function*() {
+        const url = "data:text/html,Ready"
+        const entered = yield* Deferred.make<void>()
+        const release = yield* Deferred.make<void>()
+        const { facts, page, state } = yield* withPage({
+          "browsingContext.navigate": Effect.gen(function*() {
+            yield* Deferred.succeed(entered, undefined)
+            yield* Deferred.await(release)
+            return { navigation: "fast", url }
+          })
+        })
+        const handlers = Navigation.register(Kit.handlers<State.Event>())
+        const event = (method: string) =>
+          handlers.apply(method, { context: "C1", navigation: "fast", url, timestamp: 10 }, { state })
+        const running = yield* Effect.forkChild(
+          Navigation.navigate(state, page.id, url, { referrer: Option.none(), referrerPolicy: Option.none() })
+        )
+        yield* Deferred.await(entered)
+        event("browsingContext.navigationStarted")
+        event("browsingContext.navigationCommitted")
+        if (!pendingReply) {
+          yield* Deferred.succeed(release, undefined)
+          yield* Fiber.join(running)
+        }
+        event("browsingContext.domContentLoaded")
+        event("browsingContext.load")
+        yield* state.buffer.flush
+        assert.deepStrictEqual(
+          facts.filter((fact) => fact._tag === "DocumentReadiness"),
+          [
+            { _tag: "DocumentReadiness", document: page.document!.id, readiness: "interactive" },
+            { _tag: "DocumentReadiness", document: page.document!.id, readiness: "complete" }
+          ]
+        )
+        assert.isTrue(page.document!.complete)
+        if (pendingReply) {
+          yield* Deferred.succeed(release, undefined)
+          yield* Fiber.join(running)
+        }
+      }))
+  }
+
+  // Reduced from Firefox 158's recorded 204: its timestamps are whole milliseconds, so the stale load tagged A can carry
+  // A's start time exactly, whether it arrives after that start or before it. B then starts the same navigation again.
+  for (const order of ["after", "before"] as const) {
+    it.effect(`correlates Firefox's stale load stamped in the same millisecond as the start it names, ${order} it`, () =>
+      Effect.gen(function*() {
+        const prior = "http://example.test/start"
+        const url = "http://example.test/204"
+        const entered = yield* Deferred.make<void>()
+        const release = yield* Deferred.make<void>()
+        const { facts, page, state } = yield* withPage({
+          "browsingContext.navigate": Effect.gen(function*() {
+            yield* Deferred.succeed(entered, undefined)
+            yield* Deferred.await(release)
+            return yield* Effect.fail(
+              new Protocol.ProtocolError({
+                reason: new Protocol.Rejected({
+                  method: "browsingContext.navigate",
+                  reason: "Unrecognized",
+                  code: "unknown error",
+                  description: "NS_BINDING_ABORTED"
+                })
+              })
+            )
+          })
+        })
+        const handlers = Contexts.register(Network.register(Navigation.register(Kit.handlers<State.Event>())))
+        const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+        const info = (navigation: string, timestamp: number) => ({ context: "C1", navigation, url, timestamp })
+        event("browsingContext.navigationStarted", { ...info("prior", 1), url: prior })
+        event("browsingContext.navigationCommitted", { ...info("prior", 2), url: prior })
+        const running = yield* Effect.forkChild(
+          Navigation.navigate(state, page.id, url, { referrer: Option.none(), referrerPolicy: Option.none() })
+        )
+        yield* Deferred.await(entered)
+        const reserved = page.expected.list[0]!.id
+        event("browsingContext.navigationFailed", { ...info("prior", 8), url: prior })
+        const params = {
+          ...info("A", 10),
+          redirectCount: 0,
+          isBlocked: false,
+          request: { request: "request", url, method: "GET", headers: [], destination: "document", bodySize: 0 }
+        }
+        if (order === "before") event("browsingContext.load", { ...info("A", 10), url: prior })
+        event("browsingContext.navigationStarted", info("A", 10))
+        event("network.beforeRequestSent", params)
+        if (order === "after") event("browsingContext.load", { ...info("A", 10), url: prior })
+        event("browsingContext.navigationStarted", info("B", 19))
+        event("network.responseStarted", {
+          ...params,
+          response: { url, status: 204, statusText: "", protocol: "HTTP/1.1", headers: [], fromCache: false }
+        })
+        event("network.fetchError", { ...params, errorText: "NS_BINDING_ABORTED" })
+        yield* Deferred.succeed(release, undefined)
+        yield* Fiber.join(running)
+        event("browsingContext.navigationFailed", info("B", 21))
+        yield* state.buffer.flush
+        const ends = facts.filter((fact) => fact._tag === "NavigationEnded").filter((fact) =>
+          fact.navigation === reserved
+        )
+        assert.deepStrictEqual(ends.map((fact) => fact.outcome._tag), ["NoContent"])
+        assert.strictEqual(state.requests.get("request")!.navigation!.id, reserved)
+        assert.isEmpty(page.navigations)
+        assert.isEmpty(state.navigations)
+        assert.isEmpty(page.expected.list)
+        assert.isEmpty(page.commandNavigations)
+        assert.isEmpty(page.pendingTerminals)
+      }))
+  }
 
   // Captured from Firefox 158 on macOS: a popup opened on a slow page announces that first load only after a goto was
   // sent to it, and fails it when the goto replaces it. The late start is for another URL than the goto's.
@@ -2106,8 +2309,276 @@ describe("BidiAdapter state", () => {
       assert.isEmpty(page.pendingTerminals)
     }))
 
+  it.effect("releases an early document request when it is evicted without a navigation start", () =>
+    Effect.gen(function*() {
+      const { page, state } = yield* withPage()
+      const handlers = Network.register(Navigation.register(Kit.handlers<State.Event>()))
+      const request = (key: string, navigation: string | null) => {
+        const params = {
+          context: "C1",
+          navigation,
+          timestamp: 1,
+          redirectCount: 0,
+          isBlocked: false,
+          request: {
+            request: key,
+            url: "http://example.test/next",
+            method: "GET",
+            headers: [],
+            destination: navigation === null ? "" : "document",
+            bodySize: 0
+          }
+        }
+        handlers.apply("network.beforeRequestSent", params, { state })
+        handlers.apply("network.fetchError", { ...params, errorText: "NS_BINDING_ABORTED" }, { state })
+      }
+      request("early", "never-started")
+      assert.isTrue(page.earlyDocumentRequests.has("never-started"))
+      for (let index = 0; index < 1000; index++) request(`later-${index}`, null)
+      assert.isFalse(state.requests.has("early"))
+      assert.isFalse(page.earlyDocumentRequests.has("never-started"))
+    }))
+
+  for (const order of ["before", "after"] as const) {
+    it.effect(`separates a same-URL navigation whose own document request arrives ${order} its start`, () =>
+      Effect.gen(function*() {
+        const { facts, state } = yield* withPage()
+        const url = "http://example.test/next"
+        const handlers = Network.register(Navigation.register(Kit.handlers<State.Event>()))
+        const event = (method: string, navigation: string, timestamp: number) =>
+          handlers.apply(method, {
+            context: "C1",
+            navigation,
+            url,
+            timestamp,
+            redirectCount: 0,
+            isBlocked: false,
+            request: { request: navigation, url, method: "GET", headers: [], destination: "document", bodySize: 0 }
+          }, { state })
+        event("browsingContext.navigationStarted", "A", 10)
+        const first = state.navigations.get("A")!.id
+        event("network.beforeRequestSent", "A", 11)
+        if (order === "before") event("network.beforeRequestSent", "B", 21)
+        event("browsingContext.navigationStarted", "B", 20)
+        if (order === "after") event("network.beforeRequestSent", "B", 21)
+        event("browsingContext.navigationCommitted", "B", 30)
+        yield* state.buffer.flush
+        const ended = facts.filter((fact) => fact._tag === "NavigationEnded").filter((fact) =>
+          fact.navigation === first
+        )
+        assert.deepStrictEqual(ended.map((fact) => fact.outcome._tag), ["Superseded"])
+      }))
+  }
+
+  it.effect("attributes a redirected error page to the new navigation even when an earlier navigation failed at that URL", () =>
+    Effect.gen(function*() {
+      const { facts, page, state } = yield* withPage()
+      const failing = "https://example.test/untrusted"
+      const url = "http://example.test/redirect"
+      const errorUrl = "about:certerror?e=nssBadCert&u=" + encodeURIComponent(failing)
+      const handlers = Network.register(Navigation.register(Kit.handlers<State.Event>()))
+      const event = (method: string, navigation: string, eventUrl: string, timestamp: number) =>
+        handlers.apply(method, { context: "C1", navigation, url: eventUrl, timestamp }, { state })
+      event("browsingContext.navigationStarted", "old", failing, 1)
+      event("browsingContext.navigationFailed", "old", failing, 2)
+      event("browsingContext.navigationStarted", "new", url, 3)
+      const navigation = state.navigations.get("new")!.id
+      const request = {
+        context: "C1",
+        navigation: "new",
+        timestamp: 4,
+        redirectCount: 0,
+        isBlocked: false,
+        request: { request: "redirect", url, method: "GET", headers: [], destination: "document", bodySize: 0 }
+      }
+      handlers.apply("network.beforeRequestSent", request, { state })
+      handlers.apply("network.responseStarted", {
+        ...request,
+        response: { url, status: 302, statusText: "Found", protocol: "HTTP/1.1", headers: [], fromCache: false }
+      }, { state })
+      handlers.apply("network.beforeRequestSent", {
+        ...request,
+        timestamp: 5,
+        redirectCount: 1,
+        request: { ...request.request, url: failing }
+      }, { state })
+      event("browsingContext.navigationCommitted", "new", errorUrl, 6)
+      yield* state.buffer.flush
+      const committed = facts.find((fact) => fact._tag === "DocumentCommitted" && fact.document === page.document!.id)
+      assert.deepStrictEqual(committed?._tag === "DocumentCommitted" && committed.createdBy, {
+        _tag: "ErrorPage",
+        navigation
+      })
+      const ended = facts.filter((fact) => fact._tag === "NavigationEnded").filter((fact) =>
+        fact.navigation === navigation
+      )
+      assert.deepStrictEqual(ended.map((fact) => fact.outcome._tag), ["Failed"])
+    }))
+
+  // Reduced from Firefox 158 following a goto that failed on a self-signed certificate with a second goto: the
+  // interrupted command rejects, A starts with its document request and response, and B starts the same URL again
+  // with no request of its own and no stale load before it. B commits A's document, and the command replies with A.
+  it.effect("correlates Firefox's restart of a navigation that follows an interrupted one, with no stale load", () =>
+    Effect.gen(function*() {
+      const prior = "http://proxy.test/socket"
+      const failing = "https://proxy.test/"
+      const url = "http://127.0.0.1/socks5-loopback"
+      const entered = [yield* Deferred.make<void>(), yield* Deferred.make<void>()] as const
+      const release = [yield* Deferred.make<void>(), yield* Deferred.make<void>()] as const
+      let calls = 0
+      const { facts, page, state } = yield* withPage({
+        "browsingContext.navigate": Effect.suspend(() => {
+          const call = calls++
+          return Effect.gen(function*() {
+            yield* Deferred.succeed(entered[call]!, undefined)
+            yield* Deferred.await(release[call]!)
+            if (call === 1) return { navigation: "A", url }
+            return yield* Effect.fail(
+              new Protocol.ProtocolError({
+                reason: new Protocol.Rejected({
+                  method: "browsingContext.navigate",
+                  reason: "Unrecognized",
+                  code: "unknown error",
+                  description: "A new navigation interrupted an unfinished navigation"
+                })
+              })
+            )
+          })
+        })
+      })
+      const handlers = Contexts.register(Network.register(Navigation.register(Kit.handlers<State.Event>())))
+      const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+      const info = (navigation: string, timestamp: number, eventUrl = url) => ({
+        context: "C1",
+        navigation,
+        url: eventUrl,
+        timestamp
+      })
+      const request = (navigation: string, id: string, timestamp: number, eventUrl = url) => ({
+        ...info(navigation, timestamp, eventUrl),
+        redirectCount: 0,
+        isBlocked: false,
+        request: { request: id, url: eventUrl, method: "GET", headers: [], destination: "document", bodySize: 0 }
+      })
+      event("browsingContext.navigationStarted", info("prior", 100, prior))
+      event("browsingContext.navigationCommitted", info("prior", 110, prior))
+      const options = { referrer: Option.none(), referrerPolicy: Option.none() }
+      const interrupted = yield* Effect.forkChild(Navigation.navigate(state, page.id, failing, options))
+      yield* Deferred.await(entered[0])
+      event("browsingContext.navigationStarted", info("failing", 395, failing))
+      event("network.beforeRequestSent", request("failing", "certificate", 396, failing))
+      event("network.fetchError", {
+        ...request("failing", "certificate", 403, failing),
+        errorText: "SEC_ERROR_UNKNOWN_ISSUER"
+      })
+      const running = yield* Effect.forkChild(Navigation.navigate(state, page.id, url, options))
+      yield* Deferred.await(entered[1])
+      const reserved = page.expected.list.at(-1)!.id
+      event("browsingContext.navigationFailed", info("failing", 410, failing))
+      yield* Deferred.succeed(release[0], undefined)
+      yield* Fiber.join(interrupted)
+      event("browsingContext.navigationStarted", info("A", 424))
+      event("network.beforeRequestSent", request("A", "document", 425))
+      const response = { url, status: 200, statusText: "OK", protocol: "HTTP/1.1", headers: [], fromCache: false }
+      event("network.responseStarted", { ...request("A", "document", 433), response })
+      event("browsingContext.navigationStarted", info("B", 472))
+      event("network.responseCompleted", { ...request("A", "document", 475), response })
+      event("browsingContext.navigationCommitted", info("B", 486))
+      yield* Deferred.succeed(release[1], undefined)
+      assert.strictEqual(yield* Fiber.join(running), reserved)
+      yield* state.buffer.flush
+      const ends = facts.filter((fact) => fact._tag === "NavigationEnded").filter((fact) =>
+        fact.navigation === reserved
+      )
+      assert.deepStrictEqual(ends.map((fact) => fact.outcome._tag), ["Committed"])
+      const outcome = ends[0]!.outcome
+      if (outcome._tag === "Committed") {
+        assert.strictEqual(outcome.document, page.document!.id)
+        assert.deepStrictEqual(outcome.response, Option.some(state.requests.get("document")!.hop))
+      }
+      assert.strictEqual(page.document!.url, url)
+      assert.isEmpty(page.expected.list)
+      assert.isEmpty(page.commandNavigations)
+    }))
+
+  // Firefox 158 over BiDi: a goto overlapping the certificate error page the previous goto is still loading. Firefox
+  // commits that error page under the new navigation's identity, replies with it, then commits the new document
+  // under the same identity.
+  it.effect("keeps a navigation pending past an error page committed under its identity for another URL", () =>
+    Effect.gen(function*() {
+      const prior = "http://proxy.test/socket"
+      const failing = "https://proxy.test/"
+      const url = "http://127.0.0.1/socks5-loopback"
+      const certificateError = "about:certerror?e=nssBadCert&u=https%3A//proxy.test/&c=UTF-8&d=%20&a="
+      const entered = [yield* Deferred.make<void>(), yield* Deferred.make<void>()] as const
+      const release = [yield* Deferred.make<void>(), yield* Deferred.make<void>()] as const
+      let calls = 0
+      const { facts, page, state } = yield* withPage({
+        "browsingContext.navigate": Effect.suspend(() => {
+          const call = calls++
+          return Effect.gen(function*() {
+            yield* Deferred.succeed(entered[call]!, undefined)
+            yield* Deferred.await(release[call]!)
+            return call === 0 ? { navigation: "F", url: failing } : { navigation: "E", url: certificateError }
+          })
+        })
+      })
+      const handlers = Contexts.register(Network.register(Navigation.register(Kit.handlers<State.Event>())))
+      const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+      const info = (navigation: string, timestamp: number, eventUrl = url) => ({
+        context: "C1",
+        navigation,
+        url: eventUrl,
+        timestamp
+      })
+      const request = (navigation: string, id: string, timestamp: number, eventUrl = url) => ({
+        ...info(navigation, timestamp, eventUrl),
+        redirectCount: 0,
+        isBlocked: false,
+        request: { request: id, url: eventUrl, method: "GET", headers: [], destination: "document", bodySize: 0 }
+      })
+      event("browsingContext.navigationStarted", info("prior", 100, prior))
+      event("browsingContext.navigationCommitted", info("prior", 110, prior))
+      const options = { referrer: Option.none(), referrerPolicy: Option.none() }
+      const first = yield* Effect.forkChild(Navigation.navigate(state, page.id, failing, options))
+      yield* Deferred.await(entered[0])
+      event("browsingContext.navigationStarted", info("F", 337, failing))
+      event("network.beforeRequestSent", request("F", "certificate", 337, failing))
+      event("network.fetchError", {
+        ...request("F", "certificate", 337, failing),
+        errorText: "SEC_ERROR_UNKNOWN_ISSUER"
+      })
+      const running = yield* Effect.forkChild(Navigation.navigate(state, page.id, url, options))
+      yield* Deferred.await(entered[1])
+      const reserved = page.expected.list.at(-1)!.id
+      event("browsingContext.navigationStarted", info("E", 389))
+      event("network.beforeRequestSent", request("E", "document", 389))
+      event("browsingContext.navigationCommitted", info("E", 389, certificateError))
+      yield* Deferred.succeed(release[1], undefined)
+      const response = { url, status: 200, statusText: "OK", protocol: "HTTP/1.1", headers: [], fromCache: false }
+      event("network.responseStarted", { ...request("E", "document", 391), response })
+      event("network.responseCompleted", { ...request("E", "document", 392), response })
+      event("browsingContext.navigationCommitted", info("E", 422))
+      yield* Deferred.succeed(release[0], undefined)
+      yield* Fiber.join(first)
+      assert.strictEqual(yield* Fiber.join(running), reserved)
+      yield* state.buffer.flush
+      const ends = facts.filter((fact) => fact._tag === "NavigationEnded").filter((fact) =>
+        fact.navigation === reserved
+      )
+      assert.deepStrictEqual(ends.map((fact) => fact.outcome._tag), ["Committed"])
+      const outcome = ends[0]!.outcome
+      if (outcome._tag === "Committed") {
+        assert.strictEqual(outcome.document, page.document!.id)
+        assert.deepStrictEqual(outcome.response, Option.some(state.requests.get("document")!.hop))
+      }
+      assert.strictEqual(page.document!.url, url)
+      assert.isEmpty(page.expected.list)
+      assert.isEmpty(page.commandNavigations)
+    }))
+
   for (const initial of [true, false]) {
-    it.effect(`handles an early stale load ${initial ? "on the initial document" : "followed by a known identity start"}`, () =>
+    it.effect(`correlates a same-URL restart after an early load ${initial ? "on the initial document" : "and a known identity's repeated start"}`, () =>
       Effect.gen(function*() {
         const { facts, page, state } = yield* withPage()
         const url = "http://example.test/next"
@@ -2138,11 +2609,11 @@ describe("BidiAdapter state", () => {
         const ends = facts.filter((fact) => fact._tag === "NavigationEnded").filter((fact) =>
           fact.navigation === navigation.id
         )
-        assert.deepStrictEqual(ends.map((fact) => fact.outcome._tag), [initial ? "Committed" : "Superseded"])
+        assert.deepStrictEqual(ends.map((fact) => fact.outcome._tag), ["Committed"])
       }))
   }
 
-  it.effect("discards an early stale load when its start is older than the active navigation", () =>
+  it.effect("ignores a delayed start older than the active navigation after a load naming it", () =>
     Effect.gen(function*() {
       const { page, state } = yield* withPage()
       const handlers = Navigation.register(Kit.handlers<State.Event>())
@@ -2153,37 +2624,16 @@ describe("BidiAdapter state", () => {
       event("browsingContext.navigationStarted", "current", 20)
       const current = state.navigations.get("current")!
       event("browsingContext.load", "old", 9)
-      assert.isDefined(page.staleLoad)
       event("browsingContext.navigationStarted", "old", 10)
-      assert.isUndefined(page.staleLoad)
       assert.isFalse(state.navigations.has("old"))
       assert.isFalse(current.ended)
-      assert.isUndefined(current.staleLoad)
+      assert.strictEqual(page.document!.url, "http://example.test/")
     }))
-
-  for (const first of ["start", "commit"] as const) {
-    it.effect(`discards a stale load kept for its start when another identity's ${first} comes first`, () =>
-      Effect.gen(function*() {
-        const { page, state } = yield* withPage()
-        const prior = "http://example.test/start"
-        const handlers = Navigation.register(Kit.handlers<State.Event>())
-        const event = (method: string, navigation: string, timestamp: number, url = "http://example.test/next") =>
-          handlers.apply(method, { context: "C1", navigation, url, timestamp }, { state })
-        event("browsingContext.navigationStarted", "prior", 1, prior)
-        event("browsingContext.navigationCommitted", "prior", 2, prior)
-        event("browsingContext.load", "A", 9, prior)
-        assert.deepStrictEqual(page.staleLoad, { bidi: "A", timestamp: 9, document: page.document!.id })
-        event(`browsingContext.navigation${first === "start" ? "Started" : "Committed"}`, "other", 10)
-        assert.isUndefined(page.staleLoad)
-        event("browsingContext.navigationStarted", "A", 11)
-        assert.isUndefined(state.navigations.get("A")!.staleLoad)
-      }))
-  }
 
   for (
     const competition of ["same-URL command", "page request", "fresh load", "other context", "no request"] as const
   ) {
-    it.effect(`preserves supersession after a stale load with ${competition}`, () =>
+    it.effect(`decides a same-URL second start after a load with ${competition}`, () =>
       Effect.gen(function*() {
         const { facts, page, state } = yield* withPage()
         const url = "http://example.test/fixture"
@@ -2214,7 +2664,11 @@ describe("BidiAdapter state", () => {
           fact.navigation === reserved
         )
         assert.lengthOf(ended, 1)
-        assert.strictEqual(ended[0]!.outcome._tag, "Superseded")
+        // Only a second start that commits with no document request of its own is the first one restarted.
+        assert.strictEqual(
+          ended[0]!.outcome._tag,
+          competition === "fresh load" || competition === "other context" ? "Committed" : "Superseded"
+        )
         if (second !== undefined && ended[0]!.outcome._tag === "Superseded") {
           assert.strictEqual(ended[0]!.outcome.by, second)
         }
@@ -2223,7 +2677,7 @@ describe("BidiAdapter state", () => {
       }))
   }
 
-  it.effect("ignores a delayed start older than the active navigation and clears its stale-load evidence", () =>
+  it.effect("ignores a delayed start older than the active navigation", () =>
     Effect.gen(function*() {
       const { facts, page, state } = yield* withPage()
       const handlers = Navigation.register(Kit.handlers<State.Event>())
@@ -2240,7 +2694,6 @@ describe("BidiAdapter state", () => {
       assert.lengthOf(facts.filter((fact) => fact._tag === "NavigationStarted"), 1)
       assert.isEmpty(state.navigations)
       assert.isEmpty(current.starts)
-      assert.isUndefined(current.staleLoad)
       assert.isEmpty(page.navigations)
     }))
 
@@ -2263,7 +2716,6 @@ describe("BidiAdapter state", () => {
       }, { state })
       Tree.removeNavigable(state, page, new Target.PageClosed({ by: "command" }), "test")
       assert.isEmpty(navigation.starts)
-      assert.isUndefined(navigation.staleLoad)
       assert.isEmpty(state.navigations)
     }))
 
@@ -4435,6 +4887,7 @@ describe("BiDi request body identity", () => {
         url: "http://site.test/send" as Request.NetworkRequest["url"],
         headers: Headers.empty,
         resourceType: "fetch",
+        cause: Option.none(),
         initiator: { _tag: "Unattributed" },
         at: 0 as Request.NetworkRequest["at"]
       })
@@ -5595,3 +6048,203 @@ describe("BiDi carried header lifetime", () => {
       assert.include(sent, "network.removeIntercept")
     }))
 })
+
+describe("BiDi navigation of a page attached while it loads", () => {
+  it.effect("binds an unannounced commit by reply identity without taking another reservation", () =>
+    Effect.gen(function*() {
+      const url = "http://same.example/"
+      const { facts, page, state } = yield* withPage({
+        "browsingContext.navigate": { navigation: "own", url }
+      })
+      const own = yield* Navigation.navigate(state, page.id, url, {
+        referrer: Option.none(),
+        referrerPolicy: Option.none()
+      })
+      const other = Kit.expect(state.ids, page.expected, url)
+      const handlers = Navigation.register(Kit.handlers<State.Event>())
+      handlers.apply("browsingContext.navigationCommitted", {
+        context: page.bidi,
+        navigation: "own",
+        url,
+        timestamp: 1
+      }, { state })
+      yield* state.buffer.flush
+      const ended = facts.filter((fact) => fact._tag === "NavigationEnded")
+      assert.lengthOf(ended, 1)
+      assert.strictEqual(ended[0]!.navigation, own)
+      const outcome = ended[0]!.outcome
+      assert(outcome._tag === "Committed")
+      assert.strictEqual(outcome.document, page.document!.id)
+      assert.deepStrictEqual(page.expected.list.map((expected) => expected.id), [other])
+      assert.isEmpty(page.commandNavigations)
+    }))
+
+  // Synthetic ordering, not captured Firefox traffic: a navigation that started before the adapter subscribed
+  // commits after a later one has started
+  it.effect("does not supersede a later navigation when an earlier one it never saw start commits", () =>
+    Effect.gen(function*() {
+      const { facts, page, state } = yield* withPage({})
+      const handlers = Navigation.register(Kit.handlers<State.Event>())
+      handlers.apply("browsingContext.navigationStarted", {
+        context: page.bidi,
+        navigation: "later",
+        url: "http://later.example/",
+        timestamp: 2
+      }, { state })
+      handlers.apply("browsingContext.navigationCommitted", {
+        context: page.bidi,
+        navigation: "earlier",
+        url: "http://earlier.example/",
+        timestamp: 3
+      }, { state })
+      handlers.apply("browsingContext.navigationCommitted", {
+        context: page.bidi,
+        navigation: "later",
+        url: "http://later.example/",
+        timestamp: 4
+      }, { state })
+      yield* state.buffer.flush
+      const started = facts.find((fact) => fact._tag === "NavigationStarted" && fact.url === "http://later.example/")
+      assert(started !== undefined && started._tag === "NavigationStarted")
+      const ended = facts.filter((fact): fact is Extract<Adapter.Fact, { _tag: "NavigationEnded" }> =>
+        fact._tag === "NavigationEnded" && fact.navigation === started.navigation
+      )
+      assert.deepStrictEqual(ended.map((fact) => fact.outcome._tag), ["Committed"])
+    }))
+
+  it.effect("does not take a pending command for an earlier commit to the same URL", () =>
+    Effect.gen(function*() {
+      const { facts, page, state } = yield* withPage({})
+      const handlers = Navigation.register(Kit.handlers<State.Event>())
+      const expected = Kit.expect(state.ids, page.expected, "http://later.example/")
+      handlers.apply("browsingContext.navigationCommitted", {
+        context: page.bidi,
+        navigation: "earlier",
+        url: "http://later.example/",
+        timestamp: 3
+      }, { state })
+      handlers.apply("browsingContext.navigationStarted", {
+        context: page.bidi,
+        navigation: "later",
+        url: "http://later.example/",
+        timestamp: 3.5
+      }, { state })
+      handlers.apply("browsingContext.navigationCommitted", {
+        context: page.bidi,
+        navigation: "later",
+        url: "http://later.example/",
+        timestamp: 4
+      }, { state })
+      yield* state.buffer.flush
+      const ended = facts.filter((fact): fact is Extract<Adapter.Fact, { _tag: "NavigationEnded" }> =>
+        fact._tag === "NavigationEnded" && fact.navigation === expected
+      )
+      assert.deepStrictEqual(ended.map((fact) => fact.outcome._tag), ["Committed"])
+      const outcome = ended[0]!.outcome
+      assert(outcome._tag === "Committed")
+      assert.strictEqual(
+        outcome.document,
+        page.document!.id,
+        "the command must commit its own document, not the earlier load of the same URL"
+      )
+    }))
+})
+
+it.effect("reports a failed cache restore after a bypassing reload", () => {
+  const warnings: Array<unknown> = []
+  return Effect.gen(function*() {
+    let calls = 0
+    const { page, state } = yield* withPage({
+      "network.setCacheBehavior": Effect.suspend(() =>
+        ++calls === 1 ? Effect.succeed({}) : Effect.fail(
+          new Protocol.ProtocolError({
+            reason: new Protocol.Rejected({
+              method: "network.setCacheBehavior",
+              reason: "Unrecognized",
+              code: "unknown error",
+              description: "Cache restore failed"
+            })
+          })
+        )
+      ),
+      "browsingContext.reload": Effect.succeed({ navigation: "reload", url: "about:blank" })
+    })
+    const result = yield* Navigation.reload(state, page.id, { ignoreCache: true }).pipe(Effect.exit)
+    assert.strictEqual(calls, 2)
+    assert.isTrue(
+      Exit.isFailure(result) || warnings.length > 0,
+      "A failed restore must be reported: the live page still bypasses its declared cache"
+    )
+  }).pipe(Effect.provideService(Logger.CurrentLoggers, new Set([Logger.make((entry) => warnings.push(entry.message))])))
+})
+
+it.effect("restores the cache when bypass was applied but its reply is interrupted", () =>
+  Effect.gen(function*() {
+    const applied = yield* Deferred.make<void>()
+    let nativeBypass = false
+    const root = {
+      key: undefined,
+      send: Effect.fnUntraced(function*(command: Protocol.Command<string, unknown, unknown>) {
+        if (command.method === "network.setCacheBehavior") {
+          nativeBypass = (command.params as { cacheBehavior: string }).cacheBehavior === "bypass"
+          if (nativeBypass) {
+            yield* Deferred.succeed(applied, undefined)
+            return yield* Effect.never
+          }
+        }
+        return {}
+      }),
+      drainObserved: Effect.void
+    } as unknown as ProtocolClient.Session
+    const { page, state } = yield* withPage({}, {}, root)
+    const reload = yield* Navigation.reload(state, page.id, { ignoreCache: true }).pipe(Effect.forkChild)
+    yield* Deferred.await(applied)
+    yield* Fiber.interrupt(reload)
+    assert.isFalse(nativeBypass, "An unanswered bypass command can have changed the browser already")
+    assert.isEmpty(state.cache.reloads)
+  }))
+
+it.effect("keeps bypass until both reload replies despite navigation and declaration changes", () =>
+  Effect.gen(function*() {
+    const firstEntered = yield* Deferred.make<void>()
+    const secondEntered = yield* Deferred.make<void>()
+    const firstReply = yield* Deferred.make<void>()
+    const secondReply = yield* Deferred.make<void>()
+    let reloads = 0
+    const { page, state, commands } = yield* withPage({
+      "network.setCacheBehavior": {},
+      "browsingContext.reload": Effect.gen(function*() {
+        const index = ++reloads
+        if (index <= 2) {
+          yield* Deferred.succeed(index === 1 ? firstEntered : secondEntered, undefined)
+          yield* Deferred.await(index === 1 ? firstReply : secondReply)
+        }
+        return { navigation: `reload-${index}`, url: "about:blank" }
+      }),
+      "browsingContext.navigate": { navigation: "goto", url: "about:blank" }
+    })
+    const first = yield* Navigation.reload(state, page.id, { ignoreCache: true }).pipe(Effect.forkChild)
+    yield* Deferred.await(firstEntered)
+    const second = yield* Navigation.reload(state, page.id, { ignoreCache: true }).pipe(Effect.forkChild)
+    yield* Deferred.await(secondEntered)
+    yield* Navigation.reload(state, page.id, { ignoreCache: false })
+    yield* Navigation.navigate(state, page.id, "about:blank", {
+      referrer: Option.none(),
+      referrerPolicy: Option.none()
+    })
+    yield* Effect.scoped(Declare.declare(state, { _tag: "Page", page: page.id }, {
+      _tag: "Override",
+      override: { _tag: "CacheDisabled", disabled: true }
+    }))
+    yield* Deferred.succeed(firstReply, undefined)
+    yield* Fiber.join(first)
+    const cache = () =>
+      commands.filter((command) => command.method === "network.setCacheBehavior").map((command) => command.params)
+    assert.deepStrictEqual(cache(), [{ cacheBehavior: "bypass", contexts: ["C1"] }])
+    yield* Deferred.succeed(secondReply, undefined)
+    yield* Fiber.join(second)
+    assert.deepStrictEqual(cache(), [
+      { cacheBehavior: "bypass", contexts: ["C1"] },
+      { cacheBehavior: "default", contexts: ["C1"] }
+    ])
+  }))

@@ -7,6 +7,11 @@
   "api": [
     {
       "module": "NetworkRequest",
+      "symbol": "frame",
+      "url": "/docs/api/browser/NetworkRequest#frame"
+    },
+    {
+      "module": "NetworkRequest",
       "symbol": "Initiator",
       "url": "/docs/api/browser/NetworkRequest#Initiator"
     },
@@ -16,7 +21,7 @@
       "url": "/docs/api/browser/Page#FrameTree"
     }
   ],
-  "notes": "A Document initiator contains the navigable frame id, which can be matched in page.frames. Worker and Unattributed initiators have no frame. This returns identity data, not a retained Frame object, and a removed frame may no longer appear in the current tree.",
+  "notes": "NetworkRequest.frame(request) returns the frame id: a Document initiator's navigable, or a Worker initiator's navigable, the frame that started a dedicated worker. Shared and service workers' requests, and Unattributed ones, have no frame. This returns identity data, not a retained Frame object, and a removed frame may no longer appear in the current tree.",
   "capabilities": [],
   "audit": {
     "sources": [

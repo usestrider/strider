@@ -219,6 +219,7 @@ describe("Chromium over CDP", () => {
             ["Target.createTarget", {}, undefined],
             ["Target.attachToTarget", { targetId: "0".repeat(32), flatten: true }, undefined],
             ["Page.createIsolatedWorld", { frameId: "0".repeat(32) }, sessionId],
+            ["Emulation.setTimezoneOverride", { timezoneId: "Mars/Olympus" }, sessionId],
             ["DOM.describeNode", { nodeId: 987654 }, sessionId],
             ["Runtime.evaluate", { expression: "1" }, "F".repeat(32)]
           ]

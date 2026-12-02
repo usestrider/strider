@@ -90,7 +90,41 @@ const probe = Effect.fnUntraced(function*(entry: Entry, record: Operation.Record
     })
   })
 })
-const check = (state: State, final: boolean): Effect.Effect<"continue" | "invalidate" | "restart", Execution.Failure> =>
+/** How `check` reports the operation's deadline passing in a wait of its own: an action's `Timeout`, as it is. */
+type Expiry = (timeout: Deadline.Timeout) => Execution.Failure
+const asTimeout: Expiry = (timeout) => timeout
+/**
+ * An expectation's: as the deadline cutting a check, which ends it with what it observed, apart from a callback's
+ * own `Timeout`, which passes through.
+ */
+const asDeadline: Expiry = (timeout) => ({ _tag: "Deadline", error: timeout })
+
+/**
+ * `self`, bounded by the operation's deadline, whose expiry is reported as `expiry` says. A callback that inherits
+ * the deadline runs out of it at the same instant: its `Timeout` then is the deadline's, whichever timer fired first;
+ * a callback's shorter deadline of its own is its own.
+ */
+const bounded = <A>(
+  record: Operation.Record,
+  self: Effect.Effect<A, Execution.Failure>,
+  hint: () => Option.Option<string>,
+  expiry: Expiry
+): Effect.Effect<A, Execution.Failure> =>
+  record.bound(Effect.mapError(self, (failure) => ({ failure })), hint).pipe(
+    Effect.mapError((error) =>
+      Deadline.isTimeout(error)
+        ? expiry(error)
+        : error.failure._tag === "Timeout" && record.left() <= 0
+        ? expiry(error.failure)
+        : error.failure
+    )
+  )
+
+const check = (
+  state: State,
+  final: boolean,
+  expiry: Expiry
+): Effect.Effect<"continue" | "invalidate" | "restart", Execution.Failure> =>
   Effect.gen(function*() {
     if (final && state.busy) return "restart" as const
     const record = yield* Operation.record
@@ -151,7 +185,7 @@ const check = (state: State, final: boolean): Effect.Effect<"continue" | "invali
               if (response._tag === "Expected" && response.passed) break
               if (record.left() <= 0) {
                 return yield* Effect.fail(
-                  record.timeout(Option.some("Waiting for the locator handler trigger to disappear"))
+                  expiry(record.timeout(Option.some("Waiting for the locator handler trigger to disappear")))
                 )
               }
             }
@@ -163,16 +197,20 @@ const check = (state: State, final: boolean): Effect.Effect<"continue" | "invali
             state.busy = false
           }))
         )
-        yield* record.bound(invoke, () => Option.some("Waiting for the locator handler callback and disappearance"))
-          .pipe(
-            Effect.ensuring(Effect.andThen(
-              Deferred.succeed(done, undefined),
-              Effect.sync(() => {
-                entry.done = undefined
-                entry.invokingFiber = undefined
-              })
-            ))
-          )
+        yield* bounded(
+          record,
+          invoke,
+          () => Option.some("Waiting for the locator handler callback and disappearance"),
+          expiry
+        ).pipe(
+          Effect.ensuring(Effect.andThen(
+            Deferred.succeed(done, undefined),
+            Effect.sync(() => {
+              entry.done = undefined
+              entry.invokingFiber = undefined
+            })
+          ))
+        )
         if (entry.stopped) return yield* Effect.interrupt
       }
       return invoked ? "invalidate" as const : "continue" as const
@@ -182,7 +220,12 @@ const check = (state: State, final: boolean): Effect.Effect<"continue" | "invali
       const available = yield* state.serial.withPermitsIfAvailable(1)(work)
       return Option.isSome(available) ? available.value : "restart" as const
     }
-    return yield* record.bound(state.serial.withPermit(work), () => Option.some("Waiting for another locator handler"))
+    return yield* bounded(
+      record,
+      state.serial.withPermit(work),
+      () => Option.some("Waiting for another locator handler"),
+      expiry
+    )
   })
 
 const activate = (page: Model.PageEntry, state: State) => {
@@ -214,7 +257,7 @@ const activate = (page: Model.PageEntry, state: State) => {
             request,
             record.id,
             record.budget.at,
-            (_route, last) => check(state, last)
+            (_route, last) => check(state, last, asDeadline)
           ).pipe(
             Effect.flatMap((answer) =>
               "_tag" in answer ? Effect.die("URL assertion unexpectedly restarted") : Effect.succeed(answer.response)
@@ -225,22 +268,25 @@ const activate = (page: Model.PageEntry, state: State) => {
     action: (runtime, target, request, id, at, final) =>
       dispatch(
         Runtime.sendCooperative<Execution.Failure, never>(runtime, target, request, id, at, (_route, last) =>
-          check(state, last), { final: final === true }),
+          check(state, last, asTimeout), { final: final === true }),
         Runtime.sendRouted(runtime, target, request, id, at)
       ),
     expect: (runtime, target, request, id, at) =>
       dispatch(
         Runtime.sendCooperative<Execution.Failure, never>(runtime, target, request, id, at, (_route, last) =>
-          check(state, last)).pipe(
+          check(state, last, asDeadline)).pipe(
             Effect.flatMap((answer) =>
               "_tag" in answer ? Effect.die("Assertion unexpectedly restarted") : Effect.succeed(answer.response)
             )
           ),
         Runtime.send(runtime, target, request, id, at)
       ),
-    handle: dispatch(Effect.map(check(state, false), (outcome) => outcome === "invalidate"), Effect.succeed(false)),
+    handle: dispatch(
+      Effect.map(check(state, false, asDeadline), (outcome) => outcome === "invalidate"),
+      Effect.succeed(false)
+    ),
     handlers: true,
-    beforeCheck: dispatch(check(state, false).pipe(Effect.asVoid), Effect.void)
+    beforeCheck: dispatch(check(state, false, asDeadline).pipe(Effect.asVoid), Effect.void)
   })
 }
 

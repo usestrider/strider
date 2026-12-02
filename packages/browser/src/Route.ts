@@ -349,8 +349,8 @@ export interface ResponseChange {
  *
  * **Gotchas**
  *
- * A change the backend can't apply fails the decision with `Unsupported`, and the default applies: Firefox can't send a
- * request to a new URL (`interception.continueUrl`), and WebKit can't change a response it paused
+ * A change the backend can't apply fails the decision with `Unsupported`, and the default applies: Firefox sends a new
+ * URL only for a navigation that keeps its scheme and host (`interception.continueUrl`), and WebKit can't change a response it paused
  * (`interception.responseHeaders`). WebKit pauses only a redirect's first hop, so a header change reaches only that hop
  * (`interception.redirects`). On Firefox, a 301, 302, 303, 307 or 308 with a `Location` that a `redirect: "manual"`
  * fetch doesn't follow looks like one it follows, so after a header change on such a request the page keeps pausing
@@ -541,8 +541,8 @@ export const fallthrough: Effect.Effect<Decision<Phase>> = Effect.succeed(RouteD
  *
  * **Gotchas**
  *
- * A change the backend can't send makes the request continue unchanged: Firefox can't send a request to a new URL
- * (`interception.continueUrl`).
+ * A change the backend can't send makes the request continue unchanged: Firefox sends a new URL only for a navigation
+ * that keeps its scheme and host (`interception.continueUrl`).
  *
  * **Example** (Tagging requests for the routes below)
  *

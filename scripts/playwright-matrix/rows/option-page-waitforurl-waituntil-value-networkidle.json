@@ -1,0 +1,14 @@
+{
+  "id": "option-page-waitforurl-waituntil-value-networkidle",
+  "upstream": [
+    "method:Page.waitForURL"
+  ],
+  "parent": "option-page-waitforurl-waituntil",
+  "option": "waitUntil",
+  "value": "networkidle",
+  "status": "missing",
+  "api": [],
+  "notes": "No networkidle readiness state. Observe an explicit application condition.",
+  "capabilities": [],
+  "requirements": []
+}

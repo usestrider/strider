@@ -48,6 +48,7 @@ const setup = Effect.fnUntraced(function*(protocol: "cdp" | "bidi" | "webkit" = 
       url: "https://example.com/" as Url.Url,
       headers: Headers.empty,
       resourceType: "fetch",
+      cause: Option.none(),
       initiator,
       at: 0 as NetworkRequest.NetworkRequest["at"]
     })
@@ -186,7 +187,7 @@ describe("NetworkRequest.failure", () => {
         })
         const request = sent(
           "owned",
-          terminal === "worker" ? { _tag: "Worker", realm } : {
+          terminal === "worker" ? { _tag: "Worker", realm, navigable: Option.none() } : {
             _tag: "Document",
             navigable: terminal === "frame" ? frameId : pageId,
             navigation: Option.none()

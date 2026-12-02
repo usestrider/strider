@@ -1,30 +1,40 @@
 {
-  "status": "missing",
-  "api": [],
-  "notes": "No corresponding public option for this contract.",
-  "capabilities": [],
   "id": "option-page-waitforurl-waituntil",
   "upstream": [
     "method:Page.waitForURL"
   ],
   "option": "waitUntil",
+  "status": "has",
+  "api": [
+    {
+      "module": "Expect",
+      "symbol": "toHaveURL",
+      "url": "/docs/api/browser/Expect#toHaveURL"
+    }
+  ],
+  "notes": "Expect.toHaveURL's waitUntil: commit (the default, where Playwright's is load), domContentLoaded or load; networkidle is missing.",
+  "capabilities": [],
   "requirements": [],
+  "gaps": [
+    "option-page-waitforurl-waituntil-value-networkidle"
+  ],
   "valueCoverage": [
     {
       "value": "commit",
-      "status": "missing"
+      "status": "has"
     },
     {
       "value": "domcontentloaded",
-      "status": "missing"
+      "status": "has"
     },
     {
       "value": "load",
-      "status": "missing"
+      "status": "has"
     },
     {
       "value": "networkidle",
-      "status": "missing"
+      "status": "missing",
+      "gap": "option-page-waitforurl-waituntil-value-networkidle"
     }
   ]
 }

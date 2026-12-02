@@ -18,6 +18,7 @@ import * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import * as Urls from "../urls.ts"
 import { frameUrl, initiatedAs, isSameDocument } from "./mapping.ts"
+import { endLeftDocument } from "./network.ts"
 import { type Event, frameById, frameOf, pageOf, placement, type State } from "./state.ts"
 import { addFrame, commit, endNavigation, removeFrame, startNavigation } from "./tree.ts"
 
@@ -82,6 +83,9 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         if (parent === undefined) return
         frame = addFrame(state, f.id, parent, target)
       }
+      // The document the frame leaves takes its unfinished load with it
+      const left = frame.document?.loaderId
+      if (left !== undefined && left !== f.loaderId) endLeftDocument(state, frame, left)
       const errorPage = f.url.startsWith("chrome-error://")
       // The error page of a navigation that already failed: its document, not a navigation of its own, which
       // would replace one started since
@@ -99,10 +103,12 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         return
       }
       const restored = params.type === "BackForwardCacheRestore"
-      // A restore commits under the restored document's loader id, not the traversal's
+      // A restore commits under the restored document's loader id, not the traversal's. A commit with no start
+      // seen, such as a tab's startup navigation that started before the frame tree was read, is no evidence that it
+      // replaced the navigations in flight, nor that it is a command's
       const navigation = state.navigations.get(f.loaderId) ??
         (restored ? [...frame.navigations.values()].find((pending) => pending.traversal) : undefined) ??
-        startNavigation(state, frame, f.loaderId, url, "crossDocument", false)
+        startNavigation(state, frame, f.loaderId, url, "crossDocument", false, false)
       const previous = state.documentsByLoader.get(f.loaderId)
       const document = commit(
         state,

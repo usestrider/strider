@@ -67,6 +67,7 @@ const routed = (
           url: "https://example.com/original" as NetworkRequest.NetworkRequest["url"],
           headers: Headers.fromInput(headers),
           resourceType: "fetch",
+          cause: Option.none(),
           initiator: { _tag: "Document", navigable: Handles.page(page).entry.id, navigation: Option.none() },
           at: Adapter.now()
         })

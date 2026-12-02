@@ -15,6 +15,7 @@ import * as Diagnostics from "../Diagnostics.ts"
 import * as Expect from "../Expect.ts"
 import * as Locator from "../Locator.ts"
 import type * as Page from "../Page.ts"
+import type * as PageNavigation from "../PageNavigation.ts"
 import * as Reason from "../Reason.ts"
 import * as Target from "../Target.ts"
 import type * as Watchable from "../Watchable.ts"
@@ -33,6 +34,7 @@ import type * as Model from "./model.ts"
 import * as Operation from "./operation.ts"
 import * as Runtime from "./runtime.ts"
 import { describeSteps } from "./steps.ts"
+import * as Watchables from "./watchable.ts"
 
 export const show = (expected: string | RegExp) =>
   typeof expected === "string" ? JSON.stringify(expected) : String(expected)
@@ -623,23 +625,62 @@ export const toHaveURL = (page: Page.ReadonlyPage, expected: string | RegExp, op
 /** The options of `toHaveURL`. */
 export interface URLOptions {
   readonly ignoreCase?: boolean | undefined
+  readonly waitUntil?: PageNavigation.LoadState | undefined
 }
 
-/** The unchanged model-only URL watcher used by ordinary dispatch and suppressed callbacks. */
+/** The readiness a document must have reached for `waitUntil`; `undefined` for `"commit"`, which needs none. */
+const readinessFor = (waitUntil: PageNavigation.LoadState | undefined): "interactive" | "complete" | undefined =>
+  waitUntil === "domContentLoaded" ? "interactive" : waitUntil === "load" ? "complete" : undefined
+
+/** What the URL condition says: the URL, its case, and the readiness its document must reach. */
+const urlCondition = (expected: string | RegExp, options: URLOptions | undefined) => {
+  const readiness = readinessFor(options?.waitUntil)
+  return `to have the URL ${show(expected)}${caseShown(options?.ignoreCase)}${
+    readiness === undefined ? "" : ` once its document is ${readiness === "complete" ? "loaded" : readiness}`
+  }`
+}
+
+/** The page's URL with its current document's readiness, as a URL expectation that waits for a load state sees it. */
+interface URLReadiness {
+  readonly url: string
+  readonly readiness: "loading" | "interactive" | "complete"
+}
+
+/** The model-only URL watcher used by ordinary dispatch and suppressed callbacks. */
 export const watchURL = (page: Page.ReadonlyPage, expected: string | RegExp, options?: URLOptions | undefined) => {
   const url = casedMatcher(expected, true, options?.ignoreCase)
+  const matches = (actual: string) =>
+    url._tag === "RegExp"
+      ? new RegExp(url.source, url.flags).test(actual)
+      : url.ignoreCase === true
+      ? actual.toLowerCase() === url.value.toLowerCase()
+      : actual === url.value
+  const condition = urlCondition(expected, options)
+  const attributes = { "browser.page.id": page.id }
+  const readiness = readinessFor(options?.waitUntil)
+  if (readiness === undefined) return watching(page.url, matches, "toHaveURL", `page ${page.id}`, condition, attributes)
+  // The URL and its document's readiness change together in the page's status, so each change is judged as one:
+  // a document replaced while waiting starts again at `loading`
+  const { entry } = Handles.page(page)
+  const status = Watchables.make({
+    ref: entry.state,
+    project: ({ status }: Model.PageState): Option.Option<URLReadiness> =>
+      status._tag === "Open"
+        ? Option.some({ url: status.url, readiness: status.document.readiness })
+        : Option.none(),
+    ended: ({ status }: Model.PageState) => status._tag === "Closed" ? Option.some(status.reason) : Option.none(),
+    target: { _tag: "Page", id: page.id },
+    operation: "Expect.toHaveURL"
+  })
   return watching(
-    page.url,
-    (actual: string) =>
-      url._tag === "RegExp"
-        ? new RegExp(url.source, url.flags).test(actual)
-        : url.ignoreCase === true
-        ? actual.toLowerCase() === url.value.toLowerCase()
-        : actual === url.value,
+    status,
+    (actual: URLReadiness) =>
+      matches(actual.url) &&
+      (readiness === "interactive" ? actual.readiness !== "loading" : actual.readiness === readiness),
     "toHaveURL",
     `page ${page.id}`,
-    `to have the URL ${show(expected)}${caseShown(options?.ignoreCase)}`,
-    { "browser.page.id": page.id }
+    condition,
+    attributes
   )
 }
 
@@ -654,16 +695,18 @@ export const handlerURL = (
   ) => Effect.Effect<Engine.Response, Execution.Failure>
 ) => {
   const { entry, runtime } = Handles.page(page)
+  const readiness = readinessFor(options?.waitUntil)
   const expectation: Engine.CooperativeURLRequest["expectation"] = {
     _tag: "URL",
-    expected: casedMatcher(expected, true, options?.ignoreCase)
+    expected: casedMatcher(expected, true, options?.ignoreCase),
+    ...(readiness === undefined ? {} : { readiness })
   }
   // Reading the URL is an observe operation, including on a formerly borrowed handle.
   return expectUsing(
     { runtime, page: entry, grant: Option.none(), steps: [], description: `page ${page.id}` },
     expectation,
     "toHaveURL",
-    `to have the URL ${show(expected)}${caseShown(options?.ignoreCase)}`,
+    urlCondition(expected, options),
     (cap, record) => execute({ op: "expect", steps: [], expectation, cap }, record)
   )
 }
@@ -1028,12 +1071,19 @@ export const toSatisfy = (locator: Locator.ReadonlyLocator, fn: Function, args: 
           )
       }
       // The page's locator handlers: a callback's typed failure fails the expectation with it, and its own
-      // Timeout or TargetGone is the expectation's, as in the other locator expectations
+      // Timeout or TargetGone is the expectation's, as in the other locator expectations; the expectation's own
+      // deadline passing while it waits for them cuts the check off
+      type Handled =
+        | { readonly _tag: "Handled"; readonly ran: boolean }
+        | { readonly _tag: "HandlerFailed"; readonly reason: Reason.LocatorHandlerFailed }
+        | { readonly _tag: "Expired" }
       const handle = dispatch.handle.pipe(
-        Effect.map((ran) => ({ _tag: "Handled" as const, ran })),
+        Effect.map((ran): Handled => ({ _tag: "Handled", ran })),
         Effect.catch((failure) =>
           failure._tag === "Reason" && failure.reason._tag === "LocatorHandlerFailed"
-            ? Effect.succeed({ _tag: "HandlerFailed" as const, reason: failure.reason as Reason.LocatorHandlerFailed })
+            ? Effect.succeed<Handled>({ _tag: "HandlerFailed", reason: failure.reason as Reason.LocatorHandlerFailed })
+            : failure._tag === "Deadline"
+            ? Effect.succeed<Handled>({ _tag: "Expired" })
             : Effect.fail(impl.sendFailure(operation, failure, record))
         )
       )
@@ -1076,7 +1126,7 @@ export const toSatisfy = (locator: Locator.ReadonlyLocator, fn: Function, args: 
        */
       const check = Effect.fnUntraced(function*() {
         const call = cut(impl.satisfying(operation, fn, args))
-        if (!dispatch.handlers) return { checked: yield* call, failure: undefined }
+        if (!dispatch.handlers) return { checked: yield* call, failure: undefined, expired: false }
         const signals = watcher()
         let done = false
         let busy = false
@@ -1090,6 +1140,7 @@ export const toSatisfy = (locator: Locator.ReadonlyLocator, fn: Function, args: 
             const outcome = yield* handle
             busy = false
             if (outcome._tag === "HandlerFailed") return outcome.reason
+            if (outcome._tag === "Expired") return "expired" as const
           }
           return undefined
         })
@@ -1112,9 +1163,12 @@ export const toSatisfy = (locator: Locator.ReadonlyLocator, fn: Function, args: 
                 : busy
                 ? yield* Fiber.join(fiber)
                 : yield* Effect.as(Fiber.interrupt(fiber), undefined)
+              // The deadline passing while the handlers ran cuts the check off, even when the function answered
+              // first: the answer can't count, as the handler it may depend on never finished
               return {
                 checked: raced._tag === "Checked" ? raced.checked : Option.none(),
-                failure: reason
+                failure: reason === "expired" ? undefined : reason,
+                expired: reason === "expired"
               }
             })).pipe(Effect.ensuring(stop))
           })
@@ -1129,15 +1183,18 @@ export const toSatisfy = (locator: Locator.ReadonlyLocator, fn: Function, args: 
           // Registered locator handlers run before each check, as they do in the other locator expectations' rounds
           const before = yield* handle
           if (before._tag === "HandlerFailed") return yield* failed(before.reason)
+          if (before._tag === "Expired") return yield* cutOff()
           // A check the expectation's deadline cut off is one that didn't finish
-          const { checked, failure: handlerFailure } = yield* check()
+          const { checked, expired, failure: handlerFailure } = yield* check()
           if (handlerFailure !== undefined) return yield* failed(handlerFailure)
           if (Option.isNone(checked)) return yield* cutOff()
           const outcome = checked.value
+          // An answer that arrived before a handler outlived the deadline is evidence, never success
           if (outcome._tag === "Value") {
             Operation.appendObservation(history, outcome.value)
-            if (outcome.value === true) return
+            if (outcome.value === true && !expired) return
           } else if (!observe(outcome.response)) return yield* failed()
+          if (expired) return yield* cutOff()
           const left = record.left()
           if (left <= 0) return yield* failed()
           // Answers at once when anything changed since the watch was armed, before this check

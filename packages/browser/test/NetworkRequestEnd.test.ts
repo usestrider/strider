@@ -47,6 +47,7 @@ const setup = Effect.fnUntraced(function*(protocol: "cdp" | "bidi" | "webkit" = 
       url: `https://example.com/${id}` as Url.Url,
       headers: Headers.empty,
       resourceType: "fetch",
+      cause: Option.none(),
       initiator: { _tag: "Document", navigable, navigation: Option.none() },
       at: 0 as NetworkRequest.NetworkRequest["at"]
     })

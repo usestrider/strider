@@ -66,6 +66,9 @@ operation from succeeding. The last invocation still waits for disappearance unl
 Queueing, callback actions, disappearance waiting, and the resumed operation share one absolute deadline.
 A handler cannot extend it. Callback timeouts keep their step evidence and receive the enclosing action or
 assertion's normal timeout attribution. An ordinary unmet assertion still fails with an expectation failure.
+When the assertion's own deadline passes while a callback or another handler runs, the assertion fails with an
+expectation failure and what it observed; when a callback runs out of a shorter deadline it set itself, the assertion
+fails with that `Timeout`.
 
 Other typed callback failures (not a `Timeout` or `TargetGone`, which pass through as themselves) immediately fail the action with a handler-failure reason, or the assertion with
 its handler-failure field. The original error retains its identity and custom fields in process; serialized

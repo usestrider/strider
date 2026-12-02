@@ -1,6 +1,7 @@
 /**
  * What only the BiDi adapter does, against the pinned Firefox: what names a page, realm or handle of its own that
- * ended, and what a profile directory keeps when the layer closes.
+ * ended, what a profile directory keeps when the layer closes, and canceling a download through the privileged
+ * channel a launch with system access opens.
  */
 import * as NodeServices from "@effect/platform-node/NodeServices"
 import * as NodeSocket from "@effect/platform-node/NodeSocket"
@@ -11,6 +12,7 @@ import * as Effect from "effect/Effect"
 import * as FileSystem from "effect/FileSystem"
 import * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
+import * as SubscriptionRef from "effect/SubscriptionRef"
 import { afterAll } from "vitest"
 import type * as Adapter from "../../../src/internal/adapter.ts"
 import * as BidiAdapter from "../../../src/internal/bidiAdapter.ts"
@@ -18,7 +20,8 @@ import * as FirefoxLauncher from "../../../src/internal/firefoxLauncher.ts"
 import * as Target from "../../../src/Target.ts"
 import { assertPinned, firefox } from "../browsers.ts"
 import * as FirefoxCrashReports from "../firefoxCrashReports.ts"
-import { makeRecorder, site } from "./harness.ts"
+import { cancelsDownload } from "./conformance.ts"
+import { type Backend, makeRecorder, site } from "./harness.ts"
 
 // This file's Firefox writes the crash reports of a content process it kills, kept when a test fails
 // (`firefoxCrashReports.ts`); the file undoes it when it ends, so later files launch Firefox as usual
@@ -113,6 +116,69 @@ describe("Firefox adapter, BiDi only", () => {
           }),
         timeout
       )
+
+      it.effect(
+        "cancels a download through the privileged channel, and leaves no partial file",
+        () =>
+          Effect.gen(function*() {
+            const backend = privileged((adapter) =>
+              Effect.gen(function*() {
+                const capabilities = yield* SubscriptionRef.get(adapter.capabilities)
+                assert.isTrue(capabilities.has("downloads.cancel"), "a launch with system access cancels downloads")
+              })
+            )
+            yield* cancelsDownload(backend)
+            const fs = yield* FileSystem.FileSystem
+            const directory = (yield* Effect.promise(() => import("node:os"))).tmpdir() +
+              `/strider-canceled-${process.pid}`
+            assert.deepStrictEqual(
+              yield* fs.readDirectory(directory),
+              [],
+              "Firefox removes the canceled download's data"
+            )
+          }),
+        timeout
+      )
+
+      it.effect(
+        "refuses to cancel a download it can't tell from another, and cancels nothing",
+        () =>
+          Effect.gen(function*() {
+            const served = yield* site
+            const facts = makeRecorder()
+            const { adapter } = yield* privileged(() => Effect.void).connect(facts.sink)
+            // No download behavior declared: Firefox picks the folder, so Strider has none to match the download by
+            const page = yield* adapter.createPage(adapter.defaultContext)
+            yield* adapter.navigate(page, `${served.origin}/slow-download`, {
+              referrer: Option.none(),
+              referrerPolicy: Option.none()
+            })
+            const started = yield* facts.when("DownloadStarted")
+            const refused = yield* Effect.flip(adapter.cancelDownload(started.download))
+            assert(refused.reason._tag === "BackendFailure", String(refused))
+            assert.include(refused.reason.hint, "nothing was canceled")
+            const ended = yield* facts.when("DownloadEnded", (fact) => fact.download === started.download)
+            assert.strictEqual(ended.outcome._tag, "Completed")
+          }),
+        timeout
+      )
     }
   )
+})
+
+/** Firefox launched with `allowSystemAccess`, checked by `connected` once its adapter connects. */
+const privileged = (
+  connected: (adapter: Adapter.AdapterConnection) => Effect.Effect<void>
+): Backend => ({
+  name: "Firefox (BiDi, system access)",
+  connect: Effect.fnUntraced(function*(sink) {
+    const { launched, transport } = yield* FirefoxLauncher.launch({
+      executablePath: executable,
+      allowSystemAccess: true
+    })
+    const adapter = yield* BidiAdapter.connect(transport, { sink, ownership: "launched", allowSystemAccess: true })
+    assertPinned("Firefox", adapter.info.version, firefox.version)
+    yield* connected(adapter)
+    return { adapter, kill: launched.handle.kill({ killSignal: "SIGKILL" }).pipe(Effect.ignore) }
+  })
 })

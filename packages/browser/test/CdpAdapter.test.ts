@@ -7,6 +7,7 @@ import {
   NetworkConnection,
   NetworkRequest,
   Reason,
+  Route,
   VideoWriter
 } from "@usestrider/browser"
 import * as Context from "effect/Context"
@@ -301,7 +302,10 @@ describe("CDP paused page initialization", () => {
           assert.isBelow(sent.indexOf("Page.getFrameTree"), sent.indexOf("Runtime.enable"))
           // The capture script calls the bridge's binding, so the binding exists before any script is installed.
           if (bridged) {
-            assert.isBelow(sent.indexOf("Runtime.addBinding"), sent.indexOf("Page.addScriptToEvaluateOnNewDocument"))
+            assert.isBelow(
+              sent.indexOf("Runtime.addBinding"),
+              commands.filter((command) => command.sessionId === "S1").findIndex(declaredScript)
+            )
           }
           // A page that doesn't attach at about:blank is not measured before resume: its renderer may exist only
           // once its first request is routed
@@ -312,7 +316,7 @@ describe("CDP paused page initialization", () => {
             sent.indexOf("Runtime.runIfWaitingForDebugger")
           )
           assert.include(facts.map((fact) => fact._tag), rejected ? "PageInitializationFailed" : "PageReady")
-          const firstScript = commands.find((command) => command.method === "Page.addScriptToEvaluateOnNewDocument")!
+          const firstScript = commands.find((command) => declaredScript(command))!
           yield* Scope.close(scripts, Exit.void).pipe(Effect.provideService(Cleanup.Confirm, true))
           assert.isTrue(commands.some((command) =>
             command.method === "Page.removeScriptToEvaluateOnNewDocument" &&
@@ -446,8 +450,7 @@ describe("CDP paused page initialization", () => {
         onPage.filter((command) => command.method === "Runtime.runIfWaitingForDebugger").length,
         1
       )
-      const installed = (from: number, to: number) =>
-        onPage.slice(from, to).filter((command) => command.method === "Page.addScriptToEvaluateOnNewDocument")
+      const installed = (from: number, to: number) => onPage.slice(from, to).filter(declaredScript)
       const gateScripts = installed(0, replacing)
       assert.deepStrictEqual(gateScripts.map((command) => command.params?.worldName), [undefined, "isolated"])
       assert.include(initial, "Runtime.addBinding")
@@ -1568,6 +1571,7 @@ describe("CDP adapter redirect headers", () => {
                   body: Option.none(),
                   requestBody: Option.some(body),
                   frames: [],
+                  observedBy: Option.none(),
                   done: Deferred.makeUnsafe()
                 },
                 { wall: 0, monotonic: request.at },
@@ -1586,6 +1590,10 @@ describe("CDP adapter redirect headers", () => {
     }
   }
 })
+
+// A script a declaration installs, not the folder watch every page and frame target gets in the utility world
+const declaredScript = (command: Sent) =>
+  command.method === "Page.addScriptToEvaluateOnNewDocument" && command.params?.worldName !== "__strider_utility__"
 
 const metrics = {
   cssLayoutViewport: { pageX: 0, pageY: 0, clientWidth: 800, clientHeight: 600 },
@@ -1979,6 +1987,7 @@ describe("Chromium public sent-header waiting", () => {
           body: Option.none(),
           requestBody: Option.none(),
           frames: [],
+          observedBy: Option.none(),
           done: Deferred.makeUnsafe()
         },
         { wall: 0, monotonic: request.at },
@@ -2057,6 +2066,243 @@ describe("Chromium public sent-header waiting", () => {
       assert.strictEqual(timeout.operation, "NetworkRequest.headersSent")
       assert.strictEqual(timeout.phase, "waitingForEvent")
     }).pipe(onTestClock))
+
+  // Chromium orders Fetch events apart from Network events: a route's response-stage pause can arrive after the
+  // request's ExtraInfo but before its Network.requestWillBeSent (Chromium 155.0.8059.79, Linux, headless).
+  it.effect("waits in a response handler whose pause arrives before the request's Network event", () =>
+    Effect.gen(function*() {
+      const { page, send, barrier } = yield* sentHeaders()
+      const url = "http://127.0.0.1:33957/json"
+      const frameId = "76F3487A52CF4F79FE4AD28961E44D32"
+      const observed = yield* Deferred.make<Option.Option<Deadline.Timeout>>()
+      const control = yield* page.control
+      yield* control.route(url, ({ request }) =>
+        Effect.gen(function*() {
+          const timeout = yield* NetworkRequest.headersSent(page, request).pipe(
+            Deadline.within("100 millis"),
+            Effect.match({ onFailure: Option.some, onSuccess: () => Option.none() })
+          )
+          yield* Deferred.succeed(observed, timeout)
+          return yield* Route.continue
+        }), { phase: "response" })
+      const requestHeaders = {
+        Accept: "*/*",
+        Referer: "http://127.0.0.1:33957/hello",
+        "User-Agent": "HeadlessChrome/155.0.0.0"
+      }
+      yield* send({
+        method: "Network.requestWillBeSentExtraInfo",
+        params: {
+          requestId: "26637.3",
+          associatedCookies: [],
+          headers: { ...requestHeaders, Host: "127.0.0.1:33957", Connection: "keep-alive" },
+          connectTiming: { requestTime: 206.996694 }
+        }
+      } as never)
+      yield* send({
+        method: "Network.responseReceivedExtraInfo",
+        params: {
+          requestId: "26637.3",
+          blockedCookies: [],
+          headers: { "content-type": "application/json", "x-test": "yes" },
+          resourceIPAddressSpace: "Loopback",
+          statusCode: 200,
+          headersText: "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nx-test: yes\r\n\r\n",
+          cookiePartitionKeyOpaque: false,
+          exemptedCookies: []
+        }
+      } as never)
+      yield* send({
+        method: "Fetch.requestPaused",
+        params: {
+          requestId: "interception-job-3.0",
+          request: {
+            url,
+            method: "GET",
+            headers: requestHeaders,
+            initialPriority: "High",
+            referrerPolicy: "strict-origin-when-cross-origin"
+          },
+          frameId,
+          resourceType: "XHR",
+          responseStatusCode: 200,
+          responseStatusText: "OK",
+          responseHeaders: [{ name: "content-type", value: "application/json" }, { name: "x-test", value: "yes" }],
+          networkId: "26637.3"
+        }
+      } as never)
+      yield* barrier
+      yield* send({
+        method: "Network.requestWillBeSent",
+        params: {
+          requestId: "26637.3",
+          loaderId: "initial",
+          documentURL: "http://127.0.0.1:33957/hello",
+          request: {
+            url,
+            method: "GET",
+            headers: requestHeaders,
+            mixedContentType: "none",
+            initialPriority: "High",
+            referrerPolicy: "strict-origin-when-cross-origin",
+            isSameSite: true
+          },
+          timestamp: 206.995139,
+          wallTime: 1795492805.070907,
+          initiator: { type: "script" },
+          redirectHasExtraInfo: false,
+          type: "Fetch",
+          frameId,
+          hasUserGesture: false
+        }
+      } as never)
+      yield* barrier
+      yield* TestClock.adjust("100 millis")
+      // The response is still held by the handler, so the browser can't yet have said which headers it sent.
+      const timeout = yield* Deferred.await(observed)
+      assert(Option.isSome(timeout), "headersSent returned before the browser said which headers it sent")
+      assert(Deadline.isTimeout(timeout.value))
+      assert.strictEqual(timeout.value.phase, "waitingForEvent")
+    }).pipe(onTestClock))
+
+  // The same order as above: a route's request is the hop its later Network event reports, not one gone
+  for (const evict of [false, true]) {
+    it.effect(`ends the request a response handler got before the request's Network event${evict ? " after index eviction" : ""}`, () =>
+      Effect.gen(function*() {
+        const { page, send, barrier } = yield* sentHeaders()
+        const url = "http://127.0.0.1:33957/json"
+        const frameId = "76F3487A52CF4F79FE4AD28961E44D32"
+        const scope = yield* Scope.make()
+        const acquired = yield* Deferred.make<
+          Exit.Exit<
+            Effect.Effect<NetworkRequest.End, NetworkRequest.RequestError | Deadline.Timeout>,
+            NetworkRequest.RequestError
+          >
+        >()
+        const routed = yield* Deferred.make<NetworkRequest.NetworkRequest>()
+        const control = yield* page.control
+        yield* control.route(url, ({ request }) =>
+          Effect.gen(function*() {
+            yield* Deferred.succeed(routed, request)
+            yield* Deferred.succeed(
+              acquired,
+              yield* Effect.exit(Scope.provide(NetworkRequest.end(page, request), scope))
+            )
+            return yield* Route.continue
+          }), { phase: "response" })
+        const headers = { Accept: "*/*" }
+        yield* send({
+          method: "Fetch.requestPaused",
+          params: {
+            requestId: "interception-job-3.0",
+            request: { url, method: "GET", headers, initialPriority: "High", referrerPolicy: "no-referrer" },
+            frameId,
+            resourceType: "XHR",
+            responseStatusCode: 200,
+            responseStatusText: "OK",
+            responseHeaders: [{ name: "content-type", value: "application/json" }],
+            networkId: "26637.3"
+          }
+        } as never)
+        yield* barrier
+        const wait = yield* Deferred.await(acquired).pipe(Effect.flatten)
+        yield* send({
+          method: "Network.requestWillBeSent",
+          params: {
+            requestId: "26637.3",
+            loaderId: "initial",
+            documentURL: "http://127.0.0.1:33957/hello",
+            request: { url, method: "GET", headers, initialPriority: "High", referrerPolicy: "no-referrer" },
+            timestamp: 206.995139,
+            wallTime: 1795492805.070907,
+            initiator: { type: "script" },
+            redirectHasExtraInfo: false,
+            type: "Fetch",
+            frameId
+          }
+        } as never)
+        yield* send({
+          method: "Network.loadingFinished",
+          params: { requestId: "26637.3", timestamp: 207.1, encodedDataLength: 0 }
+        } as never)
+        yield* barrier
+        if (evict) {
+          for (let i = 0; i < Fold.maxHops; i++) {
+            yield* send({ ...captured[0]!, params: { ...captured[0]!.params, requestId: `evict-ended-${i}` } } as never)
+          }
+          yield* barrier
+        }
+        const end = yield* wait.pipe(Deadline.within("100 millis"))
+        assert.strictEqual(end._tag, "Finished")
+        assert.strictEqual(end.request.hop, (yield* Deferred.await(routed)).hop)
+        yield* Scope.close(scope, Exit.void)
+      }).pipe(onTestClock))
+  }
+
+  for (const terminal of ["release", "page", "connection"] as const) {
+    it.effect(`settles an issued hop acquisition when its ${terminal} ends`, () =>
+      Effect.gen(function*() {
+        const { browser, page, send, barrier } = yield* sentHeaders()
+        const url = "http://127.0.0.1:33957/json"
+        const frameId = "76F3487A52CF4F79FE4AD28961E44D32"
+        const scope = yield* Scope.make()
+        const acquired = yield* Deferred.make<
+          Exit.Exit<
+            Effect.Effect<NetworkRequest.End, NetworkRequest.RequestError | Deadline.Timeout>,
+            NetworkRequest.RequestError
+          >
+        >()
+        const control = yield* page.control
+        yield* control.route(url, ({ request }) =>
+          Effect.gen(function*() {
+            yield* Deferred.succeed(
+              acquired,
+              yield* Effect.exit(Scope.provide(NetworkRequest.end(page, request), scope))
+            )
+            return yield* Route.continue
+          }), { phase: "response" })
+        const headers = { Accept: "*/*" }
+        yield* send({
+          method: "Fetch.requestPaused",
+          params: {
+            requestId: "interception-job-3.0",
+            request: { url, method: "GET", headers, initialPriority: "High", referrerPolicy: "no-referrer" },
+            frameId,
+            resourceType: "XHR",
+            responseStatusCode: 200,
+            responseStatusText: "OK",
+            responseHeaders: [{ name: "content-type", value: "application/json" }],
+            networkId: "26637.3"
+          }
+        } as never)
+        yield* barrier
+        const wait = yield* Deferred.await(acquired).pipe(Effect.flatten)
+        const fiber = yield* Effect.forkScoped(Effect.flip(wait.pipe(Deadline.within("100 millis"))))
+        yield* TestClock.adjust("0 millis")
+        if (terminal === "release") yield* Scope.close(scope, Exit.void)
+        else if (terminal === "connection") {
+          yield* browser.lose("test disconnect")
+          yield* page.closed
+        } else {
+          yield* browser.receive({
+            method: "Target.detachedFromTarget",
+            params: { sessionId: "S1", targetId: frameId }
+          })
+          yield* page.closed
+        }
+        yield* TestClock.adjust("0 millis")
+        assert.isDefined(fiber.pollUnsafe(), "pending acquisition must settle without waiting for its deadline")
+        const error = yield* Fiber.join(fiber)
+        assert.strictEqual(error._tag, "RequestError")
+        if (error._tag === "RequestError") {
+          assert.strictEqual(error.reason._tag, "ResponseUnavailable")
+          if (error.reason._tag === "ResponseUnavailable") {
+            assert.strictEqual(error.reason.why, terminal === "release" ? "released" : "targetClosed")
+          }
+        }
+        yield* Scope.close(scope, Exit.void)
+      }).pipe(onTestClock))
+  }
 
   for (const terminal of ["fails", "is canceled", "loses its page", "disconnects"] as const) {
     it.effect(`settles without advancing the deadline when a request ${terminal}`, () =>
@@ -4111,6 +4357,7 @@ const initScriptPage = Effect.fnUntraced(function*() {
   let nextIdentifier = 0
   const answer = (command: Sent): object => {
     if (command.method === "Page.addScriptToEvaluateOnNewDocument") {
+      if (!declaredScript(command)) return { result: { identifier: `watch-${command.id}` } }
       const identifier = `script-${++nextIdentifier}`
       live.set(identifier, command.params?.source as string)
       return { result: { identifier } }
@@ -4532,4 +4779,217 @@ describe("CDP context publication", () => {
       assert.strictEqual(listed[1]!.id, context)
       assert.isFalse("newPage" in listed[1]!)
     }))
+})
+
+describe("CDP navigation of a tab attached while it loads", () => {
+  // Chromium 155's order on a tab opened just before attaching: its startup navigation starts before the frame
+  // tree is read, so the adapter never sees it start, and commits after the next navigation has started
+  it.effect("does not supersede a later navigation when an earlier one it never saw start commits", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const browser = yield* makeBrowser
+        const heldTree = yield* Deferred.make<Sent>()
+        const heldNavigate = yield* Deferred.make<Sent>()
+        const ready = yield* Deferred.make<Extract<Adapter.Fact, { _tag: "PageReady" }>["page"]>()
+        const facts: Array<Adapter.Fact> = []
+        const reply = (command: Sent, result: object = {}) =>
+          browser.receive({ id: command.id, sessionId: command.sessionId, result })
+        const startup = "http://127.0.0.1/fixture?html=Second"
+        const edit = "http://127.0.0.1/fixture?html=Edit"
+        const frame = (loaderId: string, url: string) => ({
+          id: "T1",
+          loaderId,
+          url,
+          securityOrigin: url === "" ? "://" : "http://127.0.0.1",
+          mimeType: "text/html"
+        })
+        yield* Effect.gen(function*() {
+          while (true) {
+            const command = yield* browser.next
+            if (command.method === "Page.getFrameTree" && command.sessionId === "S1") {
+              yield* Deferred.succeed(heldTree, command)
+              continue
+            }
+            if (command.method === "Page.navigate") {
+              yield* Deferred.succeed(heldNavigate, command)
+              continue
+            }
+            const result = command.method === "Browser.getVersion"
+              ? {
+                protocolVersion: "1.3",
+                product: "Chrome/155.0.8059.79",
+                revision: "test",
+                userAgent: "HeadlessChrome",
+                jsVersion: "test"
+              }
+              : command.method === "Target.getBrowserContexts"
+              ? { browserContextIds: [] }
+              : {}
+            yield* reply(command, result)
+          }
+        }).pipe(Effect.forkScoped)
+        const adapter = yield* CdpAdapter.connect(browser.transport, {
+          ownership: "attached",
+          sink: (fact) =>
+            Effect.suspend(() => {
+              facts.push(fact)
+              return fact._tag === "PageReady" ? Deferred.succeed(ready, fact.page).pipe(Effect.asVoid) : Effect.void
+            })
+        })
+        yield* browser.receive({
+          method: "Target.attachedToTarget",
+          params: {
+            sessionId: "S1",
+            targetInfo: { targetId: "T1", type: "page", title: "", url: startup, attached: true },
+            waitingForDebugger: false
+          }
+        })
+        const tree = yield* Deferred.await(heldTree)
+        // The startup navigation starts before the frame tree's reply, so the adapter doesn't know the frame yet
+        yield* browser.receive({
+          method: "Page.frameStartedNavigating",
+          sessionId: "S1",
+          params: { frameId: "T1", url: startup, loaderId: "STARTUP", navigationType: "differentDocument" }
+        })
+        yield* drain
+        yield* reply(tree, { frameTree: { frame: frame("INITIAL", "") } })
+        const page = yield* Deferred.await(ready)
+        const going = yield* adapter.navigate(page, edit, { referrer: Option.none(), referrerPolicy: Option.none() })
+          .pipe(Effect.forkScoped)
+        const navigate = yield* Deferred.await(heldNavigate)
+        yield* browser.receive({
+          method: "Page.frameStartedNavigating",
+          sessionId: "S1",
+          params: { frameId: "T1", url: edit, loaderId: "EDIT", navigationType: "differentDocument" }
+        })
+        // The startup navigation was already committing: it commits, and the later one goes on
+        yield* browser.receive({
+          method: "Page.frameNavigated",
+          sessionId: "S1",
+          params: { frame: frame("STARTUP", startup), type: "Navigation" }
+        })
+        yield* reply(navigate, { frameId: "T1", loaderId: "EDIT" })
+        const id = yield* Fiber.join(going)
+        yield* browser.receive({
+          method: "Page.frameNavigated",
+          sessionId: "S1",
+          params: { frame: frame("EDIT", edit), type: "Navigation" }
+        })
+        yield* browser.delivered
+        yield* drain
+        const ended = facts.filter((fact): fact is Extract<Adapter.Fact, { _tag: "NavigationEnded" }> =>
+          fact._tag === "NavigationEnded" && fact.navigation === id
+        )
+        assert.deepStrictEqual(ended.map((fact) => fact.outcome._tag), ["Committed"])
+      })
+    ))
+
+  // Synthetic variant of the captured attachment race: the same URL, with the old commit before the new start.
+  it.effect("does not give a pending command the earlier commit to the same URL", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const browser = yield* makeBrowser
+        const heldTree = yield* Deferred.make<Sent>()
+        const heldNavigate = yield* Deferred.make<Sent>()
+        const ready = yield* Deferred.make<Extract<Adapter.Fact, { _tag: "PageReady" }>["page"]>()
+        const facts: Array<Adapter.Fact> = []
+        const reply = (command: Sent, result: object = {}) =>
+          browser.receive({ id: command.id, sessionId: command.sessionId, result })
+        const startup = "http://127.0.0.1/fixture?html=Edit"
+        const edit = "http://127.0.0.1/fixture?html=Edit"
+        const frame = (loaderId: string, url: string) => ({
+          id: "T1",
+          loaderId,
+          url,
+          securityOrigin: url === "" ? "://" : "http://127.0.0.1",
+          mimeType: "text/html"
+        })
+        yield* Effect.gen(function*() {
+          while (true) {
+            const command = yield* browser.next
+            if (command.method === "Page.getFrameTree" && command.sessionId === "S1") {
+              yield* Deferred.succeed(heldTree, command)
+              continue
+            }
+            if (command.method === "Page.navigate") {
+              yield* Deferred.succeed(heldNavigate, command)
+              continue
+            }
+            const result = command.method === "Browser.getVersion"
+              ? {
+                protocolVersion: "1.3",
+                product: "Chrome/155.0.8059.79",
+                revision: "test",
+                userAgent: "HeadlessChrome",
+                jsVersion: "test"
+              }
+              : command.method === "Target.getBrowserContexts"
+              ? { browserContextIds: [] }
+              : {}
+            yield* reply(command, result)
+          }
+        }).pipe(Effect.forkScoped)
+        const adapter = yield* CdpAdapter.connect(browser.transport, {
+          ownership: "attached",
+          sink: (fact) =>
+            Effect.suspend(() => {
+              facts.push(fact)
+              return fact._tag === "PageReady" ? Deferred.succeed(ready, fact.page).pipe(Effect.asVoid) : Effect.void
+            })
+        })
+        yield* browser.receive({
+          method: "Target.attachedToTarget",
+          params: {
+            sessionId: "S1",
+            targetInfo: { targetId: "T1", type: "page", title: "", url: startup, attached: true },
+            waitingForDebugger: false
+          }
+        })
+        const tree = yield* Deferred.await(heldTree)
+        // The startup navigation starts before the frame tree's reply, so the adapter doesn't know the frame yet
+        yield* browser.receive({
+          method: "Page.frameStartedNavigating",
+          sessionId: "S1",
+          params: { frameId: "T1", url: startup, loaderId: "STARTUP", navigationType: "differentDocument" }
+        })
+        yield* drain
+        yield* reply(tree, { frameTree: { frame: frame("INITIAL", "") } })
+        const page = yield* Deferred.await(ready)
+        const going = yield* adapter.navigate(page, edit, { referrer: Option.none(), referrerPolicy: Option.none() })
+          .pipe(Effect.forkScoped)
+        const navigate = yield* Deferred.await(heldNavigate)
+        // The old load commits while the command is pending, before the new load announces its start
+        yield* browser.receive({
+          method: "Page.frameNavigated",
+          sessionId: "S1",
+          params: { frame: frame("STARTUP", startup), type: "Navigation" }
+        })
+        yield* browser.receive({
+          method: "Page.frameStartedNavigating",
+          sessionId: "S1",
+          params: { frameId: "T1", url: edit, loaderId: "EDIT", navigationType: "differentDocument" }
+        })
+        yield* reply(navigate, { frameId: "T1", loaderId: "EDIT" })
+        const id = yield* Fiber.join(going)
+        yield* browser.receive({
+          method: "Page.frameNavigated",
+          sessionId: "S1",
+          params: { frame: frame("EDIT", edit), type: "Navigation" }
+        })
+        yield* browser.delivered
+        yield* drain
+        const ended = facts.filter((fact): fact is Extract<Adapter.Fact, { _tag: "NavigationEnded" }> =>
+          fact._tag === "NavigationEnded" && fact.navigation === id
+        )
+        assert.deepStrictEqual(ended.map((fact) => fact.outcome._tag), ["Committed"])
+        const committed = facts.filter((fact) => fact._tag === "DocumentCommitted")
+        const outcome = ended[0]!.outcome
+        assert(outcome._tag === "Committed")
+        assert.strictEqual(
+          outcome.document,
+          committed.at(-1)!.document,
+          "the command must commit its own document, not the earlier load of the same URL"
+        )
+      })
+    ))
 })

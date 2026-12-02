@@ -6,6 +6,7 @@
  */
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
+import * as Exit from "effect/Exit"
 import * as Option from "effect/Option"
 import * as Schedule from "effect/Schedule"
 import * as Protocol from "../../protocol/Protocol.ts"
@@ -20,7 +21,17 @@ import * as WebKitAutomation from "../webkitAutomation.ts"
 import { navigateByScript } from "./navigation.ts"
 import { beforeNavigation } from "./network.ts"
 import { promptClosed, promptOpened } from "./obligations.ts"
-import { type ContextEntry, contextOf, frameById, type PageEntry, pageOf, placement, type State } from "./state.ts"
+import {
+  type ContextEntry,
+  contextOf,
+  frameById,
+  initialized,
+  livePageOf,
+  type PageEntry,
+  pageOf,
+  placement,
+  type State
+} from "./state.ts"
 import { withoutFragment } from "./tree.ts"
 import * as Viewport from "./viewport.ts"
 
@@ -52,20 +63,27 @@ const timeOrigin = "function() { return performance.timeOrigin }"
 
 /**
  * A page's two names: Automation's handle and the inspector's target, paired by the document's time origin, which
- * both read and neither writes (QUIRKS.md, Q219).
+ * both read and neither writes (QUIRKS.md, Q219). A handle found now is stored with the page's setup still to run
+ * (`fresh`), which the caller runs once it has released the pairing permit.
  */
+interface Paired {
+  readonly handle: Automation.BrowsingContextHandle
+  /** The page's process, where its handle was found now and its setup is still to run. */
+  readonly fresh: WebKitAutomation.Process | undefined
+}
+
 const pairOnce = Effect.fnUntraced(function*(state: State, page: PageEntry) {
   const known = state.pageHandles.get(page)
-  if (known !== undefined) return Option.some(known)
+  if (known !== undefined) return Option.some<Paired>({ handle: known, fresh: undefined })
   const process = yield* processOfContext(state, page.context)
   const target = page.target
-  if (target === undefined || target.ended) return Option.none()
+  if (target === undefined || target.ended) return Option.none<Paired>()
   const ours = yield* Runtime.evaluate({ expression: "performance.timeOrigin", returnByValue: true }).pipe(
     Protocol.on(target.session),
     Effect.map((reply) => reply.result.value as number),
     Effect.option
   )
-  if (Option.isNone(ours)) return Option.none()
+  if (Option.isNone(ours)) return Option.none<Paired>()
   const { contexts: listed } = yield* automationOf(process, Automation.getBrowsingContexts())
   for (const candidate of listed) {
     if (candidate.handle === process.anchor || state.pairedHandles.has(candidate.handle)) continue
@@ -80,41 +98,185 @@ const pairOnce = Effect.fnUntraced(function*(state: State, page: PageEntry) {
     if (Option.isSome(theirs) && theirs.value === ours.value) {
       state.pageHandles.set(page, candidate.handle)
       state.pairedHandles.add(candidate.handle)
-      yield* afterPairing(state, page, candidate.handle, process)
-      return Option.some(candidate.handle)
+      page.setup = Deferred.makeUnsafe()
+      return Option.some<Paired>({ handle: candidate.handle, fresh: process })
     }
   }
-  return Option.none()
+  return Option.none<Paired>()
 })
+
+// Settles the page's setup with how it ended; one interrupted, as when the connection closes, is the page gone
+const settleSetup = (page: PageEntry) => <A, E>(exit: Exit.Exit<A, E>) =>
+  Effect.sync(() => {
+    if (page.setup === undefined) return
+    Deferred.doneUnsafe(
+      page.setup,
+      Exit.isSuccess(exit)
+        ? Effect.void
+        : Effect.fail(Kit.gone({ _tag: "Page", id: page.id }, page.closing ?? new L1Target.Vanished({})))
+    )
+  })
+
+/**
+ * One look for the page's handle under the pairing permit. The permit covers finding and storing the handle only,
+ * not the setup that follows (`afterPairing`), which runs once it's released: closing the page and answering its
+ * dialogs wait for the permit, and the setup, which gives the page focus, may be waiting on them. The setup runs in
+ * this fiber, or in the connection's scope `inBackground`, and is settled however it ends.
+ */
+const pairStep = (state: State, page: PageEntry, inBackground: boolean) =>
+  Effect.uninterruptibleMask((restore) =>
+    restore(state.pairing.withPermits(1)(pairOnce(state, page))).pipe(
+      Effect.flatMap((paired) => {
+        if (Option.isNone(paired)) return Effect.succeedNone
+        const { fresh, handle } = paired.value
+        if (fresh === undefined) return Effect.succeed(Option.some(handle))
+        const setup = inBackground
+          ? Effect.sync(() =>
+            state.buffer.start(afterPairing(state, page, handle, fresh).pipe(Effect.onExit(settleSetup(page))))
+          )
+          : restore(afterPairing(state, page, handle, fresh)).pipe(Effect.onExit(settleSetup(page)))
+        return Effect.as(setup, Option.some(handle))
+      })
+    )
+  )
 
 // Automation announces no context, so a page not yet paired is looked for again, on the live clock, until it's found
 const pairingSchedule = Schedule.spaced("50 millis")
 const pairingAttempts = 99
 
-export const pageHandleOf = Effect.fnUntraced(function*(state: State, page: PageEntry) {
-  const found = yield* Effect.suspend(() =>
-    page.ended ? Effect.succeedNone : state.pairing.withPermits(1)(pairOnce(state, page))
-  ).pipe(
-    Effect.repeat({
-      schedule: pairingSchedule,
-      times: pairingAttempts,
-      until: (paired) => Option.isSome(paired) || page.ended
-    }),
-    BrowserClock.onLive
-  )
+const findPageHandle = Effect.fnUntraced(function*(state: State, page: PageEntry, inBackground: boolean) {
+  const found = yield* Effect.suspend(() => page.ended ? Effect.succeedNone : pairStep(state, page, inBackground))
+    .pipe(
+      Effect.repeat({
+        schedule: pairingSchedule,
+        times: pairingAttempts,
+        until: (paired) => Option.isSome(paired) || page.ended
+      }),
+      BrowserClock.onLive
+    )
   if (Option.isSome(found)) return found.value
   return yield* Effect.fail(
     Kit.gone({ _tag: "Page", id: page.id }, page.closing ?? new L1Target.Vanished({}))
   )
 })
 
-// Once paired: the page's declared viewport, and a watch for its dialogs
+/** Waits for the setup that follows the page's pairing, failing with the page's end where it was cut short. */
+export const pairedSetup = (page: PageEntry) =>
+  Effect.suspend(() => page.setup === undefined ? Effect.void : Deferred.await(page.setup))
+
+/** The page's handle, once the page is set up with it: its declared viewport and focus, and a watch for its dialogs. */
+export const pageHandleOf = (state: State, page: PageEntry) =>
+  findPageHandle(state, page, false).pipe(Effect.tap(() => pairedSetup(page)))
+
+/**
+ * The page's handle, without waiting for its setup: for closing the page and answering its dialogs, which the
+ * setup, such as giving the page focus, may be waiting on. A handle this finds is set up in the background.
+ */
+export const knownPageHandleOf = (state: State, page: PageEntry) =>
+  Effect.suspend(() => {
+    const known = state.pageHandles.get(page)
+    return known === undefined ? findPageHandle(state, page, true) : Effect.succeed(known)
+  })
+
+const hasFocus = "function() { return document.hasFocus() }"
+
+/** Whether the context's emulated focus covers the page. */
+export const focusEmulated = (state: State, page: PageEntry): boolean => {
+  const focus = state.registry.overrides(placement(page)).get("FocusEmulation")
+  return focus?._tag === "FocusEmulation" && focus.enabled
+}
+
+const focusRefused = Kit.unsupported(
+  "emulation.focus",
+  "the display's window manager took focus from the browser's other emulated pages: emulated focus needs a display with no window manager, such as Xvfb"
+)
+
+/** Gives a page's window the system's focus. */
+export const activateWindow = (
+  handle: Automation.BrowsingContextHandle,
+  process: WebKitAutomation.Process
+) => automationOf(process, Automation.switchToBrowsingContext({ browsingContextHandle: handle }))
+
+/**
+ * The browser's live pages that emulated focus covers and that have been given focus, in every context, read when
+ * called: under the browser's focus permit, these are the pages whose focus a confirmation checks. Every context's
+ * windows share one display, so a page given focus can take it from a page of another context. A page not yet given
+ * focus, such as one whose context's declaration is still waiting for the permit, has none to have kept.
+ */
+export const focusedPages = (state: State, except?: PageEntry) =>
+  [...state.pages.values()].filter((page) =>
+    page !== except && !page.ended && page.focusGiven === true && focusEmulated(state, page)
+  )
+
+/**
+ * Checks that each page still has focus. A page closed meanwhile is passed over; a page whose focus can't be read
+ * fails the check, as one that lost it does, since neither is confirmed. Run under the browser's focus permit, with
+ * the pages `focusedPages` reads then, so that no page is given focus between its activation and this check, and a
+ * page given focus and then a page not yet given it can't be confused.
+ */
+export const confirmFocus = Effect.fnUntraced(function*(state: State, pages: Iterable<PageEntry>) {
+  for (const page of pages) {
+    const handle = state.pageHandles.get(page)
+    if (page.ended || handle === undefined) continue
+    // A page paired but not yet given focus has none to have kept: its own setup gives it focus later, under the
+    // same permit, and checks the others then
+    if (page.setup !== undefined && !Deferred.isDoneUnsafe(page.setup) && page.focusGiven !== true) continue
+    const process = yield* processOfContext(state, page.context)
+    const read = yield* automationOf(
+      process,
+      Automation.evaluateJavaScriptFunction({ browsingContextHandle: handle, function: hasFocus, arguments: [] })
+    ).pipe(Effect.map(({ result }) => resultOf(result)), Effect.result)
+    if (page.ended) continue
+    if (read._tag === "Failure") return yield* Effect.fail(read.failure)
+    if (Option.isNone(read.success) || typeof read.success.value !== "boolean") {
+      return yield* Effect.fail(Kit.unsupported(
+        "emulation.focus",
+        "a page of the context gave no focus state, so its emulated focus couldn't be confirmed"
+      ))
+    }
+    if (!read.success.value) return yield* Effect.fail(focusRefused)
+  }
+})
+
+/**
+ * Gives the page the system's focus, then checks that the browser's other emulated pages given focus, in every
+ * context, kept theirs. Stock WebKit has
+ * no focus emulation, but each page is a window of its own, and on a display with no window manager, such as Xvfb's,
+ * a window keeps focus when another is given it, so every page given focus has it. A window manager moves focus
+ * instead, across every context's windows, and that's refused rather than left unsaid: the page given focus last is
+ * the one refused. The activation and the check run under the browser's focus permit, so no other page's activation,
+ * in any context, can fall between them.
+ */
+export const focusPage = Effect.fnUntraced(function*(
+  state: State,
+  page: PageEntry,
+  handle: Automation.BrowsingContextHandle,
+  process: WebKitAutomation.Process
+) {
+  yield* state.focusPermit.withPermits(1)(Effect.gen(function*() {
+    yield* activateWindow(handle, process)
+    page.focusGiven = true
+    yield* confirmFocus(state, focusedPages(state, page))
+  }))
+})
+
+// Once paired: the page's declared viewport and focus, and a watch for its dialogs
 export const afterPairing = Effect.fnUntraced(function*(
   state: State,
   page: PageEntry,
   handle: Automation.BrowsingContextHandle,
   process: WebKitAutomation.Process
 ) {
+  if (focusEmulated(state, page)) {
+    yield* focusPage(state, page, handle, process).pipe(
+      Effect.catch((error) =>
+        Effect.gen(function*() {
+          page.focusFailure = error
+          yield* Effect.logWarning("A stock WebKit page of an emulated-focus context could not keep focus", error)
+        })
+      )
+    )
+  }
   const viewport = state.registry.overrides(placement(page)).get("Viewport")
   if (viewport !== undefined) {
     yield* resizeWindow(state, page, viewport).pipe(
@@ -243,6 +405,10 @@ export const resizeWindow = (
 
 // ── Contexts and pages ────────────────────────────────────────────────────────────────────────────────────
 
+/** The device scale a context's process launched at: 1 where Strider launched none. */
+export const scaleOfContext = (state: State, context: ContextEntry): number =>
+  state.automation?.process(context.browserContextId ?? "default")?.deviceScaleFactor ?? 1
+
 export const createUserContextLaunched = Effect.fnUntraced(
   function*(state: State, options: Adapter.UserContextOptions) {
     if (options.certificateProxy !== undefined && Option.isSome(options.certificateProxy)) {
@@ -250,9 +416,29 @@ export const createUserContextLaunched = Effect.fnUntraced(
     }
     const refused = Option.isSome(options.proxy) ? WebKitAutomation.refuseProxy(options.proxy.value) : undefined
     if (refused !== undefined) return yield* Effect.fail(Kit.unsupported(refused.capability, refused.hint))
+    // Resolved once and refused before a process starts: WebKitGTK takes its scale at launch, in whole numbers
+    // only. The process launches at the context's own scale, or else the one a viewport for every context
+    // declares, or else 1, and the first two must agree, since nothing changes the scale after
+    const id = state.ids.userContext()
+    const asked = options.deviceScaleFactor
+    const inherited = state.registry.overrides({ context: id }).get("Viewport")
+    const inheritedScale = inherited?._tag === "Viewport" ? inherited.deviceScaleFactor : undefined
+    const scale = asked ?? inheritedScale ?? 1
+    if (!WebKitAutomation.isLaunchScale(scale)) {
+      return yield* Effect.fail(Kit.unsupported("emulation.viewport.deviceScaleFactor", WebKitAutomation.wholeScales))
+    }
+    if (asked !== undefined && inheritedScale !== undefined && asked !== inheritedScale) {
+      return yield* Effect.fail(
+        Kit.unsupported(
+          "emulation.viewport.deviceScaleFactor",
+          `${WebKitAutomation.wholeScales}; a viewport for every context is at ${inheritedScale}`
+        )
+      )
+    }
     const process = yield* state.automation!.launch({
       acceptInsecureCerts: options.acceptInsecureCerts,
-      proxy: Option.getOrUndefined(options.proxy)
+      proxy: Option.getOrUndefined(options.proxy),
+      deviceScaleFactor: scale
     }).pipe(
       Effect.mapError((error) =>
         new Adapter.AdapterError({ reason: { _tag: "Unsupported", capability: "userContexts", hint: error.message } })
@@ -261,7 +447,7 @@ export const createUserContextLaunched = Effect.fnUntraced(
     const entry: ContextEntry = {
       ...(options.requestTiming ? { requestTiming: new Map() } : {}),
       ...(options.requestSizes ? { requestSizes: new Map() } : {}),
-      id: state.ids.userContext(),
+      id,
       browserContextId: process.key,
       isDefault: false,
       removing: false
@@ -375,7 +561,7 @@ export const createPageLaunched = Effect.fnUntraced(function*(state: State, id: 
           continue
         }
         yield* Deferred.await(page.ready)
-        const paired = yield* state.pairing.withPermits(1)(pairOnce(state, page))
+        const paired = yield* pairStep(state, page, false)
         if (Option.isSome(paired) && paired.value === handle) return Option.some(page.id)
       }
       return Option.none<L1Target.NavigableId>()
@@ -389,6 +575,8 @@ export const createPageLaunched = Effect.fnUntraced(function*(state: State, id: 
     )
     if (Option.isSome(found)) {
       const page = yield* pageOf(state, found.value)
+      // Paired by another search, its setup may still be running
+      yield* pairedSetup(page)
       if (page.viewportFailure !== undefined) return yield* Effect.fail(page.viewportFailure)
       const viewport = state.registry.overrides(placement(page)).get("Viewport")
       if (viewport?._tag === "Viewport") yield* Viewport.confirm(process, handle, viewport)
@@ -413,13 +601,13 @@ export const createPageLaunched = Effect.fnUntraced(function*(state: State, id: 
 
 export const closePageLaunched = Effect.fnUntraced(
   function*(state: State, id: L1Target.NavigableId, options: Adapter.ClosePage) {
-    const page = yield* pageOf(state, id)
+    const page = yield* livePageOf(state, id)
     if (options.runBeforeUnload) {
       return yield* Effect.fail(
         Kit.unsupported("close.runBeforeUnload", "stock WebKit's Automation closes a page without asking it")
       )
     }
-    const handle = yield* pageHandleOf(state, page)
+    const handle = yield* knownPageHandleOf(state, page)
     const process = yield* processOfContext(state, page.context)
     page.closing = new L1Target.PageClosed({ by: "command", reason: options.reason })
     yield* automationOf(process, Automation.closeBrowsingContext({ handle }))
@@ -430,7 +618,7 @@ export const activatePageLaunched = Effect.fnUntraced(function*(state: State, id
   const page = yield* pageOf(state, id)
   const handle = yield* pageHandleOf(state, page)
   const process = yield* processOfContext(state, page.context)
-  yield* automationOf(process, Automation.switchToBrowsingContext({ browsingContextHandle: handle }))
+  yield* activateWindow(handle, process)
 })
 
 /** A navigation the browser starts: Automation's, for a page; a child frame's by script. */
@@ -441,6 +629,7 @@ export const navigateLaunched = Effect.fnUntraced(function*(
   options: Adapter.NavigateOptions
 ) {
   const frame = yield* frameById(state, navigable)
+  yield* initialized(frame.page)
   if (frame.parent !== undefined) return yield* navigateByScript(state, navigable, url, options)
   if (Option.isSome(options.referrer)) {
     return yield* Effect.fail(

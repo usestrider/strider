@@ -1,8 +1,10 @@
-import { Deadline, Target, UserContext, WebSocketRoute } from "@usestrider/browser"
+import { Deadline, Page, Target, UserContext, WebSocketRoute } from "@usestrider/browser"
 import { Effect, Scope } from "effect"
 import { expect, it } from "tstyche"
 
 declare const context: UserContext.UserContext
+declare const page: Page.Page
+declare const readonlyPage: Page.ReadonlyPage
 declare const socket: WebSocketRoute.Connection
 interface Dependency {
   readonly dependency: unique symbol
@@ -14,6 +16,18 @@ it("requires explicit script consent", () => {
   expect(context.routeWebSocket("**", () => Effect.void, {})).type.toRaiseError()
   expect(context.routeWebSocket("**", () => Effect.void, undefined)).type.toRaiseError()
   expect(context.routeWebSocket("**", () => Effect.void, { implementation: "native" })).type.toRaiseError()
+  expect(page.routeWebSocket("**", () => Effect.void)).type.toRaiseError()
+  expect(page.routeWebSocket("**", () => Effect.void, { implementation: "native" })).type.toRaiseError()
+})
+it("routes a page's sockets only through a page that can control it", () => {
+  expect(page.routeWebSocket("**", () => dependency, { implementation: "script" })).type.toBe<
+    Effect.Effect<
+      WebSocketRoute.Registration,
+      WebSocketRoute.WebSocketRouteError | Target.TargetGone | Deadline.Timeout,
+      Scope.Scope | Dependency
+    >
+  >()
+  expect(readonlyPage).type.not.toHaveProperty("routeWebSocket")
 })
 it("captures connection and directional handler requirements", () => {
   const registration = context.routeWebSocket("**", (connection) =>

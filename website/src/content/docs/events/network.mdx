@@ -41,6 +41,8 @@ const deleteOrder = Effect.fn("deleteOrder")(function*(page: Page.Page) {
 For a request you already observed, [retain its response association](/docs/events/request-responses) to wait for
 that exact hop rather than matching by URL.
 
+[Request origins](/docs/events/request-origins) covers which frame a request came from and what started it.
+
 ## Decoding bodies
 
 A body is collected only when a subscription asks with `body`: a decoder of an Effect `HttpIncomingMessage`, such

@@ -158,7 +158,9 @@ export interface Recording extends Declaration.Registration {
  *   A failed or timed-out capture is omitted without changing the operation's result.
  * - `screencast` adds frames: the page's video where `Capability.Video` is supported, native frames otherwise
  *   (`Capability.Screencast`), or polled screenshots.
- * - `network` adds the requests a `Har` would record, with their bodies.
+ * - `network` adds the requests a `Har` would record, with their bodies, and each WebSocket's messages: as the
+ *   browser reports them, or on Firefox, whose WebDriver BiDi reports none, as a page script reports them while
+ *   `observeWebSockets` is in place, where the handshake's entry carries `_observedBy: "script"`.
  * - `domSnapshots` adds a snapshot of each frame of the page before and after each action and navigation, which
  *   the viewer renders with the recorded network and the action's target highlighted.
  * - Times come from Strider's clock, never Effect's, so a trace made under `TestClock` still has a timeline.

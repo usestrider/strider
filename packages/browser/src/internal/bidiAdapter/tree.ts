@@ -3,6 +3,8 @@
  * ended, with the facts each change makes. Firefox creates a new document's realm before `navigationCommitted`, so
  * a replacement main realm and its sandboxes are held for the next commit, which excludes the old realms.
  */
+import * as Deferred from "effect/Deferred"
+import * as Effect from "effect/Effect"
 import * as Option from "effect/Option"
 import type * as BrowsingContext from "../../bidi-protocol/BrowsingContext.ts"
 import type * as PageNavigation from "../../PageNavigation.ts"
@@ -12,6 +14,7 @@ import * as Kit from "../adapterKit.ts"
 import * as Urls from "../urls.ts"
 import * as Carry from "./carry.ts"
 import type { ContextEntry, DocumentEntry, NavigableEntry, NavigationEntry, RealmEntry, State } from "./state.ts"
+import * as SystemAccess from "./systemAccess.ts"
 import * as Windows from "./windows.ts"
 
 // ── Ending things ─────────────────────────────────────────────────────────────────────────────────────────
@@ -96,8 +99,9 @@ export const endNavigation = (
         )
       }
     }
+    const commandEnd = navigation.navigable.commandEnds.get(navigation.id)
+    if (commandEnd !== undefined) Deferred.doneUnsafe(commandEnd, Effect.void)
     navigation.starts.clear()
-    navigation.staleLoad = undefined
     // Outstanding commands and their unresolved terminal correlations still need this identity.
     if (navigation.navigable.navigationCommands.size > 0 || navigation.navigable.pendingTerminals.length > 0) return
     for (const [bidi, entry] of navigation.navigable.navigations) {
@@ -128,12 +132,11 @@ export const removeNavigable = (
     navigable.commandNavigations.clear()
     navigable.pendingTerminals.length = 0
     navigable.failedNavigation = undefined
-    navigable.staleLoad = undefined
+    navigable.earlyDocumentRequests.clear()
     navigable.expected.list.length = 0
     for (const [bidi, navigation] of navigable.navigations) {
       navigation.ended = true
       navigation.starts.clear()
-      navigation.staleLoad = undefined
       if (state.navigations.get(bidi) === navigation) state.navigations.delete(bidi)
     }
     navigable.navigations.clear()
@@ -254,6 +257,7 @@ export const startNavigation = (
     sameDocument,
     traversal: initiatedAs === "traversal",
     documentHop: undefined,
+    destinations: new Set([Kit.normalize(url)]),
     status: undefined,
     ended: false
   }
@@ -338,15 +342,18 @@ export const addNavigable = (state: State, info: {
     traversalCommands: new Set(),
     expected: Kit.makeExpectations(),
     navigationCommands: new Set(),
+    commandEnds: new Map(),
     commandNavigations: new Map(),
     pendingTerminals: [],
     failedNavigation: undefined,
     past: new Map(),
     navigations: new Map(),
+    earlyDocumentRequests: new Map(),
     removed: false
   }
   state.navigables.set(info.context, navigable)
   state.navigablesById.set(navigable.id, navigable)
+  const confirming = parent === undefined && SystemAccess.scriptsOff(state, navigable)
   if (parent === undefined) {
     const openerId = info.originalOpener === null
       ? Option.none<L1Target.NavigableId>()
@@ -363,7 +370,8 @@ export const addNavigable = (state: State, info: {
         : info.originalOpener === null
         ? { _tag: "Created" }
         : { _tag: "Opened", opener: openerId },
-      url: Urls.reported(info.url)
+      url: Urls.reported(info.url),
+      held: confirming
     })
   } else {
     parent.children.add(navigable)
@@ -378,8 +386,14 @@ export const addNavigable = (state: State, info: {
     undefined,
     "bidi:browsingContext.contextCreated"
   )
-  // BiDi scopes declarations natively, so a new page is ready as it appears
-  if (parent === undefined) state.buffer.emit({ _tag: "PageReady", page: navigable.id })
+  // BiDi scopes declarations natively, so a new page is ready as it appears, but for Firefox's scripts-off
+  // switch, which an observer sets outside BiDi: it is held, published and returned once the switch is confirmed off
+  if (parent === undefined) {
+    if (confirming) {
+      navigable.confirmation = Deferred.makeUnsafe<void>()
+      state.buffer.later(SystemAccess.confirmNewPage(state, navigable))
+    } else state.buffer.emit({ _tag: "PageReady", page: navigable.id })
+  }
   return navigable
 }
 

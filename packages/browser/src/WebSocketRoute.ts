@@ -347,7 +347,8 @@ export interface Server extends Writable {
   readonly protocol: string
 }
 /**
- * One WebSocket the page constructed that matches a route, handed once to the newest matching registration.
+ * One WebSocket the page constructed that matches a route, handed once to the newest matching registration of its
+ * page, or of its context when none of the page's matches.
  *
  * **Details**
  *
@@ -547,7 +548,8 @@ export interface Options {
    */
   readonly workers?: boolean | undefined
   /**
-   * Whether future documents must be armed before author scripts. WebKit and attached Chromium require bestEffort.
+   * Whether future documents must be armed before author scripts. A context's routes require bestEffort on WebKit
+   * and attached Chromium, which can't arm a new popup in time; a page's routes take either.
    *
    * @default "beforeAuthorScript"
    */

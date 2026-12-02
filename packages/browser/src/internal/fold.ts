@@ -70,7 +70,8 @@ const defaultSettings: Model.ContextSettings = {
 /** How a target's end ends its event streams: normally when it was closed, or with `TargetGone` otherwise. */
 const endOf = (reason: Target.CloseReason): Events.End => ({
   normal: reason._tag === "PageClosed" || reason._tag === "UserContextRemoved" ||
-    reason._tag === "NetworkConnectionClosed" || reason._tag === "NetworkConnectionFailed",
+    reason._tag === "NetworkConnectionClosed" || reason._tag === "NetworkConnectionFailed" ||
+    reason._tag === "NetworkConnectionUnobserved",
   reason
 })
 
@@ -98,6 +99,8 @@ export interface Fold {
   readonly documentOf: (navigable: Target.NavigableId) => Effect.Effect<Option.Option<Target.DocumentId>>
   readonly response: (hop: NetworkRequest.HopId) => Option.Option<NetworkResponse.NetworkResponse>
   readonly hop: (hop: NetworkRequest.HopId) => Option.Option<Model.HopEntry>
+  /** See `Model.Model["issuedHop"]`. */
+  readonly issuedHop: (hop: NetworkRequest.HopId) => Option.Option<Deferred.Deferred<Model.IssuedHop>>
   readonly lost: Deferred.Deferred<void>
 
   // Commands
@@ -129,10 +132,19 @@ export interface Fold {
   /** Publishes a handler's decision for a dialog, which the browser applied, on the page's channel. */
   readonly handledPrompt: (page: Model.PageEntry, event: Model.HandledPromptEvent) => Effect.Effect<void>
   /**
+   * Records who is deciding an open dialog, before the decision is sent, so its close names them; `undefined` when
+   * nothing will, so a close names something outside Strider.
+   */
+  readonly deciding: (prompt: Dialog.PromptId, decider: Model.DialogDecider | undefined) => Effect.Effect<void>
+  /**
    * Ends everything the browser held, with `reason`: when its connection is lost, or once it has closed. Does
    * nothing once something has ended it.
    */
   readonly loseConnection: (reason: Target.CloseReason) => Effect.Effect<void>
+  /** Folds a page script's report of a connection, attributed through its realm (`Model.reportConnection`). */
+  readonly reportConnection: (realm: Target.RealmId, fact: Model.ScriptConnectionFact) => Effect.Effect<void>
+  /** The page a realm belongs to, a worker's too, while the realm lasts (`Model.realmPage`). */
+  readonly realmPage: (realm: Target.RealmId) => Option.Option<Model.PageEntry>
 }
 
 /** One input: a step of the fold, and who waits for it to be applied. */
@@ -231,14 +243,27 @@ export const make = Effect.fnUntraced(function*(options: {
     if (Option.isSome(hop.context)) hop.context.value.sizes?.delete(hop.request.hop)
     Deferred.doneUnsafe(hop.sentKnown, Effect.void)
   })
+  // Hops the adapter named before their request event, until the event comes or the adapter withdraws them
+  const issued = new Map<NetworkRequest.HopId, Deferred.Deferred<Model.IssuedHop>>()
+  const settleIssued = (hop: NetworkRequest.HopId, settled: Model.IssuedHop) => {
+    const waiting = issued.get(hop)
+    if (waiting === undefined) return
+    issued.delete(hop)
+    Deferred.doneUnsafe(waiting, Effect.succeed(settled))
+  }
   const realmDocuments = new Map<Target.RealmId, Target.DocumentId>()
+  /** Each window realm's frame, which a page script's connection reports came from. */
+  const realmFrames = new Map<Target.RealmId, Target.NavigableId>()
   const realmOwners = new Map<Target.RealmId, Model.Owner>()
   const workers = new Map<Target.RealmId, Model.WorkerEntry>()
   const downloads = new Map<Download.Id, Model.DownloadEntry>()
   const connections = new Map<NetworkConnection.Id, Model.ConnectionEntry>()
   /** The error each connection reported, which its close then ends it with. */
   const connectionErrors = new Map<NetworkConnection.Id, string>()
-  const prompts = new Map<Dialog.PromptId, Target.NavigableId>()
+  const prompts = new Map<Dialog.PromptId, Model.PromptEvent>()
+  // Who is deciding each open dialog, recorded before the decision is sent, since a browser can report the close
+  // before it answers the command that sent it
+  const deciders = new Map<Dialog.PromptId, Model.DialogDecider>()
   // Popups whose URL is still unknown, until their first navigation starts
   const popupUrls = new Map<
     Target.NavigableId,
@@ -275,7 +300,11 @@ export const make = Effect.fnUntraced(function*(options: {
   const ownerOfPage = (page: Option.Option<Model.PageEntry>): Model.Owner =>
     Option.isNone(page) ? nobody : { page, context: Option.some(page.value.contextEntry) }
 
-  /** Publishes to the page's channel and its context's, whichever there are. */
+  /**
+   * Publishes to the page's channel and its context's, whichever there are. A held page's events reach only its own
+   * channels, which nothing outside can reach before it is published: its context's wait in its hold, released in
+   * order once it is ready, or dropped with it if it never is.
+   */
   const publish = <A>(
     owner: Model.Owner,
     value: A,
@@ -284,7 +313,14 @@ export const make = Effect.fnUntraced(function*(options: {
   ) => {
     const navigated = Option.isSome(owner.page) ? owner.page.value.navigated : undefined
     if (Option.isSome(owner.page)) Events.publish(pageChannel(owner.page.value.events), value, navigated)
-    if (Option.isSome(owner.context)) Events.publish(contextChannel(owner.context.value.events), value, navigated)
+    if (Option.isNone(owner.context)) return
+    const channel = contextChannel(owner.context.value.events)
+    const held = Option.isSome(owner.page) ? heldPages.get(owner.page.value.id) : undefined
+    if (held !== undefined && held.entry === owner.page.pipe(Option.getOrUndefined)) {
+      if (!held.failed) held.withheld.push(() => Events.publish(channel, value, navigated))
+      return
+    }
+    Events.publish(channel, value, navigated)
   }
 
   const publishLifecycle = (page: Model.PageEntry, event: PageLifecycle.PageLifecycle) =>
@@ -374,6 +410,85 @@ export const make = Effect.fnUntraced(function*(options: {
     yield* Deferred.succeed(connection.closed, reason)
   })
 
+  /** Adds a connection a page's browser or script reported, and publishes it to its page and context. */
+  const openConnection = Effect.fnUntraced(function*(
+    page: Model.PageEntry,
+    fact: { readonly connection: NetworkConnection.Id; readonly kind: NetworkConnection.Kind; readonly url: Url.Url },
+    observedBy: Model.ConnectionEntry["observedBy"],
+    frame?: Target.NavigableId
+  ) {
+    const context = page.contextEntry
+    const listener = context.storageSources
+    if (listener !== undefined) {
+      const url = URL.parse(fact.url)
+      if (url !== null) {
+        if (url.protocol === "ws:") url.protocol = "http:"
+        else if (url.protocol === "wss:") url.protocol = "https:"
+        if (url.protocol === "http:" || url.protocol === "https:") listener.observe([url.origin], true)
+      }
+    }
+    const connection: Model.ConnectionEntry = {
+      id: fact.connection,
+      kind: fact.kind,
+      url: fact.url,
+      openedAt: DateTime.nowUnsafe(),
+      page,
+      frame,
+      observedBy,
+      frames: Events.make({ _tag: "Page", id: page.id }, () => context.state.getUnsafe().settings.eventLog),
+      closed: yield* Deferred.make<Target.CloseReason>()
+    }
+    connections.set(fact.connection, connection)
+    publish(ownerOfPage(Option.some(page)), connection, (events) => events.connection, (events) => events.connection)
+  })
+
+  /** A connection's frame, error, overflow or end, whoever reported it. */
+  const connectionFact = Effect.fnUntraced(function*(
+    fact: Exclude<Model.ScriptConnectionFact, { readonly _tag: "ConnectionOpened" }>
+  ) {
+    const connection = connections.get(fact.connection)
+    if (connection === undefined) return
+    switch (fact._tag) {
+      case "ConnectionFrame": {
+        Events.publish(connection.frames, fact.frame)
+        return
+      }
+      case "ConnectionFailed": {
+        connectionErrors.set(fact.connection, fact.error)
+        return
+      }
+      case "ConnectionOverflowed": {
+        // Its frames stop where its reporter stopped; its end is still reported
+        Events.end(connection.frames, {
+          normal: false,
+          reason: new Target.NetworkConnectionClosed({}),
+          overflowed: true
+        })
+        return
+      }
+      case "ConnectionUnobserved": {
+        yield* endConnection(connection, new Target.NetworkConnectionUnobserved({}))
+        return
+      }
+      case "ConnectionClosed": {
+        const error = connectionErrors.get(fact.connection)
+        yield* endConnection(
+          connection,
+          error === undefined ? new Target.NetworkConnectionClosed({}) : new Target.NetworkConnectionFailed({ error })
+        )
+        return
+      }
+    }
+  })
+
+  /** A page script's report, attributed through the realm that sent it. */
+  const reportConnection = (realm: Target.RealmId, fact: Model.ScriptConnectionFact): Effect.Effect<void> =>
+    Effect.suspend(() => {
+      if (fact._tag !== "ConnectionOpened") return connectionFact(fact)
+      const page = realmOwners.get(realm)?.page ?? Option.none()
+      return Option.isNone(page) ? Effect.void : openConnection(page.value, fact, "script", realmFrames.get(realm))
+    })
+
   /** Ends a download its context took with it, unless it already ended. */
   const cancelDownload = (download: Model.DownloadEntry) =>
     update(
@@ -381,6 +496,47 @@ export const make = Effect.fnUntraced(function*(options: {
       (state): Model.DownloadState =>
         state.status._tag === "InProgress" ? { ...state, status: { _tag: "Canceled" } } : state
     )
+
+  /**
+   * Pages a backend added held until their `PageReady`: known, so the facts about them fold, but not yet in their
+   * context's pages, the page list, their opener's popups or any of their context's event channels, whose events
+   * wait in `withheld`. One whose initialization failed stays here, `failed`, until it ends, so nothing it does
+   * after reaches its context either: it is never published.
+   */
+  const heldPages = new Map<
+    Target.NavigableId,
+    {
+      readonly entry: Model.PageEntry
+      readonly opener: Option.Option<Model.PageEntry>
+      url: Url.Url
+      failed: boolean
+      readonly withheld: Array<() => void>
+    }
+  >()
+
+  /** Reports a page: to its opener, as a popup, and in its context's pages and the page list. */
+  const publishPage = Effect.fnUntraced(
+    function*(entry: Model.PageEntry, opener: Option.Option<Model.PageEntry>, url: Url.Url) {
+      // A popup is reported to its opener, when the backend names one; before the context's pages change, so a
+      // caller woken by that change subscribes after it, as with every event
+      if (Option.isSome(opener)) {
+        const known = placeholder(url) ? Option.none<Url.Url>() : Option.some(url)
+        const event: Model.PopupEvent = { page: entry, url: yield* cell(known) }
+        const published = Events.publish(opener.value.events.popup, event)
+        if (Option.isNone(known)) {
+          popupUrls.set(entry.id, { channel: opener.value.events.popup, entry: published, url: event.url })
+        }
+      }
+      // Forked, since a scope that already closed runs the release at once, and the fold must not wait on the
+      // browser
+      const owner = entry.state.getUnsafe().owner
+      if (Option.isSome(owner)) {
+        yield* Scope.addFinalizer(owner.value, options.release(entry, owner.value)).pipe(Effect.forkIn(modelScope))
+      }
+      yield* update(entry.contextEntry.state, (state) => ({ ...state, pages: [...state.pages, entry] }))
+      yield* update(pageList, (list) => [...list, entry])
+    }
+  )
 
   const endPage = Effect.fnUntraced(function*(page: Model.PageEntry, reason: Target.CloseReason) {
     if (page.contextEntry.timings !== undefined) {
@@ -402,6 +558,12 @@ export const make = Effect.fnUntraced(function*(options: {
     }
     yield* update(pageList, (list) => list.filter((each) => each !== page))
     popupUrls.delete(page.id)
+    // A dialog open as its page ends reports no close, so its records go with the page
+    for (const [id, prompt] of prompts) {
+      if (prompt.page !== page.id) continue
+      prompts.delete(id)
+      deciders.delete(id)
+    }
     const closing = new Set<Target.NavigableId>([page.id])
     for (const [frame, owner] of frames) {
       if (owner !== page) continue
@@ -411,6 +573,7 @@ export const make = Effect.fnUntraced(function*(options: {
     }
     // Its close is an event before its channels end, so a page's stream and its context's both see it
     publishLifecycle(page, { _tag: "Closed", page: page.id, frame: page.id, reason })
+    heldPages.delete(page.id)
     const how = endOf(reason)
     for (const channel of Object.values(page.events)) Events.end(channel as Events.Channel<unknown>, how)
     yield* update(page.state, (state): Model.PageState => ({
@@ -461,6 +624,7 @@ export const make = Effect.fnUntraced(function*(options: {
       closed: yield* Deferred.make<Target.CloseReason>(),
       events: {
         autoResolution: Events.make(target, cap),
+        dialogClose: Events.make(target, cap),
         navigation: Events.make(target, cap),
         lifecycle: Events.make(target, cap),
         request: Events.make(target, cap),
@@ -600,6 +764,7 @@ export const make = Effect.fnUntraced(function*(options: {
               popup: Events.make(target, cap),
               dialog: Events.make(target, cap),
               handledDialog: Events.make(target, cap),
+              dialogClose: Events.make(target, cap),
               fileChooser: Events.make(target, cap),
               autoResolution: Events.make(target, cap),
               navigation: Events.make(target, cap),
@@ -624,23 +789,36 @@ export const make = Effect.fnUntraced(function*(options: {
             else waiting.add(entry)
           }
           resolveOpener(fact.page, entry)
-          // A popup is reported to its opener, when the backend names one; before the
-          // context's pages change, so a caller woken by that change subscribes after it, as with every event
-          if (Option.isSome(opener)) {
-            const known = placeholder(fact.url) ? Option.none<Url.Url>() : Option.some(fact.url)
-            const event: Model.PopupEvent = { page: entry, url: yield* cell(known) }
-            const published = Events.publish(opener.value.events.popup, event)
-            if (Option.isNone(known)) {
-              popupUrls.set(fact.page, { channel: opener.value.events.popup, entry: published, url: event.url })
-            }
+          // Known at once, so the facts about it fold, but published only once it is ready when the backend says so
+          if (fact.held === true) {
+            heldPages.set(fact.page, { entry, opener, url: fact.url, failed: false, withheld: [] })
+          } else yield* publishPage(entry, opener, fact.url)
+          return
+        }
+        case "PageReady": {
+          const held = heldPages.get(fact.page)
+          if (held === undefined || held.failed) return
+          heldPages.delete(fact.page)
+          // Published before its events, so a caller woken by one finds the page in its context
+          yield* publishPage(held.entry, held.opener, held.url)
+          for (const release of held.withheld) release()
+          return
+        }
+        case "PageInitializationFailed": {
+          // Never published: a page that failed to initialize is not reported usable, and what it did meanwhile
+          // goes with it. A wait on its opener's popups dies with the failure rather than wait for a popup that
+          // will never come
+          const held = heldPages.get(fact.page)
+          if (held === undefined || held.failed) return
+          held.failed = true
+          held.withheld.length = 0
+          if (Option.isSome(held.opener)) {
+            Events.publish(held.opener.value.events.popup, {
+              page: held.entry,
+              url: yield* cell(Option.none<Url.Url>()),
+              failure: fact.description
+            })
           }
-          // Forked, since a scope that already closed runs the release at once, and the fold must not wait on the
-          // browser
-          if (Option.isSome(owner)) {
-            yield* Scope.addFinalizer(owner.value, options.release(entry, owner.value)).pipe(Effect.forkIn(modelScope))
-          }
-          yield* update(context.state, (state) => ({ ...state, pages: [...state.pages, entry] }))
-          yield* update(pageList, (list) => [...list, entry])
           return
         }
         case "FrameAdded": {
@@ -668,6 +846,8 @@ export const make = Effect.fnUntraced(function*(options: {
         }
         case "NavigationStarted": {
           // A popup's first navigation says where it was opened to
+          const held = heldPages.get(fact.navigable)
+          if (held !== undefined && placeholder(held.url)) held.url = fact.url
           const pending = popupUrls.get(fact.navigable)
           if (pending !== undefined && !placeholder(fact.url)) {
             popupUrls.delete(fact.navigable)
@@ -798,6 +978,7 @@ export const make = Effect.fnUntraced(function*(options: {
         case "RealmAdded": {
           if (fact.kind._tag === "Window") {
             realmDocuments.set(fact.realm, fact.kind.document)
+            realmFrames.set(fact.realm, fact.kind.navigable)
             realmOwners.set(fact.realm, ownerOfPage(pageOf(fact.kind.navigable)))
             return
           }
@@ -827,6 +1008,7 @@ export const make = Effect.fnUntraced(function*(options: {
         }
         case "RealmRemoved": {
           realmDocuments.delete(fact.realm)
+          realmFrames.delete(fact.realm)
           const worker = workers.get(fact.realm)
           if (worker !== undefined) yield* endWorker(worker, fact.reason)
           else realmOwners.delete(fact.realm)
@@ -887,6 +1069,21 @@ export const make = Effect.fnUntraced(function*(options: {
             context: owner.context
           })
           publish(owner, fact.request, (events) => events.request, (events) => events.request)
+          const kept = hops.get(fact.request.hop)
+          if (Option.isSome(kept)) settleIssued(fact.request.hop, { _tag: "Reported", hop: kept.value })
+          return
+        }
+        case "HopIssued": {
+          if (Option.isSome(hops.get(fact.hop)) || issued.has(fact.hop) || Deferred.isDoneUnsafe(lost)) return
+          issued.set(fact.hop, Deferred.makeUnsafe<Model.IssuedHop>())
+          // Bounded as the hops are: past it, the oldest is given up, and its lookups find it gone
+          if (issued.size > maxHops) {
+            settleIssued(issued.keys().next().value!, { _tag: "Withdrawn", targetClosed: false })
+          }
+          return
+        }
+        case "HopWithdrawn": {
+          settleIssued(fact.hop, { _tag: "Withdrawn", targetClosed: fact.targetClosed })
           return
         }
         case "HopTiming": {
@@ -995,47 +1192,13 @@ export const make = Effect.fnUntraced(function*(options: {
         case "ConnectionOpened": {
           const page = Option.flatMap(fact.navigable, pageOf)
           if (Option.isNone(page)) return
-          const owner = ownerOfPage(page)
-          const context = page.value.contextEntry
-          const listener = context.storageSources
-          if (listener !== undefined) {
-            const url = URL.parse(fact.url)
-            if (url !== null) {
-              if (url.protocol === "ws:") url.protocol = "http:"
-              else if (url.protocol === "wss:") url.protocol = "https:"
-              if (url.protocol === "http:" || url.protocol === "https:") listener.observe([url.origin], true)
-            }
-          }
-          const connection: Model.ConnectionEntry = {
-            id: fact.connection,
-            kind: fact.kind,
-            url: fact.url,
-            openedAt: DateTime.nowUnsafe(),
-            page: page.value,
-            frames: Events.make({ _tag: "Page", id: page.value.id }, () => context.state.getUnsafe().settings.eventLog),
-            closed: yield* Deferred.make<Target.CloseReason>()
-          }
-          connections.set(fact.connection, connection)
-          publish(owner, connection, (events) => events.connection, (events) => events.connection)
+          yield* openConnection(page.value, fact, "browser")
           return
         }
-        case "ConnectionFrame": {
-          const connection = connections.get(fact.connection)
-          if (connection !== undefined) Events.publish(connection.frames, fact.frame)
-          return
-        }
-        case "ConnectionFailed": {
-          if (connections.has(fact.connection)) connectionErrors.set(fact.connection, fact.error)
-          return
-        }
+        case "ConnectionFrame":
+        case "ConnectionFailed":
         case "ConnectionClosed": {
-          const connection = connections.get(fact.connection)
-          if (connection === undefined) return
-          const error = connectionErrors.get(fact.connection)
-          yield* endConnection(
-            connection,
-            error === undefined ? new Target.NetworkConnectionClosed({}) : new Target.NetworkConnectionFailed({ error })
-          )
+          yield* connectionFact(fact)
           return
         }
         case "DownloadStarted": {
@@ -1126,7 +1289,7 @@ export const make = Effect.fnUntraced(function*(options: {
             return
           }
           const prompt = fact.subject
-          prompts.set(prompt.prompt, prompt.page)
+          prompts.set(prompt.prompt, prompt)
           const page = Option.fromNullishOr(pages.get(prompt.page))
           if (Option.isSome(page)) {
             Events.publish(page.value.events.dialog, prompt)
@@ -1153,10 +1316,20 @@ export const make = Effect.fnUntraced(function*(options: {
           return
         }
         case "PromptClosed": {
-          const id = prompts.get(fact.prompt)
+          const prompt = prompts.get(fact.prompt)
+          const decidedBy = fact.outside === true
+            ? { _tag: "Outside" as const }
+            : deciders.get(fact.prompt) ?? { _tag: "Outside" }
           prompts.delete(fact.prompt)
-          const page = id === undefined ? undefined : pages.get(id)
-          if (page !== undefined) {
+          deciders.delete(fact.prompt)
+          const page = prompt === undefined ? undefined : pages.get(prompt.page)
+          if (prompt !== undefined && page !== undefined) {
+            publish(
+              ownerOfPage(Option.some(page)),
+              { prompt, outcome: fact.outcome, decidedBy, at: Adapter.now() },
+              (events) => events.dialogClose,
+              (events) => events.dialogClose
+            )
             yield* update(page.state, (state) => ({ ...state, dialog: Option.none() }))
             yield* updateOpen(page, (open) => ({ ...open, prompt: Option.none(), undecided: Option.none() }))
           }
@@ -1169,6 +1342,7 @@ export const make = Effect.fnUntraced(function*(options: {
 
   const loseConnection = Effect.fnUntraced(function*(reason: Target.CloseReason) {
     if (Deferred.isDoneUnsafe(lost)) return
+    for (const hop of Array.from(issued.keys())) settleIssued(hop, { _tag: "Withdrawn", targetClosed: true })
     for (const page of Array.from(pages.values())) yield* endPage(page, reason)
     for (const document of Array.from(documents.keys())) yield* endDocument(document, reason)
     for (const worker of Array.from(workers.values())) yield* endWorker(worker, reason)
@@ -1241,6 +1415,7 @@ export const make = Effect.fnUntraced(function*(options: {
     documentOf,
     response: (hop) => responses.get(hop),
     hop: (hop) => hops.get(hop),
+    issuedHop: (hop) => Option.fromUndefinedOr(issued.get(hop)),
     lost,
     context: (id, isDefault, created) => apply(ensureContext(id, isDefault, created)),
     configure: (context, settings) => apply(update(context.state, (state) => ({ ...state, settings }))),
@@ -1275,6 +1450,13 @@ export const make = Effect.fnUntraced(function*(options: {
         Effect.sync(() => publish(owner, event, (events) => events.autoResolution, (events) => events.autoResolution))
       ),
     handledPrompt: (page, event) => apply(Effect.sync(() => Events.publish(page.events.handledDialog, event))),
+    deciding: (prompt, decider) =>
+      apply(Effect.sync(() => {
+        if (decider === undefined) deciders.delete(prompt)
+        else if (prompts.has(prompt)) deciders.set(prompt, decider)
+      })),
+    reportConnection: (realm, fact) => apply(reportConnection(realm, fact)),
+    realmPage: (realm) => realmOwners.get(realm)?.page ?? Option.none(),
     loseConnection: (reason) => apply(loseConnection(reason))
   }
   return self

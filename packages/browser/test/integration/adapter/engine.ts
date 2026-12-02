@@ -844,6 +844,61 @@ export const engine = (backend: Backend) =>
             assert.deepStrictEqual(result.terminal.response.observed, { matches: 0 })
             assert.strictEqual(result.resumed._tag, "Done")
           }), timeout)
+        it.effect("capped rounds end on frames at their cap when the page's timers fire late", () =>
+          Effect.gen(function*() {
+            // The engine's timers never fire, as a coalesced timer can fire late; frames and `now()` keep real time
+            const { call } = yield* open(
+              backend,
+              "<div>Missing target</div>",
+              `() => {
+              (${trackCooperativeResources})()
+              const real = globalThis[Symbol.for("@usestrider/browser/clock/real")]
+              let sequence = 10000
+              real.setTimeout = () => ++sequence
+              real.clearTimeout = () => {}
+            }`
+            )
+            const cap = 150
+            const result = yield* cooperativeExercise(
+              call,
+              `
+              const engine = globalThis[Symbol.for(${JSON.stringify(Engine.installKey)})]
+              // A real timer of the test's own bounds a round that waits only for its held cap timer
+              const timed = async (run) => {
+                const start = performance.now()
+                const ended = await Promise.race([
+                  run().then(() => performance.now() - start),
+                  new Promise((resume) => globalThis.setTimeout(() => resume(null), 2000))
+                ])
+                return ended
+              }
+              const missing = [{ _tag: "Css", selector: "#absent" }]
+              const expect = await timed(() => engine.run(JSON.stringify({
+                op: "expect", steps: missing, cap: ${cap},
+                expectation: { _tag: "Text", expected: [{ _tag: "String", value: "x", exact: true }], list: false }
+              })))
+              const viewport = await timed(() => engine.run(JSON.stringify({
+                op: "expect", steps: missing, cap: ${cap},
+                expectation: { _tag: "Viewport", ratio: 0, inViewport: true }
+              })))
+              const cooperative = await timed(async () => {
+                let reply = await command({ command: "start", budget: ${cap}, request: {
+                  op: "expect", steps: missing, cap: ${cap},
+                  expectation: { _tag: "Text", expected: [{ _tag: "String", value: "x", exact: true }], list: false }
+                } })
+                while (reply._tag === "Check") {
+                  reply = await command({ command: "resume", token: reply.token, left: ${cap}, decision: "continue" })
+                }
+              })
+              return JSON.stringify({ expect, viewport, cooperative })
+            `
+            )
+            // A few frames past the cap, far short of the test's own two-second bound
+            for (const round of ["expect", "viewport", "cooperative"] as const) {
+              const elapsed = result[round] as number | null
+              assert(elapsed !== null && elapsed >= cap && elapsed < cap + 150, `${round}: ${JSON.stringify(result)}`)
+            }
+          }), timeout)
         it.effect("cooperative viewport keeps its last ratio while another observation is pending", () =>
           Effect.gen(function*() {
             const { call } = yield* open(

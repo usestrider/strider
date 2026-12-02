@@ -50,6 +50,7 @@ export const requestSnapshot = (
         navigable: request.navigable.id,
         navigation: Option.fromUndefinedOr(request.navigation?.id)
       },
+    cause: request.cause,
     at: Adapter.now()
   })
 
@@ -70,6 +71,7 @@ export const pause = (
   params: {
     readonly request: Network.RequestData
     readonly context: string | null
+    readonly navigation: string | null
     readonly intercepts?: ReadonlyArray<string> | undefined
   },
   phase: Phase,
@@ -108,7 +110,9 @@ export const pause = (
     request: params.request.request,
     phase,
     headers: params.request.headers,
-    carried
+    carried,
+    url: params.request.url,
+    navigation: params.navigation !== null
   })
   state.buffer.emit({
     _tag: "ObligationOpened",
@@ -247,8 +251,9 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         state.buffer.emit({
           _tag: "PromptClosed",
           prompt: obligation.prompt,
-          accepted: params.accepted,
-          userText: Option.fromUndefinedOr(params.userText)
+          outcome: params.accepted
+            ? { _tag: "Accepted", text: Option.fromUndefinedOr(params.userText) }
+            : { _tag: "Dismissed" }
         })
         state.buffer.emit({
           _tag: "ObligationEnded",
@@ -284,6 +289,28 @@ export const register = (handlers: Kit.Handlers<Event>) =>
 const obligationOf = (state: State, id: Adapter.ObligationId) =>
   Kit.lookup(state.ids, state.obligations, id, () => Kit.ended({ _tag: "Obligation", id }))
 
+/** What Firefox can send on to a new URL. */
+export const continueUrlLimit =
+  "Firefox sends only a navigation on to a new URL with the same scheme and host; it aborts any other request in " +
+  "the page, and a navigation to another site crashes the page"
+
+/**
+ * Why Firefox can't send a paused request on to `url`, if it can't. Firefox redirects it within the browser: a
+ * subresource then fails in the page however the server answers, and a navigation to another site crashes the page
+ * or frame, so only a navigation that stays on its scheme and host, which a site is never narrower than, goes.
+ */
+const continueUrlRefusal = (
+  obligation: Extract<ObligationEntry, { _tag: "PausedRequest" }>,
+  url: string
+): string | undefined => {
+  if (!obligation.navigation) return "Firefox aborts a request other than a navigation it sends on to a new URL"
+  const from = URL.parse(obligation.url)
+  const to = URL.parse(url)
+  return from !== null && to !== null && from.protocol === to.protocol && from.hostname === to.hostname
+    ? undefined
+    : "Firefox crashes the page when it sends a navigation on to another scheme or host"
+}
+
 const refused = (method: string) =>
   Effect.fail(new Protocol.ProtocolError({ reason: new Protocol.Unsupported({ method }) }))
 
@@ -303,8 +330,6 @@ const decide = (
           ...(overrides?.headers === undefined ? {} : { headers: bidiHeaders(overrides.headers) })
         }))
       }
-      // Firefox aborts a request continued with a new URL
-      if (overrides?.url !== undefined) return refused("interception.continueUrl")
       // The route saw the hop with the change it carries, so new headers include it; without them, it still goes
       const given = overrides?.headers ??
         (obligation.carried === undefined
@@ -327,6 +352,7 @@ const decide = (
         ]
       const send = state.send(Network.continueRequest({
         request,
+        ...(overrides?.url === undefined ? {} : { url: overrides.url }),
         ...(overrides?.method === undefined ? {} : { method: overrides.method }),
         ...(headers === undefined ? {} : { headers }),
         ...(overrides?.body === undefined ? {} : { body: { type: "base64", value: Kit.encodeBase64(overrides.body) } })
@@ -397,6 +423,11 @@ export const resolve = Effect.fnUntraced(function*(state: State, id: Adapter.Obl
   const obligation = yield* obligationOf(state, id)
   switch (obligation._tag) {
     case "PausedRequest": {
+      const url = decision._tag === "Continue" && obligation.phase === "request"
+        ? Option.getOrUndefined(decision.overrides)?.url
+        : undefined
+      const limit = url === undefined ? undefined : continueUrlRefusal(obligation, url)
+      if (limit !== undefined) return yield* Effect.fail(Kit.unsupported("interception.continueUrl", limit))
       yield* Kit.protocol(decide(state, obligation, decision))
       state.obligations.delete(id)
       // A request's collected body is kept until it is given up
@@ -464,5 +495,8 @@ export const pausedRequestBody = Effect.fnUntraced(function*(state: State, id: A
 
 export const pausedResponseBody = (_state: State, _id: Adapter.ObligationId) =>
   Effect.fail(
-    Kit.unsupported("interception.responseBody", "WebDriver BiDi has no body for a response paused as it starts")
+    Kit.unsupported(
+      "interception.responseBody",
+      "Firefox's network.getData doesn't answer for a response paused as it starts until it's continued"
+    )
   )

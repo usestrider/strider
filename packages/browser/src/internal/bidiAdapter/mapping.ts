@@ -29,6 +29,13 @@ const destinations: Readonly<Record<string, NetworkRequest.ResourceType>> = {
 export const resourceType = (request: Network.RequestData): NetworkRequest.ResourceType => {
   const known = destinations[request.destination]
   if (known !== undefined) return known
+  // A WebSocket's handshake has no destination or initiator type; Firefox names its fetch mode in this header
+  if (
+    request.headers.some((header) =>
+      header.name.toLowerCase() === "sec-fetch-mode" && header.value.type === "string" &&
+      header.value.value === "websocket"
+    )
+  ) return "webSocket"
   switch (request.initiatorType) {
     case "fetch":
       return "fetch"

@@ -43,6 +43,7 @@ import * as StorageState from "./StorageState.ts"
 import type * as Target from "./Target.ts"
 import type * as Url from "./Url.ts"
 import type * as Watchable from "./Watchable.ts"
+import type * as WebSocketObservation from "./WebSocketObservation.ts"
 import type * as WebSocketRoute from "./WebSocketRoute.ts"
 
 /**
@@ -375,8 +376,9 @@ export interface UserContext extends ObservedUserContext {
    * **Details**
    *
    * Requires explicit script consent. The shim also reaches loaded documents, but cannot capture existing sockets
-   * or constructors saved before installation. Newest matching registration wins. WebKit and attached Chromium
-   * require explicit bestEffort timing; Firefox refuses workers. Only dedicated workers started later are covered.
+   * or constructors saved before installation. A page's own routes (`Page.routeWebSocket`) come first; among the
+   * context's, the newest matching registration wins. WebKit and attached Chromium require explicit bestEffort timing,
+   * since they can't arm a new popup before its first script; Firefox refuses workers. Only dedicated workers started later are covered.
    *
    * A pattern that doesn't start with `*` or a scheme resolves against the context's `baseURL`, with the base's
    * `http:` made `ws:` and its `https:` made `wss:`: with a base of `http://localhost:3000/`, `"/socket"` routes
@@ -406,6 +408,54 @@ export interface UserContext extends ObservedUserContext {
     WebSocketRoute.Registration,
     WebSocketRoute.WebSocketRouteError | Target.TargetGone | Deadline.Timeout,
     Scope.Scope | R
+  >
+  /**
+   * Watches the WebSockets of every page of this context through a page script for the caller's scope, so their
+   * messages and closes are reported as `NetworkConnection`s, on Firefox too.
+   *
+   * **Details**
+   *
+   * Requires explicit script consent. The script also reaches loaded documents, from now on. While it is in place,
+   * a `NetworkConnection` subscription on this context or one of its pages is accepted on Firefox, which otherwise
+   * refuses it. On Chromium and WebKit, the script's reports come in addition to the browser's own. WebKit and
+   * attached Chromium require explicit bestEffort timing, since they can't reach a new popup before its first
+   * script. Only dedicated workers started later are covered.
+   *
+   * **Gotchas**
+   *
+   * Sockets already open, constructors saved before registration, `WebSocketStream`, shared and service workers,
+   * EventSource, and sockets a `routeWebSocket` mock answers aren't reported. Frames are the messages the page's
+   * script sends and receives, with no ping, pong or fragment frames, and one over 1 MiB is `Omitted`. A failed
+   * handshake fails with a fixed message. Each socket's messages are held to 256, or 4 MiB, not yet taken, past
+   * which its `frames` fail with `EventOverflow`. In each document, socket creations, opens, errors and closes are
+   * held to 1024 not yet taken; past that, nothing more of the document is reported until it ends, and the
+   * `NetworkConnection` subscriptions on its page or this context whose `kind` and `observedBy` allow a script's
+   * WebSocket, whatever their `url`, fail with `EventOverflow`, as do those subscribed later, until the document ends.
+   * The registration's reports are held to 4096 waiting; past that, the document of a report refused is treated the
+   * same way, until it ends or the registration is removed. Removing it ends the connections it reported that are
+   * still open: their `frames` end, and `closed` gives `NetworkConnectionUnobserved`. Page scripts can see and
+   * interfere with the replacement.
+   *
+   * **Example** (Reading a socket's messages on Firefox)
+   *
+   * ```ts import.meta.vitest
+   * import { NetworkConnection, Page } from "@usestrider/browser"
+   * import { Effect } from "effect"
+   *
+   * const firstSocket = Effect.fn("firstSocket")(function*(page: Page.Page) {
+   *   yield* page.context.observeWebSockets({ implementation: "script" })
+   *   const opened = yield* NetworkConnection.next(page.context, { kind: "webSocket" })
+   *   yield* page.goto("https://example.com/chat")
+   *   return yield* opened
+   * })
+   * ```
+   */
+  observeWebSockets(
+    options: WebSocketObservation.Options
+  ): Effect.Effect<
+    WebSocketObservation.Registration,
+    WebSocketObservation.WebSocketObservationError | Target.TargetGone | Deadline.Timeout,
+    Scope.Scope
   >
   /**
    * Exposes a host function that every page of this context, its popups and its frames, call as `window[name](...)`, while the registration lives.
@@ -796,7 +846,16 @@ export interface Options {
    * page you create as a tab, not as a window of its own, and keeps focus emulated for the context's life, which
    * makes creating a page and closing a context faster: use it for suites that don't depend on real focus.
    * `"system"` keeps each page you create in a window of its own, so focus and visibility are the browser's.
-   * `Unsupported` on Firefox and WebKit (`emulation.focus`).
+   * On a WebKit Strider launches, `"emulated"` gives each page of the context, and each popup it opens, the
+   * system's focus. `Unsupported` on Firefox, and on a WebKit Strider attaches to (`emulation.focus`).
+   *
+   * **Gotchas**
+   *
+   * On WebKit, every page keeps focus only on a display with no window manager, such as Xvfb. Where a window
+   * manager takes focus from the browser's other emulated pages, in this context or another, as a page is focused,
+   * creating that page fails with
+   * `Unsupported` (`emulation.focus`), and for a popup, every operation on it but closing it and answering its
+   * dialogs does.
    *
    * @default "system"
    */

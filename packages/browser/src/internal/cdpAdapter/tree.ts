@@ -16,6 +16,7 @@ import {
   ContextEntry,
   contextKey,
   type DocumentEntry,
+  dropPending,
   type FrameEntry,
   keepEndedFramesIfDeclared,
   type NavigationEntry,
@@ -137,7 +138,7 @@ export const endPage = (state: State, page: PageEntry, reason: L1Target.CloseRea
   const main = state.frames.get(page.targetId)
   if (main !== undefined) removeFrame(state, main, reason, evidence)
   for (const [key, pending] of state.pendingAttribution) {
-    if (pending.target.page === page || pending.target === page.target) state.pendingAttribution.delete(key)
+    if (pending.target.page === page || pending.target === page.target) dropPending(state, key, true)
   }
   // A chain on a page that's gone carries nothing, whether or not its request reported an end
   for (const [key, carried] of state.carried) {
@@ -220,9 +221,14 @@ export const startNavigation = (
   loaderId: string,
   url: string,
   type: Adapter.InitiatedAs,
-  sameDocument: boolean
+  sameDocument: boolean,
+  /**
+   * Whether its start was seen. One first seen as it commits takes no command's expectation and supersedes nothing:
+   * a missing start is evidence of neither.
+   */
+  started = true
 ): NavigationEntry => {
-  const expected = Kit.take(frame.expected, url)
+  const expected = started ? Kit.take(frame.expected, url) : undefined
   const navigation: NavigationEntry = {
     id: expected?.id ?? state.ids.navigation(),
     frame,
@@ -236,7 +242,7 @@ export const startNavigation = (
     failed: undefined,
     ended: false
   }
-  if (!sameDocument) {
+  if (!sameDocument && started) {
     // A frame has one cross-document navigation at a time: a new one replaces the one in flight
     for (const pending of frame.navigations.values()) {
       if (!pending.sameDocument) {

@@ -54,6 +54,7 @@ const setup = Effect.fnUntraced(function*(enabled = true) {
       url: "https://example.com/" as Url.Url,
       headers: Headers.empty,
       resourceType: "fetch",
+      cause: Option.none(),
       initiator,
       at: 0 as NetworkRequest.NetworkRequest["at"]
     })

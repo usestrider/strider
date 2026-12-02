@@ -8,10 +8,10 @@
  * the target's own ids, as WebKit gave them.
  */
 import type * as Cache from "effect/Cache"
-import type * as Deferred from "effect/Deferred"
+import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Option from "effect/Option"
-import type * as Semaphore from "effect/Semaphore"
+import * as Semaphore from "effect/Semaphore"
 import type * as SubscriptionRef from "effect/SubscriptionRef"
 import type * as Browser from "../../Browser.ts"
 import type * as Dialog from "../../Dialog.ts"
@@ -62,6 +62,24 @@ export interface PageEntry {
   /** The open dialog's obligation, so that only an open dialog is answered. */
   dialog: Adapter.ObligationId | undefined
   viewportFailure?: Adapter.AdapterError | undefined
+  /**
+   * Why the adapter's setup of the page failed, such as its not keeping the focus its context emulates, or its
+   * pairing being rejected: every operation on it but closing it, and answering its dialogs, fails with it.
+   */
+  focusFailure?: Adapter.AdapterError | undefined
+  /**
+   * Done once the adapter's own setup of a page it didn't create, such as a popup's focus, has settled, with any
+   * failure of it kept in `focusFailure`; operations on the page wait for it. The page's ending settles it too.
+   */
+  initialization?: Deferred.Deferred<void> | undefined
+  /**
+   * Done once the setup that follows the page's pairing with its Automation handle (its declared viewport and
+   * focus, and a watch for its dialogs) has run, failing with the page's end where it was cut short. Unset until
+   * the handle is found.
+   */
+  setup?: Deferred.Deferred<void, Adapter.AdapterError> | undefined
+  /** Whether the page's window has been given the system's focus, which its emulated focus checks it kept. */
+  focusGiven?: boolean | undefined
   closing: L1Target.CloseReason | undefined
   ended: boolean
 }
@@ -167,6 +185,8 @@ export interface RequestEntry {
   fulfilled: boolean
   /** What its events called it: a pause doesn't say. */
   readonly resourceType: NetworkRequest.ResourceType
+  /** How it started, from its request event, which a paused hop's snapshot reads. */
+  readonly cause: Option.Option<NetworkRequest.Cause>
   /** Each hop's body, as `Network.requestWillBeSent` carried it, text (Q164; Q221). */
   readonly postData: Array<string | undefined>
   /** The current hop's headers as the request event gave them, which leave its cookies out (Q158). */
@@ -193,7 +213,7 @@ export type ObligationEntry =
     readonly id: Adapter.ObligationId
     readonly prompt: Dialog.PromptId
     readonly page: PageEntry
-    /** The answer sent, reported when the dialog closes. */
+    /** The answer sent, reported when the dialog closes; cleared when Automation rejects it. */
     answer: { readonly accepted: boolean; readonly userText: Option.Option<string> } | undefined
   }
 
@@ -261,6 +281,12 @@ export interface State extends Kit.Ending {
   readonly pageHandles: Map<PageEntry, Automation.BrowsingContextHandle>
   readonly pairedHandles: Set<string>
   readonly pairing: Semaphore.Semaphore
+  /**
+   * Held while a page is given emulated focus and the browser's other emulated pages are checked, so that one page's
+   * activation never falls between another's activation and its check. One per launched browser, since every
+   * context's process puts its windows on the same display, whose window manager moves focus across all of them.
+   */
+  readonly focusPermit: Semaphore.Semaphore
   /** The window's size less the viewport's, measured once per process: its toolbar. */
   readonly chrome: Map<string, { readonly width: number; readonly height: number }>
   /** Each page's window as it was before its first resize, to restore when the viewport is released. */
@@ -340,6 +366,7 @@ export const make = (options: {
     pageHandles: new Map(),
     pairedHandles: new Set(),
     pairing: options.pairing,
+    focusPermit: Semaphore.makeUnsafe(1),
     chrome: new Map(),
     naturalViewports: new WeakMap(),
     naturalWindows: new WeakMap(),
@@ -411,8 +438,32 @@ export const placement = (page: PageEntry): Declarations.Placement => ({ page: p
 const pageGone = (state: State, id: L1Target.NavigableId) =>
   Kit.gone({ _tag: "Page", id }, state.endedPages.get(id) ?? new L1Target.Vanished({}))
 
-export const pageOf = (state: State, id: L1Target.NavigableId): Effect.Effect<PageEntry, Adapter.AdapterError> =>
+/** A live page, whether or not its setup settled: for closing it, which works whatever its setup came to. */
+export const livePageOf = (state: State, id: L1Target.NavigableId): Effect.Effect<PageEntry, Adapter.AdapterError> =>
   Kit.lookup(state.ids, state.pages, id, () => pageGone(state, id), (page) => !page.ended)
+
+/**
+ * Settles a page's setup with its outcome: a failure, the setup's interruption included, is kept for operations on
+ * the page to fail with. The first outcome kept stays.
+ */
+export const settleInitialization = (page: PageEntry, failure: Adapter.AdapterError | undefined) => {
+  if (failure !== undefined && page.focusFailure === undefined) page.focusFailure = failure
+  if (page.initialization !== undefined) Deferred.doneUnsafe(page.initialization, Effect.void)
+}
+
+/** The page once the adapter's setup of it has settled, failing with why where its setup failed. */
+export const initialized = (page: PageEntry): Effect.Effect<PageEntry, Adapter.AdapterError> => {
+  const settled = Effect.suspend(() =>
+    page.focusFailure === undefined ? Effect.succeed(page) : Effect.fail(page.focusFailure)
+  )
+  return Effect.suspend(() =>
+    page.initialization === undefined ? settled : Deferred.await(page.initialization).pipe(Effect.andThen(settled))
+  )
+}
+
+/** A live page to operate on, once its setup has settled. */
+export const pageOf = (state: State, id: L1Target.NavigableId): Effect.Effect<PageEntry, Adapter.AdapterError> =>
+  Effect.flatMap(livePageOf(state, id), initialized)
 
 export const frameById = (state: State, id: L1Target.NavigableId): Effect.Effect<FrameEntry, Adapter.AdapterError> =>
   Kit.lookup(

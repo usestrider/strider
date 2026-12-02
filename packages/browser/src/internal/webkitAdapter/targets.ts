@@ -10,8 +10,10 @@
  *   with), enables `Runtime`, applies the declarations in force, and resumes it with `Target.resume`, in a
  *   finalizer. A worker waits the same way until `Worker.initialized`.
  */
+import * as Cause from "effect/Cause"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
+import * as Exit from "effect/Exit"
 import * as Option from "effect/Option"
 import * as Protocol from "../../protocol/Protocol.ts"
 import * as L1Target from "../../Target.ts"
@@ -27,6 +29,7 @@ import type * as ProtocolClient from "../protocolClient.ts"
 import * as Urls from "../urls.ts"
 import * as Envelope from "../webkitEnvelope.ts"
 import * as WebKitWire from "../webkitWire.ts"
+import { focusEmulated, pageHandleOf } from "./automation.ts"
 import { mainRealmOf } from "./console.ts"
 import { configureTarget } from "./declare.ts"
 import {
@@ -39,6 +42,7 @@ import {
   type PageEntry,
   placement,
   type RealmEntry,
+  settleInitialization,
   type State,
   type TargetEntry,
   type WorkerEntry
@@ -366,8 +370,32 @@ export const snapshot = Effect.fnUntraced(function*(
             Effect.fail(failure.value._tag === "AdapterError" ? failure.value : Kit.protocolError(failure.value))
           )
         } else {
+          // A popup is paired as it's ready where its context emulates focus, which pairing gives it; operations on
+          // it wait for that, so none runs before its focus is given, and a refusal is what each fails with
+          const focusing = page.popup && focusEmulated(state, page)
+          const initialization = Deferred.makeUnsafe<void>()
+          if (focusing) page.initialization = initialization
           state.buffer.emit({ _tag: "PageReady", page: page.id })
           Deferred.doneUnsafe(page.ready, Effect.void)
+          if (focusing) {
+            state.buffer.start(
+              pageHandleOf(state, page).pipe(
+                Effect.onExit((exit) =>
+                  Effect.sync(() =>
+                    settleInitialization(
+                      page,
+                      Exit.isSuccess(exit)
+                        ? undefined
+                        : Option.getOrElse(
+                          Cause.findErrorOption(exit.cause),
+                          () => Kit.gone({ _tag: "Page", id: page.id }, page.closing ?? new L1Target.Vanished({}))
+                        )
+                    )
+                  )
+                )
+              )
+            )
+          }
         }
       }
       return state.buffer.flush

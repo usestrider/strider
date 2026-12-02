@@ -10,10 +10,11 @@ import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import type * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
+import * as Schedule from "effect/Schedule"
 import * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
 import { site } from "../adapter/harness.ts"
-import { endsUnloadablePageNavigation } from "./capabilities.ts"
+import { cachesFetches, endsUnloadablePageNavigation, reloadAsksFramesForFresh } from "./capabilities.ts"
 import * as SharedContext from "./sharedContext.ts"
 
 const timeout = 60_000
@@ -202,6 +203,92 @@ export const slice = (
           }))
         }), timeout)
 
+      it.effect("commits about:blank as the command's navigation", () =>
+        Effect.gen(function*() {
+          const url = yield* fixture("<p>site</p>")
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            const navigation = yield* page.goto("about:blank")
+            assert(navigation._tag === "Committed", String(navigation))
+            assert(Option.isNone(navigation.response), "about:blank has no network response")
+            assert.strictEqual(yield* page.url, "about:blank")
+          }))
+        }), timeout)
+
+      it.effect("reloads past the cache when asked, for the document and what it loads, and only that once", () =>
+        Effect.gen(function*() {
+          const served = yield* site
+          const script = "/cached.js?reload-bypass"
+          const childScript = "/cached.js?reload-bypass-child"
+          const child = `/fixture?html=${encodeURIComponent(`<script src="${childScript}"></script>`)}`
+          const url = `${served.origin}/fixture?html=${
+            encodeURIComponent(
+              `<script src="${script}"></script><iframe src="${child.replaceAll("&", "&amp;")}"></iframe>`
+            )
+          }`
+          const sent = (path: string) =>
+            served.served.filter((request) =>
+              request.path === path
+            )
+          const doc = new URL(url).pathname + new URL(url).search
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            const reloaded = yield* page.reload({ bypassCache: true, waitUntil: "load" })
+            assert(reloaded._tag === "Committed", String(reloaded))
+            // Each request asks every cache on its way for a fresh copy, so neither comes from the HTTP cache
+            assert.strictEqual(sent(doc).length, 2)
+            assert.strictEqual(sent(doc)[1]!.headers["cache-control"], "no-cache")
+            assert.strictEqual(sent(script).length, 2, "the cached script is fetched again")
+            assert.strictEqual(sent(script)[1]!.headers["cache-control"], "no-cache")
+            assert.strictEqual(sent(childScript).length, 2, "the cached child script is fetched again")
+            if (reloadAsksFramesForFresh[name as keyof typeof reloadAsksFramesForFresh] ?? true) {
+              assert.strictEqual(sent(childScript)[1]!.headers["cache-control"], "no-cache")
+            }
+            // The bypass is the one reload's: the next one asks for the document as an ordinary reload does, where
+            // the browser has an HTTP cache to ask
+            yield* page.reload({ waitUntil: "load" })
+            assert.strictEqual(sent(doc).length, 3)
+            if (cachesFetches[name as keyof typeof cachesFetches] ?? true) {
+              assert.notStrictEqual(sent(doc)[2]!.headers["cache-control"], "no-cache")
+            }
+          }))
+        }), timeout)
+
+      it.effect("returns to the cache once a reload past it is interrupted", () =>
+        Effect.gen(function*() {
+          const served = yield* site
+          const url = `${served.origin}/fixture?html=${encodeURIComponent("<p>interrupted reload</p>")}`
+          const doc = new URL(url).pathname + new URL(url).search
+          const sent = () =>
+            served.served.filter((request) =>
+              request.path === doc
+            )
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            // The reload is interrupted while the site holds its document's answer, so it is in flight
+            yield* Effect.scoped(Effect.gen(function*() {
+              const release = yield* served.hold(doc)
+              const reload = yield* Effect.forkChild(page.reload({ bypassCache: true, waitUntil: "load" }))
+              yield* Effect.suspend(() =>
+                sent().length < 2 ? Effect.fail("not yet") : Effect.void
+              ).pipe(
+                Effect.retry(Schedule.spaced("10 millis"))
+              )
+              yield* Fiber.interrupt(reload)
+              yield* release
+            }))
+            yield* page.reload({ waitUntil: "load" })
+            const last = sent().at(-1)!
+            assert.strictEqual(sent()[1]!.headers["cache-control"], "no-cache")
+            if (cachesFetches[name as keyof typeof cachesFetches] ?? true) {
+              assert.notStrictEqual(last.headers["cache-control"], "no-cache")
+            }
+          }))
+        }), timeout)
+
       it.effect("commits a data: or blob: URL, and a reload of it, with no response", () =>
         Effect.gen(function*() {
           const url = yield* fixture("<p>site</p>")
@@ -234,12 +321,8 @@ export const slice = (
             const page = yield* SharedContext.newPage
             const requests = yield* NetworkRequest.stream(page)
             const collected = yield* requests.pipe(
-              Stream.map((request) =>
-                request.url
-              ),
-              Stream.takeUntil((url) =>
-                url === sentinel
-              ),
+              Stream.map((request) => request.url),
+              Stream.takeUntil((url) => url === sentinel),
               Stream.runCollect,
               Effect.forkChild
             )

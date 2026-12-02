@@ -11,7 +11,7 @@
       "url": "/docs/api/browser/Expect#toHaveURL"
     }
   ],
-  "notes": "Retries URL matching without waiting for load; strings match the full URL.",
+  "notes": "Retries URL matching, waiting for a load state only with waitUntil; strings match the full URL.",
   "capabilities": [],
   "audit": {
     "sources": [
