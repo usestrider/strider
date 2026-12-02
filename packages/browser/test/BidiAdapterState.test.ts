@@ -2578,6 +2578,40 @@ describe("BidiAdapter state", () => {
       assert.isEmpty(page.commandNavigations)
     }))
 
+  // Firefox's network.failRequest cancels the document with NS_ERROR_ABORT. A clicked link has no
+  // browsingContext.navigate reply; Firefox stops this load without an error-page commit or navigationFailed.
+  it.effect("ends a clicked navigation whose intercepted document request is failed", () =>
+    Effect.gen(function*() {
+      const { facts, page, state } = yield* withPage()
+      const handlers = Network.register(Navigation.register(Kit.handlers<State.Event>()))
+      const url = "http://site.test/abort"
+      const info = { context: "C1", navigation: "clicked", url, timestamp: 10 }
+      handlers.apply("browsingContext.navigationStarted", info, { state })
+      const navigation = state.navigations.get("clicked")!.id
+      const request = {
+        ...info,
+        redirectCount: 0,
+        isBlocked: true,
+        intercepts: [],
+        request: { request: "clicked-document", url, method: "GET", headers: [], destination: "document", bodySize: 0 }
+      }
+      handlers.apply("network.beforeRequestSent", request, { state })
+      handlers.apply("network.fetchError", {
+        ...request,
+        timestamp: 11,
+        isBlocked: false,
+        errorText: "NS_ERROR_ABORT"
+      }, { state })
+      yield* state.buffer.flush
+      const ends = facts.filter((fact) => fact._tag === "NavigationEnded" && fact.navigation === navigation)
+      assert.deepStrictEqual(ends.map((fact) => fact.outcome), [{
+        _tag: "Failed",
+        error: "NS_ERROR_ABORT",
+        errorDocument: Option.none()
+      }])
+      assert.strictEqual(page.document!.url, "about:blank")
+    }))
+
   // Firefox 158 over BiDi, from a launched context's proxy case: a goto to a host that doesn't resolve, then a goto
   // sent a millisecond after its fetch error, before Firefox has loaded the error page or answered the command. Firefox
   // fails the first navigation as interrupted, starts the second, aborts its document request after a 200, commits the
