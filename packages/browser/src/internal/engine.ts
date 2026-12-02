@@ -4224,8 +4224,16 @@ export function engine(render: (root: SnapNode) => string) {
         }
       }
       case "Focused": {
+        // Focused as `:focus` is: the active element of its own document or shadow root, which the browser retargets
+        // to each host whose tree holds focus; the observation names the innermost focused element
+        const root = dom.getRootNode(element)
+        const own = root instanceof ShadowRoot
+          ? root.activeElement
+          : root instanceof Document
+          ? dom.activeElement(root)
+          : null
         const active = deepActive()
-        return { passed: active === element, observed: active === null ? "nothing focused" : describe(active) }
+        return { passed: own === element, observed: active === null ? "nothing focused" : describe(active) }
       }
       case "Empty": {
         const empty = dom.nodeName(element) === "INPUT" || dom.nodeName(element) === "TEXTAREA"
