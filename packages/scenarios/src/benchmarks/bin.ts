@@ -157,7 +157,7 @@ const save = () => {
 }
 
 const chosen = (name: string) =>
-  config.only === undefined || config.only === name || (config.only === "lifecycle" && lifecycleNames.includes(name)) ||
+  config.only === undefined || config.only === name || config.only.split(",").includes(name) || (config.only === "lifecycle" && lifecycleNames.includes(name)) ||
   (config.only === "network" && networkNames.includes(name)) ||
   (config.only === "handler-default-path" && handlerMeasurementNames.includes(name)) ||
   (config.only === "viewport-install" && viewportMeasurementNames.includes(name))
