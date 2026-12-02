@@ -16,6 +16,7 @@ import { useXvfb } from "../stockWebKit.ts"
 import { anyFrame } from "./anyFrame.ts"
 import { attaching } from "./attaching.ts"
 import { baseUrl } from "./baseUrl.ts"
+import { initialDocument } from "./initialDocument.ts"
 import { clientCertificates } from "./clientCertificates.ts"
 import { contents } from "./contents.ts"
 import { deadlines } from "./deadlines.ts"
@@ -84,3 +85,4 @@ responseSecurityCases("WebKit", backend)
 serviceWorkers("WebKit", backend)
 serviceWorkerBlocking("WebKit", backend)
 baseUrl("WebKit", backend)
+initialDocument("WebKit", backend)
