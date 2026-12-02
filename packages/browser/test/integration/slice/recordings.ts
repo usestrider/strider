@@ -705,12 +705,18 @@ export const recordings = (name: string, backend: Layer.Layer<Browser.Browser, u
           Effect.scoped(Effect.gen(function*() {
             const served = yield* site
             const page = yield* SharedContext.newPage
-            yield* page.goto(yield* fixture(socketExchange), { waitUntil: "load" })
+            yield* page.goto(`${served.origin}/fixture?html=${encodeURIComponent(socketExchange)}`, {
+              waitUntil: "load"
+            })
             yield* page.evaluateInMainWorld(() => (window as unknown as { exchanged: Promise<void> }).exchanged)
             const requests = (yield* NetworkRequest.history(page)).entries
               .filter((request) => request.resourceType === "webSocket")
+            // Firefox names the handshake by its http: URL, Chromium and WebKit by the socket's ws: one
             assert.deepStrictEqual(
-              requests.map((request) => ({ method: request.method, url: String(request.url) })),
+              requests.map((request) => ({
+                method: request.method,
+                url: String(request.url).replace(/^http:/, "ws:")
+              })),
               [{ method: "GET", url: `${served.origin.replace("http:", "ws:")}/ws` }]
             )
             const end = yield* yield* NetworkRequest.end(page, requests[0]!)

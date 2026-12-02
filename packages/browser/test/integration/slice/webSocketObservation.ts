@@ -60,11 +60,20 @@ const handshakes = (entries: ReadonlyArray<any>) =>
 
 const pingPong = [["send", "ping"], ["receive", "ping"]]
 
-/** Opens the page's socket, lets it send, and waits for its close. */
+/**
+ * Opens the page's socket, lets it send, and waits for its close, as the page script reports it: its reports can
+ * reach Strider after the page saw the close, as on WebKit.
+ */
 const exchange = Effect.fnUntraced(function*(page: Page.Page) {
+  const watched = yield* NetworkConnection.next(
+    page,
+    { kind: "webSocket" },
+    (connection) => Effect.succeed(connection.observedBy === "script")
+  )
   yield* page.evaluateInMainWorld(() => (window as any).connect())
   yield* page.evaluateInMainWorld(() => (window as any).release())
   yield* page.evaluateInMainWorld(() => (window as any).closed)
+  yield* (yield* watched).closed
 })
 
 /** How many connections one socket gives while a script watches it: the browser's own report too, where it has one. */
