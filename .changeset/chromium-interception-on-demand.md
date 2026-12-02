@@ -3,7 +3,7 @@
 ---
 
 On Chromium, request interception is now enabled only while a route or challenge handling needs it, so pages load
-faster: about 1.4 times faster on a page of 100 images. A route declared on a live page is still in force when its
+faster: a page of 100 images takes about a quarter less time to load. A route declared on a live page is still in force when its
 declaration returns, except that a route added while a dialog is open, on a page with no route yet, can miss the
 request the page's script starts as that dialog returns.
 
