@@ -197,8 +197,8 @@ export const FrameTree: Schema.Codec<FrameTree, FrameTreeEncoded> = Schema.Struc
  *
  * `quality` exists only for JPEG and WebP, as an integer from 0 through 100: `{ format: "webp", quality: 80 }`. Any
  * other quality, or a format other than `"png"`, `"jpeg"`, or `"webp"`, fails the capture with `InvalidInput`.
- * Stock WebKit captures PNG only, and refuses JPEG and WebP as `Unsupported`. Settings that change the page during
- * the capture need control access: `ControlScreenshotOptions`.
+ * Stock WebKit captures PNG, and writes JPEG and WebP by re-encoding that PNG in the page with its own encoder.
+ * Settings that change the page during the capture need control access: `ControlScreenshotOptions`.
  *
  * Every capture hides the blinking caret of a focused field, so two captures of the same page give the same
  * image. For its length, it adopts a stylesheet that makes the caret transparent into each frame's document and
@@ -453,7 +453,8 @@ export type ControlScreenshotOptions = ScreenshotOptions & {
  * **Details**
  *
  * PNG is lossless and takes no quality. JPEG and WebP are lossy and need one: a higher quality keeps more detail in a
- * larger image. Stock WebKit captures PNG only, and refuses JPEG and WebP as `Unsupported`.
+ * larger image. Stock WebKit captures PNG, and writes JPEG and WebP by re-encoding that PNG in the page with its own
+ * encoder, which takes longer for a large capture.
  *
  * **Example** (Capturing the viewport as WebP)
  *
@@ -733,8 +734,11 @@ export interface ReloadOptions {
    * Reload without the HTTP cache: the document and what it and its frames load as the reload loads them are fetched
    * from the server again, not taken from the cache. Chromium and Firefox ask for them with
    * `cache-control: no-cache`; stock WebKit sends that header for the document, not always for what its frames load.
-   * On Firefox, the page's cache is bypassed until the browser has started the reload, then set back to what the
-   * page's routes and overrides say, whether the reload succeeds, fails, or is interrupted; a restore that fails is
+   * On Firefox, the page's cache is bypassed until the reloaded document has loaded, whatever `waitUntil` is, then
+   * set back to what the page's routes and overrides say. It is set back sooner when the reload fails, is
+   * interrupted before it starts, or is replaced by another navigation, and it ends with the page. A navigation
+   * Strider starts on the page, such as `goto` or another `reload`, is sent only once the setting is back; one the
+   * page starts itself, such as a link, may still send its first requests past the cache. A restore that fails is
    * logged as a warning, and the page keeps bypassing the cache until its next cache setting is sent.
    *
    * @default false

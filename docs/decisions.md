@@ -617,6 +617,20 @@ Rejected: treating every new wire identity as
 supersession, matching destinations alone, requiring one trigger of the restart (a delayed load) as evidence for it,
 and using response status, retries or longer deadlines to hide the error.
 
+A failed BiDi navigation with its `navigate` or `reload` command unanswered ends when Firefox has finished it, not
+at its document request's `network.fetchError`: at its error page's commit under its own identity, at
+`navigationFailed`, or at the command's reply. Firefox still loads the error page after the fetch error, so a
+navigation sent at the fetch error races that error page, which Firefox can then commit under the new navigation's
+identity instead of the new document. A navigation with no command ends at the fetch error, since Firefox may send
+nothing after it, as for a request a route failed or a redirect to a scheme it shows no error page for. Firefox may
+still commit the earlier navigation's error page under an overlapping navigation's identity, when a user's
+navigation overlaps one Firefox hasn't finished; that identity stays pending for its own document, but one whose
+own document request was aborted gets nothing more, so its command's failure ends it with that failure.
+Rejected: ending every failed navigation at the fetch error and waiting before the next command, which hides the
+race behind a delay; waiting for a later signal with no command, which leaves those failures to their deadline;
+and taking the overlapping navigation's commit as its own outcome, which loses its own document when Firefox commits
+it next.
+
 
 
 ## Chromium viewport restoration as bounded cleanup
@@ -1453,7 +1467,7 @@ and restarting the native stream for an idle join, which disrupts existing consu
 
 ## Capabilities extend through explicit services; emulation stays separate
 
-A capability is native or `Unsupported`: native support uses a browser channel Strider speaks, and the capability table records why unavailable support is refused. A backend gains support only through an optional service explicitly provided to its browser layer, with the table reflecting that service and the caller's capability handle unchanged; Chromium's optional `VideoWriter` is the existing precedent. An emulation must be a separate capability with documented fidelity limits. A fallback between native and emulated capabilities must be the caller's explicit choice, and its result must identify which one it acquired. Separate capabilities preserve the meaning of native support while optional services let callers supply backend extensions consistently. Rejected: silent emulation fallback, which hides a fidelity drop and violates nothing implicit; and refusing all layering, which leaves callers to build inconsistent extensions themselves. Emulated authenticator and fallback APIs remain unbuilt, with their shapes undecided. This rule adds no Firefox channel: virtual authenticator acquisition on launched and attached Firefox remains `Unsupported`.
+A capability is native or `Unsupported`: native support uses a browser channel Strider speaks, and the capability table records why unavailable support is refused. A backend gains support only through an optional service explicitly provided to its browser layer, with the table reflecting that service and the caller's capability handle unchanged; Chromium's optional `VideoWriter` is the existing precedent. An emulation must be a separate capability with documented fidelity limits. A fallback between native and emulated capabilities must be the caller's explicit choice, and its result must identify which one it acquired. Separate capabilities preserve the meaning of native support while optional services let callers supply backend extensions consistently. Rejected: silent emulation fallback, which hides a fidelity drop and violates nothing implicit; and refusing all layering, which leaves callers to build inconsistent extensions themselves. Emulated authenticator and fallback APIs remain unbuilt, with their shapes undecided. This rule adds no Firefox channel: virtual authenticator acquisition on launched and attached Firefox remains `Unsupported`. Re-encoding a backend's own capture with that browser's own encoder is native, not emulation: stock WebKit's JPEG or WebP screenshot is the PNG `Page.snapshotRect` writes, re-encoded in the page by WebKit's `createImageBitmap` and `OffscreenCanvas`, so its pixels and its encoder are both WebKit's. Rejected for it: an optional encoder service, as `VideoWriter` is, which would make those formats need setup from the caller; and a codec in Node, which adds a codec to the core package, as bundling an image decoder was rejected before.
 
 ## Firefox turns scripts off and cancels downloads through its own internals, only when the launch allows system access
 
