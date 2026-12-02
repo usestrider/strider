@@ -122,6 +122,80 @@ describe("Firefox over WebDriver BiDi", () => {
         timeout
       )
 
+      it.effect(
+        "lists only a stock profile's real default-context tabs as its pages, not the hidden new-tab preload",
+        () =>
+          Effect.gen(function*() {
+            yield* useXvfb()
+            const created: Array<{ context: string; userContext: string; clientWindow: string; url: string }> = []
+            const added: Array<{ context: string; url: string }> = []
+            // A browsingContext.getTree sent on the adapter's own connection, whose reply the adapter never sees
+            const treeId = 2_000_000_000
+            const tree = yield* Deferred.make<ReadonlyArray<{ userContext: string; url: string }>>()
+            let send!: (message: string) => Effect.Effect<void, unknown>
+            const backend = BrowserImpl.layer(Effect.fnUntraced(function*(sink) {
+              const { transport } = yield* FirefoxLauncher.launch({
+                executablePath: executable,
+                headless: false,
+                profile: "stock"
+              })
+              send = transport.send
+              return yield* BidiAdapter.connect({
+                ...transport,
+                messages: transport.messages.pipe(
+                  Stream.tap((message) =>
+                    Effect.gen(function*() {
+                      const wire = JSON.parse(message)
+                      if (wire.id === treeId) yield* Deferred.succeed(tree, wire.result.contexts)
+                      else if (wire.method === "browsingContext.contextCreated" && wire.params.parent == null) {
+                        created.push(wire.params)
+                      }
+                    })
+                  ),
+                  Stream.filter((message) => JSON.parse(message).id !== treeId)
+                )
+              }, {
+                sink: (fact) =>
+                  Effect.suspend(() => {
+                    if (fact._tag === "PageAdded") added.push({ context: fact.context, url: fact.url })
+                    return sink(fact)
+                  }),
+                ownership: "launched"
+              })
+            }))
+            yield* Effect.gen(function*() {
+              const browser = yield* StriderBrowser.Browser
+              const page = yield* StriderBrowser.newPage()
+              yield* page.goto("data:text/html,<title>page</title>")
+              // A real tab of the default context, which opens in a window of its own. It can't be taken to the URL
+              // the preload loads: Firefox refuses browsingContext.navigate to about:newtab ("not allowed in this
+              // context")
+              const context = yield* browser.defaultContext.control
+              yield* context.newPage
+              // Firefox preloads about:newtab into a browser of each visible window, outside its tabs, 0.1 to 2 s
+              // after the window appears; getTree lists only the tabs
+              yield* Effect.sleep("4 seconds")
+              yield* send(JSON.stringify({ id: treeId, method: "browsingContext.getTree", params: { maxDepth: 0 } }))
+              const tabs = (yield* Deferred.await(tree)).filter((each) => each.userContext === "default")
+                .map((each) => each.url).sort()
+              const pages = yield* Effect.forEach(yield* browser.defaultContext.pages, (each) => each.url)
+              const announced = JSON.stringify(created, null, 2)
+              assert.deepStrictEqual(
+                pages.map(String).sort(),
+                tabs,
+                `the default context's pages; announced ${announced}`
+              )
+              assert.deepStrictEqual(
+                added.filter((each) => each.context === browser.defaultContext.id).map((each) => String(each.url))
+                  .sort(),
+                tabs,
+                "the default context's PageAdded facts"
+              )
+            }).pipe(Effect.provide(backend))
+          }),
+        timeout
+      )
+
       it.effect("keeps the preferences a profile directory of the caller's sets", () =>
         Effect.gen(function*() {
           const fs = yield* FileSystem.FileSystem
