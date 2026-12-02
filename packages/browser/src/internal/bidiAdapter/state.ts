@@ -156,6 +156,15 @@ export interface NavigationEntry extends Kit.NavigationNode {
   /** Where it has gone, normalized: its URL and each hop of its document request, redirects included. */
   readonly destinations: Set<string>
   status: number | undefined
+  /**
+   * Its document request's error. Firefox is still running the navigation then: it ends at its error page's
+   * commit, its `navigationFailed`, or its command's failure.
+   */
+  fetchFailed?: string | undefined
+  /** Its document request was aborted. */
+  documentAborted?: boolean | undefined
+  /** Its identity committed the error page of an earlier navigation, whose document it is. */
+  committedOthersErrorPage?: boolean | undefined
 }
 
 export interface RequestEntry {

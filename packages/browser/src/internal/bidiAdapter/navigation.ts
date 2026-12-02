@@ -155,6 +155,7 @@ const committed = (state: State, navigable: NavigableEntry, params: BrowsingCont
       "bidi:browsingContext.navigationCommitted"
     )
     navigable.failedNavigation = undefined
+    known.committedOthersErrorPage = true
     return
   }
   if (isError && known === undefined && !bound) {
@@ -199,7 +200,7 @@ const committed = (state: State, navigable: NavigableEntry, params: BrowsingCont
     state,
     navigation,
     isError
-      ? { _tag: "Failed", error: errorText(url), errorDocument: Option.some(document.id) }
+      ? { _tag: "Failed", error: navigation.fetchFailed ?? errorText(url), errorDocument: Option.some(document.id) }
       : { _tag: "Committed", document: document.id, response: Option.fromUndefinedOr(navigation.documentHop) },
     "bidi:browsingContext.navigationCommitted"
   )
@@ -217,7 +218,11 @@ const failed = (state: State, navigable: NavigableEntry, params: BrowsingContext
     navigation,
     !aborted && (navigation.status === 204 || navigation.status === 205)
       ? { _tag: "NoContent", status: navigation.status, response: Option.fromUndefinedOr(navigation.documentHop) }
-      : { _tag: "Failed", error: aborted ? "navigation aborted" : "navigation failed", errorDocument: Option.none() },
+      : {
+        _tag: "Failed",
+        error: aborted ? "navigation aborted" : navigation.fetchFailed ?? "navigation failed",
+        errorDocument: Option.none()
+      },
     `bidi:browsingContext.${aborted ? "navigationAborted" : "navigationFailed"}`
   )
 }
@@ -296,7 +301,7 @@ const resolveTerminals = (state: State, navigable: NavigableEntry) => {
       // This existing outcome expresses the association without an extra fact.
       endNavigation(state, navigation, {
         _tag: "Failed",
-        error: errorText(event.params.url ?? ""),
+        error: navigation.fetchFailed ?? errorText(event.params.url ?? ""),
         errorDocument: Option.some(event.document!)
       }, "bidi:browsingContext.navigationCommitted (correlated)")
     } else if (matchesFailure) {
@@ -367,6 +372,27 @@ export const register = (handlers: Kit.Handlers<Event>) => {
 // ── Operations ────────────────────────────────────────────────────────────────────────────────────────────
 
 /**
+ * Ends the navigation a failed command started, once the events received before the reply are folded, when Firefox
+ * has finished it with no other terminal: its document request failed and no error page or `navigationFailed`
+ * followed, or its own request was aborted and its identity committed an earlier navigation's error page, after
+ * which nothing more arrives for it (Firefox 158, a navigation overlapping one whose error page was still loading).
+ */
+const commandFailed = (state: State, navigable: NavigableEntry, id: PageNavigation.Id, error: string) => {
+  if (navigable.removed) return
+  const navigation = [...navigable.navigations.values()].find((entry) => entry.id === id)
+  if (
+    navigation === undefined || navigation.ended ||
+    (navigation.fetchFailed === undefined && !(navigation.documentAborted && navigation.committedOthersErrorPage))
+  ) return
+  endNavigation(
+    state,
+    navigation,
+    { _tag: "Failed", error: navigation.fetchFailed ?? error, errorDocument: Option.none() },
+    "bidi:browsingContext.navigate"
+  )
+}
+
+/**
  * Sends a navigation command whose navigation was expected as `id`. What the browser doesn't implement fails the
  * operation; any other error, the navigation, which ends at once unless the browser started it (Q233).
  *
@@ -410,15 +436,18 @@ const sendNavigation = (
                 const expected = navigable.expected.list.find((expected) => expected.id === id)
                 if (expected !== undefined) navigable.failedNavigation = expected
               }),
-              Kit.neverStarted(state.buffer, {
-                drained: state.root().drainObserved,
-                expectations: navigable.expected,
-                navigable: navigable.id,
-                navigation: id,
-                url,
-                error: error.message,
-                evidence: "bidi:browsingContext.navigate"
-              })
+              Effect.andThen(
+                Kit.neverStarted(state.buffer, {
+                  drained: state.root().drainObserved,
+                  expectations: navigable.expected,
+                  navigable: navigable.id,
+                  navigation: id,
+                  url,
+                  error: error.message,
+                  evidence: "bidi:browsingContext.navigate"
+                }),
+                state.buffer.run(() => commandFailed(state, navigable, id, error.message))
+              )
             ),
             id
           )

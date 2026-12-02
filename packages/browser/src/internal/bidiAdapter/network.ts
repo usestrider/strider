@@ -209,14 +209,12 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           status: navigation.status,
           response: Option.fromUndefinedOr(navigation.documentHop)
         }, "bidi:network.fetchError")
-      } else if (!params.errorText.includes("ABORTED")) {
-        // An error page may still commit for this navigation; it is reported as the document it created
-        endNavigation(
-          state,
-          navigation,
-          { _tag: "Failed", error: params.errorText, errorDocument: Option.none() },
-          "bidi:network.fetchError"
-        )
+      } else if (params.errorText.includes("ABORTED")) {
+        navigation.documentAborted = true
+      } else {
+        // Firefox hasn't finished the navigation: its error page is still to commit and its command to answer. A
+        // navigation sent now would race that error page, so the failure ends it once Firefox has
+        navigation.fetchFailed = params.errorText
       }
     })
 

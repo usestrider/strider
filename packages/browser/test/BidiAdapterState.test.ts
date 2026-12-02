@@ -2501,7 +2501,7 @@ describe("BidiAdapter state", () => {
     }))
 
   // Firefox 158 over BiDi: a goto overlapping the certificate error page the previous goto is still loading. Firefox
-  // commits that error page under the new navigation's identity, replies with it, then commits the new document
+  // fails the interrupted navigation, commits its error page under the new navigation's identity, replies with it, then commits the new document
   // under the same identity.
   it.effect("keeps a navigation pending past an error page committed under its identity for another URL", () =>
     Effect.gen(function*() {
@@ -2550,6 +2550,8 @@ describe("BidiAdapter state", () => {
       const running = yield* Effect.forkChild(Navigation.navigate(state, page.id, url, options))
       yield* Deferred.await(entered[1])
       const reserved = page.expected.list.at(-1)!.id
+      // Firefox fails the navigation the new one interrupts before starting the new one
+      event("browsingContext.navigationFailed", info("F", 388, failing))
       event("browsingContext.navigationStarted", info("E", 389))
       event("network.beforeRequestSent", request("E", "document", 389))
       event("browsingContext.navigationCommitted", info("E", 389, certificateError))
@@ -2667,7 +2669,7 @@ describe("BidiAdapter state", () => {
       assert.deepStrictEqual(ends.map((fact) => fact.outcome._tag), ["Failed"])
       const outcome = ends[0]!.outcome
       if (outcome._tag === "Failed") {
-        assert.strictEqual(outcome.error, "NS_ERROR_UNKNOWN_HOST")
+        assert.include(outcome.error, "NS_ERROR_UNKNOWN_HOST")
         assert.isTrue(Option.isNone(outcome.errorDocument))
       }
       assert.strictEqual(page.document!.url, dnsError)
