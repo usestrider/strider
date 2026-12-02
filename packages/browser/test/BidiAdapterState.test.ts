@@ -1930,6 +1930,96 @@ describe("BidiAdapter state", () => {
       }))
   }
 
+  // Reduced from Firefox 158's recorded traffic: a navigate sent as the previous document's load fires, to a host
+  // that doesn't resolve, never gets its reply. Firefox restarts the navigation under a second identity, or tags the
+  // old load with an identity it never starts, and commits the error page; the command stays unanswered.
+  for (const sequence of ["restarted", "single start", "replied"] as const) {
+    it.effect(`ends a navigation to an unresolvable host from its error page when Firefox ${sequence === "replied" ? "replies" : `never replies, ${sequence}`}`, () =>
+      Effect.gen(function*() {
+        const prior = "http://proxy.test/apex"
+        const url = "http://sub.proxy.test/subdomain"
+        const errorUrl = "about:neterror?e=dnsNotFound&u=" + encodeURIComponent(url)
+        const entered = yield* Deferred.make<void>()
+        const release = yield* Deferred.make<void>()
+        const { facts, page, state } = yield* withPage({
+          "browsingContext.navigate": Effect.gen(function*() {
+            yield* Deferred.succeed(entered, undefined)
+            yield* Deferred.await(release)
+            if (sequence !== "replied") return yield* Effect.never
+            return yield* Effect.fail(
+              new Protocol.ProtocolError({
+                reason: new Protocol.Rejected({
+                  method: "browsingContext.navigate",
+                  reason: "Unrecognized",
+                  code: "unknown error",
+                  description: "NS_ERROR_UNKNOWN_HOST"
+                })
+              })
+            )
+          })
+        })
+        const handlers = Contexts.register(Network.register(Navigation.register(Kit.handlers<State.Event>())))
+        const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+        const info = (navigation: string, timestamp: number, at = url) => ({
+          context: "C1",
+          navigation,
+          url: at,
+          timestamp
+        })
+        // The previous goto resolved at its commit, before its document's load
+        event("browsingContext.navigationStarted", info("prior", 1, prior))
+        event("browsingContext.navigationCommitted", info("prior", 2, prior))
+        event("browsingContext.domContentLoaded", info("prior", 3, prior))
+        const running = yield* Effect.forkChild(
+          Navigation.navigate(state, page.id, url, { referrer: Option.none(), referrerPolicy: Option.none() })
+        )
+        yield* Deferred.await(entered)
+        const reserved = page.expected.list[0]!.id
+        event("browsingContext.navigationFailed", info("prior", 9, prior))
+        const request = {
+          ...info("A", 11),
+          redirectCount: 0,
+          isBlocked: false,
+          request: { request: "request", url, method: "GET", headers: [], destination: "document", bodySize: 0 }
+        }
+        if (sequence === "restarted") {
+          event("browsingContext.navigationStarted", info("A", 10))
+          event("network.beforeRequestSent", request)
+          event("browsingContext.load", info("A", 8, prior))
+          event("browsingContext.navigationStarted", info("B", 12))
+          event("network.fetchError", { ...request, timestamp: 13, errorText: "NS_ERROR_UNKNOWN_HOST" })
+          event("browsingContext.navigationCommitted", info("B", 14, errorUrl))
+          event("browsingContext.domContentLoaded", info("B", 15, errorUrl))
+        } else {
+          event("browsingContext.load", info("unseen", 8, prior))
+          event("browsingContext.navigationStarted", info("A", 10))
+          event("network.beforeRequestSent", request)
+          event("network.fetchError", { ...request, timestamp: 13, errorText: "NS_ERROR_UNKNOWN_HOST" })
+          event("browsingContext.navigationCommitted", info("A", 14, errorUrl))
+          event("browsingContext.domContentLoaded", info("A", 15, errorUrl))
+        }
+        if (sequence === "replied") yield* Deferred.succeed(release, undefined)
+        yield* state.buffer.flush
+        // The command settles without its reply, or with it, and waits on nothing else: no clock advances here
+        const settled = yield* Fiber.await(running).pipe(Effect.timeoutOption("1 second"), Effect.forkChild)
+        yield* TestClock.adjust("1 second")
+        const exit = yield* Fiber.join(settled)
+        assert.isTrue(Option.isSome(exit) && Exit.isSuccess(exit.value))
+        assert.strictEqual(Option.isSome(exit) && Exit.isSuccess(exit.value) && exit.value.value, reserved)
+        const ends = facts.filter((fact) => fact._tag === "NavigationEnded").filter((fact) =>
+          fact.navigation === reserved
+        )
+        assert.lengthOf(ends, 1)
+        assert.strictEqual(ends[0]!.outcome._tag, "Failed")
+        assert.strictEqual(page.document!.url, errorUrl)
+        const errorDocument = facts.filter((fact) => fact._tag === "DocumentCommitted").at(-1)!
+        assert.strictEqual(errorNavigation(facts, errorDocument), reserved)
+        assert.isEmpty(page.expected.list)
+        assert.isEmpty(page.navigationCommands)
+        assert.isEmpty(page.pendingTerminals)
+      }))
+  }
+
   // Reduced from Firefox 158's recorded 204 sent before the previous page's load: the stale load,
   // tagged A, arrives before A's start, and B then starts the same navigation again.
   it.effect("correlates Firefox's stale load that arrives before the start it names", () =>
@@ -1995,6 +2085,119 @@ describe("BidiAdapter state", () => {
       assert.isEmpty(page.commandNavigations)
       assert.isEmpty(page.pendingTerminals)
     }))
+
+  for (const pendingReply of [true, false]) {
+    it.effect(`keeps same-millisecond committed document readiness with the command reply ${pendingReply ? "pending" : "received"}`, () =>
+      Effect.gen(function*() {
+        const url = "data:text/html,Ready"
+        const entered = yield* Deferred.make<void>()
+        const release = yield* Deferred.make<void>()
+        const { facts, page, state } = yield* withPage({
+          "browsingContext.navigate": Effect.gen(function*() {
+            yield* Deferred.succeed(entered, undefined)
+            yield* Deferred.await(release)
+            return { navigation: "fast", url }
+          })
+        })
+        const handlers = Navigation.register(Kit.handlers<State.Event>())
+        const event = (method: string) =>
+          handlers.apply(method, { context: "C1", navigation: "fast", url, timestamp: 10 }, { state })
+        const running = yield* Effect.forkChild(
+          Navigation.navigate(state, page.id, url, { referrer: Option.none(), referrerPolicy: Option.none() })
+        )
+        yield* Deferred.await(entered)
+        event("browsingContext.navigationStarted")
+        event("browsingContext.navigationCommitted")
+        if (!pendingReply) {
+          yield* Deferred.succeed(release, undefined)
+          yield* Fiber.join(running)
+        }
+        event("browsingContext.domContentLoaded")
+        event("browsingContext.load")
+        yield* state.buffer.flush
+        assert.deepStrictEqual(
+          facts.filter((fact) => fact._tag === "DocumentReadiness"),
+          [
+            { _tag: "DocumentReadiness", document: page.document!.id, readiness: "interactive" },
+            { _tag: "DocumentReadiness", document: page.document!.id, readiness: "complete" }
+          ]
+        )
+        assert.isTrue(page.document!.complete)
+        if (pendingReply) {
+          yield* Deferred.succeed(release, undefined)
+          yield* Fiber.join(running)
+        }
+      }))
+  }
+
+  // Reduced from Firefox 158's recorded 204: its timestamps are whole milliseconds, so the stale load tagged A can carry
+  // A's start time exactly, whether it arrives after that start or before it. B then starts the same navigation again.
+  for (const order of ["after", "before"] as const) {
+    it.effect(`correlates Firefox's stale load stamped in the same millisecond as the start it names, ${order} it`, () =>
+      Effect.gen(function*() {
+        const prior = "http://example.test/start"
+        const url = "http://example.test/204"
+        const entered = yield* Deferred.make<void>()
+        const release = yield* Deferred.make<void>()
+        const { facts, page, state } = yield* withPage({
+          "browsingContext.navigate": Effect.gen(function*() {
+            yield* Deferred.succeed(entered, undefined)
+            yield* Deferred.await(release)
+            return yield* Effect.fail(
+              new Protocol.ProtocolError({
+                reason: new Protocol.Rejected({
+                  method: "browsingContext.navigate",
+                  reason: "Unrecognized",
+                  code: "unknown error",
+                  description: "NS_BINDING_ABORTED"
+                })
+              })
+            )
+          })
+        })
+        const handlers = Contexts.register(Network.register(Navigation.register(Kit.handlers<State.Event>())))
+        const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+        const info = (navigation: string, timestamp: number) => ({ context: "C1", navigation, url, timestamp })
+        event("browsingContext.navigationStarted", { ...info("prior", 1), url: prior })
+        event("browsingContext.navigationCommitted", { ...info("prior", 2), url: prior })
+        const running = yield* Effect.forkChild(
+          Navigation.navigate(state, page.id, url, { referrer: Option.none(), referrerPolicy: Option.none() })
+        )
+        yield* Deferred.await(entered)
+        const reserved = page.expected.list[0]!.id
+        event("browsingContext.navigationFailed", { ...info("prior", 8), url: prior })
+        const params = {
+          ...info("A", 10),
+          redirectCount: 0,
+          isBlocked: false,
+          request: { request: "request", url, method: "GET", headers: [], destination: "document", bodySize: 0 }
+        }
+        if (order === "before") event("browsingContext.load", { ...info("A", 10), url: prior })
+        event("browsingContext.navigationStarted", info("A", 10))
+        event("network.beforeRequestSent", params)
+        if (order === "after") event("browsingContext.load", { ...info("A", 10), url: prior })
+        event("browsingContext.navigationStarted", info("B", 19))
+        event("network.responseStarted", {
+          ...params,
+          response: { url, status: 204, statusText: "", protocol: "HTTP/1.1", headers: [], fromCache: false }
+        })
+        event("network.fetchError", { ...params, errorText: "NS_BINDING_ABORTED" })
+        yield* Deferred.succeed(release, undefined)
+        yield* Fiber.join(running)
+        event("browsingContext.navigationFailed", info("B", 21))
+        yield* state.buffer.flush
+        const ends = facts.filter((fact) => fact._tag === "NavigationEnded").filter((fact) =>
+          fact.navigation === reserved
+        )
+        assert.deepStrictEqual(ends.map((fact) => fact.outcome._tag), ["NoContent"])
+        assert.strictEqual(state.requests.get("request")!.navigation!.id, reserved)
+        assert.isEmpty(page.navigations)
+        assert.isEmpty(state.navigations)
+        assert.isEmpty(page.expected.list)
+        assert.isEmpty(page.commandNavigations)
+        assert.isEmpty(page.pendingTerminals)
+      }))
+  }
 
   // Captured from Firefox 158 on macOS: a popup opened on a slow page announces that first load only after a goto was
   // sent to it, and fails it when the goto replaces it. The late start is for another URL than the goto's.
@@ -4434,6 +4637,7 @@ describe("BiDi request body identity", () => {
         url: "http://site.test/send" as Request.NetworkRequest["url"],
         headers: Headers.empty,
         resourceType: "fetch",
+        cause: Option.none(),
         initiator: { _tag: "Unattributed" },
         at: 0 as Request.NetworkRequest["at"]
       })
@@ -5695,3 +5899,102 @@ describe("BiDi navigation of a page attached while it loads", () => {
       )
     }))
 })
+
+it.effect("reports a failed cache restore after a bypassing reload", () => {
+  const warnings: Array<unknown> = []
+  return Effect.gen(function*() {
+    let calls = 0
+    const { page, state } = yield* withPage({
+      "network.setCacheBehavior": Effect.suspend(() =>
+        ++calls === 1 ? Effect.succeed({}) : Effect.fail(
+          new Protocol.ProtocolError({
+            reason: new Protocol.Rejected({
+              method: "network.setCacheBehavior",
+              reason: "Unrecognized",
+              code: "unknown error",
+              description: "Cache restore failed"
+            })
+          })
+        )
+      ),
+      "browsingContext.reload": Effect.succeed({ navigation: "reload", url: "about:blank" })
+    })
+    const result = yield* Navigation.reload(state, page.id, { ignoreCache: true }).pipe(Effect.exit)
+    assert.strictEqual(calls, 2)
+    assert.isTrue(
+      Exit.isFailure(result) || warnings.length > 0,
+      "A failed restore must be reported: the live page still bypasses its declared cache"
+    )
+  }).pipe(Effect.provideService(Logger.CurrentLoggers, new Set([Logger.make((entry) => warnings.push(entry.message))])))
+})
+
+it.effect("restores the cache when bypass was applied but its reply is interrupted", () =>
+  Effect.gen(function*() {
+    const applied = yield* Deferred.make<void>()
+    let nativeBypass = false
+    const root = {
+      key: undefined,
+      send: Effect.fnUntraced(function*(command: Protocol.Command<string, unknown, unknown>) {
+        if (command.method === "network.setCacheBehavior") {
+          nativeBypass = (command.params as { cacheBehavior: string }).cacheBehavior === "bypass"
+          if (nativeBypass) {
+            yield* Deferred.succeed(applied, undefined)
+            return yield* Effect.never
+          }
+        }
+        return {}
+      }),
+      drainObserved: Effect.void
+    } as unknown as ProtocolClient.Session
+    const { page, state } = yield* withPage({}, {}, root)
+    const reload = yield* Navigation.reload(state, page.id, { ignoreCache: true }).pipe(Effect.forkChild)
+    yield* Deferred.await(applied)
+    yield* Fiber.interrupt(reload)
+    assert.isFalse(nativeBypass, "An unanswered bypass command can have changed the browser already")
+    assert.isEmpty(state.cache.reloads)
+  }))
+
+it.effect("keeps bypass until both reload replies despite navigation and declaration changes", () =>
+  Effect.gen(function*() {
+    const firstEntered = yield* Deferred.make<void>()
+    const secondEntered = yield* Deferred.make<void>()
+    const firstReply = yield* Deferred.make<void>()
+    const secondReply = yield* Deferred.make<void>()
+    let reloads = 0
+    const { page, state, commands } = yield* withPage({
+      "network.setCacheBehavior": {},
+      "browsingContext.reload": Effect.gen(function*() {
+        const index = ++reloads
+        if (index <= 2) {
+          yield* Deferred.succeed(index === 1 ? firstEntered : secondEntered, undefined)
+          yield* Deferred.await(index === 1 ? firstReply : secondReply)
+        }
+        return { navigation: `reload-${index}`, url: "about:blank" }
+      }),
+      "browsingContext.navigate": { navigation: "goto", url: "about:blank" }
+    })
+    const first = yield* Navigation.reload(state, page.id, { ignoreCache: true }).pipe(Effect.forkChild)
+    yield* Deferred.await(firstEntered)
+    const second = yield* Navigation.reload(state, page.id, { ignoreCache: true }).pipe(Effect.forkChild)
+    yield* Deferred.await(secondEntered)
+    yield* Navigation.reload(state, page.id, { ignoreCache: false })
+    yield* Navigation.navigate(state, page.id, "about:blank", {
+      referrer: Option.none(),
+      referrerPolicy: Option.none()
+    })
+    yield* Effect.scoped(Declare.declare(state, { _tag: "Page", page: page.id }, {
+      _tag: "Override",
+      override: { _tag: "CacheDisabled", disabled: true }
+    }))
+    yield* Deferred.succeed(firstReply, undefined)
+    yield* Fiber.join(first)
+    const cache = () =>
+      commands.filter((command) => command.method === "network.setCacheBehavior").map((command) => command.params)
+    assert.deepStrictEqual(cache(), [{ cacheBehavior: "bypass", contexts: ["C1"] }])
+    yield* Deferred.succeed(secondReply, undefined)
+    yield* Fiber.join(second)
+    assert.deepStrictEqual(cache(), [
+      { cacheBehavior: "bypass", contexts: ["C1"] },
+      { cacheBehavior: "default", contexts: ["C1"] }
+    ])
+  }))

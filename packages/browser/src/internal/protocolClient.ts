@@ -291,7 +291,10 @@ export const classify = (
   const becomes: Classification = match(table, error)?.becomes ?? { _tag: "Rejected", reason: "Unrecognized" }
   switch (becomes._tag) {
     case "Unsupported":
-      return new Protocol.Unsupported({ method })
+      return new Protocol.Unsupported({
+        method,
+        ...(error.message === undefined ? {} : { description: error.message })
+      })
     case "SessionEnded":
       return new Protocol.SessionEnded({ why: becomes.why })
     case "Rejected":

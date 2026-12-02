@@ -21,5 +21,31 @@
     ],
     "scope": "Public declarations and implementation inspected; capability comparison preserves the notes on waiting, errors and identity."
   },
-  "requirements": []
+  "requirements": [],
+  "browserOverrides": {
+    "firefox.launched": {
+      "status": "different",
+      "limitations": [
+        "Firefox reports a service worker's realm with no context, user context, or scope, and a subscription to a user context receives none, so Strider refuses workers.service rather than guess whose a service worker is (docs/decisions.md, \"Capabilities extend through explicit services; emulation stays separate\")."
+      ]
+    },
+    "firefox.attached": {
+      "status": "different",
+      "limitations": [
+        "Firefox reports a service worker's realm with no context, user context, or scope, and a subscription to a user context receives none, so Strider refuses workers.service rather than guess whose a service worker is (docs/decisions.md, \"Capabilities extend through explicit services; emulation stays separate\")."
+      ]
+    },
+    "webkit.launched": {
+      "status": "different",
+      "limitations": [
+        "WebKit's inspector lists no service worker, as a target or as a page's worker, so Strider refuses workers.service (docs/decisions.md, \"Capabilities extend through explicit services; emulation stays separate\")."
+      ]
+    },
+    "webkit.attached": {
+      "status": "different",
+      "limitations": [
+        "WebKit's inspector lists no service worker, as a target or as a page's worker, so Strider refuses workers.service (docs/decisions.md, \"Capabilities extend through explicit services; emulation stays separate\")."
+      ]
+    }
+  }
 }

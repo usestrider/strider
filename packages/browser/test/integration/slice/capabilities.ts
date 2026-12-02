@@ -91,6 +91,16 @@ export const endsUnloadablePageNavigation: Readonly<Record<"Chromium" | "Firefox
 }
 
 /**
+ * Whether a recording keeps the body of a document whose load the next navigation cut off: Chromium and Firefox end
+ * its request as aborted with no body, and a recording on WebKit holds that navigation until the load finishes.
+ */
+export const keepsCutOffDocumentBody: Readonly<Record<"Chromium" | "Firefox" | "WebKit", boolean>> = {
+  Chromium: false,
+  Firefox: false,
+  WebKit: true
+}
+
+/**
  * How a backend that reports `input.fractionalPointer` as partial places a fractional pointer position: Firefox
  * rounds to the nearest whole pixel, and launched WebKit truncates the fraction.
  */
@@ -137,4 +147,23 @@ export const responseSecurity: Readonly<
     addressWithResponse: false,
     addressInHar: { redirect: false, final: true }
   }
+}
+
+/**
+ * What a backend whose `requests.cause` is partial reports: Firefox reports every request's cause as `Other`, and
+ * stock WebKit reports the parser's and a script's, a parser cause with no column.
+ */
+export const requestCausesInPart: Readonly<Record<string, "other" | "noColumn">> = {
+  Firefox: "other",
+  WebKit: "noColumn"
+}
+
+/**
+ * Whether a reload past the cache asks for a fresh copy (`cache-control: no-cache`) of what a frame of the page
+ * loads: stock WebKit fetches it again without that header.
+ */
+export const reloadAsksFramesForFresh: Readonly<Record<"Chromium" | "Firefox" | "WebKit", boolean>> = {
+  Chromium: true,
+  Firefox: true,
+  WebKit: false
 }

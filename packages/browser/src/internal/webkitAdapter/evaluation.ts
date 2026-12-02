@@ -29,6 +29,7 @@ import {
   type Event,
   frameById,
   frameKey,
+  initialized,
   type RealmEntry,
   realmOf,
   type State,
@@ -292,6 +293,7 @@ export const evaluate = Effect.fnUntraced(function*(
   call: Adapter.EvaluationCall
 ) {
   const realm = yield* realmOf(state, id)
+  yield* initialized(realm.target.page)
   return yield* inRealm(
     state,
     realm,

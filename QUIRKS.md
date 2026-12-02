@@ -106,6 +106,7 @@ An entry with no marker is open.
 - *Seen:* PROTOCOL.md, History and restores.
 - *We:* send it only to bypass the cache, which then fails as `Unsupported`.
 - *Reconsider:* when Firefox supports it.
+- **Resolved**: a reload never sends `ignoreCache`. One past the cache sets its page's `network.setCacheBehavior` to `bypass` until the command answers, then back to what the page's declarations say, on every exit, and logs a warning when that restore fails. A setting is recorded only once Firefox answers it, so one an interrupted command may have applied is sent again. Firefox fixes a reload's cache flags as it starts it, so the document and what it loads are fetched with `cache-control: no-cache`, and the next plain reload revalidates (Firefox 158.0).
 
 **Q15. Firefox renders JSON in a viewer with a `resource://devtools` realm** (Browser).
 - *Seen:* BiDi probe findings.
@@ -482,10 +483,10 @@ An entry with no marker is open.
 - *Reconsider:* nothing.
 - **Kept**: the *We* line is the decision.
 
-**Q92. Firefox aborts a request continued with a new URL, and keeps the old length with a new body** (Browser). The body arrives broken unless its `Content-Length` is sent too.
-- *Seen:* through the adapter and raw BiDi.
-- *We:* a new URL is `Unsupported` (`interception.continueUrl`); the BiDi adapter sends a new body's length.
-- *Reconsider:* when Firefox implements `url`.
+**Q92. Firefox aborts a subresource continued with a new URL, and keeps the old length with a new body** (Browser). Firefox 158 sends `network.continueRequest`'s `url` as a transparent redirect within the browser. A navigation, a page's or a frame's, GET or form POST with its body, loads the new URL's document on the same site, while `location` keeps the old URL; one to another site crashes the page or frame (`about:tabcrashed`, `about:framecrashed`). Any other request, such as a `fetch` whose body is read, an image or a script, reaches the new URL, which answers, and BiDi reports a clean response, yet the page sees an `AbortError` or an `error` event; continuing it to its own unchanged URL aborts it the same way. A new body arrives broken unless its `Content-Length` is sent too.
+- *Seen:* through the adapter and raw BiDi, Firefox 158.0.
+- *We:* a new URL goes only to a navigation that keeps its scheme and host; anything else is `Unsupported` (`interception.continueUrl`, `partial`); the BiDi adapter sends a new body's length.
+- *Reconsider:* when Firefox stops aborting a subresource it redirects.
 - **Reported**: drafted, not sent.
 
 **Q93. Firefox can't fulfill at the response phase, and leaves a request it refused paused** (Browser). `network.provideResponse` there answers `unsupported operation`; a continue with new headers replaces the response's.
@@ -707,7 +708,7 @@ An entry with no marker is open.
 - **Kept**: the *We* line is the decision.
 
 **Q117. Only Chromium reports a cookie's partition and priority** (Browser). CDP gives a partitioned (CHIPS) cookie's top-level site and whether a cross-site ancestor set it, and every cookie's priority; Firefox and WebKit report neither, and can't set a partitioned cookie through their protocols.
-- *We:* `priority` is an `Option`; a partitioned cookie is `Unsupported` there (`cookies.partitioned`), and a storage state with one fails a new context with `Incompatible`.
+- *We:* `priority` is an `Option`. On WebKit a partitioned cookie is `Unsupported` (`cookies.partitioned`), and a storage state with one fails a new context with `Incompatible`. Firefox's `storage.setCookie` and `storage.deleteCookies` take the partition's top-level site as `sourceOrigin`, so Strider sets and removes a cookie in its partition there; its `storage.getCookies` says of no cookie which partition it is in, so a listed cookie is `Unpartitioned`, and what needs a listed cookie's partition is `Unsupported` (`cookies.partitioned.reported`), as is a cross-site ancestor (`cookies.partitioned.crossSiteAncestor`).
 - *Reconsider:* when the protocols gain partitions.
 - **Kept**: the *We* line is the decision.
 

@@ -6,7 +6,7 @@ order: 4
 
 `NetworkRequestEnd` is the event module for how each request ends. Each event is a `NetworkRequest.End`:
 `Finished` once the browser has loaded the request, whatever its HTTP status, or `Failed` with the browser's error
-text. Like every event module it has [`next`, `stream`, and `history`](/docs/events/events#next-stream-and-history),
+text, or, for the one end Strider gives on Chromium (below), its own. Like every event module it has [`next`, `stream`, and `history`](/docs/events/events#next-stream-and-history),
 on a page or a context.
 
 ```ts
@@ -25,7 +25,9 @@ A 404 or a 503 is `Finished`: it is a response, not a failure. Each redirect hop
 event carries the same [`NetworkRequest.Failure`](/docs/events/request-failures) as `NetworkRequest.failure`, and
 its `request` is the request as it was delivered, so the other request reads accept it.
 
-Only an end the browser reports is an event. A request still in flight when its page, its context, or the browser
+Only an end the browser reports is an event, with one exception: Chromium reports no end for a document's request
+when the next navigation commits before that document finished loading, so Strider ends it then, as `Failed` with
+`net::ERR_ABORTED` and `canceled` set. A request still in flight when its page, its context, or the browser
 connection closes reports no end, because losing the page isn't a network failure.
 
 ## Choosing one kind of end
@@ -84,7 +86,9 @@ const exportReport = Effect.fn("exportReport")(function*(page: Page.Page) {
 ```
 
 Acquiring the wait needs the request still in the bounded request index, which keeps 1000 hops and drops completed
-ones first. Once acquired, a request that has ended keeps its end readable through the wait until the scope closes.
+ones first. On Chromium, a route handler can get its request before the browser reports it; acquiring the wait
+there keeps the request from the moment the browser reports it, and the wait first waits for that report under the
+deadline in force. Once acquired, a request that has ended keeps its end readable through the wait until the scope closes.
 A request still in flight that the index drops fails the wait with `ResponseUnavailable` (`evicted`). The wait also
 fails once the scope closes (`released`), when the page or context closes first (`targetClosed`), and for a request
 another page or context observed (`foreignTarget`).

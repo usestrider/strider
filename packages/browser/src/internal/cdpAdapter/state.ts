@@ -97,6 +97,13 @@ export interface TargetEntry {
   readonly url: string
   /** For a worker: its realm, once its context is created. */
   realm: RealmEntry | undefined
+  /** For a dedicated worker: the frame whose document started it, as its target's `parentFrameId` names it. */
+  readonly ownerFrameId?: string | undefined
+  /**
+   * For a dedicated worker: the target whose session it was attached through, its page's or an out-of-process
+   * frame's, which is the session Chromium pauses its requests on.
+   */
+  readonly attachedBy?: TargetEntry | undefined
   /**
    * For a dedicated worker attached waiting for the debugger: done once its script has loaded, or it has ended.
    * Evaluations in its realm wait on it (`Evaluation.evaluate`).
@@ -244,6 +251,35 @@ export interface Attribution {
   readonly target: TargetEntry
   fulfilled: boolean
   fetchId?: string | undefined
+  /** The target whose session received the pause with `fetchId`: a dedicated worker's, or its page's. */
+  pausedOn?: TargetEntry | undefined
+  /**
+   * The request id a pause gave the request before its Network event came, which that event's first hop takes,
+   * so the pause's request and the model's are one hop.
+   */
+  request?: NetworkRequest.Id | undefined
+}
+
+/** The first hop a pause named for a request whose Network event hadn't come, which the model is told of. */
+export const pendingHop = (state: State, attribution: Attribution): NetworkRequest.HopId => {
+  if (attribution.request === undefined) {
+    attribution.request = state.ids.request()
+    state.buffer.emit({ _tag: "HopIssued", hop: state.ids.hop(attribution.request, 0) })
+  }
+  return state.ids.hop(attribution.request, 0)
+}
+
+/** Withdraws the hop a pause named, when its request event won't come for it: closed, when its target ended. */
+export const withdrawHop = (state: State, attribution: Attribution | undefined, targetClosed = false) => {
+  if (attribution?.request === undefined) return
+  state.buffer.emit({ _tag: "HopWithdrawn", hop: state.ids.hop(attribution.request, 0), targetClosed })
+  attribution.request = undefined
+}
+
+/** Forgets a pause's attribution its request event never took, withdrawing the hop it named. */
+export const dropPending = (state: State, key: string, targetClosed = false) => {
+  withdrawHop(state, state.pendingAttribution.get(key), targetClosed)
+  state.pendingAttribution.delete(key)
 }
 
 export interface RequestEntry {
@@ -255,6 +291,8 @@ export interface RequestEntry {
   url: string
   readonly frame: FrameEntry | undefined
   readonly navigation: NavigationEntry | undefined
+  /** How its latest hop started, from its `Network.requestWillBeSent`, which a paused hop's snapshot reads. */
+  cause?: Option.Option<NetworkRequest.Cause> | undefined
   /** Completes when the last hop finishes loading, or fails with the browser's error text. */
   readonly finished: Deferred.Deferred<void, string>
   /**
@@ -332,6 +370,7 @@ export type ObligationEntry =
     readonly _tag: "FileChooser"
     readonly id: Adapter.ObligationId
     readonly target: TargetEntry
+    readonly document: DocumentEntry | undefined
     readonly backendNodeId: number | undefined
   }
 
@@ -597,6 +636,84 @@ export const pageCredentialsScope = (page: PageEntry) => `page|${page.id}`
 
 export const frameOf = (state: State, frameId: string | undefined) =>
   frameId === undefined ? undefined : state.frames.get(frameId)
+
+/**
+ * What started a request, for its sent event and its paused snapshots alike: the document of the frame it names;
+ * else the worker realm of the target it was sent on, which a pause on its page's session isn't, with the frame that started a dedicated worker; else `fallback`, the frame a
+ * pause names before the request's own event has; else nothing.
+ */
+export const requestInitiator = (
+  state: State,
+  target: TargetEntry,
+  request:
+    | {
+      readonly target?: TargetEntry | undefined
+      readonly frame: FrameEntry | undefined
+      readonly navigation: NavigationEntry | undefined
+    }
+    | undefined,
+  fallback: { readonly id: L1Target.NavigableId } | undefined
+): NetworkRequest.Initiator => {
+  if (request?.frame !== undefined) {
+    return { _tag: "Document", navigable: request.frame.id, navigation: Option.fromUndefinedOr(request.navigation?.id) }
+  }
+  const sentOn = request?.target ?? target
+  if (sentOn.realm !== undefined) {
+    return {
+      _tag: "Worker",
+      realm: sentOn.realm.id,
+      navigable: Option.fromUndefinedOr(frameOf(state, sentOn.ownerFrameId)?.id)
+    }
+  }
+  return fallback !== undefined
+    ? { _tag: "Document", navigable: fallback.id, navigation: Option.none() }
+    : { _tag: "Unattributed" }
+}
+
+/**
+ * The request a pause on `target` names by its `Network` id: the target's own; or, for a pause on a page's or
+ * frame's session, one of its page's dedicated workers'. Chromium pauses a dedicated worker's request on its
+ * page's session, under the worker's `Network` id. A pause on a worker resolves only on that worker. The first
+ * worker found to have the id answers.
+ */
+export const requestOfPause = (state: State, target: TargetEntry, networkId: string): RequestEntry | undefined => {
+  const own = state.requests.get(requestKey(target, networkId))
+  if (own !== undefined || target.kind === "worker" || target.page === undefined) return own
+  for (const worker of state.targets.values()) {
+    if (worker.kind !== "worker" || worker.page !== target.page) continue
+    const request = state.requests.get(requestKey(worker, networkId))
+    if (request !== undefined) return request
+  }
+  return undefined
+}
+
+/** The request whose current hop a pause with `Fetch` id `fetchId` on `target` was of. */
+export const requestPausedAs = (state: State, target: TargetEntry, fetchId: string): RequestEntry | undefined => {
+  for (const request of state.requests.values()) {
+    if (request.attribution.fetchId === fetchId && request.attribution.pausedOn === target) return request
+  }
+  return undefined
+}
+
+/**
+ * The pause attribution waiting for a request `target` sends with `Network` id `networkId`: under its own key, or,
+ * for a dedicated worker, under the key of the target it was attached through, its page's or an out-of-process
+ * frame's, where Chromium pauses its requests before the worker's Network event; its page's when that is unknown.
+ */
+export const pendingAttributionOf = (
+  state: State,
+  target: TargetEntry,
+  networkId: string
+): { readonly key: string; readonly attribution: Attribution } | undefined => {
+  const key = requestKey(target, networkId)
+  const own = state.pendingAttribution.get(key)
+  if (own !== undefined) return { key, attribution: own }
+  const pausedOn = target.kind === "worker" ? target.attachedBy ?? target.page?.target : undefined
+  if (pausedOn === undefined) return undefined
+  const pausedKey = requestKey(pausedOn, networkId)
+  const paused = state.pendingAttribution.get(pausedKey)
+  return paused === undefined ? undefined : { key: pausedKey, attribution: paused }
+}
 
 /** Where a page sits, for the declarations registry. */
 export const placement = (page: PageEntry): Declarations.Placement => ({ page: page.id, context: page.context.id })

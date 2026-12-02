@@ -125,7 +125,7 @@ It does not measure the window or document layout, and is available with inspect
 | [`storageState`](#logging-in-once) | cookies and storage to start from                                |
 | `dialogs`        | what happens to a dialog no [handler](/docs/events/kinds#dialogs-and-file-choosers) decides: `"dismiss"` (the default), `"accept"`, `"leaveOpen"` |
 | [`downloads`](/docs/events/kinds#downloads) | a temporary directory (the default), `"deny"`, or `{ directory }`; on WebKit, which has no downloads, any value fails |
-| [`focus`](/docs/tools/testing#concurrent-pages) | `"emulated"` makes every page behave as if focused, not on Firefox or WebKit; otherwise only one has focus, and `toBeFocused` fails on the rest |
+| [`focus`](/docs/tools/testing#concurrent-pages) | `"emulated"` makes every page behave as if focused: on Chromium, and on a WebKit Strider launches on a display with [no window manager](/docs/browsers/performance#focus); Firefox and a WebKit Strider attaches to refuse it; otherwise only one has focus, and `toBeFocused` fails on the rest |
 | [`baseURL`](#a-base-url) | the URL that relative `goto` URLs and URL patterns resolve against |
 | `bypassCSP`      | `true` lets pages run the inline scripts, `eval`, and added scripts their Content Security Policy forbids, in every frame; Chromium only |
 | [`keyboardLayout`](/docs/pages/actions#keys) | the layout typing uses: `us` (the default), `uk`, `de`, `fr`, `es`, `it`           |
@@ -219,9 +219,11 @@ names, such as `"iPhone 6"`, aren't in the table, and a name that isn't fails to
 the Chrome version Strider is tested with, in the reduced form `Chrome/155.0.0.0`.
 
 Phones and tablets are mobile and have touch, which only Chromium emulates: Firefox and WebKit refuse them with
-`Unsupported`. WebKit also refuses a device scale other than 1, so `"Laptop with HiDPI screen"` applies on Chromium
-and Firefox, and `"Laptop with touch"` on Chromium only. `"Laptop with MDPI screen"` is the one entry every browser
-applies.
+`Unsupported`. WebKit sets a device scale only as a context is created, in whole numbers, so `"Laptop with HiDPI
+screen"` applies on Chromium and Firefox, and on WebKit when `newContext` or `newPage` is given it. `"Laptop with
+touch"` applies on Chromium only. `"Laptop with MDPI screen"`, at scale 1, applies on every browser when
+`newContext`, `newPage`, or the launch's `defaultContext` is given it, or when `emulate` gives it to a context already
+at scale 1: WebKit refuses it on a context created at scale 2.
 
 ## A base URL
 
@@ -384,6 +386,11 @@ const signedIn = Effect.fn("signedIn")(function*() {
   `localhost` or `127.0.0.1`. For a partitioned origin, the top-level origin it was saved under must qualify too. A
   state with files for any other origin, or any state with files on WebKit, which has none, is refused before a
   context is made or its storage replaced.
+- Firefox restores a state's partitioned cookies, each in its top-level site's partition, but exports every cookie
+  as `Unpartitioned`, since its list doesn't say which partition a cookie is in. A state saved there and restored
+  sends a cross-site frame's cookie to top-level pages too. A partition with a cross-site ancestor
+  (`crossSiteAncestor: true`), which only Chromium has, is refused on Firefox before a context is made or its storage
+  replaced.
 - It doesn't carry `sessionStorage`, service workers, or logins bound to a device. For those, use a profile
   directory: `userDataDir` keeps the profile in a directory of yours instead of a temporary one, so a login made
   there once, by hand in a headed run, is there at the next launch.
@@ -489,6 +496,11 @@ const lastVisit = Effect.fn("lastVisit")(function*(page: Page.Page) {
 
 - `listFor` gives the cookies a request to that URL would send. On WebKit, `context.cookies` sees only the cookies
   the context's open pages were sent.
+- A partitioned cookie, which a frame is sent only under one top-level site, can be set on Chromium and Firefox.
+  Firefox's list doesn't say which partition a cookie is in, so there `list` gives it as `Unpartitioned`, and
+  `listFor` gives it for any URL its domain and path match, though a top-level request there doesn't send it.
+  [`remove`](/docs/api/browser/CookieJar#Match) can name a partition on Firefox, but fails with `Unsupported` for
+  `Unpartitioned`, and for a partition when a cookie it matches may be the top-level site's own.
 - Cookie values are `Redacted`.
 - A set cookie stays when the scope closes.
 - A cookie's name may be empty (`name: ""`), and the browser sends it as its value alone. Firefox can't set one, so

@@ -108,6 +108,7 @@ const logUnhandled = (message: string) =>
 /**
  * A dialog: the handler the fold chose, its applied decision published on the page's `handledDialog`; else, or if
  * it doesn't decide, the context's policy, reported as an `AutoResolution`; else nothing, and operations on the page fail with `PromptBlocking`.
+ * Who decides is recorded before the decision is sent, so the dialog's close (`DialogClose`) names them.
  */
 const decidePrompt = Effect.fnUntraced(function*(
   fold: Fold.Fold,
@@ -115,8 +116,9 @@ const decidePrompt = Effect.fnUntraced(function*(
   { context, handler, obligation, page, policy, prompt }: Extract<Obligation, { readonly _tag: "Prompt" }>
 ) {
   if (Option.isSome(handler)) {
-    const decision = yield* handler.value.decide(prompt)
+    const decision = yield* handler.value.decide(prompt, obligation)
     if (Option.isSome(decision)) {
+      yield* fold.deciding(prompt.prompt, { _tag: "Handler" })
       const sent = yield* Effect.exit(adapter.resolve(obligation, decision.value))
       if (Exit.isSuccess(sent)) {
         if (Option.isSome(page)) {
@@ -131,6 +133,8 @@ const decidePrompt = Effect.fnUntraced(function*(
         }
         return
       }
+      // Not applied, so not its decision, however it failed: what decides next records itself
+      yield* fold.deciding(prompt.prompt, undefined)
       const why = refused(sent)
       if (Option.isNone(why)) return
       yield* logUnhandled(
@@ -143,10 +147,13 @@ const decidePrompt = Effect.fnUntraced(function*(
     Option.isNone(context) || Option.isNone(policy) || policy.value === "leaveOpen" ||
     Option.exists((yield* page.value.state.get).owner, Handoff.leavesOpen)
   ) {
+    // Whatever closes it now is outside Strider
+    yield* fold.deciding(prompt.prompt, undefined)
     return yield* fold.undecided(page.value, prompt)
   }
   // `beforeunload` is accepted under "dismiss", so closing never hangs (CONCEPTS.md §5)
   const accept = policy.value === "accept" || prompt.kind === "beforeunload"
+  yield* fold.deciding(prompt.prompt, { _tag: "Policy", policy: policy.value })
   yield* fold.autoResolved({ page, context }, {
     _tag: "Dialog",
     prompt,
@@ -154,7 +161,11 @@ const decidePrompt = Effect.fnUntraced(function*(
     policy: policy.value,
     at: Adapter.now()
   })
-  yield* resolve(adapter, obligation, accept ? { _tag: "Accept", promptText: Option.none() } : { _tag: "Dismiss" })
+  const sent = yield* Effect.exit(
+    adapter.resolve(obligation, accept ? { _tag: "Accept", promptText: Option.none() } : { _tag: "Dismiss" })
+  )
+  // A decision that wasn't applied, however it failed, didn't close the dialog: whatever closes it is outside Strider
+  if (Exit.isFailure(sent)) yield* fold.deciding(prompt.prompt, undefined)
 })
 
 /**
@@ -167,8 +178,11 @@ const decideChooser = Effect.fnUntraced(function*(
   { chooser, context, handler, obligation, owned, page }: Extract<Obligation, { readonly _tag: "FileChooser" }>
 ) {
   if (Option.isSome(handler)) {
-    const decision = yield* handler.value.decide(chooser)
-    if (Option.isSome(decision)) return yield* resolve(adapter, obligation, decision.value)
+    const decision = yield* handler.value.decide(chooser, obligation)
+    // A handler's files are set under its deadline, as part of its decision, which leaves nothing to send
+    if (Option.isSome(decision)) {
+      return decision.value._tag === "SetFiles" ? undefined : yield* resolve(adapter, obligation, decision.value)
+    }
   }
   if (Option.isNone(page) || Option.isNone(context) || !owned) return
   yield* fold.autoResolved({ page, context }, { _tag: "FileChooser", chooser, decision: "cancel", at: Adapter.now() })
