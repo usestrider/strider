@@ -497,21 +497,36 @@ const writeScripts = Effect.fnUntraced(function*(state: State, target: TargetEnt
 })
 
 /**
- * Waits until a page or frame target has the interceptor `Fetch.enable` just installed: until it answers a command
- * sent after the reply, which travels behind the interceptor's loaders, or until the model has a navigation or a
- * dialog that holds that answer back. A navigation in flight gets the loaders without the answer. A dialog's script
- * resumes before them, so a route added while a dialog is open, on a page with no route yet, can miss the request
- * the page's script starts as that dialog returns.
+ * Enables the interceptor on a page or frame target that had none, and waits until the target's documents have it:
+ * until the target answers a command sent after the reply, which travels behind the interceptor's loaders, or until
+ * the model has a navigation or a dialog that holds that answer back. A navigation in flight gets the loaders without
+ * the answer. A dialog's script resumes before them, so a route added while a dialog is open, on a page with no route
+ * yet, can miss the request the page's script starts as that dialog returns.
+ *
+ * The browser gives the interceptor to the documents it has taken in. A document a frame has committed, but the
+ * browser hasn't yet taken in, keeps the loaders its commit carried, and the answer doesn't tell. The browser says it
+ * took a document in with `Network.policyUpdated`, ordered with the reply on the session: one after the reply means
+ * a document may have gone without, so the target gets the same command again, until a pass sees none.
  */
-const interceptorInstalled = (state: State, target: TargetEntry) => {
+const interceptorInstalled = Effect.fnUntraced(function*(
+  state: State,
+  target: TargetEntry,
+  enable: ReturnType<typeof Fetch.enable>
+) {
   const held = () =>
     dialogOpen(state, target) ||
     [...state.navigations.values()].some((navigation) => !navigation.sameDocument && navigation.frame.owner === target)
-  return held() ? Effect.void : Effect.raceFirst(
-    Runtime.evaluate({ expression: "0" }).pipe(Protocol.on(target.session), Effect.asVoid),
-    state.buffer.waitFor(() => held() || undefined)
-  )
-}
+  while (true) {
+    const { received } = yield* target.session.sendSequenced(enable)
+    if (held()) return
+    const answered = yield* Effect.raceFirst(
+      target.session.sendSequenced(Runtime.evaluate({ expression: "0" })).pipe(Effect.as(true)),
+      state.buffer.waitFor(() => held() || undefined).pipe(Effect.as(false))
+    )
+    // Every event received before the answer has been folded by the time it returns
+    if (!answered || (target.policyUpdated ?? -1) <= received) return
+  }
+})
 
 /** The targets whose `Fetch` domain is enabled. */
 const fetchEnabled = new WeakSet<TargetEntry>()
@@ -563,7 +578,8 @@ const writeIntercepts = Effect.fnUntraced(function*(
   // Enabled only while a pattern needs it, since Chromium slows every request while its interceptor is installed,
   // whatever it pauses. Enabled from disabled, the reply comes before the page has the interceptor: Chromium sends
   // the frame its new loaders one way, so a request the page starts meanwhile goes past. A command the page answers
-  // after the reply travels behind those loaders, so a live target's declaration waits for one. A worker's
+  // after the reply travels behind those loaders, so a live target's declaration waits for one, and enables again
+  // when the browser took in a committed document after the reply, which kept its own loaders. A worker's
   // loaders come by another route that no command is known to follow, so a worker keeps its interceptor
   // installed from its start, with a pattern no request matches (QUIRKS.md, Q46 and Q103)
   const worker = target.kind !== "page" && target.kind !== "iframe"
@@ -573,11 +589,12 @@ const writeIntercepts = Effect.fnUntraced(function*(
       fetchEnabled.delete(target)
     }
   } else {
-    yield* Fetch.enable({
+    const enable = Fetch.enable({
       patterns: patterns.length > 0 ? patterns : [{ urlPattern: nothing, requestStage: "Request" as const }],
       handleAuthRequests: intercepts.auth.length > 0 || challenges || proxyAuth
-    }).pipe(on)
-    if (live && !worker && !fetchEnabled.has(target)) yield* interceptorInstalled(state, target)
+    })
+    if (live && !worker && !fetchEnabled.has(target)) yield* interceptorInstalled(state, target, enable)
+    else yield* enable.pipe(on)
     fetchEnabled.add(target)
   }
   target.intercepts = key

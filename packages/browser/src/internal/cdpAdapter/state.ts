@@ -87,6 +87,11 @@ export type TargetKind = "page" | "iframe" | "worker" | "service_worker" | "shar
 
 export interface TargetEntry {
   event: DispatchContext
+  /**
+   * The receive sequence number of the last `Network.policyUpdated` on the target's session: the browser process
+   * sends it as it takes in a document a frame of the target committed.
+   */
+  policyUpdated?: number | undefined
   proxyAuth?: Map<string, { readonly networkId: string | undefined; attempted: boolean }> | undefined
   readonly kind: TargetKind
   readonly targetId: string
@@ -606,16 +611,20 @@ export const make = (options: {
 export interface Event {
   readonly state: State
   readonly target: TargetEntry | undefined
+  /** The receive sequence number of the event. */
+  readonly received: number
 }
 
 /** The native target's cached dispatch. Ordinary targets share the connection's default table. */
 export interface DispatchContext extends Event {
   target: TargetEntry | undefined
+  received: number
   handlers: Kit.Handlers<Event>
 }
 export const dispatchContext = (state: State, target: TargetEntry | undefined): DispatchContext => ({
   state,
   target,
+  received: 0,
   handlers: state.handlers
 })
 

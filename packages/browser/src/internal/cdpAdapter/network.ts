@@ -428,6 +428,9 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           : undefined
       }
     })
+    .on(Network.policyUpdated, (_params, { received, target }) => {
+      if (target !== undefined) target.policyUpdated = received
+    })
     .on(Network.loadingFinished, (params, { state, target }) => {
       if (target === undefined) return
       dropCarried(state, params.requestId)
