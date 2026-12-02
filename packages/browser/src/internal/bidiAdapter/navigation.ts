@@ -155,6 +155,7 @@ const committed = (state: State, navigable: NavigableEntry, params: BrowsingCont
       "bidi:browsingContext.navigationCommitted"
     )
     navigable.failedNavigation = undefined
+    known.committedOthersErrorPage = true
     return
   }
   if (isError && known === undefined && !bound) {
@@ -199,7 +200,7 @@ const committed = (state: State, navigable: NavigableEntry, params: BrowsingCont
     state,
     navigation,
     isError
-      ? { _tag: "Failed", error: errorText(url), errorDocument: Option.some(document.id) }
+      ? { _tag: "Failed", error: navigation.fetchFailed ?? errorText(url), errorDocument: Option.some(document.id) }
       : { _tag: "Committed", document: document.id, response: Option.fromUndefinedOr(navigation.documentHop) },
     "bidi:browsingContext.navigationCommitted"
   )
@@ -217,7 +218,11 @@ const failed = (state: State, navigable: NavigableEntry, params: BrowsingContext
     navigation,
     !aborted && (navigation.status === 204 || navigation.status === 205)
       ? { _tag: "NoContent", status: navigation.status, response: Option.fromUndefinedOr(navigation.documentHop) }
-      : { _tag: "Failed", error: aborted ? "navigation aborted" : "navigation failed", errorDocument: Option.none() },
+      : {
+        _tag: "Failed",
+        error: aborted ? "navigation aborted" : navigation.fetchFailed ?? "navigation failed",
+        errorDocument: Option.none()
+      },
     `bidi:browsingContext.${aborted ? "navigationAborted" : "navigationFailed"}`
   )
 }
@@ -296,7 +301,7 @@ const resolveTerminals = (state: State, navigable: NavigableEntry) => {
       // This existing outcome expresses the association without an extra fact.
       endNavigation(state, navigation, {
         _tag: "Failed",
-        error: errorText(event.params.url ?? ""),
+        error: navigation.fetchFailed ?? errorText(event.params.url ?? ""),
         errorDocument: Option.some(event.document!)
       }, "bidi:browsingContext.navigationCommitted (correlated)")
     } else if (matchesFailure) {
@@ -367,12 +372,36 @@ export const register = (handlers: Kit.Handlers<Event>) => {
 // ── Operations ────────────────────────────────────────────────────────────────────────────────────────────
 
 /**
+ * Ends the navigation a command started, if nothing else ended it, once the command is over: at its reply, after
+ * the events received before it are folded, or when the command is interrupted, as at its deadline, with no reply
+ * from Firefox. One whose document request failed ends with that error. One whose own request
+ * was aborted and whose identity committed an earlier navigation's error page ends with the command's error, when
+ * there is one: Firefox 158 commits that page under a navigation overlapping the earlier one, then sends nothing
+ * more for it.
+ */
+const commandSettled = (state: State, navigable: NavigableEntry, id: PageNavigation.Id, error?: string) => {
+  if (navigable.removed) return
+  const navigation = [...navigable.navigations.values()].find((entry) => entry.id === id)
+  if (navigation === undefined || navigation.ended) return
+  const failure = navigation.fetchFailed ??
+    (navigation.documentAborted && navigation.committedOthersErrorPage ? error : undefined)
+  if (failure === undefined) return
+  endNavigation(
+    state,
+    navigation,
+    { _tag: "Failed", error: failure, errorDocument: Option.none() },
+    "bidi:browsingContext.navigate"
+  )
+}
+
+/**
  * Sends a navigation command whose navigation was expected as `id`. What the browser doesn't implement fails the
  * operation; any other error, the navigation, which ends at once unless the browser started it (Q233).
  *
- * The command also settles when that navigation ends from the browser's events, since its reply then adds nothing:
- * the reply's identity only binds an expectation not yet taken, and its error only ends a navigation that never
- * started. Firefox 158 can leave the command unanswered when the previous document's load fires as a failing
+ * The command also settles when that navigation ends from the browser's events, since its reply then adds nothing.
+ * Otherwise the reply's identity binds an expectation not yet taken, its error ends a navigation that never
+ * started, and either ends a started navigation whose document request failed (`commandSettled`). Firefox 158 can
+ * leave the command unanswered when the previous document's load fires as a failing
  * navigation starts: it starts the navigation again under another identity and commits the error page under that
  * one, which settles the navigation but never the command. A reply that comes after the navigation ended is dropped.
  */
@@ -397,6 +426,8 @@ const sendNavigation = (
           navigable.commandNavigations.set(reply.navigation, expected!)
         })
       ),
+      // The reply bypasses the fold worker: fold the events received before it, as its error path does
+      Effect.tap((reply) => reply === undefined ? Effect.void : state.root().drainObserved),
       Effect.as(id),
       Effect.catch((error) =>
         error.reason._tag === "Unsupported"
@@ -410,15 +441,18 @@ const sendNavigation = (
                 const expected = navigable.expected.list.find((expected) => expected.id === id)
                 if (expected !== undefined) navigable.failedNavigation = expected
               }),
-              Kit.neverStarted(state.buffer, {
-                drained: state.root().drainObserved,
-                expectations: navigable.expected,
-                navigable: navigable.id,
-                navigation: id,
-                url,
-                error: error.message,
-                evidence: "bidi:browsingContext.navigate"
-              })
+              Effect.andThen(
+                Kit.neverStarted(state.buffer, {
+                  drained: state.root().drainObserved,
+                  expectations: navigable.expected,
+                  navigable: navigable.id,
+                  navigation: id,
+                  url,
+                  error: error.message,
+                  evidence: "bidi:browsingContext.navigate"
+                }),
+                state.buffer.run(() => commandSettled(state, navigable, id, error.message))
+              )
             ),
             id
           )
@@ -431,6 +465,7 @@ const sendNavigation = (
       Effect.ensuring(state.buffer.run(() => {
         navigable.navigationCommands.delete(id)
         navigable.commandEnds.delete(id)
+        commandSettled(state, navigable, id)
         resolveTerminals(state, navigable)
       }))
     )
