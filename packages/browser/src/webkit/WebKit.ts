@@ -139,6 +139,9 @@ export interface ConnectOptions extends Browser.ConnectOptions {
  * - Linux only: WebKitGTK and WPE are the stock WebKit ports with an automation mode.
  * - A MiniBrowser from Nix needs `glib-networking`'s modules on `GIO_EXTRA_MODULES` for HTTPS, which otherwise
  *   fails with "TLS support is not available"; other distributions install them where GIO looks.
+ * - A MiniBrowser from Nix also needs `shared-mime-info`'s `share` directory on `XDG_DATA_DIRS`: WebKitGTK reads a
+ *   local file's type from its name's extension there, and without it a file `setInputFiles` sets from a path has
+ *   an empty `type`. Other distributions install it in `/usr/share`, where WebKitGTK looks by default.
  *
  * **Example** (Enabling polled video)
  *
@@ -306,7 +309,7 @@ export const layerConfig = (
  *   document. Stock WebKit reports no same-document navigation, so `page.url` doesn't follow `history.pushState`
  *   either.
  * - After a failed load, the failed navigation's document is the browser's error page, at `about:blank`.
- * - `screenshot` writes PNG only.
+ * - `screenshot` writes PNG, and JPEG or WebP re-encoded from it in the page by WebKit's own encoder.
  * - An `alert` the page opens stops its scripts, unreported, until a person dismisses it.
  * - Safari's inspector, and proxies to it such as ios-webkit-debug-proxy, list their pages in a format Strider
  *   doesn't read.
