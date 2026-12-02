@@ -25,6 +25,7 @@ import {
   PageLifecycle,
   PageNavigation,
   Reason,
+  Route,
   Subscription,
   Target,
   UncaughtException,
@@ -49,7 +50,7 @@ import * as os from "node:os"
 import * as path from "node:path"
 import * as Handles from "../../../src/internal/handles.ts"
 import { site } from "../adapter/harness.ts"
-import { fullySupports, supports } from "./capabilities.ts"
+import { fullySupports, requestCausesInPart, status, supports } from "./capabilities.ts"
 import { navigationFailure } from "./navigationFailure.ts"
 import * as SharedContext from "./sharedContext.ts"
 
@@ -1193,6 +1194,74 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
             assert.deepStrictEqual([replay.method, replay.url], ["GET", `${origin}/json`])
           }))
         }), timeout)
+
+      it.effect("names the frame that started a dedicated worker as its fetch's frame", () =>
+        Effect.gen(function*() {
+          const { origin, url } = yield* fixture((origin) =>
+            `<iframe src="${fixtureUrl(origin, `<script>new Worker("/fetching-worker.js")</script>`)}"></iframe>`
+          )
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            const routed = yield* Deferred.make<NetworkRequest.NetworkRequest>()
+            yield* page.route(`${origin}/json?from=worker`, ({ request }) =>
+              Deferred.succeed(routed, request).pipe(Effect.andThen(Route.continue)))
+            const fetched = yield* NetworkRequest.next(page, { url: `${origin}/json?from=worker` })
+            yield* page.goto(url)
+            const request = yield* fetched
+            const iframe = (yield* page.frames).children[0]
+            assert.isDefined(iframe)
+            assert.deepStrictEqual(NetworkRequest.frame(request), Option.some(iframe.id))
+            assert.deepStrictEqual(
+              NetworkRequest.frame(yield* Deferred.await(routed)),
+              Option.some(iframe.id),
+              "the route names the same frame"
+            )
+          }))
+        }), timeout)
+
+      it.effect(
+        "says what started a request: the page's markup, or a script, with its stack",
+        () =>
+          Effect.gen(function*() {
+            const { origin, url } = yield* fixture(() =>
+              `<p>causes</p>\n<img src="/json?cause=markup">\n<script>\nfunction go() {\n  return fetch("/json?cause=script")\n}\ngo()\n</script>`
+            )
+            const reported = yield* status("requests.cause")
+            const partial = reported === "partial" ? requestCausesInPart[name] : undefined
+            if (reported === "partial") assert.isDefined(partial, `${name} says what it reports of requests.cause`)
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              const markup = yield* NetworkRequest.next(page, { url: `${origin}/json?cause=markup` })
+              const script = yield* NetworkRequest.next(page, { url: `${origin}/json?cause=script` })
+              yield* page.goto(url)
+              const parsed = (yield* markup).cause
+              const fetched = (yield* script).cause
+              if (reported === "unsupported") {
+                assert.deepStrictEqual([parsed, fetched], [Option.none(), Option.none()])
+                return
+              }
+              if (partial === "other") {
+                const other = Option.some<NetworkRequest.Cause>({ _tag: "Other" })
+                assert.deepStrictEqual([parsed, fetched], [other, other], "every cause is Other")
+                return
+              }
+              const document = Option.some(Url.Url.make(yield* page.url))
+              const parser = Option.getOrThrow(parsed)
+              assert(parser._tag === "Parser", `the <img> is the parser's, not ${parser._tag}`)
+              assert.deepStrictEqual([parser.url, parser.line], [document, Option.some(2)], "the <img> on line 2")
+              assert.strictEqual(Option.isSome(parser.column), partial !== "noColumn", "a column where one is reported")
+              const caller = Option.getOrThrow(fetched)
+              assert(caller._tag === "Script", `the fetch is the script's, not ${caller._tag}`)
+              // Innermost first; stock WebKit puts the native `fetch` it called before it
+              assert.deepInclude(caller.stackTrace.find((frame) => frame.functionName === "go"), {
+                url: document,
+                line: 5
+              })
+              assert.strictEqual(caller.stackTrace.at(-1)?.line, 7, "called from the script's top level")
+            }))
+          }),
+        timeout
+      )
 
       it.effect("runs call sites 4 and 9: a response body, decoded and filtered", () =>
         Effect.gen(function*() {

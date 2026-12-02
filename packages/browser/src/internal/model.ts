@@ -113,6 +113,20 @@ export interface HandledPromptEvent {
   readonly at: MonotonicInstant.MonotonicInstant
 }
 
+/** Who decided a dialog: a handler, the context's policy, or something outside Strider, such as the user. */
+export type DialogDecider =
+  | { readonly _tag: "Handler" }
+  | { readonly _tag: "Policy"; readonly policy: DialogPolicy }
+  | { readonly _tag: "Outside" }
+
+/** A dialog that closed, with how it closed and who decided it. */
+export interface DialogCloseEvent {
+  readonly prompt: PromptEvent
+  readonly outcome: Adapter.PromptOutcome
+  readonly decidedBy: DialogDecider
+  readonly at: MonotonicInstant.MonotonicInstant
+}
+
 /** A registered handler, as the model asks it: `Dialog.handle` or `FileChooser.handle`. */
 export interface Handler<A> {
   /** The registration `handle` returned for it. */
@@ -236,6 +250,14 @@ export interface HopEntry {
   readonly context: Option.Option<ContextEntry>
 }
 
+/**
+ * How an issued hop settles: `Reported` with the hop its request event made, which is held from then on by whoever
+ * holds this, or `Withdrawn` when the event won't come, `targetClosed` when its page, target or connection ended.
+ */
+export type IssuedHop =
+  | { readonly _tag: "Reported"; readonly hop: HopEntry }
+  | { readonly _tag: "Withdrawn"; readonly targetClosed: boolean }
+
 /** A response, with the hop it answers, so a body subscription can wait for the hop to end. */
 export interface ResponseEvent {
   readonly response: NetworkResponse.NetworkResponse
@@ -289,9 +311,35 @@ export interface ConnectionEntry {
   readonly url: Url.Url
   readonly openedAt: DateTime.Utc
   readonly page: PageEntry
+  /** The frame whose document opened it, where its reporter says: a page script's window does. */
+  readonly frame?: Target.NavigableId | undefined
+  /** Who reported it: the browser's protocol, or a page script that watches the page's sockets. */
+  readonly observedBy: "browser" | "script"
   readonly frames: Events.Channel<NetworkConnection.Frame>
   readonly closed: Deferred.Deferred<Target.CloseReason>
 }
+
+/**
+ * What a page script reports of a connection, in the realm it runs in: the adapter's connection facts, less the
+ * navigable the realm gives, and an overflow, after which the script reports none of the connection's frames.
+ */
+export type ScriptConnectionFact =
+  | {
+    readonly _tag: "ConnectionOpened"
+    readonly connection: NetworkConnection.Id
+    readonly kind: NetworkConnection.Kind
+    readonly url: Url.Url
+  }
+  | {
+    readonly _tag: "ConnectionFrame"
+    readonly connection: NetworkConnection.Id
+    readonly frame: NetworkConnection.Frame
+  }
+  | { readonly _tag: "ConnectionFailed"; readonly connection: NetworkConnection.Id; readonly error: string }
+  | { readonly _tag: "ConnectionOverflowed"; readonly connection: NetworkConnection.Id }
+  /** The observation that reported it was removed while it was open. */
+  | { readonly _tag: "ConnectionUnobserved"; readonly connection: NetworkConnection.Id }
+  | { readonly _tag: "ConnectionClosed"; readonly connection: NetworkConnection.Id }
 
 /** The events of a page: one channel per kind. */
 export interface PageEvents {
@@ -299,6 +347,7 @@ export interface PageEvents {
   readonly dialog: Events.Channel<PromptEvent>
   /** Dialogs a handler decided; the policy's decisions are `autoResolution`'s. */
   readonly handledDialog: Events.Channel<HandledPromptEvent>
+  readonly dialogClose: Events.Channel<DialogCloseEvent>
   readonly fileChooser: Events.Channel<FileChooserEvent>
   readonly autoResolution: Events.Channel<AutoResolutionEvent>
   readonly navigation: Events.Channel<NavigationEvent>
@@ -316,6 +365,7 @@ export interface PageEvents {
 /** The events of a context: the kinds its modules take a context for. */
 export interface ContextEvents {
   readonly autoResolution: Events.Channel<AutoResolutionEvent>
+  readonly dialogClose: Events.Channel<DialogCloseEvent>
   readonly navigation: Events.Channel<NavigationEvent>
   readonly lifecycle: Events.Channel<PageLifecycle.PageLifecycle>
   readonly request: Events.Channel<NetworkRequest.NetworkRequest>
@@ -536,6 +586,11 @@ export interface Model {
   readonly response: (hop: NetworkRequest.HopId) => Option.Option<NetworkResponse.NetworkResponse>
   /** A hop the model still keeps, by id: its request, its response so far, and its end. */
   readonly hop: (hop: NetworkRequest.HopId) => Option.Option<HopEntry>
+  /**
+   * A hop the adapter named before its request event came, as a route's request can be, while the model awaits
+   * that event: done with the hop as the event folds it, or with why the event won't come.
+   */
+  readonly issuedHop: (hop: NetworkRequest.HopId) => Option.Option<Deferred.Deferred<IssuedHop>>
   /** Ends when the connection does. */
   readonly lost: Deferred.Deferred<void>
 
@@ -568,6 +623,13 @@ export interface Model {
   ) => Effect.Effect<void, never, Scope.Scope>
   /** Adds a route to a page or a context for the scope: the most recent is asked first. */
   readonly route: (owner: PageEntry | ContextEntry, route: RouteEntry) => Effect.Effect<void, never, Scope.Scope>
+  /**
+   * Folds what a page script reports of a connection, attributed to the page and context of the realm that reported
+   * it, as the adapter's connection facts are; nothing once the realm is gone.
+   */
+  readonly reportConnection: (realm: Target.RealmId, fact: ScriptConnectionFact) => Effect.Effect<void>
+  /** The page a realm belongs to, a worker's too, while the realm lasts; none for one it doesn't know. */
+  readonly realmPage: (realm: Target.RealmId) => Option.Option<PageEntry>
   /** Adds a permission grant in force to a context for the scope. */
   readonly grant: (context: ContextEntry, grant: GrantEntry) => Effect.Effect<void, never, Scope.Scope>
 
@@ -679,6 +741,7 @@ export const make = Effect.fnUntraced(function*() {
         documentOf: fold.documentOf,
         response: fold.response,
         hop: fold.hop,
+        issuedHop: fold.issuedHop,
         lost: fold.lost,
         context: (id) => fold.context(id, false),
         createdContext: (id) => fold.context(id, false, true),
@@ -689,6 +752,8 @@ export const make = Effect.fnUntraced(function*() {
         handlePrompts: (page, handler) => fold.register(page, "promptHandlers", handler),
         handleChoosers: (page, handler) => fold.register(page, "chooserHandlers", handler),
         route: fold.route,
+        reportConnection: fold.reportConnection,
+        realmPage: fold.realmPage,
         grant: fold.grant,
         own: fold.own,
         release,

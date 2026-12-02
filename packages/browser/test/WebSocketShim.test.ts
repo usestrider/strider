@@ -1,6 +1,6 @@
 import { assert, describe, it } from "@effect/vitest"
 import * as vm from "node:vm"
-import { install } from "../src/internal/webSocketShim.ts"
+import { install, join, retain } from "../src/internal/webSocketShim.ts"
 
 class Closed extends Event {
   readonly code: number
@@ -41,7 +41,7 @@ const setup = (BlobConstructor = Blob) => {
     }
   })
   const holder = vm.runInContext(`(${install.toString()})()`, context)
-  holder.add("bridge", "token", "ws://example.com/socket", "console")
+  holder.add("bridge", "token", "ws://example.com/socket", "console", 0)
   vm.runInContext(`globalThis.ws = new WebSocket("ws://example.com/socket")`, context)
   const dispatch = (command: object): Promise<void> => holder.dispatch("token", { id: "1", ...command })
   const waitFor = (count: number) =>
@@ -74,6 +74,147 @@ describe("WebSocket shim admission and conversion", () => {
     )
   })
 
+  it("routes a socket to the newest matching route of the highest rank", () => {
+    const created: Array<string> = []
+    const context = vm.createContext({
+      URL,
+      EventTarget,
+      Event,
+      WebSocket: class Native {},
+      Blob,
+      location: { href: "http://example.com/" },
+      console: {
+        debug: (object: { payload: string }) => {
+          const envelope = JSON.parse(object.payload)
+          if (envelope.type === "create") created.push(envelope.token)
+        }
+      },
+      queueMicrotask
+    })
+    const holder = vm.runInContext(`(${install.toString()})()`, context)
+    holder.add("bridge", "page", "ws://example.com/**", "console", 1)
+    holder.add("bridge", "context", "ws://example.com/**", "console", 0)
+    holder.add("bridge", "other", "ws://other.com/**", "console", 0)
+    vm.runInContext(`new WebSocket("ws://example.com/socket"); new WebSocket("ws://other.com/socket")`, context)
+    holder.add("bridge", "newer page", "ws://example.com/**", "console", 1)
+    vm.runInContext(`new WebSocket("ws://example.com/socket")`, context)
+    assert.deepStrictEqual(created, ["page", "other", "newer page"])
+  })
+
+  it("shares one holder among the scripts with its secret, and leaves nothing on the global", () => {
+    const context = vm.createContext({
+      URL,
+      EventTarget,
+      Event,
+      DOMException,
+      WebSocket: class Native {
+        constructor() {
+          throw new DOMException("Invalid WebSocket URL", "SyntaxError")
+        }
+      },
+      Blob,
+      location: { href: "http://example.com/" },
+      console: { debug() {} },
+      queueMicrotask
+    })
+    const before = vm.runInContext("Object.getOwnPropertyNames(globalThis)", context) as Array<string>
+    const shared = vm.runInContext(
+      `(() => {
+        const first = (() => { ${join("strider-routing:secret")} return __strider_webSocketRouting__ })();
+        const second = (() => { ${join("strider-routing:secret")} return __strider_webSocketRouting__ })();
+        const third = (() => { ${join("strider-routing:secret")} return __strider_webSocketRouting__ })();
+        let wrong;
+        try { wrong = new WebSocket("strider-routing:guess") } catch (error) { wrong = error.name }
+        return { wrong, same: first === second && second === third }
+      })()`,
+      context
+    )
+    const after = vm.runInContext("Object.getOwnPropertyNames(globalThis)", context) as Array<string>
+    assert.deepStrictEqual(
+      { ...shared, added: after.filter((name) => !before.includes(name)) },
+      { wrong: "SyntaxError", same: true, added: [] }
+    )
+  })
+
+  it("keeps the captured holder usable when routing preload revisions overlap", async () => {
+    const context = vm.createContext({
+      URL,
+      EventTarget,
+      Event,
+      DOMException,
+      WebSocket: class Native {},
+      Blob,
+      location: { href: "http://example.com/" },
+      console: { debug() {} },
+      queueMicrotask
+    })
+    const run = (prologue: string, token: string, rank: number) =>
+      vm.runInContext(
+        `(() => {
+        ${prologue}
+        __strider_webSocketRouting__.add("bridge", ${
+          JSON.stringify(token)
+        }, "ws://example.com/socket", "console", ${rank});
+        return __strider_webSocketRouting__;
+      })()`,
+        context
+      )
+    // Reconciliation adds the replacement preloads before removing the previous ones. A document created
+    // in that interval executes both revisions in registration order. The host retains its first capture.
+    const captured = run(join("strider-routing:session"), "page", 1)
+    run(join("strider-routing:session"), "context", 0)
+    run(join("strider-routing:session"), "page", 1)
+    run(join("strider-routing:session"), "context", 0)
+    vm.runInContext("globalThis.ws = new WebSocket(\"ws://example.com/socket\")", context)
+    await captured.dispatch("page", { id: "1", type: "open" })
+    assert.strictEqual(vm.runInContext("ws.readyState", context), 1)
+  })
+
+  it("drops the routes an older revision's script added once a newer revision's script has run", () => {
+    const created: Array<string> = []
+    const context = vm.createContext({
+      URL,
+      EventTarget,
+      Event,
+      DOMException,
+      WebSocket: class Native {
+        constructor(url: string) {
+          if (!/^wss?:/.test(url)) throw new DOMException("Invalid WebSocket URL", "SyntaxError")
+          created.push("native")
+        }
+      },
+      Blob,
+      location: { href: "http://example.com/" },
+      console: {
+        debug: (object: { payload: string }) => {
+          const envelope = JSON.parse(object.payload)
+          if (envelope.type === "create") created.push(envelope.token)
+        }
+      },
+      queueMicrotask
+    })
+    const run = (tokens: Array<[string, string]>, live: Array<string>) =>
+      vm.runInContext(
+        `(() => {
+        ${join("strider-routing:session")}
+        ${
+          tokens.map(([token, pattern]) =>
+            `__strider_webSocketRouting__.add("bridge", ${JSON.stringify(token)}, ${
+              JSON.stringify(pattern)
+            }, "console", 0);`
+          ).join("\n")
+        }
+        ${retain(live)}
+      })()`,
+        context
+      )
+    // The older revision still has "removed", newer than "kept" and the only route of /only; the newer has "kept"
+    run([["kept", "ws://example.com/**"], ["removed", "ws://**"]], ["kept", "removed"])
+    run([["kept", "ws://example.com/**"]], ["kept"])
+    vm.runInContext(`new WebSocket("ws://example.com/socket"); new WebSocket("ws://other.com/only")`, context)
+    assert.deepStrictEqual(created, ["kept", "native"])
+  })
+
   it("does not publish the captured holder on the page global", async () => {
     const { context, dispatch } = setup()
     vm.runInContext(
@@ -99,7 +240,7 @@ describe("WebSocket shim admission and conversion", () => {
     })
     vm.runInContext(`globalThis.sealed = globalThis.__binding`, context)
     vm.runInContext(
-      `(${install.toString()})().add("__binding", "token", "ws://example.com/socket", "binding")`,
+      `(${install.toString()})().add("__binding", "token", "ws://example.com/socket", "binding", 0)`,
       context
     )
     assert.strictEqual(vm.runInContext(`typeof globalThis.__binding`, context), "undefined")

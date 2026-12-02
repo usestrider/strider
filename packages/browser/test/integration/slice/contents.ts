@@ -2813,6 +2813,45 @@ export const contents = (
           }))
         }), timeout)
 
+      it.effect("toSatisfy fails when a locator handler outlives the deadline after the predicate answers", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(fixtureUrl(origin, `<div id="overlay" hidden>Overlay</div><p id="x">waiting</p>`))
+            if (
+              yield* isolatedRefused(Expect.toSatisfy(page.locator("#x"), () =>
+                true))
+            ) {
+              return
+            }
+            yield* page.addLocatorHandler(page.locator("#overlay"), () =>
+              page.evaluateInMainWorld(() => {
+                document.querySelector("#x")!.textContent = "done"
+              }).pipe(Effect.andThen(Effect.never)))
+            const failed = reasonOf(
+              yield* Effect.exit(
+                page.locator("#x").pipe(
+                  Expect.toSatisfy((element) =>
+                    new Promise<boolean>((resolve) => {
+                      const observer = new MutationObserver(() => {
+                        if (element.textContent === "done") {
+                          observer.disconnect()
+                          resolve(true)
+                        }
+                      })
+                      observer.observe(element, { childList: true })
+                      element.ownerDocument.querySelector<HTMLElement>("#overlay")!.hidden = false
+                    })
+                  ),
+                  Deadline.within("1 second")
+                )
+              )
+            )
+            assert.strictEqual(failed?._tag, "ExpectationFailed")
+          }))
+        }), timeout)
+
       it.effect("toSatisfy preserves a handler failure while the page function is pending", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
@@ -2890,7 +2929,9 @@ export const contents = (
               if (
                 yield* isolatedRefused(Expect.toSatisfy(page.locator("#x"), () =>
                   true))
-              ) return
+              ) {
+                return
+              }
               const answered = yield* Deferred.make<void>()
               let finalized = false
               const releases: Array<boolean> = []
@@ -2908,13 +2949,17 @@ export const contents = (
               const satisfying = impl.satisfying.bind(impl)
               const checked = vi.spyOn(impl, "satisfying").mockImplementation((...args) =>
                 satisfying(...args).pipe(
-                  Effect.tap(() => Deferred.succeed(answered, undefined))
+                  Effect.tap(() =>
+                    Deferred.succeed(answered, undefined)
+                  )
                 )
               )
               const release = Runtime.releaseInDocument
               const releasing = vi.spyOn(Runtime, "releaseInDocument").mockImplementation((...args) =>
                 Effect.suspend(() => {
-                  if (args[2].op === "unwatch") releases.push(finalized)
+                  if (args[2].op === "unwatch") {
+                    releases.push(finalized)
+                  }
                   return release(...args)
                 })
               )
@@ -2960,7 +3005,8 @@ export const contents = (
             const page = yield* SharedContext.newPage
             yield* page.goto(fixtureUrl(origin, `<p id="x">waiting</p>`))
             if (
-              yield* isolatedRefused(Expect.toSatisfy(page.locator("#x"), () => true))
+              yield* isolatedRefused(Expect.toSatisfy(page.locator("#x"), () =>
+                true))
             ) {
               return
             }
@@ -3021,7 +3067,11 @@ export const contents = (
             if (
               yield* isolatedRefused(Expect.toSatisfy(page.locator("#x"), () => true))
             ) return
-            yield* page.addLocatorHandler(page.locator("p"), () => Effect.never)
+            // The callback runs out of a deadline of its own, shorter than the expectation's
+            yield* page.addLocatorHandler(
+              page.locator("p"),
+              () => page.locator("#missing").click().pipe(Deadline.within("100 millis"))
+            )
             const failed = reasonOf(
               yield* Effect.exit(
                 page.locator("#x").pipe(
@@ -3030,6 +3080,7 @@ export const contents = (
                 )
               )
             )
+            // The expectation's own deadline would end it with ExpectationFailed
             assert.strictEqual(failed?._tag, "Timeout")
           }))
         }), timeout)
@@ -3789,6 +3840,104 @@ export const contents = (
           }))
         }), timeout)
 
+      it.effect("snapshots place an element aria-owns names under its first owner", () =>
+        Effect.gen(function*() {
+          const page = yield* SharedContext.newPage
+          yield* page.setContent(
+            "<main><a href=\"about:blank\" aria-owns=\"input p\"><div role=\"region\">Link 1</div></a>" +
+              "<a href=\"about:blank\" aria-owns=\"input p\"><div role=\"region\">Link 2</div></a>" +
+              "<input id=\"input\" value=\"Value\"><p id=\"p\">Paragraph</p>" +
+              // An element can't own an ancestor
+              "<a href=\"about:blank\" id=\"parent\"><div role=\"region\" aria-owns=\"parent\">Hello</div></a>" +
+              // An owned element an ancestor hides stays hidden
+              "<div role=\"group\" aria-label=\"Notes\" aria-owns=\"secret shown\"></div>" +
+              "<div aria-hidden=\"true\"><p id=\"secret\">Secret</p></div><p id=\"shown\">Shown</p></main>"
+          )
+          const snapshot = yield* page.getByRole("main").snapshot({ sources: "aria" })
+          assert.strictEqual(
+            snapshot.text.replace(/ \[ref=e\d+\]/g, ""),
+            [
+              "- main:",
+              "  - link \"Link 1 Value Paragraph\":",
+              "    - region:",
+              "      - text: \"Link 1\"",
+              "    - textbox",
+              "    - paragraph:",
+              "      - text: \"Paragraph\"",
+              "  - link \"Link 2 Value Paragraph\":",
+              "    - region:",
+              "      - text: \"Link 2\"",
+              "  - link \"Hello\":",
+              "    - region:",
+              "      - text: \"Hello\"",
+              "  - group \"Notes\":",
+              "    - paragraph:",
+              "      - text: \"Shown\""
+            ].join("\n")
+          )
+          // Matching reads the same tree
+          yield* page.pipe(
+            Expect.toMatchAria(AriaPattern.anywhere(AriaPattern.including(
+              AriaPattern.node(
+                "link",
+                "Link 1 Value Paragraph",
+                AriaPattern.exactly(
+                  AriaPattern.node("region", "", AriaPattern.unchecked),
+                  AriaPattern.node("textbox", "", AriaPattern.unchecked),
+                  AriaPattern.node("paragraph", "", AriaPattern.unchecked)
+                )
+              )
+            ))),
+            Deadline.within("1 second")
+          )
+        }), timeout)
+
+      it.effect("snapshots reject aria-owns of a DOM ancestor after the owner is reparented", () =>
+        Effect.gen(function*() {
+          const page = yield* SharedContext.newPage
+          yield* page.setContent(
+            "<main><div role=\"group\" aria-label=\"First\" aria-owns=\"inner\"></div>" +
+              "<div role=\"group\" aria-label=\"Outer\" id=\"outer\">" +
+              "<div role=\"group\" aria-label=\"Inner\" id=\"inner\" aria-owns=\"outer\"></div></div></main>"
+          )
+          const snapshot = yield* page.getByRole("main").snapshot({ sources: "aria" })
+          assert.strictEqual(
+            snapshot.text.replace(/ \[ref=e\d+\]/g, ""),
+            "- main:\n  - group \"First\":\n    - group \"Inner\"\n  - group \"Outer\""
+          )
+        }), timeout)
+
+      it.effect("snapshots resolve aria-owns within each shadow root and retain visible owned text", () =>
+        Effect.gen(function*() {
+          const page = yield* SharedContext.newPage
+          yield* page.setContent(
+            "<main><div aria-owns=\"text\" style=\"visibility:hidden\"></div><span id=\"text\">Visible</span>" +
+              "<div role=\"group\" aria-label=\"Document\" aria-owns=\"local shadowOnly\"></div>" +
+              "<p id=\"local\">Document text</p><div id=\"host\"></div></main>"
+          )
+          yield* page.evaluateInMainWorld(() => {
+            document.querySelector("#host")!.attachShadow({ mode: "open" }).innerHTML =
+              "<div role=\"group\" aria-label=\"Shadow\" aria-owns=\"local text\"></div>" +
+              "<p id=\"local\">Shadow text</p><p id=\"shadowOnly\">Shadow only</p>"
+          })
+          const snapshot = yield* page.getByRole("main").snapshot({ sources: "aria" })
+          assert.strictEqual(
+            snapshot.text.replace(/ \[ref=e\d+\]/g, ""),
+            [
+              "- main:",
+              "  - text: \"Visible\"",
+              "  - group \"Document\":",
+              "    - paragraph:",
+              "      - text: \"Document text\"",
+              "  - group \"Shadow\":",
+              "    - paragraph:",
+              "      - text: \"Shadow text\"",
+              "  - paragraph:",
+              "    - text: \"Shadow only\""
+            ].join("\n")
+          )
+        }), timeout)
+
       it.effect("says what is near when nothing matches, and suggests close names", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
@@ -3988,6 +4137,172 @@ export const contents = (
               area: { clip: cssRect({ x: 0, y: 200, width: 20, height: 20 }) }
             })
             assert.strictEqual(firstAlpha(after), 255)
+          }))
+        }), timeout)
+
+      it.effect("captures the viewport, a clip and a full page in CSS pixels at a device scale of 2", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          // Stock WebKit sizes the window at a device scale of 1, and refuses CSS pixels either way
+          const deviceScaleFactor = (yield* fullySupports("emulation.viewport")) ? 2 : 1
+          yield* Effect.scoped(Effect.gen(function*() {
+            const context = yield* Browser.newContext({
+              emulation: { viewport: { width: 400, height: 300, deviceScaleFactor, mobile: false } }
+            })
+            const page = yield* context.newPage
+            // Green, taller than the viewport, so a full page differs from it, and without a scrollbar, which
+            // Chromium's device-pixel viewport includes and its CSS-pixel one leaves out
+            yield* page.goto(
+              fixtureUrl(
+                origin,
+                `<!DOCTYPE html><style>html{scrollbar-width:none}body{margin:0}</style>` +
+                  `<div style="height:1200px;background:rgb(30,170,90)"></div>`
+              ),
+              { waitUntil: "load" }
+            )
+            const ratio = yield* page.evaluateInMainWorld(() =>
+              devicePixelRatio
+            )
+            assert.strictEqual(ratio, deviceScaleFactor)
+            const areas = [
+              { name: "viewport", area: "viewport" },
+              { name: "clip", area: { clip: cssRect({ x: 10, y: 20, width: 50, height: 40 }) } },
+              { name: "fullPage", area: "fullPage" }
+            ] as const
+            for (const { area, name } of areas) {
+              const device = pngSize(yield* page.screenshot({ area }))
+              const css = yield* Effect.exit(page.screenshot({ area, scale: "css" }))
+              if (yield* supports("screenshot.cssScale")) {
+                assert(Exit.isSuccess(css), `${name}: ${String(css)}`)
+                assert.deepStrictEqual(
+                  pngSize(css.value),
+                  { width: device.width / ratio, height: device.height / ratio },
+                  name
+                )
+                // It draws the page: its middle is the page's green
+                const size = pngSize(css.value)
+                const middle = pngRegion(css.value, {
+                  x: Math.floor(size.width / 2),
+                  y: Math.floor(size.height / 2),
+                  width: 1,
+                  height: 1
+                })
+                assert.deepStrictEqual(middle[0], [30, 170, 90, 255], name)
+              } else {
+                assert.deepInclude((reasonOf(css) as unknown as Page.PageError).reason, {
+                  _tag: "Unsupported",
+                  capability: "screenshot.cssScale"
+                })
+              }
+            }
+          }))
+        }), timeout)
+
+      it.effect("rounds a fractional CSS screenshot clip at CSS scale", () =>
+        Effect.gen(function*() {
+          if (!(yield* supports("screenshot.cssScale")) || !(yield* fullySupports("emulation.viewport"))) {
+            return
+          }
+          yield* Effect.scoped(Effect.gen(function*() {
+            const context = yield* Browser.newContext({
+              emulation: { viewport: { width: 400, height: 300, deviceScaleFactor: 2, mobile: false } }
+            })
+            const page = yield* context.newPage
+            const image = yield* page.screenshot({
+              area: { clip: cssRect({ x: 10.25, y: 20.25, width: 50.25, height: 50.25 }) },
+              scale: "css"
+            })
+            assert.deepStrictEqual(pngSize(image), { width: 50, height: 50 })
+          }))
+        }), timeout)
+
+      it.effect("keeps fractional CSS screenshot dimensions across device scales", () =>
+        Effect.gen(function*() {
+          if (!(yield* supports("screenshot.cssScale")) || !(yield* fullySupports("emulation.viewport"))) {
+            return
+          }
+          const sizes: Array<{ width: number; height: number }> = []
+          for (const deviceScaleFactor of [1, 2]) {
+            sizes.push(
+              yield* Effect.scoped(Effect.gen(function*() {
+                const context = yield* Browser.newContext({
+                  emulation: { viewport: { width: 400, height: 300, deviceScaleFactor, mobile: false } }
+                })
+                const page = yield* context.newPage
+                return pngSize(
+                  yield* page.screenshot({
+                    area: { clip: cssRect({ x: 0, y: 0, width: 10.75, height: 10.75 }) },
+                    scale: "css"
+                  })
+                )
+              }))
+            )
+          }
+          assert.deepStrictEqual(sizes[1], sizes[0])
+        }), timeout)
+
+      it.effect("captures a subpixel CSS clip at the viewport edge at device scale one", () =>
+        Effect.gen(function*() {
+          // The partial native CSS-scale path truncates clips with a minimum side of one CSS pixel.
+          if ((yield* status("screenshot.cssScale")) !== "partial" || !(yield* fullySupports("emulation.viewport"))) {
+            return
+          }
+          yield* Effect.scoped(Effect.gen(function*() {
+            const context = yield* Browser.newContext({
+              emulation: { viewport: { width: 400, height: 300, deviceScaleFactor: 1, mobile: false } }
+            })
+            const page = yield* context.newPage
+            const image = yield* page.screenshot({
+              area: { clip: cssRect({ x: 399.75, y: 20, width: 0.25, height: 10 }) },
+              scale: "css"
+            })
+            assert.deepStrictEqual(Array.from(image.subarray(0, 8)), [137, 80, 78, 71, 13, 10, 26, 10])
+            assert.deepStrictEqual(pngSize(image), { width: 1, height: 10 })
+          }))
+        }), timeout)
+
+      it.effect("keeps CSS screenshot dimensions when the device scale is below one", () =>
+        Effect.gen(function*() {
+          if (!(yield* supports("screenshot.cssScale")) || !(yield* fullySupports("emulation.viewport"))) {
+            return
+          }
+          yield* Effect.scoped(Effect.gen(function*() {
+            const context = yield* Browser.newContext({
+              emulation: { viewport: { width: 400, height: 300, deviceScaleFactor: 0.5, mobile: false } }
+            })
+            const page = yield* context.newPage
+            const css = yield* Effect.exit(page.screenshot({ scale: "css" }))
+            // Firefox only scales a capture down, so it can't reach CSS pixels below a device pixel ratio of 1
+            if (yield* fullySupports("screenshot.cssScale")) {
+              assert(Exit.isSuccess(css), String(css))
+              assert.deepStrictEqual(pngSize(css.value), { width: 400, height: 300 })
+            } else {
+              assert.deepInclude((reasonOf(css) as unknown as Page.PageError).reason, {
+                _tag: "Unsupported",
+                capability: "screenshot.cssScale"
+              })
+            }
+          }))
+        }), timeout)
+
+      it.effect("captures a rootless viewport in CSS pixels", () =>
+        Effect.gen(function*() {
+          if (!(yield* supports("screenshot.cssScale"))) {
+            return
+          }
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.evaluateInMainWorld(() =>
+              document.documentElement.remove()
+            )
+            const device = pngSize(yield* page.screenshot())
+            const ratio = yield* page.evaluateInMainWorld(() =>
+              devicePixelRatio
+            )
+            assert.deepStrictEqual(pngSize(yield* page.screenshot({ scale: "css" })), {
+              width: device.width / ratio,
+              height: device.height / ratio
+            })
           }))
         }), timeout)
 
@@ -4365,7 +4680,11 @@ export const contents = (
                 return Deferred.succeed(ready, undefined).pipe(Effect.andThen(Effect.never))
               })
             )
-            yield* Effect.addFinalizer(() => Effect.sync(() => hook.mockRestore()))
+            yield* Effect.addFinalizer(() =>
+              Effect.sync(() =>
+                hook.mockRestore()
+              )
+            )
             const first = yield* page.screenshot().pipe(Effect.forkChild)
             yield* Deferred.await(firstReady)
             const second = yield* page.screenshot().pipe(Effect.forkChild)
@@ -4484,7 +4803,11 @@ export const contents = (
             const hook = vi.spyOn(adapter, "screenshot").mockImplementation(() =>
               Deferred.succeed(ready, undefined).pipe(Effect.andThen(Effect.never))
             )
-            yield* Effect.addFinalizer(() => Effect.sync(() => hook.mockRestore()))
+            yield* Effect.addFinalizer(() =>
+              Effect.sync(() =>
+                hook.mockRestore()
+              )
+            )
             const pending = yield* page.screenshot().pipe(Effect.forkChild)
             yield* Deferred.await(ready)
             yield* page.locator("#second").focus()
@@ -4555,9 +4878,7 @@ export const contents = (
               { waitUntil: "load" }
             )
             yield* page.locator("#field").focus()
-            const ratio = yield* page.evaluateInMainWorld(() =>
-              devicePixelRatio
-            )
+            const ratio = yield* page.evaluateInMainWorld(() => devicePixelRatio)
             // Each capture of the field's box, a blink apart, so a caret that shows in any of them is seen
             for (let i = 0; i < 6; i++) {
               const png = yield* page.screenshot()
@@ -4984,10 +5305,12 @@ export const contents = (
                 crossSiteAncestor: Option.none()
               }
             }))
-            if (name === "Chromium") {
+            if (yield* supports("cookies.partitioned")) {
               assert.isTrue(Exit.isSuccess(partitioned))
               const chip = (yield* jar.list).find((cookie) => cookie.name === "chip")!
-              assert.strictEqual(chip.partitionKey._tag, "Partitioned")
+              // Where the list doesn't say which partition a cookie is in, it lists the cookie unpartitioned
+              const reported = yield* fullySupports("cookies.partitioned.reported")
+              assert.strictEqual(chip.partitionKey._tag, reported ? "Partitioned" : "Unpartitioned")
               if (chip.partitionKey._tag === "Partitioned") {
                 assert.strictEqual(chip.partitionKey.topLevelSite, "https://news.example")
               }
@@ -5025,12 +5348,15 @@ export const contents = (
             assert.deepStrictEqual(yield* names, ["keep", "scoped"])
             yield* jar.remove({ path: "/app" })
             assert.deepStrictEqual(yield* names, ["keep"])
-            if (!(yield* fullySupports("cookies.partitioned"))) {
-              const refused = reasonOf(yield* Effect.exit(jar.remove({ partitionKey: { _tag: "Unpartitioned" } })))
+            const refusal = Effect.fnUntraced(function*(capability: string, removed: CookieJar.Match) {
+              const refused = reasonOf(yield* Effect.exit(jar.remove(removed)))
               assert.deepInclude((refused as unknown as CookieJar.CookieJarError).reason, {
                 _tag: "Unsupported",
-                capability: "cookies.partitioned"
+                capability
               })
+            })
+            if (!(yield* supports("cookies.partitioned"))) {
+              yield* refusal("cookies.partitioned", { partitionKey: { _tag: "Unpartitioned" } })
               assert.deepStrictEqual(yield* names, ["keep"])
               return
             }
@@ -5047,6 +5373,29 @@ export const contents = (
             } as const
             yield* jar.set({ ...chip, value: "partitioned", partitionKey: news })
             yield* jar.set({ ...chip, value: "unpartitioned" })
+            if (!(yield* fullySupports("cookies.partitioned.reported"))) {
+              // The list can't say which cookie is unpartitioned, so no remove can name that partition
+              yield* refusal("cookies.partitioned.reported", { partitionKey: { _tag: "Unpartitioned" } })
+              // Nor tell the top-level site's own cookies from those in its partition
+              yield* jar.set({ name: "own", value: "1", scope: { url: "https://news.example/" }, secure: true })
+              yield* refusal("cookies.partitioned.reported", { partitionKey: news })
+              yield* refusal("cookies.partitioned.crossSiteAncestor", {
+                name: "chip",
+                partitionKey: { ...news, crossSiteAncestor: Option.some(true) }
+              })
+              yield* jar.remove({ name: "chip", partitionKey: news })
+              const values = Effect.map(jar.list, (cookies) =>
+                cookies.filter((cookie) =>
+                  cookie.name !== "keep"
+                ).map((cookie) => Redacted.value(cookie.value))
+                  .sort())
+              assert.deepStrictEqual(yield* values, ["1", "unpartitioned"])
+              // With no partition, a remove reaches every one
+              yield* jar.set({ ...chip, value: "partitioned", partitionKey: news })
+              yield* jar.remove({ name: "chip" })
+              assert.deepStrictEqual(yield* values, ["1"])
+              return
+            }
             yield* jar.remove({ name: "chip", partitionKey: news })
             const left = (yield* jar.list).filter((cookie) => cookie.name === "chip")
             assert.deepStrictEqual(left.map((cookie) => [cookie.partitionKey._tag, Redacted.value(cookie.value)]), [[
@@ -5062,6 +5411,51 @@ export const contents = (
             assert.strictEqual((yield* jar.list).filter((cookie) => cookie.name === "chip").length, 2)
             yield* jar.remove({ name: "chip", partitionKey: news })
             assert.strictEqual((yield* jar.list).filter((cookie) => cookie.name === "chip").length, 2)
+          }))
+        }), timeout)
+
+      it.effect("restores a partitioned cookie to its top-level site's frames alone", () =>
+        Effect.gen(function*() {
+          const { crossSite, origin } = yield* site
+          const host = new URL(crossSite).hostname
+          // A cross-site frame's own partition has a cross-site ancestor where the browser keeps the bit
+          const ancestor = yield* fullySupports("cookies.partitioned.crossSiteAncestor")
+          const storageState = new StorageState.StorageState({
+            cookies: [
+              new CookieJar.Cookie({
+                name: CookieJar.Name.make("chip"),
+                value: Redacted.make("1"),
+                domain: CookieJar.Domain.make(host),
+                path: "/",
+                expires: Option.none(),
+                httpOnly: false,
+                secure: true,
+                sameSite: Option.some("none"),
+                partitionKey: {
+                  _tag: "Partitioned",
+                  topLevelSite: Url.Site.make(`http://${new URL(origin).hostname}`),
+                  crossSiteAncestor: ancestor ? Option.some(true) : Option.none()
+                },
+                priority: Option.none()
+              })
+            ],
+            origins: []
+          })
+          yield* Effect.scoped(Effect.gen(function*() {
+            const opened = yield* Effect.exit(Browser.newPage({ storageState }))
+            if (!(yield* supports("cookies.partitioned"))) {
+              assert.isTrue(Exit.isFailure(opened))
+              return
+            }
+            const page = yield* opened
+            const frame = fixtureUrl(
+              crossSite,
+              `<p id="out"></p><script>out.textContent = document.cookie || "none"</script>`
+            )
+            yield* page.goto(fixtureUrl(origin, `<iframe src="${frame}"></iframe>`), { waitUntil: "load" })
+            yield* page.frame(page.locator("iframe")).locator("#out").pipe(Expect.toHaveText("chip=1"))
+            yield* page.goto(frame, { waitUntil: "load" })
+            yield* page.locator("#out").pipe(Expect.toHaveText("none"))
           }))
         }), timeout)
 

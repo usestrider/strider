@@ -24,15 +24,20 @@ import { postData, resourceTypes } from "./mapping.ts"
 import { emitResponse, release, servedBy } from "./responses.ts"
 import {
   credentialsScope,
+  dropPending,
   type Event,
   type ExtraInfo,
+  type FrameEntry,
   frameOf,
+  pendingAttributionOf,
   placementOf,
   type RequestEntry,
+  requestInitiator,
   requestKey,
   type State,
   streamOwner,
-  type TargetEntry
+  type TargetEntry,
+  withdrawHop
 } from "./state.ts"
 import { endNavigation } from "./tree.ts"
 
@@ -179,15 +184,89 @@ const dropCarried = (state: State, networkId: string) => {
   state.buffer.later(carryIntercepts(state, carried.target).pipe(Effect.ignore))
 }
 
+/** Ends a request as failed, as the browser's `Network.loadingFailed` reports it; a request already ended stays so. */
+const fail = (state: State, target: TargetEntry, requestId: string, errorText: string, canceled: boolean) => {
+  dropCarried(state, requestId)
+  dropPending(state, requestKey(target, requestId))
+  state.credentialsAttempted.get(credentialsScope(target))?.delete(requestId)
+  state.answeredLocally.delete(requestKey(target, requestId))
+  for (const [id, auth] of target.proxyAuth ?? []) {
+    if (auth.networkId === requestId) target.proxyAuth!.delete(id)
+  }
+  const routed = state.routeFailed.delete(requestKey(target, requestId))
+  const request = state.requests.get(requestKey(target, requestId))
+  if (request === undefined || Deferred.isDoneUnsafe(request.finished)) return
+  request.frame?.page.context.requestTiming?.delete(request.hop)
+  request.frame?.page.context.requestSizes?.delete(request.hop)
+  // Keep the failed hop eligible for late sent headers. Earlier redirect obligations
+  // still consume their own ExtraInfo first; failure itself settles public waits.
+  const phases = new Set<ExtraInfo["phase"]>(["request", ...request.ahead.map((extra) => extra.phase)])
+  expectExtraInfo(
+    state,
+    request,
+    Array.from(phases).filter((phase) =>
+      !request.owed.some((entry) => entry.hop === request.hop && entry.phase === phase)
+    )
+  )
+  release(state, request)
+  state.buffer.emit({
+    _tag: "RequestFailed",
+    hop: request.hop,
+    error: errorText,
+    canceled,
+    at: Adapter.now()
+  })
+  Deferred.doneUnsafe(request.finished, Effect.fail(errorText))
+  state.retire(requestKey(target, requestId))
+  const navigation = request.navigation
+  if (navigation === undefined || navigation.ended || request.requestId !== navigation.loaderId) return
+  navigation.failed = errorText
+  if (navigation.status === 204 || navigation.status === 205) {
+    endNavigation(state, navigation, {
+      _tag: "NoContent",
+      status: navigation.status,
+      response: Option.fromUndefinedOr(navigation.documentHop)
+    }, "cdp:Network.loadingFailed")
+  } else if (errorText !== "net::ERR_ABORTED" || routed) {
+    // An error page may still commit under this loader; it is reported as the document it created
+    navigation.frame.failed.set(navigation.loaderId, navigation)
+    endNavigation(
+      state,
+      navigation,
+      { _tag: "Failed", error: errorText, errorDocument: Option.none() },
+      "cdp:Network.loadingFailed"
+    )
+  }
+  // An abort stays pending until a download, a new navigation, an error page or the frame's
+  // `Page.frameStoppedLoading` says what it was
+}
+
+/**
+ * Ends the request of a frame's document as the frame commits the next one, if its load hasn't ended. Chromium sends
+ * neither `Network.loadingFinished` nor `Network.loadingFailed` for a document request whose load the next commit cut
+ * off, even once its response ends, and no longer has its body; the request ends as aborted, as Firefox reports it.
+ * The document's other requests, such as a keepalive fetch or a beacon, can outlive it and are left to end on their
+ * own.
+ */
+export const endLeftDocument = (state: State, frame: FrameEntry, loaderId: string) => {
+  for (const request of state.requests.values()) {
+    if (request.frame !== frame || request.requestId !== loaderId || request.navigation?.loaderId !== loaderId) continue
+    fail(state, request.target, request.requestId, "net::ERR_ABORTED", true)
+    return
+  }
+}
+
 export const register = (handlers: Kit.Handlers<Event>) =>
   handlers
     .on(Network.requestWillBeSent, (params, { state, target }) => {
       if (target === undefined) return
       const key = requestKey(target, params.requestId)
       let request = state.requests.get(key)
+      // A pause of this hop that came first, on this session or, for a dedicated worker, on its page's
+      const pending = pendingAttributionOf(state, target, params.requestId)
       if (request === undefined && Urls.answeredLocally(params.request.url)) {
         // The browser answers it itself: no request, so the events that follow for its id find none
-        state.pendingAttribution.delete(key)
+        dropPending(state, pending?.key ?? key)
         state.earlyHeaders.delete(key)
         state.answeredLocally.add(key)
         if (state.answeredLocally.size > 500) state.answeredLocally.delete(state.answeredLocally.values().next().value!)
@@ -204,7 +283,9 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         emitResponse(state, request, params.redirectResponse)
         state.buffer.emit({ _tag: "RequestFinished", hop: request.hop, ...Sizes.unknown, at: Adapter.now() })
         // The earlier hop's id stays, so a body read for it says it was a redirect (QUIRKS.md, Q39)
-        request.attribution = state.pendingAttribution.get(key) ?? { target, fulfilled: false }
+        request.attribution = pending?.attribution ?? { target, fulfilled: false }
+        // A pause that came first named a first hop, which a redirect's hop isn't
+        withdrawHop(state, request.attribution)
         request.servedFromCache = false
         request.received = undefined
         request.requestHeaders = params.request.headers
@@ -220,7 +301,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       } else {
         const frame = frameOf(state, params.frameId)
         const navigation = params.type === "Document" ? state.navigations.get(params.loaderId) : undefined
-        const id = state.ids.request()
+        const id = pending?.attribution.request ?? state.ids.request()
         request = {
           id,
           target,
@@ -233,7 +314,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           finished: Deferred.makeUnsafe(),
           servedFromCache: false,
           network: false,
-          attribution: state.pendingAttribution.get(key) ?? { target, fulfilled: false },
+          attribution: pending?.attribution ?? { target, fulfilled: false },
           resourceType: resourceTypes[params.type ?? "Other"] ?? "other",
           received: undefined,
           held: undefined,
@@ -266,9 +347,11 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         )
       }
       state.pendingAttribution.delete(key)
+      if (pending !== undefined) state.pendingAttribution.delete(pending.key)
       if (request.navigation !== undefined && (params.requestId as string) === (params.loaderId as string)) {
         request.navigation.documentHop = request.hop
       }
+      request.cause = Kit.requestCause(params.initiator, params.initiator.stack?.callFrames, 0)
       state.buffer.emit({
         _tag: "RequestSent",
         request: new NetworkRequest.NetworkRequest({
@@ -277,15 +360,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           url: Urls.reported(params.request.url),
           headers: Kit.headersOf(params.request.headers),
           resourceType: resourceTypes[params.type ?? "Other"] ?? "other",
-          initiator: request.frame !== undefined
-            ? {
-              _tag: "Document",
-              navigable: request.frame.id,
-              navigation: Option.fromUndefinedOr(request.navigation?.id)
-            }
-            : target.realm !== undefined
-            ? { _tag: "Worker", realm: target.realm.id }
-            : { _tag: "Unattributed" },
+          initiator: requestInitiator(state, target, request, undefined),
+          cause: request.cause,
           at: Adapter.now()
         })
       })
@@ -355,14 +431,15 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     .on(Network.loadingFinished, (params, { state, target }) => {
       if (target === undefined) return
       dropCarried(state, params.requestId)
-      state.pendingAttribution.delete(requestKey(target, params.requestId))
+      dropPending(state, requestKey(target, params.requestId))
       state.credentialsAttempted.get(credentialsScope(target))?.delete(params.requestId)
       state.answeredLocally.delete(requestKey(target, params.requestId))
       for (const [id, auth] of target.proxyAuth ?? []) {
         if (auth.networkId === params.requestId) target.proxyAuth!.delete(id)
       }
       const request = state.requests.get(requestKey(target, params.requestId))
-      if (request === undefined) return
+      // A request the next commit already ended stays failed
+      if (request === undefined || Deferred.isDoneUnsafe(request.finished)) return
       const sizes = request.frame?.page.context.requestSizes?.get(request.hop)
       // A still-held response lacks final raw-header evidence (including a possible 304).
       const counted = request.network && request.held === undefined
@@ -390,59 +467,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     })
     .on(Network.loadingFailed, (params, { state, target }) => {
       if (target === undefined) return
-      dropCarried(state, params.requestId)
-      state.pendingAttribution.delete(requestKey(target, params.requestId))
-      state.credentialsAttempted.get(credentialsScope(target))?.delete(params.requestId)
-      state.answeredLocally.delete(requestKey(target, params.requestId))
-      for (const [id, auth] of target.proxyAuth ?? []) {
-        if (auth.networkId === params.requestId) target.proxyAuth!.delete(id)
-      }
-      const routed = state.routeFailed.delete(requestKey(target, params.requestId))
-      const request = state.requests.get(requestKey(target, params.requestId))
-      if (request === undefined) return
-      request.frame?.page.context.requestTiming?.delete(request.hop)
-      request.frame?.page.context.requestSizes?.delete(request.hop)
-      // Keep the failed hop eligible for late sent headers. Earlier redirect obligations
-      // still consume their own ExtraInfo first; failure itself settles public waits.
-      const phases = new Set<ExtraInfo["phase"]>(["request", ...request.ahead.map((extra) => extra.phase)])
-      expectExtraInfo(
-        state,
-        request,
-        Array.from(phases).filter((phase) =>
-          !request.owed.some((entry) => entry.hop === request.hop && entry.phase === phase)
-        )
-      )
-      release(state, request)
-      state.buffer.emit({
-        _tag: "RequestFailed",
-        hop: request.hop,
-        error: params.errorText,
-        canceled: params.canceled ?? false,
-        at: Adapter.now()
-      })
-      Deferred.doneUnsafe(request.finished, Effect.fail(params.errorText))
-      state.retire(requestKey(target, params.requestId))
-      const navigation = request.navigation
-      if (navigation === undefined || navigation.ended || request.requestId !== navigation.loaderId) return
-      navigation.failed = params.errorText
-      if (navigation.status === 204 || navigation.status === 205) {
-        endNavigation(state, navigation, {
-          _tag: "NoContent",
-          status: navigation.status,
-          response: Option.fromUndefinedOr(navigation.documentHop)
-        }, "cdp:Network.loadingFailed")
-      } else if (params.errorText !== "net::ERR_ABORTED" || routed) {
-        // An error page may still commit under this loader; it is reported as the document it created
-        navigation.frame.failed.set(navigation.loaderId, navigation)
-        endNavigation(
-          state,
-          navigation,
-          { _tag: "Failed", error: params.errorText, errorDocument: Option.none() },
-          "cdp:Network.loadingFailed"
-        )
-      }
-      // An abort stays pending until a download, a new navigation, an error page or the frame's
-      // `Page.frameStoppedLoading` says what it was
+      fail(state, target, params.requestId, params.errorText, params.canceled ?? false)
     })
     .on(Network.webSocketCreated, (params, { state, target }) => {
       if (target === undefined) return

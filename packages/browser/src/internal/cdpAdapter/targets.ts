@@ -36,6 +36,7 @@ import {
   ContextEntry,
   credentialsScope,
   dispatchContext,
+  dropPending,
   type Event,
   type FrameEntry,
   type PageEntry,
@@ -164,7 +165,12 @@ const attached = (state: State, parent: TargetEntry | undefined, params: Target.
     case "worker":
     case "service_worker":
     case "shared_worker": {
-      const target = newTarget(state, kind, info, session, kind === "worker" ? parentPage : undefined, undefined)
+      const target: TargetEntry = {
+        ...newTarget(state, kind, info, session, kind === "worker" ? parentPage : undefined, undefined),
+        ownerFrameId: kind === "worker" ? info.parentFrameId : undefined,
+        attachedBy: kind === "worker" ? parent : undefined
+      }
+      target.event.target = target
       // Made before the worker's main script can pause, which Chromium reports after the attach
       if (kind === "shared_worker") target.interceptsWritten = Deferred.makeUnsafe<void>()
       state.targets.set(session, target)
@@ -212,7 +218,7 @@ export const ended = (state: State, session: ProtocolClient.Session, reason: Pro
   interceptsWritten(target)
   target.proxyAuth?.clear()
   for (const [key, pending] of state.pendingAttribution) {
-    if (pending.target === target) state.pendingAttribution.delete(key)
+    if (pending.target === target) dropPending(state, key, true)
   }
   if (target.page === undefined) state.credentialsAttempted.delete(credentialsScope(target))
   else {

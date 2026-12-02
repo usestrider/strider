@@ -99,6 +99,12 @@ export * as Dialog from "./Dialog.ts"
  * @stability unstable
  * @since 0.1.0
  */
+export * as DialogClose from "./DialogClose.ts"
+
+/**
+ * @stability unstable
+ * @since 0.1.0
+ */
 export * as Download from "./Download.ts"
 
 /**
@@ -352,6 +358,12 @@ export * as Watchable from "./Watchable.ts"
  * @since 0.1.0
  */
 export * as WebAuthn from "./WebAuthn.ts"
+
+/**
+ * @stability unstable
+ * @since 0.1.0
+ */
+export * as WebSocketObservation from "./WebSocketObservation.ts"
 
 /**
  * @stability unstable
