@@ -281,7 +281,7 @@ describe("Request body subscriptions", () => {
 })
 
 describe("Request wait hints", () => {
-  const hintOf = (wait: Effect.Effect<Effect.Effect<unknown, unknown>, unknown, Scope.Scope>) =>
+  const hintOf = <A, E, R>(wait: Effect.Effect<Effect.Effect<A, R>, E, Scope.Scope>) =>
     Effect.scoped(Effect.gen(function*() {
       const error = yield* Effect.flatten(wait.pipe(Deadline.within("20 millis"))).pipe(Effect.flip)
       assert(Deadline.isTimeout(error))

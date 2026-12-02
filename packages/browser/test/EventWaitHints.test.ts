@@ -8,18 +8,19 @@ import * as Events from "../src/internal/events.ts"
 const kind: Events.Kind<string, string> = { operation: "test.next", noun: "an event", deliver: (value) => value }
 const channel = () => Events.make<string>({ _tag: "Browser" }, () => 10)
 
-const hintOf = <E>(wait: Effect.Effect<E, unknown>) =>
-  Effect.gen(function*() {
-    const error = yield* Effect.flip(wait)
-    assert(Deadline.isTimeout(error))
-    assert.strictEqual(error.phase, "waitingForEvent")
-    return Option.getOrUndefined(error.hint)
-  })
+const hintOf = Effect.fnUntraced(function*<A, E>(wait: Effect.Effect<A, E>) {
+  const error = yield* Effect.flip(wait)
+  assert(Deadline.isTimeout(error))
+  assert.strictEqual(error.phase, "waitingForEvent")
+  return Option.getOrUndefined(error.hint)
+})
 
 describe("event wait hints", () => {
   it.live("name the event a wait was for when nothing matched", () =>
     Effect.scoped(Effect.gen(function*() {
-      const wait = yield* Events.next(kind, channel(), () => true, undefined).pipe(Deadline.within("20 millis"))
+      const wait = yield* Events.next<string, string, never, never>(kind, channel(), () => true, undefined).pipe(
+        Deadline.within("20 millis")
+      )
       assert.strictEqual(yield* hintOf(wait), "waited for an event")
     })))
 
@@ -27,7 +28,9 @@ describe("event wait hints", () => {
     Effect.scoped(Effect.gen(function*() {
       const events = channel()
       Events.publish(events, "early")
-      const wait = yield* Events.next(kind, events, () => true, undefined).pipe(Deadline.within("20 millis"))
+      const wait = yield* Events.next<string, string, never, never>(kind, events, () => true, undefined).pipe(
+        Deadline.within("20 millis")
+      )
       assert.match(
         (yield* hintOf(wait)) ?? "",
         /^waited for an event; an event came \d+ ms before test\.next subscribed; call test\.next before the action that causes it$/

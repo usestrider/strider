@@ -243,7 +243,7 @@ it.live("releases an active chunk reader from a response stream when its subscri
 it.live("names the URL pattern and status a timed-out response wait was for", () =>
   Effect.gen(function*() {
     const world = setup(bytes, Option.none())
-    const hintOf = (wait: Effect.Effect<Effect.Effect<unknown, unknown>, unknown, Scope.Scope>) =>
+    const hintOf = <A, E, R>(wait: Effect.Effect<Effect.Effect<A, R>, E, Scope.Scope>) =>
       Effect.scoped(Effect.gen(function*() {
         const error = yield* Effect.flatten(wait.pipe(Deadline.within("20 millis"))).pipe(Effect.flip)
         assert(Deadline.isTimeout(error))
