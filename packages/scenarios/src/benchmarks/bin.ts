@@ -206,7 +206,7 @@ const captureArguments = (library: string) => {
   })
 }
 // Diagnostic only: how long both sides wait after readiness before the timed close.
-const closeWait = 500
+const closeWait = 0
 const settle = () => new Promise((resolve) => setTimeout(resolve, closeWait))
 // Diagnostic only: the Chromium processes alive right before a shutdown sample, by --type.
 const logTree = (library: string) => {
