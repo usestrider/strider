@@ -941,7 +941,8 @@ ${expressionSource}
   )
 }
 
-const failedWith = (error: unknown) => new CommandFailed(ToolkitImpl.toFailure(error))
+/** A library error as a command fails with it: the toolkit's failure. */
+export const failedWith = (error: unknown) => new CommandFailed(ToolkitImpl.toFailure(error))
 
 /** The request's working directory, against which paths are resolved. */
 class WorkingDirectory
@@ -1397,7 +1398,7 @@ const capture = (send: (line: Protocol.Output) => void): Console.Console => {
  * A command's exit code, from how it ended, and what to print about it: a failed command's tag and message, with
  * its module's code; effect/cli's own errors, which it printed, 2; an interruption 130; a defect 1.
  */
-const exitOf = (exit: Exit.Exit<unknown, unknown>): { readonly code: number; readonly message?: string } => {
+export const exitOf = (exit: Exit.Exit<unknown, unknown>): { readonly code: number; readonly message?: string } => {
   if (Exit.isSuccess(exit)) return { code: 0 }
   const error = Cause.findErrorOption(exit.cause)
   if (Option.isSome(error)) {
