@@ -59,8 +59,9 @@ import * as Proxy from "./proxy.ts"
 export const capabilities = (
   info: Browser.Info,
   ownership: Adapter.ConnectOptions["ownership"],
-  systemAccess: SystemAccess.Status = SystemAccess.notAllowed
+  access: SystemAccess.Access = SystemAccess.noAccess
 ) => {
+  const systemAccess = access.scripts
   const evidence = `BiDi adapter static profile, ${info.product} ${info.version}`
   const entry = (
     name: string,
@@ -204,7 +205,9 @@ export const capabilities = (
       ),
       entry("downloads", "supported"),
       entry("downloads.progress", "unsupported", ["WebDriver BiDi reports a download's start and end only"]),
-      entry("downloads.cancel", "unsupported", ["WebDriver BiDi has no command to cancel a download"]),
+      access.downloads._tag === "Present"
+        ? entry("downloads.cancel", "supported")
+        : entry("downloads.cancel", "unsupported", [SystemAccess.cancelHint(access.downloads)]),
       entry("screenshot", "supported"),
       entry("pdf", "supported"),
       entry("evaluation.userActivation", "supported"),
@@ -521,9 +524,13 @@ export const connect: (
       state.adopting = false
     })
     if (options.ownership === "launched" && options.allowSystemAccess === true) {
-      state.systemAccess = yield* SystemAccess.check(state, version)
+      const access = yield* SystemAccess.check(state, version)
+      state.systemAccess = access.scripts
+      state.downloadAccess = access.downloads
     }
-    const capabilitySet = yield* SubscriptionRef.make(capabilities(info, options.ownership, state.systemAccess))
+    const capabilitySet = yield* SubscriptionRef.make(
+      capabilities(info, options.ownership, { scripts: state.systemAccess, downloads: state.downloadAccess })
+    )
     // Registered once connected, and last, so it runs first: `browser.close` ends the session itself, so it comes
     // before `session.end`, and the connection stays open until the process exits
     if (options.ownership === "launched" && options.exited !== undefined) {

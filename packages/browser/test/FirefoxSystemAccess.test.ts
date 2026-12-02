@@ -18,49 +18,64 @@ import { withProtocolScheduler } from "./utils/ProtocolScheduler.ts"
 
 const info = new Browser.Info({ product: "Firefox", version: "158.0", protocol: "bidi", revision: "158.0" })
 
-/** A connection whose chrome context answers the check's script with `answer`. */
-const answering = (answer: string) =>
+/** A connection whose chrome context answers the check's script with what is missing for scripts and downloads. */
+const answering = (scripts: string, downloads = "") =>
   ({
     send: (command: { readonly method: string }) =>
       Effect.succeed(
         command.method === "browsingContext.getTree"
           ? { contexts: [{ context: "chrome-1", url: "chrome://browser/content/browser.xhtml", children: [] }] }
-          : { type: "success", realm: "r", result: { type: "string", value: answer } }
+          : { type: "success", realm: "r", result: { type: "string", value: JSON.stringify([scripts, downloads]) } }
       )
   }) as unknown as State
 
 const rows = (set: Browser.CapabilitySet) =>
   set.entries.filter((entry) => entry.name.startsWith("emulation.javaScript"))
 
+const cancelRow = (set: Browser.CapabilitySet) => set.entries.find((entry) => entry.name === "downloads.cancel")
+
 describe("Firefox's privileged channel", () => {
-  it.effect("supports turning scripts off when every internal is there", () =>
+  it.effect("supports turning scripts off and canceling downloads when every internal is there", () =>
     Effect.gen(function*() {
-      const status = yield* SystemAccess.check(answering(""), "158.0")
-      assert.deepStrictEqual(status, { _tag: "Present", chrome: "chrome-1" } as SystemAccess.Status)
-      for (const row of rows(BidiAdapter.capabilities(info, "launched", status))) {
-        assert.strictEqual(row.status, "supported", row.name)
-      }
+      const access = yield* SystemAccess.check(answering(""), "158.0")
+      const present = { _tag: "Present", chrome: "chrome-1" } as SystemAccess.Status
+      assert.deepStrictEqual(access, { scripts: present, downloads: present })
+      const set = BidiAdapter.capabilities(info, "launched", access)
+      for (const row of rows(set)) assert.strictEqual(row.status, "supported", row.name)
+      assert.strictEqual(cancelRow(set)?.status, "supported")
     }))
 
-  it.effect("names the missing internal and the version when one is gone", () =>
+  it.effect("names the missing internal and the version when one is gone, refusing only what needs it", () =>
     Effect.gen(function*() {
-      const status = yield* SystemAccess.check(answering("BrowsingContext.allowJavascript"), "158.0")
-      const found = rows(BidiAdapter.capabilities(info, "launched", status))
+      const access = yield* SystemAccess.check(answering("BrowsingContext.allowJavascript"), "158.0")
+      const set = BidiAdapter.capabilities(info, "launched", access)
+      const found = rows(set)
       assert.strictEqual(found.length, 2)
       for (const row of found) {
         assert.strictEqual(row.status, "unsupported", row.name)
         assert.include(row.limitations.join(), "BrowsingContext.allowJavascript")
         assert.include(row.limitations.join(), "158.0")
       }
+      assert.strictEqual(cancelRow(set)?.status, "supported")
+      const downloads = BidiAdapter.capabilities(
+        info,
+        "launched",
+        yield* SystemAccess.check(answering("", "Download.prototype.finalize"), "158.0")
+      )
+      for (const row of rows(downloads)) assert.strictEqual(row.status, "supported", row.name)
+      assert.strictEqual(cancelRow(downloads)?.status, "unsupported")
+      assert.include(cancelRow(downloads)?.limitations.join(), "Download.prototype.finalize")
+      assert.include(cancelRow(downloads)?.limitations.join(), "158.0")
     }))
 
   it.effect("names the option when the launch didn't name it", () =>
     Effect.sync(() => {
-      const disabled = rows(BidiAdapter.capabilities(info, "attached")).find((row) =>
-        row.name === "emulation.javaScript.disabled"
-      )
+      const set = BidiAdapter.capabilities(info, "attached")
+      const disabled = rows(set).find((row) => row.name === "emulation.javaScript.disabled")
       assert.strictEqual(disabled?.status, "unsupported")
       assert.include(disabled?.limitations.join(), "allowSystemAccess")
+      assert.strictEqual(cancelRow(set)?.status, "unsupported")
+      assert.include(cancelRow(set)?.limitations.join(), "allowSystemAccess")
     }))
 
   it.effect("removes a context's scripts-off observer before the context itself", () =>
@@ -361,7 +376,7 @@ it.effect("page creation dies when its scripts-off confirmation fails", () =>
                 type: "success",
                 realm: "chrome-realm",
                 result: expression.includes("const missing") ?
-                  { type: "string", value: "" }
+                  { type: "string", value: JSON.stringify(["", ""]) }
                   : expression.includes("const observers") ?
                   { type: "boolean", value: expression.includes("if (true)") }
                   : expression.includes("bc.allowJavascript = true") ?

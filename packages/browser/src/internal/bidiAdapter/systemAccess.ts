@@ -1,11 +1,14 @@
 /**
- * Firefox's privileged channel, kept to one setting: whether a tab runs scripts.
+ * Firefox's privileged channel, kept to two things WebDriver BiDi lacks: whether a tab runs scripts, and canceling a
+ * download in progress.
  *
- * WebDriver BiDi has no command Firefox implements to turn scripts off (`emulation.setScriptingEnabled`), so a
- * launch that names `allowSystemAccess` starts Firefox with `--remote-allow-system-access`, and this module runs a
- * few fixed scripts in the browser window's chrome context: one that checks the internals they rely on are there,
- * one that sets a tab's `BrowsingContext.allowJavascript` and reads it back, and one that adds or removes an
- * observer that sets it on every new tab of a user context before its first document. Nothing else runs there.
+ * WebDriver BiDi has no command Firefox implements to turn scripts off (`emulation.setScriptingEnabled`), nor any
+ * command to cancel a download, so a launch that names `allowSystemAccess` starts Firefox with
+ * `--remote-allow-system-access`, and this module runs a few fixed scripts in the browser window's chrome context:
+ * one that checks the internals they rely on are there, for each of the two apart, so a missing one refuses only
+ * what needs it; one that sets a tab's `BrowsingContext.allowJavascript` and reads it back; one that adds or removes
+ * an observer that sets it on every new tab of a user context before its first document; and one that finds a
+ * download in Firefox's download list and discards it with `Download.finalize(true)`. Nothing else runs there.
  *
  * @internal
  */
@@ -23,9 +26,17 @@ import type { NavigableEntry, State } from "./state.ts"
 export type Status =
   | { readonly _tag: "NotAllowed" }
   | { readonly _tag: "Present"; readonly chrome: BrowsingContext.BrowsingContext }
-  | { readonly _tag: "Missing"; readonly internal: string; readonly version: string }
+  | { readonly _tag: "Missing"; readonly internal: string; readonly version: string; readonly needs: string }
 
 export const notAllowed: Status = { _tag: "NotAllowed" }
+
+/** What the connection found for each use of the channel, checked apart. */
+export interface Access {
+  readonly scripts: Status
+  readonly downloads: Status
+}
+
+export const noAccess: Access = { scripts: notAllowed, downloads: notAllowed }
 
 /** The hint a refusal gives: why the switch isn't there. */
 export const hint = (status: Status) => status._tag === "Missing" ? missingHint(status) : notAllowedHint
@@ -34,44 +45,121 @@ export const hint = (status: Status) => status._tag === "Missing" ? missingHint(
 export const notAllowedHint =
   "Firefox doesn't implement emulation.setScriptingEnabled; launch with Firefox.LaunchOptions.allowSystemAccess to turn scripts off through Firefox's own switch"
 
-/** The limitation a `Missing` status gives, naming the internal and the Firefox version. */
-export const missingHint = ({ internal, version }: { readonly internal: string; readonly version: string }) =>
-  `Firefox ${version} lacks ${internal}, which turning scripts off through allowSystemAccess needs`
+/** The hint a cancel's refusal gives when the launch didn't name the option. */
+export const cancelNotAllowedHint =
+  "WebDriver BiDi has no command to cancel a download; launch with Firefox.LaunchOptions.allowSystemAccess to cancel through Firefox's own download list"
+
+/** The hint a cancel's refusal gives: why the channel can't cancel. */
+export const cancelHint = (status: Status) => status._tag === "Missing" ? missingHint(status) : cancelNotAllowedHint
+
+/** The limitation a `Missing` status gives, naming the internal, the Firefox version, and what needs it. */
+export const missingHint = ({ internal, needs, version }: Extract<Status, { _tag: "Missing" }>) =>
+  `Firefox ${version} lacks ${internal}, which ${needs} through allowSystemAccess needs`
+
+const scriptsNeed = "turning scripts off"
+const downloadsNeed = "canceling a download"
 
 const navigables =
   `ChromeUtils.importESModule("chrome://remote/content/shared/NavigableManager.sys.mjs").NavigableManager`
 const userContexts =
   `ChromeUtils.importESModule("chrome://remote/content/shared/UserContextManager.sys.mjs").UserContextManager`
 
-/** Returns the first internal that is missing, or an empty string. */
+const downloads = `ChromeUtils.importESModule("resource://gre/modules/Downloads.sys.mjs").Downloads`
+const downloadCore = `ChromeUtils.importESModule("resource://gre/modules/DownloadCore.sys.mjs").Download`
+
+/**
+ * Returns, as JSON, the first internal missing for scripts and the first for downloads, an empty string for each
+ * that has all it needs.
+ */
 const checkScript = `(() => {
   const missing = (name, test) => { try { return test() ? "" : name } catch { return name } }
-  return missing("NavigableManager.getBrowsingContextById", () => typeof ${navigables}.getBrowsingContextById === "function")
-    || missing("UserContextManager.getInternalIdById", () => typeof ${userContexts}.getInternalIdById === "function")
-    || missing("BrowsingContext.allowJavascript", () => "allowJavascript" in BrowsingContext.prototype)
-    || missing("Services.obs.addObserver", () => typeof Services.obs.addObserver === "function")
+  return JSON.stringify([
+    missing("NavigableManager.getBrowsingContextById", () => typeof ${navigables}.getBrowsingContextById === "function")
+      || missing("UserContextManager.getInternalIdById", () => typeof ${userContexts}.getInternalIdById === "function")
+      || missing("BrowsingContext.allowJavascript", () => "allowJavascript" in BrowsingContext.prototype)
+      || missing("Services.obs.addObserver", () => typeof Services.obs.addObserver === "function"),
+    missing("Downloads.sys.mjs", () => typeof ${downloads}.getList === "function")
+      || missing("Download.prototype.finalize", () => typeof ${downloadCore}.prototype.finalize === "function")
+      || missing("NavigableManager.getIdForBrowsingContext", () => typeof ${navigables}.getIdForBrowsingContext === "function")
+      || missing("PathUtils.parent", () => typeof PathUtils.parent === "function")
+  ])
 })()`
 
-/** Finds the chrome context and checks the internals; a failure to reach either is reported as missing. */
-export const check = (state: State, version: string): Effect.Effect<Status> =>
-  Effect.gen(function*() {
+/**
+ * Finds the chrome context and checks the internals of each use; a failure to reach the chrome context, or to run
+ * script there, is reported as missing for both.
+ */
+export const check = (state: State, version: string): Effect.Effect<Access> => {
+  const both = (internal: string): Access => ({
+    scripts: { _tag: "Missing", internal, version, needs: scriptsNeed },
+    downloads: { _tag: "Missing", internal, version, needs: downloadsNeed }
+  })
+  return Effect.gen(function*() {
     const { contexts } = yield* state.send(BrowsingContext.getTree({ "moz:scope": "chrome", maxDepth: 0 }))
     const chrome = contexts.find((context) => context.url.startsWith("chrome://browser/"))
-    if (chrome === undefined) {
-      return { _tag: "Missing", internal: "the browser window's chrome context", version } as const
-    }
+    if (chrome === undefined) return both("the browser window's chrome context")
     const result = yield* state.send(
       Script.evaluate({ expression: checkScript, target: { context: chrome.context }, awaitPromise: false })
     )
-    if (result.type !== "success" || result.result.type !== "string") {
-      return { _tag: "Missing", internal: "script in the chrome context", version } as const
-    }
-    return result.result.value === ""
-      ? { _tag: "Present", chrome: chrome.context } as const
-      : { _tag: "Missing", internal: result.result.value, version } as const
-  }).pipe(Effect.catch(() =>
-    Effect.succeed<Status>({ _tag: "Missing", internal: "the browser window's chrome context", version })
-  ))
+    const answer = result.type === "success" && result.result.type === "string"
+      ? parsePair(result.result.value)
+      : undefined
+    if (answer === undefined) return both("script in the chrome context")
+    const status = (internal: string, needs: string): Status =>
+      internal === "" ? { _tag: "Present", chrome: chrome.context } : { _tag: "Missing", internal, version, needs }
+    return { scripts: status(answer[0], scriptsNeed), downloads: status(answer[1], downloadsNeed) }
+  }).pipe(Effect.catch(() => Effect.succeed(both("the browser window's chrome context"))))
+}
+
+const parsePair = (text: string): readonly [string, string] | undefined => {
+  try {
+    const value: unknown = JSON.parse(text)
+    if (!Array.isArray(value)) return undefined
+    const [scripts, downloads] = value as ReadonlyArray<unknown>
+    return value.length === 2 && typeof scripts === "string" && typeof downloads === "string"
+      ? [scripts, downloads]
+      : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/** The download to cancel, as BiDi's `downloadWillBegin` reported it and where Strider told Firefox to put it. */
+export interface DownloadMatch {
+  readonly context: string
+  readonly url: string
+  readonly timestamp: number
+  readonly folder: string
+}
+
+/**
+ * Discards a download in progress through Firefox's download list: `"canceled"` once it is, `"ended"` when it had
+ * already completed, which leaves its file alone, and otherwise how many downloads matched, when that isn't
+ * exactly one, so nothing is canceled. A download matches by the BiDi id of its tab, its URL, a target path directly
+ * in the folder Strider set, and its start time, which Firefox reports to BiDi as the event's timestamp.
+ * `Download.finalize(true)` removes its partial data, so Firefox reports it stopped and BiDi sends `downloadEnd`
+ * with `canceled`; `Download.cancel()` would keep the partial data as a paused download, which BiDi never ends.
+ */
+export const cancelDownload = (state: State, chrome: BrowsingContext.BrowsingContext, match: DownloadMatch) =>
+  state.send(Script.evaluate({
+    expression: `(async () => {
+  const navigables = ${navigables}
+  const list = await ${downloads}.getList(${downloads}.ALL)
+  const matches = (await list.getAll()).filter((download) => {
+    const bc = BrowsingContext.get(download.source.browsingContextId)
+    return bc != null && navigables.getIdForBrowsingContext(bc) === ${JSON.stringify(match.context)}
+      && download.source.url === ${JSON.stringify(match.url)}
+      && PathUtils.parent(download.target.path) === ${JSON.stringify(match.folder)}
+      && download.startTime.getTime() === ${match.timestamp}
+  })
+  if (matches.length !== 1) return String(matches.length)
+  if (matches[0].succeeded) return "ended"
+  await matches[0].finalize(true)
+  return "canceled"
+})()`,
+    target: { context: chrome },
+    awaitPromise: true
+  }))
 
 /** What a privileged script answered, for a defect that names it. */
 const answered = (result: Script.EvaluateResult) =>
