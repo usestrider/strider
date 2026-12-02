@@ -6257,3 +6257,50 @@ it.effect("ends a reload's hold on the cache before another navigation's command
     )
     assert.isEmpty(state.cache.reloads)
   }))
+
+it.effect("restores a reload hold after the next navigation's cache restore is interrupted", () =>
+  Effect.gen(function*() {
+    const restoring = yield* Deferred.make<void>()
+    let restores = 0
+    let nativeBypass = false
+    let navigatedWithBypass: boolean | undefined
+    const root = {
+      key: undefined,
+      send: Effect.fnUntraced(function*(command: Protocol.Command<string, unknown, unknown>) {
+        if (command.method === "network.setCacheBehavior") {
+          const bypass = (command.params as { cacheBehavior: string }).cacheBehavior === "bypass"
+          if (!bypass && ++restores === 1) {
+            yield* Deferred.succeed(restoring, undefined)
+            return yield* Effect.never
+          }
+          nativeBypass = bypass
+          return {}
+        }
+        if (command.method === "browsingContext.navigate") navigatedWithBypass = nativeBypass
+        return { navigation: command.method, url: "about:blank" }
+      }),
+      drainObserved: Effect.void
+    } as unknown as ProtocolClient.Session
+    const { page, state } = yield* withPage({}, {}, root)
+    yield* Navigation.reload(state, page.id, { ignoreCache: true })
+    const navigate = Navigation.navigate(state, page.id, "about:blank", {
+      referrer: Option.none(),
+      referrerPolicy: Option.none()
+    })
+    const interrupted = yield* navigate.pipe(Effect.forkChild)
+    yield* Deferred.await(restoring)
+    yield* Fiber.interrupt(interrupted)
+    yield* navigate
+    assert.isFalse(navigatedWithBypass, "The next navigation must reconcile an unanswered restore before dispatch")
+  }))
+
+it.effect("ends a reload hold when its successful reply has no navigation", () =>
+  Effect.gen(function*() {
+    const { page, state } = yield* withPage({
+      "network.setCacheBehavior": {},
+      "browsingContext.reload": { navigation: null, url: "about:blank" }
+    })
+    yield* Navigation.reload(state, page.id, { ignoreCache: true })
+    yield* state.buffer.flush
+    assert.isEmpty(state.cache.reloads, "A reply with no navigation leaves no load event to release the hold")
+  }))
