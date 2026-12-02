@@ -175,6 +175,8 @@ export interface RequestEntry {
   hop: NetworkRequest.HopId
   /** The last hop a response was reported for: WebKit can report one twice. */
   responded: NetworkRequest.HopId | undefined
+  /** The current hop's response headers as received, which say how its body was framed and coded. */
+  responseHeaders: Network.Headers | undefined
   url: string
   readonly frame: FrameEntry | undefined
   readonly navigation: NavigationEntry | undefined

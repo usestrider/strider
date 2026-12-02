@@ -206,7 +206,7 @@ export type HopEnd =
     readonly _tag: "Finished"
     /** The response's bytes as transferred, headers and all, where the backend reports them. */
     readonly transferBytes: Option.Option<number>
-    /** The response body's bytes as transferred, before decoding, where the backend reports them. */
+    /** The response body's own length, content-coded, without transfer framing, where the backend reports it. */
     readonly bodyBytes: Option.Option<number>
     readonly at: MonotonicInstant.MonotonicInstant
     /** The protocol, where the backend says it only now (WebKit). */
