@@ -12,6 +12,7 @@ import {
   Declaration,
   Device,
   Expect,
+  NetworkRequest,
   Page,
   PageClock,
   Pixels,
@@ -703,6 +704,28 @@ export const declarations = (
             )
             assert.deepStrictEqual(seen, [["PUT", "1", undefined, Option.some("changed")]])
             assert.deepStrictEqual(result, ["PUT", "1", null, "changed"])
+          }))
+        }), timeout)
+
+      it.effect("leaves a header a continue removes off the request and the headers it was sent with", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.route(`${origin}/echo*`, () =>
+              Route.continueWith(HttpClientRequest.removeHeader("x-removed")))
+            const request = yield* NetworkRequest.next(page, { url: `${origin}/echo` })
+            const result = yield* run(
+              page,
+              origin,
+              `const echo = await fetch('/echo', { headers: { 'x-removed': '1', 'x-kept': '1' } }).then((r) => r.json());
+               return [echo.headers['x-removed'] ?? null, echo.headers['x-kept'] ?? null]`
+            )
+            const sent = yield* NetworkRequest.headersSent(page, yield* request).pipe(Deadline.within("1 second"))
+            assert.deepStrictEqual(
+              [result, sent["x-removed"] ?? null, sent["x-kept"] ?? null],
+              [[null, "1"], null, "1"]
+            )
           }))
         }), timeout)
 
