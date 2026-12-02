@@ -4004,6 +4004,35 @@ describe("CDP request sizes opt-in", () => {
         assert.strictEqual(page.context.requestSizes?.size ?? 0, 0)
       }).pipe(Effect.scoped))
   }
+  for (const status of [200, 304]) {
+    it.effect(`counts a load that finishes before its response's ExtraInfo once that says it is the network's (${status})`, () =>
+      Effect.gen(function*() {
+        const { state, target, page, facts } = yield* withPage(session, false, true)
+        Object.assign(target, { page })
+        const handlers = Network.register(Kit.handlers<State.Event>())
+        const event = { state, target }
+        handlers.apply("Network.requestWillBeSent", sent(`${origin}/landed`), event)
+        handlers.apply("Network.responseReceived", { ...landed, hasExtraInfo: true }, event)
+        handlers.apply("Network.loadingFinished", { requestId: "R1", timestamp: 11, encodedDataLength: 281 }, event)
+        yield* state.buffer.flush
+        assert.isFalse(facts.some((fact) => fact._tag === "HopSizes" || fact._tag === "RequestFinished"))
+        handlers.apply("Network.requestWillBeSentExtraInfo", sentAs({}), event)
+        handlers.apply("Network.responseReceivedExtraInfo", received(status, {}), event)
+        yield* state.buffer.flush
+        const observed = facts.flatMap((fact) => fact._tag === "HopSizes" ? [fact.sizes] : [])
+        const finished = facts.flatMap((fact) => fact._tag === "RequestFinished" ? [fact] : [])
+        assert.strictEqual(finished.length, 1)
+        if (status === 200) {
+          assert.strictEqual(observed.length, 1)
+          assert.deepStrictEqual(observed[0]!.responseTransferSize, Option.some(281))
+          assert.deepStrictEqual(finished[0]!.transferBytes, Option.some(281))
+        } else {
+          assert.strictEqual(observed.length, 0)
+          assert.deepStrictEqual(finished[0]!.transferBytes, Option.none())
+        }
+      }).pipe(Effect.scoped))
+  }
+
   it.effect("invalidates decoded counts on session loss while preserving other sessions", () =>
     Effect.gen(function*() {
       const { state, target, page, facts } = yield* withPage(session, false, true)
