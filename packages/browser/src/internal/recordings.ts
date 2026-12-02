@@ -7,6 +7,7 @@
  */
 import * as Effect from "effect/Effect"
 import * as Zip from "effect/encoding/Zip"
+import type * as FileSystem from "effect/FileSystem"
 import * as Mime from "effect/http/Mime"
 import * as Option from "effect/Option"
 import type * as PlatformError from "effect/PlatformError"
@@ -104,6 +105,23 @@ export const write = (
   runtime: Runtime.Runtime,
   path: FilePath.Local,
   content: Uint8Array
+): Effect.Effect<FilePath.Local, WriteFailure> => writeWith(runtime, path, (fs) => fs.writeFile(path, content))
+
+/**
+ * Writes a file a piece at a time, creating the directories on the way to it, so the file is never whole in
+ * memory.
+ */
+export const writeStream = (
+  runtime: Runtime.Runtime,
+  path: FilePath.Local,
+  pieces: Iterable<Uint8Array>
+): Effect.Effect<FilePath.Local, WriteFailure> =>
+  writeWith(runtime, path, (fs) => Stream.run(Stream.fromIterable(pieces), fs.sink(path)))
+
+const writeWith = (
+  runtime: Runtime.Runtime,
+  path: FilePath.Local,
+  writeFile: (fs: FileSystem.FileSystem) => Effect.Effect<void, PlatformError.PlatformError>
 ): Effect.Effect<FilePath.Local, WriteFailure> =>
   Option.match(runtime.fileSystem, {
     onNone: () => Effect.fail({ path, hint: "The browser's layer was built without Effect's FileSystem" }),
@@ -116,7 +134,7 @@ export const write = (
           cause: error
         })),
         Effect.andThen(
-          fs.writeFile(path, content).pipe(
+          writeFile(fs).pipe(
             Effect.mapError((error): WriteFailure => ({ path, hint: error.message, cause: error }))
           )
         ),

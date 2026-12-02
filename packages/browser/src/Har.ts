@@ -9,10 +9,12 @@
  */
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
+import * as Iterable from "effect/Iterable"
 import * as Option from "effect/Option"
 import * as Predicate from "effect/Predicate"
 import * as Schema from "effect/Schema"
 import * as Scope from "effect/Scope"
+import * as Stream from "effect/Stream"
 import * as Deadline from "./Deadline.ts"
 import type * as Declaration from "./Declaration.ts"
 import * as Diagnostics from "./Diagnostics.ts"
@@ -410,7 +412,7 @@ export const record = (
             },
             { name: info.product, version: info.version }
           )
-          const text = yield* Schema.encodeEffect(HarLog.LogJson)(log).pipe(
+          const text = yield* HarLog.text(log).pipe(
             Effect.mapError((error): Recordings.WriteFailure => ({
               path: "",
               hint: `The HAR couldn't be encoded: ${error.message}`
@@ -430,12 +432,14 @@ export const record = (
             yield* Effect.forEach(targets, (file) => Recordings.write(runtime, file.path, file.content), {
               discard: true
             })
-            return yield* Recordings.write(runtime, resolved, new TextEncoder().encode(text))
+            return yield* Recordings.writeStream(runtime, resolved, encoded(text))
           }
-          const bytes = options.content === "attach"
-            ? yield* Recordings.zip([{ path: "har.har", content: text }, ...files])
-            : new TextEncoder().encode(text)
-          return yield* Recordings.write(runtime, resolved, bytes)
+          if (options.content === "attach") {
+            const content = yield* Stream.mkUint8Array(Stream.fromIterable(encoded(text)))
+            const bytes = yield* Recordings.zip([{ path: "har.har", content }, ...files])
+            return yield* Recordings.write(runtime, resolved, bytes)
+          }
+          return yield* Recordings.writeStream(runtime, resolved, encoded(text))
         }).pipe(
           Effect.mapError((failure) =>
             new HarError({
@@ -515,6 +519,12 @@ export const HarErrorReason = Schema.Union([
  * @since 0.1.0
  */
 export type HarErrorReason = typeof HarErrorReason.Type
+
+// A HAR's text as UTF-8, a piece at a time
+const encoded = (text: Iterable<string>): Iterable<Uint8Array> => {
+  const encoder = new TextEncoder()
+  return Iterable.map(text, (piece) => encoder.encode(piece))
+}
 
 const HarErrorTypeId = "~@usestrider/browser/Har/HarError"
 

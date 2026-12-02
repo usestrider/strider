@@ -159,6 +159,31 @@ export type Log = typeof Log.Type
 /** A HAR file's text, indented by two spaces as an export writes it. */
 export const LogJson = Schema.fromJsonString(Log, { space: 2 })
 
-/** A HAR file's text, indented by two spaces as an export writes it, in pieces whose concatenation is the file. */
+/**
+ * A HAR file's text, indented by two spaces as an export writes it, in pieces whose concatenation is the file: the
+ * header, each entry, and the closing brackets. A HAR with bodies embedded can be longer than the longest string the
+ * JavaScript engine allows, so it is never one string; only an entry is.
+ */
 export const text = (log: Log): Effect.Effect<Iterable<string>, Schema.SchemaError> =>
-  Effect.map(Schema.encodeEffect(LogJson)(log), (whole) => [whole])
+  Effect.map(Schema.encodeEffect(Log)(log), pieces)
+
+// JSON.stringify(value, null, 2) nested `depth` levels down; a JSON text has no raw line break in a string
+const nested = (value: unknown, depth: number): string =>
+  JSON.stringify(value, null, 2).replaceAll("\n", `\n${"  ".repeat(depth)}`)
+
+// What JSON.stringify(encoded, null, 2) writes, with `entries` written one at a time
+function* pieces(encoded: typeof Log.Encoded): Generator<string> {
+  const fields = Object.entries(encoded.log).filter(([, value]) => value !== undefined)
+  yield "{\n  \"log\": {"
+  for (const [index, [key, value]] of fields.entries()) {
+    yield `${index === 0 ? "" : ","}\n    ${JSON.stringify(key)}: `
+    if (key === "entries" && Array.isArray(value) && value.length > 0) {
+      yield "["
+      for (const [at, entry] of value.entries()) yield `${at === 0 ? "" : ","}\n      ${nested(entry, 3)}`
+      yield "\n    ]"
+    } else {
+      yield nested(value, 2)
+    }
+  }
+  yield fields.length === 0 ? "}\n}" : "\n  }\n}"
+}
