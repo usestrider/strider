@@ -7,7 +7,7 @@
       "url": "/docs/api/browser/Page#Page.close"
     }
   ],
-  "notes": "close({ runBeforeUnload: true }) runs the page's beforeunload handlers; a prompt answered with stay fails the close with CloseCanceled and keeps the page open. Unsupported on WebKit, whose Automation closes a page without asking it.",
+  "notes": "close({ runBeforeUnload: true }) runs the page's beforeunload handlers; a prompt answered with stay fails the close with CloseCanceled and keeps the page open. Unsupported on WebKit: WebKit answers leave for every page under automation, as WebDriver dismisses those prompts implicitly, so the prompt never opens and no handler can keep the page.",
   "capabilities": [
     "close.runBeforeUnload"
   ],
