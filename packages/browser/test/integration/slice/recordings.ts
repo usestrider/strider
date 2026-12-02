@@ -39,7 +39,7 @@ import * as os from "node:os"
 import * as path from "node:path"
 import { LocatorImpl } from "../../../src/internal/locator.ts"
 import { site } from "../adapter/harness.ts"
-import { fullySupports, keepsCutOffDocumentBody, supports } from "./capabilities.ts"
+import { fullySupports, keepsCutOffDocumentBody, reportsBlockedRequests, supports } from "./capabilities.ts"
 import { navigationFailure } from "./navigationFailure.ts"
 import { serve } from "./responseSecurity.ts"
 import * as SharedContext from "./sharedContext.ts"
@@ -147,6 +147,33 @@ interface HarEntry {
   readonly _incomplete?: boolean
 }
 
+/**
+ * Adds a script from `url` to the page, which the browser blocks before sending its request, and checks how the request
+ * ends: where the backend reports blocked requests, as failed, with `reason` on Chromium and some error text elsewhere;
+ * where it doesn't, the script's `error` event comes with no request reported for it.
+ */
+const blockedScript = Effect.fnUntraced(function*(name: string, page: Page.Page, url: string, reason: string) {
+  const ended = yield* NetworkRequestEnd.next(page, { url })
+  const sent = yield* NetworkRequest.next(page, { url }).pipe(Effect.flatten, Effect.forkScoped)
+  const outcome = yield* page.evaluateInMainWorld((src) =>
+    new Promise<string>((resolve) => {
+      const script = document.createElement("script")
+      script.src = src
+      script.onerror = () => resolve("error")
+      script.onload = () => resolve("load")
+      document.head.append(script)
+    }), url)
+  assert.strictEqual(outcome, "error")
+  if (!reportsBlockedRequests[name as keyof typeof reportsBlockedRequests]) {
+    assert.isUndefined(sent.pollUnsafe(), `${url} isn't reported`)
+    return
+  }
+  const end = yield* ended
+  assert(end._tag === "Failed", end._tag)
+  assert.isAbove(end.failure.errorText.length, 0)
+  if (name === "Chromium") assert.strictEqual(end.failure.errorText, reason)
+})
+
 export const recordings = (name: string, backend: Layer.Layer<Browser.Browser, unknown>) =>
   describe(`${name} recordings`, () => {
     layer(SharedContext.layer(backend), { excludeTestServices: true, timeout })((suite) => {
@@ -204,12 +231,8 @@ export const recordings = (name: string, backend: Layer.Layer<Browser.Browser, u
         Effect.scoped(Effect.gen(function*() {
           const page = yield* SharedContext.newPage
           const { origin } = yield* site
-          const ended = yield* NetworkRequestEnd.next(page, { url: `${origin}/script?js=1` })
-          yield* page.goto(`${origin}/strict-csp?html=${encodeURIComponent(`<script src="/script?js=1"></script>`)}`)
-          const end = yield* ended
-          assert(end._tag === "Failed", end._tag)
-          assert.isAbove(end.failure.errorText.length, 0)
-          if (name === "Chromium") assert.strictEqual(end.failure.errorText, "csp")
+          yield* page.goto(`${origin}/csp`)
+          yield* blockedScript(name, page, `http://localhost:${new URL(origin).port}/script?js=1`, "csp")
         })))
 
       it.effect("reports an HTTPS page's script over plain HTTP as failed, with its reason", () =>
@@ -217,20 +240,9 @@ export const recordings = (name: string, backend: Layer.Layer<Browser.Browser, u
           const served = yield* serve(true)
           const context = yield* Browser.newContext({ acceptInsecureCerts: true })
           const page = yield* context.newPage
-          // A host that isn't loopback, which browsers treat as secure; the block comes before its name resolves
-          const insecure = "http://mixed-content.invalid/script.js"
-          const ended = yield* NetworkRequestEnd.next(page, { url: insecure })
           yield* page.goto(`${served.origin}/`)
-          yield* page.evaluateInMainWorld((url) => {
-            const script = document.createElement("script")
-            script.src = url
-            document.head.append(script)
-            return true
-          }, insecure)
-          const end = yield* ended
-          assert(end._tag === "Failed", end._tag)
-          assert.isAbove(end.failure.errorText.length, 0)
-          if (name === "Chromium") assert.strictEqual(end.failure.errorText, "mixed-content")
+          // Not loopback, which browsers count as secure; the block comes before the name would resolve
+          yield* blockedScript(name, page, "http://mixed-content.invalid/script.js", "mixed-content")
         })))
 
       it.effect("reports request ends to a context subscription from a page opened after it", () =>
