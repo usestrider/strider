@@ -1,5 +1,6 @@
 // Renders the link-preview images with Strider: og.html to the site's public/og.png, and github.html to github.png,
-// which GitHub takes by hand, in the repository's settings under Social preview. The fonts come from the network.
+// which GitHub takes by hand, in the repository's settings under Social preview. The fonts come from the
+// site's Fontsource packages in node_modules.
 // CHROMIUM_PATH=/path/to/chromium pnpm --filter @usestrider/website social
 import { NodeRuntime, NodeServices } from "@effect/platform-node"
 import { Browser } from "@usestrider/browser"
