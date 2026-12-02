@@ -1141,6 +1141,45 @@ export const declarations = (
           }))
         }), timeout)
 
+      // What a fulfilled fetch's page reads: its status, its status text and its body
+      const fulfilled = Effect.fnUntraced(function*(response: HttpServerResponse.HttpServerResponse) {
+        const { origin } = yield* site
+        return yield* Effect.scoped(Effect.gen(function*() {
+          const page = yield* SharedContext.newPage
+          yield* page.route(`${origin}/json`, () =>
+            Route.fulfill(response))
+          return yield* run(
+            page,
+            origin,
+            `return fetch('/json').then(async (r) => [r.status, r.statusText, await r.text()])`
+          )
+        }))
+      })
+
+      it.effect("fulfills with the response's status text", () =>
+        Effect.gen(function*() {
+          const result = yield* fulfilled(HttpServerResponse.text("custom", { status: 422, statusText: "Custom Text" }))
+          assert.deepStrictEqual(result, [422, "Custom Text", "custom"])
+        }), timeout)
+
+      it.effect("fulfills a status without a status text with its standard phrase", () =>
+        Effect.gen(function*() {
+          const result = yield* fulfilled(HttpServerResponse.text("standard", { status: 422 }))
+          assert.deepStrictEqual(result, [422, "Unprocessable Content", "standard"])
+        }), timeout)
+
+      it.effect("fulfills an unassigned status, with the status text Unknown", () =>
+        Effect.gen(function*() {
+          const result = yield* fulfilled(HttpServerResponse.text("unassigned", { status: 430 }))
+          assert.deepStrictEqual(result, [430, "Unknown", "unassigned"])
+        }), timeout)
+
+      it.effect("fulfills an informational status", () =>
+        Effect.gen(function*() {
+          const result = yield* fulfilled(HttpServerResponse.text("informational", { status: 100 }))
+          assert.deepStrictEqual((result as ReadonlyArray<unknown>)[2], "informational")
+        }), timeout)
+
       it.effect("matches a URLPattern route, pausing only the URLs under its fixed prefix", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
