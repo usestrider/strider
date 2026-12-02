@@ -4483,14 +4483,26 @@ export const contents = (
         timeout
       )
 
-      it.effect("captures a mask after the page replaces IntersectionObserver", () =>
+      it.effect("checks the viewport after the page replaces IntersectionObserver", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
           yield* Effect.scoped(Effect.gen(function*() {
             const page = yield* SharedContext.newPage
-            yield* page.goto(fixtureUrl(origin, `<div id="inner">masked</div>`), { waitUntil: "load" })
-            const inner = page.locator("#inner")
-            yield* inner.count
+            // The button is inside the viewport but scrolled out of its scroller, so the click's viewport check
+            // observes it with the scroller's clipping expanded before scrolling it into view
+            yield* page.goto(
+              fixtureUrl(
+                origin,
+                `<style>body{margin:0}#s{position:absolute;left:20px;top:100px;width:240px;height:60px;overflow:auto}` +
+                  `#go{display:block;width:100px;height:24px;margin-top:120px}#tail{height:160px}</style>` +
+                  `<p id="seen">seen</p><div id="s"><button id="go">Go</button><div id="tail"></div></div>` +
+                  `<output id="out"></output><script>document.querySelector("#go").addEventListener("click", () => ` +
+                  `{ document.querySelector("#out").textContent = "clicked" })</script>`
+              ),
+              { waitUntil: "load" }
+            )
+            // The engine is in the page before the page replaces the constructor
+            yield* page.locator("#seen").count
             yield* page.evaluateInMainWorld(() => {
               Object.defineProperty(globalThis, "IntersectionObserver", {
                 value: class {
@@ -4501,7 +4513,9 @@ export const contents = (
                 configurable: true
               })
             })
-            yield* page.screenshot({ mask: [inner] })
+            yield* page.locator("#seen").pipe(Expect.toBeInViewport(), Deadline.within("5 seconds"))
+            yield* page.locator("#go").click().pipe(Deadline.within("5 seconds"))
+            assert.strictEqual(yield* page.locator("#out").readText, "clicked")
           }))
         }), timeout)
 
