@@ -44,6 +44,7 @@ import {
   cachesFetches,
   fullySupports,
   responseRouteInFlight,
+  screenFollowsViewport,
   status,
   supports,
   workerFetchesBypassCache
@@ -259,6 +260,57 @@ export const declarations = (
           yield* page.close()
           const gone = yield* read.viewportSize.pipe(Effect.flip)
           assert.strictEqual(gone._tag, "TargetGone")
+        })), timeout)
+
+      it.effect("gives the screen a declared viewport's size", () =>
+        Effect.scoped(Effect.gen(function*() {
+          if (!(yield* supports("emulation.viewport"))) {
+            return
+          }
+          const page = yield* SharedContext.newPage
+          yield* page.emulate({ viewport: { width: 500, height: 300 } })
+          const screen = page.evaluateInMainWorld(() =>
+            [window.screen.width, window.screen.height, window.screen.availWidth, window.screen.availHeight] as const
+          )
+          if (!screenFollowsViewport[name]) {
+            assert.notDeepEqual(yield* screen, [500, 300, 500, 300])
+            return
+          }
+          assert.deepStrictEqual(yield* screen, [500, 300, 500, 300])
+        })), timeout)
+
+      it.effect("turns a mobile viewport's screen by its shape: portrait when taller, landscape when wider", () =>
+        Effect.scoped(Effect.gen(function*() {
+          if (!(yield* supports("emulation.viewport.mobile"))) {
+            return
+          }
+          const { origin } = yield* site
+          const orientation = Effect.fnUntraced(function*(width: number, height: number) {
+            const page = yield* SharedContext.newPage
+            yield* page.emulate({ viewport: { width, height, mobile: true } })
+            yield* page.goto(fixtureUrl(origin, "<p>Turned</p>"))
+            return yield* page.evaluateInMainWorld(
+              () => [window.screen.orientation.type, Reflect.get(window, "orientation")]
+            )
+          })
+          assert.deepStrictEqual(yield* orientation(300, 400), ["portrait-primary", 0])
+          assert.deepStrictEqual(yield* orientation(400, 300), ["landscape-primary", 90])
+        })), timeout)
+
+      it.effect("fires orientationchange when a mobile page's viewport turns", () =>
+        Effect.scoped(Effect.gen(function*() {
+          if (!(yield* supports("emulation.viewport.mobile"))) {
+            return
+          }
+          const { origin } = yield* site
+          const page = yield* SharedContext.newPage
+          yield* page.emulate({ viewport: { width: 300, height: 400, mobile: true } })
+          yield* page.goto(fixtureUrl(
+            origin,
+            `<pre id="out">none</pre><script>addEventListener('orientationchange', () => { document.getElementById('out').textContent = String(window.orientation) })</script>`
+          ))
+          yield* page.emulate({ viewport: { width: 400, height: 300, mobile: true } })
+          yield* page.locator("#out").pipe(Expect.toHaveText("90"))
         })), timeout)
 
       // ── Viewport releases with a popup open ──

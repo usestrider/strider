@@ -177,3 +177,13 @@ export const reloadAsksFramesForFresh: Readonly<Record<"Chromium" | "Firefox" | 
   Firefox: true,
   WebKit: false
 }
+
+/**
+ * Whether a declared viewport gives `window.screen` its size: Firefox and stock WebKit leave the screen at the real
+ * window's.
+ */
+export const screenFollowsViewport: Readonly<Record<"Chromium" | "Firefox" | "WebKit", boolean>> = {
+  Chromium: true,
+  Firefox: false,
+  WebKit: false
+}
