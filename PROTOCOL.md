@@ -386,17 +386,21 @@ Adapter responsibilities:
   - CDP: out-of-process-iframe swaps (`frameDetached{swap}` followed by an iframe target), while prerender activation and its document/realm transfer are not implemented.
   - WebKit: provisional pages (`didCommitProvisionalTarget`).
   - BiDi: route events to sessions client-side, because the wire carries no subscription id. Navigation identities
-    are evidence, not logical navigation ids. Firefox can assign a delayed load to a newer start and then issue a
-    replacement start without a second document request. Correlate the replacement only when that load's timestamp
-    predates the active start or shares its millisecond, the resolution of Firefox's timestamps, its URL identifies the current document, the active navigation has a document request,
-    and no competing command reservation exists. The load can also arrive before the start of the identity it
-    names: when it is for the current document, including an initial document no navigation committed, and no
-    earlier than that document's commit, keep it on the navigable until the next start of any identity, known or
-    not, or the next commit. Count it only if that next start is its identity's own and no earlier. The destination URL
-    must also agree, but cannot establish continuity alone. A distinct document request for the replacement
-    identity establishes competition and splits it into a new logical navigation. Preserve the original request and single outcome across correlated identities;
-    reject starts older than an observed newer start or commit. Clear aliases and stale-load evidence when their
-    navigation and outstanding command correlation end, and on context removal. A committed document retains the
+    are evidence, not logical navigation ids. Firefox can restart a navigation under a newer identity, as after a
+    delayed load of the current document or over an interrupted load, without a second document request; the newer
+    identity commits the first one's response. Correlate a later start with the active navigation when it is the
+    only one, it has a document request, its destination URL agrees, and no competing command reservation exists.
+    A load stamped no later than a start of the identity it names, the same millisecond included (the resolution of
+    Firefox's timestamps), belongs to the document before that start, not to the navigation.
+    The destination cannot establish continuity alone. A distinct document request for the replacement
+    identity establishes competition and splits it into a new logical navigation, whether it arrives after the
+    identity's start or before it, when the start takes it as its own. Preserve the original request and single outcome across correlated identities;
+    reject starts older than an observed newer start or commit. Clear aliases when their
+    navigation and outstanding command correlation end, and on context removal. Firefox can also commit the error
+    page of a failed navigation it was still loading under the identity of the navigation that overlaps it, and then
+    commit that navigation's own document under the same identity: an error page whose destination is the failed
+    navigation's, and none of the identity's own (its URL or a hop of its document request, redirects included), is
+    the failed navigation's document, and the identity stays pending until its own commit. A committed document retains the
     correlated start bounds for readiness until it is replaced; the retained completed failure keeps its identities
     until error-document attribution is settled.
 - **The initialization gate** (a `Latch`). Configure a target before its scripts run, then publish it as Ready:

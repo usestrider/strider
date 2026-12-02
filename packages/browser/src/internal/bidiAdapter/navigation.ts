@@ -105,25 +105,11 @@ const readiness = (
     // Firefox stamps a delayed old-document load with the current navigation's identity.
     // Its timestamp, not its arrival or a matching destination URL, proves it predates that start. Firefox's
     // timestamps are whole milliseconds, so a load stamped in the same millisecond as the start counts as before it.
-    if (
-      readiness === "complete" && document.navigation !== bidi && params.url === document.url &&
-      (document.committedAt === undefined || params.timestamp >= document.committedAt)
-    ) {
-      navigation.staleLoad = document.id
-    }
     return
   }
   if (bidi !== null) {
     const documentStart = document.navigationStarts?.get(bidi)
     if (documentStart !== undefined && params.timestamp < documentStart) return
-    // The same delayed load can arrive before the start of the identity it names: keep it for that start.
-    if (
-      navigation === undefined && documentStart === undefined && document.navigation !== bidi &&
-      readiness === "complete" && params.url === document.url &&
-      (document.committedAt === undefined || params.timestamp >= document.committedAt)
-    ) {
-      document.navigable.staleLoad = { bidi, timestamp: params.timestamp, document: document.id }
-    }
     if (document.navigation !== undefined && document.navigation !== bidi && documentStart === undefined) return
   }
   if (readiness === "interactive" && document.complete) {
@@ -139,9 +125,9 @@ const readiness = (
 const committed = (state: State, navigable: NavigableEntry, params: BrowsingContext.NavigationInfo) => {
   const url = params.url ?? ""
   const bidi = params.navigation ?? `committed:${navigable.bidi}:${url}`
-  // A duplicate commit for the current document is not another document or outcome.
-  if (navigable.document?.navigation === bidi) return
-  navigable.staleLoad = undefined
+  // A duplicate commit for the current document is not another document or outcome; the same identity committing
+  // another URL is (see the earlier error page below).
+  if (navigable.document?.navigation === bidi && navigable.document.url === url) return
   const isError = errorPage(url)
   const known = state.navigations.get(bidi)
   const bound = navigable.commandNavigations.has(bidi)
@@ -150,6 +136,27 @@ const committed = (state: State, navigable: NavigableEntry, params: BrowsingCont
     (rejected.bidi === bidi || (bidi !== null && rejected.aliases?.has(bidi)) ||
       (rejected.bidi === undefined && navigable.navigationCommands.size === 0 &&
         Kit.normalize(rejected.url) === Kit.normalize(intended(url))))
+  if (
+    isError && known !== undefined && !known.ended && rejected !== undefined && rejected.id !== known.id &&
+    !known.destinations.has(Kit.normalize(intended(url))) &&
+    Kit.normalize(intended(url)) === Kit.normalize(rejected.url)
+  ) {
+    // Firefox can commit the error page of an earlier navigation it was still loading under the identity of the
+    // one that overlaps it, then commit that one's own document under the same identity. An error page for the
+    // earlier failure's destination, and for none of this navigation's own (its URL or a redirect hop), is the
+    // earlier one's document.
+    commit(
+      state,
+      navigable,
+      url,
+      originOf(url),
+      { _tag: "ErrorPage", navigation: rejected.id },
+      bidi,
+      "bidi:browsingContext.navigationCommitted"
+    )
+    navigable.failedNavigation = undefined
+    return
+  }
   if (isError && known === undefined && !bound) {
     if (
       navigable.pendingTerminals.some((event) =>
@@ -214,8 +221,6 @@ const failed = (state: State, navigable: NavigableEntry, params: BrowsingContext
 }
 
 const started = (state: State, navigable: NavigableEntry, params: BrowsingContext.NavigationInfo) => {
-  const early = navigable.staleLoad
-  navigable.staleLoad = undefined
   if (params.navigation === null || state.navigations.has(params.navigation)) return
   const pending = [...new Set(navigable.navigations.values())].filter((entry) => !entry.ended && !entry.sameDocument)
   // Delivery can lag behind a newer start or a commit; old starts cannot replace newer work.
@@ -223,19 +228,22 @@ const started = (state: State, navigable: NavigableEntry, params: BrowsingContex
     (navigable.document?.committedAt !== undefined && params.timestamp < navigable.document.committedAt) ||
     pending.some((entry) => [...entry.starts.values()].some((timestamp) => params.timestamp < timestamp))
   ) return
+  // A document request this identity sent before its start is its own, so it separates it from any other
+  // pending navigation to the same URL, which would otherwise take this start as its restart
+  const early = navigable.earlyDocumentRequests.get(params.navigation)
+  navigable.earlyDocumentRequests.delete(params.navigation)
   const previous = pending.length === 1 ? pending[0] : undefined
-  const staleDocument = previous?.staleLoad
-  for (const entry of pending) entry.staleLoad = undefined
   if (
-    previous !== undefined && staleDocument !== undefined && staleDocument === navigable.document?.id &&
-    previous.documentHop !== undefined && navigable.expected.list.length === 0 &&
+    early === undefined &&
+    previous !== undefined && previous.documentHop !== undefined && navigable.expected.list.length === 0 &&
     navigable.commandNavigations.size === 0 && navigable.navigationCommands.size <= 1 &&
     (navigable.navigationCommands.size === 0 || navigable.navigationCommands.has(previous.id)) &&
     params.timestamp > Math.max(...previous.starts.values()) &&
     Kit.normalize(previous.url) === Kit.normalize(intended(params.url ?? ""))
   ) {
-    // A delayed load can make Firefox allocate another wire identity without another document request.
-    // Correlate provisionally: a distinct document request for this identity separates it again.
+    // Firefox can restart a navigation under another wire identity without another document request, as after
+    // a delayed old-document load or over an interrupted load; that identity then commits the first one's
+    // response. Correlate provisionally: a distinct document request for this identity separates it again.
     previous.starts.set(params.navigation, params.timestamp)
     navigable.navigations.set(params.navigation, previous)
     state.navigations.set(params.navigation, previous)
@@ -251,10 +259,11 @@ const started = (state: State, navigable: NavigableEntry, params: BrowsingContex
     false
   )
   navigation.starts.set(params.navigation, params.timestamp)
-  if (
-    early !== undefined && early.bidi === params.navigation && early.timestamp <= params.timestamp &&
-    early.document === navigable.document?.id
-  ) navigation.staleLoad = early.document
+  if (early !== undefined) {
+    early.request.navigation = navigation
+    navigation.documentHop = early.request.hop
+    for (const url of early.urls) navigation.destinations.add(url)
+  }
 }
 
 /** Resolves attribution only; no deferred event can start a competing navigation or commit a document. */
@@ -300,7 +309,6 @@ const resolveTerminals = (state: State, navigable: NavigableEntry) => {
       navigable.navigations.delete(bidi)
       if (state.navigations.get(bidi) === navigation) state.navigations.delete(bidi)
       navigation.starts.clear()
-      navigation.staleLoad = undefined
     }
   }
 }

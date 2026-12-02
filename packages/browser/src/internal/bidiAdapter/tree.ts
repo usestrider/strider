@@ -101,7 +101,6 @@ export const endNavigation = (
     const commandEnd = navigation.navigable.commandEnds.get(navigation.id)
     if (commandEnd !== undefined) Deferred.doneUnsafe(commandEnd, Effect.void)
     navigation.starts.clear()
-    navigation.staleLoad = undefined
     // Outstanding commands and their unresolved terminal correlations still need this identity.
     if (navigation.navigable.navigationCommands.size > 0 || navigation.navigable.pendingTerminals.length > 0) return
     for (const [bidi, entry] of navigation.navigable.navigations) {
@@ -132,12 +131,11 @@ export const removeNavigable = (
     navigable.commandNavigations.clear()
     navigable.pendingTerminals.length = 0
     navigable.failedNavigation = undefined
-    navigable.staleLoad = undefined
+    navigable.earlyDocumentRequests.clear()
     navigable.expected.list.length = 0
     for (const [bidi, navigation] of navigable.navigations) {
       navigation.ended = true
       navigation.starts.clear()
-      navigation.staleLoad = undefined
       if (state.navigations.get(bidi) === navigation) state.navigations.delete(bidi)
     }
     navigable.navigations.clear()
@@ -258,6 +256,7 @@ export const startNavigation = (
     sameDocument,
     traversal: initiatedAs === "traversal",
     documentHop: undefined,
+    destinations: new Set([Kit.normalize(url)]),
     status: undefined,
     ended: false
   }
@@ -348,6 +347,7 @@ export const addNavigable = (state: State, info: {
     failedNavigation: undefined,
     past: new Map(),
     navigations: new Map(),
+    earlyDocumentRequests: new Map(),
     removed: false
   }
   state.navigables.set(info.context, navigable)
