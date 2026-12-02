@@ -291,7 +291,8 @@ let staged = 0
 /**
  * Runs `use` with `parts` staged in a realm's helper under a new key, which it is given. The parts belong to the
  * upload: when staging or `use` fails or is interrupted, they are released, as cleanup no deadline cuts short, and
- * the helper drops any part of them still on its way. `use` takes them once it reaches the page.
+ * the helper drops any part of them still on its way. `use` takes them once it reaches the page. The release runs
+ * apart from the caller, which never waits on it: a page whose thread is busy answers neither the upload nor it.
  */
 const withStaged = <A, E, R>(
   state: State,
@@ -316,11 +317,15 @@ const withStaged = <A, E, R>(
     }).pipe(on), { concurrency, discard: true }).pipe(
       Effect.andThen(use(key)),
       Effect.onExit((exit) =>
-        Exit.isSuccess(exit) ? Effect.void : Runtime.callFunctionOn({
-          objectId: helper as Runtime.RemoteObjectId,
-          functionDeclaration: Utility.release,
-          arguments: [{ value: key }]
-        }).pipe(on, Effect.ignore, Operation.detached)
+        Exit.isSuccess(exit) ? Effect.void : Effect.sync(() =>
+          state.buffer.start(
+            Runtime.callFunctionOn({
+              objectId: helper as Runtime.RemoteObjectId,
+              functionDeclaration: Utility.release,
+              arguments: [{ value: key }]
+            }).pipe(on, Operation.detached)
+          )
+        )
       )
     )
 }
