@@ -1660,6 +1660,33 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
         timeout
       )
 
+      // An explicit position far inside an element larger than the viewport is scrolled into view itself, in the
+      // page and in a scrolling container. At (1900, 1910) of a 6000 px button, none of the element's alignments
+      // (start, center, end) brings the point into view.
+      for (const scroller of ["page", "container"] as const) {
+        it.effect(
+          `scrolls an explicit position on a large element into view: ${scroller}`,
+          () =>
+            Effect.scoped(Effect.gen(function*() {
+              // A default button: border-box sizing, its own padding, and the body's margin
+              const button = `<button id="go" style="width:6000px;height:6000px;border-width:8px">Go</button>`
+              const { url } = yield* fixture(() =>
+                `<!doctype html>${
+                  scroller === "container"
+                    ? `<div style="width:200px;height:200px;overflow:auto">${button}</div>`
+                    : button
+                }<output id="out"></output><script>go.onclick=e=>out.textContent=JSON.stringify({trusted:e.isTrusted,x:e.offsetX,y:e.offsetY})</script>`
+              )
+              const page = yield* SharedContext.newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              yield* page.locator("#go").click({ position: { x: 1900, y: 1910 } }).pipe(Deadline.within("1 second"))
+              const click = JSON.parse(yield* page.locator("#out").readText)
+              assert.deepStrictEqual(click, { trusted: true, x: 1900, y: 1910 })
+            })),
+          timeout
+        )
+      }
+
       for (const clipping of ["overflow:clip", "contain:paint"] as const) {
         it.effect(
           `viewport check alone does not scroll unrelated scrollers for ${clipping}`,
