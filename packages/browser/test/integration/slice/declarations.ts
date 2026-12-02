@@ -728,6 +728,77 @@ export const declarations = (
           }))
         }), timeout)
 
+      it.effect("sends the browser's cookie when a continue sets Cookie", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const context = yield* Browser.newContext()
+            yield* context.cookies.set({ name: "original", value: "value", scope: { url: origin } })
+            const page = yield* context.newPage
+            yield* page.route(`${origin}/echo*`, () =>
+              Route.continueWith(HttpClientRequest.setHeader("cookie", "overridden=value")))
+            const result = yield* run(
+              page,
+              origin,
+              `return fetch('/echo').then((r) => r.json()).then((r) => r.headers.cookie ?? null)`
+            )
+            assert.strictEqual(result, "original=value")
+          }))
+        }), timeout)
+
+      it.effect("sends a cookie set while the route ran when a continue changes another header", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const context = yield* Browser.newContext()
+            yield* context.cookies.set({ name: "foo", value: "v1", scope: { url: origin } })
+            const page = yield* context.newPage
+            yield* page.route(`${origin}/echo*`, () =>
+              Effect.gen(function*() {
+                yield* page.context.cookies.set({ name: "foo", value: "v2", scope: { url: origin } })
+                return yield* Route.continueWith(HttpClientRequest.setHeader("x-other", "1"))
+              }))
+            const result = yield* run(
+              page,
+              origin,
+              `return fetch('/echo').then((r) => r.json()).then((r) => [r.headers.cookie ?? null, r.headers['x-other'] ?? null])`
+            )
+            assert.deepStrictEqual(result, ["foo=v2", "1"])
+          }))
+        }), timeout)
+
+      it.effect("sends a cross-origin fetch's Origin when a continue removes it", () =>
+        Effect.gen(function*() {
+          const { crossSite, origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.route(`${crossSite}/echo*`, () =>
+              Route.continueWith(HttpClientRequest.removeHeader("origin")))
+            const result = yield* run(
+              page,
+              origin,
+              `return fetch('${crossSite}/echo').then((r) => r.json()).then((r) => r.headers.origin ?? null)`
+            )
+            assert.strictEqual(result, origin)
+          }))
+        }), timeout)
+
+      it.effect("doesn't send a Trailer header a continue sets", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.route(`${origin}/echo*`, () =>
+              Route.continueWith(HttpClientRequest.setHeader("trailer", "baz")))
+            const result = yield* run(
+              page,
+              origin,
+              `return fetch('/echo').then((r) => r.json()).then((r) => r.headers.trailer ?? null)`
+            )
+            assert.strictEqual(result, null)
+          }))
+        }), timeout)
+
       it.effect("removes a body supplied by an earlier route before continuing", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
