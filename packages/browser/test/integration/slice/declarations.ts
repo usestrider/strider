@@ -12,6 +12,7 @@ import {
   Declaration,
   Device,
   Expect,
+  NetworkResponse,
   Page,
   PageClock,
   Pixels,
@@ -1467,6 +1468,28 @@ export const declarations = (
           }),
         timeout
       )
+
+      it.effect("delivers the authenticated response's decoded body to a subscription across a credentials retry", () =>
+        Effect.gen(function*() {
+          if (name === "WebKit") {
+            return
+          }
+          const { origin } = yield* site
+          const page = yield* Browser.newPage({
+            httpCredentials: { origin, username: "strider", password: Redacted.make("secret") }
+          })
+          const next = yield* NetworkResponse.next(page, {
+            url: `${origin}/auth`,
+            body: (message) =>
+              message.text
+          })
+          yield* page.goto(`${origin}/auth`)
+          const response = yield* next.pipe(Deadline.within("5 seconds"))
+          assert.deepStrictEqual({ status: response.status, signedIn: response.body.includes("signed in") }, {
+            status: 200,
+            signedIn: true
+          })
+        }), timeout)
 
       it.effect("authenticates a dedicated worker request with context HTTP credentials", () =>
         Effect.gen(function*() {
