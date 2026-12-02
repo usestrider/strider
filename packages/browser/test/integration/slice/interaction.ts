@@ -3213,26 +3213,30 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
 
       // An input that wasn't focused takes the keys at the start of its value, whatever selection it kept from
       // before or a browser makes as it gains focus.
-      it.effect("press and pressSequentially type at the start of an input that wasn't focused", () =>
-        Effect.gen(function*() {
-          const { url } = yield* fixture(() =>
-            `<input id="kept" value="hello"><input id="keptSequence" value="hello"><input id="fresh" value="hello"><input id="freshSequence" value="hello"><button id="away">away</button><script>for (const id of ["kept", "keptSequence"]) { const input = document.getElementById(id); input.focus(); input.setSelectionRange(2, 4) } document.getElementById("away").focus()</script>`
-          )
-          yield* Effect.scoped(Effect.gen(function*() {
-            const page = yield* newPage
-            yield* page.goto(url, { waitUntil: "load" })
-            yield* page.locator("#kept").press("w")
-            yield* page.locator("#keptSequence").pressSequentially("world")
-            yield* page.locator("#fresh").press("w")
-            yield* page.locator("#freshSequence").pressSequentially("world")
-            assert.deepStrictEqual({
-              kept: yield* page.locator("#kept").readValue,
-              keptSequence: yield* page.locator("#keptSequence").readValue,
-              fresh: yield* page.locator("#fresh").readValue,
-              freshSequence: yield* page.locator("#freshSequence").readValue
-            }, { kept: "whello", keptSequence: "worldhello", fresh: "whello", freshSequence: "worldhello" })
-          }))
-        }), timeout)
+      it.effect(
+        "press and pressSequentially type at the start of an input that wasn't focused",
+        () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<input id="kept" value="hello"><input id="keptSequence" value="hello"><input id="fresh" value="hello"><input id="freshSequence" value="hello"><button id="away">away</button><script>for (const id of ["kept", "keptSequence"]) { const input = document.getElementById(id); input.focus(); input.setSelectionRange(2, 4) } document.getElementById("away").focus()</script>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              yield* page.locator("#kept").press("w")
+              yield* page.locator("#keptSequence").pressSequentially("world")
+              yield* page.locator("#fresh").press("w")
+              yield* page.locator("#freshSequence").pressSequentially("world")
+              assert.deepStrictEqual({
+                kept: yield* page.locator("#kept").readValue,
+                keptSequence: yield* page.locator("#keptSequence").readValue,
+                fresh: yield* page.locator("#fresh").readValue,
+                freshSequence: yield* page.locator("#freshSequence").readValue
+              }, { kept: "whello", keptSequence: "worldhello", fresh: "whello", freshSequence: "worldhello" })
+            }))
+          }),
+        timeout
+      )
 
       // JavaScript callers bypass the string type, including inside Redacted.
       for (
