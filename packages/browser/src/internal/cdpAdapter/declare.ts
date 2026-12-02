@@ -814,12 +814,16 @@ export const configureTarget = Effect.fnUntraced(
     }
     yield* applyIntercepts(state, target, page, setup?.send)
     yield* keepBodies(state, target, placement(page), setup?.send)
-    if (state.registry.fileChooser(placement(page)) && target.kind === "page") {
+    // An out-of-process frame's chooser opens in its own target, which intercepts it as a page's does
+    if (state.registry.fileChooser(placement(page)) && choosesFiles(target)) {
       const command = Page.setInterceptFileChooserDialog({ enabled: true })
       yield* setup === undefined ? command.pipe(Protocol.on(target.session)) : setup.send(command)
     }
   }
 )
+
+/** A target whose documents open file choosers: a page, or an out-of-process frame. */
+const choosesFiles = (target: TargetEntry) => target.kind === "page" || target.kind === "iframe"
 
 const targetsInScope = (state: State, scope: Adapter.DeclarationScope) =>
   [...state.targets.values()].filter((target) => {
@@ -858,7 +862,7 @@ const applyToTarget = (state: State, declaration: Adapter.Declaration, target: T
         )
       )
     case "FileChooser":
-      return target.kind === "page"
+      return choosesFiles(target)
         ? Page.setInterceptFileChooserDialog({ enabled: state.registry.fileChooser(placement(page)) }).pipe(
           Protocol.on(target.session)
         ) :
@@ -985,7 +989,7 @@ export const restoreContext = (state: State, context: ContextEntry) => {
             ? workerIntercepts(state, target).pipe(releaseErrors)
             : applyIntercepts(state, target, target.page!).pipe(releaseErrors),
           applyCache(state, target).pipe(releaseErrors),
-          target.kind === "page"
+          choosesFiles(target)
             ? Page.setInterceptFileChooserDialog({
               enabled: state.registry.fileChooser(placement(target.page!))
             }).pipe(Protocol.on(target.session), releaseErrors)

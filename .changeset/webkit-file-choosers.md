@@ -10,3 +10,6 @@ that isn't in the document are refused (`fileChooser.detachedInput`).
 
 On every backend, a handler's decision that the browser refuses now cancels the chooser and is reported as an
 `AutoResolution`; it used to leave the chooser undecided and unreported.
+
+On Chromium, a chooser opened by an input in a cross-site frame is now reported and answered; it used to open
+unintercepted, so no handler saw it.
