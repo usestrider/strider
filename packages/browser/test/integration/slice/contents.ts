@@ -3660,6 +3660,35 @@ export const contents = (
           }))
         }), timeout)
 
+      it.effect("keeps a frame's refs when an earlier frame is removed", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(fixtureUrl(
+              origin,
+              `<iframe id="one" title="One" src="${
+                fixtureUrl(origin, counter("One"))
+              }"></iframe><iframe id="two" title="Two" src="${fixtureUrl(origin, counter("Two"))}"></iframe>`
+            ))
+            yield* page.frame(page.locator("#one")).getByRole("heading").pipe(Expect.toHaveText("One"))
+            yield* page.frame(page.locator("#two")).getByRole("heading").pipe(Expect.toHaveText("Two"))
+            const addInTwo =
+              /- iframe "Two" \[ref=e\d+\]:\n {4}- heading "Two" \[level=1\] \[ref=\w+\]\n {4}- button "Add" \[ref=(\w+)\]/
+            const before = yield* page.snapshot()
+            const kept = addInTwo.exec(before.text)?.[1]
+            assert.isDefined(kept, before.text)
+            yield* page.evaluateInMainWorld(() =>
+              document.getElementById("one")!.remove()
+            )
+            yield* page.locator("#one").pipe(Expect.toHaveCount(0))
+            const after = yield* page.snapshot()
+            assert.strictEqual(addInTwo.exec(after.text)?.[1], kept, after.text)
+            yield* after.ref(Snapshot.RefId.make(kept!)).click()
+            yield* page.frame(page.locator("#two")).locator("#count").pipe(Expect.toHaveText("1"))
+          }))
+        }), timeout)
+
       it.effect("matches structure with toMatchAria, waiting in the page (call site 16)", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
