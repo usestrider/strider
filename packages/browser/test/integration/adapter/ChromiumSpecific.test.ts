@@ -1968,6 +1968,40 @@ describe("Chromium adapter, CDP only", () => {
         timeout
       )
 
+      it.effect(
+        "connects to a browser with a crashed tab and lists its live pages",
+        () =>
+          Effect.gen(function*() {
+            const { launched } = yield* ChromiumLauncher.launchWithPort({ executablePath: executable })
+            const { port, browserPath } = yield* DevToolsActivePort.read(launched.userDataDir)
+            const other = yield* CdpConnection.make(yield* Transport.webSocket(`ws://127.0.0.1:${port}${browserPath}`))
+            const crashed = yield* other.browser.subscribe(Target.targetCrashed)
+            yield* Target.setDiscoverTargets({ discover: true }).pipe(Protocol.on(other.browser))
+            const { targetId } = yield* Target.createTarget({ url: "about:blank" }).pipe(Protocol.on(other.browser))
+            const { sessionId } = yield* Target.attachToTarget({ targetId, flatten: true }).pipe(
+              Protocol.on(other.browser)
+            )
+            // Page.crash can remain pending until cleanup, so wait for the crash rather than its reply. Chromium
+            // refuses it while the page has a navigation pending, so the tab stays on about:blank.
+            yield* Page.crash().pipe(Protocol.on(yield* other.session(sessionId)), Effect.exit, Effect.forkChild)
+            yield* crashed.pipe(Stream.filter((event) => event.targetId === targetId), Stream.runHead)
+            const { targetInfos } = yield* Target.getTargets({}).pipe(Protocol.on(other.browser))
+            // The launched tab, and the crashed one, which the browser still lists
+            assert.lengthOf(targetInfos.filter((info) => info.type === "page"), 2)
+            // The second connection lists only the launched tab, and reads it
+            const urls = yield* Effect.gen(function*() {
+              const browser = yield* Browser.Browser
+              return yield* Effect.forEach(yield* browser.pages, (page) => page.url)
+            }).pipe(
+              Effect.provide(Chromium.layerConnect(`http://127.0.0.1:${port}`)),
+              Effect.timeoutOption("10 seconds")
+            )
+            assert(Option.isSome(urls), "the connection didn't list and read its pages within 10 seconds")
+            assert.deepStrictEqual(urls.value, ["about:blank"])
+          }),
+        timeout
+      )
+
       it.effect("replays browser console entries when attaching to a loaded page", () =>
         Effect.gen(function*() {
           const { launched, transport } = yield* ChromiumLauncher.launchWithPort({ executablePath: executable })
