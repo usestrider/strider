@@ -116,7 +116,7 @@ const decidePrompt = Effect.fnUntraced(function*(
   { context, handler, obligation, page, policy, prompt }: Extract<Obligation, { readonly _tag: "Prompt" }>
 ) {
   if (Option.isSome(handler)) {
-    const decision = yield* handler.value.decide(prompt)
+    const decision = yield* handler.value.decide(prompt, obligation)
     if (Option.isSome(decision)) {
       yield* fold.deciding(prompt.prompt, { _tag: "Handler" })
       const sent = yield* Effect.exit(adapter.resolve(obligation, decision.value))
@@ -178,8 +178,11 @@ const decideChooser = Effect.fnUntraced(function*(
   { chooser, context, handler, obligation, owned, page }: Extract<Obligation, { readonly _tag: "FileChooser" }>
 ) {
   if (Option.isSome(handler)) {
-    const decision = yield* handler.value.decide(chooser)
+    const decision = yield* handler.value.decide(chooser, obligation)
     if (Option.isSome(decision)) {
+      // A handler's files are set under its deadline, as part of its decision, which leaves nothing to send; a
+      // refusal there fails the handler, which reports it, and the chooser is canceled below
+      if (decision.value._tag === "SetFiles") return
       const sent = yield* Effect.exit(adapter.resolve(obligation, decision.value))
       const why = refused(sent)
       if (Option.isNone(why)) return

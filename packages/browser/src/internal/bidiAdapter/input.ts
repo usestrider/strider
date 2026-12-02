@@ -454,11 +454,16 @@ export const dispatchInput = Effect.fnUntraced(
 export const setInputFiles = Effect.fnUntraced(
   function*(state: State, node: Adapter.NodeBinding, files: ReadonlyArray<string>) {
     const document = yield* documentOf(state, node.document)
-    yield* Kit.protocol(state.send(Input.setFiles({
+    yield* state.send(Input.setFiles({
       context: document.navigable.bidi,
       element: { sharedId: node.binding as Script.SharedId },
       files: [...files]
-    })))
+    })).pipe(Effect.mapError((error) =>
+      // Firefox builds each file from its path and has no branch for a folder (Firefox 158.0)
+      error.reason._tag === "Unsupported" && error.reason.description?.includes("NS_ERROR_FILE_IS_DIRECTORY")
+        ? Kit.unsupported("upload.folders", "WebDriver BiDi's input.setFiles takes files only")
+        : Kit.protocolError(error)
+    ))
   }
 )
 

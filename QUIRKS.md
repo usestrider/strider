@@ -106,6 +106,7 @@ An entry with no marker is open.
 - *Seen:* PROTOCOL.md, History and restores.
 - *We:* send it only to bypass the cache, which then fails as `Unsupported`.
 - *Reconsider:* when Firefox supports it.
+- **Resolved**: a reload never sends `ignoreCache`. One past the cache sets its page's `network.setCacheBehavior` to `bypass` until the command answers, then back to what the page's declarations say, on every exit, and logs a warning when that restore fails. A setting is recorded only once Firefox answers it, so one an interrupted command may have applied is sent again. Firefox fixes a reload's cache flags as it starts it, so the document and what it loads are fetched with `cache-control: no-cache`, and the next plain reload revalidates (Firefox 158.0).
 
 **Q15. Firefox renders JSON in a viewer with a `resource://devtools` realm** (Browser).
 - *Seen:* BiDi probe findings.

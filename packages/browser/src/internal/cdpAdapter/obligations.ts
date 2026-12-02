@@ -6,7 +6,6 @@ import * as Effect from "effect/Effect"
 import * as Headers from "effect/http/Headers"
 import * as Option from "effect/Option"
 import * as Redacted from "effect/Redacted"
-import * as DOM from "../../cdp/DOM.ts"
 import * as Fetch from "../../cdp/Fetch.ts"
 import * as Network from "../../cdp/Network.ts"
 import * as Page from "../../cdp/Page.ts"
@@ -19,6 +18,7 @@ import * as Declarations from "../declarations.ts"
 import * as Proxy from "../proxy.ts"
 import * as Urls from "../urls.ts"
 import { carryIntercepts } from "./declare.ts"
+import * as Input from "./input.ts"
 import { failReasons, fetchHeaders, postData, resourceTypes } from "./mapping.ts"
 import {
   credentialsScope,
@@ -338,7 +338,13 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       if (target === undefined || frame === undefined) return
       const obligation = state.ids.obligation()
       const backendNodeId = params.backendNodeId as number | undefined
-      state.obligations.set(obligation, { _tag: "FileChooser", id: obligation, target, backendNodeId })
+      state.obligations.set(obligation, {
+        _tag: "FileChooser",
+        id: obligation,
+        target,
+        document: frame.document,
+        backendNodeId
+      })
       state.buffer.emit({
         _tag: "ObligationOpened",
         obligation,
@@ -512,13 +518,10 @@ export const resolve = Effect.fnUntraced(
       }
       case "FileChooser": {
         state.obligations.delete(id)
-        if (decision._tag === "SetFiles" && obligation.backendNodeId !== undefined) {
-          yield* Kit.protocol(
-            DOM.setFileInputFiles({
-              files: [...decision.files],
-              backendNodeId: obligation.backendNodeId as DOM.BackendNodeId
-            }).pipe(on)
-          )
+        if (
+          decision._tag === "SetFiles" && obligation.backendNodeId !== undefined && obligation.document !== undefined
+        ) {
+          yield* Input.setFileInputFiles(state, obligation.document, obligation.backendNodeId, decision.files)
         }
         yield* state.buffer.run(() =>
           state.buffer.emit({

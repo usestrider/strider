@@ -56,6 +56,9 @@ const html = (response: http.ServerResponse, body: string, status = 200) => {
   response.end(body)
 }
 
+/** The responses `/unended` has sent its whole body for, without ending, by their query. */
+const unended = new Map<string, http.ServerResponse>()
+
 const routes: Record<string, Route> = {
   // Any page: its HTML is the `html` parameter
   "/fixture": (request, response) =>
@@ -271,6 +274,21 @@ const routes: Record<string, Route> = {
   "/cookie": (_request, response) => {
     response.writeHead(200, { "content-type": "text/html", "set-cookie": "flavor=oat; Path=/" })
     response.end("<title>cookie</title>")
+  },
+  // A document whose server sends its whole body at once but holds back the response's end, the chunked
+  // terminator, until the site is asked for `/end` with the same query. The body is long enough that every
+  // browser commits the document on it rather than buffering it for sniffing.
+  "/unended": (request, response) => {
+    response.writeHead(200, { "content-type": "text/html; charset=utf-8" })
+    response.write(`<title>unended</title><!--${" ".repeat(4096)}-->`)
+    unended.set(new URL(request.url ?? "/", "http://site").search, response)
+  },
+  "/end": (request, response) => {
+    const search = new URL(request.url ?? "/", "http://site").search
+    unended.get(search)?.end()
+    unended.delete(search)
+    response.writeHead(204)
+    response.end()
   },
   "/socket": (_request, response) =>
     html(
