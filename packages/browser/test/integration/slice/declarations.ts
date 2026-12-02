@@ -12,6 +12,7 @@ import {
   Declaration,
   Device,
   Expect,
+  NetworkResponse,
   Page,
   PageClock,
   Pixels,
@@ -1131,6 +1132,45 @@ export const declarations = (
             )
           }))
         }), timeout)
+
+      it.effect("reports the Set-Cookie a route fulfills a response with in its response event", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            // A context of its own: the browser stores the cookie
+            const page = yield* Browser.newPage()
+            yield* page.route(`${origin}/fulfilled-cookie`, () =>
+              Route.fulfill(
+                HttpServerResponse.text("ok", { headers: Headers.fromInput({ "set-cookie": "a=b" }) })
+              ))
+            const response = yield* NetworkResponse.next(page, { url: `${origin}/fulfilled-cookie` })
+            yield* run(page, origin, `return fetch('/fulfilled-cookie').then((r) => r.text())`)
+            assert.strictEqual((yield* response).headers["set-cookie"], "a=b")
+          }))
+        }), timeout)
+
+      it.effect(
+        "reports the Set-Cookie a route continues a response with in its response event, where the backend can",
+        () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            yield* Effect.scoped(Effect.gen(function*() {
+              // A context of its own: the browser stores the cookie
+              const page = yield* Browser.newPage()
+              yield* page.route(
+                `${origin}/json*`,
+                ({ response }) =>
+                  Route.continueWith({ headers: Headers.set(response.headers, "set-cookie", "a=b") }),
+                { phase: "response" }
+              )
+              const response = yield* NetworkResponse.next(page, { url: `${origin}/json` })
+              yield* run(page, origin, `return fetch('/json').then((r) => r.text())`)
+              // WebKit can't send a paused response on changed (interception.responseHeaders): the default continues it
+              assert.strictEqual((yield* response).headers["set-cookie"], name === "WebKit" ? undefined : "a=b")
+            }))
+          }),
+        timeout
+      )
 
       it.effect("routes an exact origin written without its trailing slash", () =>
         Effect.gen(function*() {
