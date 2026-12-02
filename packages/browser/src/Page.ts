@@ -1215,9 +1215,10 @@ export interface ReadonlyPage extends ObservedPage, Locator.Queries<Locator.Read
    *
    * Arguments cross by value: undefined, null, strings, numbers (including NaN, -0, and infinities), booleans,
    * bigints, Date, RegExp, Map, and Set retain their types recursively inside arrays and objects. Objects copy
-   * their own enumerable string keys, except that Firefox currently drops an own `__proto__` key.
+   * their own enumerable string keys, except that Firefox currently drops an own `__proto__` key. A function or
+   * symbol anywhere in an argument fails with `NotSerializable` at its path, such as `args[0].cb`.
    * Handles passed as arguments refer to their existing values in the same realm. These argument rules are
-   * separate from `JSHandle.Serialized`, which describes the returned value.
+   * separate from `JSHandle.Serialized`, which describes the returned value and leaves functions out.
    *
    * **Gotchas**
    *
@@ -1507,9 +1508,10 @@ export interface Page extends ReadonlyPage {
    *
    * Arguments cross by value: undefined, null, strings, numbers (including NaN, -0, and infinities), booleans,
    * bigints, Date, RegExp, Map, and Set retain their types recursively inside arrays and objects. Objects copy
-   * their own enumerable string keys, except that Firefox currently drops an own `__proto__` key.
+   * their own enumerable string keys, except that Firefox currently drops an own `__proto__` key. A function or
+   * symbol anywhere in an argument fails with `NotSerializable` at its path, such as `args[0].cb`.
    * Handles passed as arguments refer to their existing values in the same realm. These argument rules are
-   * separate from `JSHandle.Serialized`, which describes the returned value.
+   * separate from `JSHandle.Serialized`, which describes the returned value and leaves functions out.
    *
    * **Gotchas**
    *
