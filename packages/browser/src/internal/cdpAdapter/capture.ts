@@ -13,7 +13,6 @@ import * as FiberSet from "effect/FiberSet"
 import * as Option from "effect/Option"
 import * as Queue from "effect/Queue"
 import * as Scope from "effect/Scope"
-import * as Semaphore from "effect/Semaphore"
 import * as Stream from "effect/Stream"
 import * as Accessibility from "../../cdp/Accessibility.ts"
 import * as DOM from "../../cdp/DOM.ts"
@@ -33,8 +32,7 @@ import * as Operation from "../operation.ts"
 import * as ProtocolClient from "../protocolClient.ts"
 import * as Video from "../video.ts"
 import * as VideoOptions from "../videoOptions.ts"
-import * as Declare from "./declare.ts"
-import { type CaptureGuard, downloadDirectory, pageOf, placement, type State, type TargetEntry } from "./state.ts"
+import { type CaptureGuard, downloadDirectory, pageOf, type State, type TargetEntry } from "./state.ts"
 
 interface Guard {
   readonly check: Effect.Effect<void, Adapter.AdapterError>
@@ -204,56 +202,6 @@ export const screenshot = Effect.fnUntraced(
     yield* page.target.session.drainObserved
     if (guard !== undefined) yield* guard.check
     return yield* Kit.decodeBase64(data, "Page.captureScreenshot")
-  }
-)
-
-/**
- * Renders the area a capture with these options shows until the scope closes, when it reaches outside the viewport,
- * and returns that area. Chromium renders no frames in an iframe of another renderer process outside the viewport,
- * so what was drawn there is painted only while the viewport covers it: the viewport grows to the area, as
- * `captureBeyondViewport` grows it for the capture alone, and the full page's area is measured before it grows, as
- * that capture measures it.
- */
-export const showArea = Effect.fnUntraced(
-  function*(state: State, id: L1Target.NavigableId, options: Adapter.ScreenshotOptions) {
-    const page = yield* pageOf(state, id)
-    const target = page.target
-    const metrics = yield* layoutMetrics(target.session)
-    const clip = Option.getOrUndefined(options.clip) ??
-      (options.fullPage
-        ? { x: 0, y: 0, width: metrics.cssContentSize.width, height: metrics.cssContentSize.height }
-        : undefined)
-    const view = metrics.cssVisualViewport
-    if (
-      clip === undefined ||
-      (clip.x >= view.pageX && clip.y >= view.pageY && clip.x + clip.width <= view.pageX + view.clientWidth &&
-        clip.y + clip.height <= view.pageY + view.clientHeight)
-    ) return Option.fromUndefinedOr(clip)
-    const lock = target.viewportLock ??= Semaphore.makeUnsafe(1)
-    const grow = Effect.gen(function*() {
-      const override = state.registry.overrides(placement(page)).get("Viewport")
-      // Without an override, the window's size, kept as the declarations keep it before their first override, so
-      // clearing it can be checked
-      const size = override?._tag === "Viewport"
-        ? override
-        : { ...(target.viewport ??= yield* Declare.dimensions(target)), deviceScaleFactor: 0, mobile: false }
-      yield* Emulation.setDeviceMetricsOverride({
-        width: size.width,
-        height: Math.max(size.height, Math.ceil(clip.y + clip.height - view.pageY)),
-        deviceScaleFactor: size.deviceScaleFactor,
-        mobile: size.mobile
-      }).pipe(Protocol.on(target.session))
-    })
-    yield* Effect.acquireRelease(
-      lock.withPermits(1)(Kit.protocol(grow)),
-      // Back to what the page's declarations say, whatever they say by then
-      () =>
-        Declare.viewport(state, target, state.registry.overrides(placement(page))).pipe(
-          BrowserClock.timeoutOption(5000),
-          Effect.ignore
-        )
-    )
-    return Option.some(clip)
   }
 )
 

@@ -323,21 +323,10 @@ export type ScreenshotOptions = ScreenshotFormat & {
  * the element's box and the masks are measured: use it to hide what changes from run to run, such as a clock.
  * CSS it can't parse is dropped, as the browser drops it, and `@import` rules are ignored.
  *
- * With masks or a `style`, the image is taken once every frame they were drawn into has rendered a frame with
- * them, within the capture's deadline. A hidden frame renders none, so it isn't waited for, nor, on Firefox and
- * WebKit, is a frame outside the viewport. On Chromium, a capture that reaches beyond the viewport, as a full
- * page does, first grows the viewport to its area, so every frame it shows renders them. Once the image is taken,
- * the capture removes them and waits, up to 5 seconds for each frame, until each has rendered without them, with
- * the same exceptions, so a capture after it that draws nothing doesn't show them, except from a frame that
- * didn't answer within 5 seconds, a hidden one, or, on Firefox and WebKit, one outside the viewport.
- *
  * **Gotchas**
  *
  * The boxes and the stylesheet are put into the page for the capture, so a headed browser shows them for that
- * long, and the page's scripts can see the change: the stylesheet is in `adoptedStyleSheets`. On Chromium, a
- * capture beyond the viewport that draws them grows the viewport until they are removed, so the page sees a
- * resize, and what depends on its height, such as `vh` units, changes for that long, as it does for any Chromium
- * capture beyond the viewport while the image is taken. They are removed
+ * long, and the page's scripts can see the change: the stylesheet is in `adoptedStyleSheets`. They are removed
  * once it ends, however it ends, from each frame that answers within 5 seconds: a frame that doesn't keeps them,
  * and the capture still returns its image or its error. The boxes don't cover what the browser draws above the
  * page, such as an open `<dialog>` or popover; the stylesheet applies there as anywhere. The stylesheet reaches
@@ -1109,6 +1098,10 @@ export interface ReadonlyPage extends ObservedPage, Locator.Queries<Locator.Read
    * page's scripts can see it.
    *
    * **Gotchas**
+   *
+   * On Chromium, a frame from another site draws in a process of its own, and a screenshot shows the frame it last
+   * drew, which may not have the capture's masks, style or hidden caret yet. A mask in such a frame is not a
+   * guarantee that what it covers is hidden. The capability table says so as `screenshot.crossSiteFrames`.
    *
    * Every Chromium screenshot first reads renderer layout metrics, including viewport captures. This adds a
    * renderer round trip and style/layout work within the existing deadline; a paused or slow renderer can

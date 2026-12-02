@@ -243,6 +243,9 @@ export const capabilities = (
       entry("emulation.touch", "supported", ["touch event handlers appear at the next document"]),
       entry("emulation.focus", "supported"),
       entry("bypassCSP", "supported"),
+      entry("screenshot.crossSiteFrames", "partial", [
+        "a frame from another site draws in a renderer process of its own, and a capture shows the frame it last drew, which may not have the capture's masks, style or hidden caret yet"
+      ]),
       entry("screenshot.cssScale", "supported"),
       entry("screenshot.clipScale", "supported"),
       entry("screenshot.omitBackground", "supported"),
@@ -459,7 +462,6 @@ export const connect: (
       pausedResponseBody: (obligation) => Obligations.pausedResponseBody(state, obligation),
       declare: (scope, declaration) => Declare.declare(state, scope, declaration),
       captureGuard: { run: (page, effect) => Capture.guard(state, page, effect) },
-      showArea: (page, options) => Capture.showArea(state, page, options),
       screenshot: (page, options) => Capture.screenshot(state, page, options),
       pdf: (page, options) => Capture.pdf(state, page, options),
       pdfStream: (page, options) => Capture.pdfStream(state, page, options),
