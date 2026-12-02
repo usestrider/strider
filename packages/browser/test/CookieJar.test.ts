@@ -262,6 +262,27 @@ describe("CookieJar nameless cookies", () => {
     })).pipe(Effect.provide(Browser.layerTest(""))))
 })
 
+describe("CookieJar SameSite=None", () => {
+  it.effect("refuses a SameSite=None cookie that isn't Secure, which no browser stores", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const { cookies } = yield* Browser.newContext()
+      const set = yield* Effect.result(
+        cookies.set({
+          name: "cross",
+          value: "1",
+          scope: { url: "https://example.test/" },
+          sameSite: "none",
+          secure: false
+        })
+      )
+      assert(Result.isFailure(set), "set succeeded")
+      const error = set.failure
+      assert(error._tag === "CookieJarError" && error.reason._tag === "InvalidInput", String(error))
+      assert.include(["sameSite", "secure"], error.reason.input)
+      assert.deepStrictEqual(yield* cookies.list, [])
+    })).pipe(Effect.provide(Browser.layerTest(""))))
+})
+
 /** What `toCookie` makes of the cookie the jar lists after setting `name`. */
 const converted = (name: string) =>
   Effect.scoped(Effect.gen(function*() {

@@ -300,6 +300,33 @@ export const storageReplacement = (name: string, backend: Layer.Layer<Browser.Br
         60000
       )
       it.effect(
+        "refuses a SameSite=None cookie that isn't Secure, which no browser stores, and lists nothing",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { origin } = yield* site
+            const context = yield* Browser.newContext()
+            const set = yield* Effect.exit(
+              context.cookies.set({
+                name: "cross",
+                value: "1",
+                scope: { url: origin },
+                sameSite: "none",
+                secure: false
+              })
+            )
+            assert(Exit.isFailure(set), "set succeeded")
+            const error = Exit.findErrorOption(set)
+            assert(
+              Option.isSome(error) && error.value._tag === "CookieJarError" &&
+                error.value.reason._tag === "InvalidInput",
+              String(set)
+            )
+            assert.include(["sameSite", "secure"], error.value.reason.input)
+            assert.lengthOf(yield* context.cookies.list, 0)
+          })),
+        60000
+      )
+      it.effect(
         "clears initial imported state without changing an untracked sibling context",
         () =>
           Effect.scoped(Effect.gen(function*() {
