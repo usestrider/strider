@@ -73,9 +73,6 @@ const reports = Effect.map(supports("networkConnections"), (native) => (native ?
 export const webSocketObservation = (name: string, backend: Layer.Layer<Browser.Browser, unknown>) =>
   describe(`${name} WebSocket observation`, () => {
     layer(backend, { excludeTestServices: true, timeout })((it) => {
-      // Chromium's and WebKit's recordings have no entry for a WebSocket's handshake, so the script's frames have none
-      // to attach to there: these cases are expected to fail on them until those recordings have one.
-      const withHandshakeEntry = name === "Firefox" ? it.effect : it.effect.fails
       it.effect(
         "reports a watched socket's messages both ways and its clean close, once per reporter",
         () =>
@@ -261,7 +258,7 @@ export const webSocketObservation = (name: string, backend: Layer.Layer<Browser.
         timeout
       )
 
-      withHandshakeEntry(
+      it.effect(
         "records a HAR's WebSocket frames from the page script, and one source's alone",
         () =>
           Effect.gen(function*() {
@@ -289,7 +286,7 @@ export const webSocketObservation = (name: string, backend: Layer.Layer<Browser.
         timeout
       )
 
-      withHandshakeEntry(
+      it.effect(
         "records a context HAR's WebSocket frames from the page script with the timing it asks for",
         () =>
           Effect.gen(function*() {
@@ -312,7 +309,7 @@ export const webSocketObservation = (name: string, backend: Layer.Layer<Browser.
         timeout
       )
 
-      withHandshakeEntry(
+      it.effect(
         "records a trace's WebSocket frames from the page script where the browser has none",
         () =>
           Effect.gen(function*() {
