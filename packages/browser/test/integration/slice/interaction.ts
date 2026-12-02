@@ -2604,6 +2604,19 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           assert.include(error.message, "iframe#frame doesn't receive pointer events")
         })), timeout)
 
+      for (const event of ["mousedown", "click"] as const) {
+        it.effect(`clicks a target in an iframe its ${event} removes`, () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<iframe srcdoc='<div id="go" style="height:40px">Go</div><script>go.addEventListener("${event}",()=>frameElement.remove())</script>'></iframe>`
+            )
+            const page = yield* newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            yield* page.frame(page.locator("iframe")).locator("#go").click().pipe(Deadline.within("1 second"))
+            assert.strictEqual(yield* page.locator("iframe").count, 0)
+          })), timeout)
+      }
+
       it.effect(
         "clicks a pointer-events none target through its pointer-events auto descendant",
         () =>
