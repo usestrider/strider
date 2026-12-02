@@ -287,7 +287,8 @@ const subscribe = <A>(
   accepts: (entry: Entry<A>) => boolean,
   bound: number,
   onEnd?: ((how: End, pending: number) => boolean) | undefined,
-  settled?: ((overflowed?: A) => void) | undefined
+  settled?: ((overflowed?: A) => void) | undefined,
+  logged = false
 ): Effect.Effect<Subscriber<A>, never, Scope.Scope> =>
   Effect.gen(function*() {
     const queue = yield* Queue.make<Entry<A>, Failure>({ capacity: bound })
@@ -299,6 +300,14 @@ const subscribe = <A>(
       from: channel.published,
       onEnd,
       settled
+    }
+    // What the log holds goes first, in the same step that subscribes, so no entry falls between them
+    if (logged) {
+      for (const entry of channel.entries) {
+        if (!accepts(entry)) continue
+        subscriber.offered.add(entry)
+        Queue.offerUnsafe(queue, entry)
+      }
     }
     if (Option.isSome(channel.end)) {
       close(channel, subscriber, channel.end.value)
@@ -322,13 +331,18 @@ const subscribe = <A>(
 /**
  * Every entry the filter accepts from now on, with no bound, for a recording that keeps them all:
  * its queue ends when the channel's target ends normally or the scope closes, and fails with `TargetGone` on
- * another end.
+ * another end. With `logged`, the entries the channel's log still holds come first, for a recording that starts
+ * after its source did.
  */
 export const recorded = <A>(
   channel: Channel<A>,
-  accepts: (entry: Entry<A>) => boolean
+  accepts: (entry: Entry<A>) => boolean,
+  options?: { readonly logged?: boolean | undefined } | undefined
 ): Effect.Effect<Queue.Dequeue<Entry<A>, Failure>, never, Scope.Scope> =>
-  Effect.map(subscribe(channel, accepts, Number.POSITIVE_INFINITY), (subscriber) => subscriber.queue)
+  Effect.map(
+    subscribe(channel, accepts, Number.POSITIVE_INFINITY, undefined, undefined, options?.logged === true),
+    (subscriber) => subscriber.queue
+  )
 
 /** What a module tells the mechanism about its events. */
 export interface Kind<A, B> {

@@ -215,7 +215,11 @@ export const start = (
           return Option.contains(page, connection.page.id)
         })
       const attach = Effect.fnUntraced(function*(connection: Model.ConnectionEntry) {
-        const frames = yield* Events.recorded(connection.frames, () => true).pipe(Scope.provide(own))
+        // Its frames from its first: the fold can report a socket and its frames before this fiber runs, as a page
+        // script's reports come together
+        const frames = yield* Events.recorded(connection.frames, () => true, { logged: true }).pipe(
+          Scope.provide(own)
+        )
         // A page script reports its socket as it is created, before the browser reports the handshake's request
         const url = socketUrl(connection.url)
         const handshake = unclaimed(connection, url) ?? (yield* SubscriptionRef.changes(count).pipe(
