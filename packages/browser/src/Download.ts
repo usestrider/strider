@@ -6,7 +6,8 @@
  * before then.
  *
  * A download's bytes can be read only once it completes. Progress is reported only on CDP (`downloads.progress`),
- * and `cancel` fails with `Unsupported` on BiDi (`downloads.cancel`). On a backend without the `downloads`
+ * and `cancel` fails with `Unsupported` on Firefox unless it was launched with
+ * `Firefox.LaunchOptions.allowSystemAccess` (`downloads.cancel`). On a backend without the `downloads`
  * capability, such as WebKit, `next`, `stream`, and `history` fail with `Unsupported`.
  *
  * @stability unstable
@@ -253,8 +254,8 @@ export interface Download extends Pipeable.Pipeable, Inspectable.Inspectable {
    */
   readonly delete: Effect.Effect<void, DownloadError | Target.TargetGone | Deadline.Timeout>
   /**
-   * Cancels the download; one that already ended stays as it ended. Fails with `Unsupported` on BiDi
-   * (`downloads.cancel`).
+   * Cancels the download; one that already ended stays as it ended. Fails with `Unsupported` on Firefox unless it was
+   * launched with `Firefox.LaunchOptions.allowSystemAccess` (`downloads.cancel`).
    *
    * **Example** (Canceling a download the test doesn't need)
    *
