@@ -166,6 +166,19 @@ export const slice = (
           }))
         }), timeout)
 
+      it.effect("commits an error status whose response has an empty body", () =>
+        Effect.gen(function*() {
+          const served = yield* site
+          for (const status of [404, 500]) {
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              const navigation = yield* page.goto(`${served.origin}/empty-status?status=${status}`)
+              assert(navigation._tag === "Committed" && Option.isSome(navigation.response), String(navigation))
+              assert.strictEqual(navigation.response.value.status, status)
+            }))
+          }
+        }), timeout)
+
       it.effect("fails at once on a URL whose scheme the browser can't navigate to", () =>
         Effect.gen(function*() {
           const served = yield* site

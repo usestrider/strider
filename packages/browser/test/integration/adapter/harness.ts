@@ -120,6 +120,11 @@ const routes: Record<string, Route> = {
   },
   // An error page: a commit with a status of 404
   "/missing": (_request, response) => html(response, `<title>missing</title><p>No such page</p>`, 404),
+  // An error status with an empty body, the `status` parameter's
+  "/empty-status": (request, response) => {
+    response.writeHead(Number(new URL(request.url ?? "/", "http://site").searchParams.get("status")))
+    response.end()
+  },
   "/204": (_request, response) => {
     response.writeHead(204)
     response.end()
