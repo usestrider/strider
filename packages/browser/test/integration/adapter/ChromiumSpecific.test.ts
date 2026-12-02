@@ -1691,11 +1691,21 @@ describe("Chromium adapter, CDP only", () => {
                 yield* page.goto(`${served.origin}/fixture?html=${encodeURIComponent(html)}`, { waitUntil: "load" })
                 const target = page.locator("#go")
                 assert(target instanceof LocatorImpl)
-                const error = yield* target.click().pipe(
-                  Protocol.withCommandTimeout(failure === "page closed" ? Infinity : "300 millis"),
-                  Effect.flip
+                // Only the unanswered cleanup needs a short command bound, to end the release whose reply is dropped.
+                // The click's work detached from it inherits the bound too, as the engine's install does, so the
+                // engine is installed first: under the bound, a renderer slow to create its world would fail the
+                // click before the press.
+                if (failure === "unanswered cleanup") assert.strictEqual(yield* target.count, 1)
+                const error = yield* (failure === "unanswered cleanup"
+                  ? target.click().pipe(Protocol.withCommandTimeout("300 millis"))
+                  : failure === "page closed"
+                  ? target.click().pipe(Protocol.withCommandTimeout(Infinity))
+                  : target.click()).pipe(Effect.flip)
+                assert(
+                  error._tag === "LocatorError" && error.reason._tag === "BackendFailure" &&
+                    error.reason.method === "Input.dispatchMouseEvent",
+                  `the click must fail at the input the case rejects, not at ${error.message}`
                 )
-                assert.strictEqual(error._tag, "LocatorError")
                 yield* Deferred.await(rejected).pipe(Effect.timeout("5 seconds"))
                 assert.isTrue(cleanupRejected, "the browser rejected the cleanup release")
                 assert.deepStrictEqual(yield* page.evaluateInMainWorld(() => (window as any).inputLog), ["mousedown"])
