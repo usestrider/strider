@@ -295,6 +295,8 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
                 const refused = yield* file.cancel.pipe(Effect.flip)
                 assert(Download.isDownloadError(refused), String(refused))
                 assert.strictEqual(refused.reason._tag, "Unsupported")
+                // Without the launch option that opens Firefox's privileged channel (FirefoxSystemAccess.test.ts)
+                assert.include(String((refused.reason as { readonly hint?: string }).hint), "allowSystemAccess")
                 yield* file.finished
                 return
               }

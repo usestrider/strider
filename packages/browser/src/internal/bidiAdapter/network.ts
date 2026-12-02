@@ -80,7 +80,20 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         state.requests.set(data.request, request)
         state.hops.set(request.hop, request)
       }
-      if (request.navigation !== undefined) request.navigation.documentHop = request.hop
+      if (request.navigation !== undefined) {
+        request.navigation.documentHop = request.hop
+        request.navigation.destinations.add(Kit.normalize(data.url))
+      } else if (resourceType(data) === "document" && params.navigation !== null && request.navigable !== undefined) {
+        // Firefox can send a navigation's document request before its start: the navigation takes it when it
+        // starts, as its own request rather than a restart of another navigation to the same URL.
+        const early = request.navigable.earlyDocumentRequests.get(params.navigation)
+        if (early === undefined) {
+          request.navigable.earlyDocumentRequests.set(params.navigation, {
+            request,
+            urls: new Set([Kit.normalize(data.url)])
+          })
+        } else if (early.request === request) early.urls.add(Kit.normalize(data.url))
+      }
       const navigable = navigableOf(state, params.context)
       request.cause = Kit.requestCause(params.initiator, params.initiator?.stackTrace?.callFrames, 0)
       const snapshot = new NetworkRequest.NetworkRequest({
