@@ -419,8 +419,9 @@ running clocks unmovable.
 browser's own answer to an authentication challenge is a prompt nobody sees: Firefox and stock WebKit wait on it, and
 Chromium fails a navigation with `net::ERR_INVALID_AUTH_CREDENTIALS` and leaves a `fetch` waiting. A timeout that
 stands for a prompt tells a test nothing it can act on, while the server's `401` page is what a visitor without
-credentials sees. So every context the library creates pauses the challenges its backend can, and one no route
-answers is canceled.
+credentials sees. So a context the library creates pauses the challenges its backend can, and one no route answers
+is canceled: by default on Firefox, and on Chromium only with `cancelChallenges`, since pausing its documents keeps
+request interception on (Chromium's request interception, below).
 
 - **Why only documents on Chromium.** Chromium asks about a challenge only for a request it paused as it started, so
   asking about a subresource's would pause every request, a round trip each: about 0.17 ms over a local pipe, and a
@@ -1657,7 +1658,7 @@ Snapshots and role filters use the same pressed, expanded, and selected readers,
 
 ## Route declaration boundary
 
-A route is in force for requests that start after its declaration returns. On Chromium, requests already underway without response interception may miss a later response route; existing response pauses select the current routes by precedence. This follows the browser's selection of interception stages at request start while keeping later handler selection current. Requiring retroactive response interception was rejected because it would require pausing responses from the start even without response routes.
+A route is in force for requests that start after its declaration returns. On Chromium, requests already underway without response interception may miss a later response route; existing response pauses select the current routes by precedence. On Chromium, a route added while a dialog is open, on a page with no route yet, can miss the request the page's script starts as that dialog returns (Chromium's request interception, below). This follows the browser's selection of interception stages at request start while keeping later handler selection current. Requiring retroactive response interception was rejected because it would require pausing responses from the start even without response routes.
 
 
 ## Pay for what you use
@@ -2276,7 +2277,11 @@ disables it once none does. Chromium answers `Fetch.enable` before the page has 
 declaration that enables it from disabled waits for one `Runtime.evaluate` round trip, which reaches the page behind
 them; a request the page starts after the declaration returns is intercepted. Chromium holds that answer while a
 cross-document navigation is under way in the target and while a dialog is open on it, so the wait also ends when
-the model has either. A navigation in flight still gets the loaders before its old document's next request. A
+the model has either. A navigation in flight still gets the loaders before its old document's next request. The
+browser process gives the loaders only to the documents it has taken in, so a document the renderer committed just
+before the enable keeps the loaders its commit carried; the browser reports each document it takes in with
+`Network.policyUpdated`, ordered with replies on the session, so when one comes after `Fetch.enable`'s reply and
+before the round trip's answer, the declaration enables again, until a round trip sees none. A
 dialog's script resumes before them, so a route added while a dialog is open, on a page with no route yet, can miss
 the request the page's script starts as that dialog returns; the route's documentation says so. Canceling unanswered
 challenges pauses every document, so on Chromium it is the context option `cancelChallenges`, off by default, where
