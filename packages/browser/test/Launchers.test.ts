@@ -2368,6 +2368,64 @@ describe("Core dumps", () => {
 
 describe("Launch profile location and environment", () => {
   layer(NodeServices.layer, { excludeTestServices: true })((it) => {
+    describe("a profile switch in args", () => {
+      // Nothing is at these paths, so a launch that got past its arguments would fail with ExecutableNotFound
+      const launches = [
+        {
+          backend: "Chromium",
+          refused: [
+            ["--user-data-dir=/kept"],
+            ["--user-data-dir", "/kept"],
+            ["-user-data-dir=/kept"],
+            ["--lang=de", "-user-data-dir", "/kept"]
+          ],
+          accepted: [["--profile-directory=Default"], ["--user-data-dir-like"]],
+          launch: (args: ReadonlyArray<string>) => ChromiumLauncher.launch({ executablePath: "/nowhere/chrome", args })
+        },
+        {
+          backend: "Firefox",
+          refused: [
+            ["--profile", "/kept"],
+            ["-profile", "/kept"],
+            ["--profile=/kept"],
+            ["-Profile", "/kept"],
+            ["-P", "default"],
+            ["--P", "default"],
+            ["-p", "default"]
+          ],
+          accepted: [["--profiler"], ["-private-window"]],
+          launch: (args: ReadonlyArray<string>) => FirefoxLauncher.launch({ executablePath: "/nowhere/firefox", args })
+        },
+        {
+          backend: "WebKit",
+          refused: [["--profile-dir=/kept"], ["--profile-dir", "/kept"]],
+          accepted: [["--private"], ["--profile-directory"]],
+          launch: (args: ReadonlyArray<string>) =>
+            Effect.scoped(WebKitAutomation.start({ executablePath: "/nowhere/MiniBrowser", args })).pipe(
+              onPlatform("linux"),
+              // Nothing here reaches a socket
+              Effect.provide(SocketConnector.layer(() => Effect.die(new Error("no socket in these tests"))))
+            )
+        }
+      ]
+      for (const { accepted, backend, launch, refused } of launches) {
+        it.effect(`on ${backend}, fails with InvalidInput naming userDataDir before starting`, () =>
+          Effect.gen(function*() {
+            for (const args of refused) {
+              const error = yield* launch(args).pipe(Effect.flip)
+              assert(error.reason._tag === "InvalidInput", args.join(" "))
+              assert.strictEqual(error.reason.input, "args")
+              assert.include(error.reason.hint, "userDataDir")
+              assert.deepStrictEqual(error.diagnostics.progress.map((step) => step.step), ["check the arguments"])
+            }
+            for (const args of accepted) {
+              const error = yield* launch(args).pipe(Effect.flip)
+              assert.strictEqual(error.reason._tag, "ExecutableNotFound", args.join(" "))
+            }
+          }))
+      }
+    })
+
     it.effect("fails with InvalidInput before starting, for a relative temporaryDirectory or one beside userDataDir", () =>
       Effect.gen(function*() {
         const fs = yield* FileSystem.FileSystem
