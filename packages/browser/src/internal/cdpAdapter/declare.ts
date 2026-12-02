@@ -324,6 +324,10 @@ const sendCache = (target: TargetEntry, disabled: boolean, on: Send) =>
     return Network.setCacheDisabled({ cacheDisabled: disabled }).pipe(on)
   })
 
+/** Whether a dialog is open on the target: Chromium answers no command the target's renderer answers until it closes. */
+const dialogOpen = (state: State, target: TargetEntry) =>
+  [...state.obligations.values()].some((obligation) => obligation._tag === "Prompt" && obligation.target === target)
+
 /** Whether a cross-document navigation is under way in a frame the target owns, or about to be. */
 const navigationPending = (state: State, target: TargetEntry) =>
   [...state.frames.values()].some((frame) =>
@@ -333,20 +337,21 @@ const navigationPending = (state: State, target: TargetEntry) =>
 
 /**
  * The cache setting a declaration or its release changes, sent to a live target and confirmed, except while a
- * navigation is under way in it. The renderer answers the command, and Chromium holds the reply while a
- * cross-process navigation is under way, until the new document commits: a route declared while the navigation
- * waits on its server, which may wait on the caller, would never return. So the wait for the reply ends once a
- * navigation is pending in the target; the command, written before, reaches the new document at its commit. The
+ * navigation is under way in it or a dialog is open on it. The renderer answers the command, and Chromium holds the
+ * reply while a cross-process navigation is under way, until the new document commits, and while a dialog is open,
+ * until it closes: a route declared while the navigation waits on its server, or the dialog on a handler, either of
+ * which may wait on the caller, would never return. So the wait for the reply ends once a navigation is pending in
+ * the target or a dialog is open on it; the command, written before, takes effect at the commit or the close. The
  * reply is awaited apart from the declaration, under the connection's own deadline for a command: one that fails
  * or never comes leaves the setting unknown, so the next change sends it again. A declaration that wants the value
  * a command still unanswered sent waits for that reply, by the same rule, rather than sending it again.
  */
 const applyCache = (state: State, target: TargetEntry) => {
-  // Until the navigation is pending in the target, or the reply comes
+  // Until the navigation is pending in the target, a dialog is open on it, or the reply comes
   const until = (confirmed: Fiber.Fiber<void, Protocol.ProtocolError>) =>
     Effect.raceFirst(
       Fiber.join(confirmed),
-      state.buffer.waitFor(() => navigationPending(state, target) || undefined)
+      state.buffer.waitFor(() => navigationPending(state, target) || dialogOpen(state, target) || undefined)
     )
   return withOverrides(
     target,
@@ -491,6 +496,23 @@ const writeScripts = Effect.fnUntraced(function*(state: State, target: TargetEnt
   }
 })
 
+/**
+ * Waits until a page or frame target has the interceptor `Fetch.enable` just installed: until it answers a command
+ * sent after the reply, which travels behind the interceptor's loaders, or until the model has a navigation or a
+ * dialog that holds that answer back. A navigation in flight gets the loaders without the answer. A dialog's script
+ * resumes before them, so a route added while a dialog is open, on a page with no route yet, can miss the request
+ * the page's script starts as that dialog returns.
+ */
+const interceptorInstalled = (state: State, target: TargetEntry) => {
+  const held = () =>
+    dialogOpen(state, target) ||
+    [...state.navigations.values()].some((navigation) => !navigation.sameDocument && navigation.frame.owner === target)
+  return held() ? Effect.void : Effect.raceFirst(
+    Runtime.evaluate({ expression: "0" }).pipe(Protocol.on(target.session), Effect.asVoid),
+    state.buffer.waitFor(() => held() || undefined)
+  )
+}
+
 /** The targets whose `Fetch` domain is enabled. */
 const fetchEnabled = new WeakSet<TargetEntry>()
 
@@ -555,9 +577,7 @@ const writeIntercepts = Effect.fnUntraced(function*(
       patterns: patterns.length > 0 ? patterns : [{ urlPattern: nothing, requestStage: "Request" as const }],
       handleAuthRequests: intercepts.auth.length > 0 || challenges || proxyAuth
     }).pipe(on)
-    if (live && !worker && !fetchEnabled.has(target)) {
-      yield* Runtime.evaluate({ expression: "0" }).pipe(Protocol.on(target.session), Effect.asVoid)
-    }
+    if (live && !worker && !fetchEnabled.has(target)) yield* interceptorInstalled(state, target)
     fetchEnabled.add(target)
   }
   target.intercepts = key
