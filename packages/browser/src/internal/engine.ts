@@ -2274,7 +2274,7 @@ export function engine(render: (root: SnapNode) => string) {
     // 2D: the host language's label
     if (role !== "none" && role !== "presentation") {
       const native = nativeName(element, context)
-      if (native.trim() !== "") {
+      if (native !== null) {
         nameSource(context, element, "native")
         return native
       }
@@ -2282,6 +2282,8 @@ export function engine(render: (root: SnapNode) => string) {
     // 2F: name from content. In the target's own content, only a descendant whose role allows it.
     const fromContent = context.embedded === "reference" ||
       (role !== null && NAME_FROM_CONTENT.has(role)) ||
+      // A summary without a role is named by its content too, before its title (HTML-AAM)
+      (role === null && dom.localName(element) === "summary") ||
       (context.embedded === "descendant" && (role === null || NAME_FROM_CONTENT_DESCENDANT.has(role)))
     if (fromContent) {
       const child: NameContext = context.embedded === "self" ? { ...context, embedded: "descendant" } : context
@@ -2294,7 +2296,8 @@ export function engine(render: (root: SnapNode) => string) {
         return content
       }
     }
-    // 2I: the tooltip, except on a presentational element, then a placeholder (HTML-AAM)
+    // 2I: the tooltip, except on a presentational element, then a placeholder, then an image input's default
+    // (HTML-AAM)
     const title = role === "none" || role === "presentation" ? "" : dom.getAttribute(element, "title") ?? ""
     if (title.trim() !== "") {
       nameSource(context, element, "title")
@@ -2303,6 +2306,12 @@ export function engine(render: (root: SnapNode) => string) {
     const placeholder = dom.getAttribute(element, "placeholder") ?? ""
     if ((element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement) && placeholder.trim() !== "") {
       return placeholder
+    }
+    // An image input with nothing else to name it submits, so it's named as a submit input is
+    if (element instanceof HTMLInputElement && element.type === "image") {
+      nameSource(context, element, "native")
+      if (inField(element)) context.contribution.fieldContent = true
+      return "Submit"
     }
     return ""
   }
@@ -2314,54 +2323,66 @@ export function engine(render: (root: SnapNode) => string) {
     embedded: "reference"
   })
 
-  const nativeName = (element: Element, context: NameContext): string => {
-    if (element instanceof HTMLInputElement) {
-      if (element.type === "submit" || element.type === "reset" || element.type === "button") {
-        const value = element.value !== "" ?
-          element.value :
-          element.type === "submit" ?
-          "Submit" :
-          element.type === "reset"
-          ? "Reset"
-          : ""
-        if (value !== "" && inField(element)) context.contribution.fieldContent = true
-        return value
-      }
-      if (element.type === "image") {
-        const value = element.alt !== "" ? element.alt : element.value
-        if (value !== "" && inField(element)) context.contribution.fieldContent = true
-        return value
-      }
+  /**
+   * The host language's name (HTML-AAM): the text of the first native source that gives one, else `null`. A
+   * figure whose figcaption is empty is named `""`, which ends the computation there.
+   */
+  const nativeName = (element: Element, context: NameContext): string | null => {
+    const given = (text: string): string | null => text.trim() === "" ? null : text
+    if (buttonLikeInput(element)) {
+      const value = element.value.trim() !== "" ?
+        element.value :
+        element.type === "submit" ?
+        "Submit" :
+        element.type === "reset"
+        ? "Reset"
+        : ""
+      if (value !== "" && inField(element)) context.contribution.fieldContent = true
+      return given(value)
     }
     const labels = labelsOf(element)
     if (labels.length > 0) {
-      return labels.map((label) => nameOfElement(label, reference(context, label))).join(" ")
+      const name = labels.map((label) => nameOfElement(label, reference(context, label))).join(" ")
+      if (name.trim() !== "") return name
+    }
+    if (element instanceof HTMLInputElement && element.type === "image") {
+      // Its title, then the default "Submit", follow in the tooltip step
+      const value = given(dom.getAttribute(element, "alt") ?? "") ?? given(element.value)
+      if (value !== null && inField(element)) context.contribution.fieldContent = true
+      return value
     }
     if (element instanceof HTMLImageElement || element instanceof HTMLAreaElement) {
       const alt = dom.getAttribute(element, "alt") ?? ""
       if (alt.trim() !== "" && inField(element)) context.contribution.fieldContent = true
-      return alt
+      return given(alt)
     }
     const first = (selector: string) => Array.from(dom.children(element)).find((child) => dom.matches(child, selector))
     if (element instanceof HTMLFieldSetElement) {
       const legend = first("legend")
-      return legend === undefined ? "" : nameOfElement(legend, reference(context, legend))
+      return legend === undefined ? null : given(nameOfElement(legend, reference(context, legend)))
     }
     if (element instanceof HTMLTableElement) {
       const caption = first("caption")
-      return caption === undefined ? "" : nameOfElement(caption, reference(context, caption))
+      const name = caption === undefined ? null : given(nameOfElement(caption, reference(context, caption)))
+      // The obsolete summary attribute, after the caption
+      return name ?? given(dom.getAttribute(element, "summary") ?? "")
     }
     if (dom.localName(element) === "figure") {
       const caption = first("figcaption")
-      return caption === undefined ? "" : nameOfElement(caption, reference(context, caption))
+      // A figcaption names its figure even when it's empty, so the figure's title doesn't
+      return caption === undefined ? null : nameOfElement(caption, reference(context, caption))
     }
-    if (element instanceof SVGSVGElement) {
+    if (element instanceof SVGElement) {
       const title = first("title")
-      if (title === undefined) return ""
-      if (textContainsField(title)) context.contribution.fieldContent = true
-      return dom.textContent(title) ?? ""
+      if (title !== undefined) {
+        if (textContainsField(title)) context.contribution.fieldContent = true
+        const name = given(dom.textContent(title) ?? "")
+        if (name !== null) return name
+      }
+      // An SVG link's xlink:title, after its title child
+      return dom.localName(element) === "a" ? given(dom.getAttribute(element, "xlink:title") ?? "") : null
     }
-    return ""
+    return null
   }
 
   let provenance = false
