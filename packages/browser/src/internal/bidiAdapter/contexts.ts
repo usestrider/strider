@@ -89,7 +89,16 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     })
     .on(BrowsingContext.downloadWillBegin, (params, { state }) => {
       const navigable = navigableOf(state, params.context)
-      const download: DownloadEntry = { id: state.ids.download(), path: undefined }
+      const behavior = navigable === undefined ? Option.none() : state.registry.downloads(navigable.context.id)
+      const download: DownloadEntry = {
+        id: state.ids.download(),
+        path: undefined,
+        ended: false,
+        context: params.context,
+        url: params.url,
+        timestamp: params.timestamp,
+        folder: Option.isSome(behavior) && behavior.value._tag === "Allow" ? behavior.value.directory : undefined
+      }
       state.downloads.set(params.download, download)
       state.downloadsById.set(download.id, download)
       if (navigable !== undefined) {
@@ -115,6 +124,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       const download = state.downloads.get(params.download)
       if (download === undefined) return
       state.downloads.delete(params.download)
+      download.ended = true
       if (params.status === "complete") {
         download.path = "filepath" in params && params.filepath !== null ? params.filepath : undefined
         state.buffer.emit({
@@ -594,8 +604,45 @@ const downloadOf = (state: State, id: Download.Id) =>
 export const downloadPath = (state: State, id: Download.Id) =>
   Effect.map(downloadOf(state, id), (download) => Option.fromUndefinedOr(download.path))
 
+/**
+ * Cancels a download through Firefox's privileged channel, where the launch opened it: one already ended stays as
+ * it ended, and BiDi's `downloadEnd` reports the cancel. A download Firefox doesn't list exactly once, by its tab,
+ * URL, start time and the folder Strider set, fails as `BackendFailure` and nothing is canceled.
+ */
 export const cancelDownload = (state: State, id: Download.Id) =>
-  Effect.flatMap(
-    downloadOf(state, id),
-    () => Effect.fail(Kit.unsupported("downloads.cancel", "WebDriver BiDi has no command to cancel a download"))
-  )
+  Effect.flatMap(downloadOf(state, id), (download) => {
+    const access = state.downloadAccess
+    if (access._tag !== "Present") {
+      return Effect.fail(Kit.unsupported("downloads.cancel", SystemAccess.cancelHint(access)))
+    }
+    if (download.ended) return Effect.void
+    const refused = (hint: string) =>
+      Effect.fail(
+        new Adapter.AdapterError({
+          reason: new Reason.BackendFailure({ kind: "Rejected", method: "Download.finalize", hint })
+        })
+      )
+    if (download.folder === undefined) {
+      return refused(
+        "the download has no folder Strider set, so Firefox's download list can't tell it from another; nothing was canceled"
+      )
+    }
+    return Kit.protocol(
+      SystemAccess.cancelDownload(state, access.chrome, {
+        context: download.context,
+        url: download.url,
+        timestamp: download.timestamp,
+        folder: download.folder
+      })
+    ).pipe(Effect.flatMap((result) => {
+      if (result.type === "exception") {
+        return Effect.die(new Error(`Firefox's Download.finalize threw ${result.exceptionDetails.text}`))
+      }
+      const answer = result.result.type === "string" ? result.result.value : result.result.type
+      return answer === "canceled" || answer === "ended"
+        ? Effect.void
+        : refused(
+          `${answer} downloads in Firefox's download list match its tab, URL, folder and start time, where one should; nothing was canceled`
+        )
+    }))
+  })

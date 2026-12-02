@@ -223,6 +223,14 @@ export interface InterceptEntry {
 export interface DownloadEntry {
   readonly id: Download.Id
   path: string | undefined
+  /** Whether BiDi reported its end. */
+  ended: boolean
+  /** What finds it in Firefox's download list: its tab's BiDi id, its URL and start time, and its folder. */
+  readonly context: BrowsingContext.BrowsingContext
+  readonly url: string
+  readonly timestamp: number
+  /** The folder Strider told Firefox to put it in, if any. */
+  readonly folder: string | undefined
 }
 
 export interface HandleEntry {
@@ -323,6 +331,8 @@ export interface State extends Kit.Ending {
   adopting: boolean
   /** Firefox's privileged channel, found at connect when the launch named `allowSystemAccess`. */
   systemAccess: SystemAccess.Status
+  /** Firefox's privileged channel for canceling downloads, checked apart from the scripts switch's. */
+  downloadAccess: SystemAccess.Status
   /**
    * The cache behavior last set: the session's, and each page's where it differs from it, by browsing context.
    * Setting the session's clears every page's. Its lock keeps one change at a time, each reading the registry
@@ -411,6 +421,7 @@ export const make = (options: {
     unconfirmedPreloads: [],
     adopting: true,
     systemAccess: SystemAccess.notAllowed,
+    downloadAccess: SystemAccess.notAllowed,
     cache: { bypass: false, pages: new Map(), reloads: new Map(), lock: Semaphore.makeUnsafe(1) }
   }
   return state

@@ -1449,7 +1449,7 @@ and restarting the native stream for an idle join, which disrupts existing consu
 
 A capability is native or `Unsupported`: native support uses a browser channel Strider speaks, and the capability table records why unavailable support is refused. A backend gains support only through an optional service explicitly provided to its browser layer, with the table reflecting that service and the caller's capability handle unchanged; Chromium's optional `VideoWriter` is the existing precedent. An emulation must be a separate capability with documented fidelity limits. A fallback between native and emulated capabilities must be the caller's explicit choice, and its result must identify which one it acquired. Separate capabilities preserve the meaning of native support while optional services let callers supply backend extensions consistently. Rejected: silent emulation fallback, which hides a fidelity drop and violates nothing implicit; and refusing all layering, which leaves callers to build inconsistent extensions themselves. Emulated authenticator and fallback APIs remain unbuilt, with their shapes undecided. This rule adds no Firefox channel: virtual authenticator acquisition on launched and attached Firefox remains `Unsupported`.
 
-## Firefox turns scripts off through its own switch, only when the launch allows system access
+## Firefox turns scripts off and cancels downloads through its own internals, only when the launch allows system access
 
 Firefox has no WebDriver BiDi command to turn scripts off (`emulation.setScriptingEnabled` is unimplemented, Mozilla
 bug 1982564), so Strider sets Firefox's own per-tab switch, `BrowsingContext.allowJavascript`, through its privileged
@@ -1460,6 +1460,13 @@ naming what is missing, when a Firefox release removes the internals it relies o
 every launch (it turns the remote endpoint into a way to run code as the user, which no caller should get unasked);
 waiting until Firefox implements the command (no one at Mozilla is working on it); and a CSP header through
 interception (an emulation, which the rule above keeps a separate capability). Media emulation doesn't use the channel.
+Canceling a download uses the same channel and the same option, since WebDriver BiDi has no command for it either:
+Strider finds the download in Firefox's own download list by its tab, URL, start time, and a target path in the
+folder Strider set, and discards it with `Download.finalize(true)`, which BiDi then reports as `canceled`; when that
+doesn't pick out exactly one download it fails and cancels nothing, rather than risk canceling another. The connect
+check covers each use apart, so a missing internal refuses only the capability that needs it. Rejected: matching by
+start time alone (another download can share it); `Download.cancel()` (it keeps the partial file as a paused download
+that BiDi never reports ended); and leaving cancel `Unsupported` until the specification adds a command.
 
 ## Video files use an optional writer service
 

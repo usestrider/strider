@@ -131,6 +131,49 @@ const newPage = Effect.fnUntraced(function*(world: World) {
   return { context, page }
 })
 
+/**
+ * Cancels a download in progress, where the backend can, and checks the refusal where it can't. Shared with the
+ * Firefox launched with system access, which can.
+ */
+export const cancelsDownload = Effect.fnUntraced(function*(backend: Backend) {
+  const world = yield* setup(backend)
+  const { context, page } = yield* newPage(world)
+  const directory = (yield* Effect.promise(() => import("node:os"))).tmpdir() +
+    `/strider-canceled-${process.pid}`
+  const declared = world.adapter.declare({ _tag: "UserContext", context }, {
+    _tag: "Downloads",
+    behavior: { _tag: "Allow", directory }
+  })
+  if (!(yield* supports(world, "downloads"))) {
+    const error = yield* Effect.flip(declared)
+    assert.deepInclude(error.reason, { _tag: "Unsupported", capability: "downloads" })
+    return
+  }
+  yield* declared
+  const { outcome } = yield* goto(world, page, `${world.site.origin}/hello`)
+  assert(outcome._tag === "Committed")
+  // The download starts only after the previous page has loaded
+  yield* world.facts.when(
+    "DocumentReadiness",
+    (fact) => fact.document === outcome.document && fact.readiness === "complete"
+  )
+  yield* world.adapter.navigate(page, `${world.site.origin}/slow-download`, {
+    referrer: Option.none(),
+    referrerPolicy: Option.none()
+  })
+  const started = yield* world.facts.when("DownloadStarted")
+  const canceled = world.adapter.cancelDownload(started.download)
+  const capabilities = yield* SubscriptionRef.get(world.adapter.capabilities)
+  if (!capabilities.has("downloads.cancel")) {
+    const error = yield* Effect.flip(canceled)
+    assert.deepInclude(error.reason, { _tag: "Unsupported", capability: "downloads.cancel" })
+    return
+  }
+  yield* canceled
+  const ended = yield* world.facts.when("DownloadEnded", (fact) => fact.download === started.download)
+  assert.strictEqual(ended.outcome._tag, "Canceled")
+})
+
 /** Registers the conformance suite for a backend. */
 export const conformance = (backend: Backend) =>
   describe(`${backend.name} adapter`, () => {
@@ -2272,45 +2315,7 @@ export const conformance = (backend: Backend) =>
             assert.deepStrictEqual(frames.map((fact) => fact.frame.payload._tag), ["Text", "Text"])
           }), timeout)
 
-        it.effect("cancels a download in progress, where the protocol can", () =>
-          Effect.gen(function*() {
-            const world = yield* setup(backend)
-            const { context, page } = yield* newPage(world)
-            const directory = (yield* Effect.promise(() => import("node:os"))).tmpdir() +
-              `/strider-canceled-${process.pid}`
-            const declared = world.adapter.declare({ _tag: "UserContext", context }, {
-              _tag: "Downloads",
-              behavior: { _tag: "Allow", directory }
-            })
-            if (!(yield* supports(world, "downloads"))) {
-              const error = yield* Effect.flip(declared)
-              assert.deepInclude(error.reason, { _tag: "Unsupported", capability: "downloads" })
-              return
-            }
-            yield* declared
-            const { outcome } = yield* goto(world, page, `${world.site.origin}/hello`)
-            assert(outcome._tag === "Committed")
-            // The download starts only after the previous page has loaded
-            yield* world.facts.when(
-              "DocumentReadiness",
-              (fact) => fact.document === outcome.document && fact.readiness === "complete"
-            )
-            yield* world.adapter.navigate(page, `${world.site.origin}/slow-download`, {
-              referrer: Option.none(),
-              referrerPolicy: Option.none()
-            })
-            const started = yield* world.facts.when("DownloadStarted")
-            const canceled = world.adapter.cancelDownload(started.download)
-            const capabilities = yield* SubscriptionRef.get(world.adapter.capabilities)
-            if (!capabilities.has("downloads.cancel")) {
-              const error = yield* Effect.flip(canceled)
-              assert.deepInclude(error.reason, { _tag: "Unsupported", capability: "downloads.cancel" })
-              return
-            }
-            yield* canceled
-            const ended = yield* world.facts.when("DownloadEnded", (fact) => fact.download === started.download)
-            assert.strictEqual(ended.outcome._tag, "Canceled")
-          }), timeout)
+        it.effect("cancels a download in progress, where the protocol can", () => cancelsDownload(backend), timeout)
 
         it.effect("closes pages and removes contexts, with the reason", () =>
           Effect.gen(function*() {
