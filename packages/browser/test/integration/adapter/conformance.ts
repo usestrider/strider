@@ -131,7 +131,6 @@ const newPage = Effect.fnUntraced(function*(world: World) {
   return { context, page }
 })
 
-/** Registers the conformance suite for a backend. */
 /**
  * Cancels a download in progress, where the backend can, and checks the refusal where it can't. Shared with the
  * Firefox launched with system access, which can.
@@ -175,6 +174,7 @@ export const cancelsDownload = Effect.fnUntraced(function*(backend: Backend) {
   assert.strictEqual(ended.outcome._tag, "Canceled")
 })
 
+/** Registers the conformance suite for a backend. */
 export const conformance = (backend: Backend) =>
   describe(`${backend.name} adapter`, () => {
     // The real clock: these tests wait on a real browser.

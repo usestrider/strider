@@ -257,6 +257,13 @@ export interface Download extends Pipeable.Pipeable, Inspectable.Inspectable {
    * Cancels the download; one that already ended stays as it ended. Fails with `Unsupported` on Firefox unless it was
    * launched with `Firefox.LaunchOptions.allowSystemAccess` (`downloads.cancel`).
    *
+   * **Gotchas**
+   *
+   * On Firefox, Strider finds the download in Firefox's own download list by its page, URL, start time, and the
+   * downloads folder its context set, so it can cancel only a download in a context whose downloads go to a folder
+   * Strider set (`downloads: "temporary"` or `{ directory }`). When that doesn't pick out exactly one download, no
+   * match or several, `cancel` fails with `BackendFailure` and nothing is canceled.
+   *
    * **Example** (Canceling a download the test doesn't need)
    *
    * ```ts import.meta.vitest
