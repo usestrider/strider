@@ -158,7 +158,15 @@ export interface Viewport {
   readonly width: number
   readonly height: number
   /**
-   * Device pixels per CSS pixel.
+   * Device pixels per CSS pixel: what a page reports as `devicePixelRatio`, and the screenshot pixels per CSS pixel.
+   * Stock WebKit sets it only as a context is created, from the viewport given to `newContext` or `newPage`, and in
+   * whole numbers: a fractional scale, or a later viewport at another, fails with `Unsupported`
+   * (`emulation.viewport.deviceScaleFactor`).
+   *
+   * **Gotchas**
+   *
+   * - On stock WebKit, removing a viewport can't be refused, so when a page's or context's viewport is removed and a
+   *   broader one at another scale comes back into force, the page keeps the scale its context was created with.
    *
    * @default 1
    */
@@ -255,10 +263,11 @@ export interface Geolocation {
  * naming the first the backend can't apply, before anything is applied. Most fields apply to a loaded page at
  * once; JavaScript and touch handlers apply at its next document.
  *
- * - Firefox can't emulate `media`, `touch`, `javaScript`, a mobile `viewport`, network throttling, a CPU
- *   slowdown, or an unavailable position.
+ * - Firefox can't emulate `media`, `touch`, a mobile `viewport`, network throttling, a CPU slowdown, or an
+ *   unavailable position. It turns scripts off (`javaScript`) only when launched with
+ *   `Firefox.LaunchOptions.allowSystemAccess`, through its own per-tab switch.
  * - WebKit can emulate only `extraHTTPHeaders`, `media`, `javaScript: "enabled"`, and a `viewport`, which sizes the
- *   window, at a device scale of 1 and not mobile. It refuses `javaScript: "disabled"`
+ *   window, not mobile, and at the device scale its context was created with (`deviceScaleFactor`). It refuses `javaScript: "disabled"`
  *   (`emulation.javaScript.disabled`): with scripts off, it gives the page no script context, so nothing can read or
  *   act on it. Attached, it can emulate nothing.
  * - Firefox blocks service workers only in a new context's options; WebKit can't block them.
@@ -324,7 +333,8 @@ export interface Emulation {
   readonly cpuSlowdown?: number | undefined
   /**
    * Whether the page's scripts run, from its next document. `"disabled"` is the capability
-   * `emulation.javaScript.disabled`, which Chromium alone supports.
+   * `emulation.javaScript.disabled`, which Chromium supports, and Firefox when launched with
+   * `Firefox.LaunchOptions.allowSystemAccess`.
    */
   readonly javaScript?: "enabled" | "disabled" | undefined
   /**

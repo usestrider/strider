@@ -23,6 +23,7 @@ export const make = (entry: Model.ConnectionEntry): NetworkConnection.NetworkCon
   id: entry.id,
   kind: entry.kind,
   url: entry.url,
+  observedBy: entry.observedBy,
   openedAt: entry.openedAt,
   frames: Effect.suspend(() => Events.stream(frames, entry.frames, () => true, undefined)),
   closed: Deferred.await(entry.closed),
@@ -33,9 +34,9 @@ export const make = (entry: Model.ConnectionEntry): NetworkConnection.NetworkCon
     return `NetworkConnection(${entry.id})`
   },
   toJSON() {
-    return { _id: "NetworkConnection", id: entry.id, kind: entry.kind, url: entry.url }
+    return { _id: "NetworkConnection", id: entry.id, kind: entry.kind, url: entry.url, observedBy: entry.observedBy }
   },
   [Inspectable.NodeInspectSymbol]() {
-    return { _id: "NetworkConnection", id: entry.id, kind: entry.kind, url: entry.url }
+    return { _id: "NetworkConnection", id: entry.id, kind: entry.kind, url: entry.url, observedBy: entry.observedBy }
   }
 })

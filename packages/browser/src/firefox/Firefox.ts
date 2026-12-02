@@ -21,9 +21,98 @@ import * as BidiContexts from "../internal/bidiAdapter/contexts.ts"
 import * as BrowserImpl from "../internal/browser.ts"
 import * as Connect from "../internal/connect.ts"
 import * as FirefoxLauncher from "../internal/firefoxLauncher.ts"
-import * as LaunchOptions from "../internal/launchOptions.ts"
+import * as LaunchOptionsImpl from "../internal/launchOptions.ts"
 import type * as Url from "../Url.ts"
 import type * as UserContext from "../UserContext.ts"
+
+/**
+ * Settings for launching Firefox: `Browser.LaunchOptions`, and the preferences to write to its profile.
+ *
+ * @see {@link layer}
+ *
+ * @stability unstable
+ * @category models
+ * @since 0.1.0
+ */
+export interface LaunchOptions extends Browser.LaunchOptions {
+  /**
+   * Firefox preferences to set at launch, by name, as `about:config` lists them: a string, a number, or a boolean
+   * each.
+   *
+   * **Details**
+   *
+   * The launch writes them to the profile's `user.js` after the launch profile's preferences and Strider's own, so
+   * where they name the same preference, this value is the one Firefox uses. The launch's span records every
+   * preference it wrote, these included.
+   *
+   * **Gotchas**
+   *
+   * Overriding a preference Strider sets turns off what it gives: `dom.testing.testutils.enabled: false` makes
+   * `Page.collectGarbage` fail, `network.proxy.allow_hijacking_localhost: false` keeps loopback traffic off a
+   * context's proxy, and, when headless, `ui.primaryPointerCapabilities` or `ui.allPointerCapabilities` change what
+   * pointer pages see. In a `userDataDir` you keep, Firefox saves them into the directory's `prefs.js`, so a later
+   * launch in that directory keeps them even without this option.
+   *
+   * **Example** (Refusing every connection through a proxy at a closed port)
+   *
+   * ```ts import.meta.vitest
+   * import { NodeServices, NodeSocket } from "@effect/platform-node"
+   * import { Firefox } from "@usestrider/browser/firefox"
+   * import { Layer } from "effect"
+   *
+   * const FirefoxLive = Firefox.layer({
+   *   executablePath: "/usr/bin/firefox",
+   *   prefs: {
+   *     "network.proxy.type": 1,
+   *     "network.proxy.http": "127.0.0.1",
+   *     "network.proxy.http_port": 1,
+   *     "network.proxy.share_proxy_settings": true
+   *   }
+   * }).pipe(
+   *   Layer.provide([NodeServices.layer, NodeSocket.layerWebSocketConstructor])
+   * )
+   * ```
+   *
+   * @default none
+   */
+  readonly prefs?: Readonly<Record<string, string | number | boolean>> | undefined
+  /**
+   * Launches Firefox with `--remote-allow-system-access`, so Strider can turn scripts off in a context or a page
+   * (`javaScript: "disabled"`) through Firefox's own per-tab switch, and cancel a download in progress
+   * (`Download.cancel`) through Firefox's own download list, neither of which WebDriver BiDi has a command for.
+   *
+   * **Details**
+   *
+   * Without it, `javaScript: "disabled"` and `Download.cancel` fail as unsupported on Firefox. With it, scripts are
+   * off as Firefox turns them off: no page script runs, in any frame, and `<noscript>` content shows; Strider's own
+   * evaluations still run. A canceled download ends `Canceled`, and Firefox removes its partial file. Strider finds
+   * the download in Firefox's list by its page, URL, start time, and the context's downloads folder; when that doesn't
+   * pick out exactly one, as in a context with `downloads: "none"`, the cancel fails with `BackendFailure` and nothing
+   * is canceled.
+   *
+   * **Gotchas**
+   *
+   * Anyone who can reach the browser's remote endpoint can then run privileged browser script, that is, run code as
+   * the user who launched Firefox. What it enables rests on Firefox internals, not a protocol, so a Firefox release
+   * can remove them; Strider checks for them at connect and reports unsupported only the capability that needs a
+   * missing one, naming it, when they are gone. Passing the flag in `args` without this option opens the endpoint but Strider
+   * doesn't use it.
+   *
+   * **Example** (Launching Firefox that can turn scripts off)
+   *
+   * ```ts import.meta.vitest
+   * import { Firefox } from "@usestrider/browser/firefox"
+   *
+   * const options: Firefox.LaunchOptions = {
+   *   executablePath: "/usr/bin/firefox",
+   *   allowSystemAccess: true
+   * }
+   * ```
+   *
+   * @default false
+   */
+  readonly allowSystemAccess?: boolean | undefined
+}
 
 /**
  * Launches the Firefox executable at `executablePath` and provides it as `Browser`.
@@ -84,7 +173,7 @@ import type * as UserContext from "../UserContext.ts"
  * @since 0.1.0
  */
 export const layer = (
-  options: Browser.LaunchOptions
+  options: LaunchOptions
 ): Layer.Layer<
   Browser.Browser,
   Browser.BrowserError | UserContext.UserContextError | Deadline.Timeout,
@@ -92,18 +181,23 @@ export const layer = (
 > =>
   BrowserImpl.layerLaunched(
     "Firefox",
-    LaunchOptions.launchedDefaultContext(options),
+    LaunchOptionsImpl.launchedDefaultContext(options),
     BidiContexts.refuseProxy,
     (sink, proxy) =>
       Effect.flatMap(
-        FirefoxLauncher.launch(LaunchOptions.settings(options)),
+        FirefoxLauncher.launch({
+          ...LaunchOptionsImpl.settings(options),
+          prefs: options.prefs,
+          allowSystemAccess: options.allowSystemAccess
+        }),
         ({ launched, transport }) =>
           BidiAdapter.connect(transport, {
             sink,
             ownership: "launched",
             exited: launched.handle.exitCode,
             acceptInsecureCerts: options.defaultContext?.acceptInsecureCerts,
-            proxy
+            proxy,
+            allowSystemAccess: options.allowSystemAccess
           })
       )
   )
@@ -137,12 +231,12 @@ export const layer = (
  * @since 0.1.0
  */
 export const layerConfig = (
-  options: Config.Wrap<Browser.LaunchOptions>
+  options: Config.Wrap<LaunchOptions>
 ): Layer.Layer<
   Browser.Browser,
   Browser.BrowserError | UserContext.UserContextError | Deadline.Timeout | Config.ConfigError,
   ChildProcessSpawner.ChildProcessSpawner | FileSystem.FileSystem | Socket.WebSocketConstructor
-> => LaunchOptions.fromConfig(options, layer)
+> => LaunchOptionsImpl.fromConfig(options, layer)
 
 /**
  * Connects to a running Firefox at `endpoint` and provides it as `Browser`.

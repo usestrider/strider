@@ -55,6 +55,7 @@ import * as Target from "./Target.ts"
 import * as Url from "./Url.ts"
 import type * as UserContext from "./UserContext.ts"
 import type * as Watchable from "./Watchable.ts"
+import type * as WebSocketObservation from "./WebSocketObservation.ts"
 import type * as WebSocketRoute from "./WebSocketRoute.ts"
 
 const TypeId = "~@usestrider/browser/Page"
@@ -729,7 +730,12 @@ export interface ReloadOptions {
    */
   readonly waitUntil?: PageNavigation.LoadState | undefined
   /**
-   * Reload without the HTTP cache.
+   * Reload without the HTTP cache: the document and what it and its frames load as the reload loads them are fetched
+   * from the server again, not taken from the cache. Chromium and Firefox ask for them with
+   * `cache-control: no-cache`; stock WebKit sends that header for the document, not always for what its frames load.
+   * On Firefox, the page's cache is bypassed until the browser has started the reload, then set back to what the
+   * page's routes and overrides say, whether the reload succeeds, fails, or is interrupted; a restore that fails is
+   * logged as a warning, and the page keeps bypassing the cache until its next cache setting is sent.
    *
    * @default false
    */
@@ -1386,12 +1392,13 @@ export interface Page extends ReadonlyPage {
    *
    * On Chromium, readiness is what the browser reports of the replaced document, so it is reached with
    * JavaScript disabled too, and a navigation during the wait ends it. Firefox and WebKit don't report the
-   * replacement, so there readiness comes from a temporary listener in the page; Strider can't turn JavaScript off
-   * on either through emulation, so the listener runs under every emulation setting they support. It is removed with a separate one-second cleanup budget, and cleanup
+   * replacement, so there readiness comes from a temporary listener Strider adds to the page from its own script
+   * context, which runs with JavaScript disabled too (on WebKit, which has no such context, from the page's own,
+   * where JavaScript can't be disabled). It is removed with a separate one-second cleanup budget, and cleanup
    * failures are recorded in diagnostics. Interruption or a deadline stops waiting; it does not undo the
    * replacement or stop scripts and requests already started. Earlier resource requests can continue to delay
    * load after another replacement; choose parsing readiness when those requests need not finish. A navigation
-   * during the call can fail with `TargetGone`. Page scripts can tamper with the main-world document methods.
+   * during the call can fail with `TargetGone`. On WebKit, page scripts can tamper with the main-world document methods.
    * Avoid concurrent replacements.
    *
    * **Example** (Rendering an HTML fixture)
@@ -1695,6 +1702,51 @@ export interface Page extends ReadonlyPage {
     Scope.Scope | R
   >
   /**
+   * Watches this page's WebSockets through a page script for the caller's scope, so their messages and closes are
+   * reported as `NetworkConnection`s, on Firefox too.
+   *
+   * **Details**
+   *
+   * Takes the same options as `UserContext.observeWebSockets`, and needs the same explicit script consent. It covers
+   * the page's open documents, from now on, and its later ones, not its popups or the context's other pages. While
+   * it is in place, a `NetworkConnection` subscription on this page is accepted on Firefox. Since it reaches no
+   * popup, the default timing works on every backend.
+   *
+   * **Gotchas**
+   *
+   * The same as `UserContext.observeWebSockets`: sockets already open, saved constructors, `WebSocketStream`,
+   * shared and service workers, EventSource, and mocked sockets aren't reported, and frames are messages, not wire
+   * frames. Each socket's messages are held to 256, or 4 MiB, not yet taken, past which its `frames` fail with
+   * `EventOverflow`. In each document, socket creations, opens, errors and closes are held to 1024 not yet taken;
+   * past that, nothing more of the document is reported until it ends, and the `NetworkConnection` subscriptions on
+   * this page or its context whose `kind` and `observedBy` allow a script's WebSocket, whatever their `url`, fail
+   * with `EventOverflow`, as do those subscribed later, until the document ends. The registration's reports are held
+   * to 4096 waiting; past that, the document of a report refused is treated the same way, until it ends or the
+   * registration is removed.
+   * Removing it ends the connections it reported that are still open: their `frames` end, and `closed` gives
+   * `NetworkConnectionUnobserved`.
+   *
+   * **Example** (Counting the messages a page receives)
+   *
+   * ```ts import.meta.vitest
+   * import { NetworkConnection, Page } from "@usestrider/browser"
+   * import { Effect } from "effect"
+   *
+   * const watch = Effect.fn("watch")(function*(page: Page.Page) {
+   *   yield* page.observeWebSockets({ implementation: "script" })
+   *   yield* page.goto("https://example.com/chat")
+   *   return yield* NetworkConnection.history(page, { kind: "webSocket" })
+   * })
+   * ```
+   */
+  observeWebSockets(
+    options: WebSocketObservation.Options
+  ): Effect.Effect<
+    WebSocketObservation.Registration,
+    WebSocketObservation.WebSocketObservationError | Target.TargetGone | Deadline.Timeout,
+    Scope.Scope
+  >
+  /**
    * Dismisses an overlay before actionability checks and waiting assertion checks while this scope lives.
    *
    * **Details**
@@ -1812,8 +1864,9 @@ export interface Page extends ReadonlyPage {
    * **Details**
    *
    * The element is added from the page's main world, so the page's Content Security Policy applies: a script it
-   * refuses fails with `RefusedByPolicy`, and a URL that doesn't load with `ResourceFailed`. See `ScriptTag` for
-   * what the call waits for. The handle is the element, released with the scope.
+   * refuses fails with `RefusedByPolicy`, and a URL that doesn't load with `ResourceFailed`. Called right after
+   * `goto`, before the page's HTML has given the document a root element, it waits for the parser to add one. See
+   * `ScriptTag` for what the call waits for. The handle is the element, released with the scope.
    *
    * **Example** (Loading a library from a URL)
    *
@@ -1842,9 +1895,10 @@ export interface Page extends ReadonlyPage {
    * **Details**
    *
    * The element is added from the page's main world, so the page's Content Security Policy applies: a stylesheet
-   * it refuses fails with `RefusedByPolicy`, and a URL that doesn't load with `ResourceFailed`. See `StyleTag` for
-   * the forms and what the call waits for. The handle is the element, released with the scope; the element stays in
-   * the document.
+   * it refuses fails with `RefusedByPolicy`, and a URL that doesn't load with `ResourceFailed`. Called right after
+   * `goto`, before the page's HTML has given the document a root element, it waits for the parser to add one. See
+   * `StyleTag` for the forms and what the call waits for. The handle is the element, released with the scope; the
+   * element stays in the document.
    *
    * **Example** (Hiding a cookie banner before a screenshot)
    *

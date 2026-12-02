@@ -302,7 +302,10 @@ describe("CDP paused page initialization", () => {
           assert.isBelow(sent.indexOf("Page.getFrameTree"), sent.indexOf("Runtime.enable"))
           // The capture script calls the bridge's binding, so the binding exists before any script is installed.
           if (bridged) {
-            assert.isBelow(sent.indexOf("Runtime.addBinding"), sent.indexOf("Page.addScriptToEvaluateOnNewDocument"))
+            assert.isBelow(
+              sent.indexOf("Runtime.addBinding"),
+              commands.filter((command) => command.sessionId === "S1").findIndex(declaredScript)
+            )
           }
           // A page that doesn't attach at about:blank is not measured before resume: its renderer may exist only
           // once its first request is routed
@@ -313,7 +316,7 @@ describe("CDP paused page initialization", () => {
             sent.indexOf("Runtime.runIfWaitingForDebugger")
           )
           assert.include(facts.map((fact) => fact._tag), rejected ? "PageInitializationFailed" : "PageReady")
-          const firstScript = commands.find((command) => command.method === "Page.addScriptToEvaluateOnNewDocument")!
+          const firstScript = commands.find((command) => declaredScript(command))!
           yield* Scope.close(scripts, Exit.void).pipe(Effect.provideService(Cleanup.Confirm, true))
           assert.isTrue(commands.some((command) =>
             command.method === "Page.removeScriptToEvaluateOnNewDocument" &&
@@ -447,8 +450,7 @@ describe("CDP paused page initialization", () => {
         onPage.filter((command) => command.method === "Runtime.runIfWaitingForDebugger").length,
         1
       )
-      const installed = (from: number, to: number) =>
-        onPage.slice(from, to).filter((command) => command.method === "Page.addScriptToEvaluateOnNewDocument")
+      const installed = (from: number, to: number) => onPage.slice(from, to).filter(declaredScript)
       const gateScripts = installed(0, replacing)
       assert.deepStrictEqual(gateScripts.map((command) => command.params?.worldName), [undefined, "isolated"])
       assert.include(initial, "Runtime.addBinding")
@@ -1569,6 +1571,7 @@ describe("CDP adapter redirect headers", () => {
                   body: Option.none(),
                   requestBody: Option.some(body),
                   frames: [],
+                  observedBy: Option.none(),
                   done: Deferred.makeUnsafe()
                 },
                 { wall: 0, monotonic: request.at },
@@ -1587,6 +1590,10 @@ describe("CDP adapter redirect headers", () => {
     }
   }
 })
+
+// A script a declaration installs, not the folder watch every page and frame target gets in the utility world
+const declaredScript = (command: Sent) =>
+  command.method === "Page.addScriptToEvaluateOnNewDocument" && command.params?.worldName !== "__strider_utility__"
 
 const metrics = {
   cssLayoutViewport: { pageX: 0, pageY: 0, clientWidth: 800, clientHeight: 600 },
@@ -1980,6 +1987,7 @@ describe("Chromium public sent-header waiting", () => {
           body: Option.none(),
           requestBody: Option.none(),
           frames: [],
+          observedBy: Option.none(),
           done: Deferred.makeUnsafe()
         },
         { wall: 0, monotonic: request.at },
@@ -4349,6 +4357,7 @@ const initScriptPage = Effect.fnUntraced(function*() {
   let nextIdentifier = 0
   const answer = (command: Sent): object => {
     if (command.method === "Page.addScriptToEvaluateOnNewDocument") {
+      if (!declaredScript(command)) return { result: { identifier: `watch-${command.id}` } }
       const identifier = `script-${++nextIdentifier}`
       live.set(identifier, command.params?.source as string)
       return { result: { identifier } }
@@ -4770,4 +4779,217 @@ describe("CDP context publication", () => {
       assert.strictEqual(listed[1]!.id, context)
       assert.isFalse("newPage" in listed[1]!)
     }))
+})
+
+describe("CDP navigation of a tab attached while it loads", () => {
+  // Chromium 155's order on a tab opened just before attaching: its startup navigation starts before the frame
+  // tree is read, so the adapter never sees it start, and commits after the next navigation has started
+  it.effect("does not supersede a later navigation when an earlier one it never saw start commits", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const browser = yield* makeBrowser
+        const heldTree = yield* Deferred.make<Sent>()
+        const heldNavigate = yield* Deferred.make<Sent>()
+        const ready = yield* Deferred.make<Extract<Adapter.Fact, { _tag: "PageReady" }>["page"]>()
+        const facts: Array<Adapter.Fact> = []
+        const reply = (command: Sent, result: object = {}) =>
+          browser.receive({ id: command.id, sessionId: command.sessionId, result })
+        const startup = "http://127.0.0.1/fixture?html=Second"
+        const edit = "http://127.0.0.1/fixture?html=Edit"
+        const frame = (loaderId: string, url: string) => ({
+          id: "T1",
+          loaderId,
+          url,
+          securityOrigin: url === "" ? "://" : "http://127.0.0.1",
+          mimeType: "text/html"
+        })
+        yield* Effect.gen(function*() {
+          while (true) {
+            const command = yield* browser.next
+            if (command.method === "Page.getFrameTree" && command.sessionId === "S1") {
+              yield* Deferred.succeed(heldTree, command)
+              continue
+            }
+            if (command.method === "Page.navigate") {
+              yield* Deferred.succeed(heldNavigate, command)
+              continue
+            }
+            const result = command.method === "Browser.getVersion"
+              ? {
+                protocolVersion: "1.3",
+                product: "Chrome/155.0.8059.79",
+                revision: "test",
+                userAgent: "HeadlessChrome",
+                jsVersion: "test"
+              }
+              : command.method === "Target.getBrowserContexts"
+              ? { browserContextIds: [] }
+              : {}
+            yield* reply(command, result)
+          }
+        }).pipe(Effect.forkScoped)
+        const adapter = yield* CdpAdapter.connect(browser.transport, {
+          ownership: "attached",
+          sink: (fact) =>
+            Effect.suspend(() => {
+              facts.push(fact)
+              return fact._tag === "PageReady" ? Deferred.succeed(ready, fact.page).pipe(Effect.asVoid) : Effect.void
+            })
+        })
+        yield* browser.receive({
+          method: "Target.attachedToTarget",
+          params: {
+            sessionId: "S1",
+            targetInfo: { targetId: "T1", type: "page", title: "", url: startup, attached: true },
+            waitingForDebugger: false
+          }
+        })
+        const tree = yield* Deferred.await(heldTree)
+        // The startup navigation starts before the frame tree's reply, so the adapter doesn't know the frame yet
+        yield* browser.receive({
+          method: "Page.frameStartedNavigating",
+          sessionId: "S1",
+          params: { frameId: "T1", url: startup, loaderId: "STARTUP", navigationType: "differentDocument" }
+        })
+        yield* drain
+        yield* reply(tree, { frameTree: { frame: frame("INITIAL", "") } })
+        const page = yield* Deferred.await(ready)
+        const going = yield* adapter.navigate(page, edit, { referrer: Option.none(), referrerPolicy: Option.none() })
+          .pipe(Effect.forkScoped)
+        const navigate = yield* Deferred.await(heldNavigate)
+        yield* browser.receive({
+          method: "Page.frameStartedNavigating",
+          sessionId: "S1",
+          params: { frameId: "T1", url: edit, loaderId: "EDIT", navigationType: "differentDocument" }
+        })
+        // The startup navigation was already committing: it commits, and the later one goes on
+        yield* browser.receive({
+          method: "Page.frameNavigated",
+          sessionId: "S1",
+          params: { frame: frame("STARTUP", startup), type: "Navigation" }
+        })
+        yield* reply(navigate, { frameId: "T1", loaderId: "EDIT" })
+        const id = yield* Fiber.join(going)
+        yield* browser.receive({
+          method: "Page.frameNavigated",
+          sessionId: "S1",
+          params: { frame: frame("EDIT", edit), type: "Navigation" }
+        })
+        yield* browser.delivered
+        yield* drain
+        const ended = facts.filter((fact): fact is Extract<Adapter.Fact, { _tag: "NavigationEnded" }> =>
+          fact._tag === "NavigationEnded" && fact.navigation === id
+        )
+        assert.deepStrictEqual(ended.map((fact) => fact.outcome._tag), ["Committed"])
+      })
+    ))
+
+  // Synthetic variant of the captured attachment race: the same URL, with the old commit before the new start.
+  it.effect("does not give a pending command the earlier commit to the same URL", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const browser = yield* makeBrowser
+        const heldTree = yield* Deferred.make<Sent>()
+        const heldNavigate = yield* Deferred.make<Sent>()
+        const ready = yield* Deferred.make<Extract<Adapter.Fact, { _tag: "PageReady" }>["page"]>()
+        const facts: Array<Adapter.Fact> = []
+        const reply = (command: Sent, result: object = {}) =>
+          browser.receive({ id: command.id, sessionId: command.sessionId, result })
+        const startup = "http://127.0.0.1/fixture?html=Edit"
+        const edit = "http://127.0.0.1/fixture?html=Edit"
+        const frame = (loaderId: string, url: string) => ({
+          id: "T1",
+          loaderId,
+          url,
+          securityOrigin: url === "" ? "://" : "http://127.0.0.1",
+          mimeType: "text/html"
+        })
+        yield* Effect.gen(function*() {
+          while (true) {
+            const command = yield* browser.next
+            if (command.method === "Page.getFrameTree" && command.sessionId === "S1") {
+              yield* Deferred.succeed(heldTree, command)
+              continue
+            }
+            if (command.method === "Page.navigate") {
+              yield* Deferred.succeed(heldNavigate, command)
+              continue
+            }
+            const result = command.method === "Browser.getVersion"
+              ? {
+                protocolVersion: "1.3",
+                product: "Chrome/155.0.8059.79",
+                revision: "test",
+                userAgent: "HeadlessChrome",
+                jsVersion: "test"
+              }
+              : command.method === "Target.getBrowserContexts"
+              ? { browserContextIds: [] }
+              : {}
+            yield* reply(command, result)
+          }
+        }).pipe(Effect.forkScoped)
+        const adapter = yield* CdpAdapter.connect(browser.transport, {
+          ownership: "attached",
+          sink: (fact) =>
+            Effect.suspend(() => {
+              facts.push(fact)
+              return fact._tag === "PageReady" ? Deferred.succeed(ready, fact.page).pipe(Effect.asVoid) : Effect.void
+            })
+        })
+        yield* browser.receive({
+          method: "Target.attachedToTarget",
+          params: {
+            sessionId: "S1",
+            targetInfo: { targetId: "T1", type: "page", title: "", url: startup, attached: true },
+            waitingForDebugger: false
+          }
+        })
+        const tree = yield* Deferred.await(heldTree)
+        // The startup navigation starts before the frame tree's reply, so the adapter doesn't know the frame yet
+        yield* browser.receive({
+          method: "Page.frameStartedNavigating",
+          sessionId: "S1",
+          params: { frameId: "T1", url: startup, loaderId: "STARTUP", navigationType: "differentDocument" }
+        })
+        yield* drain
+        yield* reply(tree, { frameTree: { frame: frame("INITIAL", "") } })
+        const page = yield* Deferred.await(ready)
+        const going = yield* adapter.navigate(page, edit, { referrer: Option.none(), referrerPolicy: Option.none() })
+          .pipe(Effect.forkScoped)
+        const navigate = yield* Deferred.await(heldNavigate)
+        // The old load commits while the command is pending, before the new load announces its start
+        yield* browser.receive({
+          method: "Page.frameNavigated",
+          sessionId: "S1",
+          params: { frame: frame("STARTUP", startup), type: "Navigation" }
+        })
+        yield* browser.receive({
+          method: "Page.frameStartedNavigating",
+          sessionId: "S1",
+          params: { frameId: "T1", url: edit, loaderId: "EDIT", navigationType: "differentDocument" }
+        })
+        yield* reply(navigate, { frameId: "T1", loaderId: "EDIT" })
+        const id = yield* Fiber.join(going)
+        yield* browser.receive({
+          method: "Page.frameNavigated",
+          sessionId: "S1",
+          params: { frame: frame("EDIT", edit), type: "Navigation" }
+        })
+        yield* browser.delivered
+        yield* drain
+        const ended = facts.filter((fact): fact is Extract<Adapter.Fact, { _tag: "NavigationEnded" }> =>
+          fact._tag === "NavigationEnded" && fact.navigation === id
+        )
+        assert.deepStrictEqual(ended.map((fact) => fact.outcome._tag), ["Committed"])
+        const committed = facts.filter((fact) => fact._tag === "DocumentCommitted")
+        const outcome = ended[0]!.outcome
+        assert(outcome._tag === "Committed")
+        assert.strictEqual(
+          outcome.document,
+          committed.at(-1)!.document,
+          "the command must commit its own document, not the earlier load of the same URL"
+        )
+      })
+    ))
 })

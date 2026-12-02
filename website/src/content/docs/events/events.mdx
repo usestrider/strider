@@ -78,7 +78,7 @@ Each module has the verbs above, and filters on fields of its own:
 | [`ConsoleMessage`](/docs/events/console) | console output, from the page or the browser                 | `level`, `text`                    |
 | [`UncaughtException`](/docs/events/console#where-a-message-came-from) | errors nothing caught, and rejections nothing handled        | `message`                          |
 | [`BrowserWorker`](/docs/api/browser/BrowserWorker) | workers the page or context started                          | `url`, `kind`                      |
-| [`NetworkConnection`](/docs/api/browser/NetworkConnection) | WebSockets and event sources, with their frames               | `url`, `kind`                      |
+| [`NetworkConnection`](/docs/api/browser/NetworkConnection) | WebSockets and event sources, with their frames               | `url`, `kind`, `observedBy`        |
 | [`AutoResolution`](/docs/api/browser/AutoResolution) | dialogs, choosers, and requests decided by a default         | `subject`                          |
 | [`DialogClose`](/docs/events/kinds#dialogs-and-file-choosers) | dialogs that closed, and who decided them                    | `kind`, `decidedBy`                |
 

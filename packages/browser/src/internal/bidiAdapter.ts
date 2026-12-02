@@ -43,6 +43,7 @@ import * as Network from "./bidiAdapter/network.ts"
 import * as Obligations from "./bidiAdapter/obligations.ts"
 import * as State from "./bidiAdapter/state.ts"
 import * as Storage from "./bidiAdapter/storage.ts"
+import * as SystemAccess from "./bidiAdapter/systemAccess.ts"
 import * as Tree from "./bidiAdapter/tree.ts"
 import * as Windows from "./bidiAdapter/windows.ts"
 import * as BidiWire from "./bidiWire.ts"
@@ -55,7 +56,12 @@ import * as Proxy from "./proxy.ts"
 // ── Capabilities ──────────────────────────────────────────────────────────────────────────────────────────
 
 /** The backend's capabilities, for a browser it connected to; the documentation tools read them too. */
-export const capabilities = (info: Browser.Info, ownership: Adapter.ConnectOptions["ownership"]) => {
+export const capabilities = (
+  info: Browser.Info,
+  ownership: Adapter.ConnectOptions["ownership"],
+  access: SystemAccess.Access = SystemAccess.noAccess
+) => {
+  const systemAccess = access.scripts
   const evidence = `BiDi adapter static profile, ${info.product} ${info.version}`
   const entry = (
     name: string,
@@ -114,6 +120,9 @@ export const capabilities = (info: Browser.Info, ownership: Adapter.ConnectOptio
       ]),
       entry("input.native", "unsupported", ["WebDriver actions, not native input"]),
       entry("input.webdriver", "supported"),
+      entry("upload.folders", "unsupported", [
+        "WebDriver BiDi's input.setFiles takes files only: Firefox answers a folder with `unsupported operation`"
+      ]),
       entry("webSocketRouting", "partial", ["explicit script consent; admission ceilings; main-world WebSocket only"]),
       entry("interception.request", "supported"),
       entry("interception.response", "supported"),
@@ -196,7 +205,9 @@ export const capabilities = (info: Browser.Info, ownership: Adapter.ConnectOptio
       ),
       entry("downloads", "supported"),
       entry("downloads.progress", "unsupported", ["WebDriver BiDi reports a download's start and end only"]),
-      entry("downloads.cancel", "unsupported", ["WebDriver BiDi has no command to cancel a download"]),
+      access.downloads._tag === "Present"
+        ? entry("downloads.cancel", "supported")
+        : entry("downloads.cancel", "unsupported", [SystemAccess.cancelHint(access.downloads)]),
       entry("screenshot", "supported"),
       entry("pdf", "supported"),
       entry("evaluation.userActivation", "supported"),
@@ -223,11 +234,19 @@ export const capabilities = (info: Browser.Info, ownership: Adapter.ConnectOptio
       ]),
       entry("webSocketFrames", "unsupported", ["WebDriver BiDi has no WebSocket frame events"]),
       entry("networkConnections", "unsupported", [
-        "WebDriver BiDi reports a WebSocket's handshake as a request, and not its frames or its close"
+        "WebDriver BiDi reports a WebSocket's handshake as a request, and not its frames or its close; " +
+        "observeWebSockets({ implementation: \"script\" }) reports them through a page script"
       ]),
       entry("networkConnections.eventSource", "unsupported", ["WebDriver BiDi reports an EventSource as a request"]),
-      entry("workers.shared", "unsupported", ["Firefox reports shared workers, but not whose context they are in"]),
-      entry("workers.service", "unsupported", ["Firefox reports service workers, but not whose context they are in"]),
+      entry("networkConnections.script", "partial", Adapter.scriptConnectionLimitations),
+      entry("workers.shared", "unsupported", [
+        "Firefox reports a shared worker's realm with no context or user context, and a subscription to a user " +
+        "context receives none"
+      ]),
+      entry("workers.service", "unsupported", [
+        "Firefox reports a service worker's realm with no context, user context, or scope, and a subscription to a " +
+        "user context receives none"
+      ]),
       entry("workers.evaluate", "unsupported", ["Firefox can't evaluate in a worker realm"]),
       entry("exceptions.kind", "partial", ["an unhandled rejection is reported as a throw, so its kind is unknown"]),
       entry("exceptions.location", "partial", [
@@ -247,11 +266,14 @@ export const capabilities = (info: Browser.Info, ownership: Adapter.ConnectOptio
         "Firefox refuses network.provideResponse's body and status there as an unsupported operation"
       ]),
       entry("interception.responseHeaders", "supported"),
-      entry("interception.continueUrl", "unsupported", ["Firefox aborts a request continued with a new URL"]),
+      entry("interception.continueUrl", "partial", [Obligations.continueUrlLimit]),
       entry("interception.abortReason", "unsupported", ["WebDriver BiDi has one failure for every reason"]),
       entry("interception.redirects", "supported"),
       entry("emulation.viewport", "supported"),
-      entry("emulation.viewport.mobile", "unsupported", ["WebDriver BiDi has no mobile viewport"]),
+      entry("emulation.viewport.mobile", "unsupported", [
+        "Firefox 158 answers unknown command to emulation.setViewportMetaOverride"
+      ]),
+      entry("emulation.viewport.deviceScaleFactor", "supported"),
       entry("emulation.userAgent", "supported"),
       entry("emulation.locale", "supported"),
       entry("emulation.timezone", "supported"),
@@ -261,10 +283,19 @@ export const capabilities = (info: Browser.Info, ownership: Adapter.ConnectOptio
       entry("emulation.network.offline", "supported"),
       entry("emulation.network.throttling", "unsupported", ["WebDriver BiDi can only take a page offline"]),
       entry("emulation.cpuSlowdown", "unsupported", ["WebDriver BiDi has no CPU throttling"]),
-      entry("emulation.javaScript", "unsupported", ["Firefox doesn't implement emulation.setScriptingEnabled"]),
-      entry("emulation.javaScript.disabled", "unsupported", [
-        "Firefox doesn't implement emulation.setScriptingEnabled"
-      ]),
+      ...(systemAccess._tag === "Present"
+        ? [entry("emulation.javaScript", "supported"), entry("emulation.javaScript.disabled", "supported")]
+        : systemAccess._tag === "Missing"
+        ? [
+          entry("emulation.javaScript", "unsupported", [SystemAccess.missingHint(systemAccess)]),
+          entry("emulation.javaScript.disabled", "unsupported", [
+            SystemAccess.missingHint(systemAccess)
+          ])
+        ]
+        : [
+          entry("emulation.javaScript", "unsupported", ["Firefox doesn't implement emulation.setScriptingEnabled"]),
+          entry("emulation.javaScript.disabled", "unsupported", [SystemAccess.notAllowedHint])
+        ]),
       entry("emulation.extraHTTPHeaders", "supported"),
       entry("emulation.serviceWorkers", "partial", [
         "only in a new context's options: Firefox can't send requests past a worker already registered"
@@ -272,17 +303,23 @@ export const capabilities = (info: Browser.Info, ownership: Adapter.ConnectOptio
       entry("emulation.serviceWorkers.existing", "unsupported", [
         "Firefox can't send requests past a worker already registered"
       ]),
-      entry("emulation.touch", "unsupported", ["Firefox doesn't implement emulation.setTouchOverride"]),
+      entry("emulation.touch", "unsupported", ["Firefox 158 answers unknown command to emulation.setTouchOverride"]),
       entry("emulation.focus", "unsupported", ["WebDriver BiDi has no focus emulation"]),
       entry("bypassCSP", "unsupported", ["Firefox doesn't implement browsingContext.setBypassCSP"]),
-      entry("screenshot.cssScale", "unsupported", ["WebDriver BiDi captures device pixels only"]),
+      entry("screenshot.cssScale", "partial", [Capture.cssBelowOne]),
       entry("screenshot.clipScale", "unsupported", ["WebDriver BiDi captures a clip at its size"]),
       entry("screenshot.omitBackground", "unsupported", ["WebDriver BiDi has no background override"]),
       entry("pdf.headerFooter", "unsupported", ["WebDriver BiDi prints no header or footer"]),
       entry("pdf.preferCssPageSize", "unsupported", ["WebDriver BiDi prints at the size it is given"]),
       entry("pdf.tagged", "unsupported", ["WebDriver BiDi prints no tagged PDF"]),
       entry("pdf.outline", "unsupported", ["WebDriver BiDi prints no document outline"]),
-      entry("cookies.partitioned", "unsupported", ["Firefox doesn't say which partition a cookie is in"]),
+      entry("cookies.partitioned", "supported", ["set and removed in the partition of a top-level site"]),
+      entry("cookies.partitioned.reported", "unsupported", [
+        "Firefox's cookie list doesn't say which partition a cookie is in"
+      ]),
+      entry("cookies.partitioned.crossSiteAncestor", "unsupported", [
+        "Firefox's partitions are named by their top-level site alone, with no cross-site ancestor"
+      ]),
       entry("cookies.nameless", "unsupported", ["Firefox's storage.setCookie refuses a cookie with an empty name"]),
       entry("snapshot.clickListeners", "unsupported", ["WebDriver BiDi can't list event listeners"]),
       entry("capability.virtualAuthenticator", "unsupported", [
@@ -319,6 +356,13 @@ export interface ConnectOptions extends Adapter.ConnectOptions {
    * signals it.
    */
   readonly exited?: Effect.Effect<unknown, unknown> | undefined
+  /**
+   * Whether the launch named `allowSystemAccess`, so Firefox's privileged channel is open and Strider may use it.
+   * Only a launched browser's connection uses it.
+   *
+   * @default false
+   */
+  readonly allowSystemAccess?: boolean | undefined
 }
 
 // ── The fold ──────────────────────────────────────────────────────────────────────────────────────────────
@@ -479,7 +523,14 @@ export const connect: (
       Tree.reconcile(state, tree)
       state.adopting = false
     })
-    const capabilitySet = yield* SubscriptionRef.make(capabilities(info, options.ownership))
+    if (options.ownership === "launched" && options.allowSystemAccess === true) {
+      const access = yield* SystemAccess.check(state, version)
+      state.systemAccess = access.scripts
+      state.downloadAccess = access.downloads
+    }
+    const capabilitySet = yield* SubscriptionRef.make(
+      capabilities(info, options.ownership, { scripts: state.systemAccess, downloads: state.downloadAccess })
+    )
     // Registered once connected, and last, so it runs first: `browser.close` ends the session itself, so it comes
     // before `session.end`, and the connection stays open until the process exits
     if (options.ownership === "launched" && options.exited !== undefined) {
@@ -564,9 +615,9 @@ export const connect: (
         Effect.fail(
           Kit.unsupported("capability.virtualAuthenticator", "Native virtual authenticators require Chromium CDP")
         ),
-      cookies: (context) => Storage.cookies(state, context),
+      cookies: (context, within) => Storage.cookies(state, context, within),
       setCookies: (context, list) => Storage.setCookies(state, context, list),
-      deleteCookies: (context, list) => Storage.setCookies(state, context, Adapter.expired(list)),
+      deleteCookies: (context, list) => Storage.deleteCookies(state, context, list),
       clearCookies: (context) => Storage.clearCookies(state, context),
       grantPermissions: (context, origin, permissions, setting) =>
         Storage.grantPermissions(state, context, origin, permissions, setting),
