@@ -372,8 +372,9 @@ export const register = (handlers: Kit.Handlers<Event>) => {
 // ── Operations ────────────────────────────────────────────────────────────────────────────────────────────
 
 /**
- * Ends the navigation a command started once the command has its reply and the events received before it are
- * folded, if nothing else ended it. One whose document request failed ends with that error. One whose own request
+ * Ends the navigation a command started, if nothing else ended it, once the command is over: at its reply, after
+ * the events received before it are folded, or when the command is interrupted, as at its deadline, with no reply
+ * from Firefox. One whose document request failed ends with that error. One whose own request
  * was aborted and whose identity committed an earlier navigation's error page ends with the command's error, when
  * there is one: Firefox 158 commits that page under a navigation overlapping the earlier one, then sends nothing
  * more for it.
