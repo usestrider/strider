@@ -5,7 +5,7 @@
  */
 import * as NodeServices from "@effect/platform-node/NodeServices"
 import { assert, describe, layer } from "@effect/vitest"
-import { Browser, Dialog, Expect, FileInput, Route } from "@usestrider/browser"
+import { AutoResolution, Browser, Dialog, Expect, FileChooser, FileInput, Route } from "@usestrider/browser"
 import { WebKit } from "@usestrider/browser/webkit"
 import * as Cause from "effect/Cause"
 import * as Deferred from "effect/Deferred"
@@ -145,6 +145,36 @@ const silentListenerCases = [
 
 describe("Stock WebKit, launched in automation mode", () => {
   layer(NodeServices.layer, { excludeTestServices: true, timeout })((it) => {
+    it.effect(
+      "reports refusal when a chooser's input cannot be identified",
+      () =>
+        launched(Effect.gen(function*() {
+          const served = yield* site
+          const page = yield* Browser.newPage()
+          yield* page.goto(
+            fixtureUrl(
+              served.origin,
+              `<div id="host"></div><button>Pick</button><p id="out">none</p><script>
+            const root = document.getElementById("host").attachShadow({ mode: "open" })
+            root.innerHTML = '<label for="file">File</label><input id="file" type="file">'
+            document.querySelector("button").onclick = () => root.querySelector("label").click()
+            root.querySelector("input").onchange = (event) => {
+              document.getElementById("out").textContent = event.target.files[0].name
+            }
+          </script>`
+            ),
+            { waitUntil: "load" }
+          )
+          yield* FileChooser.handle(page, FileChooser.choose(FileInput.local(import.meta.filename)))
+          // A label activates the shadow input without calling its wrapped click method.
+          const resolution = yield* AutoResolution.next(page, { subject: "FileChooser" })
+          yield* page.getByRole("button", { name: "Pick", exact: true }).click()
+          assert.strictEqual((yield* resolution).decision, "cancel")
+          assert.strictEqual(yield* page.locator("#out").readText, "none")
+        })),
+      timeout
+    )
+
     it.effect(
       "keeps an upload on its bound input when another element is removed during node resolution",
       () =>
