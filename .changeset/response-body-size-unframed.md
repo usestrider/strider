@@ -1,5 +1,7 @@
 ---
-"@usestrider/browser": patch
+"@usestrider/browser": minor
 ---
 
 `NetworkRequest.Sizes.responseBodySize`, and a HAR's response `bodySize`, is now the body as sent, content-coded, without its transfer framing: HTTP/1.1's chunks, and HTTP/2's and HTTP/3's frames. Firefox and stock WebKit counted the framing, so an empty chunked body measured 5 bytes and a chunked body's HAR `compression` came out negative and was left out. Firefox now reports its native body size. Stock WebKit counts a received body only with its framing, so there the size is its decoded size where the response has no content coding, on any protocol; where it has one, the received count over HTTP/1.x without chunking, and `None` (`bodySize: -1` in a HAR) when chunked or over HTTP/2 or HTTP/3. Its `network.sizes.responseBody` capability is now `partial`, and Firefox's is `supported`. `BodyLimit` compares the same count where there is one, and the body as read, decoded, where there isn't. `responseTransferSize` still counts the whole response as received.
+
+This changes values that code may rely on. On stock WebKit, `responseBodySize` is now `None` for a content-coded body sent chunked or over HTTP/2 or HTTP/3, where it was a number; read `network.sizes.responseBody` from the capability table before assuming one. For those responses, `BodyLimit` now compares the decoded body as read, which is larger than the coded body it compared before, so a limit set close to a compressed body's size can now fail with `overLimit`: raise it to cover the decoded size.
