@@ -38,6 +38,7 @@ import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import * as HttpIncomingMessage from "effect/http/HttpIncomingMessage"
+import * as HttpServerResponse from "effect/http/HttpServerResponse"
 import type * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
 import * as Schema from "effect/Schema"
@@ -850,6 +851,50 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
             assert.strictEqual(yield* page.url, href)
           }))
         }), timeout)
+
+      it.effect(
+        "reports a route-fulfilled redirect's target as the URL after goto, back and forward",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            // WebKit doesn't follow a redirect a route fulfills (QUIRKS.md, Q90)
+            if (!(yield* fullySupports("interception.redirects"))) return
+            const { url: other } = yield* fixture(() => "<title>other</title>")
+            const requested = "https://theverge.com/"
+            const target = "https://www.theverge.com/"
+            const page = yield* Browser.newPage()
+            yield* page.route(requested, () =>
+              Route.fulfill(HttpServerResponse.empty({ status: 301, headers: { location: target } })))
+            yield* page.route(target, () =>
+              Route.fulfill(
+                HttpServerResponse.text(`<title>target</title><link rel="icon" href="data:,">`, {
+                  contentType: "text/html"
+                })
+              ))
+            const check = Effect.fnUntraced(function*(step: string) {
+              assert.deepStrictEqual(
+                {
+                  step,
+                  url: yield* page.url,
+                  href: yield* page.evaluateInMainWorld(() =>
+                    location.href
+                  )
+                },
+                { step, url: target, href: target }
+              )
+            })
+            yield* page.goto(other, { waitUntil: "load" })
+            yield* page.goto(requested, { waitUntil: "load" })
+            yield* check("goto")
+            if (!(yield* supports("navigation.traverse"))) return
+            yield* page.back({ waitUntil: "load" })
+            yield* page.forward({ waitUntil: "load" })
+            yield* check("forward")
+            yield* page.goto(other, { waitUntil: "load" })
+            yield* page.back({ waitUntil: "load" })
+            yield* check("back")
+          })),
+        timeout
+      )
 
       for (const direction of ["back", "forward"] as const) {
         it.effect(`traverses ${direction} through a pushState entry`, () =>
