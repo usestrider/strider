@@ -40,6 +40,7 @@ interface Sent {
 const control: ProtocolClient.FoldControl = {
   sync: () => {},
   session: () => undefined,
+  received: () => undefined,
   run: (effect) => effect
 }
 
