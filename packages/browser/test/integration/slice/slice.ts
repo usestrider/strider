@@ -487,6 +487,59 @@ root.querySelector("#inner").attachShadow({mode:"open"}).innerHTML = "<button>Ne
           }))
         }), timeout)
 
+      it.effect("clicks display: contents text below the fold", () =>
+        Effect.gen(function*() {
+          const url = yield* fixture(`<div style="height:3000px"></div>
+<span id="go" style="display:contents" onclick="document.getElementById('out').textContent = 'clicked'">far text</span>
+<p id="out">not clicked</p>`)
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            yield* page.locator("#go").click().pipe(Deadline.within("1 second"))
+            assert.strictEqual(yield* page.locator("#out").readText, "clicked")
+          }))
+        }), timeout)
+
+      it.effect("scrolls display: contents text below the fold into view", () =>
+        Effect.gen(function*() {
+          const url = yield* fixture(
+            `<div style="height:3000px"></div><span id="go" style="display:contents">far text</span>
+<div style="height:3000px"></div>`
+          )
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            yield* page.locator("#go").scrollIntoView().pipe(Deadline.within("1 second"))
+            const scrolled = yield* page.evaluateInMainWorld(() =>
+              scrollY
+            )
+            assert.isAbove(scrolled, 2000)
+          }))
+        }), timeout)
+
+      it.effect("measures display: contents text for toBeInViewport and boundingBox", () =>
+        Effect.gen(function*() {
+          const url = yield* fixture(`<style>body{margin:0}</style>
+<span id="near" style="display:contents">near text</span>
+<div style="height:3000px"></div><span id="far" style="display:contents">far text</span>`)
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            const box = yield* page.locator("#near").boundingBox
+            const inViewport = yield* page.locator("#near").pipe(
+              Expect.toBeInViewport(),
+              Deadline.within("1 second"),
+              Effect.exit
+            )
+            assert(Option.isSome(box), "no bounding box")
+            assert.isAbove(box.value.width, 0, JSON.stringify(box.value))
+            assert.isAbove(box.value.height, 0, JSON.stringify(box.value))
+            assert.isAtMost(box.value.y, 50, JSON.stringify(box.value))
+            assert(Exit.isSuccess(inViewport), String(inViewport))
+            yield* page.locator("#far").pipe(Expect.toBeInViewport({ inViewport: false }), Deadline.within("1 second"))
+          }))
+        }), timeout)
+
       it.effect("reports viewport ratio and match cardinality as typed expectation evidence", () =>
         Effect.gen(function*() {
           const url = yield* fixture(`<div class="box" style="width:100px;height:100px"></div><div class="box"></div>`)
