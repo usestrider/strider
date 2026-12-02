@@ -550,7 +550,8 @@ export type Request =
   /**
    * Answers once the document has rendered a frame with what it holds now: after its second animation frame from
    * the request, by when the first has been painted. A hidden document renders none, so it answers at once, and
-   * a frame outside the top page's viewport, which renders none or few, once its observer reports it there.
+   * a frame outside the top page's viewport, which renders none or few, once its observer reports it there: a
+   * capture that shows such a frame first grows the viewport to cover it, where the browser renders none there.
    */
   | { readonly op: "painted" }
 
@@ -5523,7 +5524,7 @@ export function engine(render: (root: SnapNode) => string) {
   const painted = async (): Promise<Response> => {
     // The first frame's callbacks run before it is painted, and the second's once it has been. A frame outside the
     // top page's viewport renders none in Chromium, and one a second in Firefox, so its observer's first report
-    // that it is outside ends the wait
+    // that it is outside ends the wait; on Chromium, a capture grows the viewport over each frame it shows first
     if (dom.visibilityState(document) === "hidden") return { _tag: "Painted" }
     const root = dom.documentElement(document)
     await new Promise<void>((resolve) => {

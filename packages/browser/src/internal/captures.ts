@@ -526,19 +526,21 @@ export const screenshot = (
                   record
                 )
                 // The capture's whole area rendered, until its drawings are removed, so each wait covers every
-                // frame it shows
+                // frame it shows. Nothing to wait for, as with the caret's stylesheet alone, renders nothing more
                 const showArea = runtime.model.adapter.showArea
-                const area = showArea === undefined ? clip : yield* showArea(page.id, captureOptions(clip)).pipe(
-                  Effect.mapError((error) =>
-                    failed(operation, record)(Runtime.fromAdapter(error, id, runtime.backend))
-                  ),
-                  (showing) =>
-                    record.bound(
-                      showing,
-                      () => Option.some("The browser didn't render the capture's area before the deadline")
+                const area = showArea === undefined || drawn.size === 0 ?
+                  clip :
+                  yield* showArea(page.id, captureOptions(clip)).pipe(
+                    Effect.mapError((error) =>
+                      failed(operation, record)(Runtime.fromAdapter(error, id, runtime.backend))
                     ),
-                  Scope.provide(shown)
-                )
+                    (showing) =>
+                      record.bound(
+                        showing,
+                        () => Option.some("The browser didn't render the capture's area before the deadline")
+                      ),
+                    Scope.provide(shown)
+                  )
                 yield* painted(runtime, page, drawn, operation, record)
                 return yield* shoot(area)
               }))
