@@ -306,6 +306,7 @@ export const capabilities = (
       entry("emulation.touch", "unsupported", ["Firefox 158 answers unknown command to emulation.setTouchOverride"]),
       entry("emulation.focus", "unsupported", ["WebDriver BiDi has no focus emulation"]),
       entry("bypassCSP", "unsupported", ["Firefox doesn't implement browsingContext.setBypassCSP"]),
+      entry("screenshot.crossSiteFrames", "supported"),
       entry("screenshot.cssScale", "partial", [Capture.cssBelowOne]),
       entry("screenshot.clipScale", "unsupported", ["WebDriver BiDi captures a clip at its size"]),
       entry("screenshot.omitBackground", "unsupported", ["WebDriver BiDi has no background override"]),

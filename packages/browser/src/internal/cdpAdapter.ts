@@ -248,6 +248,9 @@ export const capabilities = (
       entry("emulation.touch", "supported", ["touch event handlers appear at the next document"]),
       entry("emulation.focus", "supported"),
       entry("bypassCSP", "supported"),
+      entry("screenshot.crossSiteFrames", "partial", [
+        "a frame from another site draws in a renderer process of its own, and a capture shows the frame it last drew, which may not have the capture's masks, style or hidden caret yet"
+      ]),
       entry("screenshot.cssScale", "supported"),
       entry("screenshot.clipScale", "supported"),
       entry("screenshot.omitBackground", "supported"),
