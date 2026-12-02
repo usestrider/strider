@@ -4771,11 +4771,19 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             assert.strictEqual(yield* page.locator("#out").readText, "nothing yet")
             assert.deepStrictEqual(yield* page.locator("#s").selectOption({ label: "Bee" }), ["b"])
             yield* page.getByText("chose b").pipe(Expect.toBeVisible)
-            // A select without multiple keeps the matching option that comes last in the document
-            assert.deepStrictEqual(yield* page.locator("#s").selectOption([{ value: "b" }, { index: 0 }]), ["b"])
+            // A select without multiple keeps the matching option that comes first in the document
+            assert.deepStrictEqual(yield* page.locator("#s").selectOption([{ value: "b" }, { index: 0 }]), ["a"])
+            assert.strictEqual(yield* page.locator("#s").readValue, "a")
             // An option that arrives later is waited for
             assert.deepStrictEqual(yield* page.locator("#s").selectOption({ value: "l" }), ["l"])
             assert.strictEqual(yield* page.locator("#s").readValue, "l")
+            // No choices leave a select without multiple with nothing selected, not its first option
+            assert.deepStrictEqual(yield* page.locator("#s").selectOption([]), [])
+            assert.strictEqual(
+              yield* page.evaluateInMainWorld(() => (document.getElementById("s") as HTMLSelectElement).selectedIndex),
+              -1
+            )
+            assert.strictEqual(yield* page.locator("#s").readValue, "")
             // A multiple select gives every value chosen, in document order, and no choices deselect all
             assert.deepStrictEqual(
               yield* page.locator("#m").selectOption([{ value: "z" }, { label: "Ex" }]),
