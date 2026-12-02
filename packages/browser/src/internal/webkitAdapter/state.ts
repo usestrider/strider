@@ -265,6 +265,11 @@ export interface State extends Kit.Ending {
   /** Each object group's anchor in a realm, an object made in it, by `anchorKey` (QUIRKS.md, Q132 and Q185). */
   readonly anchors: Cache.Cache<string, string, Adapter.AdapterError>
   readonly connections: Map<string, NetworkConnection.Id>
+  /**
+   * The URLs of WebSockets created whose handshake hasn't been sent, by request key: `webSocketCreated` names it,
+   * the handshake's request event doesn't; a few hundred at most.
+   */
+  readonly webSocketUrls: Map<string, string>
   /** Requests each target has paused and not resolved: its interception stays on while there are any. */
   readonly pausedRequests: Map<TargetEntry, number>
   /** A failed navigation whose error page loads next, by its frame (QUIRKS.md, Q199). */
@@ -357,6 +362,7 @@ export const make = (options: {
     helpers: options.helpers,
     anchors: options.anchors,
     connections: new Map(),
+    webSocketUrls: new Map(),
     pausedRequests: new Map(),
     errorPageFor: new Map(),
     errorLoaders: new Map(),

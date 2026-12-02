@@ -486,6 +486,11 @@ export interface State extends Kit.Ending {
   readonly credentialsAttempted: Map<string, Set<string>>
   /** ExtraInfo that came before its request, by request key; a few hundred at most. */
   readonly earlyHeaders: Map<string, Array<ExtraInfo>>
+  /**
+   * The URLs of WebSockets created whose handshake hasn't been sent, by request key: `webSocketCreated` names it,
+   * the handshake's request event doesn't; a few hundred at most.
+   */
+  readonly webSocketUrls: Map<string, string>
   /** Requests the browser answers itself (`data:`, `blob:`), by request key, until they end: their ExtraInfo is dropped; a few hundred at most. */
   readonly answeredLocally: Set<string>
   /** Requests a route failed, by their `Network` key: an abort a route made has nothing after it to end it. */
@@ -597,6 +602,7 @@ export const make = (options: {
     bodyStreams: new Set(),
     credentialsAttempted: new Map(),
     earlyHeaders: new Map(),
+    webSocketUrls: new Map(),
     answeredLocally: new Set(),
     routeFailed: new Set(),
     carried: new Map(),
