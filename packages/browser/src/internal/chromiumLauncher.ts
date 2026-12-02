@@ -91,6 +91,7 @@ export const argsFor = (options: Settings, userDataDir: string, debugging: "pipe
   ...(options.headless ?? true ? ["--headless", ...headlessPointerArgs] : []),
   ...proxyArgs(options.proxy),
   ...(options.args ?? []),
+  "--no-startup-window",
   debugging === "pipe" ? "--remote-debugging-pipe" : "--remote-debugging-port=0",
   `--user-data-dir=${userDataDir}`,
   "about:blank"
