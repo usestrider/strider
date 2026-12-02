@@ -73,7 +73,8 @@ emulation; attached, input, dialogs, file choosers and new pages too (`WebKit.la
   and `Popup` and `Download` waits fail at once with `SubscriptionError{Unsupported}`: a page another opens has no
   opener there. File choosers are reported, but the browser cancels each as it opens, so the input gets `cancel`
   before a handler's files arrive; files for a chooser whose input is in a closed shadow root are refused. A context's cookie list is what its open pages are sent. A MiniBrowser from Nix needs
-  `GIO_EXTRA_MODULES` naming `glib-networking`'s modules, or HTTPS fails with "TLS support is not available".
+  `GIO_EXTRA_MODULES` naming `glib-networking`'s modules, or HTTPS fails with "TLS support is not available", and
+  `shared-mime-info`'s `share` on `XDG_DATA_DIRS`, or a file set from a local path has an empty `type`.
 - **Errors are per module, with a reason.** Recover with
   `Effect.catchReason("LocatorError", "StrictViolation", …)`. Any operation can also fail with `TargetGone` or
   `Timeout`, which says how far it got (`timeout.phase`); a `waitFor` on a value that settled for good, such as a

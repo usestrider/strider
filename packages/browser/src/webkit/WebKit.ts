@@ -143,6 +143,9 @@ export interface ConnectOptions extends Browser.ConnectOptions {
  * - Linux only: WebKitGTK and WPE are the stock WebKit ports with an automation mode.
  * - A MiniBrowser from Nix needs `glib-networking`'s modules on `GIO_EXTRA_MODULES` for HTTPS, which otherwise
  *   fails with "TLS support is not available"; other distributions install them where GIO looks.
+ * - A MiniBrowser from Nix also needs `shared-mime-info`'s `share` directory on `XDG_DATA_DIRS`: WebKitGTK reads a
+ *   local file's type from its name's extension there, and without it a file `setInputFiles` sets from a path has
+ *   an empty `type`. Other distributions install it in `/usr/share`, where WebKitGTK looks by default.
  *
  * **Example** (Enabling polled video)
  *
