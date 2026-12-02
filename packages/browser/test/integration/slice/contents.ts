@@ -2136,6 +2136,53 @@ export const contents = (
           }))
         }), timeout)
 
+      it.effect(
+        "fails with a thrown Error's stack, written as V8 writes it, and with no stack for a thrown string",
+        () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              yield* page.goto(fixtureUrl(origin, `<p>hi</p>`), { waitUntil: "load" })
+              const evaluate = yield* evaluator(page)
+              const exceptionOf = (exit: Exit.Exit<unknown, unknown>) => {
+                const reason = (reasonOf(exit) as unknown as Page.PageError).reason
+                assert.strictEqual(reason._tag, "EvaluationThrown")
+                return reason._tag === "EvaluationThrown" ? reason.exception : undefined
+              }
+              // Built from fixed text, so its lines and columns are the same whatever compiles this file
+              const chain = new Function(
+                "return function outer() {\n" +
+                  "  return middle()\n" +
+                  "  function middle() { return inner() }\n" +
+                  "  function inner() { throw new Error(\"boom\") }\n" +
+                  "}"
+              )() as () => never
+              const stack = [
+                "Error: boom",
+                "    at inner (<anonymous>:4:28)",
+                "    at middle (<anonymous>:3:30)",
+                "    at outer (<anonymous>:2:10)"
+              ].join("\n")
+              const text = exceptionOf(
+                yield* Effect.exit(evaluate(() => {
+                  throw "boom"
+                }))
+              )
+              assert.strictEqual(text?.message, "boom")
+              assert.deepStrictEqual(text?.stack, Option.none())
+              const thrown = exceptionOf(yield* Effect.exit(evaluate(chain)))
+              const handle = yield* page.evaluateHandleInMainWorld(() => ({}))
+              const throughHandle = exceptionOf(yield* Effect.exit(handle.evaluate(chain)))
+              assert.deepStrictEqual(
+                { evaluate: thrown?.stack, handle: throughHandle?.stack },
+                { evaluate: Option.some(stack), handle: Option.some(stack) }
+              )
+            }))
+          }),
+        timeout
+      )
+
       it.effect("evaluates a method shorthand and an async method", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
