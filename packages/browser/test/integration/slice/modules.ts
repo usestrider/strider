@@ -661,6 +661,65 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
               const history = yield* UncaughtException.history(page)
               Schema.encodeUnknownSync(Subscription.History(UncaughtException.UncaughtException))(history)
               assert.strictEqual(history.entries.length, 3)
+              // A thrown string has no `stack` property in the page, so none is reported
+              assert.isTrue(
+                Option.isNone(value.stack),
+                `a thrown string has no stack: ${Option.getOrUndefined(value.stack)}`
+              )
+            }))
+          }),
+        timeout
+      )
+
+      // A script that throws through named functions from its top level, written as V8 writes a stack: `at fn (url:l:c)`
+      // for a named frame and `at url:l:c` for the top level's. Each frame's place is the browser's own: JavaScriptCore
+      // places a call after its callee, as `(` of `b()`, and a `new` past its closing parenthesis, where V8 places the
+      // callee and `new`
+      const chained = ["a()", "function a() {", "  b()", "}", "function b() {", `  throw new Error("chained")`, "}"]
+        .join("\n")
+      const chainedStack = (script: string) => {
+        const [thrown, called, top] = name === "WebKit" ? [29, 4, 2] : [9, 3, 1]
+        return [
+          "Error: chained",
+          `    at b (${script}:6:${thrown})`,
+          `    at a (${script}:3:${called})`,
+          `    at ${script}:1:${top}`
+        ].join("\n")
+      }
+
+      it.effect(
+        "writes an uncaught exception's stack in one format, with the top level's frame unnamed",
+        () =>
+          Effect.gen(function*() {
+            const served = yield* site
+            const script = `${served.origin}/script?js=${encodeURIComponent(chained)}`
+            const url = fixtureUrl(served.origin, `<script src="${script}"></script>`)
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              const thrown = yield* UncaughtException.next(page, { message: "chained" })
+              yield* page.goto(url)
+              const error = yield* thrown
+              assert.strictEqual(Option.getOrUndefined(error.stack), chainedStack(script))
+            }))
+          }),
+        timeout
+      )
+
+      it.effect(
+        "writes the stack of an exception a script from another origin throws, from its frames",
+        () =>
+          Effect.gen(function*() {
+            const served = yield* site
+            // Another origin's script, with no CORS: Chromium sends its exception with frames but no exception object
+            const script = `${served.crossSite}/script?js=${encodeURIComponent(chained)}`
+            const url = fixtureUrl(served.origin, `<script src="${script}"></script>`)
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              const thrown = yield* UncaughtException.next(page, { message: "chained" })
+              yield* page.goto(url)
+              const error = yield* thrown
+              assert.isNotEmpty(error.stackTrace, "the exception has frames")
+              assert.strictEqual(Option.getOrUndefined(error.stack), chainedStack(script))
             }))
           }),
         timeout
