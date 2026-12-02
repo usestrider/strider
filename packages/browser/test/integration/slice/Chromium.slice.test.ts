@@ -17,6 +17,7 @@ import { contents } from "./contents.ts"
 import { deadlines } from "./deadlines.ts"
 import { declarations } from "./declarations.ts"
 import { events } from "./events.ts"
+import { fulfilledBodies } from "./fulfilledBodies.ts"
 import { interaction } from "./interaction.ts"
 import { modules } from "./modules.ts"
 import { recordings } from "./recordings.ts"
@@ -68,6 +69,7 @@ requestTiming("Chromium", backend)
 storageReplacement("Chromium", backend)
 requestSizes("Chromium", backend)
 responseStreams("Chromium", backend)
+fulfilledBodies("Chromium", backend)
 sharedContextChecks("Chromium", backend)
 
 stalledReadProbes("Chromium", backend)

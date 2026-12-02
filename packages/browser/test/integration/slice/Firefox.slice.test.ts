@@ -18,6 +18,7 @@ import { contents } from "./contents.ts"
 import { deadlines } from "./deadlines.ts"
 import { declarations } from "./declarations.ts"
 import { events } from "./events.ts"
+import { fulfilledBodies } from "./fulfilledBodies.ts"
 import { interaction } from "./interaction.ts"
 import { modules } from "./modules.ts"
 import { recordings } from "./recordings.ts"
@@ -80,6 +81,7 @@ requestTiming("Firefox", backend)
 storageReplacement("Firefox", backend)
 requestSizes("Firefox", backend)
 responseStreams("Firefox", backend)
+fulfilledBodies("Firefox", backend)
 sharedContextChecks("Firefox", backend)
 
 stalledReadProbes("Firefox", backend)

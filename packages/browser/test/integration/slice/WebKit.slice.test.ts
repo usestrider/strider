@@ -21,6 +21,7 @@ import { contents } from "./contents.ts"
 import { deadlines } from "./deadlines.ts"
 import { declarations } from "./declarations.ts"
 import { events } from "./events.ts"
+import { fulfilledBodies } from "./fulfilledBodies.ts"
 import { interaction } from "./interaction.ts"
 import { modules } from "./modules.ts"
 import { recordings } from "./recordings.ts"
@@ -74,6 +75,7 @@ requestTiming("WebKit", backend)
 storageReplacement("WebKit", backend)
 requestSizes("WebKit", backend)
 responseStreams("WebKit", backend)
+fulfilledBodies("WebKit", backend)
 styleTags("WebKit", backend)
 
 bindings("WebKit", backend)
