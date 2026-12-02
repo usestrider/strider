@@ -47,6 +47,7 @@ import { site } from "../adapter/harness.ts"
 import { animations } from "./animations.ts"
 import { consoleMethodReads, fullySupports, status, supports } from "./capabilities.ts"
 import { consoleCalls } from "./consoleCalls.ts"
+import { frameVisibility } from "./frameVisibility.ts"
 import { garbage } from "./garbage.ts"
 import { overlays } from "./overlays.ts"
 import { scriptTags } from "./scriptTags.ts"
@@ -248,6 +249,7 @@ export const contents = (
       consoleCalls(name, it)
       overlays(it)
       animations(it)
+      frameVisibility(it)
       garbage(name, it)
 
       it.effect("preserves viewport assertions while a locator handler is registered", () =>
