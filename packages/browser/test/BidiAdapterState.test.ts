@@ -1166,10 +1166,7 @@ describe("BidiAdapter state", () => {
       assert.strictEqual(starts[0]!.initiatedAs, "crossDocument")
       for (const navigation of [first.value, second.value, third.value]) {
         assert.notStrictEqual(starts[0]!.navigation, navigation)
-        assert.lengthOf(
-          facts.filter((fact) => fact._tag === "NavigationEnded").filter((fact) => fact.navigation === navigation),
-          0
-        )
+        assert.lengthOf(facts.filter((fact) => fact._tag === "NavigationEnded" && fact.navigation === navigation), 0)
       }
       assert.isFalse(sent.includes("script.evaluate"))
       assert.lengthOf(page.expected.list, 0)
