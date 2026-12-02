@@ -15,6 +15,8 @@
  *   compiles different text, checking that it made a function whose source is the joined text; one that returns a
  *   function with the same source isn't detected.
  *
+ * - Parts belong to their upload, which releases them (`release`) when it fails or is interrupted before the call
+ *   that takes them; a part that arrives for a released key is dropped.
  * - `encodeImage` re-encodes an image staged in parts as base64 (`stage`), such as a PNG `Page.snapshotRect`
  *   wrote, with the browser's own encoder: decoded from its bytes with `createImageBitmap`, drawn on an
  *   `OffscreenCanvas` and written by its `convertToBlob`. Nothing is fetched, so the page's Content-Security-Policy
@@ -54,26 +56,63 @@ export const source = String.raw`(() => {
   const trim = String.prototype.trim
   const functionSource = Function.prototype.toString
   const compile = eval
-  const BlobType = typeof Blob === "function" ? Blob : undefined
   const Uint8ArrayType = Uint8Array
-  const fromBase64 = typeof Uint8Array.fromBase64 === "function" ? Uint8Array.fromBase64 : undefined
-  const toBase64 = typeof Uint8Array.prototype.toBase64 === "function" ? Uint8Array.prototype.toBase64 : undefined
-  const decodeText = typeof atob === "function" ? atob : undefined
-  const encodeText = typeof btoa === "function" ? btoa : undefined
   const charCodeAt = String.prototype.charCodeAt
   const fromCharCode = String.fromCharCode
-  const makeBitmap = typeof createImageBitmap === "function" ? createImageBitmap : undefined
-  const closeBitmap = typeof ImageBitmap === "function" ? ImageBitmap.prototype.close : undefined
-  const Canvas = typeof OffscreenCanvas === "function" ? OffscreenCanvas : undefined
-  const getContext = Canvas === undefined ? undefined : Canvas.prototype.getContext
-  const convertToBlob = Canvas === undefined ? undefined : Canvas.prototype.convertToBlob
-  const drawImage = typeof OffscreenCanvasRenderingContext2D === "function"
-    ? OffscreenCanvasRenderingContext2D.prototype.drawImage
-    : undefined
-  const blobType = BlobType === undefined ? undefined : Object.getOwnPropertyDescriptor(BlobType.prototype, "type").get
-  const blobBytes = BlobType === undefined ? undefined : BlobType.prototype.arrayBuffer
+  // The encoder's built-ins, or why there are none: whatever the page made of them, the helper installs, and only
+  // encodeImage refuses
+  const encoder = (() => {
+    try {
+      const getPrototypeOf = Object.getPrototypeOf
+      const describe = Object.getOwnPropertyDescriptor
+      const member = (object, name, kind) => {
+        for (let at = object; at !== null && at !== undefined; at = getPrototypeOf(at)) {
+          const found = describe(at, name)
+          if (found !== undefined) return found[kind]
+        }
+        return undefined
+      }
+      const found = {
+        Blob: typeof Blob === "function" ? Blob : undefined,
+        fromBase64: member(Uint8Array, "fromBase64", "value"),
+        toBase64: member(Uint8Array.prototype, "toBase64", "value"),
+        decodeText: typeof atob === "function" ? atob : undefined,
+        encodeText: typeof btoa === "function" ? btoa : undefined,
+        makeBitmap: typeof createImageBitmap === "function" ? createImageBitmap : undefined,
+        closeBitmap: typeof ImageBitmap === "function" ? member(ImageBitmap.prototype, "close", "value") : undefined,
+        Canvas: typeof OffscreenCanvas === "function" ? OffscreenCanvas : undefined,
+        drawImage: typeof OffscreenCanvasRenderingContext2D === "function"
+          ? member(OffscreenCanvasRenderingContext2D.prototype, "drawImage", "value")
+          : undefined
+      }
+      if (found.Blob !== undefined) {
+        found.blobType = member(found.Blob.prototype, "type", "get")
+        found.blobBytes = member(found.Blob.prototype, "arrayBuffer", "value")
+      }
+      if (found.Canvas !== undefined) {
+        found.getContext = member(found.Canvas.prototype, "getContext", "value")
+        found.convertToBlob = member(found.Canvas.prototype, "convertToBlob", "value")
+      }
+      if (typeof found.fromBase64 !== "function") found.fromBase64 = undefined
+      if (typeof found.toBase64 !== "function") found.toBase64 = undefined
+      const missing = []
+      for (const name of ["Blob", "blobType", "blobBytes", "makeBitmap", "closeBitmap", "Canvas", "getContext", "convertToBlob", "drawImage"]) {
+        if (typeof found[name] !== "function") missing.push(name)
+      }
+      if (found.fromBase64 === undefined && found.decodeText === undefined) missing.push("atob")
+      if (found.toBase64 === undefined && found.encodeText === undefined) missing.push("btoa")
+      return missing.length === 0
+        ? found
+        : "The page has no usable " + apply(join, missing, [", "]) + " to encode an image with"
+    } catch (error) {
+      return "The page's image built-ins couldn't be read: " + String(error)
+    }
+  })()
   const batches = new Map()
   const staged = new Map()
+  // Keys whose parts were released, so a part already on its way when its upload ended is dropped: the latest only,
+  // as a late part follows its release closely
+  const released = new SetType()
   let batchId = 0
 
   const tag = (value) => apply(toStringTag, value, []).slice(8, -1)
@@ -185,20 +224,20 @@ export const source = String.raw`(() => {
   const deserialize = ${Argument.decoder}
 
   const bytesOf = (base64) => {
-    if (fromBase64 !== undefined) return apply(fromBase64, Uint8ArrayType, [base64])
-    const text = decodeText(base64)
+    if (encoder.fromBase64 !== undefined) return apply(encoder.fromBase64, Uint8ArrayType, [base64])
+    const text = apply(encoder.decodeText, undefined, [base64])
     const bytes = new Uint8ArrayType(text.length)
     for (let i = 0; i < text.length; i++) bytes[i] = apply(charCodeAt, text, [i])
     return bytes
   }
 
   const base64Of = (bytes) => {
-    if (toBase64 !== undefined) return apply(toBase64, bytes, [])
+    if (encoder.toBase64 !== undefined) return apply(encoder.toBase64, bytes, [])
     const chunks = []
     for (let i = 0; i < bytes.length; i += 0x8000) {
       chunks.push(apply(fromCharCode, undefined, bytes.subarray(i, i + 0x8000)))
     }
-    return encodeText(apply(join, chunks, [""]))
+    return apply(encoder.encodeText, undefined, [apply(join, chunks, [""])])
   }
 
   const encode = (value) => {
@@ -223,29 +262,30 @@ export const source = String.raw`(() => {
       return nodes
     },
     stage(key, index, text) {
+      if (released.has(key)) return
       let parts = staged.get(key)
       if (parts === undefined) staged.set(key, parts = [])
       parts[index] = text
     },
+    release(key) {
+      staged.delete(key)
+      released.add(key)
+      if (released.size > 256) released.delete(apply(setIteratorNext, apply(setValues, released, []), []).value)
+    },
     encodeImage(key, from, type, quality) {
       const parts = staged.get(key) || []
       staged.delete(key)
-      if (
-        makeBitmap === undefined || Canvas === undefined || drawImage === undefined || BlobType === undefined ||
-        (fromBase64 === undefined && decodeText === undefined) || (toBase64 === undefined && encodeText === undefined)
-      ) {
-        throw new ErrorType("The page has no createImageBitmap, OffscreenCanvas, Blob or base64 to encode an image with")
-      }
-      const source = new BlobType([bytesOf(apply(join, parts, [""]))], { type: from })
-      return apply(then, makeBitmap(source), [(bitmap) => {
-        const canvas = new Canvas(bitmap.width, bitmap.height)
-        apply(drawImage, apply(getContext, canvas, ["2d"]), [bitmap, 0, 0])
-        apply(closeBitmap, bitmap, [])
+      if (typeof encoder === "string") throw new ErrorType(encoder)
+      const source = new encoder.Blob([bytesOf(apply(join, parts, [""]))], { type: from })
+      return apply(then, apply(encoder.makeBitmap, undefined, [source]), [(bitmap) => {
+        const canvas = new encoder.Canvas(bitmap.width, bitmap.height)
+        apply(encoder.drawImage, apply(encoder.getContext, canvas, ["2d"]), [bitmap, 0, 0])
+        apply(encoder.closeBitmap, bitmap, [])
         const options = quality === undefined ? { type } : { type, quality }
-        return apply(then, apply(convertToBlob, canvas, [options]), [(blob) => {
-          const written = apply(blobType, blob, [])
+        return apply(then, apply(encoder.convertToBlob, canvas, [options]), [(blob) => {
+          const written = apply(encoder.blobType, blob, [])
           if (written !== type) throw new ErrorType("The browser's encoder wrote " + written + ", not " + type)
-          return apply(then, apply(blobBytes, blob, []), [(buffer) => base64Of(new Uint8ArrayType(buffer))])
+          return apply(then, apply(encoder.blobBytes, blob, []), [(buffer) => base64Of(new Uint8ArrayType(buffer))])
         }])
       }])
     },
@@ -341,6 +381,9 @@ export const parts = (fn: string): ReadonlyArray<string> | undefined => {
 
 /** The function declaration that stages a part of a function, called on the helper with its key, index and text. */
 export const stage = "function(key, index, text) { this.stage(key, index, text) }"
+
+/** The function declaration that releases the parts staged under a key, called on the helper with the key. */
+export const release = "function(key) { this.release(key) }"
 
 /**
  * The function declaration that re-encodes an image staged in parts, called on the helper with its key, its type,
