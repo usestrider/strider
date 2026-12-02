@@ -3059,6 +3059,42 @@ export const engine = (backend: Backend) =>
             assert.include(JSON.stringify(snapshot.root), `"Hello there world"`)
           }), timeout)
 
+        it.effect("snapshot text separates block siblings with a space, as a name does", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(backend, `<div>One</div><div>Two</div><div>Three</div>`)
+            const snapshot = yield* send({ op: "snapshot", steps: null, interactivity: false, depth: null })
+            assert(snapshot._tag === "Snapshot")
+            assert.deepStrictEqual(snapshot.root.children.map((child) => child.name), [
+              { _tag: "Accessible", value: "One Two Three" }
+            ])
+          }), timeout)
+
+        it.effect("a closed details gives only its summary, in a snapshot and in a name that references it", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<details id="details"><summary>Summary</summary>Hidden text<p>Hidden paragraph</p></details>
+<button data-t aria-labelledby="details"></button>`
+            )
+            assert.deepStrictEqual(namesOf(yield* send(marked)), ["Summary"])
+            const snapshot = yield* send({ op: "snapshot", steps: null, interactivity: false, depth: null })
+            assert(snapshot._tag === "Snapshot")
+            const tree = JSON.stringify(snapshot.root)
+            assert.include(tree, `"Summary"`)
+            assert.notInclude(tree, "Hidden")
+          }), timeout)
+
+        it.effect("a textarea's initial text is its value, not a child of its textbox", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(backend, `<textarea>Initial</textarea>`)
+            const snapshot = yield* send({ op: "snapshot", steps: null, interactivity: false, depth: null })
+            assert(snapshot._tag === "Snapshot")
+            const [textbox] = snapshot.root.children
+            assert(textbox !== undefined && textbox.role._tag === "Aria", JSON.stringify(snapshot.root))
+            assert.strictEqual(textbox.role.role, "textbox")
+            assert.deepStrictEqual(textbox.children, [])
+          }), timeout)
+
         it.effect("snapshot names show a non-breaking space as a space, and names keep it", () =>
           Effect.gen(function*() {
             const { send } = yield* open(backend, `<button data-t>a&nbsp;b</button>`)
