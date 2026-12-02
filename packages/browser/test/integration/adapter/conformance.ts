@@ -193,18 +193,39 @@ export const conformance = (backend: Backend) =>
             assert.strictEqual(yield* evaluate(world, page, "() => document.title"), "/hello")
           }), timeout)
 
+        it.effect("ends a document's request as aborted when the next commit cuts its load off", () =>
+          Effect.gen(function*() {
+            const world = yield* setup(backend)
+            const { page } = yield* newPage(world)
+            const query = `?${crypto.randomUUID()}`
+            // The server sends the document's whole body and holds back its response's end
+            const { outcome } = yield* goto(world, page, `${world.site.origin}/unended${query}`)
+            assert(outcome._tag === "Committed", `outcome ${outcome._tag}`)
+            const hop = Option.getOrThrow(outcome.response)
+            yield* goto(world, page, `${world.site.origin}/hello`)
+            // Each backend words the abort its own way: net::ERR_ABORTED, NS_BINDING_ABORTED, Load request cancelled
+            const failed = yield* world.facts.when("RequestFailed", (fact) =>
+              fact.hop === hop)
+            assert.isAbove(failed.error.length, 0)
+            yield* Effect.promise(() => fetch(`${world.site.origin}/end${query}`))
+          }), timeout)
+
         it.effect("reports same-document navigations with the document they changed", () =>
           Effect.gen(function*() {
             const world = yield* setup(backend)
-            if (!(yield* supports(world, "navigation.sameDocument"))) return
+            if (!(yield* supports(world, "navigation.sameDocument"))) {
+              return
+            }
             const { page } = yield* newPage(world)
             const { outcome } = yield* goto(world, page, `${world.site.origin}/hello`)
             assert(outcome._tag === "Committed")
             yield* evaluate(world, page, "() => { location.hash = 'there' }")
-            const changed = yield* world.facts.when("DocumentUrlChanged", (fact) => fact.document === outcome.document)
+            const changed = yield* world.facts.when("DocumentUrlChanged", (fact) =>
+              fact.document === outcome.document)
             assert.strictEqual(changed.url, `${world.site.origin}/hello#there`)
             assert.strictEqual(changed.via, "fragment")
-            const ended = yield* world.facts.when("NavigationEnded", (fact) => fact.navigation === changed.navigation)
+            const ended = yield* world.facts.when("NavigationEnded", (fact) =>
+              fact.navigation === changed.navigation)
             assert.deepStrictEqual(ended.outcome, { _tag: "SameDocument", document: outcome.document, via: "fragment" })
             yield* evaluate(world, page, "() => history.pushState({}, '', '/pushed')")
             const pushed = yield* world.facts.when("DocumentUrlChanged", (fact) => fact.via === "historyApi")
@@ -354,7 +375,8 @@ export const conformance = (backend: Backend) =>
             assert.strictEqual(yield* Fiber.join(routed), "from the route")
             const fromRoute = yield* world.facts.when(
               "ResponseReceived",
-              (fact) => fact.response.url === `${world.site.origin}/json`
+              (fact) =>
+                fact.response.url === `${world.site.origin}/json`
             )
             assert.strictEqual(fromRoute.response.servedBy, "route")
             yield* gotoLoaded(world, page, `${world.site.origin}/sw`)

@@ -4,7 +4,7 @@
  */
 import * as Option from "effect/Option"
 import * as Browser from "../../Browser.ts"
-import type * as Adapter from "../adapter.ts"
+import * as Adapter from "../adapter.ts"
 
 // ── Capabilities ──────────────────────────────────────────────────────────────────────────────────────────
 
@@ -165,6 +165,7 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
       entry("webSocketFrames", "supported"),
       entry("networkConnections", "partial", ["no EventSource connections: WebKit reports only their request"]),
       entry("networkConnections.eventSource", "unsupported", ["WebKit reports an EventSource as a request"]),
+      entry("networkConnections.script", "partial", Adapter.scriptConnectionLimitations),
       entry("network.servedBy", "supported", [
         "a script or stylesheet reused from the memory cache within one document produces no request"
       ]),
@@ -384,7 +385,9 @@ export const launchedCapabilities = (info: Browser.Info, video = false) => {
     "emulation.serviceWorkers.existing": ["unsupported", [
       "stock WebKit can't send requests past a worker already registered"
     ]],
-    "emulation.focus": ["unsupported", ["each page is a window of its own"]],
+    "emulation.focus": ["supported", [
+      "each page is given the system's focus, which every page keeps only on a display with no window manager, such as Xvfb"
+    ]],
     "emulation.timezone": ["unsupported", ["taken at launch, before a context's options reach it"]],
     "emulation.locale": ["unsupported", [
       "the MiniBrowser takes its language from nothing it's given"

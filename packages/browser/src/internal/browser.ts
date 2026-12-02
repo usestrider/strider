@@ -42,6 +42,7 @@ import * as StorageState from "../StorageState.ts"
 import * as Target from "../Target.ts"
 import * as Url from "../Url.ts"
 import * as UserContext from "../UserContext.ts"
+import * as WebSocketObservation from "../WebSocketObservation.ts"
 import * as WebSocketRoute from "../WebSocketRoute.ts"
 import * as Access from "./access.ts"
 import type * as Adapter from "./adapter.ts"
@@ -71,6 +72,7 @@ import * as Storage from "./storage.ts"
 import * as StorageStates from "./storageState.ts"
 import * as UrlPattern from "./urlPattern.ts"
 import * as Watchable from "./watchable.ts"
+import * as WebSocketObservations from "./webSocketObservations.ts"
 import * as WebSocketRoutes from "./webSocketRoutes.ts"
 import * as WorkerImpl from "./worker.ts"
 
@@ -262,6 +264,7 @@ const makeContext = (
       )) as UserContext.UserContext["route"],
     routeWebSocket: (pattern, handler, options) =>
       WebSocketRoutes.register(runtime, entry, undefined, handler, pattern, options),
+    observeWebSockets: (options) => WebSocketObservations.register(runtime, entry, undefined, options),
     exposeBinding: (name, schemas, handler) => Bindings.expose(runtime, entry, undefined, name, schemas, handler),
     addInitScript: (script, options) =>
       InitScripts.add({ runtime, scope: declared, operation: "UserContext.addInitScript" }, entry.id, script, options),
@@ -416,6 +419,13 @@ const makeDeniedContext = (
       Effect.fail(
         new WebSocketRoute.WebSocketRouteError({
           reason: notPermitted("UserContext.routeWebSocket"),
+          diagnostics: Operation.diagnostics(id())
+        })
+      ),
+    observeWebSockets: () =>
+      Effect.fail(
+        new WebSocketObservation.WebSocketObservationError({
+          reason: notPermitted("UserContext.observeWebSockets"),
           diagnostics: Operation.diagnostics(id())
         })
       ),

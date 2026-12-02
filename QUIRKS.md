@@ -482,10 +482,10 @@ An entry with no marker is open.
 - *Reconsider:* nothing.
 - **Kept**: the *We* line is the decision.
 
-**Q92. Firefox aborts a request continued with a new URL, and keeps the old length with a new body** (Browser). The body arrives broken unless its `Content-Length` is sent too.
-- *Seen:* through the adapter and raw BiDi.
-- *We:* a new URL is `Unsupported` (`interception.continueUrl`); the BiDi adapter sends a new body's length.
-- *Reconsider:* when Firefox implements `url`.
+**Q92. Firefox aborts a subresource continued with a new URL, and keeps the old length with a new body** (Browser). Firefox 158 sends `network.continueRequest`'s `url` as a transparent redirect within the browser. A navigation, a page's or a frame's, GET or form POST with its body, loads the new URL's document on the same site, while `location` keeps the old URL; one to another site crashes the page or frame (`about:tabcrashed`, `about:framecrashed`). Any other request, such as a `fetch` whose body is read, an image or a script, reaches the new URL, which answers, and BiDi reports a clean response, yet the page sees an `AbortError` or an `error` event; continuing it to its own unchanged URL aborts it the same way. A new body arrives broken unless its `Content-Length` is sent too.
+- *Seen:* through the adapter and raw BiDi, Firefox 158.0.
+- *We:* a new URL goes only to a navigation that keeps its scheme and host; anything else is `Unsupported` (`interception.continueUrl`, `partial`); the BiDi adapter sends a new body's length.
+- *Reconsider:* when Firefox stops aborting a subresource it redirects.
 - **Reported**: drafted, not sent.
 
 **Q93. Firefox can't fulfill at the response phase, and leaves a request it refused paused** (Browser). `network.provideResponse` there answers `unsupported operation`; a continue with new headers replaces the response's.

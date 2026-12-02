@@ -782,7 +782,7 @@ export const declarations = (
             assert.deepStrictEqual(seen, [`${origin}/echo?moved`])
             assert.strictEqual(yield* below.hits, 1)
             // A backend that can't send a request to a new URL refuses the change, and the request continues as it was
-            if (yield* supports("interception.continueUrl")) {
+            if (yield* fullySupports("interception.continueUrl")) {
               assert.deepStrictEqual([result.url, result.headers?.["x-first"], result.headers?.["x-last"]], [
                 "/echo?moved",
                 "1",
@@ -791,6 +791,68 @@ export const declarations = (
             } else {
               assert.deepStrictEqual(result as unknown, { hello: "world" })
             }
+          }))
+        }), timeout)
+
+      // Every backend sends a navigation on to a new URL on its site, which Firefox can't do for a subresource
+      it.effect("sends a navigation a route continues with a new URL on the same site to it", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.route(`${origin}/moved*`, () =>
+              Route.continueWith(HttpClientRequest.setUrl(`${origin}/echo-page?to`)))
+            yield* page.goto(`${origin}/moved`)
+            yield* Expect.toHaveText(page.locator("#echo"), `GET /echo-page?to ${new URL(origin).host} body=`)
+          }))
+        }), timeout)
+
+      it.effect("sends a navigation a route continues with a URL on another site to it, where the backend can", () =>
+        Effect.gen(function*() {
+          const { crossSite, origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.route(`${origin}/echo-page*`, () =>
+              Route.continueWith(HttpClientRequest.setUrl(`${crossSite}/echo-page?to`)))
+            yield* page.goto(`${origin}/echo-page?from`)
+            // Firefox refuses it, as the new document would crash the page, and the request continues as it was
+            yield* Expect.toHaveText(
+              page.locator("#echo"),
+              (yield* fullySupports("interception.continueUrl"))
+                ? `GET /echo-page?to ${new URL(crossSite).host} body=`
+                : `GET /echo-page?from ${new URL(origin).host} body=`
+            )
+          }))
+        }), timeout)
+
+      it.effect("sends a form's POST a route continues with a new URL to it, with its body", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.route(`${origin}/moved*`, () =>
+              Route.continueWith(HttpClientRequest.setUrl(`${origin}/echo-page?to`)))
+            yield* page.goto(fixtureUrl(
+              origin,
+              `<form method="post" action="/moved"><input name="x" value="sent"><button>go</button></form>`
+            ))
+            yield* page.locator("button").click()
+            yield* Expect.toHaveText(page.locator("#echo"), `POST /echo-page?to ${new URL(origin).host} body=x=sent`)
+          }))
+        }), timeout)
+
+      it.effect("sends a frame's navigation a route continues with a new URL to it", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.route(`${origin}/moved*`, () =>
+              Route.continueWith(HttpClientRequest.setUrl(`${origin}/echo-page?to`)))
+            yield* page.goto(fixtureUrl(origin, `<iframe src="/moved"></iframe>`))
+            yield* Expect.toHaveText(
+              page.frame(page.locator("iframe")).locator("#echo"),
+              `GET /echo-page?to ${new URL(origin).host} body=`
+            )
           }))
         }), timeout)
 
@@ -1488,7 +1550,8 @@ export const declarations = (
             const page = yield* SharedContext.newPage
             const registered = page.route(
               `${origin}/auth`,
-              () => Route.provideCredentials({ username: "strider", password: Redacted.make("secret") }),
+              () =>
+                Route.provideCredentials({ username: "strider", password: Redacted.make("secret") }),
               {
                 phase: "auth"
               }
@@ -1512,7 +1575,8 @@ export const declarations = (
           }
           yield* Effect.scoped(Effect.gen(function*() {
             const page = yield* SharedContext.newPage
-            yield* page.route(`${origin}/auth`, () => Route.continue, { phase: "auth" })
+            yield* page.route(`${origin}/auth`, () =>
+              Route.continue, { phase: "auth" })
             yield* page.goto(`${origin}/auth`)
             yield* page.getByText("who are you?").pipe(Expect.toBeVisible)
           }))
@@ -2317,7 +2381,7 @@ export const declarations = (
             const created = Effect.exit(Browser.newPage({ permissions: ["notifications"], focus: "emulated" }))
             const exit = yield* created
             if (!(yield* supports("permissions.anyOrigin")) || !(yield* supports("emulation.focus"))) {
-              // Every origin, and focus emulation, are what WebDriver BiDi and stock WebKit can't do
+              // Every origin is what WebDriver BiDi and stock WebKit can't do, and focus emulation what BiDi can't
               assert(exit._tag === "Failure")
               const error = exit.cause.reasons.find((reason) =>
                 reason._tag === "Fail"
@@ -2335,6 +2399,55 @@ export const declarations = (
               ),
               ["granted", true]
             )
+          }))
+        }), timeout)
+
+      it.effect("gives every page of an emulated-focus context focus, popups included, where the backend can", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          if (!(yield* supports("emulation.focus"))) {
+            const error = yield* Browser.newContext({ focus: "emulated" }).pipe(
+              Deadline.within("1 second"),
+              Effect.flip,
+              Effect.scoped
+            )
+            assert(UserContext.isUserContextError(error), String(error))
+            assert.deepInclude(error.reason, { _tag: "Unsupported", capability: "emulation.focus" })
+            return
+          }
+          yield* Effect.scoped(Effect.gen(function*() {
+            const context = yield* Browser.newContext({ focus: "emulated" })
+            const field = `<input id="field"><script>
+              window.focusEvents = [];
+              document.querySelector('#field').addEventListener('focus', () => focusEvents.push('focus'));
+            </script>`
+            const first = yield* context.newPage
+            yield* first.goto(fixtureUrl(
+              origin,
+              `${field}<a target="_blank" href="${fixtureUrl(origin, field)}">Open popup</a>`
+            ))
+            const second = yield* context.newPage
+            yield* second.goto(fixtureUrl(origin, field))
+            // Found among the context's pages, since not every backend can say which page opened it
+            yield* first.getByRole("link", { name: "Open popup" }).click()
+            const pages = yield* context.pages.waitFor((pages) =>
+              pages.length === 3
+            )
+            const popup = pages.find((page) =>
+              page !== first && page !== second
+            )!
+            yield* popup.locator("#field").pipe(Expect.toBeAttached)
+            // Each page is focused whichever came last: its handler runs, and it matches :focus
+            for (const page of [first, second, popup]) {
+              assert.deepStrictEqual(
+                yield* page.evaluateInMainWorld(() => {
+                  const input = document.querySelector<HTMLInputElement>("#field")!
+                  input.focus()
+                  return [document.hasFocus(), Reflect.get(window, "focusEvents").join(), input.matches(":focus")]
+                }),
+                [true, "focus", true]
+              )
+            }
           }))
         }), timeout)
 

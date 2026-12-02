@@ -228,9 +228,11 @@ export const capabilities = (
       ]),
       entry("webSocketFrames", "unsupported", ["WebDriver BiDi has no WebSocket frame events"]),
       entry("networkConnections", "unsupported", [
-        "WebDriver BiDi reports a WebSocket's handshake as a request, and not its frames or its close"
+        "WebDriver BiDi reports a WebSocket's handshake as a request, and not its frames or its close; " +
+        "observeWebSockets({ implementation: \"script\" }) reports them through a page script"
       ]),
       entry("networkConnections.eventSource", "unsupported", ["WebDriver BiDi reports an EventSource as a request"]),
+      entry("networkConnections.script", "partial", Adapter.scriptConnectionLimitations),
       entry("workers.shared", "unsupported", [
         "Firefox reports a shared worker's realm with no context or user context, and a subscription to a user " +
         "context receives none"
@@ -258,7 +260,7 @@ export const capabilities = (
         "Firefox refuses network.provideResponse's body and status there as an unsupported operation"
       ]),
       entry("interception.responseHeaders", "supported"),
-      entry("interception.continueUrl", "unsupported", ["Firefox aborts a request continued with a new URL"]),
+      entry("interception.continueUrl", "partial", [Obligations.continueUrlLimit]),
       entry("interception.abortReason", "unsupported", ["WebDriver BiDi has one failure for every reason"]),
       entry("interception.redirects", "supported"),
       entry("emulation.viewport", "supported"),
@@ -298,7 +300,7 @@ export const capabilities = (
       entry("emulation.touch", "unsupported", ["Firefox 158 answers unknown command to emulation.setTouchOverride"]),
       entry("emulation.focus", "unsupported", ["WebDriver BiDi has no focus emulation"]),
       entry("bypassCSP", "unsupported", ["Firefox doesn't implement browsingContext.setBypassCSP"]),
-      entry("screenshot.cssScale", "unsupported", ["WebDriver BiDi captures device pixels only"]),
+      entry("screenshot.cssScale", "partial", [Capture.cssBelowOne]),
       entry("screenshot.clipScale", "unsupported", ["WebDriver BiDi captures a clip at its size"]),
       entry("screenshot.omitBackground", "unsupported", ["WebDriver BiDi has no background override"]),
       entry("pdf.headerFooter", "unsupported", ["WebDriver BiDi prints no header or footer"]),

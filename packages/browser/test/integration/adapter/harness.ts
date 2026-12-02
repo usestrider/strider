@@ -56,6 +56,9 @@ const html = (response: http.ServerResponse, body: string, status = 200) => {
   response.end(body)
 }
 
+/** The responses `/unended` has sent its whole body for, without ending, by their query. */
+const unended = new Map<string, http.ServerResponse>()
+
 const routes: Record<string, Route> = {
   // Any page: its HTML is the `html` parameter
   "/fixture": (request, response) =>
@@ -223,6 +226,15 @@ const routes: Record<string, Route> = {
       }))
     })
   },
+  // The request as the site saw it, as a page: `#echo` holds its method, path, host and `body=` its body
+  "/echo-page": (request, response) => {
+    const chunks: Array<Buffer> = []
+    request.on("data", (chunk: Buffer) => chunks.push(chunk))
+    request.on("end", () => {
+      const seen = [request.method, request.url, request.headers.host, `body=${Buffer.concat(chunks).toString("utf8")}`]
+      html(response, `<pre id="echo">${seen.join(" ").replace(/[<&]/g, (c) => c === "<" ? "&lt;" : "&amp;")}</pre>`)
+    })
+  },
   // A redirect that keeps the method and body, to the echo
   "/to-echo": (request, response) => {
     request.resume()
@@ -262,6 +274,21 @@ const routes: Record<string, Route> = {
   "/cookie": (_request, response) => {
     response.writeHead(200, { "content-type": "text/html", "set-cookie": "flavor=oat; Path=/" })
     response.end("<title>cookie</title>")
+  },
+  // A document whose server sends its whole body at once but holds back the response's end, the chunked
+  // terminator, until the site is asked for `/end` with the same query. The body is long enough that every
+  // browser commits the document on it rather than buffering it for sniffing.
+  "/unended": (request, response) => {
+    response.writeHead(200, { "content-type": "text/html; charset=utf-8" })
+    response.write(`<title>unended</title><!--${" ".repeat(4096)}-->`)
+    unended.set(new URL(request.url ?? "/", "http://site").search, response)
+  },
+  "/end": (request, response) => {
+    const search = new URL(request.url ?? "/", "http://site").search
+    unended.get(search)?.end()
+    unended.delete(search)
+    response.writeHead(204)
+    response.end()
   },
   "/socket": (_request, response) =>
     html(
@@ -389,6 +416,8 @@ const upgrade = (request: http.IncomingMessage, socket: net.Socket) => {
     })
     return
   }
+  // Takes what the page sends without answering, for messages larger than the echo reads
+  if (request.url?.startsWith("/ws-sink")) return void socket.on("data", () => {})
   socket.on("data", (data: Buffer) => {
     const opcode = data[0]! & 0x0f
     if (opcode === 8) return socket.end()
