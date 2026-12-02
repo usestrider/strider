@@ -180,8 +180,10 @@ const committed = (state: State, navigable: NavigableEntry, params: BrowsingCont
     }
     return
   }
+  // A commit with no start seen is no evidence that it replaced the navigations in flight, nor that it is a
+  // command's: only the command's reply binds it (`commandNavigations`)
   const navigation = known ??
-    startNavigation(state, navigable, bidi, intended(url), "crossDocument", false, isError ? null : undefined)
+    startNavigation(state, navigable, bidi, intended(url), "crossDocument", false, null)
   const document = commit(
     state,
     navigable,

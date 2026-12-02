@@ -43,6 +43,7 @@ import * as Network from "./bidiAdapter/network.ts"
 import * as Obligations from "./bidiAdapter/obligations.ts"
 import * as State from "./bidiAdapter/state.ts"
 import * as Storage from "./bidiAdapter/storage.ts"
+import * as SystemAccess from "./bidiAdapter/systemAccess.ts"
 import * as Tree from "./bidiAdapter/tree.ts"
 import * as Windows from "./bidiAdapter/windows.ts"
 import * as BidiWire from "./bidiWire.ts"
@@ -55,7 +56,12 @@ import * as Proxy from "./proxy.ts"
 // ── Capabilities ──────────────────────────────────────────────────────────────────────────────────────────
 
 /** The backend's capabilities, for a browser it connected to; the documentation tools read them too. */
-export const capabilities = (info: Browser.Info, ownership: Adapter.ConnectOptions["ownership"]) => {
+export const capabilities = (
+  info: Browser.Info,
+  ownership: Adapter.ConnectOptions["ownership"],
+  access: SystemAccess.Access = SystemAccess.noAccess
+) => {
+  const systemAccess = access.scripts
   const evidence = `BiDi adapter static profile, ${info.product} ${info.version}`
   const entry = (
     name: string,
@@ -199,7 +205,9 @@ export const capabilities = (info: Browser.Info, ownership: Adapter.ConnectOptio
       ),
       entry("downloads", "supported"),
       entry("downloads.progress", "unsupported", ["WebDriver BiDi reports a download's start and end only"]),
-      entry("downloads.cancel", "unsupported", ["WebDriver BiDi has no command to cancel a download"]),
+      access.downloads._tag === "Present"
+        ? entry("downloads.cancel", "supported")
+        : entry("downloads.cancel", "unsupported", [SystemAccess.cancelHint(access.downloads)]),
       entry("screenshot", "supported"),
       entry("pdf", "supported"),
       entry("evaluation.userActivation", "supported"),
@@ -275,10 +283,19 @@ export const capabilities = (info: Browser.Info, ownership: Adapter.ConnectOptio
       entry("emulation.network.offline", "supported"),
       entry("emulation.network.throttling", "unsupported", ["WebDriver BiDi can only take a page offline"]),
       entry("emulation.cpuSlowdown", "unsupported", ["WebDriver BiDi has no CPU throttling"]),
-      entry("emulation.javaScript", "unsupported", ["Firefox doesn't implement emulation.setScriptingEnabled"]),
-      entry("emulation.javaScript.disabled", "unsupported", [
-        "Firefox doesn't implement emulation.setScriptingEnabled"
-      ]),
+      ...(systemAccess._tag === "Present"
+        ? [entry("emulation.javaScript", "supported"), entry("emulation.javaScript.disabled", "supported")]
+        : systemAccess._tag === "Missing"
+        ? [
+          entry("emulation.javaScript", "unsupported", [SystemAccess.missingHint(systemAccess)]),
+          entry("emulation.javaScript.disabled", "unsupported", [
+            SystemAccess.missingHint(systemAccess)
+          ])
+        ]
+        : [
+          entry("emulation.javaScript", "unsupported", ["Firefox doesn't implement emulation.setScriptingEnabled"]),
+          entry("emulation.javaScript.disabled", "unsupported", [SystemAccess.notAllowedHint])
+        ]),
       entry("emulation.extraHTTPHeaders", "supported"),
       entry("emulation.serviceWorkers", "partial", [
         "only in a new context's options: Firefox can't send requests past a worker already registered"
@@ -339,6 +356,13 @@ export interface ConnectOptions extends Adapter.ConnectOptions {
    * signals it.
    */
   readonly exited?: Effect.Effect<unknown, unknown> | undefined
+  /**
+   * Whether the launch named `allowSystemAccess`, so Firefox's privileged channel is open and Strider may use it.
+   * Only a launched browser's connection uses it.
+   *
+   * @default false
+   */
+  readonly allowSystemAccess?: boolean | undefined
 }
 
 // ── The fold ──────────────────────────────────────────────────────────────────────────────────────────────
@@ -499,7 +523,14 @@ export const connect: (
       Tree.reconcile(state, tree)
       state.adopting = false
     })
-    const capabilitySet = yield* SubscriptionRef.make(capabilities(info, options.ownership))
+    if (options.ownership === "launched" && options.allowSystemAccess === true) {
+      const access = yield* SystemAccess.check(state, version)
+      state.systemAccess = access.scripts
+      state.downloadAccess = access.downloads
+    }
+    const capabilitySet = yield* SubscriptionRef.make(
+      capabilities(info, options.ownership, { scripts: state.systemAccess, downloads: state.downloadAccess })
+    )
     // Registered once connected, and last, so it runs first: `browser.close` ends the session itself, so it comes
     // before `session.end`, and the connection stays open until the process exits
     if (options.ownership === "launched" && options.exited !== undefined) {

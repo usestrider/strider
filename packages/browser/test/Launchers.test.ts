@@ -957,6 +957,12 @@ describe("Firefox launcher", () => {
           assert.include(FirefoxLauncher.argsFor({}, "/p"), "--headless")
         }))
 
+      it.effect("allows system access only when the launch asks for it", () =>
+        Effect.sync(() => {
+          assert.notInclude(FirefoxLauncher.argsFor({}, "/p"), "--remote-allow-system-access")
+          assert.include(FirefoxLauncher.argsFor({ allowSystemAccess: true }, "/p"), "--remote-allow-system-access")
+        }))
+
       it.effect("states a fine pointer with hover when headless, unless the profile sets it, and not when headed", () =>
         Effect.sync(() => {
           for (const profile of ["automation", "concurrent", "stock"] as const) {

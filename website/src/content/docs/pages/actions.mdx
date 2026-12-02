@@ -493,7 +493,9 @@ The constructor is explicit: the default is `Event`, even for a name such as `cl
 class. Bubbles, cancelable, and composed default to true. Initialization crosses by value using the
 [evaluation serialization rules](/docs/api/browser/JSHandle#Serialized), without nested handles or DOM nodes.
 The browser must provide the constructor: missing constructors fail with `Unsupported`, rejected initialization
-with `InvalidInput`, and values that cannot cross with `NotSerializable`.
+with `InvalidInput`, and values that cannot cross with `NotSerializable`. Stock WebKit (WebKitGTK, built without device
+orientation) has no `DeviceOrientationEvent` or `DeviceMotionEvent`, so selecting either there fails with
+`Unsupported`.
 
 The action polls for attachment every 50 milliseconds, requires a single match, and shares the operation deadline. It performs no
 readiness checks, focus, or scrolling. Listener cancellation

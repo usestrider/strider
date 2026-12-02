@@ -36,6 +36,8 @@ export interface Settings {
   readonly prefs?: Prefs | undefined
   /** Added after ours. */
   readonly args?: ReadonlyArray<string> | undefined
+  /** Passes `--remote-allow-system-access`, opening the privileged channel the BiDi adapter uses. @default false */
+  readonly allowSystemAccess?: boolean | undefined
   /** A profile directory the caller owns, never deleted; otherwise a temporary one. */
   readonly userDataDir?: string | undefined
   /** Where the temporary profile is made; the system's temporary directory otherwise. */
@@ -62,6 +64,7 @@ export const argsFor = (options: Settings, profile: string): ReadonlyArray<strin
   ...(options.headless ?? true ? ["--headless"] : []),
   "--remote-debugging-port=0",
   "--no-remote",
+  ...(options.allowSystemAccess === true ? ["--remote-allow-system-access"] : []),
   "--profile",
   profile,
   ...(options.args ?? []),

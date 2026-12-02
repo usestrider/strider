@@ -28,6 +28,7 @@ import * as Declarations from "../declarations.ts"
 import type * as ProtocolClient from "../protocolClient.ts"
 import * as Retired from "../retired.ts"
 import * as Carry from "./carry.ts"
+import * as SystemAccess from "./systemAccess.ts"
 
 // ── Entries ───────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -109,6 +110,13 @@ export interface NavigableEntry extends Kit.NavigableNode<NavigableEntry> {
   readonly earlyDocumentRequests: Map<string, { readonly request: RequestEntry; readonly urls: Set<string> }>
   /** The documents it had, by URL: what a restore from the back/forward cache restores. */
   readonly past: Map<string, L1Target.DocumentId>
+  /**
+   * For a new top-level tab whose scripts-off switch is being confirmed: done once the confirmation has decided, and
+   * a defect naming the switch when it found scripts on. `createPage` waits on it.
+   */
+  confirmation?: Deferred.Deferred<void> | undefined
+  /** Whether the last finished write of this tab's scripts switch, through Firefox's privileged channel, set it on. */
+  scriptsWritten?: boolean | undefined
 }
 
 export interface DocumentEntry {
@@ -215,6 +223,14 @@ export interface InterceptEntry {
 export interface DownloadEntry {
   readonly id: Download.Id
   path: string | undefined
+  /** Whether BiDi reported its end. */
+  ended: boolean
+  /** What finds it in Firefox's download list: its tab's BiDi id, its URL and start time, and its folder. */
+  readonly context: BrowsingContext.BrowsingContext
+  readonly url: string
+  readonly timestamp: number
+  /** The folder Strider told Firefox to put it in, if any. */
+  readonly folder: string | undefined
 }
 
 export interface HandleEntry {
@@ -313,6 +329,10 @@ export interface State extends Kit.Ending {
   >
   /** Contexts reported now existed before the connection: they are adopted. */
   adopting: boolean
+  /** Firefox's privileged channel, found at connect when the launch named `allowSystemAccess`. */
+  systemAccess: SystemAccess.Status
+  /** Firefox's privileged channel for canceling downloads, checked apart from the scripts switch's. */
+  downloadAccess: SystemAccess.Status
   /**
    * The cache behavior last set: the session's, and each page's where it differs from it, by browsing context.
    * Setting the session's clears every page's. Its lock keeps one change at a time, each reading the registry
@@ -400,6 +420,8 @@ export const make = (options: {
     preloads: [],
     unconfirmedPreloads: [],
     adopting: true,
+    systemAccess: SystemAccess.notAllowed,
+    downloadAccess: SystemAccess.notAllowed,
     cache: { bypass: false, pages: new Map(), reloads: new Map(), lock: Semaphore.makeUnsafe(1) }
   }
   return state
