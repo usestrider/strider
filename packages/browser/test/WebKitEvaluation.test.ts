@@ -1,5 +1,6 @@
 import { assert, describe, it } from "@effect/vitest"
 import * as Cache from "effect/Cache"
+import * as Clock from "effect/Clock"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Fiber from "effect/Fiber"
@@ -480,4 +481,62 @@ describe("WebKit image encoding lifecycle", () => {
       assert.strictEqual(result._tag, "Failure")
       if (result._tag === "Failure") assert.strictEqual(result.failure.reason._tag, "Gone")
     }).pipe(Effect.scoped, Effect.timeout("1 second")))
+})
+
+describe("WebKit background upload releases", () => {
+  for (const end of ["timeout", "realm", "page"] as const) {
+    it.effect(`ends unanswered releases on ${end} while the connection stays open`, () =>
+      Effect.gen(function*() {
+        const f = yield* fixture()
+        const browser = yield* makeBrowser
+        const client = yield* ProtocolClient.make(browser.transport, WebKitWire.wire, {
+          replyClock: yield* Effect.service(Clock.Clock)
+        })
+        Object.assign(f.realm, { session: client.root })
+        const finished = yield* Deferred.make<void>()
+        let active = 0
+        let completed = 0
+        const start = f.buffer.start
+        Object.assign(f.buffer, {
+          start: (work: Effect.Effect<unknown, unknown>) => {
+            active++
+            start(work.pipe(Effect.ensuring(Effect.gen(function*() {
+              active--
+              completed++
+              if (completed === 3) yield* Deferred.succeed(finished, undefined)
+            }))))
+          }
+        })
+        for (let i = 0; i < 3; i++) {
+          const upload = yield* Effect.forkChild(Evaluation.encodeImage(
+            f.state,
+            f.id,
+            { base64: "AAAA", type: "image/png" },
+            "image/jpeg",
+            1,
+            "screenshot.format"
+          ))
+          const stage = yield* browser.next
+          assert.strictEqual(stage.params?.functionDeclaration, Utility.stage)
+          yield* Fiber.interrupt(upload)
+          const release = yield* browser.next
+          assert.strictEqual(release.params?.functionDeclaration, Utility.release)
+        }
+        // Each cancellation starts a release; none of these commands has been answered.
+        assert.strictEqual(active, 3)
+        if (end === "timeout") yield* TestClock.adjust("31 seconds")
+        else {
+          Kit.removeRealm(
+            f.buffer,
+            f.realm,
+            end === "page" ? new Target.PageClosed({ by: "command" }) : new Target.RealmDestroyed({}),
+            () => {}
+          )
+          yield* f.buffer.flush
+        }
+        yield* Deferred.await(finished)
+        assert.strictEqual(active, 0)
+        assert.strictEqual(completed, 3)
+      }).pipe(Effect.scoped))
+  }
 })

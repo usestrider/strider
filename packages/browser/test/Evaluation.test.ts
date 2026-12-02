@@ -112,6 +112,35 @@ describe("Evaluation dispatch evidence", () => {
 })
 
 describe("Evaluation argument reconstruction", () => {
+  for (const builtin of ["Uint8Array", "Blob"] as const) {
+    it(`keeps ordinary evaluation working when reading ${builtin} throws an unprintable value`, () => {
+      const result = runInNewContext(`(() => {
+        Object.defineProperty(globalThis, ${JSON.stringify(builtin)}, {
+          get() { throw Object.create(null) }
+        })
+        const helper = ${Utility.source}
+        return helper.run(() => 42, [], [], "value", false)
+      })()`)
+      assert.include(result, "\"value\":42")
+    })
+  }
+
+  it("does not revive a released upload after more than 256 other releases", () => {
+    const maps: Array<Map<unknown, unknown>> = []
+    class ObservedMap extends Map<unknown, unknown> {
+      constructor() {
+        super()
+        maps.push(this)
+      }
+    }
+    const helper = runInNewContext(Utility.source, { Map: ObservedMap })
+    helper.stage(1, 0, "first")
+    helper.release(1)
+    for (let key = 2; key <= 257; key++) helper.release(key)
+    helper.stage(1, 1, "late")
+    assert.strictEqual(maps.reduce((total, map) => total + map.size, 0), 0)
+  })
+
   it("keeps ordinary evaluation working with a Blob subclass installed by the page", () => {
     const result = runInNewContext(
       `(() => {
