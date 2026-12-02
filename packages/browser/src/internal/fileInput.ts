@@ -52,7 +52,6 @@ export interface LocalMade {
 }
 export type TransferFile = Made | LocalMade
 
-/** Select native paths for launched browsers and caller-side transfer for attached browsers. */
 /**
  * Refuses a local folder, before anything is sent, where the browser takes files only (`upload.folders`). It reads
  * the path through the captured `FileSystem`; without one, the adapter refuses it at its own boundary.
@@ -81,6 +80,7 @@ const refuseFolders = Effect.fnUntraced(function*(
   }
 })
 
+/** Select native paths for launched browsers and caller-side transfer for attached browsers. */
 export const prepare = Effect.fnUntraced(
   function*(runtime: Runtime.Runtime, files: ReadonlyArray<FileInput.FileInput>) {
     const sources = files.map(source)
