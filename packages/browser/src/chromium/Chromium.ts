@@ -152,7 +152,9 @@ export const layerConfig = (
  * **Details**
  *
  * `endpoint` is the browser's WebSocket (`ws://127.0.0.1:9222/devtools/browser/…`), or its HTTP endpoint
- * (`http://127.0.0.1:9222`), whose `/json/version` names the WebSocket. The pages that were open are observed:
+ * (`http://127.0.0.1:9222`), whose `/json/version` names the WebSocket. `json/version` is added to the endpoint's
+ * path, keeping its query, so a browser a gateway serves under a path (`https://gateway.example.com/browser?token=…`)
+ * is asked at `/browser/json/version?token=…`. The pages that were open are observed:
  * `browser.pages` lists them, and `inspect` and `control` give access to one for a scope. `options.headers` go with
  * the handshake and the lookup. Pages and contexts that were already open stay open after the layer's scope closes.
  * The connection needs a `WebSocketConstructor`, such as `NodeSocket.layerWebSocketConstructor` from

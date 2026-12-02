@@ -9,9 +9,9 @@ import * as HttpClientResponse from "effect/http/HttpClientResponse"
 import * as Socket from "effect/socket/Socket"
 import * as Attach from "../src/internal/cli/attach.ts"
 import * as Connect from "../src/internal/connect.ts"
+import * as Envelope from "../src/internal/webkitEnvelope.ts"
 import * as WebKitStockTransport from "../src/internal/webkitStockTransport.ts"
 import * as WebKitWire from "../src/internal/webkitWire.ts"
-import * as Envelope from "../src/internal/webkitEnvelope.ts"
 
 /** An HTTP client that records each URL it's asked and answers each with `body()`. */
 const recording = (body: () => Response) => {
@@ -35,7 +35,11 @@ const discovery = () =>
 const cases: ReadonlyArray<readonly [string, string, string]> = [
   ["a bare origin", "http://localhost:9222", "http://localhost:9222/json/version"],
   ["a path prefix", "http://localhost:9222/browser", "http://localhost:9222/browser/json/version"],
-  ["a path prefix with a trailing slash", "http://localhost:9222/browser/", "http://localhost:9222/browser/json/version"],
+  [
+    "a path prefix with a trailing slash",
+    "http://localhost:9222/browser/",
+    "http://localhost:9222/browser/json/version"
+  ],
   ["a query", "http://localhost:9222/browser?foo=bar", "http://localhost:9222/browser/json/version?foo=bar"]
 ]
 
