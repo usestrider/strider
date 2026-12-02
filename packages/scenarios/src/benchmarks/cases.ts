@@ -5,7 +5,8 @@ import {
   Expect,
   type Locator,
   NetworkResponse,
-  type Page
+  type Page,
+  Route
 } from "@usestrider/browser"
 import * as Effect from "effect/Effect"
 import type * as Scope from "effect/Scope"
@@ -283,6 +284,38 @@ export const cases: ReadonlyArray<Case> = [
       return page.evaluate(() => [...document.images].filter((img) => img.naturalWidth > 0).length)
     },
     verify: equals(100)
+  },
+  {
+    name: "routed-scripts",
+    description: "With a route the page's requests don't match, navigate to a document with 100 scripts through load",
+    prepareStrider: (page) => page.route("**/never-requested", () => Route.abort()),
+    preparePlaywright: (page) => page.route("**/never-requested", (route) => route.abort()),
+    strider: Effect.fnUntraced(function*(page, origin) {
+      yield* page.goto(`${origin}/scripts?n=100`, { waitUntil: "load" })
+      return yield* page.evaluateInMainWorld(() => Reflect.get(window, "loaded"))
+    }),
+    playwright: async (page, origin) => {
+      await page.goto(`${origin}/scripts?n=100`, { waitUntil: "load" })
+      return page.evaluate(() => Reflect.get(window, "loaded"))
+    },
+    verify: equals(100)
+  },
+  {
+    name: "routed-workers",
+    description:
+      "With a route the page's requests don't match, navigate to a document that starts 20 dedicated workers, " +
+      "then wait until each has answered",
+    prepareStrider: (page) => page.route("**/never-requested", () => Route.abort()),
+    preparePlaywright: (page) => page.route("**/never-requested", (route) => route.abort()),
+    strider: Effect.fnUntraced(function*(page, origin) {
+      yield* page.goto(`${origin}/workers?n=20`, { waitUntil: "load" })
+      return yield* page.evaluateInMainWorld(() => Reflect.get(window, "started") as Promise<number>)
+    }),
+    playwright: async (page, origin) => {
+      await page.goto(`${origin}/workers?n=20`, { waitUntil: "load" })
+      return page.evaluate(() => Reflect.get(window, "started") as Promise<number>)
+    },
+    verify: equals(20)
   },
   {
     name: "evaluate",

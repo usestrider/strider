@@ -63,7 +63,19 @@ const handler: http.RequestListener = (request, response) => {
     response.write("first")
     held.set(request.headers.host ?? "", () => response.end("last"))
   } else if (request.url === "/headers") send("application/json", JSON.stringify(request.headers))
-  else send("text/html", "<title>service workers</title>")
+  else if (request.url === "/framed") {
+    // The same server under another site, which Chromium gives a process of its own
+    const port = (request.headers.host ?? "").split(":")[1]
+    send(
+      "text/html",
+      `<script>window.reply = new Promise((resolve) => addEventListener('message', (event) => resolve(event.data)))</script><iframe src="http://localhost:${port}/creates-worker"></iframe>`
+    )
+  } else if (request.url === "/creates-worker") {
+    send(
+      "text/html",
+      `<script>const worker = new SharedWorker('/shared.js'); worker.port.onmessage = (event) => parent.postMessage(event.data, '*'); worker.port.postMessage('/data')</script>`
+    )
+  } else send("text/html", "<title>service workers</title>")
 }
 
 /** A server of its own on 127.0.0.1, so each case's worker scripts and requests are this file's; its origin. */
@@ -250,5 +262,23 @@ export const serviceWorkers = (name: string, backend: Layer.Layer<Browser.Browse
           )
           assert.strictEqual(reply, (yield* reachesWorkers) ? "ok:routed" : "ok:network")
         }), timeout)
+
+      // Chromium fetches a shared worker's script through the session of the frame that creates it, which for a
+      // cross-site iframe is the iframe's own
+      if (name === "Chromium") {
+        it.effect(
+          "fulfills the fetch of a shared worker a cross-site iframe creates by its context's route",
+          () =>
+            Effect.gen(function*() {
+              const { context, origin, page } = yield* open()
+              const crossSite = origin.replace("127.0.0.1", "localhost")
+              yield* context.route(`${crossSite}/data`, () => Route.fulfill(HttpServerResponse.text("routed")))
+              yield* page.goto(`${origin}/framed`, { waitUntil: "load" })
+              const reply = yield* page.evaluateInMainWorld(() => Reflect.get(window, "reply") as Promise<string>)
+              assert.strictEqual(reply, "ok:routed")
+            }),
+          timeout
+        )
+      }
     })
   })

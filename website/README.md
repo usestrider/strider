@@ -29,8 +29,9 @@ The built-site browser layout tests need the static site first. From a clean che
 After O'Reilly's engineering books: an inked animal, paper and ink, and one band color per page; the only other fills
 are engine labels. Structure is drawn with 1px rules, never shadows, rounded corners, or tints. Type is set for reading
 on a screen: EB Garamond for titles, Source Serif 4 for prose at 18px on a 1.65 leading, IBM Plex Sans for navigation
-and labels, and IBM Plex Mono for code, all self-hosted from Fontsource (`astro.config.ts`). Night paper follows the
-reader's system until they choose with the masthead's toggle. The cover is the engraving's ivory plate, dimmed on night paper.
+and labels, and IBM Plex Mono for code, all self-hosted from Fontsource's npm packages, pinned in `package.json`, so the
+build fetches no fonts (`astro.config.ts`). Night paper follows the reader's system until they choose with the
+masthead's toggle. The cover is the engraving's ivory plate, dimmed on night paper.
 
 | Where                                 | What                                                                                  |
 | ------------------------------------- | ------------------------------------------------------------------------------------- |
