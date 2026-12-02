@@ -1606,6 +1606,31 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
         timeout
       )
 
+      for (const [where, target] of [["another site", "crossSite"], ["the same origin", "origin"]] as const) {
+        it.effect(
+          `sees a page's dedicated worker end by the time goto to ${where} returns`,
+          () =>
+            Effect.gen(function*() {
+              const served = yield* site
+              yield* Effect.scoped(Effect.gen(function*() {
+                const page = yield* SharedContext.newPage
+                const started = yield* BrowserWorker.next(page)
+                yield* page.goto(fixtureUrl(served.origin, "<script>window.worker = new Worker('/worker.js')</script>"))
+                const worker = yield* started
+                const ended = yield* Deferred.make<Target.CloseReason>()
+                yield* Effect.forkScoped(Effect.flatMap(worker.closed, (reason) => Deferred.succeed(ended, reason)))
+                yield* page.goto(fixtureUrl(served[target], "<p>next</p>"))
+                yield* Effect.yieldNow
+                const now = { listed: (yield* page.workers).length, closed: yield* Deferred.isDone(ended) }
+                yield* Effect.sleep("1 second")
+                const later = { listed: (yield* page.workers).length, closed: yield* Deferred.isDone(ended) }
+                assert.deepStrictEqual(now, { listed: 0, closed: true }, `a second later: ${JSON.stringify(later)}`)
+              }))
+            }),
+          timeout
+        )
+      }
+
       it.effect("finds a context's service worker where the backend says whose it is", () =>
         Effect.gen(function*() {
           const { origin, url } = yield* fixture(() => button("Register", "navigator.serviceWorker.register('/sw.js')"))
