@@ -13,6 +13,7 @@ describe("native request sizes", () => {
   })
   it("keeps WebKit transferred bytes distinct from a body's own length", () => {
     const metrics = {
+      protocol: "http/1.1",
       requestHeaderBytesSent: 414,
       requestBodyBytesSent: 0,
       responseHeaderBytesReceived: 205,
@@ -45,6 +46,21 @@ describe("native request sizes", () => {
     assert.deepStrictEqual(coded.responseBodySize, Option.none())
     assert.deepStrictEqual(coded.responseTransferSize, Option.some(4209))
     assert.deepStrictEqual(Sizes.webkit(metrics, undefined).responseBodySize, Option.none())
+  })
+  it("counts a content-coded WebKit body only over HTTP/1.x, whose received count has no frames", () => {
+    // A 38-byte gzip body over HTTP/2, whose received count includes its 9-byte DATA frame header
+    const metrics = { responseHeaderBytesReceived: 59, responseBodyBytesReceived: 47, responseBodyDecodedSize: 4096 }
+    const coded = { "content-encoding": "gzip" }
+    assert.deepStrictEqual(Sizes.webkit({ ...metrics, protocol: "h2" }, coded).responseBodySize, Option.none())
+    assert.deepStrictEqual(Sizes.webkit({ ...metrics, protocol: "h3" }, coded).responseBodySize, Option.none())
+    assert.deepStrictEqual(Sizes.webkit(metrics, coded).responseBodySize, Option.none())
+    assert.deepStrictEqual(Sizes.webkit({ ...metrics, protocol: "" }, coded).responseBodySize, Option.none())
+    assert.deepStrictEqual(Sizes.webkit({ ...metrics, protocol: "h2" }, coded).responseTransferSize, Option.some(106))
+    assert.deepStrictEqual(Sizes.webkit({ ...metrics, protocol: "HTTP/1.0" }, coded).responseBodySize, Option.some(47))
+    // With no content coding the decoded size is the body, whatever the protocol says
+    for (const protocol of ["h2", "h3", undefined]) {
+      assert.deepStrictEqual(Sizes.webkit({ ...metrics, protocol }, {}).responseBodySize, Option.some(4096))
+    }
   })
   it("takes Firefox's body length natively and never accepts its decoded zero", () => {
     const result = Sizes.bidi({

@@ -106,7 +106,7 @@ const ended = (page: Page.ObservedPage, request: NetworkRequest.NetworkRequest) 
   )
 
 // Whether the backend counts a path's body: where it counts bodies only in part, as stock WebKit does, it has no
-// count of a chunked, content-coded one
+// count of a content-coded one sent chunked or over HTTP/2 or HTTP/3, and these paths are HTTP/1.1
 const bodyCounted = Effect.fnUntraced(function*(path: string) {
   if (!(yield* supports("network.sizes.responseBody"))) return false
   return path !== "/chunked" || (yield* fullySupports("network.sizes.responseBody"))

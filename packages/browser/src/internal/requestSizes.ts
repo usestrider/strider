@@ -21,6 +21,7 @@ const sum = (a: Option.Option<number>, b: Option.Option<number>) =>
   Option.isSome(a) && Option.isSome(b) ? count(a.value + b.value) : Option.none<number>()
 
 interface Metrics {
+  readonly protocol?: string | undefined
   readonly requestHeaderBytesSent?: number | undefined
   readonly requestBodyBytesSent?: number | undefined
   readonly responseHeaderBytesReceived?: number | undefined
@@ -35,16 +36,19 @@ const tokens = (headers: { readonly [name: string]: unknown }, name: string): Re
     .map((token) => token.trim())
     .filter((token) => token !== "")
 /**
- * A body's own length, without transfer framing, from WebKit's counts, chosen by the response's received
- * headers: `responseBodyBytesReceived` counts a chunked body's framing, and WebKit counts a content-coded body
- * no other way, so a chunked body's length is its decoded size where it has no content coding, and unknown where it
- * has one.
+ * A body's own length, content-coded, without transfer framing, from WebKit's counts, chosen by the response's
+ * received headers and native protocol. `responseBodyBytesReceived` counts the protocol's framing: HTTP/1.1's
+ * chunks, and HTTP/2's and HTTP/3's frames. So a body with no content coding is its decoded size, on any protocol; a
+ * content-coded one is the received count only over HTTP/1.x without chunking, and unknown otherwise, as WebKit
+ * counts it no other way.
  */
 const webkitBody = (native: Metrics, headers: { readonly [name: string]: unknown } | undefined) => {
   if (headers === undefined) return Option.none<number>()
-  if (!tokens(headers, "transfer-encoding").includes("chunked")) return count(native.responseBodyBytesReceived)
-  return tokens(headers, "content-encoding").every((coding) => coding === "identity")
-    ? count(native.responseBodyDecodedSize)
+  if (tokens(headers, "content-encoding").every((coding) => coding === "identity")) {
+    return count(native.responseBodyDecodedSize)
+  }
+  return /^http\/1\.[01]$/i.test(native.protocol ?? "") && !tokens(headers, "transfer-encoding").includes("chunked")
+    ? count(native.responseBodyBytesReceived)
     : Option.none<number>()
 }
 export const webkit = (

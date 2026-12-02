@@ -321,7 +321,7 @@ export const launchedCapabilities = (info: Browser.Info, video = false) => {
     "network.sizes.request": ["supported", []],
     "network.sizes.responseHeaders": ["supported", []],
     "network.sizes.responseBody": ["partial", [
-      "unavailable for a chunked, content-coded body: stock WebKit counts it only with its chunk framing"
+      "unavailable for a content-coded body sent chunked or over HTTP/2 or HTTP/3: stock WebKit counts it only with its framing"
     ]],
     "network.sizes.encoded": ["unsupported", ["received body bytes include transfer framing"]],
     "network.sizes.decoded": ["supported", []],
