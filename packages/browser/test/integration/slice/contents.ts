@@ -5239,6 +5239,16 @@ export const contents = (
           }))
         }), timeout)
 
+      it.effect("readHtml keeps the comments outside the document element, in order", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const page = yield* SharedContext.newPage
+          const html = `<!--a--><!DOCTYPE html><!--b--><html><head></head><body><div>hello</div></body></html><!--c-->`
+          yield* page.goto(fixtureUrl(origin, html), { waitUntil: "load" })
+          assert.strictEqual(yield* page.readHtml(), html)
+          assert.strictEqual(yield* page.readHtml({ includeShadow: true }), html)
+        }), timeout)
+
       it.effect("readHtml includes open roots in template contents and cloned shadow trees", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
