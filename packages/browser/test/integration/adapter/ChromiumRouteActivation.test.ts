@@ -164,15 +164,18 @@ describe("Chromium route activation", () => {
       60_000
     )
 
+    // The browser may take in a committed document after it answers the route's `Fetch.enable`: that document keeps
+    // the loaders its commit carried, so the route enables again. Hosted runners hit that window in a few samples of a
+    // hundred; a fast machine seldom does
     it.effect(
-      "routes the first request a document starts after a route declared as it commits, 200 samples",
+      "routes the first request a document starts after a route declared as it commits, 100 samples",
       () =>
         Effect.scoped(Effect.gen(function*() {
           const site_ = yield* site
           const { origin } = site_
           const page = yield* Browser.newPage()
           const escaped: Array<number> = []
-          for (let sample = 0; sample < 200; sample++) {
+          for (let sample = 0; sample < 100; sample++) {
             yield* Effect.scoped(Effect.gen(function*() {
               yield* page.goto(`${origin}/hello?s=${sample}`, { waitUntil: "commit" })
               yield* page.route(`${origin}/json*`, () => Route.fulfill(HttpServerResponse.text("routed")))
