@@ -85,7 +85,7 @@ and stock WebKit, and every member the API declares is built. One declared befor
   with the pinned Chromium's version in its user agents, so a Chromium roll reruns it. Each `source/` keeps its license beside it; a new source
   whose output is published adds its notice to `packages/browser/THIRD_PARTY_NOTICES.md`, and a roll updates it.
 - `.github/workflows/`: CI. `checks.yml` runs `pnpm all`, `pnpm build` and `pnpm pack-check` on every pull
-  request and every push to `main`, in the Nix environment's default shell; `integration.yml` runs the integration tests every night, and on demand for any branch, one run per branch at a time: a Linux job per browser and one for the other files, and one on macOS (optional on demand), keeping the log of a failed run; `docs.yml` deploys the site once a release publishes, from the commit it released, and on demand the latest release, a release tag or a `docs/*` branch (a docs hotfix: branch from the release tag, fix the guide there and on `main`, and the maintainer dispatches `docs.yml` with that branch as `ref`); `release.yml`, run by hand, publishes to npm
+  request and every push to `main`, in the Nix environment's default shell; `integration.yml` runs the integration tests every night, and on demand for any branch, one run per branch at a time: a Linux job per browser and one for the other files, and one on macOS (optional on demand), keeping the log of a failed run, and on demand also measures what the branch's new and changed cases cost (`scripts/integration-cost.ts`); `docs.yml` deploys the site once a release publishes, from the commit it released, and on demand the latest release, a release tag or a `docs/*` branch (a docs hotfix: branch from the release tag, fix the guide there and on `main`, and the maintainer dispatches `docs.yml` with that branch as `ref`); `release.yml`, run by hand, publishes to npm
   the versions on `main` that npm doesn't have yet; `delete-merged-branches.yml` deletes a branch three days after its pull request merges.
 - `website/`: the documentation site, built as effect.website is: Astro, MDX, Expressive Code, remark and Tailwind, in
   the design `website/README.md` describes. Guides are MDX in `website/src/content/docs/`, and their TypeScript is
@@ -151,6 +151,22 @@ The post-matrix Linux budget summary reports actual GitHub start-to-completion e
 (including setup, tests and upload, excluding pre-start queueing), and sums file execution from all four full/job
 snapshots separately. It labels missing, partial, failed or mismatched evidence without an under-goal conclusion.
 `scripts/integration-budget.ts` writes the report to the workflow job summary on every nightly/dispatched run.
+
+A dispatched run (not the nightly) also measures what the branch adds, with `scripts/integration-cost.ts` (input
+`cost`, on by default): it lists the cases with `vitest list` at the head and at the merge base with the open pull
+request's base (or the `cost_base` input), and runs, `cost_runs` times (5 by default) in each Linux job that has any,
+the new files whole and the new and changed cases by name, reading the timing reporter's snapshots. A case is changed
+when the diff touches its `it`/`test` call, in its file or in a module the file imports, such as a shared slice.
+It writes one comment on the pull request, marked `<!-- integration-cost -->`, which later runs edit (and reduce to
+one line once nothing changes), and the same report to the job summary. The table gives each case's or file's median
+and range in seconds per job, how its runs ended (only passed runs are timed), and a changed case's time in the last
+scheduled nightly. The totals give what each job adds as minimum / median / maximum (a changed case counts its
+measured time less its nightly time; removed cases count their nightly time against it), the last scheduled nightly's
+elapsed time for the job and its aggregate file execution, and those plus the addition against 1200 s and 3300 s.
+"Partial" marks a sum that leaves out a case that wasn't measured or whose nightly time is unknown; the list at the end
+says what couldn't be measured or read. A case run alone can carry setup a full run spreads over others, so read a
+small case's time as an upper bound. It never fails the run. It costs a planning job of about two minutes, and per
+measured job an install and the browser's startup plus the cases' time, `cost_runs` times.
 Moving work between jobs must not conceal aggregate growth; preserve all coverage.
 
 Never run bare `pnpm test`: it starts watch mode. Report any check you couldn't run.
@@ -177,7 +193,7 @@ that keeps it fixed, and it is written as Strider's own test of that rule. A por
 outside the run, and what a port finds comes in as a native test of the rule it broke, with no upstream code copied. A
 case that fails only sometimes is a bug to trace, never retried or loosened; one that can't be made to pass every time
 doesn't belong. The run has a budget, the operating goals above: a pull request that adds integration time says how
-much, and once the run is over its goals, consolidate before adding. A ported case moves in only when it covers a rule
+much (the integration cost comment above measures it), and once the run is over its goals, consolidate before adding. A ported case moves in only when it covers a rule
 no existing case does, has passed ten runs in a row, and is cheap. Only the scheduled run decides a release.
 
 Failed integration tests name their traces in `.data/integration-failures/`; CI retains them alongside
