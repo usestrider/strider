@@ -825,6 +825,18 @@ export const declarations = (
           }))
         }), timeout)
 
+      it.effect("refuses a route's continue with a URL of another scheme, and the request goes to its own URL", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.route(`${origin}/echo-page*`, () =>
+              Route.continueWith(HttpClientRequest.setUrl("file:///tmp/foo")))
+            yield* page.goto(`${origin}/echo-page?from`)
+            yield* Expect.toHaveText(page.locator("#echo"), `GET /echo-page?from ${new URL(origin).host} body=`)
+          }))
+        }), timeout)
+
       it.effect("sends a form's POST a route continues with a new URL to it, with its body", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
