@@ -175,9 +175,11 @@ export const errorPage = (
 }
 
 /**
- * Whether WebKit loads a URL as an empty document, with no resource load and so no `Network.requestWillBeSent`: a
- * URL of the `about:` scheme, the only one WebKit registers as an empty document's
- * (`LegacySchemeRegistry::shouldLoadURLSchemeAsEmptyDocument`, read by `DocumentLoader::maybeLoadEmpty`).
+ * Whether a URL's commit may be a command's though no `Network.requestWillBeSent` started it: an `about:` URL. The
+ * `about:` scheme is the only one WebKit loads on its empty-document path (`DocumentLoader::maybeLoadEmpty`,
+ * through `LegacySchemeRegistry::shouldLoadURLSchemeAsEmptyDocument`), which makes no resource load, as for
+ * `about:blank`. WebKitGTK 2.54.1 cancels `about:` URLs other than `about:blank` and `about:srcdoc` before that
+ * path (`shouldCancelLoadingAboutURL`), and loads an iframe's `srcdoc` from substitute data instead.
  */
 const loadsWithoutRequest = (url: string) => /^about:/i.test(url)
 
