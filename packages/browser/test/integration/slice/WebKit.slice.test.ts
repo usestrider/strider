@@ -23,6 +23,7 @@ import { declarations } from "./declarations.ts"
 import { events } from "./events.ts"
 import { interaction } from "./interaction.ts"
 import { modules } from "./modules.ts"
+import { pendingNavigation } from "./pendingNavigation.ts"
 import { recordings } from "./recordings.ts"
 import { requestBodies } from "./requestBodies.ts"
 import { requestSizes } from "./requestSizes.ts"
@@ -84,3 +85,4 @@ responseSecurityCases("WebKit", backend)
 serviceWorkers("WebKit", backend)
 serviceWorkerBlocking("WebKit", backend)
 baseUrl("WebKit", backend)
+pendingNavigation("WebKit", backend)
