@@ -363,6 +363,33 @@ describe("Route.fromHar", () => {
       assert.deepStrictEqual(logo.body._tag === "Uint8Array" ? Array.from(logo.body.body) : [], [1, 2, 3])
     }).pipe(Effect.provide(NodeServices.layer)))
 
+  it.effect("reads a zip's HAR under any name ending in .har, in any case", () =>
+    Effect.gen(function*() {
+      const zipped = yield* Stream.make(
+        Zip.file("Recording.HAR", harOf([entry("GET", "https://shop.example.com/", { status: 200, text: "home" })]))
+      ).pipe(Stream.pipeThroughChannel(Zip.encode()), Stream.runCollect)
+      const bytes = new Uint8Array(Array.from(zipped).flatMap((chunk) => Array.from(chunk)))
+      const handler = yield* Route.fromHar(write("uppercase.har.zip", bytes))
+      assert.strictEqual(bodyText(fulfilled(yield* handler(paused("GET", "https://shop.example.com/")))), "home")
+    }).pipe(Effect.provide(NodeServices.layer)))
+
+  it.effect("fails as it is made, naming what the zip holds, for a zip with no HAR or with two", () =>
+    Effect.gen(function*() {
+      const har = harOf([entry("GET", "https://shop.example.com/", { status: 200, text: "home" })])
+      for (
+        const [name, files] of [
+          ["none.zip", [Zip.file("notes.txt", "notes")]],
+          ["two.zip", [Zip.file("first.har", har), Zip.file("second.HAR", har)]]
+        ] as const
+      ) {
+        const zipped = yield* Stream.make(...files).pipe(Stream.pipeThroughChannel(Zip.encode()), Stream.runCollect)
+        const bytes = new Uint8Array(Array.from(zipped).flatMap((chunk) => Array.from(chunk)))
+        const error = yield* Effect.flip(Route.fromHar(write(name, bytes)))
+        assert.strictEqual(error.reason._tag, "InvalidInput")
+        for (const file of files) assert.include(error.message, file.header.path)
+      }
+    }).pipe(Effect.provide(NodeServices.layer)))
+
   it.effect("reads the files a plain HAR's entries name, relative to its directory", () =>
     Effect.gen(function*() {
       fs.mkdirSync(path.join(directory, "plain", "bodies"), { recursive: true })
