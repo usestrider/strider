@@ -38,6 +38,7 @@ import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import * as HttpIncomingMessage from "effect/http/HttpIncomingMessage"
+import * as HttpServerResponse from "effect/http/HttpServerResponse"
 import type * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
 import * as Schema from "effect/Schema"
@@ -356,6 +357,28 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
             }
           }).pipe(Scope.provide(scope))
           yield* closesCleanly(scope)
+        }), timeout)
+
+      it.effect("downloads a PDF a route fulfills with an attachment header, rather than showing it", () =>
+        Effect.gen(function*() {
+          if (yield* refused("downloads", (page) => Download.next(page))) return
+          const { origin, url } = yield* fixture(() => `<a href="/report.pdf">open</a>`)
+          const pdf = "%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n" +
+            "2 0 obj<</Type/Pages/Kids[]/Count 0>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF\n"
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.route(`${origin}/report.pdf`, () =>
+              Route.fulfill(HttpServerResponse.text(pdf, {
+                contentType: "application/pdf",
+                headers: { "content-disposition": "attachment" }
+              })))
+            yield* page.goto(url)
+            const download = yield* Download.next(page)
+            yield* page.getByText("open").click()
+            const file = yield* download
+            assert.strictEqual(file.suggestedFilename, "report.pdf")
+            assert.strictEqual(fs.readFileSync(yield* file.path, "utf8"), pdf)
+          }))
         }), timeout)
 
       // ── FileChooser ──
