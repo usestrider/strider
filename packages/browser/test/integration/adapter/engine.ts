@@ -3570,6 +3570,21 @@ document.getElementById("list").attachShadow({ mode: "open" }).innerHTML = '<ul>
             assert.strictEqual(invalid._tag, "InvalidSelector")
           }), timeout)
 
+        it.effect("crosses an open shadow boundary with a CSS combinator, from the host to its shadow tree", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<section><host-tag id="host"></host-tag></section>
+<script>document.getElementById("host").attachShadow({ mode: "open" }).innerHTML = '<p class="child">Inside</p>'</script>`
+            )
+            const css = (selector: string) =>
+              send({ op: "count", steps: [{ _tag: "Css", selector }] }).pipe(Effect.map(count))
+            assert.strictEqual(yield* css(".child"), 1)
+            // The host is the parent of its shadow tree's top-level elements, and an ancestor of all of it.
+            assert.strictEqual(yield* css("host-tag > .child"), 1)
+            assert.strictEqual(yield* css("section .child"), 1)
+          }), timeout)
+
         it.effect("matches test ids exactly as written, by string or by pattern", () =>
           Effect.gen(function*() {
             const { send } = yield* open(
