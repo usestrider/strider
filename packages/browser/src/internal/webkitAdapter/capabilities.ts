@@ -59,7 +59,9 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
       entry("boundingBox.frameTransforms", "supported"),
       entry("hitTest.shadowHostBoxes", "supported"),
       entry("isolatedWorlds", "unsupported", [
-        "stock WebKit's inspector makes no worlds, so Strider's engine runs in the page's own"
+        "neither stock WebKit's inspector nor its automation commands offer a world besides the page's, so " +
+        "Strider's engine runs in the page's own, and a caller's function runs there only through a main-world " +
+        "call it chooses, such as `evaluateInMainWorld` or `evaluateHandleInMainWorld`"
       ]),
       entry("pauseOnStart.frames", "supported", ["frames run in their page's process, which is paused"]),
       entry("pauseOnStart.workers", "supported"),
@@ -77,6 +79,9 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
       entry("input.fractionalPointer", "unsupported", [noInput]),
       entry("input.sideButtons", "unsupported", [noInput]),
       entry("input.dragAndDrop", "unsupported", [noInput]),
+      entry("upload.folders", "unsupported", [
+        "Automation's file input takes files only: a folder would be set as one empty, unnamed file"
+      ]),
       entry("input.touch", "unsupported", [noInput]),
       // An intercept never sees the requests of a page a service worker controls, even those the worker passes to
       // the network

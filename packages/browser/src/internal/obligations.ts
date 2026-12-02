@@ -116,7 +116,7 @@ const decidePrompt = Effect.fnUntraced(function*(
   { context, handler, obligation, page, policy, prompt }: Extract<Obligation, { readonly _tag: "Prompt" }>
 ) {
   if (Option.isSome(handler)) {
-    const decision = yield* handler.value.decide(prompt)
+    const decision = yield* handler.value.decide(prompt, obligation)
     if (Option.isSome(decision)) {
       yield* fold.deciding(prompt.prompt, { _tag: "Handler" })
       const sent = yield* Effect.exit(adapter.resolve(obligation, decision.value))
@@ -178,8 +178,11 @@ const decideChooser = Effect.fnUntraced(function*(
   { chooser, context, handler, obligation, owned, page }: Extract<Obligation, { readonly _tag: "FileChooser" }>
 ) {
   if (Option.isSome(handler)) {
-    const decision = yield* handler.value.decide(chooser)
-    if (Option.isSome(decision)) return yield* resolve(adapter, obligation, decision.value)
+    const decision = yield* handler.value.decide(chooser, obligation)
+    // A handler's files are set under its deadline, as part of its decision, which leaves nothing to send
+    if (Option.isSome(decision)) {
+      return decision.value._tag === "SetFiles" ? undefined : yield* resolve(adapter, obligation, decision.value)
+    }
   }
   if (Option.isNone(page) || Option.isNone(context) || !owned) return
   yield* fold.autoResolved({ page, context }, { _tag: "FileChooser", chooser, decision: "cancel", at: Adapter.now() })
