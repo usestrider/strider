@@ -4122,6 +4122,23 @@ export const contents = (
           }))
         }), timeout)
 
+      it.effect("refuses to capture an element with no height", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(
+              fixtureUrl(origin, `<!DOCTYPE html><div id="flat" style="width:100px;height:0"></div>`),
+              { waitUntil: "load" }
+            )
+            const exit = yield* Effect.exit(page.screenshot({ area: { element: page.locator("#flat") } }))
+            assert(Exit.isFailure(exit), "a capture of an element with no height succeeded")
+            const error = reasonOf(exit)
+            assert.strictEqual(error?._tag, "PageError", String(exit))
+            assert.strictEqual(error?.reason?._tag, "InvalidInput", String(exit))
+          }))
+        }), timeout)
+
       it.effect("captures in CSS pixels and without a background where the backend can", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
