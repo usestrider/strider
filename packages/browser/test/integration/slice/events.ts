@@ -142,6 +142,24 @@ export const events = (name: string, backend: Layer.Layer<Browser.Browser, unkno
           }))
         }), timeout)
 
+      it.effect("completes a click whose release closes its popup", () =>
+        Effect.gen(function*() {
+          if (yield* popupsRefused()) return
+          const { url } = yield* fixture((origin) =>
+            opener("Open", fixtureUrl(origin, `<button onclick="window.close()">Close</button>`))
+          )
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url)
+            const popups = yield* Popup.next(page)
+            yield* page.getByText("Open").click()
+            const popup = yield* popups
+            // The button's handler runs on the release, so the page closes while the click is still being delivered
+            yield* popup.getByRole("button", { name: "Close" }).click()
+            assert.strictEqual((yield* popup.closed)._tag, "PageClosed")
+          }))
+        }), timeout)
+
       it.effect(
         "keeps a popup's opener rendering: on Firefox as launched, elsewhere with focus emulated",
         () =>
