@@ -278,6 +278,36 @@ export const recordings = (name: string, backend: Layer.Layer<Browser.Browser, u
           assert.deepStrictEqual(yield* wait, Option.none())
         })))
 
+      it.effect("returns no response for a request the page aborts while its route holds it", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const { origin } = yield* site
+          const page = yield* SharedContext.newPage
+          yield* page.goto(`${origin}/hello`)
+          const reached = yield* Deferred.make<void>()
+          const release = yield* Deferred.make<void>()
+          yield* Effect.addFinalizer(() => Deferred.succeed(release, undefined))
+          yield* page.route(`${origin}/json`, () =>
+            Deferred.succeed(reached, undefined).pipe(
+              Effect.andThen(Deferred.await(release)),
+              Effect.andThen(Route.continue)
+            ))
+          const next = yield* NetworkRequest.next(page, { url: `${origin}/json` })
+          yield* page.evaluateInMainWorld(() => {
+            const controller = new AbortController()
+            Reflect.set(globalThis, "controller", controller)
+            fetch("/json", { signal: controller.signal }).catch(() => {})
+            return true
+          })
+          yield* Deferred.await(reached)
+          const wait = yield* NetworkRequest.response(page, yield* next)
+          yield* page.evaluateInMainWorld(() => {
+            ;(Reflect.get(globalThis, "controller") as AbortController).abort()
+            return true
+          })
+          assert.deepStrictEqual(yield* wait.pipe(Deadline.within("2 seconds")), Option.none())
+          yield* Deferred.succeed(release, undefined)
+        })))
+
       it.effect("associates each redirect hop with its own response", () =>
         Effect.scoped(Effect.gen(function*() {
           const { origin } = yield* site
