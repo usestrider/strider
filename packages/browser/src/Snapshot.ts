@@ -10,6 +10,11 @@
  * opened with `showModal()` are open, everything outside the topmost one, the one last in the document. That
  * dialog is kept even inside an inert subtree.
  *
+ * Text that sits together, with `::before` and `::after` content, is one `text` node. As in an accessible name, an
+ * element that isn't `display: inline`, and `<br>`, separates its text from its neighbours' with a space. Only
+ * rendered text is read: a closed `details` gives only its summary, and a textarea's text is its value, so its
+ * textbox has no children.
+ *
  * An element another names in `aria-owns` appears under its owner, after the owner's own children, and not where
  * it is in the document. When several elements name it, the first in the document owns it. An id names an element
  * in the owner's own document or shadow root. An element can't own itself or an element above it, by its parents,

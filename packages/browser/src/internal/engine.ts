@@ -1319,6 +1319,22 @@ export function engine(render: (root: SnapNode) => string) {
     return Array.from(dom.childNodes(node))
   }
 
+  /**
+   * The flat-tree child nodes whose content a node renders: none for a textarea, whose child text is its default
+   * value, and for a closed details only its first summary, unless `hidden` asks for the content it hides too.
+   */
+  const renderedChildNodes = (node: Node, hidden = false): Array<Node> => {
+    if (node instanceof HTMLTextAreaElement) return []
+    const children = flatChildNodes(node)
+    if (hidden || !(node instanceof HTMLDetailsElement) || node.open) return children
+    const summary = children.find((child) => child instanceof Element && dom.localName(child) === "summary")
+    return summary === undefined ? [] : [summary]
+  }
+
+  /** Whether a node's text runs into its neighbours': text and inline elements do, and `<br>` always separates. */
+  const runsInline = (node: Node): boolean =>
+    !(node instanceof Element) || (getComputedStyle(node).display === "inline" && dom.localName(node) !== "br")
+
   const flatChildElements = (element: Element): Array<Element> => {
     const out: Array<Element> = []
     for (const child of flatChildNodes(element)) {
@@ -2207,13 +2223,10 @@ export function engine(render: (root: SnapNode) => string) {
       // Content on the element itself replaces its children.
       content += own
     } else {
-      for (const node of flatChildNodes(element)) {
+      for (const node of renderedChildNodes(element, child.includeHidden || child.hiddenReference)) {
         if (node instanceof Element && SKIPPED.has(dom.localName(node))) continue
         const name = nameOfNode(node, child)
-        // Only an inline child runs into its neighbours; <br> always separates.
-        const inline = !(node instanceof Element) ||
-          (getComputedStyle(node).display === "inline" && dom.localName(node) !== "br")
-        content += inline ? name : ` ${name} `
+        content += runsInline(node) ? name : ` ${name} `
       }
       // Elements it owns through aria-owns follow its children
       for (const owned of (dom.getAttribute(element, "aria-owns") ?? "").split(ID_SEPARATOR)) {
@@ -4864,9 +4877,13 @@ export function engine(render: (root: SnapNode) => string) {
         : dom.checkVisibility(node, { visibilityProperty: true })
       const made = shown ? elementNode(node, level, walk) : null
       if (made === null) {
+        // As in a name, only an inline element's text runs into its neighbours'
+        const separator = runsInline(node) ? "" : " "
+        pending += separator
         if (shown) pending += cssContent(node, "::before") ?? ""
-        for (const child of flatChildNodes(node)) visit(child, shown)
+        for (const child of renderedChildNodes(node)) visit(child, shown)
         if (shown) pending += cssContent(node, "::after") ?? ""
+        pending += separator
         visitOwned(node)
         return
       }
@@ -4881,7 +4898,7 @@ export function engine(render: (root: SnapNode) => string) {
     }
     // Pseudo-element content is part of the text, as it is of a name
     if (parent instanceof Element) pending += cssContent(parent, "::before") ?? ""
-    for (const child of flatChildNodes(parent)) visit(child, true)
+    for (const child of renderedChildNodes(parent)) visit(child, true)
     if (parent instanceof Element) {
       pending += cssContent(parent, "::after") ?? ""
       visitOwned(parent)
