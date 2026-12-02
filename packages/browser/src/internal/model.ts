@@ -511,6 +511,11 @@ export interface ContextEntry {
   sizes?: Map<NetworkRequest.HopId, NetworkRequest.Sizes> | undefined
   /** Where its downloads go now, set on each setup, a reclaim's included; none where it sets no directory. */
   downloads?: DownloadDirectory | undefined
+  /**
+   * Whether it cancels challenges no route answers, set on each setup, a reclaim's included: its claim carries it, so
+   * a reclaim that doesn't set it keeps it.
+   */
+  cancelsChallenges?: boolean | undefined
   /** The viewport and user agent it was created with, for its life, set on each setup; none where it declares neither. */
   created?: CreatedEmulation | undefined
   readonly id: UserContext.Id
