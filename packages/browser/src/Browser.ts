@@ -451,6 +451,12 @@ export interface LaunchOptions {
   /**
    * Extra command-line arguments, added after the profile's.
    *
+   * **Gotchas**
+   *
+   * A switch that names the profile directory fails with `InvalidInput` before the browser starts, since the launch
+   * passes its own: `--user-data-dir` on Chromium, `-profile` or `-P` on Firefox, and `--profile-dir` on WebKit. Use
+   * `userDataDir` instead.
+   *
    * @default none
    */
   readonly args?: ReadonlyArray<string> | undefined
@@ -498,6 +504,9 @@ export interface LaunchOptions {
    * Firefox saves the preferences a launch writes, from its launch profile and, when headless, the pointer
    * preferences `ui.primaryPointerCapabilities` and `ui.allPointerCapabilities`, into this directory's `prefs.js`. A
    * later launch in the same directory keeps them, even one that doesn't write them, such as a launch with a window.
+   *
+   * This is the only way to name the profile directory: the same switch in `args`, such as Chromium's
+   * `--user-data-dir`, fails with `InvalidInput`.
    *
    * @default a temporary profile, deleted after the browser exits
    */

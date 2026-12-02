@@ -96,6 +96,17 @@ export const argsFor = (options: Settings, userDataDir: string, debugging: "pipe
   "about:blank"
 ]
 
+/**
+ * The switches that name the profile directory, which a launch passes of its own. Chromium reads a switch with one
+ * dash as with two, and only the last copy of one.
+ */
+export const ownedSwitches: ReadonlyArray<Launch.OwnedSwitches> = [{
+  switches: ["--user-data-dir", "-user-data-dir"],
+  ignoreCase: false,
+  sets: "the profile directory",
+  option: "userDataDir"
+}]
+
 /** Launches over the pipe. */
 export const launch: (
   options: Options
@@ -104,6 +115,7 @@ export const launch: (
   Browser.BrowserError,
   Scope.Scope | FileSystem.FileSystem | ChildProcessSpawner.ChildProcessSpawner
 > = Effect.fnUntraced(function*(options: Options) {
+  yield* Launch.checkArgs(options.args, ownedSwitches)
   const path = yield* Launch.executable(options.executablePath)
   const userDataDir = yield* Launch.profileDirectory(options, "strider-chromium-")
   const args = argsFor(options, userDataDir, "pipe")
@@ -124,6 +136,7 @@ export const launch: (
 export const launchWithPort = Effect.fnUntraced(function*(
   options: Options & { readonly timeout?: Duration.Input | undefined }
 ) {
+  yield* Launch.checkArgs(options.args, ownedSwitches)
   const path = yield* Launch.executable(options.executablePath)
   const userDataDir = yield* Launch.profileDirectory(options, "strider-chromium-")
   const previous = yield* DevToolsActivePort.snapshot(userDataDir).pipe(

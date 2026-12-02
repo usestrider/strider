@@ -57,6 +57,17 @@ import * as WebKitWire from "./webkitWire.ts"
 export const automationArguments = (executablePath: string): Option.Option<ReadonlyArray<string>> =>
   executablePath.split(/[\\/]/).at(-1) === "MiniBrowser" ? Option.some(["--automation"]) : Option.none()
 
+/**
+ * The switch that names the profile directory, which a launch sets of its own, through the process's XDG
+ * directories.
+ */
+export const ownedSwitches: ReadonlyArray<Launch.OwnedSwitches> = [{
+  switches: ["--profile-dir"],
+  ignoreCase: false,
+  sets: "the profile directory",
+  option: "userDataDir"
+}]
+
 /** A proxy stock WebKit's process can't take, as a context created with it can't have it either. */
 export const refuseProxy = (proxy: Adapter.ProxyOptions): Reason.Unsupported | undefined =>
   proxy.credentials !== undefined
@@ -695,6 +706,7 @@ export const start: (
       hint: "Its window opens where DISPLAY or WAYLAND_DISPLAY says; give it one, such as Xvfb's"
     }, "check the options")
   }
+  yield* Launch.checkArgs(settings.args, ownedSwitches)
   const scope = yield* Effect.scope
   const context = yield* Effect.context<
     FileSystem.FileSystem | ChildProcessSpawner.ChildProcessSpawner | SocketConnector.SocketConnector

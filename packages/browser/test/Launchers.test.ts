@@ -2380,7 +2380,8 @@ describe("Launch profile location and environment", () => {
             ["--lang=de", "-user-data-dir", "/kept"]
           ],
           accepted: [["--profile-directory=Default"], ["--user-data-dir-like"]],
-          launch: (args: ReadonlyArray<string>) => ChromiumLauncher.launch({ executablePath: "/nowhere/chrome", args })
+          launch: (args: ReadonlyArray<string>) =>
+            Effect.scoped(ChromiumLauncher.launch({ executablePath: "/nowhere/chrome", args })).pipe(Effect.asVoid)
         },
         {
           backend: "Firefox",
@@ -2394,7 +2395,11 @@ describe("Launch profile location and environment", () => {
             ["-p", "default"]
           ],
           accepted: [["--profiler"], ["-private-window"]],
-          launch: (args: ReadonlyArray<string>) => FirefoxLauncher.launch({ executablePath: "/nowhere/firefox", args })
+          launch: (args: ReadonlyArray<string>) =>
+            Effect.scoped(FirefoxLauncher.launch({ executablePath: "/nowhere/firefox", args })).pipe(
+              Effect.asVoid,
+              Effect.provide(NodeSocket.layerWebSocketConstructor)
+            )
         },
         {
           backend: "WebKit",
@@ -2402,6 +2407,7 @@ describe("Launch profile location and environment", () => {
           accepted: [["--private"], ["--profile-directory"]],
           launch: (args: ReadonlyArray<string>) =>
             Effect.scoped(WebKitAutomation.start({ executablePath: "/nowhere/MiniBrowser", args })).pipe(
+              Effect.asVoid,
               onPlatform("linux"),
               // Nothing here reaches a socket
               Effect.provide(SocketConnector.layer(() => Effect.die(new Error("no socket in these tests"))))

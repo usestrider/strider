@@ -120,6 +120,42 @@ export const executable = Effect.fnUntraced(function*(executablePath: string | u
   )
 })
 
+/**
+ * Switches a launch passes of its own, which the caller's `args` can't also name: the browser would read only one
+ * copy, so the caller's would be dropped or the launch's own replaced without a word.
+ */
+export interface OwnedSwitches {
+  /** Each switch as the browser reads it, with its dashes, such as `--user-data-dir`. */
+  readonly switches: ReadonlyArray<string>
+  /** Whether the browser reads a switch in any case, as Firefox does. */
+  readonly ignoreCase: boolean
+  /** What the switches set, such as "the profile directory". */
+  readonly sets: string
+  /** The launch option that sets it instead. */
+  readonly option: string
+}
+
+/**
+ * Checks the caller's `args` before anything starts, refusing one that names a switch the launch passes of its own,
+ * whether alone, with its value as the next argument, or as `switch=value`.
+ */
+export const checkArgs = (args: ReadonlyArray<string> | undefined, owned: ReadonlyArray<OwnedSwitches>) => {
+  for (const arg of args ?? []) {
+    const name = arg.split("=", 1)[0]!
+    for (const { ignoreCase, option, sets, switches } of owned) {
+      const named = switches.find((owned) => ignoreCase ? owned.toLowerCase() === name.toLowerCase() : owned === name)
+      if (named !== undefined) {
+        return invalidInput({
+          input: "args",
+          expected: `no ${switches.join(" or ")} switch: the launch sets ${sets} itself`,
+          hint: `${JSON.stringify(arg)} names ${sets}, which the launch sets itself; use the ${option} option instead`
+        }, "check the arguments")
+      }
+    }
+  }
+  return Effect.void
+}
+
 /** Where a launch's profile lives: a directory the caller keeps, or where its temporary one is made. */
 export interface ProfileLocation {
   readonly userDataDir?: string | undefined
