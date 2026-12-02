@@ -656,6 +656,35 @@ export const recordings = (name: string, backend: Layer.Layer<Browser.Browser, u
       )
 
       it.effect(
+        "reads a textual body's bytes exactly, and embeds them in a HAR as base64 when they aren't UTF-8",
+        () =>
+          Effect.gen(function*() {
+            const served = yield* site
+            const out = path.join(directory(), "binary.har")
+            const bytes = [0xff, 0xfe, 0x00, 0x80]
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              const har = yield* Har.record(page, { content: "embed", url: "**/binary.js", inFlightAtStop: "wait" })
+              yield* page.goto(`${served.origin}/fixture?html=${encodeURIComponent("<title>binary</title>")}`)
+              const fetched = yield* NetworkResponse.next(page, {
+                url: "**/binary.js",
+                body: (message) => message.arrayBuffer
+              })
+              yield* page.evaluateInMainWorld(() =>
+                fetch("/binary.js").then((response) => response.arrayBuffer()).then((body) => body.byteLength)
+              )
+              assert.deepStrictEqual([...new Uint8Array((yield* fetched).body)], bytes)
+              yield* har.entries.waitFor((count) => count === 1)
+              yield* har.exportHar(out)
+            }))
+            const [entry] = JSON.parse(fs.readFileSync(out, "utf8")).log.entries
+            assert.strictEqual(entry.response.content.encoding, "base64")
+            assert.deepStrictEqual([...Buffer.from(entry.response.content.text, "base64")], bytes)
+          }),
+        timeout
+      )
+
+      it.effect(
         "routes by a RegExp and a case-insensitive URLPattern, and records only the URLs a RegExp matches",
         () =>
           Effect.gen(function*() {
