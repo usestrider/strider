@@ -678,6 +678,35 @@ export const tooling = (name: string, backend: Layer.Layer<Browser.Browser, unkn
       )
 
       it.effect(
+        "refuses two beforeunload closes in a row when a handler stays at each prompt",
+        () =>
+          Effect.gen(function*() {
+            if (!(yield* supports("close.runBeforeUnload"))) return
+            const url = yield* fixture(
+              `<button>Edit</button><script>window.addEventListener("beforeunload", (e) => { e.preventDefault(); e.returnValue = "" })</script>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              // A page prompts before unloading only after the user has interacted with it
+              yield* page.getByRole("button", { name: "Edit" }).click()
+              const staying = yield* Dialog.handle(page, Dialog.dismissAll)
+              for (const attempt of ["First", "Second"]) {
+                const canceled = yield* page.close({ runBeforeUnload: true, reason: `${attempt} close refused` }).pipe(
+                  Effect.flip
+                )
+                assert(canceled._tag === "PageError", `${attempt} close: ${String(canceled)}`)
+                assert.strictEqual(canceled.reason._tag, "CloseCanceled", `${attempt} close`)
+                assert.strictEqual((yield* page.status)._tag, "Open")
+              }
+              assert.strictEqual(yield* staying.handled, 2)
+              yield* page.getByRole("button", { name: "Edit" }).pipe(Expect.toBeVisible)
+            }))
+          }),
+        timeout
+      )
+
+      it.effect(
         "reports a beforeunload dialog with the browser's message when goto leaves the page",
         () =>
           Effect.gen(function*() {
