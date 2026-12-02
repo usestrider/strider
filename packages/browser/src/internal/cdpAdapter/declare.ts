@@ -86,7 +86,7 @@ const networkCommands = (
 
 const network = (...args: Parameters<typeof networkCommands>) => Effect.all(networkCommands(...args), { discard: true })
 
-const dimensions = Effect.fnUntraced(function*(target: TargetEntry) {
+export const dimensions = Effect.fnUntraced(function*(target: TargetEntry) {
   const on = Protocol.on(target.session)
   const { executionContextId } = yield* Page.createIsolatedWorld({
     frameId: (target.frame?.frameId ?? target.targetId) as Page.FrameId,
@@ -121,7 +121,7 @@ const dimensions = Effect.fnUntraced(function*(target: TargetEntry) {
   return { width: value[0], height: value[1] }
 })
 
-const viewport = (
+export const viewport = (
   state: State,
   target: TargetEntry,
   effective: ReadonlyMap<Adapter.Override["_tag"], Adapter.Override>

@@ -1248,6 +1248,22 @@ export interface AdapterConnection {
       effect: Effect.Effect<A, E, R>
     ) => Effect.Effect<A, E | AdapterError, R>
   } | undefined
+  /**
+   * Optional: renders the area a capture with these options shows until the scope closes, for a backend that
+   * renders no frames outside the viewport in some documents, so a wait in those documents sees them paint; and
+   * returns the area, measured before anything was grown, to capture with these options' clip. Without it, a
+   * document renders as the viewport has it.
+   */
+  readonly showArea?:
+    | ((
+      page: Target.NavigableId,
+      options: ScreenshotOptions
+    ) => Effect.Effect<
+      Option.Option<ScreenshotOptions["clip"] extends Option.Option<infer B> ? B : never>,
+      AdapterError,
+      Scope.Scope
+    >)
+    | undefined
   readonly screenshot: (
     page: Target.NavigableId,
     options: ScreenshotOptions

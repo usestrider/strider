@@ -459,6 +459,7 @@ export const connect: (
       pausedResponseBody: (obligation) => Obligations.pausedResponseBody(state, obligation),
       declare: (scope, declaration) => Declare.declare(state, scope, declaration),
       captureGuard: { run: (page, effect) => Capture.guard(state, page, effect) },
+      showArea: (page, options) => Capture.showArea(state, page, options),
       screenshot: (page, options) => Capture.screenshot(state, page, options),
       pdf: (page, options) => Capture.pdf(state, page, options),
       pdfStream: (page, options) => Capture.pdfStream(state, page, options),

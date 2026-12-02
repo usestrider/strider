@@ -6,6 +6,7 @@
  */
 import * as Effect from "effect/Effect"
 import * as Option from "effect/Option"
+import * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
 import type * as Deadline from "../Deadline.ts"
 import type * as Diagnostics from "../Diagnostics.ts"
@@ -497,8 +498,12 @@ export const screenshot = (
         return Effect.acquireUseRelease(
           // Each document the capture may have drawn in, and those it drew what the page shows in: a mask's box, or
           // the caller's style. The caret's stylesheet alone shows only in the focused field
-          Effect.sync(() => ({ documents: new Set<Target.DocumentId>(), drawn: new Set<Target.DocumentId>() })),
-          ({ documents, drawn }) =>
+          Effect.map(Scope.make(), (shown) => ({
+            documents: new Set<Target.DocumentId>(),
+            drawn: new Set<Target.DocumentId>(),
+            shown
+          })),
+          ({ documents, drawn, shown }) =>
             Effect.gen(function*() {
               // The style first, since it can move what the element's box and the masks are measured from
               if (css !== "") {
@@ -520,25 +525,40 @@ export const screenshot = (
                   operation,
                   record
                 )
+                // The capture's whole area rendered, until its drawings are removed, so each wait covers every
+                // frame it shows
+                const showArea = runtime.model.adapter.showArea
+                const area = showArea === undefined ? clip : yield* showArea(page.id, captureOptions(clip)).pipe(
+                  Effect.mapError((error) =>
+                    failed(operation, record)(Runtime.fromAdapter(error, id, runtime.backend))
+                  ),
+                  (showing) =>
+                    record.bound(
+                      showing,
+                      () => Option.some("The browser didn't render the capture's area before the deadline")
+                    ),
+                  Scope.provide(shown)
+                )
                 yield* painted(runtime, page, drawn, operation, record)
-                return yield* shoot(clip)
+                return yield* shoot(area)
               }))
             }),
-          ({ documents, drawn }) => removeDrawings(runtime, page, token, documents, drawn, id)
+          ({ documents, drawn, shown }, exit) =>
+            removeDrawings(runtime, page, token, documents, drawn, id).pipe(Effect.andThen(Scope.close(shown, exit)))
         )
       })
+    const captureOptions = (clip: Option.Option<Box>): Adapter.ScreenshotOptions => ({
+      format,
+      quality: format !== "png" && quality !== undefined ? Option.some(quality) : Option.none(),
+      clip,
+      fullPage: area === "fullPage",
+      scale: options?.scale ?? "device",
+      clipScale,
+      omitBackground: options?.omitBackground ?? false
+    })
     const shoot = Effect.fnUntraced(function*(clip: Option.Option<Box>) {
-      const captureOptions: Adapter.ScreenshotOptions = {
-        format,
-        quality: format !== "png" && quality !== undefined ? Option.some(quality) : Option.none(),
-        clip,
-        fullPage: area === "fullPage",
-        scale: options?.scale ?? "device",
-        clipScale,
-        omitBackground: options?.omitBackground ?? false
-      }
       record.markSent()
-      return yield* runtime.model.adapter.screenshot(page.id, captureOptions).pipe(
+      return yield* runtime.model.adapter.screenshot(page.id, captureOptions(clip)).pipe(
         Effect.mapError((error) =>
           error._tag === "AdapterError" && error.reason._tag === "CaptureInvalidated"
             ? pageError(operation, error.reason, id)
