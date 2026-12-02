@@ -231,12 +231,40 @@ if (!new URLSearchParams(location.search).has("armed")) setTimeout(() => { const
         .join("")
     )
   }),
+  // A page with `n` scripts, each counting itself in `window.loaded`
+  "/scripts": (url) => ({
+    body: page(
+      "Scripts",
+      Array.from(
+        { length: Number(url.searchParams.get("n") ?? "100") },
+        (_, i) => `<script src="/js/${i}.js"></script>`
+      )
+        .join("")
+    )
+  }),
+  // A page that starts `n` dedicated workers, whose scripts Chromium's Fetch domain types `Other`; `window.started`
+  // settles once each has answered
+  "/workers": (url) => ({
+    body: page(
+      "Workers",
+      `<script>window.started = Promise.all(Array.from({ length: ${
+        Number(url.searchParams.get("n") ?? "20")
+      } }, (_, i) => new Promise((resolve) => { new Worker("/js/worker/" + i + ".js").onmessage = resolve }))).then((all) => all.length)</script>`
+    )
+  }),
   // What a page sees of the library driving it
   "/tells": () => ({ body: page("Tells", tells) })
 }
 
 const respond = (request: http.IncomingMessage, response: http.ServerResponse) => {
   const url = new URL(request.url ?? "/", "http://localhost")
+  if (url.pathname.startsWith("/js/")) {
+    response.writeHead(200, { "content-type": "text/javascript", "cache-control": "no-store" })
+    response.end(
+      url.pathname.startsWith("/js/worker/") ? "postMessage(1)" : "window.loaded = (window.loaded ?? 0) + 1"
+    )
+    return
+  }
   if (url.pathname.startsWith("/img/")) {
     response.writeHead(200, { "content-type": "image/png", "cache-control": "no-store" })
     response.end(pixel)

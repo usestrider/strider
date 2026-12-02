@@ -511,6 +511,17 @@ const writeIntercepts = Effect.fnUntraced(function*(
   const carrying = [...state.carried.values()].some((entry) => entry.target === target)
   const key = JSON.stringify({ intercepts, challenges, proxyAuth, carrying })
   if (key === target.intercepts) return
+  // Chromium fetches a shared worker's main script through the session of the frame that created the worker, as a
+  // request of type `Other`, and builds the worker's loader once that script has been fetched: a `Fetch.enable` on
+  // the worker's own session that reaches the browser later is answered but never applied, so the worker's requests
+  // go past every route for its whole life (crbug.com/40154954, Chromium 155). Where a route could want a worker's
+  // request, a frame's session pauses `Other` requests as they start, so the worker's script can be held until
+  // the worker's interception is in place (`Obligations`); any other `Other` request goes on at once. Where a
+  // pattern already pauses every request as it starts, the script is paused anyway, and nothing is added
+  const everyRequest = proxyAuth || carrying ||
+    [...intercepts.request, ...intercepts.auth].some((pattern) => /^\*+$/.test(pattern))
+  const holdsWorkerScripts = (target.kind === "page" || target.kind === "iframe") &&
+    intercepts.request.length > 0 && !everyRequest
   // A challenge is asked about only for a request intercepted as it starts: an auth pattern pauses there too, and
   // the request goes on at once unless a request-phase intercept wants it. Where challenges are paused, every
   // document is, a pause a page's load hardly notices; pausing every request would cost each of them a round trip
@@ -521,6 +532,9 @@ const writeIntercepts = Effect.fnUntraced(function*(
       requestStage: "Request" as const
     })),
     ...(proxyAuth || carrying ? [{ urlPattern: "*", requestStage: "Request" as const }] : []),
+    ...(holdsWorkerScripts
+      ? [{ urlPattern: "*", resourceType: "Other" as const, requestStage: "Request" as const }]
+      : []),
     ...(challenges
       ? [{ urlPattern: "*", resourceType: "Document" as const, requestStage: "Request" as const }]
       : []),
@@ -531,10 +545,33 @@ const writeIntercepts = Effect.fnUntraced(function*(
   // past the route, about once in forty under load, apparently while the interceptor was installed again; with
   // the pattern kept, never in 160 (QUIRKS.md, Q46 and Q103). A request paused still has its decision to come.
   const effective = patterns.length > 0 ? patterns : [{ urlPattern: nothing, requestStage: "Request" as const }]
+  // An `Other` pause can come from the added pattern as soon as the command is sent, before its reply. Writes can
+  // overlap, as a declaration's and a gate's or a carried header's do, so each is tracked by the order it was sent
+  const writes = target.workerScriptWrites ??= {
+    sent: 0,
+    acknowledged: 0,
+    acknowledgedHolds: false,
+    inFlight: new Set()
+  }
+  const write = ++writes.sent
+  if (holdsWorkerScripts) writes.inFlight.add(write)
+  target.holdsWorkerScripts = writes.acknowledgedHolds || writes.inFlight.size > 0
   yield* Fetch.enable({
     patterns: effective,
     handleAuthRequests: intercepts.auth.length > 0 || challenges || proxyAuth
-  }).pipe(on)
+  }).pipe(
+    on,
+    Effect.onExit((exit) =>
+      Effect.sync(() => {
+        writes.inFlight.delete(write)
+        if (Exit.isSuccess(exit) && write > writes.acknowledged) {
+          writes.acknowledged = write
+          writes.acknowledgedHolds = holdsWorkerScripts
+        }
+        target.holdsWorkerScripts = writes.acknowledgedHolds || writes.inFlight.size > 0
+      })
+    )
+  )
   target.intercepts = key
 })
 
@@ -696,14 +733,20 @@ const workerOverride = (
  * emulation, extra headers, user agent, cache setting and body collection, so its first request, a script import
  * included, is made under them. Each is one command, returned apart so the gate writes them all, with its other
  * domains' and its resume, in order before any reply (`workerGate`): nothing here awaits the worker, which answers
- * only once it runs.
+ * only once it runs. `interceptsWritten` runs on every exit of the routes' command, its reply, its failure or its
+ * interruption, or at once where the worker has no context to take them from.
  */
-export const configureWorker = (state: State, target: TargetEntry, on: Send): ReadonlyArray<
+export const configureWorker = (
+  state: State,
+  target: TargetEntry,
+  on: Send,
+  interceptsWritten: Effect.Effect<void> = Effect.void
+): ReadonlyArray<
   Effect.Effect<void, Protocol.ProtocolError>
 > => {
   const where = placementOf(state, target)
   const context = state.workerContexts.get(target)
-  if (where === undefined || context === undefined) return []
+  if (where === undefined || context === undefined) return [interceptsWritten]
   const overrides = state.registry.overrides(where)
   const kinds = new Set(overrides.keys())
   kinds.add("CacheDisabled")
@@ -714,7 +757,7 @@ export const configureWorker = (state: State, target: TargetEntry, on: Send): Re
   kinds.delete("Offline")
   kinds.delete("NetworkConditions")
   return [
-    writeIntercepts(state, target, where, context, on),
+    writeIntercepts(state, target, where, context, on).pipe(Effect.ensuring(interceptsWritten)),
     ...(offline === undefined && conditions === undefined ? [] : networkCommands(
       target.session,
       offline?._tag === "Offline" && offline.offline,

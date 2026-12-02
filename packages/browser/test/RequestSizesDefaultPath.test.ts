@@ -26,6 +26,8 @@ const setup = Effect.fnUntraced(function*() {
   const ingestion = yield* Ingestion.make({
     limits: { events: 10, bytes: 10000 },
     session: (key) => sessions.get(key),
+    received: (key) => sessions.get(key),
+    released: () => {},
     end: () => {
       throw new Error("Unexpected session loss")
     },

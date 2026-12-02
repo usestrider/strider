@@ -123,7 +123,7 @@ export const video = Effect.fnUntraced(function*(
                 error.reason._tag === "Protocol" && error.reason.error.reason._tag === "SessionEnded" &&
                 error.reason.error.reason.why !== "connectionLost" &&
                 error.reason.error.reason.why !== "modelUnavailable" &&
-                page.session.key !== undefined && state.control.session(page.session.key) === undefined
+                page.session.key !== undefined && state.control.received(page.session.key) === undefined
               ) {
                 yield* termination
                 return yield* Cause.done()

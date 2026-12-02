@@ -1111,9 +1111,11 @@ export interface ReadonlyPage extends ObservedPage, Locator.Queries<Locator.Read
    *
    * **Gotchas**
    *
-   * On Chromium, a frame from another site draws in a process of its own, and a screenshot shows the frame it last
-   * drew, which may not have the capture's masks, style or hidden caret yet. A mask in such a frame is not a
-   * guarantee that what it covers is hidden. The capability table says so as `screenshot.crossSiteFrames`.
+   * On Chromium, an iframe from another site is drawn by a process of its own, and a screenshot shows what that
+   * process last drew. So a change made in such an iframe just before the capture can be missing from it, including
+   * the capture's own `style`, its masks, and the caret it hides. A mask over content in such an iframe is not a
+   * guarantee that the content is hidden in the image. The capability table says so as `screenshot.crossSiteFrames`,
+   * partial on Chromium.
    *
    * Every Chromium screenshot first reads renderer layout metrics, including viewport captures. This adds a
    * renderer round trip and style/layout work within the existing deadline; a paused or slow renderer can
