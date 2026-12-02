@@ -37,6 +37,7 @@ import { createHash } from "node:crypto"
 import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
+import { LocatorImpl } from "../../../src/internal/locator.ts"
 import { site } from "../adapter/harness.ts"
 import { fullySupports, keepsCutOffDocumentBody, supports } from "./capabilities.ts"
 import { navigationFailure } from "./navigationFailure.ts"
@@ -1377,10 +1378,14 @@ export const recordings = (name: string, backend: Layer.Layer<Browser.Browser, u
             const url = yield* fixture(
               `<p id="t"></p><script>setInterval(() => t.textContent = Date.now(), 50)</script>`
             )
+            let writesJpeg = false
             for (const screencast of ["native", { polled: "100 millis" }] as const) {
               const out = path.join(directory(), "frames.zip")
               const recorded = yield* Effect.scoped(Effect.gen(function*() {
                 const page = yield* SharedContext.newPage
+                const body = page.locator("body")
+                assert(body instanceof LocatorImpl)
+                writesJpeg = body.owner.runtime.model.adapter.writesJpeg
                 const trace = yield* Trace.record(page, { screencast })
                 yield* page.goto(url)
                 yield* Effect.sleep("1 second")
@@ -1407,8 +1412,8 @@ export const recordings = (name: string, backend: Layer.Layer<Browser.Browser, u
               }
               const frames = lines(files.get("trace.trace")).filter((event) => event.type === "screencast-frame")
               assert.isAtLeast(frames.length, 2, JSON.stringify(screencast))
-              // JPEG, or PNG where the backend's screenshots are PNG only
-              const jpeg = screencast === "native" || (yield* fullySupports("screenshot.format"))
+              // JPEG where the browser writes it itself, or PNG where its JPEG would be encoded in the page
+              const jpeg = screencast === "native" || writesJpeg
               assert.deepStrictEqual(
                 Array.from(files.get(frames[0].file)!.slice(0, 2)),
                 jpeg ? [0xff, 0xd8] : [0x89, 0x50]

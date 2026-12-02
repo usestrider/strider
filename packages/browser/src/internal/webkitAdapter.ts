@@ -180,6 +180,8 @@ export const connect: (
       closing: Kit.closing(state),
       // Only the load events again (QUIRKS.md, Q11)
       reportsDocumentOpen: false,
+      // Its JPEG is its PNG re-encoded in the page
+      writesJpeg: false,
       defaultContext: state.defaultContext,
       closed: client.closed,
       createUserContext: refuse("userContexts", noPages),

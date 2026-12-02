@@ -372,6 +372,7 @@ export const connect = (
       pauseScope: "browser",
       closing: () => Effect.void,
       reportsDocumentOpen: false,
+      writesJpeg: false,
       defaultContext,
       closed: Deferred.await(ended),
       closeBrowser: () =>

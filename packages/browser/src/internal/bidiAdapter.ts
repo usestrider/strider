@@ -525,6 +525,7 @@ export const connect: (
         ),
       // Its `historyUpdated` is also what a `history.pushState` to the same URL sends
       reportsDocumentOpen: false,
+      writesJpeg: true,
       defaultContext: state.defaultContext,
       closed: client.closed,
       createUserContext: (options) => Contexts.createUserContext(state, options),
