@@ -2247,8 +2247,14 @@ images loaded about 1.4 times as slowly as Playwright's, which enables it only o
 target enables `Fetch` only while a route, an `auth` route, proxy credentials, or challenge handling needs it, and
 disables it once none does. Chromium answers `Fetch.enable` before the page has the interceptor's loaders, so a
 declaration that enables it from disabled waits for one `Runtime.evaluate` round trip, which reaches the page behind
-them; a request the page starts after the declaration returns is intercepted. Canceling unanswered challenges pauses
-every document, so on Chromium it is the context option `cancelChallenges`, off by default, where Firefox, whose
-pausing costs nothing, keeps it on. Rejected: keeping the interceptor installed from each target's start with a
-pattern nothing matches, which made a new route in force at once but cost every request on every page; it stays only
-for worker targets, whose loaders no command is known to follow.
+them; a request the page starts after the declaration returns is intercepted. Chromium holds that answer while a
+cross-document navigation is under way in the target and while a dialog is open on it, so the wait also ends when
+the model has either. A navigation in flight still gets the loaders before its old document's next request. A
+dialog's script resumes before them, so a route added while a dialog is open, on a page with no route yet, can miss
+the request the page's script starts as that dialog returns; the route's documentation says so. Canceling unanswered
+challenges pauses every document, so on Chromium it is the context option `cancelChallenges`, off by default, where
+Firefox, whose pausing costs nothing, keeps it on; a context's claim carries it, so a reclaim that doesn't set it
+keeps it. Rejected: keeping the interceptor installed from each target's start with a pattern nothing matches, which
+made a new route in force at once, the dialog case included, but gives up the saving on every Chromium page load; it
+stays only for worker targets, whose loaders no command is known to follow. Rejected too: refusing a route declared
+while a dialog is open, which would refuse a call that works today to close the same rare gap.
