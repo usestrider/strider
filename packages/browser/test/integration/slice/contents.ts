@@ -5750,6 +5750,46 @@ document.getElementById("form").addEventListener("submit", (event) => {
           }))
         }), timeout)
 
+      it.effect("shows each frame's name in the frame tree, from its element or its window.name", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            // A top-level window.name survives a same-origin navigation
+            yield* page.goto(fixtureUrl(origin, `<p>first</p>`))
+            yield* page.evaluateInMainWorld(() => {
+              window.name = "top"
+            })
+            const named = fixtureUrl(origin, `<p>uno</p>`)
+            const unnamed = fixtureUrl(origin, `<p>dos</p>`)
+            yield* page.goto(
+              fixtureUrl(origin, `<iframe name="uno" src="${named}"></iframe><iframe src="${unnamed}"></iframe>`)
+            )
+            const unnamedFrame = page.frame(page.locator("iframe:not([name])"))
+            yield* unnamedFrame.locator("p").pipe(Expect.toHaveText("dos"))
+            const before = yield* page.frames.waitFor((tree) => tree.children.length === 2)
+            // A frame's window.name, set by its own script, is its name after its next navigation
+            const frame = yield* unnamedFrame.resolve
+            yield* frame.evaluateInMainWorld(() => {
+              window.name = "dos"
+            })
+            const next = fixtureUrl(origin, `<p>next</p>`)
+            yield* frame.goto(next)
+            const after = yield* page.frames.waitFor((tree) => tree.children[1]?.url === next)
+            // The page's name is its window.name; an iframe's is its element's name, and one with neither a name nor
+            // an id has none until its window.name is set
+            assert.deepStrictEqual({
+              page: after.name,
+              before: before.children.map((frame) => frame.name),
+              after: after.children.map((frame) => frame.name)
+            }, {
+              page: Option.some("top"),
+              before: [Option.some("uno"), Option.none()],
+              after: [Option.some("uno"), Option.some("dos")]
+            })
+          }))
+        }), timeout)
+
       // ── Frame handles ──
 
       it.effect("navigates a child frame, cross-site included, to each readiness, and reports it in its status", () =>
