@@ -1197,6 +1197,36 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
           }))
         }), timeout)
 
+      it.effect(
+        "reports a navigation's request and response without the fragment, which is never sent",
+        () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            const sent = `${origin}/empty.html`
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              const routed = yield* Deferred.make<string>()
+              yield* page.route(
+                `${sent}*`,
+                ({ request }) => Deferred.succeed(routed, request.url).pipe(Effect.andThen(Route.continue))
+              )
+              const exact = yield* Deferred.make<void>()
+              yield* page.route(sent, () => Deferred.succeed(exact, undefined).pipe(Effect.andThen(Route.fallthrough)))
+              const request = yield* NetworkRequest.next(page, { url: `${sent}*` })
+              const response = yield* NetworkResponse.next(page, { url: `${sent}*` })
+              yield* page.goto(`${sent}#hash`)
+              assert.deepStrictEqual({
+                page: yield* page.url,
+                request: (yield* request).url,
+                response: (yield* response).url,
+                routed: yield* Deferred.await(routed),
+                exactRouteMatched: yield* Deferred.isDone(exact)
+              }, { page: `${sent}#hash`, request: sent, response: sent, routed: sent, exactRouteMatched: true })
+            }))
+          }),
+        timeout
+      )
+
       it.effect("names the frame that started a dedicated worker as its fetch's frame", () =>
         Effect.gen(function*() {
           const { origin, url } = yield* fixture((origin) =>
