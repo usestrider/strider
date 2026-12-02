@@ -2329,6 +2329,55 @@ export const declarations = (
           }))
         }), timeout)
 
+      it.effect("lets a public page fetch a loopback address once local network access is granted", () =>
+        Effect.gen(function*() {
+          if (!(yield* supports("permissions"))) {
+            return
+          }
+          const publicOrigin = "https://public.example"
+          yield* Effect.scoped(Effect.gen(function*() {
+            const server = yield* Effect.acquireRelease(
+              Effect.promise(() =>
+                new Promise<http.Server>((resolve, reject) => {
+                  const server = http.createServer((_request, response) => {
+                    response.writeHead(200, { "content-type": "text/plain", "access-control-allow-origin": "*" })
+                    response.end("local")
+                  })
+                  server.once("error", reject)
+                  server.listen(0, "127.0.0.1", () =>
+                    resolve(server))
+                })
+              ),
+              (server) =>
+                Effect.promise(() =>
+                  new Promise<void>((resolve) => {
+                    server.close(() =>
+                      resolve()
+                    )
+                    server.closeAllConnections()
+                  })
+                )
+            )
+            const loopback = `http://127.0.0.1:${(server.address() as net.AddressInfo).port}/local`
+            const page = yield* SharedContext.newPage
+            yield* page.route(
+              `${publicOrigin}/**`,
+              () =>
+                Route.fulfill(HttpServerResponse.html("<title>public</title>"))
+            )
+            yield* page.goto(`${publicOrigin}/`)
+            yield* page.context.grant(["local-network-access"], { origin: publicOrigin })
+            const fetched = yield* page.evaluateInMainWorld(
+              (url) =>
+                fetch(url).then((response) =>
+                  response.text(), (error: Error) =>
+                  `error: ${error.message}`),
+              loopback
+            )
+            assert.strictEqual(fetched, "local")
+          }))
+        }), timeout)
+
       // ── Content Security Policy ──
 
       it.effect(
