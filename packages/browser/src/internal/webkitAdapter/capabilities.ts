@@ -161,6 +161,7 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
       entry("screenshot.format", "supported", [
         "stock WebKit's snapshotRect writes PNG, which WebKit's own encoder re-encodes as JPEG or WebP in the page; a build whose encoder lacks the type refuses it"
       ]),
+      entry("screenshot.crossSiteFrames", "supported"),
       entry("screenshot.cssScale", "unsupported", ["stock WebKit's snapshotRect captures device pixels, as PNG"]),
       entry("screenshot.clipScale", "unsupported", ["stock WebKit's snapshotRect captures a clip at its size"]),
       entry("screenshot.omitBackground", "unsupported", ["stock WebKit's inspector has no background override"]),
@@ -321,7 +322,9 @@ export const launchedCapabilities = (info: Browser.Info, video = false) => {
     "network.sizes": ["partial", ["context opt-in; native metrics only; cache and redirect totals unavailable"]],
     "network.sizes.request": ["supported", []],
     "network.sizes.responseHeaders": ["supported", []],
-    "network.sizes.responseBody": ["supported", []],
+    "network.sizes.responseBody": ["partial", [
+      "unavailable for a content-coded body sent chunked or over HTTP/2 or HTTP/3: stock WebKit counts it only with its framing"
+    ]],
     "network.sizes.encoded": ["unsupported", ["received body bytes include transfer framing"]],
     "network.sizes.decoded": ["supported", []],
     "network.timing": ["partial", [

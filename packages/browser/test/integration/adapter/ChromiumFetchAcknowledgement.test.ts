@@ -107,4 +107,86 @@ layer(NodeServices.layer, { excludeTestServices: true })((it) => {
         }
       }), 60_000)
   }
+  // The page's own requests, not ones a command starts, which would travel behind the interceptor's loaders anyway
+  it.effect(
+    "routes the page's own requests once a page round trip follows Fetch.enable from disabled, 20 samples",
+    () =>
+      Effect.gen(function*() {
+        const { origin } = yield* site
+        const { transport } = yield* ChromiumLauncher.launch({ executablePath: chromium.executable })
+        const cdp = yield* CdpConnection.make(transport)
+        const { targetId } = yield* Target.createTarget({ url: "about:blank" }).pipe(Protocol.on(cdp.browser))
+        const { sessionId } = yield* Target.attachToTarget({ targetId, flatten: true }).pipe(Protocol.on(cdp.browser))
+        const session = yield* cdp.session(sessionId)
+        const on = Protocol.on(session)
+        yield* Page.enable().pipe(on)
+        const loaded = yield* session.subscribe(Page.loadEventFired)
+        const loading = yield* loaded.pipe(Stream.runHead, Effect.forkChild)
+        yield* Page.navigate({ url: `${origin}/hello` }).pipe(on)
+        yield* Fiber.join(loading)
+        const events = yield* session.subscribe(Fetch.requestPaused)
+        yield* events.pipe(
+          Stream.runForEach((event) =>
+            Fetch.fulfillRequest({
+              requestId: event.requestId,
+              responseCode: 200,
+              responseHeaders: [{ name: "Content-Type", value: "text/plain" }],
+              body: "cm91dGVk"
+            }).pipe(on)
+          ),
+          Effect.forkChild
+        )
+        // A timer that keeps the main thread busy, so the browser's messages to the page wait beside it
+        yield* Runtime.evaluate({
+          expression: `(() => {
+          const page = globalThis.__timer = { started: [], results: [], paused: false }
+          let n = 0
+          setInterval(() => {
+            if (page.paused) return
+            const until = performance.now() + 3
+            while (performance.now() < until) {}
+            const at = performance.now()
+            page.started.push(at)
+            fetch("/json?n=" + n++, { cache: "no-store" }).then((r) => r.text()).then(
+              (text) => page.results.push({ at, text }),
+              (error) => page.results.push({ at, text: "failed: " + error })
+            )
+          }, 2)
+        })()`
+        }).pipe(on)
+        const value = <A>(expression: string) =>
+          Runtime.evaluate({ expression, returnByValue: true, awaitPromise: true }).pipe(
+            on,
+            Effect.map((result) => result.result.value as A)
+          )
+        for (let sample = 0; sample < 20; sample++) {
+          yield* value("globalThis.__timer.paused = false")
+          yield* Effect.sleep("10 millis")
+          yield* Fetch.enable({ patterns: [{ urlPattern: `${origin}/json*`, requestStage: "Request" }] }).pipe(on)
+          // The barrier: it runs in the page after the interceptor's loaders, and says when
+          const after = yield* value<number>("performance.now()")
+          yield* Effect.sleep("30 millis")
+          const before = yield* value<number>("(globalThis.__timer.paused = true, performance.now())")
+          for (let n = 0; n < 200; n++) {
+            const settled = yield* value<boolean>(
+              `globalThis.__timer.started.every((at) => globalThis.__timer.results.some((r) => r.at === at))`
+            )
+            if (settled) break
+            yield* Effect.sleep("5 millis")
+          }
+          yield* Fetch.disable().pipe(on)
+          const results = yield* value<Array<{ at: number; text: string }>>(
+            `(globalThis.__timer.started.length = 0, globalThis.__timer.results.splice(0))`
+          )
+          const under = results.filter((result) => result.at > after && result.at < before)
+          assert.isNotEmpty(under, `sample ${sample}: no request started under the interceptor`)
+          assert.deepStrictEqual(
+            under.filter((result) => result.text !== "routed"),
+            [],
+            `sample ${sample}: requests started after the barrier went past the interceptor`
+          )
+        }
+      }),
+    60_000
+  )
 })

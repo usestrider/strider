@@ -965,27 +965,32 @@ export class RequestError
  * **Details**
  *
  * Request fields count sent headers and body. `responseHeadersSize` counts received headers;
- * `responseBodySize` counts transferred body bytes, including HTTP framing where reported.
+ * `responseBodySize` counts the body as sent, content-coded, without its transfer framing (HTTP/1.1's chunks,
+ * HTTP/2's and HTTP/3's frames).
  * `responseBodyEncodedSize` counts content-encoded entity bytes without transfer framing;
  * `responseBodyDecodedSize` counts entity bytes after content decoding. `responseTransferSize`
- * counts the received HTTP response, excluding the request and TCP/TLS overhead. Native header
+ * counts the received HTTP response, transfer framing included, excluding the request and TCP/TLS overhead. Native header
  * accounting can differ between protocols. Zero is a known zero, never a replacement for missing data.
  *
  * | Field | Chromium | Firefox | Stock WebKit |
  * | --- | --- | --- | --- |
  * | Request headers/body | None | None | Native sent bytes |
  * | Response headers | None | Native headers | Native headers |
- * | Transferred response body | None | HTTP/1.1 total minus headers | Native body, including framing |
+ * | Response body | None | Native encoded size | Decoded size where not content-coded; received body where content-coded over HTTP/1.x unchunked; else None |
  * | Encoded entity | None | Native encoded size | None |
  * | Decoded entity | Native chunks on completion | None | Native decoded size |
- * | Response total | Native total | Native total | Native headers plus body |
+ * | Response total | Native total | Native total | Native headers plus received body, framing included |
  *
- * Firefox decoded size is unavailable because the browser reports zero for nonempty bodies.
+ * Firefox decoded size is unavailable because the browser reports zero for nonempty bodies. Stock WebKit counts a
+ * received body only with its framing, so its response body is its decoded size where the response has no content
+ * coding, on any protocol; where it has one, the received count over HTTP/1.x without chunking, and `None` when
+ * chunked or over HTTP/2 or HTTP/3.
  * Sums and differences require valid counts from the same completed network hop. Cache,
  * revalidation, routed responses, and uncollected worker requests can leave every field unavailable.
  * Chromium returns `None` for every size field when `loadingFinished` arrives before
  * `responseReceivedExtraInfo`, which is common for images.
- * No sizes are estimated from header objects, Content-Length, or downloaded bodies.
+ * Stock WebKit's received `Transfer-Encoding` and `Content-Encoding` headers and its native protocol select
+ * which native count is the response body; no size is estimated from header objects, Content-Length, or downloaded bodies.
  *
  * @stability unstable
  * @category models

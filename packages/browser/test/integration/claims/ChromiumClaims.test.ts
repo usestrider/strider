@@ -1372,6 +1372,48 @@ describe("Chromium claims", () => {
           assert.deepStrictEqual(exit.value, ["Unknown"])
         }), 90_000)
 
+      it.effect("a claim after Unknown context recovery keeps cancelChallenges", () =>
+        Effect.gen(function*() {
+          const browser = yield* launch.pipe(Effect.map(staleTargetMetadata))
+          const { origin } = yield* serve
+          const baseline = yield* targetBaseline(browser)
+          const old = yield* Scope.make()
+          yield* Effect.addFinalizer(() => Scope.close(old, Exit.void))
+          const services = yield* Layer.buildWithScope(browser.connect, old)
+          const { claim, target } = yield* Effect.gen(function*() {
+            const context = yield* api.UserContext.create({
+              reclaimable: true,
+              dialogs: "leaveOpen",
+              cancelChallenges: true
+            })
+            const page = yield* context.newPage
+            const target = yield* newTarget(browser, baseline)
+            yield* page.goto(`${origin}/context-blocked`)
+            return { claim: yield* api.UserContext.claim(context), target }
+          }).pipe(Scope.provide(old), Effect.provide(services))
+          yield* handoff(old)
+          const { sessionId } = yield* Target.attachToTarget({ targetId: target.targetId, flatten: true }).pipe(
+            Protocol.on(browser.observer.browser)
+          )
+          const session = yield* browser.observer.session(sessionId)
+          const CdpPage = yield* Effect.promise(() => import("@usestrider/browser/cdp/Page"))
+          yield* CdpPage.enable().pipe(Protocol.on(session))
+          const opened = yield* Stream.runHead(yield* session.subscribe(CdpPage.javascriptDialogOpening)).pipe(
+            Effect.forkChild
+          )
+          yield* Runtime.evaluate({ expression: "setTimeout(() => confirm('blocked'), 0); undefined" }).pipe(
+            Protocol.on(session)
+          )
+          yield* Fiber.join(opened)
+          yield* Effect.scoped(Effect.gen(function*() {
+            const { context, found } = yield* api.UserContext.reclaim(claim, { observationTimeout: 100 })
+            assert.deepStrictEqual(found.pages.map((page) => page.found._tag), ["Unknown"])
+            // Another handoff must carry the same setting even though recovery couldn't apply declarations.
+            const next = yield* api.UserContext.claim(context)
+            assert.strictEqual(next, claim, "the next claim must preserve the context's challenge setting")
+          })).pipe(Effect.provide(browser.connect))
+        }), 60_000)
+
       it.effect("context SIGKILL recovery leaves a proved-open dialog untouched", () =>
         Effect.gen(function*() {
           const browser = yield* launch.pipe(Effect.map(staleTargetMetadata))
@@ -1562,7 +1604,8 @@ describe("Chromium claims", () => {
                 })
                 const { context, found } = yield* api.UserContext.reclaim(claim)
                 assert.isTrue(found.pages.every((page) => page.found._tag === "Observed"))
-                assert.isTrue(declarations.some((d) => d._tag === "Challenges"))
+                // Chromium cancels challenges only for a context that asks, and this one was created without it
+                assert.isFalse(declarations.some((d) => d._tag === "Challenges"))
                 assert.isTrue(declarations.some((d) => d._tag === "FileChooser"))
                 assert.isTrue(declarations.some((d) => d._tag === "Downloads" && d.behavior._tag === "Allow"))
                 const page = yield* context.newPage
@@ -1697,7 +1740,7 @@ describe("Chromium claims", () => {
 
       for (const mode of ["created", "reclaimed with no settings"] as const) {
         it.effect(
-          `a context ${mode} answers an unrouted HTTP challenge with the server's response`,
+          `a context ${mode} that cancels challenges answers an unrouted HTTP challenge with the server's response`,
           () =>
             Effect.gen(function*() {
               const browser = yield* launch
@@ -1726,13 +1769,13 @@ describe("Chromium claims", () => {
               yield* Effect.addFinalizer(() => Scope.close(old, Exit.void))
               const services = yield* Layer.buildWithScope(browser.connect, old)
               const claim = yield* Effect.gen(function*() {
-                const context = yield* api.UserContext.create({ reclaimable: true })
+                const context = yield* api.UserContext.create({ reclaimable: true, cancelChallenges: true })
                 return yield* api.UserContext.claim(context)
               }).pipe(Scope.provide(old), Effect.provide(services))
               yield* handoff(old)
               yield* Effect.scoped(Effect.gen(function*() {
                 const context = mode === "created"
-                  ? yield* api.UserContext.create({ reclaimable: true })
+                  ? yield* api.UserContext.create({ reclaimable: true, cancelChallenges: true })
                   : (yield* api.UserContext.reclaim(claim)).context
                 const page = yield* context.newPage
                 const exit = yield* page.goto(`http://127.0.0.1:${address.port}/auth`).pipe(

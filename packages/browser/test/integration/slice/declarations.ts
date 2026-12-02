@@ -939,11 +939,15 @@ export const declarations = (
             encodeURIComponent(`${crossSite}/echo`)
           }').then((r) => r.json());
              return [echo.url, echo.headers.host, echo.headers['x-set'] ?? null, echo.headers.origin ?? null]`
-          // The hop keeps the Origin the browser sends it without a route
-          const unrouted = (yield* Effect.scoped(
-            Effect.flatMap(SharedContext.newPage, (page) =>
-              run(page, origin, code))
-          )) as ReadonlyArray<unknown>
+          // The hop keeps the Origin the browser sends it where the page has a route, which the route's continue
+          // doesn't change. Chromium leaves the Origin off a cross-origin redirect's hop while its interceptor is
+          // installed on the page, whatever it pauses, so the reference has a route on another URL
+          const unrouted = (yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.route(`${origin}/unrelated*`, () =>
+              Route.continue)
+            return yield* run(page, origin, code)
+          }))) as ReadonlyArray<unknown>
           yield* redirected(
             HttpClientRequest.setHeader("x-set", "1"),
             code,
@@ -1420,7 +1424,9 @@ export const declarations = (
             yield* cancel.remove
             yield* canceled.goto(`${origin}/auth`)
             yield* canceled.getByText("signed in").pipe(Expect.toBeVisible)
-            const isolated = yield* Browser.newPage()
+            // Another context has none of the credentials: it gets the server's 401 page where it cancels the
+            // challenge no route answers, which Chromium does only when asked
+            const isolated = yield* Browser.newPage({ cancelChallenges: true })
             yield* isolated.goto(`${origin}/auth`)
             yield* isolated.getByText("who are you?").pipe(Expect.toBeVisible)
             const refused = yield* Browser.newContext({
@@ -1594,11 +1600,20 @@ export const declarations = (
               assert(Deadline.isTimeout(waited), String(waited))
               return
             }
+            let target = page
+            if (challenges === "partial") {
+              // Chromium cancels challenges only when asked, since pausing every document slows every request: by
+              // default the navigation fails, as the browser's own handling does headless
+              const failed = yield* Effect.flip(page.goto(`${origin}/auth`))
+              assert(Page.isPageError(failed) && failed.reason._tag === "NavigationFailed", String(failed))
+              assert.include(JSON.stringify(failed.reason), "ERR_INVALID_AUTH_CREDENTIALS")
+              target = yield* Browser.newPage({ cancelChallenges: true })
+            }
             // No route, no prompt: the 401 the server sent, as its page
-            const navigation = yield* page.goto(`${origin}/auth`)
+            const navigation = yield* target.goto(`${origin}/auth`)
             assert(navigation._tag === "Committed" && Option.isSome(navigation.response), navigation._tag)
             assert.strictEqual(navigation.response.value.status, 401)
-            yield* page.getByText("who are you?").pipe(Expect.toBeVisible)
+            yield* target.getByText("who are you?").pipe(Expect.toBeVisible)
             // A fetch's challenge too, where the backend pauses every challenge, not a document's alone
             if (challenges === "supported") {
               assert.deepStrictEqual(
