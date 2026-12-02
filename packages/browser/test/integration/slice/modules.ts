@@ -222,6 +222,27 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
           }))
         }), timeout)
 
+      // A link without the `download` attribute navigates, and the response's attachment header turns that
+      // navigation into a download: the page, written in place on about:blank, stays as it was, and the same link
+      // downloads again
+      it.effect("downloads twice from a page whose link navigation became a download", () =>
+        Effect.gen(function*() {
+          if (yield* refused("downloads", (page) => Download.next(page))) return
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.setContent(`<a href="${origin}/download">Export</a>`)
+            const first = yield* Download.next(page)
+            yield* page.getByText("Export").click()
+            const download1 = yield* first
+            const second = yield* Download.next(page)
+            yield* page.getByText("Export").click()
+            const download2 = yield* second
+            assert.strictEqual(fs.readFileSync(yield* download1.path, "utf8"), "hello, download")
+            assert.strictEqual(fs.readFileSync(yield* download2.path, "utf8"), "hello, download")
+          }))
+        }), timeout)
+
       it.effect("deletes a download's file, and refuses to read it after", () =>
         Effect.gen(function*() {
           if (yield* refused("downloads", (page) => Download.next(page))) return
