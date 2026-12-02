@@ -7,6 +7,7 @@ import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import type * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
+import * as Result from "effect/Result"
 import * as Stream from "effect/Stream"
 import * as http from "node:http"
 import { supports } from "./capabilities.ts"
@@ -16,6 +17,7 @@ const timeout = 60_000
 const site = Effect.gen(function*() {
   const releases = new Map<string, () => void>()
   const writes = new Map<string, (text: string) => void>()
+  let stylesheets = 0
   const server = http.createServer((request, response) => {
     if (request.url === "/held" || request.url === "/broken") {
       response.writeHead(200, { "content-type": "text/plain", "cache-control": "no-store" })
@@ -24,6 +26,14 @@ const site = Effect.gen(function*() {
         response.write(text)
       })
       releases.set(request.url, request.url === "/broken" ? () => response.destroy() : () => response.end("last"))
+    } else if (request.url === "/styled") {
+      response.writeHead(200, { "content-type": "text/html", "cache-control": "no-store" })
+      response.end(`<link rel="stylesheet" href="/cached.css"><title>styled</title>`)
+    } else if (request.url === "/cached.css") {
+      // Cacheable, so a reload serves it from the browser's cache
+      stylesheets++
+      response.writeHead(200, { "content-type": "text/css", "cache-control": "public, max-age=10031518" })
+      response.end("body { color: red }")
     } else if (request.url === "/whole") {
       response.writeHead(200, { "content-type": "text/plain", "cache-control": "no-store" })
       response.end("whole body")
@@ -43,6 +53,7 @@ const site = Effect.gen(function*() {
   assert(address !== null && typeof address !== "string")
   return {
     origin: `http://127.0.0.1:${address.port}`,
+    stylesheets: () => stylesheets,
     write: (path: string, text: string) => {
       const write = writes.get(path)
       assert(write !== undefined)
@@ -93,6 +104,29 @@ export const responseStreams = (name: string, backend: Layer.Layer<Browser.Brows
             const response = yield* next
             assert.strictEqual(response.status, 200)
             assert.strictEqual(decode(yield* Stream.runCollect(response.body)), "whole body")
+          }),
+        timeout
+      )
+
+      it.effect(
+        "reads the body of a stylesheet a reload serves from the browser's cache, or says why it can't",
+        () =>
+          Effect.gen(function*() {
+            const { page, served } = yield* open()
+            yield* page.goto(`${served.origin}/styled`, { waitUntil: "load" })
+            const next = yield* NetworkResponse.next(page, { url: "**/cached.css", body: (message) => message.text })
+            yield* page.reload({ waitUntil: "load" })
+            const response = yield* Effect.result(next)
+            assert.strictEqual(served.stylesheets(), 1, "the reload took the stylesheet from the cache")
+            // Firefox emits the cached response's events but keeps no body for it, whatever collects: nothing was
+            // evicted, so the failure must not say so
+            if (Result.isFailure(response)) {
+              assert.instanceOf(response.failure, NetworkResponse.ResponseError)
+              assert.notDeepInclude(response.failure.reason, { _tag: "BodyUnavailable", why: "evicted" })
+            } else {
+              assert.strictEqual(response.success.status, 200)
+              assert.strictEqual(response.success.body, "body { color: red }")
+            }
           }),
         timeout
       )
