@@ -41,6 +41,7 @@ import { LocatorImpl } from "../../../src/internal/locator.ts"
 import { site } from "../adapter/harness.ts"
 import { fullySupports, keepsCutOffDocumentBody, supports } from "./capabilities.ts"
 import { navigationFailure } from "./navigationFailure.ts"
+import { serve } from "./responseSecurity.ts"
 import * as SharedContext from "./sharedContext.ts"
 
 const timeout = 60_000
@@ -197,6 +198,39 @@ export const recordings = (name: string, backend: Layer.Layer<Browser.Browser, u
           const failed = yield* blocked
           assert.strictEqual(failed._tag, "Failed")
           if (failed._tag === "Failed") assert.isAbove(failed.failure.errorText.length, 0)
+        })))
+
+      it.effect("reports a script the page's content security policy blocks as failed, with its reason", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const page = yield* SharedContext.newPage
+          const { origin } = yield* site
+          const ended = yield* NetworkRequestEnd.next(page, { url: `${origin}/script?js=1` })
+          yield* page.goto(`${origin}/strict-csp?html=${encodeURIComponent(`<script src="/script?js=1"></script>`)}`)
+          const end = yield* ended
+          assert(end._tag === "Failed", end._tag)
+          assert.isAbove(end.failure.errorText.length, 0)
+          if (name === "Chromium") assert.strictEqual(end.failure.errorText, "csp")
+        })))
+
+      it.effect("reports an HTTPS page's script over plain HTTP as failed, with its reason", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const served = yield* serve(true)
+          const context = yield* Browser.newContext({ acceptInsecureCerts: true })
+          const page = yield* context.newPage
+          // A host that isn't loopback, which browsers treat as secure; the block comes before its name resolves
+          const insecure = "http://mixed-content.invalid/script.js"
+          const ended = yield* NetworkRequestEnd.next(page, { url: insecure })
+          yield* page.goto(`${served.origin}/`)
+          yield* page.evaluateInMainWorld((url) => {
+            const script = document.createElement("script")
+            script.src = url
+            document.head.append(script)
+            return true
+          }, insecure)
+          const end = yield* ended
+          assert(end._tag === "Failed", end._tag)
+          assert.isAbove(end.failure.errorText.length, 0)
+          if (name === "Chromium") assert.strictEqual(end.failure.errorText, "mixed-content")
         })))
 
       it.effect("reports request ends to a context subscription from a page opened after it", () =>

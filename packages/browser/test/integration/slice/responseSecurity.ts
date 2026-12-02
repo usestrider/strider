@@ -30,7 +30,7 @@ const handler: http.RequestListener = (request, response) => {
 }
 
 /** A server on 127.0.0.1, HTTPS with a certificate no browser trusts or plain HTTP; its origin. */
-const serve = (secure: boolean) =>
+export const serve = (secure: boolean) =>
   Effect.acquireRelease(
     Effect.callback<http.Server>((resume) => {
       const server = secure
