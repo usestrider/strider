@@ -4411,7 +4411,10 @@ export const contents = (
             const inner = page.frame(page.locator("#frame")).locator("#inner")
             yield* inner.pipe(Expect.toBeVisible)
             const framed = yield* page.screenshot({ mask: [inner] })
-            assert.deepStrictEqual(at(framed, 30, 30), [255, 0, 255, 255])
+            // Where a cross-site frame shows as its renderer last drew it, the mask's pixels inside it aren't guaranteed
+            if (yield* fullySupports("screenshot.crossSiteFrames")) {
+              assert.deepStrictEqual(at(framed, 30, 30), [255, 0, 255, 255])
+            }
             assert.deepStrictEqual(at(framed, 100, 30), [255, 255, 255, 255])
             const full = yield* page.screenshot({ area: "fullPage", mask: [page.locator("#price")] })
             assert.deepStrictEqual(at(full, 30, 2130), [255, 0, 255, 255])
@@ -4836,12 +4839,19 @@ export const contents = (
             const ratio = yield* page.evaluateInMainWorld(() => devicePixelRatio)
             const at = (png: Uint8Array, x: number, y: number) =>
               pngRegion(png, { x: x * ratio, y: y * ratio, width: 1, height: 1 })[0]
+            // Where a cross-site frame shows as its renderer last drew it, the style's pixels inside it aren't
+            // guaranteed
+            const drawn = yield* fullySupports("screenshot.crossSiteFrames")
             const styled = yield* page.screenshot({ style: "body { background: rgb(0,255,0) !important }" })
             assert.deepStrictEqual(at(styled, 150, 20), [0, 255, 0, 255])
-            assert.deepStrictEqual(at(styled, 150, 140), [0, 255, 0, 255])
+            if (drawn) {
+              assert.deepStrictEqual(at(styled, 150, 140), [0, 255, 0, 255])
+            }
             const after = yield* page.screenshot()
             assert.deepStrictEqual(at(after, 150, 20), [255, 255, 255, 255])
-            assert.deepStrictEqual(at(after, 150, 140), [255, 255, 255, 255])
+            if (drawn) {
+              assert.deepStrictEqual(at(after, 150, 140), [255, 255, 255, 255])
+            }
           }))
         }), timeout)
 
