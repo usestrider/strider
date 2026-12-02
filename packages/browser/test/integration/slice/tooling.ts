@@ -389,10 +389,64 @@ export const tooling = (name: string, backend: Layer.Layer<Browser.Browser, unkn
             const page = yield* SharedContext.newPage
             yield* page.goto(url, { waitUntil: "load" })
             yield* FileChooser.handle(page, FileChooser.choose(FileInput.local(import.meta.filename)))
+            if (!(yield* supports("fileChooser.detachedInput"))) {
+              // The files are refused, so the chooser is canceled and reported
+              const resolution = yield* AutoResolution.next(page, { subject: "FileChooser" })
+              yield* page.getByRole("button", { name: "Choose" }).click()
+              assert.strictEqual((yield* resolution).decision, "cancel")
+              assert.strictEqual(yield* page.locator("#out").readText, "none")
+              return
+            }
             yield* page.getByRole("button", { name: "Choose" }).click()
             yield* page.locator("#out").pipe(Expect.toHaveText("tooling.ts:1"))
           }))
         }), timeout)
+
+      it.effect("gives files to a chooser an input in a cross-site frame opens", () =>
+        Effect.gen(function*() {
+          if (!(yield* supports("fileChooser"))) return
+          const { crossSite } = yield* site
+          const inner = `<input type="file" aria-label="File"><p id="out">none</p><script>
+            document.querySelector("input").onchange = (event) => {
+              document.getElementById("out").textContent = event.target.files[0].name
+            }
+          </script>`
+          const url = yield* fixture(`<iframe src="${crossSite}/fixture?html=${encodeURIComponent(inner)}"></iframe>`)
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            yield* FileChooser.handle(page, FileChooser.choose(FileInput.local(import.meta.filename)))
+            yield* page.anyFrame.getByLabel("File").click()
+            yield* page.anyFrame.locator("#out").pipe(Expect.toHaveText("tooling.ts"))
+          }))
+        }), timeout)
+
+      it.effect(
+        "gives files to a chooser showPicker opens, past a cancel the page dispatches",
+        () =>
+          Effect.gen(function*() {
+            if (!(yield* supports("fileChooser"))) return
+            // The page's own cancel on another input names no chooser
+            const url = yield* fixture(`<input type="file" id="a"><input type="file" id="b">
+            <button>Fake</button><button>Pick</button><p id="out">none</p><script>
+            const [fake, pick] = document.querySelectorAll("button")
+            fake.onclick = () => document.getElementById("a").dispatchEvent(new Event("cancel", { bubbles: true }))
+            pick.onclick = () => document.getElementById("b").showPicker()
+            for (const input of document.querySelectorAll("input")) {
+              input.onchange = () => { document.getElementById("out").textContent = input.id + ":" + input.files[0].name }
+            }
+          </script>`)
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              yield* FileChooser.handle(page, FileChooser.choose(FileInput.local(import.meta.filename)))
+              yield* page.getByRole("button", { name: "Fake" }).click()
+              yield* page.getByRole("button", { name: "Pick" }).click()
+              yield* page.locator("#out").pipe(Expect.toHaveText("b:tooling.ts"))
+            }))
+          }),
+        timeout
+      )
 
       it.effect("verifies contents across upload chunk boundaries", () =>
         Effect.scoped(Effect.gen(function*() {
