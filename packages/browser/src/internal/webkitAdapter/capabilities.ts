@@ -153,6 +153,7 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
         "a frame's load is reported for the page's main frame only"
       ]),
       entry("fileChooser", "unsupported", ["stock WebKit's inspector reports no file chooser"]),
+      entry("fileChooser.detachedInput", "unsupported", ["stock WebKit's inspector reports no file chooser"]),
       entry("downloads", "unsupported", [`${noDownloads}: a navigation that becomes one ends as BecameDownload`]),
       entry("downloads.progress", "unsupported", [noDownloads]),
       entry("downloads.cancel", "unsupported", [noDownloads]),
@@ -375,8 +376,12 @@ export const launchedCapabilities = (info: Browser.Info, video = false) => {
     "navigation.referrerPolicy": ["unsupported", [
       "stock WebKit's Automation navigates with no policy of the caller's"
     ]],
-    fileChooser: ["unsupported", [
-      "a chooser a click opens is cancelled by the browser, unreported; a file input's files are set (setInputFiles)"
+    fileChooser: ["partial", [
+      "the input gets a cancel event as the chooser opens, before any decision, and chosen files arrive after it",
+      "the input isn't reported for one inside a closed shadow root unless a script opens it with click or showPicker, and files for its chooser are refused"
+    ]],
+    "fileChooser.detachedInput": ["unsupported", [
+      "files given by path can't be set on an input that isn't in the document: stock WebKit's Automation makes no node handle for a disconnected element"
     ]],
     "emulation.viewport": ["partial", [
       "the window is sized to it; no mobile viewport, and a device scale factor only as the context was created with"
