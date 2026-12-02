@@ -78,6 +78,41 @@ describe("Firefox's privileged channel", () => {
       assert.include(cancelRow(set)?.limitations.join(), "allowSystemAccess")
     }))
 
+  it.effect("refuses only download cancellation when BrowsingContext.get is missing", () =>
+    Effect.gen(function*() {
+      // Execute the actual connect probe: cancellation calls this static method, while scripts-off does not.
+      const state = {
+        send: (command: { method: string; params: { expression: string } }) =>
+          Effect.sync(() => {
+            if (command.method === "browsingContext.getTree") {
+              return { contexts: [{ context: "chrome-1", url: "chrome://browser/content/browser.xhtml" }] }
+            }
+            const value = runInNewContext(command.params.expression, {
+              BrowsingContext: { prototype: { allowJavascript: true } },
+              ChromeUtils: {
+                importESModule: () => ({
+                  NavigableManager: { getBrowsingContextById: () => ({}), getIdForBrowsingContext: () => "tab-1" },
+                  UserContextManager: { getInternalIdById: () => 1 },
+                  Downloads: { ALL: 2, getList: async () => ({ getAll: async () => [] }) },
+                  Download: { prototype: { finalize: async () => {} } }
+                })
+              },
+              Services: { obs: { addObserver: () => {}, removeObserver: () => {} } },
+              PathUtils: { parent: () => "/downloads" }
+            })
+            return { type: "success", realm: "r", result: { type: "string", value } }
+          })
+      } as unknown as State
+      const access = yield* SystemAccess.check(state, "158.0")
+      assert.strictEqual(access.scripts._tag, "Present")
+      assert.deepStrictEqual(access.downloads, {
+        _tag: "Missing",
+        internal: "BrowsingContext.get",
+        version: "158.0",
+        needs: "canceling a download"
+      })
+    }))
+
   it.effect("removes a context's scripts-off observer before the context itself", () =>
     Effect.gen(function*() {
       const sent: Array<string> = []
