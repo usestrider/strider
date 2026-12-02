@@ -666,6 +666,37 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
         timeout
       )
 
+      it.effect("names an uncaught exception by the thrown error's own name and message", () =>
+        Effect.gen(function*() {
+          // Each throw, with the name and message the error itself reads in the page
+          const throws: ReadonlyArray<readonly [string, string, string]> = [
+            [`const e = new Error("x"); e.name = "AbortError"; throw e`, "AbortError", "x"],
+            [`throw new DOMException("bad", "AbortError")`, "AbortError", "bad"],
+            [`const e = new Error("unnamed"); e.name = ""; throw e`, "", "unnamed"],
+            [`const e = new Error("hyphenated"); e.name = "my-name"; throw e`, "my-name", "hyphenated"],
+            [`throw new Error("line1\\nline2")`, "Error", "line1\nline2"],
+            [`throw undefined`, "Error", ""]
+          ]
+          // Thrown from the page's own script: Chromium sends no exception object for one thrown from evaluated code
+          const { url } = yield* fixture(() =>
+            `<script>globalThis.throws = [${throws.map(([source]) => `() => { ${source} }`).join(", ")}]</script>`
+          )
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url)
+            const reported: Array<readonly [string, string, string]> = []
+            for (const [index, [source]] of throws.entries()) {
+              const thrown = yield* UncaughtException.next(page)
+              yield* page.evaluateInMainWorld((index: number) => {
+                setTimeout((globalThis as unknown as { throws: Array<() => void> }).throws[index]!)
+              }, index)
+              const error = yield* thrown
+              reported.push([source, error.name, error.message])
+            }
+            assert.deepStrictEqual(reported, throws)
+          }))
+        }), timeout)
+
       it.effect("locates a syntax error at its script's line", () =>
         Effect.gen(function*() {
           const { url } = yield* fixture(() => "<p>broken</p>\n<script>\nlet = ;\n</script>")
