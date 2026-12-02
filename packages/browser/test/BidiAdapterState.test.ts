@@ -307,6 +307,24 @@ describe("BidiAdapter state", () => {
       assert.include(closed(), "blank", "the blank tab created during the disconnect must close")
     }))
 
+  it.effect("returns from a close without the beforeunload prompt once the browser answers it", () =>
+    Effect.gen(function*() {
+      const requested = yield* Deferred.make<void>()
+      const answer = yield* Deferred.make<void>()
+      const world = yield* withPage({
+        "browsingContext.close": Deferred.succeed(requested, undefined).pipe(Effect.andThen(Deferred.await(answer)))
+      })
+      const closing = yield* Effect.forkChild(
+        Contexts.closePage(world.state, world.page.id, { runBeforeUnload: false }),
+        { startImmediately: true }
+      )
+      yield* Deferred.await(requested)
+      yield* Effect.yieldNow
+      assert.isUndefined(closing.pollUnsafe(), "the close returned before the browser answered it")
+      yield* Deferred.succeed(answer, undefined)
+      yield* Fiber.join(closing)
+    }))
+
   it.effect("keeps the active document usable after prospective realms are destroyed without commit", () =>
     Effect.gen(function*() {
       const { document, page, realm, state } = yield* withPage({
