@@ -979,6 +979,29 @@ describe("Firefox launcher", () => {
           assert.strictEqual(own["ui.allPointerCapabilities"], 6)
         }))
 
+      it.effect("writes the caller's preferences last, over the profile's and Strider's own", () =>
+        Effect.sync(() => {
+          const prefs = FirefoxLauncher.prefsFor({
+            profilePrefs: { "browser.startup.page": 0, "ui.allPointerCapabilities": 2 },
+            prefs: {
+              "browser.startup.page": 1,
+              "ui.primaryPointerCapabilities": 4,
+              "dom.testing.testutils.enabled": false,
+              "layout.css.devPixelsPerPx": "1.5"
+            }
+          })
+          assert.strictEqual(prefs["browser.startup.page"], 1)
+          assert.strictEqual(prefs["ui.primaryPointerCapabilities"], 4)
+          assert.strictEqual(prefs["ui.allPointerCapabilities"], 2)
+          assert.strictEqual(prefs["dom.testing.testutils.enabled"], false)
+          assert.strictEqual(prefs["network.proxy.allow_hijacking_localhost"], true)
+          assert.strictEqual(prefs["layout.css.devPixelsPerPx"], "1.5")
+          // Written last in user.js, so Firefox reads the caller's value after any other
+          assert.isTrue(
+            FirefoxLauncher.userJs(prefs).trimEnd().endsWith(`user_pref("layout.css.devPixelsPerPx", "1.5");`)
+          )
+        }))
+
       it.effect("keeps the preferences a profile of the caller's already sets, and replaces its own", () =>
         Effect.sync(() => {
           const prefs = { "browser.startup.page": 0 }
@@ -991,6 +1014,51 @@ describe("Firefox launcher", () => {
           // A profile with no preferences of Strider's gives back the caller's lines alone
           assert.strictEqual(FirefoxLauncher.profileUserJs(once, {}), mine)
           assert.strictEqual(FirefoxLauncher.profileUserJs("", {}), "")
+        }))
+
+      // Firefox applies user.js in order, so the last line that sets a preference is the one in force
+      const pref = "accessibility.tagged_pdf_output.enabled"
+      const written = (mine: string, prefs = FirefoxLauncher.prefsFor({})) =>
+        FirefoxLauncher.profileUserJs(mine, prefs, FirefoxLauncher.untaggedPdfPrefs)
+      const ours = `user_pref("${pref}", false);`
+
+      it.effect("keeps a caller's single-quoted PDF tagging preference", () =>
+        Effect.sync(() => {
+          const mine = `user_pref('${pref}', true);\n`
+          const userJs = written(mine)
+          assert.isTrue(userJs.indexOf(ours) < userJs.indexOf(mine))
+          assert.strictEqual(userJs.indexOf(ours), userJs.lastIndexOf(ours))
+        }))
+
+      it.effect("keeps the PDF tagging default when a caller's preference is commented out", () =>
+        Effect.sync(() => {
+          const mine = `/*\nuser_pref("${pref}", true);\n*/\n`
+          const userJs = written(mine)
+          assert.include(userJs, ours)
+          assert.include(userJs, mine)
+        }))
+
+      it.effect("prints untagged PDFs, unless the profile, the caller's prefs, or their user.js sets it", () =>
+        Effect.sync(() => {
+          for (const profile of ["automation", "concurrent", "stock"] as const) {
+            const userJs = written("", FirefoxLauncher.prefsFor({ profile }))
+            assert.isTrue(userJs.startsWith(`// Strider's launch defaults`), profile)
+            assert.include(userJs, ours, profile)
+          }
+          // A profile's own preference comes after the default
+          const own = written("", FirefoxLauncher.prefsFor({ profilePrefs: { [pref]: true } }))
+          assert.isTrue(own.indexOf(ours) < own.indexOf(`user_pref("${pref}", true);`))
+          // So does the caller's launch preference
+          const set = written("", FirefoxLauncher.prefsFor({ prefs: { [pref]: true } }))
+          assert.isTrue(set.indexOf(ours) < set.indexOf(`user_pref("${pref}", true);`))
+          // A caller's line comes after the default and before the launch profile's block
+          const mine = `user_pref("${pref}", true);\n`
+          const once = written(mine)
+          assert.isTrue(once.indexOf(ours) < once.indexOf(mine))
+          assert.isTrue(once.indexOf(mine) < once.indexOf(`user_pref("dom.testing.testutils.enabled", true);`))
+          // A later launch replaces both blocks
+          assert.strictEqual(written(once), once)
+          assert.strictEqual(FirefoxLauncher.profileUserJs(once, {}), mine)
         }))
     }
   )

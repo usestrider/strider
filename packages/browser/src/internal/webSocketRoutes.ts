@@ -43,6 +43,10 @@ const installations = new WeakMap<
   }>
 >()
 
+/** The reference routing holds to a realm's script, which an observation of a loaded document joins. */
+export const installed = (entry: Model.ContextEntry, realm: Target.RealmId): Adapter.HandleId | undefined =>
+  installations.get(entry)?.get(realm)?.handle
+
 const MiB = Allocation.messageBytes
 const WireMessage = Schema.Union([
   Schema.TaggedStruct("Text", { data: Schema.String }),

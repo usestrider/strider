@@ -436,9 +436,10 @@ export interface LaunchOptions {
    *
    * **Gotchas**
    *
-   * On Chromium, an argument of your own that sets `--blink-settings` replaces the launch's, and on Firefox a
-   * profile that sets `ui.primaryPointerCapabilities` or `ui.allPointerCapabilities` keeps its value. On Chromium, a
-   * context that emulates a mobile device with touch matches `(hover: none)` and `(pointer: coarse)` instead.
+   * On Chromium, an argument of your own that sets `--blink-settings` replaces the launch's. On Firefox, a profile
+   * that sets `ui.primaryPointerCapabilities` or `ui.allPointerCapabilities` keeps its value, and a value in
+   * `Firefox.LaunchOptions`' `prefs` overrides both. On Chromium, a context that emulates a mobile device with touch
+   * matches `(hover: none)` and `(pointer: coarse)` instead.
    *
    * In a `userDataDir` you keep, Firefox saves the preferences a launch writes, these two pointer preferences
    * included, into the directory's `prefs.js`, so a later launch in that directory keeps them, a launch with a

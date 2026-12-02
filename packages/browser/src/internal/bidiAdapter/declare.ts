@@ -362,15 +362,20 @@ const bypass = (state: State, at: Declarations.Placement) => {
  * Sets the cache behavior the declarations in force say. WebDriver BiDi sets it for the session or for top-level
  * browsing contexts, not for a user context: where a context or the browser wants the cache bypassed, the session
  * bypasses it, so the context's later pages do from their first request, and each page that wants otherwise is set
- * on its own, as the adapter first sees it and again whenever a declaration changes what it wants.
+ * on its own, as the adapter first sees it and again whenever a declaration changes what it wants. A page with a
+ * reload past the cache in flight bypasses it whatever its declarations say, since WebDriver BiDi's reload takes no
+ * other way to.
  */
 export const applyCache = (state: State): Effect.Effect<void, Protocol.ProtocolError> =>
   state.cache.lock.withPermits(1)(Effect.gen(function*() {
     const session = [...state.contexts.values()].some((context) =>
       !context.removing && bypass(state, { context: context.id })
     )
+    // A setting is recorded only once its command is answered: until then the browser may have applied it or not,
+    // so it is unknown, and the next call sends it again
     if (session !== state.cache.bypass) {
       state.cache.pages.clear()
+      state.cache.bypass = "unknown"
       yield* state.send(Network.setCacheBehavior({ cacheBehavior: session ? "bypass" : "default" }))
       state.cache.bypass = session
     }
@@ -379,8 +384,9 @@ export const applyCache = (state: State): Effect.Effect<void, Protocol.ProtocolE
         state.cache.pages.delete(key)
         continue
       }
-      const wanted = bypass(state, placement(navigable))
+      const wanted = (state.cache.reloads.get(key) ?? 0) > 0 || bypass(state, placement(navigable))
       if (wanted === (state.cache.pages.get(key) ?? session)) continue
+      state.cache.pages.set(key, "unknown")
       yield* state.send(Network.setCacheBehavior({
         cacheBehavior: wanted ? "bypass" : "default",
         contexts: [navigable.bidi]
@@ -421,7 +427,10 @@ const refusal = (declaration: Adapter.Declaration): Adapter.AdapterError | undef
   switch (override._tag) {
     case "Viewport":
       return override.mobile
-        ? Kit.unsupported("emulation.viewport.mobile", "WebDriver BiDi has no mobile viewport")
+        ? Kit.unsupported(
+          "emulation.viewport.mobile",
+          "Firefox 158 answers unknown command to emulation.setViewportMetaOverride"
+        )
         : undefined
     case "Geolocation":
       return Option.isNone(override.position)
@@ -431,7 +440,7 @@ const refusal = (declaration: Adapter.Declaration): Adapter.AdapterError | undef
     case "Media":
       return Kit.unsupported("emulation.media", "Firefox doesn't implement emulation.setMediaFeaturesOverride")
     case "Touch":
-      return Kit.unsupported("emulation.touch", "Firefox doesn't implement emulation.setTouchOverride")
+      return Kit.unsupported("emulation.touch", "Firefox 158 answers unknown command to emulation.setTouchOverride")
     case "JavaScriptEnabled":
       return override.enabled
         ? undefined

@@ -94,7 +94,7 @@ call Popup.next before the action that causes it".
 
 Playwright emulates focus for every page. Strider doesn't by default, so on Chromium the opener stops rendering
 once the popup opens, and actions on it time out until [`page.activate`](/docs/api/browser/Page#Page.activate).
-`Browser.newContext({ focus: "emulated" })` does as Playwright does, on Chromium only. WebKit doesn't say which
+`Browser.newContext({ focus: "emulated" })` does as Playwright does, on Chromium and a WebKit Strider launches. WebKit doesn't say which
 page opened a popup, so there `Popup.next` fails with `Unsupported`:
 [wait for the context's new page](/docs/browsers/webkit#differences) instead.
 

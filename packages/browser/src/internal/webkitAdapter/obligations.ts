@@ -12,7 +12,7 @@ import * as Network from "../../webkit-stock-protocol/Network.ts"
 import * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import * as Urls from "../urls.ts"
-import { automationOf, pageHandleOf, processOfContext } from "./automation.ts"
+import { automationOf, knownPageHandleOf, processOfContext } from "./automation.ts"
 import { bodyOf, servedBy } from "./network.ts"
 import { type Event, type PageEntry, type RequestEntry, requestKey, type State, type TargetEntry } from "./state.ts"
 
@@ -270,7 +270,7 @@ export const resolve = Effect.fnUntraced(function*(
       if (obligation.page.dialog !== id || obligation.answer !== undefined) {
         return yield* Effect.fail(Kit.ended({ _tag: "Obligation", id }))
       }
-      const handle = yield* pageHandleOf(state, obligation.page)
+      const handle = yield* knownPageHandleOf(state, obligation.page)
       const process = yield* processOfContext(state, obligation.page.context)
       const promptText = decision._tag === "Accept" ? Option.getOrUndefined(decision.promptText) : undefined
       if (promptText !== undefined) {

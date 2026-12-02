@@ -6047,3 +6047,102 @@ describe("BiDi carried header lifetime", () => {
       assert.include(sent, "network.removeIntercept")
     }))
 })
+
+it.effect("reports a failed cache restore after a bypassing reload", () => {
+  const warnings: Array<unknown> = []
+  return Effect.gen(function*() {
+    let calls = 0
+    const { page, state } = yield* withPage({
+      "network.setCacheBehavior": Effect.suspend(() =>
+        ++calls === 1 ? Effect.succeed({}) : Effect.fail(
+          new Protocol.ProtocolError({
+            reason: new Protocol.Rejected({
+              method: "network.setCacheBehavior",
+              reason: "Unrecognized",
+              code: "unknown error",
+              description: "Cache restore failed"
+            })
+          })
+        )
+      ),
+      "browsingContext.reload": Effect.succeed({ navigation: "reload", url: "about:blank" })
+    })
+    const result = yield* Navigation.reload(state, page.id, { ignoreCache: true }).pipe(Effect.exit)
+    assert.strictEqual(calls, 2)
+    assert.isTrue(
+      Exit.isFailure(result) || warnings.length > 0,
+      "A failed restore must be reported: the live page still bypasses its declared cache"
+    )
+  }).pipe(Effect.provideService(Logger.CurrentLoggers, new Set([Logger.make((entry) => warnings.push(entry.message))])))
+})
+
+it.effect("restores the cache when bypass was applied but its reply is interrupted", () =>
+  Effect.gen(function*() {
+    const applied = yield* Deferred.make<void>()
+    let nativeBypass = false
+    const root = {
+      key: undefined,
+      send: Effect.fnUntraced(function*(command: Protocol.Command<string, unknown, unknown>) {
+        if (command.method === "network.setCacheBehavior") {
+          nativeBypass = (command.params as { cacheBehavior: string }).cacheBehavior === "bypass"
+          if (nativeBypass) {
+            yield* Deferred.succeed(applied, undefined)
+            return yield* Effect.never
+          }
+        }
+        return {}
+      }),
+      drainObserved: Effect.void
+    } as unknown as ProtocolClient.Session
+    const { page, state } = yield* withPage({}, {}, root)
+    const reload = yield* Navigation.reload(state, page.id, { ignoreCache: true }).pipe(Effect.forkChild)
+    yield* Deferred.await(applied)
+    yield* Fiber.interrupt(reload)
+    assert.isFalse(nativeBypass, "An unanswered bypass command can have changed the browser already")
+    assert.isEmpty(state.cache.reloads)
+  }))
+
+it.effect("keeps bypass until both reload replies despite navigation and declaration changes", () =>
+  Effect.gen(function*() {
+    const firstEntered = yield* Deferred.make<void>()
+    const secondEntered = yield* Deferred.make<void>()
+    const firstReply = yield* Deferred.make<void>()
+    const secondReply = yield* Deferred.make<void>()
+    let reloads = 0
+    const { page, state, commands } = yield* withPage({
+      "network.setCacheBehavior": {},
+      "browsingContext.reload": Effect.gen(function*() {
+        const index = ++reloads
+        if (index <= 2) {
+          yield* Deferred.succeed(index === 1 ? firstEntered : secondEntered, undefined)
+          yield* Deferred.await(index === 1 ? firstReply : secondReply)
+        }
+        return { navigation: `reload-${index}`, url: "about:blank" }
+      }),
+      "browsingContext.navigate": { navigation: "goto", url: "about:blank" }
+    })
+    const first = yield* Navigation.reload(state, page.id, { ignoreCache: true }).pipe(Effect.forkChild)
+    yield* Deferred.await(firstEntered)
+    const second = yield* Navigation.reload(state, page.id, { ignoreCache: true }).pipe(Effect.forkChild)
+    yield* Deferred.await(secondEntered)
+    yield* Navigation.reload(state, page.id, { ignoreCache: false })
+    yield* Navigation.navigate(state, page.id, "about:blank", {
+      referrer: Option.none(),
+      referrerPolicy: Option.none()
+    })
+    yield* Effect.scoped(Declare.declare(state, { _tag: "Page", page: page.id }, {
+      _tag: "Override",
+      override: { _tag: "CacheDisabled", disabled: true }
+    }))
+    yield* Deferred.succeed(firstReply, undefined)
+    yield* Fiber.join(first)
+    const cache = () =>
+      commands.filter((command) => command.method === "network.setCacheBehavior").map((command) => command.params)
+    assert.deepStrictEqual(cache(), [{ cacheBehavior: "bypass", contexts: ["C1"] }])
+    yield* Deferred.succeed(secondReply, undefined)
+    yield* Fiber.join(second)
+    assert.deepStrictEqual(cache(), [
+      { cacheBehavior: "bypass", contexts: ["C1"] },
+      { cacheBehavior: "default", contexts: ["C1"] }
+    ])
+  }))

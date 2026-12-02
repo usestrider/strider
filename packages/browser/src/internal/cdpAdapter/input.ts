@@ -118,7 +118,8 @@ const dragDocuments = (
   return frames.flatMap((frame) => frame.document === undefined ? [] : [frame.document])
 }
 
-const dragWorld = { _tag: "Isolated", name: "__strider_utility__" } as const
+/** The isolated world of Strider's page-side helpers: the drag and folder watches. */
+export const utilityWorld = { _tag: "Isolated", name: "__strider_utility__" } as const
 
 /**
  * The document generation each realm of Strider's own world watches `dragstart` in: `document.open()` keeps the
@@ -142,7 +143,7 @@ const dragCall = (functionDeclaration: string): Adapter.EvaluationCall => ({
  */
 const watchDragStart = Effect.fnUntraced(
   function*(state: State, document: DocumentEntry) {
-    const id = yield* Evaluation.realm(state, document.id, dragWorld)
+    const id = yield* Evaluation.realm(state, document.id, utilityWorld)
     const realm = yield* realmOf(state, id)
     const generation = document.generation
     if (watching.get(realm) === generation) return
@@ -171,7 +172,7 @@ const watchDragStart = Effect.fnUntraced(
  */
 const dragStarted = Effect.fnUntraced(
   function*(state: State, document: DocumentEntry) {
-    const id = yield* Evaluation.realm(state, document.id, dragWorld)
+    const id = yield* Evaluation.realm(state, document.id, utilityWorld)
     const realm = yield* realmOf(state, id)
     const on = Protocol.on(realm.target.session)
     // A context destroyed meanwhile is a realm that is gone, as an evaluation in it would report
@@ -339,7 +340,7 @@ const frameBoxes = Effect.fnUntraced(function*(state: State, page: PageEntry, ta
     const root = roots.length === 1 ? roots[0]! : undefined
     if (root?.document === undefined) return undefined
     const children = [...state.frames.values()].filter((each) => each.parent === root).length
-    const realm = yield* realmOf(state, yield* Evaluation.realm(state, root.document.id, dragWorld))
+    const realm = yield* realmOf(state, yield* Evaluation.realm(state, root.document.id, utilityWorld))
     const { result } = yield* Kit.protocol(
       Runtime.evaluate({
         expression: frameBoxesExpression,
@@ -708,11 +709,98 @@ export const contentFrame = Effect.fnUntraced(function*(state: State, node: Adap
 export const setInputFiles = Effect.fnUntraced(
   function*(state: State, node: Adapter.NodeBinding, files: ReadonlyArray<string>) {
     const document = yield* documentOf(state, node.document)
+    yield* setFileInputFiles(state, document, Number(node.binding), files)
+  }
+)
+
+// Defines, once in a document's isolated world, `__striderFolderWatch(input)`: a promise that settles when the input
+// has taken a folder's files, or `null` when the input takes files rather than a folder. A trusted `input`, `change`
+// or `cancel` from the input itself settles it, in a task of its own, so the page's own `input` and `change`
+// listeners have run by then. Chromium lists the folder through a file chooser, and fires `input` and then `change`
+// once it has, even for the files the input already held; `cancel` follows only when the browser declines to list
+// the folder (`FileInputType::FilesChosen` and `FileChooser::DidChooseFiles` in Chromium 155). The listeners on the
+// window capture, and are installed as the document is created, before any page script runs: the first in the
+// event's path, and out of page script's reach, which sees neither this world's functions nor its
+// `addEventListener`. `input` is composed, so from an input in open shadow trees it reaches the window with the input
+// on its path. `document.open()` keeps the realm, and so the helper, but drops the window's listeners, so each wait
+// adds them again: the same listener is added at most once, so one still in place keeps its place first, and one the
+// document dropped comes back, behind any the page added since. `change` and `cancel` aren't composed, so for an input
+// in a shadow tree the wait also listens for `cancel` on the input's root; a closed shadow root above the input hides
+// it from the window's path, so under one the wait listens for all three there. Those root listeners are added as the
+// wait is armed, behind any the page added there first, and the root keeps them while any wait in it is armed.
+const folderWatch = "{const g=globalThis;let s=g.__striderFolderWatch;if(s===undefined){const w=new Set();" +
+  "const roots=new Map();const later=(f)=>{const c=new MessageChannel();c.port1.onmessage=()=>{c.port1.close();" +
+  "f()};c.port2.postMessage(null)};" +
+  "const settle=(e)=>{if(!e.isTrusted||w.size===0)return;const p=e.composedPath();" +
+  "for(const x of w)if(p.includes(x.i))x.d()};" +
+  "const on=()=>{for(const t of ['input','change','cancel'])addEventListener(t,settle,true)};" +
+  "const closed=(r)=>{for(;r!==document&&r.host!==undefined;r=r.host.getRootNode())if(r.mode==='closed')" +
+  "return true;return false};" +
+  "s=g.__striderFolderWatch=(i)=>{on();if(!i.hasAttribute('webkitdirectory'))return null;" +
+  "const r=i.getRootNode();const types=r===document?[]:closed(r)?['input','change','cancel']:['cancel'];" +
+  "return new Promise((resolve)=>{const x={i,d:()=>{if(!w.delete(x))return;if(types.length>0){" +
+  "const n=roots.get(r)-1;if(n===0){roots.delete(r);for(const t of types)r.removeEventListener(t,settle,true)}" +
+  "else roots.set(r,n)}later(resolve)}};w.add(x);if(types.length>0){roots.set(r,(roots.get(r)??0)+1);" +
+  "for(const t of types)r.addEventListener(t,settle,true)}})};on()}}"
+
+/** The script each page and frame target runs as its documents are created, in {@link utilityWorld}. */
+export const folderWatchScript = `${folderWatch};undefined`
+
+const folderTaken = `function(){${folderWatch};return globalThis.__striderFolderWatch(this)}`
+
+let fileInputGroups = 0
+
+// The rejection of a wait whose document ended: the frame navigated, or the page closed
+const contextEnded = (error: Protocol.ProtocolError) =>
+  error.reason._tag === "Rejected" && error.reason.code === -32000 &&
+  (error.reason.description === "Execution context was destroyed." ||
+    error.reason.description === "Inspected target navigated or closed")
+
+/**
+ * Sets a file input's files, and returns once the input holds them. For an input that takes a folder
+ * (`webkitdirectory`), Chromium answers `DOM.setFileInputFiles` as it starts listing the folder, and sets `files`
+ * when the listing ends, then fires `input` and `change`, or `cancel` when the browser declines to list it. So a
+ * wait armed before the command, in {@link utilityWorld}, settles on that event from the input, once the page's
+ * listeners for it have run. Its window listeners see it before the page's own, unless `document.open()` replaced
+ * the document or Strider attached after the page's listeners were added; a `cancel` from an input in a shadow tree,
+ * and any of the three under a closed shadow root, it sees on the input's root, behind any listener the page added
+ * there first (`folderWatch`). An event the page stops before the wait sees it leaves the wait to the call's
+ * deadline. An input that takes files holds them by the command's reply. Once the files are set, a document that went
+ * away while the folder was listed ends the wait.
+ */
+export const setFileInputFiles = Effect.fnUntraced(
+  function*(state: State, document: DocumentEntry, backendNodeId: number, files: ReadonlyArray<string>) {
+    const on = Protocol.on(document.frame.owner.session)
+    const set = DOM.setFileInputFiles({ files: [...files], backendNodeId: backendNodeId as DOM.BackendNodeId })
+      .pipe(on)
+    if (files.length === 0) return yield* Kit.protocol(set)
+    const realm = yield* realmOf(state, yield* Evaluation.realm(state, document.id, utilityWorld))
+    const objectGroup = `__strider_files_${++fileInputGroups}`
     yield* Kit.protocol(
-      DOM.setFileInputFiles({
-        files: [...files],
-        backendNodeId: Number(node.binding) as DOM.BackendNodeId
-      }).pipe(Protocol.on(document.frame.owner.session))
+      Effect.gen(function*() {
+        const { object } = yield* DOM.resolveNode({
+          backendNodeId: backendNodeId as DOM.BackendNodeId,
+          executionContextId: realm.contextId as Runtime.ExecutionContextId,
+          objectGroup
+        }).pipe(on)
+        const armed = object.objectId === undefined ? undefined : (yield* Runtime.callFunctionOn({
+          functionDeclaration: folderTaken,
+          objectId: object.objectId,
+          objectGroup,
+          returnByValue: false
+        }).pipe(on)).result.objectId
+        yield* set
+        if (armed !== undefined) {
+          // A document that went away while the folder was listed ends the wait: its files were set
+          yield* Runtime.awaitPromise({ promiseObjectId: armed }).pipe(
+            on,
+            Effect.asVoid,
+            Effect.catchIf(contextEnded, () => Effect.void)
+          )
+        }
+      }).pipe(
+        Effect.ensuring(Runtime.releaseObjectGroup({ objectGroup }).pipe(on, Effect.ignore, Operation.detached))
+      )
     )
   }
 )
