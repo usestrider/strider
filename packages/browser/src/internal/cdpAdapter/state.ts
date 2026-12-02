@@ -122,6 +122,17 @@ export interface TargetEntry {
    */
   holdsWorkerScripts?: boolean | undefined
   /**
+   * For a frame's session: the `Fetch.enable` writes that decide `holdsWorkerScripts`. Chromium applies a
+   * session's writes in the order they are sent, so the pattern may be in effect while the last write it
+   * acknowledged, or any write still in flight, includes it; a write that fails changes nothing.
+   */
+  workerScriptWrites?: {
+    sent: number
+    acknowledged: number
+    acknowledgedHolds: boolean
+    readonly inFlight: Set<number>
+  } | undefined
+  /**
    * Whether the HTTP cache was last set off, so a change is sent once; Chromium's default is on, and `"unknown"`
    * after a reply that failed or never came.
    */
