@@ -689,6 +689,37 @@ export const recordings = (name: string, backend: Layer.Layer<Browser.Browser, u
       )
 
       it.effect(
+        "dates an entry by when the browser started its request, not when the host got to its event",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const out = path.join(directory(), "started.har")
+            const page = yield* SharedContext.newPage
+            yield* page.goto(yield* fixture("<title>started</title>"), { waitUntil: "load" })
+            const har = yield* Har.record(page, { content: "omit", url: "**/json" })
+            // The page starts the fetch shortly after this returns, while the host is busy
+            yield* page.evaluateInMainWorld(() => {
+              setTimeout(() => void fetch("/json"), 20)
+            })
+            const busyUntil = Date.now() + 300
+            while (Date.now() < busyUntil) {
+              // Blocks the host's event loop, so the request's event waits
+            }
+            const unblockedAt = Date.now()
+            yield* har.entries.waitFor((count) => count === 1)
+            yield* har.exportHar(out)
+            const [entry]: ReadonlyArray<HarEntry & { readonly startedDateTime: string }> = JSON.parse(
+              fs.readFileSync(out, "utf8")
+            ).log.entries
+            const startedAt = Date.parse(entry.startedDateTime)
+            assert.isTrue(
+              startedAt < unblockedAt - 100,
+              `started ${startedAt - unblockedAt} ms from the host's unblocking`
+            )
+          })),
+        timeout
+      )
+
+      it.effect(
         "records the bodies requests sent, written only when included, and the headers they were sent with",
         () =>
           Effect.gen(function*() {
