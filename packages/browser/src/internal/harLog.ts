@@ -8,6 +8,7 @@
  *   `_failureText`, `_file` and `_webSocketMessages`. Ours: `_servedBy`, `_incomplete`, `_observedBy` (`"script"` where a page script reported the frames), and a request body's
  *   `_encoding`, as HAR's `postData` has no `encoding` of its own for a body that isn't text.
  */
+import * as Effect from "effect/Effect"
 import * as Schema from "effect/Schema"
 
 /** A header or a query parameter. */
@@ -157,3 +158,7 @@ export type Log = typeof Log.Type
 
 /** A HAR file's text, indented by two spaces as an export writes it. */
 export const LogJson = Schema.fromJsonString(Log, { space: 2 })
+
+/** A HAR file's text, indented by two spaces as an export writes it, in pieces whose concatenation is the file. */
+export const text = (log: Log): Effect.Effect<Iterable<string>, Schema.SchemaError> =>
+  Effect.map(Schema.encodeEffect(LogJson)(log), (whole) => [whole])
