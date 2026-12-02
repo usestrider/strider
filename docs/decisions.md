@@ -617,6 +617,20 @@ Rejected: treating every new wire identity as
 supersession, matching destinations alone, requiring one trigger of the restart (a delayed load) as evidence for it,
 and using response status, retries or longer deadlines to hide the error.
 
+A failed BiDi navigation with its `navigate` or `reload` command unanswered ends when Firefox has finished it, not
+at its document request's `network.fetchError`: at its error page's commit under its own identity, at
+`navigationFailed`, or at the command's reply. Firefox still loads the error page after the fetch error, so a
+navigation sent at the fetch error races that error page, which Firefox can then commit under the new navigation's
+identity instead of the new document. A navigation with no command ends at the fetch error, since Firefox may send
+nothing after it, as for a request a route failed or a redirect to a scheme it shows no error page for. Firefox may
+still commit the earlier navigation's error page under an overlapping navigation's identity, when a user's
+navigation overlaps one Firefox hasn't finished; that identity stays pending for its own document, but one whose
+own document request was aborted gets nothing more, so its command's failure ends it with that failure.
+Rejected: ending every failed navigation at the fetch error and waiting before the next command, which hides the
+race behind a delay; waiting for a later signal with no command, which leaves those failures to their deadline;
+and taking the overlapping navigation's commit as its own outcome, which loses its own document when Firefox commits
+it next.
+
 
 
 ## Chromium viewport restoration as bounded cleanup

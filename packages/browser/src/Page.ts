@@ -740,8 +740,11 @@ export interface ReloadOptions {
    * Reload without the HTTP cache: the document and what it and its frames load as the reload loads them are fetched
    * from the server again, not taken from the cache. Chromium and Firefox ask for them with
    * `cache-control: no-cache`; stock WebKit sends that header for the document, not always for what its frames load.
-   * On Firefox, the page's cache is bypassed until the browser has started the reload, then set back to what the
-   * page's routes and overrides say, whether the reload succeeds, fails, or is interrupted; a restore that fails is
+   * On Firefox, the page's cache is bypassed until the reloaded document has loaded, whatever `waitUntil` is, then
+   * set back to what the page's routes and overrides say. It is set back sooner when the reload fails, is
+   * interrupted before it starts, or is replaced by another navigation, and it ends with the page. A navigation
+   * Strider starts on the page, such as `goto` or another `reload`, is sent only once the setting is back; one the
+   * page starts itself, such as a link, may still send its first requests past the cache. A restore that fails is
    * logged as a warning, and the page keeps bypassing the cache until its next cache setting is sent.
    *
    * @default false
