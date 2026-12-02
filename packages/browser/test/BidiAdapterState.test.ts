@@ -1166,7 +1166,10 @@ describe("BidiAdapter state", () => {
       assert.strictEqual(starts[0]!.initiatedAs, "crossDocument")
       for (const navigation of [first.value, second.value, third.value]) {
         assert.notStrictEqual(starts[0]!.navigation, navigation)
-        assert.lengthOf(facts.filter((fact) => fact._tag === "NavigationEnded" && fact.navigation === navigation), 0)
+        assert.lengthOf(
+          facts.filter((fact) => fact._tag === "NavigationEnded").filter((fact) => fact.navigation === navigation),
+          0
+        )
       }
       assert.isFalse(sent.includes("script.evaluate"))
       assert.lengthOf(page.expected.list, 0)
@@ -2603,13 +2606,60 @@ describe("BidiAdapter state", () => {
         errorText: "NS_ERROR_ABORT"
       }, { state })
       yield* state.buffer.flush
-      const ends = facts.filter((fact) => fact._tag === "NavigationEnded" && fact.navigation === navigation)
+      const ends = facts.filter((fact) => fact._tag === "NavigationEnded").filter((fact) =>
+        fact.navigation === navigation
+      )
       assert.deepStrictEqual(ends.map((fact) => fact.outcome), [{
         _tag: "Failed",
         error: "NS_ERROR_ABORT",
         errorDocument: Option.none()
       }])
       assert.strictEqual(page.document!.url, "about:blank")
+    }))
+
+  // Firefox 158: clicking an HTTP link whose 302 points to an unknown protocol ends with fetchError alone.
+  // Firefox suppresses the error page for page-triggered unknown protocols and sends no navigationFailed.
+  it.effect("ends a clicked navigation redirected to an unknown protocol without an error page", () =>
+    Effect.gen(function*() {
+      const { facts, document, page, state } = yield* withPage()
+      const handlers = Network.register(Navigation.register(Kit.handlers<State.Event>()))
+      const url = "http://site.test/redirect"
+      const info = { context: "C1", navigation: "clicked", url, timestamp: 10 }
+      handlers.apply("browsingContext.navigationStarted", info, { state })
+      const navigation = state.navigations.get("clicked")!.id
+      const request = {
+        ...info,
+        redirectCount: 0,
+        isBlocked: false,
+        request: { request: "clicked-document", url, method: "GET", headers: [], destination: "document", bodySize: 0 }
+      }
+      handlers.apply("network.beforeRequestSent", request, { state })
+      handlers.apply("network.responseStarted", {
+        ...request,
+        response: {
+          url,
+          status: 302,
+          statusText: "Found",
+          protocol: "HTTP/1.1",
+          headers: [{ name: "location", value: { type: "string", value: "strider-unknown-protocol://example/" } }],
+          fromCache: false
+        }
+      }, { state })
+      handlers.apply("network.fetchError", {
+        ...request,
+        timestamp: 11,
+        errorText: "NS_ERROR_UNKNOWN_PROTOCOL"
+      }, { state })
+      yield* state.buffer.flush
+      const ends = facts.filter((fact) => fact._tag === "NavigationEnded").filter((fact) =>
+        fact.navigation === navigation
+      )
+      assert.deepStrictEqual(ends.map((fact) => fact.outcome), [{
+        _tag: "Failed",
+        error: "NS_ERROR_UNKNOWN_PROTOCOL",
+        errorDocument: Option.none()
+      }])
+      assert.strictEqual(page.document, document)
     }))
 
   // Firefox 158 over BiDi, from a launched context's proxy case: a goto to a host that doesn't resolve, then a goto
