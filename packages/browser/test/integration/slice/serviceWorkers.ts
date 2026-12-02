@@ -6,6 +6,7 @@
 import { assert, describe, layer } from "@effect/vitest"
 import {
   Browser,
+  BrowserWorker,
   ConsoleMessage,
   NetworkRequest,
   NetworkResponse,
@@ -246,6 +247,22 @@ export const serviceWorkers = (name: string, backend: Layer.Layer<Browser.Browse
           const text = [...(yield* Fiber.join(all))].map((chunk) => decoder.decode(chunk, { stream: true })).join("")
           assert.strictEqual(text, "firstlast")
           assert.strictEqual(yield* Fiber.join(reply), "ok:firstlast")
+        }), timeout)
+
+      it.effect("ends a service worker its page unregisters", () =>
+        Effect.gen(function*() {
+          if (!(yield* supports("workers.service"))) return
+          const { context, origin, page } = yield* open()
+          yield* page.goto(`${origin}/`, { waitUntil: "load" })
+          const started = yield* BrowserWorker.next(context, { kind: "service" })
+          yield* register(page)
+          const worker = yield* started
+          yield* page.evaluateInMainWorld(async () => {
+            const registration = await navigator.serviceWorker.ready
+            await registration.unregister()
+          })
+          const ended = yield* worker.closed.pipe(Effect.timeoutOption("5 seconds"))
+          assert(Option.isSome(ended), "the unregistered service worker is still running")
         }), timeout)
 
       it.effect("fulfills a shared worker's fetch by its context's route", () =>
