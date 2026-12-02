@@ -1232,9 +1232,10 @@ files after an empty native-path command. The collector validates live input typ
 and again before final assignment. The one-call Bytes path validates before constructing and assigning Files.
 Neither path mutates selection or dispatches events before validation and construction succeed. Locator native
 selections also check live cardinality before dispatch, since native backends do not uniformly refuse several
-files on a single-file input. Detached
-chooser inputs remain valid when the backend identifies them. No WebKit adapter behavior is changed here: stock
-WebKit currently appends native paths on multiple inputs, an existing replacement limitation.
+files on a single-file input. Identified
+detached chooser inputs take native paths only where the backend can address them; stock WebKit's Automation makes
+no node handle for a disconnected element, so it refuses them. Stock WebKit currently appends native paths on
+multiple inputs, an existing replacement limitation.
 
 The caller's basename and available open-file stat modification time survive transfer. Effect MIME lookup infers
 MIME from the extension, falling back to `application/octet-stream`. Missing timestamps and Bytes use page-side

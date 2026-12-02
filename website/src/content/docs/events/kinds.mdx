@@ -210,8 +210,8 @@ const uploadPhoto = Effect.fn("uploadPhoto")(function*(page: Page.Page) {
 })
 ```
 
-A chooser no handler answers is canceled, and reported as an `AutoResolution` too. On WebKit,
-`FileChooser.handle` fails with `Unsupported`, and the browser cancels each chooser itself.
+A chooser no handler answers is canceled, and reported as an `AutoResolution` too. On WebKit that Strider attaches
+to, `FileChooser.handle` fails with `Unsupported`, and the browser cancels each chooser itself.
 
 ## Downloads
 

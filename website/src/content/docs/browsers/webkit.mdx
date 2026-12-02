@@ -252,7 +252,12 @@ capability `console.method` is `partial` here.
 [`frame`](/docs/events/console#where-a-message-came-from) is always `none`, from the main frame or an iframe alike.
 The capability `console.frame` is `unsupported` here.
 
-**No downloads, file choosers, PDFs, or screencasts.** [`setInputFiles`](/docs/pages/actions#files) works. Screenshots are PNG.
+**File choosers only when launched.** Launched, the browser cancels each chooser as it opens, so the input gets a
+`cancel` event before any decision, and the files a handler chooses arrive after it. A chooser opened by an input inside
+a closed shadow root, other than by a script's `click` or `showPicker`, is reported without its input, and files for it
+are refused. Attached, no chooser is reported.
+
+**No downloads, PDFs, or screencasts.** [`setInputFiles`](/docs/pages/actions#files) works. Screenshots are PNG.
 
 ## The raw protocol
 

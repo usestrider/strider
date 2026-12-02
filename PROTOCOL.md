@@ -1211,7 +1211,7 @@ This is a planning inventory from the research, not a conformance result. `?` me
 | network events / interception | ✓ / req, resp, auth | ✓ / req, resp, auth | ✓ / req, resp*, auth | ✓ / req | ✓ / req (built) | ✗ / ✗ |
 | body access | buffered + stream | collectors | collectors | ✓ | ✓ | ✗ |
 | console | ✓ (needs Runtime) | ✓ | ✓ | ✓ | ✓ | ✗ |
-| prompts / file chooser / downloads | ✓/✓/✓ | ✓/✓/✓ | ✓/✓/✓ | ✓/✓/✓ | ✗ (a dialog blocks unreported)/✗/✗; `Unknown`/✗ (file inputs ✓)/✗ (built) | ✓/✗/✗ |
+| prompts / file chooser / downloads | ✓/✓/✓ | ✓/✓/✓ | ✓/✓/✓ | ✓/✓/✓ | ✗ (a dialog blocks unreported)/✗/✗; `Unknown`/partial (the input found by its `cancel`, or inside a shadow root by its click; files refused for an unidentified one)/✗ (built) | ✓/✗/✗ |
 | screencast / PDF / AX tree | frames/✓/✓ | ✗/✓/✗ | file/✓/✗ | frames/✗/partial | no native stream; explicit PNG-polled video with a writer / ✗ / ✗ | ✗/✗/✗ |
 | evaluation with user activation | ✓ | ✓ (probe 20) | ✓ (probe 20) | ✓ | ? | ? |
 | page time: virtual / injected | ✓/✓ | ✗/✓ | ✗/✓ | ✗/✓ | ✗/? | ✗/? |
