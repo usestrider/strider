@@ -1,8 +1,11 @@
-/** Firefox launched with `allowSystemAccess`, which turns scripts off through Firefox's own per-tab switch. */
+/**
+ * Firefox launched with `allowSystemAccess`, which turns scripts off through Firefox's own per-tab switch and cancels
+ * downloads through its own download list.
+ */
 import * as NodeServices from "@effect/platform-node/NodeServices"
 import * as NodeSocket from "@effect/platform-node/NodeSocket"
 import { assert, layer } from "@effect/vitest"
-import { Browser, Expect, Popup } from "@usestrider/browser"
+import { Browser, Download, Expect, Popup, Watchable } from "@usestrider/browser"
 import { Firefox } from "@usestrider/browser/firefox"
 import * as Effect from "effect/Effect"
 import * as Layer from "effect/Layer"
@@ -95,6 +98,29 @@ layer(backend, { excludeTestServices: true, timeout })((it) => {
         yield* registration.remove
         yield* page.goto(fixtureUrl(origin, scripted(origin)), { waitUntil: "load" })
         yield* Expect.toHaveText(page.locator("#ran"), "inlineexternalattribute")
+      })),
+    timeout
+  )
+
+  it.effect(
+    "cancels a download in progress",
+    () =>
+      Effect.scoped(Effect.gen(function*() {
+        const { origin } = yield* site
+        const page = yield* (yield* Browser.newContext()).newPage
+        yield* page.goto(fixtureUrl(origin, `<a href="/slow-download" download>Slow</a>`))
+        const download = yield* Download.next(page)
+        yield* page.getByText("Slow").click()
+        const file = yield* download
+        yield* file.cancel
+        const error = yield* file.finished.pipe(Effect.flip)
+        assert(Download.isDownloadError(error), String(error))
+        assert.strictEqual(error.reason._tag, "DownloadCanceled")
+        assert.strictEqual((yield* file.status)._tag, "Canceled")
+        const settled = yield* file.status.waitFor((status) => status._tag === "Completed").pipe(Effect.flip)
+        assert(Watchable.isEnded(settled), String(settled))
+        // One that already ended stays as it ended
+        yield* file.cancel
       })),
     timeout
   )
