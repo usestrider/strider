@@ -6304,3 +6304,36 @@ it.effect("ends a reload hold when its successful reply has no navigation", () =
     yield* state.buffer.flush
     assert.isEmpty(state.cache.reloads, "A reply with no navigation leaves no load event to release the hold")
   }))
+
+it.effect("keeps a reload whose start is folded after its null navigation reply", () =>
+  Effect.gen(function*() {
+    const handlers = Navigation.register(Kit.handlers<State.Event>())
+    let foldStart = Effect.void
+    const root = {
+      key: undefined,
+      send: (command: Protocol.Command<string, unknown, unknown>) =>
+        Effect.succeed(
+          command.method === "browsingContext.reload"
+            ? { navigation: null, url: "about:blank" }
+            : {}
+        ),
+      drainObserved: Effect.suspend(() => foldStart)
+    } as unknown as ProtocolClient.Session
+    const { page, state, facts } = yield* withPage({}, {}, root)
+    const info = (timestamp: number) => ({ context: page.bidi, navigation: "reload", url: "about:blank", timestamp })
+    foldStart = state.buffer.run(() => {
+      handlers.apply("browsingContext.navigationStarted", info(3), { state })
+    })
+    const navigation = yield* Navigation.reload(state, page.id, { ignoreCache: true })
+    assert.isFalse(facts.some((fact) => fact._tag === "NavigationEnded" && fact.navigation === navigation))
+    assert.strictEqual(state.cache.reloads.size, 1)
+    yield* state.buffer.run(() => {
+      handlers.apply("browsingContext.navigationCommitted", info(4), { state })
+      handlers.apply("browsingContext.load", info(5), { state })
+    })
+    const ended = facts.filter((fact) => fact._tag === "NavigationEnded" && fact.navigation === navigation)
+    assert.strictEqual(ended.length, 1)
+    assert(ended[0]?._tag === "NavigationEnded")
+    assert.strictEqual(ended[0].outcome._tag, "Committed")
+    assert.isEmpty(state.cache.reloads)
+  }))
