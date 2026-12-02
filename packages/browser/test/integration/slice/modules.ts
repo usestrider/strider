@@ -224,21 +224,25 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
 
       // A link that opens a new page and is answered with an attachment downloads instead: the download is the
       // opener's, which is where the link was clicked
-      it.effect("reports a download a target=_blank link starts on the page that opened it", () =>
-        Effect.gen(function*() {
-          if (yield* refused("downloads", (page) => Download.next(page))) return
-          const { url } = yield* fixture(() => `<a href="/download" target="_blank">Export</a>`)
-          yield* Effect.scoped(Effect.gen(function*() {
-            const page = yield* Browser.newPage()
-            yield* page.goto(url)
-            const download = yield* Download.next(page)
-            yield* page.getByText("Export").click()
-            const file = yield* download
-            assert.isTrue(file.page === page)
-            assert.strictEqual(file.suggestedFilename, "hello.txt")
-            yield* file.finished
-          }))
-        }), timeout)
+      it.effect(
+        "reports a download a target=_blank link starts on the page that opened it",
+        () =>
+          Effect.gen(function*() {
+            if (yield* refused("downloads", (page) => Download.next(page))) return
+            const { url } = yield* fixture(() => `<a href="/download" target="_blank">Export</a>`)
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* Browser.newPage()
+              yield* page.goto(url)
+              const download = yield* Download.next(page)
+              yield* page.getByText("Export").click()
+              const file = yield* download
+              assert.isTrue(file.page === page)
+              assert.strictEqual(file.suggestedFilename, "hello.txt")
+              yield* file.finished
+            }))
+          }),
+        timeout
+      )
 
       it.effect("deletes a download's file, and refuses to read it after", () =>
         Effect.gen(function*() {
