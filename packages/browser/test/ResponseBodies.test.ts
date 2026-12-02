@@ -1,6 +1,6 @@
 /** Response body subscriptions without a browser: collection ends with borrowed inspect access. */
 import { assert, describe, it } from "@effect/vitest"
-import { NetworkResponse, Page, Target, Url } from "@usestrider/browser"
+import { Deadline, NetworkResponse, Page, Target, Url } from "@usestrider/browser"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
@@ -239,3 +239,31 @@ it.live("releases an active chunk reader from a response stream when its subscri
     assert.strictEqual(world.released(), 1)
     yield* Deferred.await(cancelled).pipe(Effect.timeout("500 millis"))
   })))
+
+it.live("names the URL pattern and status a timed-out response wait was for", () =>
+  Effect.gen(function*() {
+    const world = setup(bytes, Option.none())
+    const hintOf = (wait: Effect.Effect<Effect.Effect<unknown, unknown>, unknown, Scope.Scope>) =>
+      Effect.scoped(Effect.gen(function*() {
+        const error = yield* Effect.flatten(wait.pipe(Deadline.within("20 millis"))).pipe(Effect.flip)
+        assert(Deadline.isTimeout(error))
+        return Option.getOrUndefined(error.hint)
+      }))
+    assert.strictEqual(
+      yield* hintOf(NetworkResponse.next(world.page, { url: "**/foo.css", status: 404 })),
+      "waited for a response whose URL matches \"**/foo.css\", with status 404"
+    )
+    assert.strictEqual(
+      yield* hintOf(NetworkResponse.next(world.page, { url: "**/foo.css" }, () => Effect.succeed(true))),
+      "waited for a response whose URL matches \"**/foo.css\", which a predicate also had to accept"
+    )
+    assert.strictEqual(
+      yield* hintOf(
+        NetworkResponse.next(world.page, {
+          url: "**/foo.css",
+          body: (message) => message.text
+        }, () => Effect.succeed(true))
+      ),
+      "waited for a response whose URL matches \"**/foo.css\", which a predicate also had to accept"
+    )
+  }))
