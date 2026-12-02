@@ -5620,6 +5620,18 @@ export const contents = (
           }))
         }), timeout)
 
+      it.effect("sets a SameSite=None cookie scoped by an https URL Secure when it doesn't say", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const page = yield* Browser.newPage()
+          const jar = page.context.cookies
+          // Browsers refuse SameSite=None without Secure, so the cookie is kept only if the https scope makes it Secure
+          yield* jar.set({ name: "embed", value: "1", scope: { url: "https://shop.example/" }, sameSite: "none" })
+          const cookie = (yield* jar.list).find((each) => each.name === "embed")
+          assert.isDefined(cookie)
+          assert.isTrue(cookie.secure)
+          assert.deepStrictEqual(cookie.sameSite, Option.some("none"))
+        })), timeout)
+
       it.effect("restores a partitioned cookie to its top-level site's frames alone", () =>
         Effect.gen(function*() {
           const { crossSite, origin } = yield* site

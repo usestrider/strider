@@ -35,6 +35,17 @@ describe("CookieJar.listFor", () => {
   }
 })
 
+describe("CookieJar.set", () => {
+  it.effect("makes a cookie scoped by an https URL Secure when it doesn't say", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const { cookies } = yield* Browser.newContext()
+      yield* cookies.set({ name: "session", value: "1", scope: { url: "https://example.test/" } })
+      const [cookie] = yield* cookies.list
+      assert.isDefined(cookie)
+      assert.isTrue(cookie.secure)
+    })).pipe(Effect.provide(Browser.layerTest(""))))
+})
+
 /** The names left after `remove(match)`, from a jar of cookies on two hosts, two paths and two partitions. */
 const leftAfter = (match: CookieJar.Match) =>
   Effect.scoped(Effect.gen(function*() {
