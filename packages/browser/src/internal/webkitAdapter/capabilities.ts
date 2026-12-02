@@ -157,7 +157,9 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
       entry("downloads.progress", "unsupported", [noDownloads]),
       entry("downloads.cancel", "unsupported", [noDownloads]),
       entry("screenshot", "supported"),
-      entry("screenshot.format", "partial", ["PNG only: stock WebKit's snapshotRect writes nothing else"]),
+      entry("screenshot.format", "supported", [
+        "stock WebKit's snapshotRect writes PNG, which WebKit's own encoder re-encodes as JPEG or WebP in the page; a build whose encoder lacks the type refuses it"
+      ]),
       entry("screenshot.cssScale", "unsupported", ["stock WebKit's snapshotRect captures device pixels, as PNG"]),
       entry("screenshot.clipScale", "unsupported", ["stock WebKit's snapshotRect captures a clip at its size"]),
       entry("screenshot.omitBackground", "unsupported", ["stock WebKit's inspector has no background override"]),
@@ -361,7 +363,11 @@ export const launchedCapabilities = (info: Browser.Info, video = false) => {
     "prompts.kind": ["unsupported", [
       "every dialog is Unknown: stock WebKit's Automation says one is open, not which kind"
     ]],
-    "close.runBeforeUnload": ["unsupported", ["stock WebKit's Automation closes a page without asking it"]],
+    // `WebPageProxy::runBeforeUnloadConfirmPanel` allows every automated page to unload, as WebDriver dismisses
+    // beforeunload prompts implicitly
+    "close.runBeforeUnload": ["unsupported", [
+      "stock WebKit answers leave for every automated page, so the beforeunload prompt never opens"
+    ]],
     "navigation.referrer": ["unsupported", ["stock WebKit's Automation navigates with no referrer of the caller's"]],
     "navigation.referrerPolicy": ["unsupported", [
       "stock WebKit's Automation navigates with no policy of the caller's"

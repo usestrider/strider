@@ -9,7 +9,17 @@
  *   every message the reader queued before the reply, on any session (`caughtUp`), so an operation's result comes
  *   after the events the browser sent before it, as on the wire.
  * - **Syncs.** A session the lifecycle attaches is held until the fold syncs it: its events are published but
- *   not folded until a snapshot of its state is in, and then those after the snapshot are folded on top.
+ *   not folded until a snapshot of its state is in, and then those after the snapshot are folded on top. A
+ *   session that ends during a sync, as a worker that closes at once can, keeps its end until the sync is done,
+ *   so its held events are folded before the fold hears of the end: on the snapshot if the sync succeeds, on their
+ *   own if it fails. The worker goes on with other work meanwhile, since the sync's replies wait on it. A session's
+ *   first sync starts even if its end is already queued, as when its attach and detach come in one read; a resync
+ *   after the end doesn't, so if folding the held events loses integrity again, the rest are dropped and the end
+ *   is delivered.
+ * - **Overlapping syncs.** Syncs of one session may overlap, and each snapshot replaces the last one applied, in
+ *   the order they complete. Every held event stays held until the last pending sync is done: a snapshot applied
+ *   while another sync is pending has the held events after it folded on top, and keeps them for the next, so
+ *   whichever snapshot comes last still has every event after it folded on top.
  * - **Integrity.** Each session's queued events are limited in count and bytes. Going past a limit, or a folded
  *   event that won't decode, makes the session's model unavailable: the fold is told, and syncs the session
  *   again. A sync that fails, or that falls behind the same limits, ends the session with `modelUnavailable`.
@@ -44,6 +54,14 @@ export interface Ingest {
   processed: number
   /** Events are held for the fold until a sync completes. */
   holding: boolean
+  /** The syncs started and not yet done in the worker. */
+  syncs: number
+  /** An end the worker took during a sync: it is delivered once the sync is done. */
+  endAfterSync: Protocol.SessionEnded | undefined
+  /** Whether the fold has started a sync of the session yet. */
+  everSynced: boolean
+  /** The receive sequence through which held events are folded on a snapshot a sync still pending will replace. */
+  foldedThrough: number
   liveDuringSync: ((method: string) => boolean) | undefined
   lastLiveDuringSync: number
   held: Array<QueuedEvent>
@@ -71,6 +89,7 @@ type Work =
     readonly failure: IntegrityFailure
   }
   | { readonly _tag: "Synced"; readonly ingest: Ingest; readonly synced: Synced }
+  | { readonly _tag: "SyncFailed"; readonly ingest: Ingest }
   | { readonly _tag: "End"; readonly received: number; readonly ingest: Ingest; readonly reason: Protocol.SessionEnded }
   | { readonly _tag: "Run"; readonly effect: Effect.Effect<void>; readonly done: Deferred.Deferred<void> }
 
@@ -83,7 +102,16 @@ export interface Options {
     codec: Schema.Codec<unknown, unknown>,
     method: string
   ) => (params: unknown) => Effect.Effect<unknown, Protocol.ProtocolError>
-  readonly session: (key: Protocol.SessionKey) => Session | undefined
+  /**
+   * The session the fold knows by a key as of a receive sequence: the last one attached through it, which stays
+   * until the fold has heard of its end. The sequence is that of the event being folded, a snapshot's `through`
+   * while it is applied, the end or overload being handled, or else the last message handled.
+   */
+  readonly session: (key: Protocol.SessionKey, through: number) => Session | undefined
+  /** The session the reader knows by a key: gone as soon as its end is received. */
+  readonly received: (key: Protocol.SessionKey) => Session | undefined
+  /** The fold has heard of a session's end, so `session` no longer finds it. */
+  readonly released: (session: Session) => void
   /** Ends a session, which then queues its end here. */
   readonly end: (session: Session, why: Protocol.SessionEnded["why"]) => void
   /** Whether the connection is lost, after which `FoldControl.run` runs nothing. */
@@ -143,24 +171,35 @@ export const make: (options: Options) => Effect.Effect<Ingestion, never, Scope.S
     // The connection's barrier: what the reader has queued, what the worker has handled, and who waits on it.
     let queued = 0
     let handled = 0
+    // The receive sequence the fold's session lookup resolves as of: the event being folded, the end or overload
+    // being handled, or a snapshot's `through` while it is applied; otherwise the last message handled
+    let handling: number | undefined
     let catchUps: Array<{ readonly through: number; readonly done: Deferred.Deferred<void> }> = []
     const control: FoldControl = {
       sync: (session, sync, live) => {
         const ingest = ingests.get(session)
-        if (ingest === undefined || ingest.ending !== undefined) return
+        // A session's first sync starts even once its end is queued, as when its attach and its detach come in one
+        // read, so its held events are folded; a resync after the end has nothing to rebuild for
+        if (ingest === undefined || ingest.finished || (ingest.ending !== undefined && ingest.everSynced)) return
+        ingest.everSynced = true
         ingest.holding = true
+        ingest.syncs++
         ingest.liveDuringSync = live
         ingest.lastLiveDuringSync = 0
         run(
           sync.pipe(
             Effect.matchCause({
-              onFailure: () => options.end(session, "modelUnavailable"),
+              onFailure: () => {
+                Queue.offerUnsafe(inbox, { _tag: "SyncFailed", ingest })
+                options.end(session, "modelUnavailable")
+              },
               onSuccess: (synced) => Queue.offerUnsafe(inbox, { _tag: "Synced", ingest, synced })
             })
           )
         )
       },
-      session: options.session,
+      session: (key) => options.session(key, handling ?? handled),
+      received: options.received,
       run: (effect) =>
         Effect.suspend(() => {
           if (options.lost()) return Effect.void
@@ -195,6 +234,10 @@ export const make: (options: Options) => Effect.Effect<Ingestion, never, Scope.S
         lastQueued: received,
         processed: received,
         holding: fold !== undefined && attached,
+        syncs: 0,
+        endAfterSync: undefined,
+        everSynced: false,
+        foldedThrough: 0,
         liveDuringSync: undefined,
         lastLiveDuringSync: 0,
         held: [],
@@ -265,6 +308,7 @@ export const make: (options: Options) => Effect.Effect<Ingestion, never, Scope.S
       ingest.finished = true
       live.delete(ingest)
       if (fold !== undefined) yield* fold.ended(ingest.session, reason)
+      options.released(ingest.session)
       const ended = new Protocol.ProtocolError({ reason })
       for (const subscribers of ingest.subscribers.values()) {
         for (const subscriber of subscribers) subscriber.buffer.end(ended)
@@ -330,8 +374,24 @@ export const make: (options: Options) => Effect.Effect<Ingestion, never, Scope.S
       yield* fold.lost(ingest.session, integrity)
     })
 
-    // Folds one event; one that won't decode makes the session's model unavailable.
-    const foldEvent = Effect.fnUntraced(function*(event: QueuedEvent) {
+    // Runs work with the fold's session lookup resolving as of a receive sequence.
+    const asOf = <A, E, R>(received: number, effect: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> =>
+      Effect.suspend(() => {
+        const previous = handling
+        handling = received
+        return Effect.ensuring(
+          effect,
+          Effect.sync(() => {
+            handling = previous
+          })
+        )
+      })
+
+    // Folds one event, resolving sessions as of it whether it is folded at once or replayed after a sync; one that
+    // won't decode makes the session's model unavailable.
+    const foldEvent = (event: QueuedEvent) => asOf(event.received, foldEventNow(event))
+
+    const foldEventNow = Effect.fnUntraced(function*(event: QueuedEvent) {
       const accepts = fold?.eventScopes?.get(event.method)
       if (accepts !== undefined && !accepts(event.ingest.session)) return undefined
       const decode = foldDecoders.get(event.method)
@@ -348,6 +408,12 @@ export const make: (options: Options) => Effect.Effect<Ingestion, never, Scope.S
       }
       yield* fold.apply(event.ingest.session, event.method, decoded.success, event.received)
       return { value: decoded.success, codec: fold.events.get(event.method)!.Params }
+    })
+
+    // A sync is done in the worker: an end that waited on the last one is delivered.
+    const syncDone = Effect.fnUntraced(function*(ingest: Ingest) {
+      ingest.syncs--
+      if (ingest.syncs === 0 && ingest.endAfterSync !== undefined) yield* finish(ingest, ingest.endAfterSync)
     })
 
     const process = Effect.fnUntraced(function*(work: Work) {
@@ -390,32 +456,69 @@ export const make: (options: Options) => Effect.Effect<Ingestion, never, Scope.S
         case "Overloaded":
           return yield* lose(ingest, work.failure)
         case "Synced": {
-          yield* work.synced.apply
-          ingest.holding = false
-          ingest.liveDuringSync = undefined
-          const liveThrough = ingest.lastLiveDuringSync
-          ingest.lastLiveDuringSync = 0
+          // The snapshot is the state as of its `through`, so it resolves sessions as of then
+          yield* asOf(work.synced.through, work.synced.apply)
+          // With another sync pending, its snapshot will replace this one: the held events are folded on this
+          // one, and kept to fold again on the next
+          const last = ingest.syncs === 1
           const held = ingest.held
-          ingest.held = []
-          ingest.heldBytes = 0
-          advance(ingest, work.synced.through)
+          ingest.holding = false
+          if (last) advance(ingest, work.synced.through)
           for (let i = 0; i < held.length; i++) {
             const event = held[i]!
             if (event.received <= work.synced.through) continue
             yield* foldEvent(event)
             if (ingest.holding) {
-              // Lost again: what is left waits for the next sync
-              ingest.held = [...held.slice(i + 1), ...ingest.held]
+              // Lost again: what is left waits for the next sync, or is dropped with an end that waits. A
+              // pending sync's snapshot may be older, so it keeps the events before this one too.
+              ingest.held = last ? held.slice(i + 1) : held.filter((_, j) => j !== i)
               ingest.heldBytes = ingest.held.reduce((bytes, held) => bytes + held.bytes, 0)
-              return
+              ingest.foldedThrough = 0
+              return yield* syncDone(ingest)
             }
-            advance(ingest, event.received)
+            if (last) advance(ingest, event.received)
           }
+          if (!last) {
+            ingest.holding = true
+            ingest.foldedThrough = held.at(-1)?.received ?? ingest.foldedThrough
+            return yield* syncDone(ingest)
+          }
+          ingest.held = []
+          ingest.heldBytes = 0
+          ingest.foldedThrough = 0
+          ingest.liveDuringSync = undefined
+          const liveThrough = ingest.lastLiveDuringSync
+          ingest.lastLiveDuringSync = 0
           // Live events after the snapshot have already folded, but drains cannot pass earlier held events.
           advance(ingest, liveThrough)
-          return
+          return yield* syncDone(ingest)
+        }
+        case "SyncFailed": {
+          // An end that waited on the last sync has the held events folded with no snapshot under them, as the
+          // fold would have folded them had they not been held, past those an earlier snapshot already took;
+          // otherwise the failure's own end follows and drops them
+          if (ingest.endAfterSync !== undefined && ingest.syncs === 1) {
+            const held = ingest.held
+            const foldedThrough = ingest.foldedThrough
+            ingest.holding = false
+            ingest.liveDuringSync = undefined
+            ingest.held = []
+            ingest.heldBytes = 0
+            ingest.foldedThrough = 0
+            for (const event of held) {
+              if (event.received <= foldedThrough) continue
+              yield* foldEvent(event)
+              if (ingest.holding) break
+            }
+          }
+          return yield* syncDone(ingest)
         }
         case "End":
+          // The sync's replies wait for the worker, so the end waits for the sync here rather than in the queue
+          if (ingest.syncs > 0) {
+            ingest.endAfterSync = work.reason
+            return
+          }
           return yield* finish(ingest, work.reason)
       }
     })
@@ -429,9 +532,11 @@ export const make: (options: Options) => Effect.Effect<Ingestion, never, Scope.S
       caughtUp,
       worker: Queue.take(inbox).pipe(
         Effect.flatMap((work) =>
-          work._tag === "Run" || work._tag === "Synced"
+          work._tag === "Run" || work._tag === "Synced" || work._tag === "SyncFailed"
             ? process(work)
-            : Effect.andThen(process(work), Effect.sync(() => handle(work.received)))
+            : (work._tag === "Event" ? process(work) : asOf(work.received, process(work))).pipe(
+              Effect.andThen(Effect.sync(() => handle(work.received)))
+            )
         ),
         Effect.forever
       ),

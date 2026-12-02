@@ -306,7 +306,7 @@ export const layerConfig = (
  *   document. Stock WebKit reports no same-document navigation, so `page.url` doesn't follow `history.pushState`
  *   either.
  * - After a failed load, the failed navigation's document is the browser's error page, at `about:blank`.
- * - `screenshot` writes PNG only.
+ * - `screenshot` writes PNG, and JPEG or WebP re-encoded from it in the page by WebKit's own encoder.
  * - An `alert` the page opens stops its scripts, unreported, until a person dismisses it.
  * - Safari's inspector, and proxies to it such as ios-webkit-debug-proxy, list their pages in a format Strider
  *   doesn't read.

@@ -197,8 +197,8 @@ export const FrameTree: Schema.Codec<FrameTree, FrameTreeEncoded> = Schema.Struc
  *
  * `quality` exists only for JPEG and WebP, as an integer from 0 through 100: `{ format: "webp", quality: 80 }`. Any
  * other quality, or a format other than `"png"`, `"jpeg"`, or `"webp"`, fails the capture with `InvalidInput`.
- * Stock WebKit captures PNG only, and refuses JPEG and WebP as `Unsupported`. Settings that change the page during
- * the capture need control access: `ControlScreenshotOptions`.
+ * Stock WebKit captures PNG, and writes JPEG and WebP by re-encoding that PNG in the page with its own encoder.
+ * Settings that change the page during the capture need control access: `ControlScreenshotOptions`.
  *
  * Every capture hides the blinking caret of a focused field, so two captures of the same page give the same
  * image. For its length, it adopts a stylesheet that makes the caret transparent into each frame's document and
@@ -453,7 +453,8 @@ export type ControlScreenshotOptions = ScreenshotOptions & {
  * **Details**
  *
  * PNG is lossless and takes no quality. JPEG and WebP are lossy and need one: a higher quality keeps more detail in a
- * larger image. Stock WebKit captures PNG only, and refuses JPEG and WebP as `Unsupported`.
+ * larger image. Stock WebKit captures PNG, and writes JPEG and WebP by re-encoding that PNG in the page with its own
+ * encoder, which takes longer for a large capture.
  *
  * **Example** (Capturing the viewport as WebP)
  *
@@ -1107,6 +1108,11 @@ export interface ReadonlyPage extends ObservedPage, Locator.Queries<Locator.Read
    * page's scripts can see it.
    *
    * **Gotchas**
+   *
+   * On Chromium, an iframe from another site is drawn by a process of its own, and a screenshot shows what that
+   * process last drew. So a change made in such an iframe just before the capture can be missing from it, including
+   * the capture's own `style`, its masks, and the caret it hides. A mask over content in such an iframe is not a
+   * guarantee that the content is hidden in the image.
    *
    * Every Chromium screenshot first reads renderer layout metrics, including viewport captures. This adds a
    * renderer round trip and style/layout work within the existing deadline; a paused or slow renderer can

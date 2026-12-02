@@ -438,6 +438,7 @@ export const connect: (
         ),
       // `Page.documentOpened`
       reportsDocumentOpen: true,
+      writesJpeg: true,
       defaultContext: state.defaultContext,
       closed: client.closed,
       createUserContext: (options) => Contexts.createUserContext(state, options),

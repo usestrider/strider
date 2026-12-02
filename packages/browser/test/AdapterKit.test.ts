@@ -32,6 +32,7 @@ import { makeBrowser } from "./utils/FakeBrowser.ts"
 const control = (before: () => void = () => {}): ProtocolClient.FoldControl => ({
   sync: () => {},
   session: () => undefined,
+  received: () => undefined,
   run: (effect) =>
     Effect.suspend(() => {
       before()
