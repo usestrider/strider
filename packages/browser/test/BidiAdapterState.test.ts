@@ -4608,6 +4608,38 @@ describe("BidiAdapter state", () => {
     }))
 })
 
+it.effect("forgets a page's window when its context's removal answers before the page's contextDestroyed", () =>
+  Effect.gen(function*() {
+    let state!: State.State
+    const handlers = Contexts.register(Kit.handlers<State.Event>())
+    const info = {
+      context: "alone" as BrowsingContext.BrowsingContext,
+      userContext: "removed" as BrowsingContext.Info["userContext"],
+      originalOpener: null,
+      clientWindow: "window" as BrowsingContext.Info["clientWindow"],
+      url: "about:blank",
+      children: null,
+      parent: null
+    }
+    const world = yield* withPage({
+      "browser.createUserContext": { userContext: "removed" },
+      "browsingContext.create": Effect.sync(() => {
+        handlers.apply("browsingContext.contextCreated", info, { state })
+        return { context: "alone" }
+      }),
+      // Firefox 158 answers before the page alone in its window reports its end, about 40 ms later
+      "browser.removeUserContext": {}
+    })
+    state = world.state
+    const id = yield* Contexts.createUserContext(state, { proxy: Option.none(), acceptInsecureCerts: false })
+    yield* Contexts.createPage(state, id)
+    assert.isTrue(Windows.of(state).pages.has("alone"), "the page is alone in a window Strider opened")
+    yield* Contexts.removeUserContext(state, id)
+    handlers.apply("browsingContext.contextDestroyed", info, { state })
+    assert.isFalse(state.navigables.has("alone"))
+    assert.isFalse(Windows.of(state).pages.has("alone"), "the removed page's window is still recorded")
+  }))
+
 it.effect("removes a context's proxy auth interceptor and attempts, retaining only the browser-cache binding", () =>
   Effect.gen(function*() {
     const { state, commands } = yield* withPage({
