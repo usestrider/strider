@@ -253,7 +253,8 @@ try {
             assert.deepEqual(state, { url: "about:blank", width: viewport.width, height: viewport.height, dpr: 1 })
             const defaultPages = (await runtime.runPromise(browser.defaultContext.pages)).length
             const pages = (await runtime.runPromise(browser.pages)).length
-            assert.equal(defaultPages, config.striderArgs.includes("--no-startup-window") ? 0 : 1)
+            // The launch opens no startup window, so the default context starts with no page
+            assert.equal(defaultPages, 0)
             assert.equal(pages, defaultPages + 1)
             captureArguments("strider")
             report.lifecyclePhases.strider.push({
