@@ -231,7 +231,12 @@ const toAdapter = (
         // Several cookies in one record, a line each, which the adapters send as separate headers
         const cookies = web.headers.getSetCookie()
         if (cookies.length > 0) headers["set-cookie"] = cookies.join("\n")
-        return { _tag: "Fulfill", status: web.status, headers, body: yield* bytesOf(web) }
+        const body = yield* bytesOf(web)
+        // No browser sizes a fulfilled body itself, and Effect sizes only its text and byte array bodies
+        if (body.length > 0 && headers["content-length"] === undefined) {
+          headers["content-length"] = String(body.length)
+        }
+        return { _tag: "Fulfill", status: web.status, headers, body }
       }
       case "Abort":
         return { _tag: "Fail", error: data.reason }

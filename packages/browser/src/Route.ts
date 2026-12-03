@@ -416,8 +416,10 @@ export const continueWith: {
  *
  * **Details**
  *
- * The response is read whole, with its cookies as `Set-Cookie` headers. A fulfilled cross-origin response
- * needs CORS headers, as the server's would.
+ * The response is read whole, with its cookies as `Set-Cookie` headers. A body that isn't empty is sent with a
+ * `Content-Length` of its byte length when the response has none; a `Content-Length` the response gives is sent
+ * as it is, and an empty body gets none. A fulfilled cross-origin response needs CORS headers, as the server's
+ * would.
  *
  * **Gotchas**
  *
