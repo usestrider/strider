@@ -759,6 +759,7 @@ export const make = Effect.fnUntraced(function*(options: {
             closed: yield* Deferred.make<Target.CloseReason>(),
             input: yield* Semaphore.make(1),
             inputState: Input.make(),
+            frameRefs: { numbers: new Map(), last: 0 },
             navigated: Events.navigated(),
             events: {
               popup: Events.make(target, cap),

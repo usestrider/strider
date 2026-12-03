@@ -3,7 +3,9 @@
  * the one `getByRole` matches, with each frame's tree stitched in under its iframe.
  *
  * - **Refs.** The engine gives every element node a ref, which names that node for as long as its document lives.
- *   A frame's refs are prefixed with the frame's place in the snapshot (`f1e3`). `ref(id)` is a locator pinned to
+ *   A frame's refs are prefixed with its document's number in the page (`f1e3`), given the first time a snapshot
+ *   reaches the document and never given again, so a frame keeps its refs while its document lives and a navigated
+ *   frame's old refs name nothing. `ref(id)` is a locator pinned to
  *   the node, through the iframes on its way; it never rebinds, and fails with `StaleRef` once the node, its
  *   document or the engine's table is gone.
  * - **The tree** is narrowed by `depth` in the engine, and by `interactiveOnly` here, once the frames are in.
@@ -94,7 +96,21 @@ export const take = (
       : steps.findLastIndex((step) => step._tag === "Frame" || step._tag === "AnyFrame")
     const prefix = steps === null ? [] : steps.slice(0, boundary + 1)
     const table: Table = new Map()
-    let frames = 0
+    const frameRefs = owner.page.frameRefs
+    // A number outlives no document: the model drops a document once it ends
+    for (const [key, { document }] of frameRefs.numbers) {
+      if (Option.isNone(owner.runtime.model.document(document))) frameRefs.numbers.delete(key)
+    }
+    /** The prefix of a frame document's refs: its page's number for the document and its engine table. */
+    const frameName = (document: Target.DocumentId, generation: number): string => {
+      const key = `${document} ${generation}`
+      let entry = frameRefs.numbers.get(key)
+      if (entry === undefined) {
+        entry = { document, number: ++frameRefs.last }
+        frameRefs.numbers.set(key, entry)
+      }
+      return `f${entry.number}`
+    }
     /** A document's tree with its refs named and their steps kept, and its frames' trees stitched in. */
     const stitch = (
       node: Engine.SnapNode,
@@ -145,9 +161,9 @@ export const take = (
         depth: depth === null ? null : depth - level
       }, id).pipe(Effect.orElseSucceed(() => Option.none<Engine.Response>()))
       if (Option.isNone(inner) || inner.value._tag !== "Snapshot") return []
-      const name = `f${++frames}`
       const root = inner.value.root
       const generation = inner.value.generation
+      const name = frameName(document.value, generation)
       return yield* Effect.forEach(
         root.children,
         (child) => stitch(child, document.value, generation, [...iframe, { _tag: "Frame" }], name, level + 1)
