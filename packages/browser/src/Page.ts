@@ -1786,7 +1786,12 @@ export interface Page extends ReadonlyPage {
     options?: {
       /** Maximum invocations, a positive safe integer. @default unlimited */
       readonly times?: number | undefined
-      /** Skip waiting for the trigger to become hidden after the callback. @default false */
+      /**
+       * Skip waiting for the trigger to become hidden after the callback. Such a handler runs once per action
+       * attempt, or once per assertion: later checks in it don't run it again while its trigger stays visible, and
+       * an action runs it again only when its last check before input found the target not ready.
+       * @default false
+       */
       readonly noWaitAfter?: boolean | undefined
     } | undefined
   ): Effect.Effect<Declaration.Registration, PageError | Target.TargetGone | Deadline.Timeout, Scope.Scope | R>
