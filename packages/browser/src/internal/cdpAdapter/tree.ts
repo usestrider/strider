@@ -11,7 +11,7 @@ import type * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import * as Urls from "../urls.ts"
 import * as HostBridge from "./hostBridge.ts"
-import { holdForDocument, release } from "./responses.ts"
+import { holdForDocument, releaseHeld } from "./responses.ts"
 import {
   ContextEntry,
   contextKey,
@@ -59,7 +59,8 @@ export const endNavigation = (
 ) => {
   if (navigation.ended) return
   Kit.endNavigation(state.buffer, navigation, outcome, evidence, (navigation) => {
-    holdForDocument(state, navigation)
+    // A download's response leaves the frame, which can't wait for its headers
+    holdForDocument(state, navigation, outcome._tag === "Download")
     navigation.frame.navigations.delete(navigation.loaderId)
     // A later commit under the same loader id, such as a restore, mustn't find this one
     if (state.navigations.get(navigation.loaderId) === navigation) state.navigations.delete(navigation.loaderId)
@@ -99,6 +100,8 @@ export const removeFrame = (state: State, frame: FrameEntry, reason: L1Target.Cl
     }
     state.frames.delete(frame.frameId)
     state.navigables.delete(frame.id)
+    // A document response the frame held back goes with the headers it has, and the facts behind it with it
+    releaseHeld(state, (_, held) => held === frame)
     // A held mouse kept by a frame that is gone goes back to the page, and the frame starts no drag
     const pressed = state.pressedIn.get(frame.page.id)
     if (pressed?.includes(frame)) {
@@ -136,9 +139,7 @@ export const endPage = (state: State, page: PageEntry, reason: L1Target.CloseRea
   page.ended = true
   state.endedPages.set(page.id, reason)
   // A document's response its page held back goes with the headers it has, and the facts behind it with it
-  for (const request of state.requests.values()) {
-    if (request.held?.place !== undefined && request.frame?.page === page) release(state, request)
-  }
+  releaseHeld(state, (_, held) => held?.page === page)
   const main = state.frames.get(page.targetId)
   if (main !== undefined) removeFrame(state, main, reason, evidence)
   for (const [key, pending] of state.pendingAttribution) {
