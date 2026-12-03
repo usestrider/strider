@@ -6,7 +6,8 @@
  * `CapturedResponse`, whose bytes outlive the page and which Effect's `HttpIncomingMessage` decoders read.
  *
  * A response is reported to the page and context whose request it answers: when it arrives, or, with a `body`,
- * once the body has loaded, up to `BodyLimit`, and been decoded.
+ * once the body has loaded, up to `BodyLimit`, and been decoded. The body of a response a route fulfilled is the
+ * body the route sent, read even where the browser keeps no copy or the page cancels the load.
  *
  * @stability unstable
  * @since 0.1.0
@@ -252,7 +253,8 @@ export interface CapturedResponse<B> extends NetworkResponse, HttpIncomingMessag
  * `body` gives the bytes received so far, then each chunk as it arrives, and ends when the response has loaded.
  * Chromium reports chunks as they arrive, except on a page whose bodies a decoded subscription or a recording also
  * keeps, where it gives the whole body as one chunk once it has loaded; Firefox and WebKit report none, so their
- * stream always does (`Browser.capabilities`, `network.bodyChunks`). It fails with `BodyUnavailable`:
+ * stream always does (`Browser.capabilities`, `network.bodyChunks`). A response a route fulfilled gives the body
+ * the route sent, as one chunk. It fails with `BodyUnavailable`:
  * `failed` when the load fails, `evicted` when the browser no longer holds the body, `overLimit` over `BodyLimit`,
  * `redirect` for a redirect hop, and `released` once the subscription's scope has closed or its access is released. No deadline bounds it, so a body that never ends, such as an event stream's,
  * can be read as it comes. Ending the stream early stops reading it.

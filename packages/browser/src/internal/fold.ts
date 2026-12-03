@@ -101,6 +101,11 @@ export interface Fold {
   readonly hop: (hop: NetworkRequest.HopId) => Option.Option<Model.HopEntry>
   /** See `Model.Model["issuedHop"]`. */
   readonly issuedHop: (hop: NetworkRequest.HopId) => Option.Option<Deferred.Deferred<Model.IssuedHop>>
+  /**
+   * Keeps the body a route fulfills a hop with, or forgets it when the decision wasn't applied: on the hop, or until
+   * its request event comes.
+   */
+  readonly fulfilled: (hop: NetworkRequest.HopId, body: Option.Option<Uint8Array>) => void
   readonly lost: Deferred.Deferred<void>
 
   // Commands
@@ -250,6 +255,13 @@ export const make = Effect.fnUntraced(function*(options: {
     if (waiting === undefined) return
     issued.delete(hop)
     Deferred.doneUnsafe(waiting, Effect.succeed(settled))
+  }
+  // Bodies routes fulfilled hops with before the hops' request events, bounded as the hops are
+  const fulfilledEarly = new Map<NetworkRequest.HopId, Uint8Array>()
+  const takeFulfilled = (hop: NetworkRequest.HopId) => {
+    const body = fulfilledEarly.get(hop)
+    fulfilledEarly.delete(hop)
+    return Option.fromUndefinedOr(body)
   }
   const realmDocuments = new Map<Target.RealmId, Target.DocumentId>()
   /** Each window realm's frame, which a page script's connection reports came from. */
@@ -1065,6 +1077,8 @@ export const make = Effect.fnUntraced(function*(options: {
             }),
             sentKnown: Deferred.makeUnsafe<void>(),
             end: Deferred.makeUnsafe<Model.HopEnd>(),
+            // A route can fulfill a request before its request event comes
+            fulfilled: takeFulfilled(fact.request.hop),
             page: owner.page,
             context: owner.context
           })
@@ -1416,6 +1430,19 @@ export const make = Effect.fnUntraced(function*(options: {
     response: (hop) => responses.get(hop),
     hop: (hop) => hops.get(hop),
     issuedHop: (hop) => Option.fromUndefinedOr(issued.get(hop)),
+    fulfilled: (id, body) => {
+      const hop = hops.get(id)
+      if (Option.isSome(hop)) {
+        hop.value.fulfilled = body
+        return
+      }
+      if (Option.isNone(body)) {
+        fulfilledEarly.delete(id)
+        return
+      }
+      fulfilledEarly.set(id, body.value)
+      if (fulfilledEarly.size > maxHops) fulfilledEarly.delete(fulfilledEarly.keys().next().value!)
+    },
     lost,
     context: (id, isDefault, created) => apply(ensureContext(id, isDefault, created)),
     configure: (context, settings) => apply(update(context.state, (state) => ({ ...state, settings }))),

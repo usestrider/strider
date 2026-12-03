@@ -544,6 +544,7 @@ describe("A HAR an export writes", () => {
       state: { get: Effect.succeed(state), changes: Stream.make(state), getUnsafe: () => state },
       sentKnown: Deferred.makeUnsafe<void>(),
       end: Deferred.makeUnsafe<Model.HopEnd>(),
+      fulfilled: Option.none(),
       page: Option.none(),
       context: Option.none()
     }

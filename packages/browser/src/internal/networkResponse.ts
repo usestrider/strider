@@ -228,7 +228,7 @@ const bodyError = (runtime: Runtime.Runtime, url: Url.Url, error: Adapter.Adapte
 const bodyChunks = (
   runtime: Runtime.Runtime,
   chunks: NonNullable<Adapter.AdapterConnection["responseBodyChunks"]>,
-  { response }: Model.ResponseEvent,
+  { hop, response }: Model.ResponseEvent,
   limit: number
 ): Stream.Stream<Uint8Array, NetworkResponse.ResponseError> => {
   const url = response.url
@@ -236,6 +236,13 @@ const bodyChunks = (
     return Stream.fail(unavailable(url, "redirect", "A redirect hop has no body; its next hop has one"))
   }
   return Stream.suspend(() => {
+    // A route's body, read from what the route sent, as `bodyBytes` reads it
+    if (Option.isSome(hop.fulfilled)) {
+      const bytes = hop.fulfilled.value
+      return bytes.length > limit
+        ? Stream.fail(unavailable(url, "overLimit", `The body is ${bytes.length} bytes, over BodyLimit's ${limit}`))
+        : Stream.succeed(bytes)
+    }
     let read = 0
     return chunks(response.hop).pipe(
       Stream.mapError((error) => bodyError(runtime, url, error)),
@@ -263,6 +270,8 @@ const bodyBytes = Effect.fnUntraced(function*(
   if (response.status >= 300 && response.status < 400 && response.headers["location"] !== undefined) {
     return yield* Effect.fail(unavailable(url, "redirect", "A redirect hop has no body; its next hop has one"))
   }
+  const overLimit = (bytes: number) =>
+    Effect.fail(unavailable(url, "overLimit", `The body is ${bytes} bytes, over BodyLimit's ${limit}`))
   const ended = yield* Option.match(wait, {
     onNone: () => Effect.map(Deferred.await(hop.end), Option.some),
     // On the browser's clock, which TestClock doesn't move (QUIRKS.md, Q235)
@@ -275,6 +284,12 @@ const bodyBytes = Effect.fnUntraced(function*(
       `The response didn't finish loading within ${Duration.format(Option.getOrThrow(wait))}, as a stream doesn't`
     ))
   }
+  // A route's body, read from what the route sent, however the hop ended: the browser doesn't always keep a body
+  // it was handed, and the page cancels some loads answered with an error status, as a stylesheet's
+  if (Option.isSome(hop.fulfilled)) {
+    const bytes = hop.fulfilled.value
+    return bytes.length > limit ? yield* overLimit(bytes.length) : bytes
+  }
   const end = ended.value
   if (end._tag === "Failed") {
     return yield* Effect.fail(
@@ -285,8 +300,6 @@ const bodyBytes = Effect.fnUntraced(function*(
     return yield* Effect.fail(unavailable(url, "evicted", "Too many requests were in flight to keep this one"))
   }
   // The body as transferred, where the backend counts it apart from the headers; otherwise as read, below
-  const overLimit = (bytes: number) =>
-    Effect.fail(unavailable(url, "overLimit", `The body is ${bytes} bytes, over BodyLimit's ${limit}`))
   if (Option.isSome(end.bodyBytes) && end.bodyBytes.value > limit) return yield* overLimit(end.bodyBytes.value)
   const bytes = yield* runtime.model.adapter.responseBody(response.hop).pipe(
     Effect.mapError((error) => bodyError(runtime, url, error))

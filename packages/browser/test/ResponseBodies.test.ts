@@ -56,15 +56,22 @@ const setup = (
     } as unknown as Model.PageEntry,
     runtime: { backend: "test", model: { adapter } } as unknown as Runtime.Runtime
   })
-  const publish = Effect.gen(function*() {
+  const publishWith = Effect.fnUntraced(function*(
+    ended: Model.HopEnd = {
+      _tag: "Finished",
+      transferBytes: Option.some(1),
+      bodyBytes: Option.some(1)
+    } as Model.HopEnd,
+    fulfilled: Option.Option<Uint8Array> = Option.none()
+  ) {
     const end = yield* Deferred.make<Model.HopEnd>()
-    yield* Deferred.succeed(
-      end,
-      { _tag: "Finished", transferBytes: Option.some(1), bodyBytes: Option.some(1) } as Model.HopEnd
-    )
-    Events.publish(channel, { response, hop: { request: { method: "GET" }, end } as unknown as Model.HopEntry })
+    yield* Deferred.succeed(end, ended)
+    Events.publish(channel, {
+      response,
+      hop: { request: { method: "GET" }, end, fulfilled } as unknown as Model.HopEntry
+    })
   })
-  return { page, publish, declarations, released: () => released }
+  return { page, publish: publishWith(), publishWith, declarations, released: () => released }
 }
 
 const bytes = Effect.succeed(new TextEncoder().encode("owned"))
@@ -239,3 +246,41 @@ it.live("releases an active chunk reader from a response stream when its subscri
     assert.strictEqual(world.released(), 1)
     yield* Deferred.await(cancelled).pipe(Effect.timeout("500 millis"))
   })))
+
+describe("the body of a response a route fulfilled", () => {
+  const asked = Effect.die("the browser was asked for the body")
+  const sent = Option.some(new TextEncoder().encode("from the route"))
+  const failed = { _tag: "Failed", error: "net::ERR_ABORTED", canceled: true } as Model.HopEnd
+
+  it.live("is the route's bytes, without asking the browser, even when the page canceled the load", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const world = setup(asked, Option.none())
+      const wait = yield* NetworkResponse.next(world.page, { url: "**/data", body: (message) => message.text })
+      yield* world.publishWith(failed, sent)
+      assert.strictEqual((yield* wait).body, "from the route")
+    })))
+
+  it.live("is the route's bytes as one chunk when streamed", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const world = setup(asked, Option.none(), undefined, () => Stream.die("the browser was asked for chunks"))
+      const responses = yield* NetworkResponse.stream(world.page, { url: "**/data", body: "stream" })
+      yield* world.publishWith(failed, sent)
+      const captured = Option.getOrThrow(yield* Stream.runHead(responses))
+      const chunks = yield* Stream.runCollect(captured.body)
+      assert.deepStrictEqual(Array.from(chunks), [sent.pipe(Option.getOrThrow)])
+    })))
+
+  it.live("is refused over BodyLimit", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const world = setup(asked, Option.none())
+      const wait = yield* NetworkResponse.next(world.page, { url: "**/data", body: (message) => message.text }).pipe(
+        NetworkResponse.withBodyLimit("4 bytes")
+      )
+      yield* world.publishWith(undefined, sent)
+      const error = yield* Effect.flip(wait)
+      assert.strictEqual(
+        error._tag === "ResponseError" && error.reason._tag === "BodyUnavailable" && error.reason.why,
+        "overLimit"
+      )
+    })))
+})

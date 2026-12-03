@@ -231,8 +231,13 @@ const decideByRoutes = Effect.fnUntraced(function*(
       continue
     }
     if (answer._tag === "Decided") {
+      // Kept before it is sent, so a body read the hop's end wakes finds it: the browser doesn't always keep a
+      // fulfilled body, nor read one the page cancels, as it does a stylesheet answered with an error status
+      const fulfilled = answer.decision._tag === "Fulfill"
+      if (fulfilled) fold.fulfilled(paused.request.hop, Option.some(answer.decision.body))
       const sent = yield* Effect.exit(adapter.resolve(obligation, answer.decision))
       if (Exit.isSuccess(sent)) return
+      if (fulfilled) fold.fulfilled(paused.request.hop, Option.none())
       // A request that ended has nothing left to decide; one the backend refused a decision for still waits for
       // one, so it gets the default
       const why = refused(sent)
