@@ -11,7 +11,7 @@
       "url": "/docs/api/browser/NetworkResponse#NetworkResponse"
     }
   ],
-  "notes": "Headers are Effect Headers; lookup is through its operations.",
+  "notes": "`headerFields` lists each field as the browser reports it, in order, a repeated name once per time; WebKit reports repeats joined, and only its Set-Cookie is split back into a field per cookie.",
   "capabilities": [],
   "audit": {
     "sources": [

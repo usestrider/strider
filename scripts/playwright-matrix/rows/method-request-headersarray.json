@@ -7,11 +7,16 @@
   "api": [
     {
       "module": "NetworkRequest",
+      "symbol": "NetworkRequest",
+      "url": "/docs/api/browser/NetworkRequest#NetworkRequest"
+    },
+    {
+      "module": "NetworkRequest",
       "symbol": "headersSent",
       "url": "/docs/api/browser/NetworkRequest#headersSent"
     }
   ],
-  "notes": "Read confirmed sent headers and use Effect Headers for lookup.",
+  "notes": "`headerFields` lists the request event's fields in order, which on Chromium and WebKit leave out what the network adds, such as Cookie; `headersSent` gives the confirmed sent headers as one joined value per name, not a list.",
   "capabilities": [
     "network.headersSent"
   ],

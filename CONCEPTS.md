@@ -232,10 +232,12 @@ interface RequestSnapshot {
     | { _tag: "Script"; stackTrace: Array<StackFrame> }  // innermost first, 1-based
     | { _tag: "Preflight" } | { _tag: "Other" }>
   readonly method: HttpMethod; readonly url: Url; readonly headers: Headers   // classified values are Redacted
+  readonly headerFields: ReadonlyArray<{ name: string; value: string }>   // in order, a repeated name once per time; headers joins them
   readonly resourceType: ResourceType
 }
 interface ResponseSnapshot {
   readonly hop: RequestHopId; readonly status: StatusCode; readonly url: Url; readonly headers: Headers
+  readonly headerFields: ReadonlyArray<{ name: string; value: string }>   // likewise
   readonly servedBy: "network" | "cache" | "serviceWorker" | "cacheOrServiceWorker" | "route" | "unknown"   // what answered
   readonly serverAddress: Option<{ ip: string; port: number }>   // where the backend reports it with the response
   readonly securityDetails: Option<SecurityDetails>     // TLS connection and certificate; None for plain HTTP
