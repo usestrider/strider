@@ -1216,7 +1216,8 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
             }
           }
           const budget = record.budget
-          const found = yield* Runtime.element(owner.runtime, owner.page, this.steps, id, budget.at).pipe(
+          // A label stands for its file input
+          const found = yield* Runtime.element(owner.runtime, owner.page, this.steps, id, budget.at, true).pipe(
             Effect.mapError((failure) => this.sendFailure("Locator.setInputFiles", failure, record))
           )
           // The input went between the checks and now: check again

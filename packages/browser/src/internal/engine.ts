@@ -3072,11 +3072,10 @@ export function engine(render: (root: SnapNode) => string) {
     return element
   }
 
-  // Enabled as a user sees it: an element is enabled only when it and its enclosing control both are, so a span inside
-  // a disabled button is disabled, and a disabled option stays disabled whatever encloses its select
-  const enabledControl = (element: Element): boolean => enabled(element) && enabled(flatEnclosingControl(element))
-
-  const textSelectionTarget = (element: Element): Element => {
+  // The element whose state a read and a form action use: a label stands for its control. Fields, links, buttons,
+  // ARIA buttons, checkboxes and radios, and editable content stand for themselves; anything else in a label stands
+  // for the label's control.
+  const controlTarget = (element: Element): Element => {
     let target = enclosingControl(element)
     if (
       !dom.matches(
@@ -3089,6 +3088,25 @@ export function engine(render: (root: SnapNode) => string) {
     }
     return target
   }
+
+  const enabledHere = (element: Element): boolean => enabled(element) && enabled(flatEnclosingControl(element))
+
+  // Enabled as a user sees it: an element is enabled only when it, its enclosing control, and the control a label
+  // stands for all are, so a span inside a disabled button is disabled, a label of a disabled input is disabled, and a
+  // disabled option stays disabled whatever encloses its select
+  const enabledControl = (element: Element): boolean => {
+    const control = controlTarget(element)
+    return enabledHere(element) && (control === element || enabledHere(control))
+  }
+
+  /** The Editable predicate on the control an element stands for: an editable kind, enabled and not read-only. */
+  const editableControl = (element: Element): boolean => {
+    const control = controlTarget(element)
+    return editableKind(control) && enabled(control) && !readOnly(control)
+  }
+
+  // An ARIA checkable label keeps its own state; another label stands for its control
+  const checkedTarget = (element: Element): Element => checkedOf(element) === null ? controlTarget(element) : element
 
   /** Association stays in the DOM; slots can add refusals without choosing another label. */
   const checkableForAction = (element: Element): Element | null => {
@@ -3698,11 +3716,12 @@ export function engine(render: (root: SnapNode) => string) {
     const proceed = (clipped: boolean): Response | undefined => {
       // What no waiting mends fails at once
       if (element !== undefined) {
-        if (request.checks.editable && !editableKind(element)) {
+        const control = controlTarget(element)
+        if (request.checks.editable && !editableKind(control)) {
           return { _tag: "Final", final: { _tag: "NotEditable", element: describe(element) } }
         }
         if (
-          (action._tag === "Checked" && checkedOf(element) === null) ||
+          (action._tag === "Checked" && checkedOf(checkedTarget(element)) === null) ||
           (action._tag === "Point" && action.checked === true && checkableForAction(element) === null)
         ) {
           return {
@@ -3714,10 +3733,10 @@ export function engine(render: (root: SnapNode) => string) {
             }
           }
         }
-        if (action._tag === "Select" && !(element instanceof HTMLSelectElement)) {
+        if (action._tag === "Select" && !(control instanceof HTMLSelectElement)) {
           return { _tag: "Final", final: { _tag: "WrongElement", expected: "a <select>", element: describe(element) } }
         }
-        if (action._tag === "FileInput" && !(element instanceof HTMLInputElement && element.type === "file")) {
+        if (action._tag === "FileInput" && !(control instanceof HTMLInputElement && control.type === "file")) {
           return {
             _tag: "Final",
             final: { _tag: "WrongElement", expected: "a file input", element: describe(element) }
@@ -3738,7 +3757,7 @@ export function engine(render: (root: SnapNode) => string) {
             !enabledControl(checkableForAction(element) ?? element))
         )
       ) reason = { _tag: "Disabled" }
-      else if (checks.editable && readOnly(element)) reason = { _tag: "ReadOnly" }
+      else if (checks.editable && readOnly(controlTarget(element))) reason = { _tag: "ReadOnly" }
       else if (checks.notInert && (inert = inertReason(element)) !== null) reason = inert
       else if (checks.inViewport && (visibleFragment(element, request.clip) === null || clipped)) {
         reason = { _tag: "OutsideViewport" }
@@ -3775,7 +3794,8 @@ export function engine(render: (root: SnapNode) => string) {
         }
       }
       if (reason === null && element !== undefined && action._tag === "Select") {
-        const options = Array.from(element instanceof HTMLSelectElement ? element.options : [])
+        const select = controlTarget(element)
+        const options = Array.from(select instanceof HTMLSelectElement ? select.options : [])
         const missing = action.choices.find((choice) =>
           !options.some((option, index) => optionMatches(option, index, choice))
         )
@@ -3794,10 +3814,13 @@ export function engine(render: (root: SnapNode) => string) {
       if (reason === null && element !== undefined) {
         if (
           request.apply && action._tag === "Fill" && dom.designMode(document) === "on" &&
-          !(element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement)
+          !(controlTarget(element) instanceof HTMLInputElement || controlTarget(element) instanceof HTMLTextAreaElement)
         ) {
           const active = deepActive()
-          if (active !== element && (active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement)) {
+          if (
+            active !== controlTarget(element) &&
+            (active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement)
+          ) {
             noteAction(state, { _tag: "PreparingFocus", from: describe(active) })
             active.blur()
             // Blur handlers can replace the target or change any effective check. Resolve and check again
@@ -3918,7 +3941,7 @@ export function engine(render: (root: SnapNode) => string) {
         return { ...answer, point, draggable }
       }
       case "Checked":
-        return { ...answer, checked: checkedOf(element) }
+        return { ...answer, checked: checkedOf(checkedTarget(element)) }
       case "Blur":
         const blur = blurOf(element)
         if (blur === undefined) {
@@ -3935,7 +3958,7 @@ export function engine(render: (root: SnapNode) => string) {
     if (!apply) return answer
     switch (action._tag) {
       case "SelectText": {
-        const target = textSelectionTarget(element)
+        const target = controlTarget(element)
         if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement) {
           target.select()
           target.focus()
@@ -3958,7 +3981,9 @@ export function engine(render: (root: SnapNode) => string) {
         dom.scrollIntoView(element, { block: "center", inline: "center", behavior: "instant" })
         return answer
       case "Fill": {
-        if (invalidNumberFill(element, action.value)) {
+        // The field a label stands for takes the value; the label keeps the visibility check
+        const field = controlTarget(element)
+        if (invalidNumberFill(field, action.value)) {
           return { _tag: "Final", final: { _tag: "Refused", element: describe(element), value: action.value } }
         }
         const recheckFill = (): Response | { readonly _tag: "Retry"; readonly reason: NotReady } | undefined => {
@@ -3966,50 +3991,50 @@ export function engine(render: (root: SnapNode) => string) {
           clearTreeCaches()
           let reason: NotReady | null = null
           if (checks.visible && !rendered(element, false)) reason = { _tag: "NotVisible" }
-          else if (checks.enabled && !enabled(element)) reason = { _tag: "Disabled" }
-          else if (checks.editable && readOnly(element)) reason = { _tag: "ReadOnly" }
-          else if (checks.notInert) reason = inertReason(element)
+          else if (checks.enabled && !enabled(field)) reason = { _tag: "Disabled" }
+          else if (checks.editable && readOnly(field)) reason = { _tag: "ReadOnly" }
+          else if (checks.notInert) reason = inertReason(field)
           return reason === null ? undefined : { _tag: "Retry", reason }
         }
-        if (settable(element)) {
-          if (fillCandidate(element, action.value) === undefined) {
+        if (settable(field)) {
+          if (fillCandidate(field, action.value) === undefined) {
             return { _tag: "Final", final: { _tag: "Refused", element: describe(element), value: action.value } }
           }
-          element.focus()
+          field.focus()
           const focused = recheckFill()
           if (focused !== undefined) return focused
           // Focus handlers can change the type or its constraints. Use the current state before writing.
-          if (TYPED.has(element.type)) {
-            if (invalidNumberFill(element, action.value)) {
+          if (TYPED.has(field.type)) {
+            if (invalidNumberFill(field, action.value)) {
               return { _tag: "Final", final: { _tag: "Refused", element: describe(element), value: action.value } }
             }
-            selectContents(element)
+            selectContents(field)
             return recheckFill() ?? { ...answer, fill: "type" }
           }
-          const candidate = fillCandidate(element, action.value)
+          const candidate = fillCandidate(field, action.value)
           if (candidate === undefined) {
             return { _tag: "Final", final: { _tag: "Refused", element: describe(element), value: action.value } }
           }
-          element.value = candidate.value
-          fire(element, "input")
-          fire(element, "change")
+          field.value = candidate.value
+          fire(field, "input")
+          fire(field, "change")
           return { ...answer, fill: "set" }
         }
-        selectContents(element as HTMLElement)
+        selectContents(field as HTMLElement)
         // Focus and selection handlers can remove readiness before insertion.
-        if (checks.editable && !editableKind(element)) {
+        if (checks.editable && !editableKind(field)) {
           return { _tag: "Final", final: { _tag: "NotEditable", element: describe(element) } }
         }
         return recheckFill() ?? {
           ...answer,
           fill: dom.designMode(document) === "on" &&
-              !(element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement) ?
+              !(field instanceof HTMLInputElement || field instanceof HTMLTextAreaElement) ?
             "guarded" :
             "type"
         }
       }
       case "Select": {
-        const select = element as HTMLSelectElement
+        const select = controlTarget(element) as HTMLSelectElement
         const chosen = new Set<HTMLOptionElement>()
         for (const [index, option] of Array.from(select.options).entries()) {
           const matches = action.choices.some((choice) => optionMatches(option, index, choice))
@@ -4050,7 +4075,7 @@ export function engine(render: (root: SnapNode) => string) {
           ? { _tag: "Read", value: dom.innerText(element as HTMLElement) }
           : wrong("an HTML element")
       case "Value": {
-        const value = valueOf(element)
+        const value = valueOf(controlTarget(element))
         return value === null ? wrong("an input, a textarea, or a select") : { _tag: "Read", value }
       }
       case "Html":
@@ -4058,11 +4083,11 @@ export function engine(render: (root: SnapNode) => string) {
       case "Attribute":
         return { _tag: "Read", value: dom.getAttribute(element, request.read.name) }
       case "Editable":
-        return { _tag: "Read", value: editableKind(element) && enabled(element) && !readOnly(element) }
+        return { _tag: "Read", value: editableControl(element) }
       case "Enabled":
         return { _tag: "Read", value: enabledControl(element) }
       case "Checked": {
-        const control = request.read.followLabel ? checkableForAction(element) : element
+        const control = request.read.followLabel ? checkableForAction(element) : checkedTarget(element)
         const checked = control === null ? null : checkedOf(control)
         if (
           request.read.uncheck && checked === true && control instanceof HTMLInputElement && control.type === "radio"
@@ -4209,7 +4234,7 @@ export function engine(render: (root: SnapNode) => string) {
         return { passed: !enabledControl(element), observed: enabledControl(element) ? "enabled" : "disabled" }
       case "Checked": {
         // Checked and unchecked read what isChecked reads; a mixed state is observed as indeterminate either way
-        const { checked, state } = checkedState(element)
+        const { checked, state } = checkedState(checkedTarget(element))
         return {
           passed: expectation.expected === "indeterminate"
             ? state === "mixed"
@@ -4234,7 +4259,7 @@ export function engine(render: (root: SnapNode) => string) {
         return { passed: empty, observed: empty ? "empty" : "not empty" }
       }
       case "Editable": {
-        const editable = editableKind(element) && enabled(element) && !readOnly(element)
+        const editable = editableControl(element)
         return { passed: editable, observed: editable ? "editable" : "not editable" }
       }
       case "Role": {
@@ -4254,7 +4279,7 @@ export function engine(render: (root: SnapNode) => string) {
         return { passed: expectation.not ? !matches : matches, observed: text }
       }
       case "Values": {
-        const control = textSelectionTarget(element)
+        const control = controlTarget(element)
         if (!(control instanceof HTMLSelectElement) || !control.multiple) {
           return { passed: false, observed: "not a select element with a multiple attribute" }
         }
@@ -4266,7 +4291,7 @@ export function engine(render: (root: SnapNode) => string) {
         }
       }
       case "Value": {
-        const value = valueOf(element)
+        const value = valueOf(controlTarget(element))
         const matcher = expectation.expected
         return {
           passed: value !== null &&
@@ -5319,6 +5344,8 @@ export function engine(render: (root: SnapNode) => string) {
       readonly scroll?: boolean
       /** For an iframe: answer it with its identity, `[element, identity]`, which later requests check. */
       readonly identify?: boolean
+      /** Answer the control the element stands for, as a form action acts on: a label's control. */
+      readonly control?: boolean
     }
     clearTreeCaches()
     let found: Array<Element>
@@ -5354,6 +5381,7 @@ export function engine(render: (root: SnapNode) => string) {
     if (request.scroll === true && !inViewport(one)) {
       dom.scrollIntoView(one, { block: "center", inline: "center", behavior: "instant" })
     }
+    if (request.control === true) return controlTarget(one)
     return request.identify === true ? [one, frameIdentity(one)] : one
   }
 
