@@ -361,9 +361,16 @@ export interface RequestEntry {
   readonly sentBodies: Array<{ readonly hasBody: boolean; readonly carried: Option.Option<Uint8Array> }>
   /**
    * A response that said `hasExtraInfo`, held until its `ExtraInfo` arrives, with the facts that came after it
-   * (QUIRKS.md, Q158).
+   * (QUIRKS.md, Q158). A document's also takes its place before its navigation's commit or end (`place`), where
+   * every later fact waits for it.
    */
-  held: { readonly response: Network.Response; readonly after: Array<() => void> } | undefined
+  held:
+    | {
+      readonly response: Network.Response
+      readonly after: Array<() => void>
+      place: ((first: () => void) => void) | undefined
+    }
+    | undefined
 }
 
 export type ObligationEntry =

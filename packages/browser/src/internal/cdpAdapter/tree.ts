@@ -11,7 +11,7 @@ import type * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import * as Urls from "../urls.ts"
 import * as HostBridge from "./hostBridge.ts"
-import { releaseDocument } from "./responses.ts"
+import { holdForDocument, release } from "./responses.ts"
 import {
   ContextEntry,
   contextKey,
@@ -59,7 +59,7 @@ export const endNavigation = (
 ) => {
   if (navigation.ended) return
   Kit.endNavigation(state.buffer, navigation, outcome, evidence, (navigation) => {
-    releaseDocument(state, navigation)
+    holdForDocument(state, navigation)
     navigation.frame.navigations.delete(navigation.loaderId)
     // A later commit under the same loader id, such as a restore, mustn't find this one
     if (state.navigations.get(navigation.loaderId) === navigation) state.navigations.delete(navigation.loaderId)
@@ -135,6 +135,10 @@ export const endPage = (state: State, page: PageEntry, reason: L1Target.CloseRea
   if (page.ended) return
   page.ended = true
   state.endedPages.set(page.id, reason)
+  // A document's response its page held back goes with the headers it has, and the facts behind it with it
+  for (const request of state.requests.values()) {
+    if (request.held?.place !== undefined && request.frame?.page === page) release(state, request)
+  }
   const main = state.frames.get(page.targetId)
   if (main !== undefined) removeFrame(state, main, reason, evidence)
   for (const [key, pending] of state.pendingAttribution) {
@@ -174,7 +178,7 @@ export const commit = (
   navigation: NavigationEntry | undefined,
   evidence: string
 ): DocumentEntry => {
-  releaseDocument(state, navigation)
+  holdForDocument(state, navigation)
   // Children of the document being replaced end with it: CDP doesn't say so (probe 8)
   for (const child of Array.from(frame.children)) {
     removeFrame(state, child, new L1Target.FrameDetached({}), "cdp: the parent's document was replaced")

@@ -1,7 +1,8 @@
 /**
  * Responses, reported with the headers the network received: a response that says `ExtraInfo` will follow is held
- * until it does, with the facts after it (QUIRKS.md, Q158), and goes with the headers it has when its request or
- * its navigation ends first.
+ * until it does, with the facts after it (QUIRKS.md, Q158), and goes with the headers it has when its request ends
+ * first. A document's response comes before its navigation's commit and end, which wait for it with every fact
+ * after them.
  */
 import * as Option from "effect/Option"
 import type * as Network from "../../cdp/Network.ts"
@@ -69,16 +70,21 @@ export const release = (state: State, request: RequestEntry) => {
   const held = request.held
   if (held === undefined) return
   request.held = undefined
-  emitResponse(state, request, held.response)
-  for (const report of held.after) report()
+  const report = () => {
+    emitResponse(state, request, held.response)
+    for (const report of held.after) report()
+  }
+  if (held.place !== undefined) held.place(report)
+  else report()
 }
 
 /**
- * A navigation's response comes before its end and its document's commit, as the model expects: a response
- * still waiting for its headers then goes with the ones it has (QUIRKS.md, Q158).
+ * A navigation's response comes before its end and its document's commit, as the model expects: a response still
+ * waiting for its headers takes its place here, and the facts after it, the commit's first, wait until it is
+ * reported, by its `ExtraInfo`, its request's end or failure, its page's end, or its retirement (QUIRKS.md, Q158).
  */
-export const releaseDocument = (state: State, navigation: NavigationEntry | undefined) => {
+export const holdForDocument = (state: State, navigation: NavigationEntry | undefined) => {
   const hop = navigation?.documentHop
-  const request = hop === undefined ? undefined : state.hops.get(hop)
-  if (request !== undefined) release(state, request)
+  const held = hop === undefined ? undefined : state.hops.get(hop)?.held
+  if (held !== undefined && held.place === undefined) held.place = state.buffer.hold()
 }

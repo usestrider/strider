@@ -282,58 +282,103 @@ const landedAs = (served?: { readonly hasExtraInfo: boolean; readonly fromDiskCa
 const landed = landedAs()
 
 describe("CdpAdapter headers of a document response", () => {
+  const url = `${origin}/cookie`
+
+  // A document whose response says its `ExtraInfo` will follow, committed before it comes
+  const committedAhead = Effect.gen(function*() {
+    const { facts, state, target } = yield* withPage()
+    const handlers = Navigation.register(Network.register(Kit.handlers<State.Event>()))
+    const event = { state, target, received: 0 }
+    const apply = (method: string, params: unknown) => handlers.apply(method, params, event)
+    apply("Page.frameStartedNavigating", { frameId: "T1", url, loaderId: "L1", navigationType: "differentDocument" })
+    apply("Network.requestWillBeSent", {
+      ...sent(url),
+      requestId: "L1",
+      documentURL: url,
+      initiator: { type: "other" },
+      type: "Document"
+    })
+    apply("Network.responseReceived", {
+      ...landed,
+      requestId: "L1",
+      type: "Document",
+      response: { ...landed.response, url, headers: { "content-type": "text/html" }, mimeType: "text/html" }
+    })
+    apply("Page.frameNavigated", {
+      frame: {
+        id: "T1",
+        loaderId: "L1",
+        url,
+        domainAndRegistry: "",
+        securityOrigin: origin,
+        mimeType: "text/html",
+        secureContextType: "InsecureScheme",
+        crossOriginIsolatedContextType: "NotIsolated",
+        gatedAPIFeatures: []
+      },
+      type: "Navigation"
+    })
+    apply("Page.loadEventFired", { timestamp: 0 })
+    yield* state.buffer.flush
+    return { apply, facts, state }
+  })
+
+  const tags = (facts: ReadonlyArray<{ readonly _tag: string }>) =>
+    facts.map((fact) => fact._tag).filter((tag) =>
+      tag === "ResponseReceived" || tag === "DocumentCommitted" || tag === "NavigationEnded" ||
+      tag === "RequestFinished" || tag === "RequestFailed"
+    )
+
+  const responses = (facts: ReadonlyArray<Adapter.Fact>) =>
+    facts.flatMap((fact) => fact._tag === "ResponseReceived" ? [fact.response] : [])
+
   // Chromium can send a document response's ExtraInfo, with its `Set-Cookie`, after the document commits: seen on
   // macOS Chrome for Testing 155, where `responseReceivedExtraInfo` came 11 ms after `Page.frameNavigated`
   it.effect("gives a document its Set-Cookie when the ExtraInfo comes after the commit", () =>
     Effect.gen(function*() {
-      const { facts, state, target } = yield* withPage()
-      const handlers = Navigation.register(Network.register(Kit.handlers<State.Event>()))
-      const event = { state, target, received: 0 }
-      const url = `${origin}/cookie`
-      handlers.apply("Page.frameStartedNavigating", {
-        frameId: "T1",
-        url,
-        loaderId: "L1",
-        navigationType: "differentDocument"
-      }, event)
-      handlers.apply("Network.requestWillBeSent", {
-        ...sent(url),
-        requestId: "L1",
-        documentURL: url,
-        initiator: { type: "other" },
-        type: "Document"
-      }, event)
-      handlers.apply("Network.responseReceived", {
-        ...landed,
-        requestId: "L1",
-        type: "Document",
-        response: { ...landed.response, url, headers: { "content-type": "text/html" }, mimeType: "text/html" }
-      }, event)
-      handlers.apply("Page.frameNavigated", {
-        frame: {
-          id: "T1",
-          loaderId: "L1",
-          url,
-          domainAndRegistry: "",
-          securityOrigin: origin,
-          mimeType: "text/html",
-          secureContextType: "InsecureScheme",
-          crossOriginIsolatedContextType: "NotIsolated",
-          gatedAPIFeatures: []
-        },
-        type: "Navigation"
-      }, event)
-      handlers.apply("Network.requestWillBeSentExtraInfo", { ...sentAs({}), requestId: "L1" }, event)
-      handlers.apply("Network.responseReceivedExtraInfo", {
+      const { apply, facts, state } = yield* committedAhead
+      // The commit and what follows it wait for the response
+      assert.deepStrictEqual(tags(facts), [])
+      apply("Network.requestWillBeSentExtraInfo", { ...sentAs({}), requestId: "L1" })
+      apply("Network.responseReceivedExtraInfo", {
         ...received(200, { "content-type": "text/html", "set-cookie": "flavor=oat; Path=/" }),
         requestId: "L1"
-      }, event)
+      })
       yield* state.buffer.flush
-      const committed = facts.findIndex((fact) => fact._tag === "DocumentCommitted")
-      const responses = facts.flatMap((fact) => fact._tag === "ResponseReceived" ? [fact.response] : [])
-      assert.notStrictEqual(committed, -1)
-      assert.strictEqual(responses.length, 1)
-      assert.strictEqual(responses[0]!.headers["set-cookie"], "flavor=oat; Path=/")
+      assert.deepStrictEqual(tags(facts), ["ResponseReceived", "DocumentCommitted", "NavigationEnded"])
+      assert.strictEqual(responses(facts)[0]!.headers["set-cookie"], "flavor=oat; Path=/")
+    }).pipe(Effect.scoped))
+
+  it.effect("reports a held document response before its commit when its request fails", () =>
+    Effect.gen(function*() {
+      const { apply, facts, state } = yield* committedAhead
+      apply("Network.loadingFailed", { requestId: "L1", timestamp: 0, type: "Document", errorText: "net::ERR_ABORTED" })
+      yield* state.buffer.flush
+      assert.deepStrictEqual(tags(facts), ["ResponseReceived", "DocumentCommitted", "NavigationEnded", "RequestFailed"])
+      assert.strictEqual(responses(facts)[0]!.headers["set-cookie"], undefined)
+    }).pipe(Effect.scoped))
+
+  it.effect("reports a held document response before its commit when its load finishes first", () =>
+    Effect.gen(function*() {
+      const { apply, facts, state } = yield* committedAhead
+      apply("Network.loadingFinished", { requestId: "L1", timestamp: 0, encodedDataLength: 20 })
+      yield* state.buffer.flush
+      assert.deepStrictEqual(tags(facts), [
+        "ResponseReceived",
+        "RequestFinished",
+        "DocumentCommitted",
+        "NavigationEnded"
+      ])
+      // An ExtraInfo that comes after it still reports the hop's headers
+      apply("Network.responseReceivedExtraInfo", {
+        ...received(200, { "content-type": "text/html", "set-cookie": "flavor=oat; Path=/" }),
+        requestId: "L1"
+      })
+      yield* state.buffer.flush
+      assert.strictEqual(responses(facts).length, 1)
+      assert.isTrue(
+        facts.some((fact) => fact._tag === "HopHeaders" && fact.headers["set-cookie"] === "flavor=oat; Path=/")
+      )
     }).pipe(Effect.scoped))
 })
 
