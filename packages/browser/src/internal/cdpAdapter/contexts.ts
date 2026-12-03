@@ -124,7 +124,10 @@ export const createUserContext = Effect.fnUntraced(function*(state: State, optio
     Target.createBrowserContext({
       disposeOnDetach: !options.reclaimable,
       ...(Option.isSome(options.proxy)
-        ? { proxyServer: Proxy.endpoint(options.proxy.value), proxyBypassList: options.proxy.value.bypass.join(",") }
+        ? {
+          proxyServer: Proxy.endpoint(options.proxy.value),
+          proxyBypassList: ChromiumLauncher.proxyBypass(options.proxy.value).join(",")
+        }
         : certificateProxy !== undefined
         // HTTPS and WebSocket over TLS only, loopback included, so local sites get the certificate too
         ? { proxyServer: `https=127.0.0.1:${certificateProxy}`, proxyBypassList: "<-loopback>" }
