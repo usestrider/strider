@@ -263,6 +263,8 @@ export interface NavigationEntry extends Kit.NavigationNode {
 /** A hop's headers as the network sent or received them, from an `ExtraInfo` event. */
 export interface ExtraInfo {
   readonly statusCode?: number | undefined
+  /** A response's status text, from the status line of the headers as received, where the event carried them. */
+  readonly statusText?: string | undefined
   readonly phase: "request" | "response"
   readonly headers: Network.Headers
 }
@@ -306,6 +308,11 @@ export const dropPending = (state: State, key: string, targetClosed = false) => 
 export interface RequestEntry {
   readonly id: NetworkRequest.Id
   readonly target: TargetEntry
+  /**
+   * The target whose session its response came on, which keeps its body, where that isn't `target`: a dedicated
+   * worker's, for its script (`requestKeyOf`).
+   */
+  responder?: TargetEntry | undefined
   readonly requestId: string
   redirects: number
   hop: NetworkRequest.HopId
@@ -645,6 +652,21 @@ export const dispatchContext = (state: State, target: TargetEntry | undefined): 
 export const contextKey = (target: TargetEntry, contextId: number) => `${target.session.key ?? ""}|${contextId}`
 
 export const requestKey = (target: TargetEntry, requestId: string) => `${target.session.key ?? ""}|${requestId}`
+
+/**
+ * The key of the request a `Network` event on `target` names by `networkId`: the target's own; or, for a dedicated
+ * worker, the request the target it was attached through, its page's or an out-of-process frame's, sent under that
+ * id. Chromium sends a dedicated worker's script request, and its `ExtraInfo`, on that target's session, and the
+ * script's response, data and end on the worker's own, under the same id (recorded, Chromium 155).
+ */
+export const requestKeyOf = (state: State, target: TargetEntry, networkId: string) => {
+  const key = requestKey(target, networkId)
+  if (target.kind !== "worker" || state.requests.has(key)) return key
+  const opener = target.attachedBy ?? target.page?.target
+  if (opener === undefined) return key
+  const opened = requestKey(opener, networkId)
+  return state.requests.has(opened) ? opened : key
+}
 
 /**
  * What a request's `Network` id is unique within for credentials: its page, whose own and whose dedicated

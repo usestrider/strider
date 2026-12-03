@@ -34,6 +34,7 @@ import {
   type RequestEntry,
   requestInitiator,
   requestKey,
+  requestKeyOf,
   type State,
   streamOwner,
   type TargetEntry,
@@ -186,15 +187,16 @@ const dropCarried = (state: State, networkId: string) => {
 
 /** Ends a request as failed, as the browser's `Network.loadingFailed` reports it; a request already ended stays so. */
 const fail = (state: State, target: TargetEntry, requestId: string, errorText: string, canceled: boolean) => {
+  const key = requestKeyOf(state, target, requestId)
   dropCarried(state, requestId)
-  dropPending(state, requestKey(target, requestId))
+  dropPending(state, key)
   state.credentialsAttempted.get(credentialsScope(target))?.delete(requestId)
-  state.answeredLocally.delete(requestKey(target, requestId))
+  state.answeredLocally.delete(key)
   for (const [id, auth] of target.proxyAuth ?? []) {
     if (auth.networkId === requestId) target.proxyAuth!.delete(id)
   }
-  const routed = state.routeFailed.delete(requestKey(target, requestId))
-  const request = state.requests.get(requestKey(target, requestId))
+  const routed = state.routeFailed.delete(key)
+  const request = state.requests.get(key)
   if (request === undefined || Deferred.isDoneUnsafe(request.finished)) return
   request.frame?.page.context.requestTiming?.delete(request.hop)
   request.frame?.page.context.requestSizes?.delete(request.hop)
@@ -217,7 +219,7 @@ const fail = (state: State, target: TargetEntry, requestId: string, errorText: s
     at: Adapter.now()
   })
   Deferred.doneUnsafe(request.finished, Effect.fail(errorText))
-  state.retire(requestKey(target, requestId))
+  state.retire(key)
   const navigation = request.navigation
   if (navigation === undefined || navigation.ended || request.requestId !== navigation.loaderId) return
   navigation.failed = errorText
@@ -256,6 +258,142 @@ export const endLeftDocument = (state: State, frame: FrameEntry, loaderId: strin
   }
 }
 
+/**
+ * Ends a request's current hop as a redirect, with the response it got, and makes `next` its current hop. The
+ * redirect says whether `ExtraInfo` comes for the hop it ends.
+ */
+const redirect = (
+  state: State,
+  request: RequestEntry,
+  ended: {
+    readonly response: Network.Response
+    readonly hasExtraInfo: boolean
+    readonly timestamp: number | undefined
+  },
+  next: {
+    readonly url: string
+    readonly headers: Network.Headers
+    readonly body: RequestEntry["sentBodies"][number]
+    readonly attribution: RequestEntry["attribution"]
+  }
+) => {
+  if (ended.hasExtraInfo) expectExtraInfo(state, request, ["request", "response"])
+  else noExtraInfo(state, request)
+  const timing = request.frame?.page.context.requestTiming?.get(request.hop)
+  timing?.response(ended.response.timing)
+  if (ended.timestamp !== undefined) timing?.finish(ended.timestamp)
+  request.frame?.page.context.requestTiming?.delete(request.hop)
+  request.frame?.page.context.requestSizes?.delete(request.hop)
+  emitResponse(state, request, ended.response)
+  state.buffer.emit({ _tag: "RequestFinished", hop: request.hop, ...Sizes.unknown, at: Adapter.now() })
+  // The earlier hop's id stays, so a body read for it says it was a redirect (QUIRKS.md, Q39)
+  request.attribution = next.attribution
+  // A pause that came first named a first hop, which a redirect's hop isn't
+  withdrawHop(state, request.attribution)
+  request.servedFromCache = false
+  request.received = undefined
+  request.requestHeaders = next.headers
+  request.sentReported = false
+  request.redirects++
+  request.hop = state.ids.hop(request.id, request.redirects)
+  if (request.navigation !== undefined && request.requestId === request.navigation.loaderId) {
+    request.navigation.responded = false
+  }
+  request.url = next.url
+  request.sentBodies[request.redirects] = next.body
+  state.hops.set(request.hop, request)
+}
+
+/**
+ * Reports a request's current hop as sent, keeping its sizes and timing where its context collects them; its timing
+ * needs the browser's clock as the hop was sent, which a hop no request event announced doesn't have.
+ */
+const sent = (
+  state: State,
+  target: TargetEntry,
+  request: RequestEntry,
+  hop: {
+    readonly method: string
+    readonly url: string
+    readonly headers: Network.Headers
+    readonly clock: { readonly timestamp: number; readonly wallTime: number } | undefined
+  }
+) => {
+  if (
+    request.frame?.page.context.requestSizes !== undefined &&
+    !(target.page ?? target.frame?.page ?? request.frame.page).context.disposed
+  ) {
+    Sizes.keep(request.frame.page.context.requestSizes, request.hop, request.frame.id)
+  }
+  if (request.frame?.page.context.requestTiming !== undefined && hop.clock !== undefined) {
+    const id = request.hop
+    Timing.keep(
+      request.frame.page.context.requestTiming,
+      id,
+      Timing.collector(
+        Timing.cdp,
+        hop.clock,
+        (timing) => state.buffer.emit({ _tag: "HopTiming", hop: id, timing }),
+        request.frame.id
+      )
+    )
+  }
+  state.buffer.emit({
+    _tag: "RequestSent",
+    request: new NetworkRequest.NetworkRequest({
+      hop: request.hop,
+      method: Kit.methodOf(hop.method),
+      url: Urls.reported(hop.url),
+      headers: Kit.headersOf(hop.headers),
+      resourceType: request.resourceType,
+      initiator: requestInitiator(state, target, request, undefined),
+      cause: request.cause ?? Option.none(),
+      at: Adapter.now()
+    })
+  })
+}
+
+/**
+ * Ends the hops a dedicated worker's script request was redirected through, before its response on the worker's
+ * session. Chromium announces none of them: no `Network.requestWillBeSent` with a `redirectResponse` comes on either
+ * session. The session that sent the request gets each hop's `ExtraInfo` pair, the redirect's a 3xx naming its
+ * `location`, and the worker's session gets the response of the URL it landed on, under the request's first id
+ * (recorded, Chromium 155). So while the response isn't for the current hop's URL, the 3xx `ExtraInfo` waiting for
+ * it ends that hop as its redirect, with the headers and status it carries.
+ */
+const unannouncedRedirects = (state: State, request: RequestEntry, landed: Network.Response) => {
+  while (landed.url !== request.url) {
+    const extra = request.ahead.find((each) => each.phase === "response")
+    if (extra?.statusCode === undefined || extra.statusCode < 300 || extra.statusCode > 399) return
+    const location = Object.entries(extra.headers).find(([name]) => name.toLowerCase() === "location")?.[1]
+    if (typeof location !== "string" || !URL.canParse(location, request.url)) return
+    const headers = request.requestHeaders
+    redirect(state, request, {
+      response: {
+        url: request.url,
+        status: extra.statusCode,
+        statusText: extra.statusText ?? "",
+        headers: extra.headers,
+        mimeType: "",
+        charset: "",
+        connectionReused: false,
+        connectionId: 0,
+        encodedDataLength: 0,
+        securityState: landed.securityState
+      },
+      hasExtraInfo: true,
+      timestamp: undefined
+    }, {
+      url: new URL(location, request.url).href,
+      headers,
+      body: { hasBody: false, carried: Option.none() },
+      attribution: { target: request.target, fulfilled: false }
+    })
+    // A worker's script is fetched with GET, which every redirect keeps
+    sent(state, request.target, request, { method: "GET", url: request.url, headers, clock: undefined })
+  }
+}
+
 export const register = (handlers: Kit.Handlers<Event>) =>
   handlers
     .on(Network.requestWillBeSent, (params, { state, target }) => {
@@ -273,31 +411,16 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         return
       }
       if (request !== undefined && params.redirectResponse !== undefined) {
-        // The redirect says whether `ExtraInfo` comes for the hop it ends
-        if (params.redirectHasExtraInfo === true) expectExtraInfo(state, request, ["request", "response"])
-        else noExtraInfo(state, request)
-        request.frame?.page.context.requestTiming?.get(request.hop)?.response(params.redirectResponse.timing)
-        request.frame?.page.context.requestTiming?.get(request.hop)?.finish(params.timestamp)
-        request.frame?.page.context.requestTiming?.delete(request.hop)
-        request.frame?.page.context.requestSizes?.delete(request.hop)
-        emitResponse(state, request, params.redirectResponse)
-        state.buffer.emit({ _tag: "RequestFinished", hop: request.hop, ...Sizes.unknown, at: Adapter.now() })
-        // The earlier hop's id stays, so a body read for it says it was a redirect (QUIRKS.md, Q39)
-        request.attribution = pending?.attribution ?? { target, fulfilled: false }
-        // A pause that came first named a first hop, which a redirect's hop isn't
-        withdrawHop(state, request.attribution)
-        request.servedFromCache = false
-        request.received = undefined
-        request.requestHeaders = params.request.headers
-        request.sentReported = false
-        request.redirects++
-        request.hop = state.ids.hop(request.id, request.redirects)
-        if (request.navigation !== undefined && request.requestId === request.navigation.loaderId) {
-          request.navigation.responded = false
-        }
-        request.url = params.request.url
-        request.sentBodies[request.redirects] = sentBody(state, target, params.request)
-        state.hops.set(request.hop, request)
+        redirect(state, request, {
+          response: params.redirectResponse,
+          hasExtraInfo: params.redirectHasExtraInfo === true,
+          timestamp: params.timestamp
+        }, {
+          url: params.request.url,
+          headers: params.request.headers,
+          body: sentBody(state, target, params.request),
+          attribution: pending?.attribution ?? { target, fulfilled: false }
+        })
       } else {
         const frame = frameOf(state, params.frameId)
         const navigation = params.type === "Document" ? state.navigations.get(params.loaderId) : undefined
@@ -327,43 +450,17 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         state.requests.set(key, request)
         state.hops.set(request.hop, request)
       }
-      if (
-        request.frame?.page.context.requestSizes !== undefined &&
-        !(target.page ?? target.frame?.page ?? request.frame.page).context.disposed
-      ) {
-        Sizes.keep(request.frame.page.context.requestSizes, request.hop, request.frame.id)
-      }
-      if (request.frame?.page.context.requestTiming !== undefined) {
-        const hop = request.hop
-        Timing.keep(
-          request.frame.page.context.requestTiming,
-          hop,
-          Timing.collector(
-            Timing.cdp,
-            { timestamp: params.timestamp, wallTime: params.wallTime },
-            (timing) => state.buffer.emit({ _tag: "HopTiming", hop, timing }),
-            request.frame.id
-          )
-        )
-      }
       state.pendingAttribution.delete(key)
       if (pending !== undefined) state.pendingAttribution.delete(pending.key)
       if (request.navigation !== undefined && (params.requestId as string) === (params.loaderId as string)) {
         request.navigation.documentHop = request.hop
       }
       request.cause = Kit.requestCause(params.initiator, params.initiator.stack?.callFrames, 0)
-      state.buffer.emit({
-        _tag: "RequestSent",
-        request: new NetworkRequest.NetworkRequest({
-          hop: request.hop,
-          method: Kit.methodOf(params.request.method),
-          url: Urls.reported(params.request.url),
-          headers: Kit.headersOf(params.request.headers),
-          resourceType: resourceTypes[params.type ?? "Other"] ?? "other",
-          initiator: requestInitiator(state, target, request, undefined),
-          cause: request.cause,
-          at: Adapter.now()
-        })
+      sent(state, target, request, {
+        method: params.request.method,
+        url: params.request.url,
+        headers: params.request.headers,
+        clock: { timestamp: params.timestamp, wallTime: params.wallTime }
       })
       const early = state.earlyHeaders.get(key)
       if (early !== undefined) {
@@ -373,26 +470,31 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     })
     .on(Network.requestWillBeSentExtraInfo, (params, { state, target }) => {
       if (target === undefined) return
-      rawHeaders(state, requestKey(target, params.requestId), { phase: "request", headers: params.headers })
+      rawHeaders(state, requestKeyOf(state, target, params.requestId), { phase: "request", headers: params.headers })
     })
     .on(Network.responseReceivedExtraInfo, (params, { state, target }) => {
       if (target === undefined) return
-      rawHeaders(state, requestKey(target, params.requestId), {
+      rawHeaders(state, requestKeyOf(state, target, params.requestId), {
         phase: "response",
         headers: params.headers,
-        statusCode: params.statusCode
+        statusCode: params.statusCode,
+        statusText: params.headersText?.match(/^\S+ \d{3} ?([^\r\n]*)/)?.[1]
       })
     })
     .on(Network.requestServedFromCache, (params, { state, target }) => {
       if (target === undefined) return
-      const request = state.requests.get(requestKey(target, params.requestId))
+      const request = state.requests.get(requestKeyOf(state, target, params.requestId))
       // Its response comes next, and doesn't say it came from the cache (recorded)
       if (request !== undefined) request.servedFromCache = true
     })
     .on(Network.responseReceived, (params, { state, target }) => {
       if (target === undefined) return
-      const request = state.requests.get(requestKey(target, params.requestId))
+      const request = state.requests.get(requestKeyOf(state, target, params.requestId))
       if (request === undefined) return
+      if (request.target !== target) {
+        request.responder = target
+        unannouncedRedirects(state, request, params.response)
+      }
       request.network = servedBy(request, params.response) === "network" && params.response.status !== 304
       if (request.navigation !== undefined && request.requestId === request.navigation.loaderId) {
         request.navigation.responded = true
@@ -413,7 +515,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     })
     .on(Network.dataReceived, (params, { state, target }) => {
       if (target === undefined) return
-      const request = state.requests.get(requestKey(target, params.requestId))
+      const request = state.requests.get(requestKeyOf(state, target, params.requestId))
       if (request !== undefined && params.data !== undefined) {
         for (const listener of request.chunks ?? []) listener(params.data)
       } else if (request !== undefined && bodyStreamed(state, request)) {
@@ -430,14 +532,15 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     })
     .on(Network.loadingFinished, (params, { state, target }) => {
       if (target === undefined) return
+      const key = requestKeyOf(state, target, params.requestId)
       dropCarried(state, params.requestId)
-      dropPending(state, requestKey(target, params.requestId))
+      dropPending(state, key)
       state.credentialsAttempted.get(credentialsScope(target))?.delete(params.requestId)
-      state.answeredLocally.delete(requestKey(target, params.requestId))
+      state.answeredLocally.delete(key)
       for (const [id, auth] of target.proxyAuth ?? []) {
         if (auth.networkId === params.requestId) target.proxyAuth!.delete(id)
       }
-      const request = state.requests.get(requestKey(target, params.requestId))
+      const request = state.requests.get(key)
       // A request the next commit already ended stays failed
       if (request === undefined || Deferred.isDoneUnsafe(request.finished)) return
       const sizes = request.frame?.page.context.requestSizes?.get(request.hop)
@@ -463,7 +566,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       if (request.held !== undefined) request.held.after.push(finished)
       else state.buffer.emit(finished)
       Deferred.doneUnsafe(request.finished, Effect.void)
-      state.retire(requestKey(target, params.requestId))
+      state.retire(key)
     })
     .on(Network.loadingFailed, (params, { state, target }) => {
       if (target === undefined) return
@@ -510,7 +613,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           _tag: "ConnectionOpened",
           connection: id,
           kind: "eventSource",
-          url: Urls.reported(state.requests.get(key)?.url ?? ""),
+          url: Urls.reported(state.requests.get(requestKeyOf(state, target, params.requestId))?.url ?? ""),
           navigable: Option.fromUndefinedOr(target.page?.id)
         })
       }
@@ -544,7 +647,7 @@ export const responseBody = Effect.fnUntraced(function*(state: State, hop: Netwo
   )
   const { body, base64Encoded } = yield* Kit.protocol(
     Network.getResponseBody({ requestId: request.requestId as Network.RequestId }).pipe(
-      Protocol.on(request.target.session)
+      Protocol.on((request.responder ?? request.target).session)
     )
   )
   return yield* Kit.bodyBytes(body, base64Encoded, "Network.getResponseBody")
@@ -572,7 +675,7 @@ export const responseBodyChunks = (
       )
     }
     if (Deferred.isDoneUnsafe(request.finished)) return Stream.fromEffect(responseBody(state, hop))
-    const session = request.target.session
+    const session = (request.responder ?? request.target).session
     const queue = yield* Queue.unbounded<Uint8Array, Adapter.AdapterError | Cause.Done>()
     // Chunks that come before the command's reply follow what it buffered
     const early: Array<string> = []
