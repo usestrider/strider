@@ -211,9 +211,8 @@ describe("Chromium adapter, CDP only", () => {
         () =>
           Effect.gen(function*() {
             const { transport } = yield* ChromiumLauncher.launch({
-              startupWindow: true,
-              executablePath: executable,
-              args: ["--no-startup-window"]
+              startupWindow: false,
+              executablePath: executable
             })
             const cdp = yield* CdpConnection.make(transport)
             const { targetInfos } = yield* Target.getTargets({}).pipe(Protocol.on(cdp.browser))
@@ -238,10 +237,9 @@ describe("Chromium adapter, CDP only", () => {
                     Effect.gen(function*() {
                       const launched =
                         yield* (debugging === "pipe" ? ChromiumLauncher.launch : ChromiumLauncher.launchWithPort)({
-                          startupWindow: true,
+                          startupWindow: false,
                           executablePath: executable,
-                          headless,
-                          args: ["--no-startup-window"]
+                          headless
                         })
                       const cdp = yield* CdpConnection.make(launched.transport)
                       const version = yield* BrowserCdp.getVersion().pipe(Protocol.on(cdp.browser))
@@ -303,9 +301,8 @@ describe("Chromium adapter, CDP only", () => {
               const backend = BrowserImpl.layer(Effect.fnUntraced(function*(sink) {
                 const { transport } =
                   yield* (debugging === "pipe" ? ChromiumLauncher.launch : ChromiumLauncher.launchWithPort)({
-                    startupWindow: true,
-                    executablePath: executable,
-                    args: ["--no-startup-window"]
+                    startupWindow: false,
+                    executablePath: executable
                   })
                 return yield* CdpAdapter.connect(transport, { sink, ownership: "launched" })
               }))
@@ -387,9 +384,8 @@ describe("Chromium adapter, CDP only", () => {
                 const backend = BrowserImpl.layer(Effect.fnUntraced(function*(sink) {
                   const { launched, transport } =
                     yield* (round === 0 ? ChromiumLauncher.launchWithPort : ChromiumLauncher.launch)({
-                      startupWindow: true,
+                      startupWindow: !candidate,
                       executablePath: executable,
-                      args: candidate ? ["--no-startup-window"] : [],
                       userDataDir: directory
                     })
                   child = launched
