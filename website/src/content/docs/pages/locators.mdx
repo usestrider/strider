@@ -445,7 +445,7 @@ const savePosition = Effect.fn("savePosition")(function*(page: Page.ReadonlyPage
 ```
 
 Coordinates are CSS pixels relative to the main frame's viewport, including child-frame borders and padding.
-Scrolling can make them negative. `None` means the matched element has no layout box, such as `display: none`;
+Scrolling can make them negative. `None` means the matched element has no layout box, such as `display: none`; an element with `display: contents` measures the bounds of what it renders;
 hidden, transparent, and zero-size elements retain their boxes. A missing element fails with `NoMatch`, and
 several matches fail with `StrictViolation`. The target's box follows the browser's own
 `getBoundingClientRect`, including its transforms, motion paths, and camera clipping. It is composed through

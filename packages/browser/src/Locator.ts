@@ -853,6 +853,9 @@ export interface ReadonlyLocator
    *
    * **Details**
    *
+   * An element with `display: contents` has no box of its own: its box is the bounds of what it renders, its
+   * children's boxes and its text's lines, and `None` when it renders nothing.
+   *
    * Reads immediately without scrolling, focusing, or waiting for visibility. Hidden and transparent elements
    * retain their boxes, including zero-size boxes. The browser's own axis-aligned rect is composed through
    * child frames, including borders and padding; scrolling can make coordinates negative. Target transforms,
@@ -1182,8 +1185,8 @@ export interface ReadonlyLocator
  * not make an action wait for a fade-in.
  *
  * The action's `visible` check requires CSS visibility, content visibility, and a nonempty box. An element with
- * `display: contents` has no box, so it needs a visible child element or visible text instead. Pointer actions
- * also check that the point receives input. Non-pointer actions do not hit-test: `fill` and `clear` check enabled,
+ * `display: contents` has no box, so it needs a visible child element or visible text instead, and its action
+ * point, its scrolling, and its viewport checks use what it renders. Pointer actions also check that the point receives input. Non-pointer actions do not hit-test: `fill` and `clear` check enabled,
  * editable, and not inert; `focus`, `press`, and `pressSequentially` check not inert; `blur` has no checks by default; `selectOption` checks enabled;
  * `selectText` checks only visibility; `scrollIntoView` checks stability. `setInputFiles` runs no readiness checks.
  *
@@ -1301,7 +1304,8 @@ export interface DispatchEventOptions {
  */
 export interface PointerOptions extends ActionOptions {
   /**
-   * Where to point, from the top left of the element's padding box.
+   * Where to point, from the top left of the element's padding box, or for an element with `display: contents`,
+   * which has no box, from the top left of the bounds of what it renders.
    * With no position, client rectangles are clipped by the viewport and all parent frames.
    * With `receivesPointer` enabled, the first centre hitting the target or a descendant and its iframe in every parent is selected
    * (for a target inside a `button`, `a`, or `role=button` or `role=link` element other than a form field or editable element,
@@ -1405,7 +1409,8 @@ export interface ClickOptions extends DblclickOptions {
  */
 export interface DragOptions extends PointerOptions {
   /**
-   * Where to drop, from the top left of the target's padding box.
+   * Where to drop, from the top left of the target's padding box, or for a target with `display: contents`, from
+   * the top left of the bounds of what it renders.
    * The target is checked without `receivesPointer`: its default is the first geometric fragment centre,
    * even when covered. It follows the same viewport/frame clipping and rounding rules as `position`.
    *
@@ -1487,7 +1492,8 @@ export interface DropPayload {
  */
 export interface DropOptions extends ActionOptions {
   /**
-   * Where to drop, from the top left of the element's padding box. The drop's events go to the element at that
+   * Where to drop, from the top left of the element's padding box, or for an element with `display: contents`,
+   * from the top left of the bounds of what it renders. The drop's events go to the element at that
    * point when it is inside the target, and to the target otherwise.
    *
    * @default the centre of the element's bounding box
