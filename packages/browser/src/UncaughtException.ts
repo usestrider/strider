@@ -32,12 +32,25 @@ import type * as UserContext from "./UserContext.ts"
  *
  * - `kind` is `"thrown"` or `"unhandledRejection"`, or `"unknown"` where the browser reports both the same way, as
  *   Firefox does (`exceptions.kind`).
- * - A thrown value that isn't an `Error`, such as a string, reads as an `Error` whose `message` is the value.
+ * - `name` and `message` are what the error's own `name` and `message` read in the page, so a subclass that sets
+ *   no `name` of its own reads as its parent's, such as `Error`.
+ * - A thrown value that isn't an `Error`, such as a string, reads as an `Error` whose `message` is the value, and a
+ *   thrown `undefined` as one whose `message` is `"undefined"`.
  * - `stack` is the browser's, where it gives one.
  * - `stackTrace` is the stack it was thrown from, the innermost frame first, and empty where the browser sent none.
  * - `location` is where it was thrown: the top frame's, or where there are no frames, as for a script that doesn't
  *   parse, the script's URL, line, and column as the browser reports them. It is `none` where the browser names no
  *   script with a URL.
+ *
+ * **Gotchas**
+ *
+ * - Firefox and stock WebKit send only the text the browser renders for the error, `name: message`, so `name` is
+ *   what comes before its first `": "`: a name that contains `": "` is cut there, and a thrown `undefined` reads the
+ *   same as a thrown string `"undefined"`. Stock WebKit renders a thrown string as itself and an error whose name is
+ *   empty as its bare message, so there a name with whitespace in it is not read as one, an empty name reads as an
+ *   `Error` whose `message` is the text, and a thrown string such as `"code: text"` reads as an error named `code`.
+ *   Chromium sends only that text, too, for an error thrown by code that `evaluateInMainWorld` or `evaluate` ran, as
+ *   from a timer it set.
  *
  * **Example** (Where a page's script failed to parse)
  *

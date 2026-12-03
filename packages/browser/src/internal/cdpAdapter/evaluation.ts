@@ -389,13 +389,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       const exception = details.exception
       // `Uncaught TypeError: …`, or with no exception object, as for a timer an evaluation set, `Uncaught a string`
       const text = details.text.replace(/^Uncaught (\(in promise\) )?/, "")
-      // A thrown value that isn't an Error, such as a string, reads as an Error whose message is the value
-      const primitive = exception !== undefined && exception.type !== "object" && exception.type !== "function"
-      const description = primitive
-        ? exception.description ?? String(exception.value ?? exception.unserializableValue ?? "")
-        : exception?.description ?? text
-      const [first = text, ...rest] = description.split("\n")
-      const colon = primitive ? -1 : first.indexOf(": ")
+      const thrown = exceptionParts(exception, text)
       const stackTrace = Kit.stackFrames(details.stackTrace?.callFrames, 0)
       // A script that doesn't parse has no frames, and the details name its script and where it failed, 0-based
       const location = stackTrace.length > 0
@@ -411,9 +405,9 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         realm: Option.fromUndefinedOr(realm?.id),
         exception: new UncaughtException.UncaughtException({
           kind: details.text.startsWith("Uncaught (in promise)") ? "unhandledRejection" : "thrown",
-          name: primitive ? "Error" : exception?.className ?? (colon > 0 ? first.slice(0, colon) : "Error"),
-          message: colon > 0 ? first.slice(colon + 2) : first,
-          stack: !primitive && rest.length > 0 ? Option.some(description) : Option.none(),
+          name: thrown.name,
+          message: thrown.message,
+          stack: thrown.stack,
           stackTrace,
           location,
           origin: realm?.frame !== undefined
@@ -427,6 +421,56 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       if (realm === undefined) state.buffer.emit(fact)
       else state.buffer.emitFrom(realm, fact)
     })
+
+/**
+ * The name, message and stack of an uncaught exception, as `error.name` and `error.message` read in the page. An
+ * Error's own `name` is in its preview, and one it inherits, as a plain `new Error` or a subclass that sets none does,
+ * heads the preview's `stack`, which V8 formats from `error.name` as `name: message`. The description is the stack
+ * with its first part replaced by the constructor's name where they differ, so the message is what follows that
+ * part. Only the exception's text is sent for one thrown by evaluated code, and it reads as `name: message` too. A
+ * thrown value that isn't an Error, such as a string or `undefined`, reads as an Error whose message is the value.
+ */
+const exceptionParts = (exception: Runtime.RemoteObject | undefined, text: string): {
+  readonly name: string
+  readonly message: string
+  readonly stack: Option.Option<string>
+} => {
+  if (exception !== undefined && exception.type !== "object" && exception.type !== "function") {
+    return {
+      name: "Error",
+      message: exception.description ??
+        (exception.type === "undefined" ? "undefined" : String(exception.value ?? exception.unserializableValue)),
+      stack: Option.none()
+    }
+  }
+  if (exception?.subtype === "null") return { name: "Error", message: "null", stack: Option.none() }
+  const description = exception?.description ?? text
+  // The frames start at the first `    at ` line, so a message keeps every line of its own
+  const frames = description.indexOf("\n    at ")
+  const head = frames < 0 ? description : description.slice(0, frames)
+  const colon = head.indexOf(": ")
+  const property = (key: string) => exception?.preview?.properties.find((each) => each.name === key)?.value
+  const own = property("name")
+  const stackHead = property("stack")?.split("\n")[0]
+  const inherited = stackHead === undefined
+    ? undefined
+    : stackHead.includes(": ")
+    ? stackHead.slice(0, stackHead.indexOf(": "))
+    : stackHead
+  // An Error with no message renders as its bare name; text with no `name: ` is a thrown value's own
+  const name = own ?? inherited ?? (colon >= 0 ? head.slice(0, colon) : exception !== undefined ? head : "Error")
+  return {
+    name,
+    message: own !== undefined && head.startsWith(`${own}: `)
+      ? head.slice(own.length + 2)
+      : colon >= 0
+      ? head.slice(colon + 2)
+      : exception !== undefined
+      ? ""
+      : head,
+    stack: frames >= 0 ? Option.some(description) : Option.none()
+  }
+}
 
 // ── Operations ────────────────────────────────────────────────────────────────────────────────────────────
 
