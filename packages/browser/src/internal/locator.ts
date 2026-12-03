@@ -2172,6 +2172,9 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       const inRound = Engine.appliesInRound(action)
       // Where the cycle of scroll alignments for a covered target stands, carried from round to round
       let alignment = 0
+      // The attempt the rounds belong to: one ends when its last check isn't ready, and the next runs the page's
+      // `noWaitAfter` locator handlers again
+      let attempt = {}
       const round = (cap: number, apply: boolean, stability?: string, final = false, sample = false) =>
         Effect.suspend(() => {
           return owner.page.execution.action(
@@ -2190,7 +2193,8 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
             },
             id,
             budget.at,
-            final
+            final,
+            attempt
           )
         }).pipe(
           Effect.tap((answer) =>
@@ -2456,6 +2460,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           })
           const outcome = yield* record.bound(permitted, () => hint())
           if (outcome !== "again") return extra.result === undefined ? undefined as A : extra.result(outcome.done)
+          attempt = {}
         }
       })
       return yield* attempts.pipe(Effect.catchTag("Deadline", (failure) => Effect.fail(timedOut(failure.hint))))

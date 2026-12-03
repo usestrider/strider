@@ -43,7 +43,11 @@ interface Entry {
 interface State {
   readonly entries: Set<Entry>
   readonly serial: Semaphore.Semaphore
-  readonly serviced: WeakMap<Operation.Record, Set<Entry>>
+  /**
+   * The `noWaitAfter` entries run for each attempt: an action's attempt when it names one, else the operation's
+   * record, which an expectation's checks share.
+   */
+  readonly serviced: WeakMap<object, Set<Entry>>
   running: number
   busy: boolean
 }
@@ -90,14 +94,21 @@ const probe = Effect.fnUntraced(function*(entry: Entry, record: Operation.Record
     })
   })
 })
-/** How `check` reports the operation's deadline passing in a wait of its own: an action's `Timeout`, as it is. */
-type Expiry = (timeout: Deadline.Timeout) => Execution.Failure
+/**
+ * How `check` reports the operation's deadline passing in a wait of its own: an action's `Timeout`, as it is.
+ * `trigger` names the handler trigger it was waiting to be hidden, when it was.
+ */
+type Expiry = (timeout: Deadline.Timeout, trigger?: string) => Execution.Failure
 const asTimeout: Expiry = (timeout) => timeout
 /**
  * An expectation's: as the deadline cutting a check, which ends it with what it observed, apart from a callback's
  * own `Timeout`, which passes through.
  */
-const asDeadline: Expiry = (timeout) => ({ _tag: "Deadline", error: timeout })
+const asDeadline: Expiry = (timeout, trigger) => ({
+  _tag: "Deadline",
+  error: timeout,
+  ...(trigger === undefined ? {} : { trigger })
+})
 
 /**
  * `self`, bounded by the operation's deadline, whose expiry is reported as `expiry` says. A callback that inherits
@@ -108,33 +119,42 @@ const bounded = <A>(
   record: Operation.Record,
   self: Effect.Effect<A, Execution.Failure>,
   hint: () => Option.Option<string>,
-  expiry: Expiry
+  expiry: Expiry,
+  trigger: () => string | undefined = () => undefined
 ): Effect.Effect<A, Execution.Failure> =>
   record.bound(Effect.mapError(self, (failure) => ({ failure })), hint).pipe(
     Effect.mapError((error) =>
       Deadline.isTimeout(error)
-        ? expiry(error)
+        ? expiry(error, trigger())
         : error.failure._tag === "Timeout" && record.left() <= 0
-        ? expiry(error.failure)
+        ? expiry(error.failure, trigger())
         : error.failure
     )
   )
 
+/**
+ * Runs the handler of each visible trigger before a check. A `noWaitAfter` entry runs once an attempt: the checks
+ * after it in the same attempt, its last among them, neither probe its trigger nor run it again, so a trigger that
+ * stays visible doesn't hold the action back. An action's next attempt, after a last check that wasn't ready,
+ * runs it again.
+ */
 const check = (
   state: State,
   final: boolean,
-  expiry: Expiry
+  expiry: Expiry,
+  attempt?: object
 ): Effect.Effect<"continue" | "invalidate" | "restart", Execution.Failure> =>
   Effect.gen(function*() {
     if (final && state.busy) return "restart" as const
     const record = yield* Operation.record
     const work = Effect.gen(function*() {
       let invoked = false
-      let serviced = state.serviced.get(record)
-      if (serviced === undefined) state.serviced.set(record, serviced = new Set())
+      const key = attempt ?? record
+      let serviced = state.serviced.get(key)
+      if (serviced === undefined) state.serviced.set(key, serviced = new Set())
       for (const entry of state.entries) {
         if (entry.remaining <= 0 || entry.callback === undefined) continue
-        if (final && entry.noWaitAfter && serviced.has(entry)) continue
+        if (entry.noWaitAfter && serviced.has(entry)) continue
         if (!(yield* probe(entry, record))) continue
         if (final) return "restart" as const
         const callback = entry.callback
@@ -149,6 +169,8 @@ const check = (
         state.busy = true
         const done = yield* Deferred.make<void>()
         entry.done = done
+        // The trigger the callback's run is waiting to be hidden, once the callback has returned
+        let hiding: string | undefined
         const invoke = Effect.gen(function*() {
           entry.invokingFiber = Fiber.getCurrent()
           if (entry.stopped) return yield* Effect.interrupt
@@ -167,6 +189,7 @@ const check = (
           }))
           if (entry.stopped) return yield* Effect.interrupt
           if (!entry.noWaitAfter) {
+            hiding = entry.locator.displayName
             while (true) {
               yield* Access.check(entry.pageGrant)
               yield* Access.check(entry.locator.owner.grant)
@@ -185,7 +208,7 @@ const check = (
               if (response._tag === "Expected" && response.passed) break
               if (record.left() <= 0) {
                 return yield* Effect.fail(
-                  expiry(record.timeout(Option.some("Waiting for the locator handler trigger to disappear")))
+                  expiry(record.timeout(Option.some("Waiting for the locator handler trigger to disappear")), hiding)
                 )
               }
             }
@@ -201,7 +224,8 @@ const check = (
           record,
           invoke,
           () => Option.some("Waiting for the locator handler callback and disappearance"),
-          expiry
+          expiry,
+          () => hiding
         ).pipe(
           Effect.ensuring(Effect.andThen(
             Deferred.succeed(done, undefined),
@@ -265,10 +289,10 @@ const activate = (page: Model.PageEntry, state: State) => {
           )
         ))
     }),
-    action: (runtime, target, request, id, at, final) =>
+    action: (runtime, target, request, id, at, final, attempt) =>
       dispatch(
         Runtime.sendCooperative<Execution.Failure, never>(runtime, target, request, id, at, (_route, last) =>
-          check(state, last, asTimeout), { final: final === true }),
+          check(state, last, asTimeout, attempt), { final: final === true }),
         Runtime.sendRouted(runtime, target, request, id, at)
       ),
     expect: (runtime, target, request, id, at) =>

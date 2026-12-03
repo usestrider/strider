@@ -29,7 +29,12 @@ export interface Dispatch {
     request: Extract<Engine.Request, { readonly op: "act" }>,
     id: Diagnostics.OperationId,
     at: MonotonicInstant.MonotonicInstant,
-    final?: boolean
+    final?: boolean,
+    /**
+     * The action's attempt this round belongs to, which a new attempt replaces: a `noWaitAfter` locator handler
+     * runs once an attempt. Without one, once the operation.
+     */
+    attempt?: object
   ) => Effect.Effect<Runtime.Answer | { readonly _tag: "Restart" }, Failure>
   readonly expect: (
     runtime: Runtime.Runtime,
