@@ -45,6 +45,7 @@ const setup = Effect.fnUntraced(function*(protocol: "cdp" | "bidi" | "webkit" = 
       hop: `${id}.0` as NetworkRequest.HopId,
       method: "GET",
       url: `https://example.com/${id}` as Url.Url,
+      headerFields: [],
       headers: Headers.empty,
       resourceType: "fetch",
       cause: Option.none(),
@@ -65,6 +66,7 @@ const setup = Effect.fnUntraced(function*(protocol: "cdp" | "bidi" | "webkit" = 
         httpVersion: Option.none(),
         serverAddress: Option.none(),
         securityDetails: Option.none(),
+        headerFields: [],
         headers: Headers.empty,
         servedBy: "network",
         at: request.at

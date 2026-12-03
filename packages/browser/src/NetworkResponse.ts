@@ -175,6 +175,11 @@ export class SecurityDetails extends Schema.Class<SecurityDetails>(
  *
  * **Details**
  *
+ * - `headerFields` lists the header fields in order, a name sent more than once once for each time, in the case
+ *   the browser reports. `headers` is the same fields as one value per lower-cased name: a name's values joined
+ *   in order, with a newline for `Set-Cookie`, whose values can hold commas, and with `, ` otherwise.
+ * - WebKit reports a field sent more than once as one value, joined with `, `: its `Set-Cookie` is split back
+ *   into a field per cookie, at each `, ` a `name=` follows, and any other repeated field stays one field.
  * - `servedBy` says what answered: the network, a cache, a service worker, or a route.
  * - `statusText` is the status line's reason phrase as the browser reports it, empty for HTTP/2 and later.
  * - `httpVersion` is the protocol as the browser names it, such as `http/1.1` or `h2`. It's `None` where the
@@ -187,8 +192,8 @@ export class SecurityDetails extends Schema.Class<SecurityDetails>(
  *
  * **Gotchas**
  *
- * - Code that builds or decodes a `NetworkResponse` itself supplies every field, `serverAddress` and
- *   `securityDetails` included, as `Option.none()` where they aren't known.
+ * - Code that builds or decodes a `NetworkResponse` itself supplies every field: `headerFields`, and
+ *   `serverAddress` and `securityDetails` as `Option.none()` where they aren't known.
  *
  * **Example** (Checking that a page came over TLS 1.3)
  *
@@ -220,11 +225,15 @@ export class NetworkResponse extends Schema.Class<NetworkResponse>("@usestrider/
   serverAddress: Schema.Option(ServerAddress),
   securityDetails: Schema.Option(SecurityDetails),
   headers: Schema.Headers,
+  headerFields: Schema.Array(NetworkRequest.HeaderField),
   servedBy: ServedBy,
   at: MonotonicInstant.MonotonicInstant
 }) {
   [Redactable.symbolRedactable](context: Context.Context<never>): unknown {
-    return Redaction.withUrl("NetworkResponse", this, context)
+    return {
+      ...Redaction.withUrl("NetworkResponse", this, context),
+      headerFields: Redaction.headerFields(this.headerFields, context)
+    }
   }
 }
 

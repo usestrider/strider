@@ -16,7 +16,6 @@
  */
 import * as Data from "effect/Data"
 import type * as Effect from "effect/Effect"
-import type * as Headers from "effect/http/Headers"
 import * as Option from "effect/Option"
 import * as Redacted from "effect/Redacted"
 import type * as Scope from "effect/Scope"
@@ -372,7 +371,8 @@ export type Fact =
     readonly _tag: "HopHeaders"
     readonly hop: NetworkRequest.HopId
     readonly phase: "request" | "response"
-    readonly headers: Headers.Headers
+    /** The header fields in order, a name sent more than once once for each time. */
+    readonly fields: ReadonlyArray<NetworkRequest.HeaderField>
   }
   | {
     readonly _tag: "RequestFailed"

@@ -21,6 +21,7 @@ const sent = (headers: Record<string, string> = {}) =>
     hop: "request.0" as NetworkRequest.HopId,
     method: "POST",
     url: "https://example.test/send" as Url.Url,
+    headerFields: [],
     headers: Headers.fromInput(headers),
     resourceType: "fetch",
     cause: Option.none(),

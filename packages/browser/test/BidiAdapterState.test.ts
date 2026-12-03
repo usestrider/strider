@@ -5068,6 +5068,7 @@ describe("BiDi request body identity", () => {
         hop: entry.hop,
         method: "POST",
         url: "http://site.test/send" as Request.NetworkRequest["url"],
+        headerFields: [],
         headers: Headers.empty,
         resourceType: "fetch",
         cause: Option.none(),

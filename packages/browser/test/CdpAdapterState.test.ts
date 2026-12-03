@@ -38,6 +38,7 @@ import * as Tree from "../src/internal/cdpAdapter/tree.ts"
 import * as CdpWire from "../src/internal/cdpWire.ts"
 import * as Cleanup from "../src/internal/declarationCleanup.ts"
 import * as Handoff from "../src/internal/handoff.ts"
+import * as HeaderFields from "../src/internal/headerFields.ts"
 import * as Ingestion from "../src/internal/ingestion.ts"
 import * as Input from "../src/internal/input.ts"
 import * as Groups from "../src/internal/objectGroups.ts"
@@ -315,7 +316,9 @@ const play = Effect.fnUntraced(function*(order: ReadonlyArray<readonly [string, 
   const responses = facts.flatMap((fact) => fact._tag === "ResponseReceived" ? [fact.response] : [])
   const hopHeaders = (phase: "request" | "response", name: string) =>
     facts.flatMap((fact) =>
-      fact._tag === "HopHeaders" && fact.phase === phase ? [[fact.hop, fact.headers[name]] as const] : []
+      fact._tag === "HopHeaders" && fact.phase === phase
+        ? [[fact.hop, HeaderFields.headersOf(fact.fields)[name]] as const]
+        : []
     )
   return { responses, sent: hopHeaders("request", "cookie"), received: hopHeaders("response", "set-cookie") }
 })
@@ -3736,6 +3739,7 @@ describe("CDP request body identity", () => {
         hop: entry.hop,
         method: "POST",
         url: `${origin}/send` as Request.NetworkRequest["url"],
+        headerFields: [],
         headers: Headers.empty,
         resourceType: "fetch",
         cause: Option.none(),
@@ -3775,6 +3779,7 @@ describe("CDP request body fallback completeness", () => {
         hop: entry.hop,
         method: "POST",
         url: `${origin}/send` as Request.NetworkRequest["url"],
+        headerFields: [],
         headers: Headers.empty,
         resourceType: "fetch",
         cause: Option.none(),

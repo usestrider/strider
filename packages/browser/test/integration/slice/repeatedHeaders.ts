@@ -44,7 +44,14 @@ export const repeatedHeaders = (
           const page = yield* Browser.newPage()
           const response = yield* NetworkResponse.next(page, { url: `${origin}/cookies` })
           yield* page.goto(`${origin}/cookies`)
-          assert.strictEqual((yield* response).headers["set-cookie"], `a=b; ${expires}\nc=d`)
+          const received = yield* response
+          assert.strictEqual(received.headers["set-cookie"], `a=b; ${expires}\nc=d`)
+          assert.deepStrictEqual(
+            received.headerFields.filter((field) => field.name.toLowerCase() === "set-cookie").map((field) =>
+              field.value
+            ),
+            [`a=b; ${expires}`, "c=d"]
+          )
         }).pipe(Effect.scoped))
 
       it.effect("joins a field sent three times, in different cases, with commas in order", () =>
@@ -67,7 +74,7 @@ export const repeatedHeaders = (
                 HttpServerResponse.setCookieUnsafe("c", "d", { path: "/" })
               )
             ))
-          yield* page.goto(`${origin}/fulfilled`)
+          yield* page.goto(`${origin}/fulfilled`, { waitUntil: "load" })
           assert.strictEqual(yield* page.evaluateInMainWorld(() => document.title), "fulfilled")
         }).pipe(Effect.scoped))
     })

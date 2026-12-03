@@ -33,6 +33,7 @@ import type * as UserContext from "../UserContext.ts"
 import * as EventModule from "./eventModule.ts"
 import * as Filters from "./filters.ts"
 import * as Handles from "./handles.ts"
+import * as HeaderFields from "./headerFields.ts"
 import * as Operation from "./operation.ts"
 import * as Sizes from "./requestSizes.ts"
 import * as Timing from "./requestTiming.ts"
@@ -90,7 +91,10 @@ export const headersSent = (
       () => Option.some("The browser hadn't said which headers it sent by the deadline"),
       "waitingForEvent"
     )
-    return Option.getOrElse((yield* hop.state.get).sent, () => request.headers)
+    return Option.match((yield* hop.state.get).sent, {
+      onNone: () => request.headers,
+      onSome: HeaderFields.headersOf
+    })
   }).pipe(Operation.named("NetworkRequest.headersSent", { attributes: { "browser.hop.id": request.hop } }))
 
 export const history = plain.history
@@ -116,6 +120,7 @@ class Message extends Inspectable.Class
   readonly [HttpIncomingMessage.TypeId] = HttpIncomingMessage.TypeId
   readonly remoteAddress = Option.none<string>()
   readonly headers: Headers.Headers
+  readonly headerFields: ReadonlyArray<NetworkRequest.HeaderField>
   readonly text: Effect.Effect<string>
   readonly json: HttpIncomingMessage.HttpIncomingMessage<NetworkRequest.RequestError>["json"]
   readonly urlParamsBody: Effect.Effect<UrlParams.UrlParams>
@@ -128,6 +133,7 @@ class Message extends Inspectable.Class
   ) {
     super()
     this.headers = request.headers
+    this.headerFields = request.headerFields
     const bytes = body._tag === "Bytes" ? body.bytes.slice() : undefined
     const unavailable = requestError(
       request,
@@ -172,6 +178,7 @@ class Captured<B> extends Inspectable.Class implements NetworkRequest.CapturedRe
   readonly method: NetworkRequest.NetworkRequest["method"]
   readonly url: NetworkRequest.NetworkRequest["url"]
   readonly headers: Headers.Headers
+  readonly headerFields: ReadonlyArray<NetworkRequest.HeaderField>
   readonly resourceType: NetworkRequest.ResourceType
   readonly initiator: NetworkRequest.Initiator
   readonly cause: Option.Option<NetworkRequest.Cause>
@@ -183,6 +190,7 @@ class Captured<B> extends Inspectable.Class implements NetworkRequest.CapturedRe
     this.method = request.method
     this.url = request.url
     this.headers = request.headers
+    this.headerFields = request.headerFields
     this.resourceType = request.resourceType
     this.initiator = request.initiator
     this.cause = request.cause

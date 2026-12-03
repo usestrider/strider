@@ -110,6 +110,7 @@ class Captured<B> extends Inspectable.Class
   readonly serverAddress: Option.Option<NetworkResponse.ServerAddress>
   readonly securityDetails: Option.Option<NetworkResponse.SecurityDetails>
   readonly headers: Headers.Headers
+  readonly headerFields: ReadonlyArray<NetworkRequest.HeaderField>
   readonly servedBy: NetworkResponse.ServedBy
   readonly at: MonotonicInstant.MonotonicInstant
   readonly remoteAddress = Option.none<string>()
@@ -131,6 +132,7 @@ class Captured<B> extends Inspectable.Class
     this.serverAddress = response.serverAddress
     this.securityDetails = response.securityDetails
     this.headers = response.headers
+    this.headerFields = response.headerFields
     this.servedBy = response.servedBy
     this.at = response.at
     const text = Effect.sync(() => charset(response.headers).decode(bytes))
@@ -172,6 +174,7 @@ class Streamed extends Inspectable.Class implements NetworkResponse.StreamedResp
   readonly serverAddress: Option.Option<NetworkResponse.ServerAddress>
   readonly securityDetails: Option.Option<NetworkResponse.SecurityDetails>
   readonly headers: Headers.Headers
+  readonly headerFields: ReadonlyArray<NetworkRequest.HeaderField>
   readonly servedBy: NetworkResponse.ServedBy
   readonly at: MonotonicInstant.MonotonicInstant
   readonly body: Stream.Stream<Uint8Array, NetworkResponse.ResponseError>
@@ -190,6 +193,7 @@ class Streamed extends Inspectable.Class implements NetworkResponse.StreamedResp
     this.serverAddress = response.serverAddress
     this.securityDetails = response.securityDetails
     this.headers = response.headers
+    this.headerFields = response.headerFields
     this.servedBy = response.servedBy
     this.at = response.at
   }

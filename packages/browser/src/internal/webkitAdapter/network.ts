@@ -13,6 +13,7 @@ import * as Protocol from "../../protocol/Protocol.ts"
 import * as Network from "../../webkit-stock-protocol/Network.ts"
 import * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
+import * as HeaderFields from "../headerFields.ts"
 import type * as ProtocolClient from "../protocolClient.ts"
 import * as Sizes from "../requestSizes.ts"
 import * as Timing from "../requestTiming.ts"
@@ -58,7 +59,9 @@ const emitResponse = (state: State, request: RequestEntry, response: Network.Res
     _tag: "HopHeaders",
     hop: request.hop,
     phase: "request",
-    headers: Kit.headersOf(sent !== undefined && Object.keys(sent).length > 0 ? sent : request.requestHeaders)
+    fields: HeaderFields.fieldsOfJoined(
+      sent !== undefined && Object.keys(sent).length > 0 ? sent : request.requestHeaders
+    )
   })
   if (request.navigation !== undefined && request.navigation.documentHop === request.hop) {
     request.navigation.status = response.status
@@ -76,7 +79,8 @@ const emitResponse = (state: State, request: RequestEntry, response: Network.Res
       httpVersion: Option.none(),
       serverAddress: Option.none(),
       securityDetails: securityDetails(response),
-      headers: Kit.headersOf(response.headers),
+      // The inspector joins a repeated field's values with `, `, `Set-Cookie`'s too
+      ...HeaderFields.of(HeaderFields.fieldsOfJoined(response.headers)),
       servedBy: servedBy(request, response),
       at: Adapter.now()
     })
@@ -240,7 +244,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           hop: request.hop,
           method: Kit.methodOf(params.request.method),
           url: Urls.reported(params.request.url),
-          headers: Kit.headersOf(params.request.headers),
+          ...HeaderFields.of(HeaderFields.fieldsOfJoined(params.request.headers)),
           resourceType: resourceTypes[params.type ?? "Other"] ?? "other",
           initiator: request.frame !== undefined
             ? {
@@ -338,7 +342,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           hop: request.hop,
           method: "GET",
           url: Urls.reported(resource.url),
-          headers: Kit.headersOf(resource.response?.requestHeaders),
+          ...HeaderFields.of(HeaderFields.fieldsOfJoined(resource.response?.requestHeaders)),
           resourceType: resourceTypes[resource.type] ?? "other",
           initiator: frame !== undefined
             ? { _tag: "Document", navigable: frame.id, navigation: Option.none() }
@@ -351,7 +355,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         _tag: "HopHeaders",
         hop: request.hop,
         phase: "request",
-        headers: Kit.headersOf(resource.response?.requestHeaders)
+        fields: HeaderFields.fieldsOfJoined(resource.response?.requestHeaders)
       })
       request.responded = request.hop
       state.buffer.emit({
@@ -364,7 +368,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           httpVersion: Option.none(),
           serverAddress: Option.none(),
           securityDetails: resource.response === undefined ? Option.none() : securityDetails(resource.response),
-          headers: Kit.headersOf(resource.response?.headers),
+          ...HeaderFields.of(HeaderFields.fieldsOfJoined(resource.response?.headers)),
           servedBy: "cache",
           at: Adapter.now()
         })

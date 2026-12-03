@@ -230,9 +230,31 @@ export const Method = Schema.Literals(
 )
 
 /**
+ * One header field as the browser reported it: its name, in the case reported, and its value.
+ *
+ * **Details**
+ *
+ * A request's or response's `headerFields` lists one for each field, in the order sent, a name sent more than once
+ * once for each time.
+ *
+ * @stability unstable
+ * @category models
+ * @since 0.1.0
+ */
+export class HeaderField extends Schema.Class<HeaderField>("@usestrider/browser/NetworkRequest/HeaderField")({
+  name: Schema.String,
+  value: Schema.String
+}) {}
+
+/**
  * One redirect hop of a request.
  *
  * **Details**
+ *
+ * `headerFields` lists the header fields in order, a name sent more than once once for each time, in the case
+ * the browser reports. `headers` is the same fields as one value per lower-cased name: a name's values joined in
+ * order, with a newline for `Set-Cookie`, whose values can hold commas, and with `, ` otherwise. WebKit reports a
+ * repeated request field as one value, joined with `, `, which stays one field.
  *
  * `initiator` is what made the request, and `cause` how it started, `None` where the browser reported nothing: a
  * request a route paused on Chromium before Chromium reported it has none.
@@ -246,6 +268,7 @@ export class NetworkRequest extends Schema.Class<NetworkRequest>("@usestrider/br
   method: Method,
   url: Url.Url,
   headers: Schema.Headers,
+  headerFields: Schema.Array(HeaderField),
   resourceType: ResourceType,
   initiator: Initiator,
   cause: Schema.Option(Cause),
@@ -256,6 +279,7 @@ export class NetworkRequest extends Schema.Class<NetworkRequest>("@usestrider/br
     const url = (value: Url.Url) => Redaction.url(value, preset)
     return {
       ...Redaction.withUrl("NetworkRequest", this, context),
+      headerFields: Redaction.headerFields(this.headerFields, context),
       // The document and scripts that started it carry URLs too
       cause: Option.map(this.cause, (cause): unknown =>
         cause._tag === "Parser"

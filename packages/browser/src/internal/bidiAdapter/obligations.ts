@@ -5,7 +5,6 @@
  * one scoped to a user context intercepts browser-wide and filters here too.
  */
 import * as Effect from "effect/Effect"
-import * as Headers from "effect/http/Headers"
 import * as Option from "effect/Option"
 import * as Redacted from "effect/Redacted"
 import * as BrowsingContext from "../../bidi-protocol/BrowsingContext.ts"
@@ -17,9 +16,10 @@ import * as Protocol from "../../protocol/Protocol.ts"
 import * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import * as Declarations from "../declarations.ts"
+import * as HeaderFields from "../headerFields.ts"
 import * as Urls from "../urls.ts"
 import * as Carry from "./carry.ts"
-import { bidiHeaders, bytesOf, bytesText, headersOf, originOf, resourceType } from "./mapping.ts"
+import { bidiHeaders, bytesOf, bytesText, fieldsOf, headersOf, originOf, resourceType } from "./mapping.ts"
 import {
   type Event,
   navigableOf,
@@ -41,7 +41,7 @@ export const requestSnapshot = (
     hop: request.hop,
     method: Kit.methodOf(params.request.method),
     url: Urls.reported(params.request.url),
-    headers: headersOf(params.request.headers),
+    ...HeaderFields.of(fieldsOf(params.request.headers)),
     resourceType: resourceType(params.request),
     initiator: request.navigable === undefined
       ? { _tag: "Unattributed" }
@@ -121,7 +121,7 @@ export const pause = (
       _tag: "PausedRequest",
       request: carried === undefined ? request : new NetworkRequest.NetworkRequest({
         ...request,
-        headers: Headers.fromInput(Kit.applyHeaderChange(carried, headersOf(params.request.headers)))
+        ...HeaderFields.of(HeaderFields.fieldsOf(Kit.applyHeaderChange(carried, headersOf(params.request.headers))))
       }),
       phase,
       response,

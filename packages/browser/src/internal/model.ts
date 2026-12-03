@@ -15,7 +15,6 @@ import type * as DateTime from "effect/DateTime"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import type * as Fiber from "effect/Fiber"
-import type * as Headers from "effect/http/Headers"
 import type * as HttpClientRequest from "effect/http/HttpClientRequest"
 import * as Option from "effect/Option"
 import * as Scope from "effect/Scope"
@@ -232,9 +231,9 @@ export type HopEnd =
 export interface HopState {
   readonly response: Option.Option<NetworkResponse.NetworkResponse>
   /** The headers as the network sent them, where the backend reports them apart (`HopHeaders`). */
-  readonly sent: Option.Option<Headers.Headers>
+  readonly sent: Option.Option<ReadonlyArray<NetworkRequest.HeaderField>>
   /** The headers as the network received them, likewise. */
-  readonly received: Option.Option<Headers.Headers>
+  readonly received: Option.Option<ReadonlyArray<NetworkRequest.HeaderField>>
 }
 
 /** One redirect hop of a request, kept until it ends and then while there is room (`maxHops`). */

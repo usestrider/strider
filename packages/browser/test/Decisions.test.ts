@@ -65,6 +65,7 @@ const routed = (
           hop: "Q1.0" as NetworkRequest.HopId,
           method: "GET",
           url: "https://example.com/original" as NetworkRequest.NetworkRequest["url"],
+          headerFields: [],
           headers: Headers.fromInput(headers),
           resourceType: "fetch",
           cause: Option.none(),

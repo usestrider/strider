@@ -11,6 +11,7 @@ import * as Automation from "../../webkit-automation-protocol/Automation.ts"
 import * as Network from "../../webkit-stock-protocol/Network.ts"
 import * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
+import * as HeaderFields from "../headerFields.ts"
 import * as Urls from "../urls.ts"
 import { automationOf, knownPageHandleOf, processOfContext } from "./automation.ts"
 import { bodyOf, servedBy } from "./network.ts"
@@ -28,7 +29,7 @@ const pausedRequest = (
     hop,
     method: Kit.methodOf(request.method),
     url: Urls.reported(request.url),
-    headers: Kit.headersOf(request.headers),
+    ...HeaderFields.of(HeaderFields.fieldsOfJoined(request.headers)),
     resourceType: entry?.resourceType ?? "other",
     initiator: entry?.frame !== undefined
       ? { _tag: "Document", navigable: entry.frame.id, navigation: Option.fromUndefinedOr(entry.navigation?.id) }
@@ -166,7 +167,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
               httpVersion: Option.none(),
               serverAddress: Option.none(),
               securityDetails: Option.none(),
-              headers: Kit.headersOf(params.response.headers),
+              ...HeaderFields.of(HeaderFields.fieldsOfJoined(params.response.headers)),
               servedBy: servedBy(request, params.response),
               at: Adapter.now()
             })
@@ -214,7 +215,11 @@ export const resolve = Effect.fnUntraced(function*(
           case "Fulfill": {
             const entry = state.requests.get(requestKey(obligation.target.session, obligation.requestId))
             if (entry !== undefined) entry.fulfilled = true
-            const headers = decision.headers
+            // A field's value can't hold a newline, so several cookies on lines of one value would make WebKit
+            // refuse the response: they go joined with `, `, as the inspector reports repeated fields itself
+            const headers = Object.fromEntries(
+              Object.entries(decision.headers).map(([name, value]) => [name, value.split("\n").join(", ")])
+            )
             const mimeType = Object.entries(headers).find(([name]) => name.toLowerCase() === "content-type")?.[1]
               ?.split(";")[0] ?? ""
             const response = {

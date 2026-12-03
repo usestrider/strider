@@ -24,6 +24,7 @@ const response = new NetworkResponse.NetworkResponse({
   httpVersion: Option.none(),
   serverAddress: Option.none(),
   securityDetails: Option.none(),
+  headerFields: [],
   headers: Headers.empty,
   servedBy: "network",
   at: 0 as NetworkResponse.NetworkResponse["at"]
