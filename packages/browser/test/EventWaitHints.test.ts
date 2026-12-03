@@ -1,14 +1,29 @@
 /** The hint of an event wait that times out: what it waited for, and what it missed. */
 import { assert, describe, it } from "@effect/vitest"
-import { Browser, ConsoleMessage, Deadline } from "@usestrider/browser"
+import {
+  AutoResolution,
+  Browser,
+  BrowserWorker,
+  ConsoleMessage,
+  Deadline,
+  Dialog,
+  DialogClose,
+  NetworkConnection,
+  NetworkRequestEnd,
+  PageLifecycle,
+  PageNavigation,
+  UncaughtException
+} from "@usestrider/browser"
 import * as Effect from "effect/Effect"
 import * as Option from "effect/Option"
+import type * as Scope from "effect/Scope"
 import * as Events from "../src/internal/events.ts"
+import type * as Page from "../src/Page.ts"
 
 const kind: Events.Kind<string, string> = { operation: "test.next", noun: "an event", deliver: (value) => value }
 const channel = () => Events.make<string>({ _tag: "Browser" }, () => 10)
 
-const hintOf = Effect.fnUntraced(function*<A, E>(wait: Effect.Effect<A, E>) {
+const hintOf = Effect.fnUntraced(function*<E>(wait: Effect.Effect<unknown, E>) {
   const error = yield* Effect.flip(wait)
   assert(Deadline.isTimeout(error))
   assert.strictEqual(error.phase, "waitingForEvent")
@@ -50,4 +65,83 @@ describe("event wait hints", () => {
         "waited for a console message at level error, whose text contains \"boom\""
       )
     })).pipe(Effect.provide(Browser.layerTest(""))))
+
+  it.live("does not diagnose an earlier event from a frame the predicate excludes", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const events = Events.make<{ readonly frame: string }>({ _tag: "Browser" }, () => 10)
+      Events.publish(events, { frame: "other-frame" })
+      const wait = yield* Events.next(
+        {
+          operation: "PageNavigation.next",
+          noun: "a navigation",
+          deliver: (value: { readonly frame: string }) => value
+        },
+        events,
+        () => true,
+        (event) => Effect.succeed(event.frame === "wanted-frame")
+      ).pipe(Deadline.within("20 millis"))
+      assert.notInclude((yield* hintOf(wait)) ?? "", "came")
+    })))
+
+  const filteredWaits: ReadonlyArray<
+    {
+      readonly name: string
+      readonly next: (page: Page.Page) => Effect.Effect<Effect.Effect<unknown, unknown>, unknown, Scope.Scope>
+      readonly text: string
+    }
+  > = [
+    {
+      name: "Dialog kind",
+      next: (page: Page.Page) => Dialog.next(page, { kind: "Prompt" }),
+      text: "Prompt"
+    },
+    {
+      name: "BrowserWorker URL",
+      next: (page: Page.Page) => BrowserWorker.next(page, { url: "**/worker.js" }),
+      text: "**/worker.js"
+    },
+    {
+      name: "PageNavigation URL",
+      next: (page: Page.Page) => PageNavigation.next(page, { url: "**/destination" }),
+      text: "**/destination"
+    },
+    {
+      name: "NetworkConnection URL",
+      next: (page: Page.Page) => NetworkConnection.next(page, { url: "**/socket" }),
+      text: "**/socket"
+    },
+    {
+      name: "NetworkRequestEnd URL",
+      next: (page: Page.Page) => NetworkRequestEnd.next(page, { url: "**/api" }),
+      text: "**/api"
+    },
+    {
+      name: "UncaughtException message",
+      next: (page: Page.Page) => UncaughtException.next(page, { message: "missing setting" }),
+      text: "missing setting"
+    },
+    {
+      name: "PageLifecycle event",
+      next: (page: Page.Page) => PageLifecycle.next(page, { events: "Loaded" }),
+      text: "Loaded"
+    },
+    {
+      name: "DialogClose decider",
+      next: (page: Page.Page) => DialogClose.next(page, { decidedBy: "Outside" }),
+      text: "Outside"
+    },
+    {
+      name: "AutoResolution subject",
+      next: (page: Page.Page) => AutoResolution.next(page, { subject: "PausedRequest" }),
+      text: "PausedRequest"
+    }
+  ]
+  for (const test of filteredWaits) {
+    it.live(`describes the ${test.name} filter`, () =>
+      Effect.scoped(Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        const wait = yield* test.next(page).pipe(Deadline.within("20 millis"))
+        assert.include((yield* hintOf(wait)) ?? "", test.text)
+      })).pipe(Effect.provide(Browser.layerTest(""))))
+  }
 })

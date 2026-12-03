@@ -12,7 +12,9 @@ import {
   Deadline,
   Dialog,
   DialogClose,
+  Download,
   Expect,
+  FileChooser,
   Locator,
   NetworkRequest,
   Page,
@@ -84,6 +86,39 @@ export const events = (name: string, backend: Layer.Layer<Browser.Browser, unkno
   describe(`${name} events`, () => {
     layer(SharedContext.layer(backend), { excludeTestServices: true, timeout })((suite) => {
       const it = SharedContext.guard(suite)
+
+      it.effect("describes the download URL in an event wait timeout", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const page = yield* SharedContext.newPage
+          if (!(yield* supports("downloads"))) {
+            const error = yield* Effect.flip(Effect.asVoid(Download.next(page, { url: "**/report.csv" })))
+            assert.deepInclude(error.reason, { _tag: "Unsupported", capability: "downloads" })
+            return
+          }
+          const wait = yield* Download.next(page, { url: "**/report.csv" }).pipe(Deadline.within("20 millis"))
+          const error = yield* Effect.flip(wait)
+          assert(Deadline.isTimeout(error), String(error))
+          assert.include(Option.getOrElse(error.hint, () => ""), "**/report.csv")
+        })), timeout)
+
+      it.effect(
+        "describes the file chooser multiplicity in an event wait timeout",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            if (!(yield* supports("fileChooser"))) {
+              const error = yield* Effect.flip(Effect.asVoid(FileChooser.next(page, { multiple: true })))
+              assert.deepInclude(error.reason, { _tag: "Unsupported", capability: "fileChooser" })
+              return
+            }
+            const wait = yield* FileChooser.next(page, { multiple: true }).pipe(Deadline.within("20 millis"))
+            const error = yield* Effect.flip(wait)
+            assert(Deadline.isTimeout(error), String(error))
+            assert.include(Option.getOrElse(error.hint, () => ""), "multiple")
+          })),
+        timeout
+      )
+
       for (const rel of ["opener", "noopener"]) {
         it.effect(`loads a routed popup from a rel="${rel}" link`, () =>
           Effect.gen(function*() {
