@@ -27,6 +27,7 @@ import * as Kit from "../adapterKit.ts"
 import * as Declarations from "../declarations.ts"
 import type * as ProtocolClient from "../protocolClient.ts"
 import * as Retired from "../retired.ts"
+import * as WorldNames from "../worldNames.ts"
 import * as Carry from "./carry.ts"
 import * as SystemAccess from "./systemAccess.ts"
 
@@ -260,6 +261,8 @@ export interface State extends Kit.Ending {
   readonly cleanupScope: Scope.Scope
   readonly options: Adapter.ConnectOptions
   readonly ids: Kit.Ids
+  /** The names this connection gives its sandboxes on the wire. */
+  readonly worlds: WorldNames.WorldNames
   readonly buffer: Kit.FactBuffer
   readonly control: ProtocolClient.FoldControl
   /** The connection's one session, once the client is made: the fold never needs it. */
@@ -380,6 +383,7 @@ export const make = (options: {
     cleanupScope: options.cleanupScope,
     options: options.connect,
     ids: options.ids,
+    worlds: WorldNames.make(),
     buffer: options.buffer,
     control: options.control,
     root: options.root,
