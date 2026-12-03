@@ -411,6 +411,19 @@ describe("Chromium launcher", () => {
         )
       }))
 
+    it.effect("opens the startup window only when asked, removing it with Chromium's own switch otherwise", () =>
+      Effect.sync(() => {
+        const windowless = ChromiumLauncher.argsFor({ startupWindow: false }, "/p", "pipe")
+        assert.strictEqual(windowless.at(-1), "--no-startup-window")
+        assert.notInclude(windowless, "about:blank")
+        // The caller's own copy of the switch is harmless beside the launch's
+        const twice = ChromiumLauncher.argsFor({ startupWindow: false, args: ["--no-startup-window"] }, "/p", "pipe")
+        assert.strictEqual(twice.at(-1), "--no-startup-window")
+        const windowed = ChromiumLauncher.argsFor({ startupWindow: true }, "/p", "pipe")
+        assert.strictEqual(windowed.at(-1), "about:blank")
+        assert.notInclude(windowed, "--no-startup-window")
+      }))
+
     it.effect("states a fine pointer with hover when headless, before the caller's arguments, and not when headed", () =>
       Effect.sync(() => {
         const [pointer] = ChromiumLauncher.headlessPointerArgs
