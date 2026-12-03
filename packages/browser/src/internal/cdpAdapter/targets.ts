@@ -32,6 +32,7 @@ import { configureTarget, configureWorker, type Setup, workerCache } from "./dec
 import * as HostBridge from "./hostBridge.ts"
 import * as Input from "./input.ts"
 import { frameUrl, targetKind } from "./mapping.ts"
+import { handOver } from "./network.ts"
 import {
   closingReason,
   ContextEntry,
@@ -160,6 +161,8 @@ const attached = (state: State, parent: TargetEntry | undefined, params: Target.
       state.targets.set(session, target)
       state.targetsById.set(info.targetId, target)
       if (frame !== undefined) frame.owner = target
+      // Its document's request, started on its parent's session, finishes on its own
+      handOver(state, target)
       state.control.sync(session, gate(state, target, target.page, params.waitingForDebugger, false))
       return
     }

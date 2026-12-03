@@ -556,6 +556,39 @@ const bodyStreamed = (state: State, request: RequestEntry) => {
   return owner !== undefined && state.bodyStreams.has(owner)
 }
 
+const countStreamers = (state: State, session: ProtocolClient.Session, by: number) => {
+  const count = (state.streaming.get(session) ?? 0) + by
+  if (count <= 0) state.streaming.delete(session)
+  else state.streaming.set(session, count)
+}
+
+/**
+ * Moves an out-of-process frame's document request to the frame's own session as Chromium attaches it. Chromium
+ * starts the request, and reports its response, on the session of the frame's parent; once the frame's target
+ * attaches, the rest of its events (`Network.dataReceived`, `Network.loadingFinished`, `Network.loadingFailed`)
+ * come on the frame's session, and only that session has its body. The document's other requests stay where they
+ * are: they are its parent's, or an earlier document's.
+ */
+export const handOver = (state: State, to: TargetEntry) => {
+  const frame = to.frame
+  if (frame === undefined) return
+  for (const [key, request] of Array.from(state.requests)) {
+    if (
+      request.frame !== frame || request.target === to || request.resourceType !== "document" ||
+      Deferred.isDoneUnsafe(request.finished)
+    ) continue
+    const from = request.target
+    state.requests.delete(key)
+    state.requests.set(requestKey(to, request.requestId), request)
+    request.target = to
+    const streamers = request.streamers ?? 0
+    if (streamers > 0) {
+      countStreamers(state, from.session, -streamers)
+      countStreamers(state, to.session, streamers)
+    }
+  }
+}
+
 /**
  * A hop's body as Chromium receives it: what it has buffered, then each `Network.dataReceived` chunk, until the
  * request finishes loading. A request that has already finished is read whole (`Network.getResponseBody`).
@@ -572,7 +605,6 @@ export const responseBodyChunks = (
       )
     }
     if (Deferred.isDoneUnsafe(request.finished)) return Stream.fromEffect(responseBody(state, hop))
-    const session = request.target.session
     const queue = yield* Queue.unbounded<Uint8Array, Adapter.AdapterError | Cause.Done>()
     // Chunks that come before the command's reply follow what it buffered
     const early: Array<string> = []
@@ -588,17 +620,20 @@ export const responseBodyChunks = (
       listeners.delete(listen)
       if (listeners.size === 0 && request.chunks === listeners) request.chunks = undefined
     }
-    state.streaming.set(session, (state.streaming.get(session) ?? 0) + 1)
+    countStreamers(state, request.target.session, 1)
+    request.streamers = (request.streamers ?? 0) + 1
     yield* Effect.addFinalizer(() =>
       Effect.sync(() => {
         unlisten()
-        const count = (state.streaming.get(session) ?? 1) - 1
-        if (count === 0) state.streaming.delete(session)
-        else state.streaming.set(session, count)
+        // Counted under the session the request is on now, which a handover can have changed
+        countStreamers(state, request.target.session, -1)
+        request.streamers = request.streamers! - 1
       })
     )
     const { bufferedData } = yield* Kit.protocol(
-      Network.streamResourceContent({ requestId: request.requestId as Network.RequestId }).pipe(Protocol.on(session))
+      Network.streamResourceContent({ requestId: request.requestId as Network.RequestId }).pipe(
+        Protocol.on(request.target.session)
+      )
     )
     const buffered = decode(bufferedData)
     // Chromium buffers what came before only where it keeps bodies in the renderer: where they're also kept to

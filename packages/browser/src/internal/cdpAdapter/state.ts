@@ -305,7 +305,11 @@ export const dropPending = (state: State, key: string, targetClosed = false) => 
 
 export interface RequestEntry {
   readonly id: NetworkRequest.Id
-  readonly target: TargetEntry
+  /**
+   * The target whose session reports the request and answers for its body: the one that sent it, or the
+   * out-of-process frame its document request was handed to (`handOver`).
+   */
+  target: TargetEntry
   readonly requestId: string
   redirects: number
   hop: NetworkRequest.HopId
@@ -321,6 +325,8 @@ export interface RequestEntry {
    * listener per reader, each removed when its reader ends.
    */
   chunks?: Set<(data: string) => void> | undefined
+  /** How many readers stream its body, each counted in `State.streaming` under its target's session. */
+  streamers?: number | undefined
   /** Bytes `Network.dataReceived` reported without them, on a page whose bodies are streamed. */
   receivedBytes?: number | undefined
   /** `Network.requestServedFromCache` came for the current hop: `responseReceived` doesn't say so. */
