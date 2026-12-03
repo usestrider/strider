@@ -893,6 +893,51 @@ describe("ProtocolClient", () => {
       assert.strictEqual(client.session(key), undefined)
     }))
 
+  it.effect("settled waits for a session's sync to be applied, or to fail", () =>
+    Effect.gen(function*() {
+      const browser = yield* makeBrowser
+      const snapshots = new Map<string, Deferred.Deferred<void, string>>()
+      const applied: Array<string> = []
+      let control!: ProtocolClient.FoldControl
+      const client = yield* ProtocolClient.make(browser.transport, CdpWire.wire, {
+        fold: (value) => {
+          control = value
+          return {
+            events: new Map([[Target.attachedToTarget.method, Target.attachedToTarget]]),
+            apply: (_parent, _method, params) =>
+              Effect.sync(() => {
+                const key = (params as Target.AttachedToTargetParams).sessionId as string
+                const snapshot = Deferred.makeUnsafe<void, string>()
+                snapshots.set(key, snapshot)
+                control.sync(
+                  control.session(key as Protocol.SessionKey)!,
+                  Deferred.await(snapshot).pipe(
+                    Effect.as({ through: 0, apply: Effect.sync(() => void applied.push(key)) })
+                  )
+                )
+              }),
+            lost: () => Effect.void,
+            ended: () => Effect.void
+          }
+        }
+      })
+      const applies = yield* attach(browser, client, "S1")
+      const fails = yield* attach(browser, client, "S2")
+      const first = yield* control.settled(applies).pipe(Effect.forkChild)
+      const second = yield* control.settled(fails).pipe(Effect.forkChild)
+      yield* Effect.yieldNow
+      assert.isUndefined(first.pollUnsafe())
+      yield* Deferred.succeed(snapshots.get("S1")!, undefined)
+      yield* Fiber.join(first)
+      assert.deepStrictEqual(applied, ["S1"])
+      assert.isUndefined(second.pollUnsafe())
+      yield* Deferred.fail(snapshots.get("S2")!, "refused")
+      yield* Fiber.join(second)
+      assert.deepStrictEqual(applied, ["S1"])
+      // With no sync pending, it returns at once
+      yield* control.settled(applies)
+    }))
+
   it.effect("finds the new session for a reused key while the old session waits for its sync", () =>
     Effect.gen(function*() {
       const browser = yield* makeBrowser

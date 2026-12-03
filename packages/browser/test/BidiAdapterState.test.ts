@@ -49,6 +49,7 @@ import { harness as webSocketHarness } from "./utils/WebSocketHostHarness.ts"
 
 const control: ProtocolClient.FoldControl = {
   sync: () => {},
+  settled: () => Effect.void,
   session: () => undefined,
   received: () => undefined,
   run: (effect) => effect

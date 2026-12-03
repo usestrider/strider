@@ -153,8 +153,9 @@ export const layerConfig = (
  *
  * `endpoint` is the browser's WebSocket (`ws://127.0.0.1:9222/devtools/browser/…`), or its HTTP endpoint
  * (`http://127.0.0.1:9222`), whose `/json/version` names the WebSocket. The pages that were open are observed:
- * `browser.pages` lists them, and `inspect` and `control` give access to one for a scope. `options.headers` go with
- * the handshake and the lookup. Pages and contexts that were already open stay open after the layer's scope closes.
+ * `browser.pages` lists them, and `inspect` and `control` give access to one for a scope. The service and shared
+ * workers already running are listed in their context's `workers` once the layer is built: connecting waits until
+ * each has answered its setup, or has ended. `options.headers` go with the handshake and the lookup. Pages and contexts that were already open stay open after the layer's scope closes.
  * The connection needs a `WebSocketConstructor`, such as `NodeSocket.layerWebSocketConstructor` from
  * `@effect/platform-node`.
  *

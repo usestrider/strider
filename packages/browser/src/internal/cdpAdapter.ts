@@ -418,6 +418,12 @@ export const connect: (
     // Targets that existed before are attached by now; from here on, new pages were created
     yield* root.drainObserved
     state.attachedAtConnect = false
+    // A worker is listed once its first sync is done; a connection lists the workers the browser already has.
+    // Each sync ends with its replies, or with the worker's end; a failed one ends the worker.
+    yield* Effect.forEach(state.connectWorkers.splice(0), (session) => state.control.settled(session), {
+      concurrency: "unbounded",
+      discard: true
+    })
     const writer = yield* Effect.serviceOption(VideoWriter.VideoWriter)
     const capabilitySet = yield* SubscriptionRef.make(
       capabilities(info, options.ownership, version.userAgent.includes("HeadlessChrome"), Option.isSome(writer))
