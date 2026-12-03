@@ -47,9 +47,10 @@ export interface Settings {
   /** @default false */
   readonly coreDumps?: boolean | undefined
   /**
-   * How long to wait for Firefox to report its WebDriver BiDi endpoint.
+   * How long to wait for Firefox to report its WebDriver BiDi endpoint, in place of the launch operation's deadline,
+   * which a test sets shorter.
    *
-   * @default "30 seconds"
+   * @default the deadline in force
    */
   readonly timeout?: Duration.Input | undefined
 }
@@ -183,8 +184,7 @@ export const launch = Effect.fnUntraced(function*(options: Options) {
     coreDumps: options.coreDumps,
     environment: options.env
   })
-  const timeout = options.timeout ?? "30 seconds"
-  const deadline = Launch.readinessDeadline(timeout)
+  const deadline = yield* Launch.deadlineOf(options.timeout)
   const listening = yield* launched.stderrLine(/WebDriver BiDi listening on (ws:\/\/\S+)/).pipe(
     BrowserClock.timeoutOn(BrowserClock.live, BrowserClock.millisLeft(BrowserClock.live, deadline)),
     Effect.map(Option.flatten),
@@ -194,7 +194,7 @@ export const launch = Effect.fnUntraced(function*(options: Options) {
   if (Option.isNone(listening)) {
     return yield* Launch.notReady(
       launched,
-      `It didn't report a WebDriver BiDi endpoint within ${Duration.format(Duration.fromInputUnsafe(timeout))}`,
+      "It didn't report a WebDriver BiDi endpoint before the launch's deadline",
       deadline
     )
   }

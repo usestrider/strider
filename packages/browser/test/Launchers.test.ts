@@ -190,7 +190,7 @@ describe("DevToolsActivePort", () => {
         })
         const failure = yield* DevToolsActivePort.snapshot("/profile").pipe(
           Effect.provideService(FileSystem.FileSystem, { ...fs, readFileString: () => Effect.fail(error) }),
-          Effect.flip
+          flipLaunch
         )
         assert.strictEqual(failure, error)
       }))
@@ -219,6 +219,18 @@ describe("DevToolsActivePort", () => {
 })
 
 /** A scoped process-platform stub for fake launchers; no production override or public bypass. */
+/** A launch's failure outside any operation, which is never a deadline's `Timeout`. */
+const launchError = <E>(error: E): Exclude<E, Deadline.Timeout> => {
+  assert(!Deadline.isTimeout(error), "a launch outside any operation ended with a deadline's Timeout")
+  return error as Exclude<E, Deadline.Timeout>
+}
+
+/** `Effect.flip` for a launch outside any operation. */
+const flipLaunch = <A, E, R>(self: Effect.Effect<A, E, R>) => Effect.map(Effect.flip(self), launchError)
+
+/** `Exit.findErrorOption` for a launch outside any operation. */
+const launchErrorOf = <A, E>(exit: Exit.Exit<A, E>) => Option.map(Exit.findErrorOption(exit), launchError)
+
 const onPlatform = (platform: NodeJS.Platform) => <A, E, R>(effect: Effect.Effect<A, E, R>) =>
   Effect.acquireUseRelease(
     Effect.sync(() => {
@@ -294,7 +306,7 @@ describe("Chromium launcher", () => {
             if (!published) premature.push(String(url))
             throw new Error("stop at the connection boundary")
           }),
-          Effect.flip
+          flipLaunch
         )
         assert.strictEqual(yield* fs.readFileString(`${directory}/caller-owned`), "keep")
         assert.deepStrictEqual(premature, [], "must wait for this child to publish before connecting")
@@ -332,7 +344,7 @@ describe("Chromium launcher", () => {
             throw new Error("must not connect")
           }),
           Effect.scoped,
-          Effect.flip
+          flipLaunch
         )
         assert.strictEqual(failure.reason._tag, "ConnectionFailed")
         assert.isFalse(spawned)
@@ -366,7 +378,7 @@ describe("Chromium launcher", () => {
 
     it.effect("fails with ExecutableNotFound for a path where nothing is, pointing to strider browsers", () =>
       Effect.gen(function*() {
-        const error = yield* ChromiumLauncher.launch({ executablePath: "/nowhere/chrome" }).pipe(Effect.flip)
+        const error = yield* ChromiumLauncher.launch({ executablePath: "/nowhere/chrome" }).pipe(flipLaunch)
         assert(error.reason._tag === "ExecutableNotFound")
         assert.deepStrictEqual(error.reason.searched, ["/nowhere/chrome"])
         assert.include(error.reason.hint, "strider browsers")
@@ -380,7 +392,7 @@ describe("Chromium launcher", () => {
           {}
         ] as unknown as ReadonlyArray<ChromiumLauncher.Options>
         for (const options of untyped) {
-          const error = yield* ChromiumLauncher.launch(options).pipe(Effect.flip)
+          const error = yield* ChromiumLauncher.launch(options).pipe(flipLaunch)
           assert(error.reason._tag === "InvalidInput")
           assert.strictEqual(error.reason.input, "executablePath")
           assert.include(error.reason.hint, "strider browsers")
@@ -493,7 +505,7 @@ describe("Chromium launcher", () => {
           { connect: "ws://127.0.0.1:9222/devtools/browser/8d0f3c2e-5b7a-4c1d-9e6f-0a1b2c3d4e5f" }
         ])
         assert(result._tag === "Failure")
-        const error = Option.getOrThrow(Exit.findErrorOption(result))
+        const error = Option.getOrThrow(launchErrorOf(result))
         assert(error.reason._tag === "ConnectionFailed")
         assert.include(error.reason.hint, "scripted socket refusal")
       }))
@@ -540,7 +552,7 @@ describe("Chromium launcher", () => {
         )
         assert(Option.isSome(result), "the launch outlived its 200 ms timeout by more than 3 seconds")
         assert(result.value._tag === "Failure")
-        const error = Option.getOrThrow(Exit.findErrorOption(result.value))
+        const error = Option.getOrThrow(launchErrorOf(result.value))
         assert(error.reason._tag === "ProcessExited")
         assert.include(error.reason.stderrTail, "early diagnostic")
       }))
@@ -551,7 +563,7 @@ describe("Chromium launcher", () => {
         const launched = yield* Launch.spawn(failing, ["-c", "echo broken profile >&2; exit 3"], "/tmp", {})
         yield* launched.handle.exitCode.pipe(Effect.ignore)
         const error = yield* Launch.notReady(launched, "connecting", Launch.readinessDeadline("5 seconds")).pipe(
-          Effect.flip
+          flipLaunch
         )
         assert(error.reason._tag === "ProcessExited")
         assert.deepStrictEqual(error.reason.code, Option.some(3))
@@ -701,7 +713,7 @@ describe("Chromium launcher", () => {
           Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner)
         )
         const failure = yield* Launch.notReady(launched, "connecting", Launch.readinessDeadline("5 seconds")).pipe(
-          Effect.flip,
+          flipLaunch,
           Effect.forkChild
         )
         // The exit code is observed while stderr is still blocked, as with an undrained process pipe.
@@ -732,7 +744,7 @@ describe("Chromium launcher", () => {
           )
         )
         const error = yield* Launch.notReady(launched, "connecting", Launch.readinessDeadline("5 seconds")).pipe(
-          Effect.flip
+          flipLaunch
         )
         assert(error.reason._tag === "ProcessExited")
         assert.strictEqual(error.reason.stderrTail, text.slice(-8 * 1024))
@@ -758,7 +770,7 @@ describe("Chromium launcher", () => {
           )
         )
         const error = yield* Launch.notReady(launched, "connecting", Launch.readinessDeadline("5 seconds")).pipe(
-          Effect.flip
+          flipLaunch
         )
         assert(error.reason._tag === "ProcessExited")
         assert.isTrue(Option.isNone(error.reason.code))
@@ -777,7 +789,7 @@ describe("Chromium launcher", () => {
           const launched = yield* withStderr(stderr, true, Effect.never)
           yield* Deferred.await(started)
           const error = yield* Launch.notReady(launched, "connecting", Launch.readinessDeadline("5 seconds")).pipe(
-            Effect.flip
+            flipLaunch
           )
           assert(error.reason._tag === "ConnectionFailed")
           assert.isFalse(yield* Deferred.isDone(stopped))
@@ -850,7 +862,7 @@ describe("Chromium launcher", () => {
               },
               "connecting",
               Launch.readinessDeadline(budget)
-            ).pipe(Effect.flip)
+            ).pipe(flipLaunch)
             assert(error.reason._tag === "ProcessExited")
             assert.deepStrictEqual(error.reason.code, Option.some(3))
             assert.strictEqual(waited, budget > 0)
@@ -885,7 +897,7 @@ describe("Firefox launcher", () => {
     (it) => {
       it.effect("fails with ExecutableNotFound for a browser that isn't there, naming what it searched", () =>
         Effect.gen(function*() {
-          const error = yield* FirefoxLauncher.launch({ executablePath: "/nowhere/firefox" }).pipe(Effect.flip)
+          const error = yield* FirefoxLauncher.launch({ executablePath: "/nowhere/firefox" }).pipe(flipLaunch)
           assert(error.reason._tag === "ExecutableNotFound")
           assert.deepStrictEqual(error.reason.searched, ["/nowhere/firefox"])
         }))
@@ -939,7 +951,7 @@ describe("Firefox launcher", () => {
                 open ? "Firefox outlived its launch deadline" : "Firefox waited despite prompt EOF"
               )
               assert(Exit.isFailure(result.value))
-              const error = Option.getOrThrow(Exit.findErrorOption(result.value))
+              const error = Option.getOrThrow(launchErrorOf(result.value))
               assert(error.reason._tag === "ProcessExited")
               assert.deepStrictEqual(error.reason.code, Option.some(3))
               assert.strictEqual(error.reason.stderrTail, "early diagnostic\nfinal diagnostic without newline")
@@ -1147,7 +1159,7 @@ describe("WebKit launcher", () => {
           Effect.scoped,
           Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
           Effect.provideService(SocketConnector.SocketConnector, connector),
-          Effect.flip
+          flipLaunch
         )
         assert.strictEqual(writes, 0, "must not send StartAutomationSession to another browser's inspector")
       }))
@@ -1323,7 +1335,7 @@ describe("WebKit launcher", () => {
             Effect.provideService(FileSystem.FileSystem, procfs),
             Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
             Effect.provideService(SocketConnector.SocketConnector, connector),
-            Effect.flip
+            flipLaunch
           )
         const error = yield* around(start, {
           failed,
@@ -1791,7 +1803,7 @@ describe("WebKit launcher", () => {
           assert.deepStrictEqual(result.closed, result.ports)
           assert.deepStrictEqual(result.stopped, [0])
           assert(result.exit._tag === "Failure")
-          const error = Option.getOrThrow(Exit.findErrorOption(result.exit))
+          const error = Option.getOrThrow(launchErrorOf(result.exit))
           assert(error.reason._tag === "ConnectionFailed")
           assert.include(error.reason.hint, "An error occurred during Read")
         }))
@@ -1816,7 +1828,7 @@ describe("WebKit launcher", () => {
         )
         assert.strictEqual(result.ports.length, 2)
         assert(result.exit._tag === "Failure")
-        const error = Option.getOrThrow(Exit.findErrorOption(result.exit))
+        const error = Option.getOrThrow(launchErrorOf(result.exit))
         assert.include(error.message, `WebKit startup (port ${result.ports[1]}, PID 9100001;`)
         assert.strictEqual(Array.from(error.message.matchAll(/spawned at/g)).length, 1)
         assert.notInclude(error.message, "listener verified at")
@@ -1991,7 +2003,7 @@ describe("WebKit launcher", () => {
       Effect.gen(function*() {
         const result = yield* scriptedLaunch(() => ({ held: false, vanishes: true }))
         assert(result.exit._tag === "Failure")
-        const error = Option.getOrThrow(Exit.findErrorOption(result.exit))
+        const error = Option.getOrThrow(launchErrorOf(result.exit))
         assert.strictEqual(error.reason._tag, "ProcessExited", "the child is gone: procfs isn't what's wrong")
         assert(error.reason._tag === "ProcessExited")
         assert.deepStrictEqual(error.reason.code, Option.some(1))
@@ -2007,7 +2019,7 @@ describe("WebKit launcher", () => {
       Effect.gen(function*() {
         const result = yield* scriptedLaunch(() => ({ held: true, vanishesAfterConnect: true }))
         assert(result.exit._tag === "Failure")
-        const error = Option.getOrThrow(Exit.findErrorOption(result.exit))
+        const error = Option.getOrThrow(launchErrorOf(result.exit))
         assert(error.reason._tag === "ProcessExited")
         assert.deepStrictEqual(error.reason.code, Option.some(1))
         assert.strictEqual(error.reason.stderrTail, "MiniBrowser startup failed\n")
@@ -2025,7 +2037,7 @@ describe("WebKit launcher", () => {
       Effect.gen(function*() {
         const result = yield* scriptedLaunch(() => ({ held: false, stderrEndsBeforeExitEvent: true }))
         assert(result.exit._tag === "Failure")
-        const error = Option.getOrThrow(Exit.findErrorOption(result.exit))
+        const error = Option.getOrThrow(launchErrorOf(result.exit))
         assert.strictEqual(error.reason._tag, "ProcessExited", "the child exited: it didn't fail to answer")
         assert(error.reason._tag === "ProcessExited")
         assert.deepStrictEqual(error.reason.code, Option.some(1))
@@ -2037,7 +2049,7 @@ describe("WebKit launcher", () => {
       Effect.gen(function*() {
         const result = yield* scriptedLaunch(() => ({ held: false, vanishesBeforeExitEvent: true }))
         assert(result.exit._tag === "Failure")
-        const error = Option.getOrThrow(Exit.findErrorOption(result.exit))
+        const error = Option.getOrThrow(launchErrorOf(result.exit))
         assert.strictEqual(error.reason._tag, "ProcessExited", "the child is gone: procfs isn't what's wrong")
         assert(error.reason._tag === "ProcessExited")
         assert.deepStrictEqual(error.reason.code, Option.some(1))
@@ -2049,7 +2061,7 @@ describe("WebKit launcher", () => {
       Effect.gen(function*() {
         const result = yield* scriptedLaunch(() => ({ held: true, vanishesAfterConnectBeforeExitEvent: true }))
         assert(result.exit._tag === "Failure")
-        const error = Option.getOrThrow(Exit.findErrorOption(result.exit))
+        const error = Option.getOrThrow(launchErrorOf(result.exit))
         assert(error.reason._tag === "ProcessExited")
         assert.deepStrictEqual(error.reason.code, Option.some(1))
         assert.strictEqual(error.reason.stderrTail, "MiniBrowser startup failed\n")
@@ -2064,7 +2076,7 @@ describe("WebKit launcher", () => {
       Effect.gen(function*() {
         const result = yield* scriptedLaunch(() => ({ held: true, fdDeniedBeforeExitEvent: true }))
         assert(result.exit._tag === "Failure")
-        const error = Option.getOrThrow(Exit.findErrorOption(result.exit))
+        const error = Option.getOrThrow(launchErrorOf(result.exit))
         assert.strictEqual(error.reason._tag, "ProcessExited", "the child was exiting: procfs isn't what's wrong")
         assert(error.reason._tag === "ProcessExited")
         assert.deepStrictEqual(error.reason.code, Option.some(1))
@@ -2076,7 +2088,7 @@ describe("WebKit launcher", () => {
       Effect.gen(function*() {
         const result = yield* scriptedLaunch(() => ({ held: true, stderrEndsBeforeExitEvent: true }), Effect.never)
         assert(result.exit._tag === "Failure")
-        const error = Option.getOrThrow(Exit.findErrorOption(result.exit))
+        const error = Option.getOrThrow(launchErrorOf(result.exit))
         assert(error.reason._tag === "ProcessExited")
         assert.strictEqual(result.connected.length, 1)
         assert.deepStrictEqual(result.closed, result.connected)
@@ -2102,7 +2114,7 @@ describe("WebKit launcher", () => {
       Effect.gen(function*() {
         const result = yield* scriptedLaunch(() => ({ held: true, losesListenerAfterConnect: true }))
         assert(result.exit._tag === "Failure")
-        const error = Option.getOrThrow(Exit.findErrorOption(result.exit))
+        const error = Option.getOrThrow(launchErrorOf(result.exit))
         assert(error.reason._tag === "ConnectionFailed")
         assert.include(error.reason.hint, "no longer holds its inspector listener")
         assert.include(error.reason.hint, "WebKit.layerAttach")
@@ -2125,7 +2137,7 @@ describe("WebKit launcher", () => {
       Effect.gen(function*() {
         const result = yield* scriptedLaunch(() => ({ held: false, stderrClosesAlive: true }), Effect.void, "50 millis")
         assert(result.exit._tag === "Failure")
-        const error = Option.getOrThrow(Exit.findErrorOption(result.exit))
+        const error = Option.getOrThrow(launchErrorOf(result.exit))
         assert(error.reason._tag === "ConnectionFailed")
         assert.strictEqual(error.reason.stage, "handshake")
         assert.include(error.reason.hint, "No child exit was observed")
@@ -2141,7 +2153,7 @@ describe("WebKit launcher", () => {
           "50 millis"
         )
         assert(result.exit._tag === "Failure")
-        const error = Option.getOrThrow(Exit.findErrorOption(result.exit))
+        const error = Option.getOrThrow(launchErrorOf(result.exit))
         assert(error.reason._tag === "ConnectionFailed")
         assert.include(error.reason.hint, "Cannot read Linux procfs")
         assert.include(error.reason.hint, "No child exit was observed")
@@ -2154,7 +2166,7 @@ describe("WebKit launcher", () => {
       Effect.gen(function*() {
         const result = yield* scriptedLaunch(() => ({ held: false, exitsBeforePolling: true }))
         assert(result.exit._tag === "Failure")
-        const error = Option.getOrThrow(Exit.findErrorOption(result.exit))
+        const error = Option.getOrThrow(launchErrorOf(result.exit))
         assert(error.reason._tag === "ProcessExited")
         assert.deepStrictEqual(error.reason.code, Option.some(1))
         assert.include(error.reason.hint, "exec MiniBrowser")
@@ -2197,7 +2209,7 @@ describe("WebKit launcher", () => {
         const result = yield* ownershipAttempt("owned")
         assert.strictEqual(result.writes, 1)
         assert.strictEqual(process.platform, "darwin")
-        yield* Effect.fail("expected failure").pipe(onPlatform("linux"), Effect.flip)
+        yield* Effect.fail("expected failure").pipe(onPlatform("linux"), flipLaunch)
         assert.strictEqual(process.platform, "darwin")
       }).pipe(onPlatform("darwin")))
 
@@ -2205,7 +2217,7 @@ describe("WebKit launcher", () => {
       Effect.gen(function*() {
         const error = yield* WebKitAutomation.start({ executablePath: "/unused/MiniBrowser" }).pipe(
           Effect.scoped,
-          Effect.flip,
+          flipLaunch,
           onPlatform("darwin")
         )
         assert(error.reason._tag === "ConnectionFailed")
@@ -2227,7 +2239,7 @@ describe("WebKit launcher", () => {
         const error = yield* Effect.scoped(
           WebKitAutomation.start({ executablePath: "/nowhere/MiniBrowser" }).pipe(onPlatform("linux"))
         ).pipe(
-          Effect.flip
+          flipLaunch
         )
         assert(error.reason._tag === "ExecutableNotFound")
         assert.deepStrictEqual(error.reason.searched, ["/nowhere/MiniBrowser"])
@@ -2242,14 +2254,14 @@ describe("WebKit launcher", () => {
         const other = yield* Effect.scoped(
           WebKitAutomation.start({ executablePath: `${directory}/epiphany` }).pipe(onPlatform("linux"))
         ).pipe(
-          Effect.flip
+          flipLaunch
         )
         assert.deepInclude(other.reason, { _tag: "InvalidInput", input: "executablePath" })
         const headless = yield* Effect.scoped(
           WebKitAutomation.start({ executablePath: `${directory}/MiniBrowser`, headless: true }).pipe(
             onPlatform("linux")
           )
-        ).pipe(Effect.flip)
+        ).pipe(flipLaunch)
         assert.deepInclude(headless.reason, { _tag: "InvalidInput", input: "headless" })
       }))
   })
@@ -2271,7 +2283,7 @@ describe("WebKit launcher", () => {
           const started = performance.now()
           const error = yield* Effect.scoped(
             WebKitAutomation.start({ executablePath: `${directory}/MiniBrowser`, timeout: "500 millis" })
-          ).pipe(Effect.flip)
+          ).pipe(flipLaunch)
           assert.include(
             JSON.stringify(error.reason),
             process.platform === "linux" ? "never answered" : "requires Linux procfs"
@@ -2380,7 +2392,7 @@ describe("Launch profile location and environment", () => {
         ) {
           // An executable that exists, so the profile is what fails
           const error = yield* ChromiumLauncher.launch({ executablePath: process.execPath, ...options }).pipe(
-            Effect.flip
+            flipLaunch
           )
           assert(error.reason._tag === "InvalidInput")
           assert.strictEqual(error.reason.input, "temporaryDirectory")

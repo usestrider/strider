@@ -119,7 +119,8 @@ export const launch: (
 
 /**
  * Launches with a debugging port and connects over a WebSocket, for runtimes that can't pass extra file
- * descriptors. Endpoint readiness and final stderr collection share the `timeout` budget.
+ * descriptors. Endpoint readiness and final stderr collection end at the launch operation's deadline, or `timeout`
+ * from the spawn where a test gives one.
  */
 export const launchWithPort = Effect.fnUntraced(function*(
   options: Options & { readonly timeout?: Duration.Input | undefined }
@@ -135,8 +136,7 @@ export const launchWithPort = Effect.fnUntraced(function*(
     coreDumps: options.coreDumps,
     environment: options.env
   })
-  const timeout = options.timeout ?? "30 seconds"
-  const deadline = Launch.readinessDeadline(timeout)
+  const deadline = yield* Launch.deadlineOf(options.timeout)
   const active = yield* DevToolsActivePort.read(userDataDir, {
     previous,
     timeout: BrowserClock.millisLeft(BrowserClock.live, deadline),
@@ -145,7 +145,7 @@ export const launchWithPort = Effect.fnUntraced(function*(
   if (active._tag === "None") {
     return yield* Launch.notReady(
       launched,
-      `It didn't write DevToolsActivePort within ${Duration.format(Duration.fromInputUnsafe(timeout))}`,
+      "It didn't write DevToolsActivePort before the launch's deadline",
       deadline
     )
   }

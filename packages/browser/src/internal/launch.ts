@@ -12,6 +12,7 @@ import * as ChildProcess from "effect/process/ChildProcess"
 import type * as ChildProcessSpawner from "effect/process/ChildProcessSpawner"
 import * as Stream from "effect/Stream"
 import * as Browser from "../Browser.ts"
+import * as Deadline from "../Deadline.ts"
 import * as Diagnostics from "../Diagnostics.ts"
 import * as Ledger from "../Ledger.ts"
 import type * as MonotonicInstant from "../MonotonicInstant.ts"
@@ -387,14 +388,41 @@ export const spawn = Effect.fnUntraced(function*(
   } satisfies Launched
 })
 
-/** The live deadline shared by endpoint readiness and any final stderr collection. */
+/** A live deadline `timeout` from now, which a test gives a launch's readiness waits in place of the operation's. */
 export const readinessDeadline = (timeout: Duration.Input): MonotonicInstant.MonotonicInstant =>
   (BrowserClock.live.now() +
     Duration.toMillis(Duration.fromInputUnsafe(timeout)) * 1e6) as MonotonicInstant.MonotonicInstant
 
 /**
+ * When a launch's endpoint readiness and any final stderr collection end: `timeout` from now where a test gives one,
+ * else the deadline in force, the launch operation's.
+ */
+export const deadlineOf = (
+  timeout: Duration.Input | undefined
+): Effect.Effect<MonotonicInstant.MonotonicInstant> =>
+  timeout === undefined
+    ? Effect.map(Operation.budget, ({ at }) => at)
+    : Effect.sync(() => readinessDeadline(timeout))
+
+/**
+ * What a launch whose browser is still running but didn't answer fails with: the operation's `Timeout` once its
+ * deadline has passed, or `ConnectionFailed` when a shorter wait a test gave ended first, or outside any operation.
+ */
+export const unanswered = (description: string): Effect.Effect<never, LaunchError | Deadline.Timeout> =>
+  Effect.flatMap(
+    Operation.current,
+    (record): Effect.Effect<never, LaunchError | Deadline.Timeout> =>
+      Option.isSome(record) && record.value.left() === 0
+        ? Effect.fail(record.value.timeout(Option.some(`The browser didn't answer: ${description}`)))
+        : fail(
+          new Browser.ConnectionFailed({ stage: "handshake", hint: `The browser didn't answer: ${description}` }),
+          "connect"
+        )
+  )
+
+/**
  * What a launch that couldn't connect failed with: `ProcessExited` if the browser is gone, with its exit code
- * and stderr collected before the readiness deadline, or `ConnectionFailed` if it is still running.
+ * and stderr collected before the readiness deadline, or, if it is still running, what `unanswered` says.
  */
 export const notReady = Effect.fnUntraced(function*(
   launched: Launched,
@@ -402,12 +430,7 @@ export const notReady = Effect.fnUntraced(function*(
   deadline: MonotonicInstant.MonotonicInstant
 ) {
   const running = yield* launched.handle.isRunning.pipe(Effect.orElseSucceed(() => false))
-  if (running) {
-    return yield* fail(
-      new Browser.ConnectionFailed({ stage: "handshake", hint: `The browser didn't answer: ${description}` }),
-      "connect"
-    )
-  }
+  if (running) return yield* unanswered(description)
   const code = yield* launched.handle.exitCode.pipe(Effect.option)
   // Exit can precede pipe EOF, but descendants can keep stderr open indefinitely. Drain only within the
   // readiness budget that remains; an expired budget takes the collected tail immediately, with no grace delay.

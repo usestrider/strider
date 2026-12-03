@@ -120,7 +120,7 @@ describe("Chromium adapter, CDP only", () => {
               userDataDir: directory,
               timeout: "3 seconds"
             }).pipe(Effect.scoped, Effect.flip)
-            assert.strictEqual(failure.reason._tag, "ProcessExited")
+            assert(!Deadline.isTimeout(failure) && failure.reason._tag === "ProcessExited", String(failure))
             assert.strictEqual(yield* fs.readFileString(`${directory}/DevToolsActivePort`), previous)
             assert.strictEqual(yield* fs.readFileString(`${directory}/caller-owned`), "keep")
             const version = yield* BrowserCdp.getVersion().pipe(Protocol.on(cdp.browser))

@@ -1226,12 +1226,22 @@ export const layerLaunched = <E, R>(
       const unsupported = refuseProxy(proxy)
       if (unsupported !== undefined) return yield* refuse(unsupported)
     }
-    const { browser, scope } = yield* build((sink) => connect(sink, proxy))
-    if (defaultContext !== undefined) {
-      // In the browser's scope, which closes as the layer's does
-      yield* configureDefault.get(browser)!(rest).pipe(Scope.provide(scope))
-    }
-    return browser
+    // The whole launch is one operation, under the deadline in force: the process's start, its readiness, the
+    // connection, and the default context's configuration. A launch that fails closes the browser it started
+    return yield* Effect.gen(function*() {
+      const record = yield* Operation.record
+      return yield* record.bound(Effect.gen(function*() {
+        const { browser, scope } = yield* build((sink) => connect(sink, proxy))
+        if (defaultContext !== undefined) {
+          // In the browser's scope, which closes as the layer's does
+          yield* configureDefault.get(browser)!(rest).pipe(
+            Scope.provide(scope),
+            Effect.onError((cause) => Scope.close(scope, Exit.failCause(cause)))
+          )
+        }
+        return browser
+      }))
+    }).pipe(Operation.named("Browser.launch"))
   }))
 
 const build = Effect.fnUntraced(function*<E, R>(
@@ -1241,9 +1251,14 @@ const build = Effect.fnUntraced(function*<E, R>(
   // before anything the browser's scope gained, such as a context's process or a page, closes
   const outer = yield* Effect.scope
   const inner = yield* Scope.fork(outer)
-  const { sink, attach, closing } = yield* Model.make().pipe(Scope.provide(inner))
-  yield* Effect.addFinalizer(() => closing)
-  const adapter = yield* connect(sink).pipe(Scope.provide(inner))
-  const model = yield* attach(adapter).pipe(Scope.provide(inner))
-  return { browser: yield* make(model).pipe(Scope.provide(inner)), scope: inner }
+  return yield* Effect.gen(function*() {
+    const { sink, attach, closing } = yield* Model.make().pipe(Scope.provide(inner))
+    yield* Effect.addFinalizer(() => closing)
+    const adapter = yield* connect(sink).pipe(Scope.provide(inner))
+    const model = yield* attach(adapter).pipe(Scope.provide(inner))
+    return { browser: yield* make(model).pipe(Scope.provide(inner)), scope: inner }
+  }).pipe(
+    // A build that fails or is interrupted, as at a launch's deadline, closes what it started, such as the browser
+    Effect.onExit((exit) => Exit.isFailure(exit) ? Scope.close(inner, exit) : Effect.void)
+  )
 })

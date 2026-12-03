@@ -31,6 +31,7 @@ import * as Schedule from "effect/Schedule"
 import * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
 import * as Browser from "../Browser.ts"
+import * as Deadline from "../Deadline.ts"
 import type * as MonotonicInstant from "../MonotonicInstant.ts"
 import * as Protocol from "../protocol/Protocol.ts"
 import * as SocketConnector from "../protocol/SocketConnector.ts"
@@ -109,9 +110,9 @@ export interface Settings {
   readonly coreDumps?: boolean | undefined
   /**
    * How long each process has, from its start, to answer on its inspector server and start its session, with its
-   * first windows listed.
+   * first windows listed, in place of the deadline of the operation that starts it, which a test sets shorter.
    *
-   * @default "30 seconds"
+   * @default the deadline in force
    */
   readonly timeout?: Duration.Input | undefined
   /** Wraps each process's Automation transport, as the drift test's recorder does (`test/integration/record.ts`). */
@@ -181,7 +182,7 @@ export interface Group {
   /** The default context's process. */
   readonly first: Process
   /** A process for a new context. */
-  readonly launch: (options: ProcessOptions) => Effect.Effect<Process, Launch.LaunchError>
+  readonly launch: (options: ProcessOptions) => Effect.Effect<Process, Launch.LaunchError | Deadline.Timeout>
   /** A context's process, by its key. */
   readonly process: (key: string) => Process | undefined
   /**
@@ -305,7 +306,9 @@ class Startup {
     )
   }
 
-  failure(error: Launch.LaunchError): Launch.LaunchError {
+  failure<E extends Launch.LaunchError | Deadline.Timeout>(error: E): E {
+    // A deadline's Timeout has the stages already, as the operation's observations
+    if (Deadline.isTimeout(error)) return error
     const stages = [
       ["spawned", this.spawned],
       ["listener verified", this.listener],
@@ -321,9 +324,9 @@ class Startup {
     const reason = error.reason
     switch (reason._tag) {
       case "ConnectionFailed":
-        return new Browser.BrowserError({ ...error, reason: new Browser.ConnectionFailed({ ...reason, hint }) })
+        return new Browser.BrowserError({ ...error, reason: new Browser.ConnectionFailed({ ...reason, hint }) }) as E
       case "ProcessExited":
-        return new Browser.BrowserError({ ...error, reason: new Browser.ProcessExited({ ...reason, hint }) })
+        return new Browser.BrowserError({ ...error, reason: new Browser.ProcessExited({ ...reason, hint }) }) as E
       default:
         return error
     }
@@ -473,12 +476,7 @@ const spawnProcess = Effect.fnUntraced(function*(
             unavailable ??
               `Its inspector server on port ${port} never answered with verifiable ownership by spawned PID ${launched.handle.pid}.`
           } No child exit was observed before the launch deadline. ${ownershipGuidance}`
-          return yield* unavailable !== undefined
-            ? Launch.refused(description)
-            : Launch.fail(
-              new Browser.ConnectionFailed({ stage: "handshake", hint: `The browser didn't answer: ${description}` }),
-              "connect"
-            )
+          return yield* unavailable !== undefined ? Launch.refused(description) : Launch.unanswered(description)
         }
       }
     }).pipe(Effect.onExit((exit) => Exit.isFailure(exit) ? Scope.close(own, exit) : Effect.void))
@@ -506,10 +504,9 @@ const startProcess = Effect.fnUntraced(function*(
   pages: Envelope.Endpoint,
   startup: Startup
 ) {
-  // One deadline for the process to start, on the live clock: a starved machine's browser is slow at each step
-  const timeout = Duration.fromInputUnsafe(settings.timeout ?? "30 seconds")
-  const deadline = (BrowserClock.now() + Duration.toMillis(timeout) * 1e6) as MonotonicInstant.MonotonicInstant
-  const within = `within ${Duration.format(timeout)}`
+  // One deadline for the process to start, the operation's that starts it (the launch's, or `newContext`'s), on the
+  // live clock: a starved machine's browser is slow at each step
+  const deadline = yield* Launch.deadlineOf(settings.timeout)
   const { connection, launched } = yield* spawnProcess(settings, index, options, deadline, startup)
   const socket = yield* InspectorSocket.connect(connection)
   startup.mark("inspector")
@@ -522,7 +519,7 @@ const startProcess = Effect.fnUntraced(function*(
       Effect.raceFirst(Deferred.await(ended).pipe(Effect.flatMap((reason) => Launch.refused(reason.description)))),
       byDeadline(deadline),
       Effect.flatMap((value) =>
-        Option.isSome(value) ? Effect.succeed(value.value) : Launch.refused(`${never} ${within}`)
+        Option.isSome(value) ? Effect.succeed(value.value) : Launch.unanswered(`${never} before its deadline`)
       )
     )
   const automationLink = yield* Link.make()
@@ -685,7 +682,7 @@ export const start: (
   defaultProcess?: ProcessOptions
 ) => Effect.Effect<
   Group,
-  Launch.LaunchError,
+  Launch.LaunchError | Deadline.Timeout,
   Scope.Scope | FileSystem.FileSystem | ChildProcessSpawner.ChildProcessSpawner | SocketConnector.SocketConnector
 > = Effect.fnUntraced(function*(settings: Settings, defaultProcess?: ProcessOptions) {
   if (settings.headless === true) {

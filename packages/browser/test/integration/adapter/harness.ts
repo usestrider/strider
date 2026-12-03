@@ -17,6 +17,7 @@ import type * as net from "node:net"
 import * as os from "node:os"
 import * as path from "node:path"
 import type * as Browser from "../../../src/Browser.ts"
+import type * as Deadline from "../../../src/Deadline.ts"
 import type * as Adapter from "../../../src/internal/adapter.ts"
 import { openssl } from "../browsers.ts"
 
@@ -638,7 +639,7 @@ export interface Backend {
     sink: Adapter.Sink
   ) => Effect.Effect<
     { readonly adapter: Adapter.AdapterConnection; readonly kill: Effect.Effect<void> },
-    Browser.BrowserError,
+    Browser.BrowserError | Deadline.Timeout,
     Scope.Scope | FileSystem.FileSystem | ChildProcessSpawner.ChildProcessSpawner | Socket.WebSocketConstructor
   >
 }
