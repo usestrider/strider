@@ -5535,6 +5535,56 @@ export const contents = (
           }))
         }), timeout)
 
+      it.effect("sets back the cookies it lists unchanged, a SameSite the page left unset too", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* Browser.newPage()
+            yield* page.goto(
+              fixtureUrl(
+                origin,
+                `<script>document.cookie = "plain=1; path=/"; ` +
+                  `document.cookie = "strict=2; path=/; SameSite=Strict"</script><p>hi</p>`
+              ),
+              { waitUntil: "load" }
+            )
+            const jar = page.context.cookies
+            const fields = Effect.map(jar.list, (cookies) =>
+              cookies.map((cookie) => ({
+                name: cookie.name,
+                value: Redacted.value(cookie.value),
+                domain: cookie.domain,
+                path: cookie.path,
+                expires: cookie.expires,
+                httpOnly: cookie.httpOnly,
+                secure: cookie.secure,
+                sameSite: cookie.sameSite
+              })).sort((a, b) =>
+                a.name.localeCompare(b.name)
+              ))
+            const listed = yield* jar.list
+            const before = yield* fields
+            assert.deepStrictEqual(
+              before.map((cookie) =>
+                cookie.name
+              ),
+              ["plain", "strict"]
+            )
+            yield* jar.clear
+            for (const cookie of listed) {
+              yield* jar.set({
+                name: cookie.name,
+                value: cookie.value,
+                scope: { domain: cookie.domain, path: cookie.path },
+                httpOnly: cookie.httpOnly,
+                secure: cookie.secure,
+                sameSite: Option.getOrUndefined(cookie.sameSite)
+              })
+            }
+            assert.deepStrictEqual(yield* fields, before)
+          }))
+        }), timeout)
+
       it.effect("removes cookies by name pattern, by path, and by partition", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
