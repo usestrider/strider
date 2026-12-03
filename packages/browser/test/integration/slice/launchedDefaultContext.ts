@@ -19,7 +19,7 @@ import * as https from "node:https"
 import type * as net from "node:net"
 import * as os from "node:os"
 import * as path from "node:path"
-import { status, supports } from "./capabilities.ts"
+import { launchArgUrlPages, status, supports } from "./capabilities.ts"
 
 const timeout = 60_000
 
@@ -126,6 +126,7 @@ const load = Effect.fnUntraced(function*(page: Page.Page, url: string) {
 export interface ProcessOptions {
   readonly env?: Readonly<Record<string, string | undefined>> | undefined
   readonly temporaryDirectory?: string | undefined
+  readonly args?: ReadonlyArray<string> | undefined
 }
 
 /**
@@ -337,6 +338,27 @@ export const launchedDefaultContext = (
           assert.deepStrictEqual(fs.readdirSync(temporaryDirectory), [])
         }).pipe(Effect.scoped), timeout)
     })
+
+    it.effect("opens a URL among the launch's arguments as the browser's first tab, and no other", () =>
+      Effect.gen(function*() {
+        const origin = `http://127.0.0.1:${yield* plain}`
+        const context = yield* Layer.build(launch({}, { args: [`${origin}/`] }))
+        const browser = yield* Effect.provide(Browser.Browser, context)
+        const expected = launchArgUrlPages[name]!(`${origin}/`)
+        // Every tab the launch opens is listed by the time its pages have loaded what they were given
+        const listed = yield* browser.pages.waitFor((pages) =>
+          pages.length >= expected.length
+        )
+        yield* Effect.forEach(listed.slice(0, expected.length), (page, index) =>
+          page.url.waitFor((url) =>
+            url === expected[index]
+          ))
+        assert.deepStrictEqual(
+          yield* Effect.forEach(yield* browser.pages, (page) =>
+            page.url),
+          expected
+        )
+      }).pipe(Effect.scoped), timeout)
 
     it.effect("refuses a creation-only option the backend can't set at launch", () =>
       Effect.gen(function*() {

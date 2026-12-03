@@ -167,3 +167,13 @@ export const reloadAsksFramesForFresh: Readonly<Record<"Chromium" | "Firefox" | 
   Firefox: true,
   WebKit: false
 }
+
+/**
+ * The pages a launch lists with a URL among its arguments: that URL, as its first tab, and nothing more. Stock WebKit's
+ * MiniBrowser opens its first window empty, and the URL as a window more, so the browser lists both.
+ */
+export const launchArgUrlPages: Readonly<Record<string, (url: string) => ReadonlyArray<string>>> = {
+  Chromium: (url) => [url],
+  Firefox: (url) => [url],
+  WebKit: (url) => ["about:blank", url]
+}
