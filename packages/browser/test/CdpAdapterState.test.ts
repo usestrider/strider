@@ -284,16 +284,33 @@ const landed = landedAs()
 describe("CdpAdapter headers of a document response", () => {
   const url = `${origin}/cookie`
 
-  // A document whose response says its `ExtraInfo` will follow, committed before it comes; `outOfProcess` moves
-  // the frame to a session of its own before the commit, as a cross-site frame does
-  const committedAhead = Effect.fnUntraced(function*(outOfProcess = false) {
-    const { facts, state, target } = yield* withPage()
+  // A document response awaiting ExtraInfo, with its commit left to the caller.
+  const pendingDocument = Effect.fnUntraced(function*(child = false) {
+    const { facts, page, state, target: parentTarget } = yield* withPage()
+    const frameId = child ? "C1" : "T1"
+    const frame = child ? Tree.addFrame(state, frameId, state.frames.get("T1")!, parentTarget) : undefined
+    const target: State.TargetEntry = child
+      ? {
+        ...parentTarget,
+        kind: "iframe",
+        targetId: "C1",
+        session: { ...session, key: "S2" as Protocol.SessionKey },
+        page,
+        frame
+      }
+      : parentTarget
+    if (frame !== undefined) {
+      frame.owner = target
+      state.targets.set(target.session, target)
+      state.targetsById.set(target.targetId, target)
+    }
     const handlers = Navigation.register(Network.register(Kit.handlers<State.Event>()))
     const event = { state, target, received: 0 }
     const apply = (method: string, params: unknown) => handlers.apply(method, params, event)
-    apply("Page.frameStartedNavigating", { frameId: "T1", url, loaderId: "L1", navigationType: "differentDocument" })
+    apply("Page.frameStartedNavigating", { frameId, url, loaderId: "L1", navigationType: "differentDocument" })
     apply("Network.requestWillBeSent", {
       ...sent(url),
+      frameId,
       requestId: "L1",
       documentURL: url,
       initiator: { type: "other" },
@@ -301,28 +318,37 @@ describe("CdpAdapter headers of a document response", () => {
     })
     apply("Network.responseReceived", {
       ...landed,
+      frameId,
       requestId: "L1",
       type: "Document",
       response: { ...landed.response, url, headers: { "content-type": "text/html" }, mimeType: "text/html" }
     })
-    if (outOfProcess) state.frames.get("T1")!.owner = { ...target, targetId: "C1" }
-    apply("Page.frameNavigated", {
-      frame: {
-        id: "T1",
-        loaderId: "L1",
-        url,
-        domainAndRegistry: "",
-        securityOrigin: origin,
-        mimeType: "text/html",
-        secureContextType: "InsecureScheme",
-        crossOriginIsolatedContextType: "NotIsolated",
-        gatedAPIFeatures: []
-      },
-      type: "Navigation"
-    })
-    apply("Page.loadEventFired", { timestamp: 0 })
+    const commit = () =>
+      apply("Page.frameNavigated", {
+        frame: {
+          id: frameId,
+          loaderId: "L1",
+          url,
+          domainAndRegistry: "",
+          securityOrigin: origin,
+          mimeType: "text/html",
+          secureContextType: "InsecureScheme",
+          crossOriginIsolatedContextType: "NotIsolated",
+          gatedAPIFeatures: []
+        },
+        type: "Navigation"
+      })
     yield* state.buffer.flush
-    return { apply, facts, state }
+    return { apply, commit, facts, page, state, target }
+  })
+
+  const committedAhead = Effect.fnUntraced(function*(outOfProcess = false) {
+    const fixture = yield* pendingDocument()
+    if (outOfProcess) fixture.state.frames.get("T1")!.owner = { ...fixture.target, targetId: "C1" }
+    fixture.commit()
+    fixture.apply("Page.loadEventFired", { timestamp: 0 })
+    yield* fixture.state.buffer.flush
+    return fixture
   })
 
   const tags = (facts: ReadonlyArray<{ readonly _tag: string }>) =>
@@ -365,6 +391,52 @@ describe("CdpAdapter headers of a document response", () => {
       // That session reports the ExtraInfo and the load's end, for a request it doesn't hold
       const { facts } = yield* committedAhead(true)
       assert.deepStrictEqual(tags(facts), ["ResponseReceived", "DocumentCommitted", "NavigationEnded"])
+    }).pipe(Effect.scoped))
+
+  it.effect("reports a document response when its load finished before its commit", () =>
+    Effect.gen(function*() {
+      const { apply, commit, facts, state } = yield* pendingDocument()
+      apply("Network.loadingFinished", { requestId: "L1", timestamp: 0, encodedDataLength: 20 })
+      commit()
+      yield* state.buffer.flush
+      assert.deepStrictEqual(tags(facts), [
+        "ResponseReceived",
+        "RequestFinished",
+        "DocumentCommitted",
+        "NavigationEnded"
+      ])
+    }).pipe(Effect.scoped))
+
+  it.effect("releases a held document response when its iframe session ends", () =>
+    Effect.gen(function*() {
+      const { commit, facts, state, target } = yield* pendingDocument(true)
+      commit()
+      yield* state.buffer.flush
+      // An out-of-process frame's session can end while its parent page remains alive.
+      Targets.ended(state, target.session, new Protocol.SessionEnded({ why: "detached" }))
+      state.buffer.emit({ _tag: "UserContextAdded", context: state.defaultContext, isDefault: true })
+      yield* state.buffer.flush
+      assert.deepStrictEqual(tags(facts), ["ResponseReceived", "DocumentCommitted", "NavigationEnded"])
+      assert.strictEqual(facts.at(-1)?._tag, "UserContextAdded")
+    }).pipe(Effect.scoped))
+
+  it.effect("releases a held document response when its frame is removed", () =>
+    Effect.gen(function*() {
+      const { apply, commit, facts, state } = yield* pendingDocument(true)
+      commit()
+      apply("Page.frameDetached", { frameId: "C1", reason: "remove" })
+      yield* state.buffer.flush
+      assert.deepStrictEqual(tags(facts), ["ResponseReceived", "DocumentCommitted", "NavigationEnded"])
+      assert.strictEqual(facts.at(-1)?._tag, "NavigableRemoved")
+    }).pipe(Effect.scoped))
+
+  it.effect("reports a held document response before its commit when its page ends", () =>
+    Effect.gen(function*() {
+      const { facts, page, state } = yield* committedAhead()
+      Tree.endPage(state, page, new Target.PageClosed({ by: "script" }), "test page end")
+      yield* state.buffer.flush
+      assert.deepStrictEqual(tags(facts), ["ResponseReceived", "DocumentCommitted", "NavigationEnded"])
+      assert.strictEqual(facts.at(-1)?._tag, "NavigableRemoved")
     }).pipe(Effect.scoped))
 
   it.effect("reports a held document response before its commit when its load finishes first", () =>
