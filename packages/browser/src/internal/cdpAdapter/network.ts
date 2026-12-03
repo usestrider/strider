@@ -467,7 +467,10 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     })
     .on(Network.loadingFailed, (params, { state, target }) => {
       if (target === undefined) return
-      fail(state, target, params.requestId, params.errorText, params.canceled ?? false)
+      // A request the browser blocks itself, as by a content security policy or as mixed content, has an empty
+      // `errorText` and its cause in `blockedReason` (`csp`, `mixed-content`, …)
+      const errorText = params.errorText === "" ? params.blockedReason ?? "" : params.errorText
+      fail(state, target, params.requestId, errorText, params.canceled ?? false)
     })
     .on(Network.webSocketCreated, (params, { state, target }) => {
       if (target === undefined) return

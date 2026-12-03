@@ -702,6 +702,10 @@ export class MalformedBody extends Schema.Error<MalformedBody>("@usestrider/brow
  * On BiDi it is `None`: that protocol reports error text without a cancellation flag. Error text is not a
  * portable error code and is never used to infer cancellation here.
  *
+ * On Chromium, a request the browser blocks itself fails with the reason it gives for the block, such as `csp` for
+ * one the page's content security policy blocks or `mixed-content` for one over plain HTTP from an HTTPS page.
+ * Firefox and WebKit report no request for these blocks.
+ *
  * One failure is Strider's own: Chromium reports no end for a document's request that the next navigation cut off
  * by committing before that document finished loading, so the request fails as that navigation commits, with
  * `net::ERR_ABORTED` and `canceled` `Some(true)`.
