@@ -1243,7 +1243,7 @@ interface Input {
   readonly scope: { url: Url.Url | string } | { domain: Domain | string; path: string }   // which one is always stated
   readonly expires?: DateTime.DateTime.Input | undefined   // default: a session cookie
   readonly httpOnly?: boolean | undefined; readonly secure?: boolean | undefined   // defaults false
-  readonly sameSite?: "strict" | "lax" | "none" | undefined   // default "lax"
+  readonly sameSite?: "strict" | "lax" | "none" | undefined   // default: unset, so the browser's own default applies
   readonly partitionKey?: PartitionKey | undefined       // default Unpartitioned
 }
 
