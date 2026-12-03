@@ -184,6 +184,9 @@ const dropCarried = (state: State, networkId: string) => {
   state.buffer.later(carryIntercepts(state, carried.target).pipe(Effect.ignore))
 }
 
+/** Chromium's error for a document response whose status is an error and whose body is empty. */
+export const httpStatusFailure = "net::ERR_HTTP_RESPONSE_CODE_FAILURE"
+
 /** Ends a request as failed, as the browser's `Network.loadingFailed` reports it; a request already ended stays so. */
 const fail = (state: State, target: TargetEntry, requestId: string, errorText: string, canceled: boolean) => {
   dropCarried(state, requestId)
@@ -227,7 +230,9 @@ const fail = (state: State, target: TargetEntry, requestId: string, errorText: s
       status: navigation.status,
       response: Option.fromUndefinedOr(navigation.documentHop)
     }, "cdp:Network.loadingFailed")
-  } else if (errorText !== "net::ERR_ABORTED" || routed) {
+  } else if (
+    (errorText !== "net::ERR_ABORTED" || routed) && !(errorText === httpStatusFailure && navigation.responded)
+  ) {
     // An error page may still commit under this loader; it is reported as the document it created
     navigation.frame.failed.set(navigation.loaderId, navigation)
     endNavigation(
@@ -238,7 +243,9 @@ const fail = (state: State, target: TargetEntry, requestId: string, errorText: s
     )
   }
   // An abort stays pending until a download, a new navigation, an error page or the frame's
-  // `Page.frameStoppedLoading` says what it was
+  // `Page.frameStoppedLoading` says what it was. So does an error status with no body, whose response was
+  // received: Chromium commits an error page for it under this loader, and the navigation commits that page as the
+  // response's document, as it would have committed the body
 }
 
 /**
