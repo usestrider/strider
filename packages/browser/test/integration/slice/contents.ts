@@ -5468,7 +5468,8 @@ export const contents = (
             )!
             assert.strictEqual(Redacted.value(token.value), "secret")
             assert.strictEqual(token.path, "/app")
-            assert.deepStrictEqual(token.sameSite, Option.some("lax"))
+            // Set without a SameSite, as the page's own: WebKit reports Lax, the others nothing (QUIRKS.md)
+            assert.deepStrictEqual(token.sameSite, name === "WebKit" ? Option.some("lax") : Option.none())
             assert.deepStrictEqual(token.partitionKey, { _tag: "Unpartitioned" })
             const converted = CookieJar.toCookie(token)
             assert(Result.isSuccess(converted))
