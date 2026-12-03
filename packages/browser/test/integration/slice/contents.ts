@@ -3821,8 +3821,7 @@ export const contents = (
             const page = yield* SharedContext.newPage
             yield* page.goto(fixtureUrl(origin, todos), { waitUntil: "load" })
             yield* page.evaluateInMainWorld(() => {
-              setTimeout(() =>
-                document.querySelector("h1")!.remove(), 300)
+              setTimeout(() => document.querySelector("h1")!.remove(), 300)
             })
             yield* page.pipe(Expect.toMatchAria(
               AriaPattern.anywhere(AriaPattern.including(AriaPattern.node("heading", "todos", AriaPattern.unchecked))),
@@ -4888,9 +4887,7 @@ export const contents = (
               Deferred.succeed(ready, undefined).pipe(Effect.andThen(Effect.never))
             )
             yield* Effect.addFinalizer(() =>
-              Effect.sync(() =>
-                hook.mockRestore()
-              )
+              Effect.sync(() => hook.mockRestore())
             )
             const pending = yield* page.screenshot().pipe(Effect.forkChild)
             yield* Deferred.await(ready)
@@ -4962,7 +4959,9 @@ export const contents = (
               { waitUntil: "load" }
             )
             yield* page.locator("#field").focus()
-            const ratio = yield* page.evaluateInMainWorld(() => devicePixelRatio)
+            const ratio = yield* page.evaluateInMainWorld(() =>
+              devicePixelRatio
+            )
             // Each capture of the field's box, a blink apart, so a caret that shows in any of them is seen
             for (let i = 0; i < 6; i++) {
               const png = yield* page.screenshot()
@@ -5452,9 +5451,7 @@ export const contents = (
             assert.deepStrictEqual(names(yield* jar.listFor(crossSite)), ["other"])
             yield* page.reload()
             assert.include(
-              yield* page.evaluateInMainWorld(() =>
-                document.cookie
-              ),
+              yield* page.evaluateInMainWorld(() => document.cookie),
               "plain=1"
             )
             assert.include(
@@ -5512,7 +5509,9 @@ export const contents = (
             // Where a context's list is the cookies its pages are sent (QUIRKS.md, Q225), this page is sent all four
             yield* page.goto(`${origin}/app/page`)
             const names = Effect.map(jar.list, (cookies) =>
-              cookies.map((cookie) => cookie.name).sort())
+              cookies.map((cookie) =>
+                cookie.name
+              ).sort())
             assert.deepStrictEqual(yield* names, ["keep", "pref_a", "pref_b", "scoped"])
             yield* jar.remove({ name: /^pref_/g })
             assert.deepStrictEqual(yield* names, ["keep", "scoped"])
@@ -5555,9 +5554,9 @@ export const contents = (
               })
               yield* jar.remove({ name: "chip", partitionKey: news })
               const values = Effect.map(jar.list, (cookies) =>
-                cookies.filter((cookie) =>
-                  cookie.name !== "keep"
-                ).map((cookie) => Redacted.value(cookie.value))
+                cookies.filter((cookie) => cookie.name !== "keep").map((cookie) =>
+                  Redacted.value(cookie.value)
+                )
                   .sort())
               assert.deepStrictEqual(yield* values, ["1", "unpartitioned"])
               // With no partition, a remove reaches every one
@@ -6005,9 +6004,7 @@ document.getElementById("form").addEventListener("submit", (event) => {
             )
             if (yield* supports("isolatedWorlds")) {
               assert.strictEqual(
-                yield* frame.evaluate(() =>
-                  Reflect.get(window, "innerGlobal") ?? null
-                ),
+                yield* frame.evaluate(() => Reflect.get(window, "innerGlobal") ?? null),
                 null
               )
               assert.strictEqual(
