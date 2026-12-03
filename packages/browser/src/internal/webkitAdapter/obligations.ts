@@ -11,6 +11,7 @@ import * as Automation from "../../webkit-automation-protocol/Automation.ts"
 import * as Network from "../../webkit-stock-protocol/Network.ts"
 import * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
+import * as StatusPhrases from "../statusPhrases.ts"
 import * as Urls from "../urls.ts"
 import { automationOf, knownPageHandleOf, processOfContext } from "./automation.ts"
 import { bodyOf, servedBy } from "./network.ts"
@@ -223,7 +224,7 @@ export const resolve = Effect.fnUntraced(function*(
               base64Encoded: true,
               mimeType,
               status: decision.status,
-              statusText: "",
+              statusText: StatusPhrases.orStandard(decision.status, decision.statusText),
               headers: headers as Network.Headers
             }
             return obligation.phase === "response"

@@ -739,16 +739,24 @@ export type Decision =
       readonly body?: Uint8Array | undefined
     }>
   }
+  /**
+   * The request is answered with this response, never reaching the server. Without a `statusText`, or with an
+   * empty one, the adapter sends the status's standard reason phrase, or `Unknown` for an unassigned status
+   * (`statusPhrases.ts`): Firefox and WebKit would report an empty one, and Chromium refuses a status it has
+   * no phrase for.
+   */
   | {
     readonly _tag: "Fulfill"
     readonly status: number
+    readonly statusText?: string | undefined
     readonly headers: Readonly<Record<string, string>>
     readonly body: Uint8Array
   }
   /**
    * A response paused at the response phase continues with its status or headers replaced, and its body as the
    * server sent it (`interception.responseHeaders`, Q93). Several cookies are one `set-cookie` value,
-   * a line each.
+   * a line each. A changed status is sent with its standard reason phrase, as a fulfilled one without a status
+   * text is.
    */
   | {
     readonly _tag: "ContinueResponse"

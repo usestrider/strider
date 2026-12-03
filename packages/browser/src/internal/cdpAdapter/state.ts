@@ -11,6 +11,7 @@ import type * as Fiber from "effect/Fiber"
 import * as Option from "effect/Option"
 import type * as Scope from "effect/Scope"
 import * as Semaphore from "effect/Semaphore"
+import type * as Fetch from "../../cdp/Fetch.ts"
 import type * as Input from "../../cdp/Input.ts"
 import type * as Network from "../../cdp/Network.ts"
 import type * as Dialog from "../../Dialog.ts"
@@ -379,6 +380,17 @@ export type ObligationEntry =
     readonly headers: Readonly<Record<string, string>>
     /** For a later hop of a redirect chain: the header change an earlier hop's continue made, which it carries. */
     readonly carried: Kit.HeaderChange | undefined
+    /**
+     * At the response phase, the response as `Fetch.requestPaused` gave it, which a continue that changes only
+     * its status or only its headers sends the rest of: Chromium takes both or neither.
+     */
+    readonly response:
+      | {
+        readonly status: number
+        readonly statusText: string
+        readonly headers: ReadonlyArray<Fetch.HeaderEntry>
+      }
+      | undefined
   }
   | {
     readonly _tag: "Prompt"

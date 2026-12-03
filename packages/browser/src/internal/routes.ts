@@ -223,7 +223,15 @@ const toAdapter = (
       }
       case "Fulfill": {
         const context = yield* Effect.context<never>()
-        const web = HttpServerResponse.toWeb(data.response, { context })
+        const { status, statusText } = data.response
+        // A web Response refuses a status below 200, which a browser fulfills, so the headers and body are read
+        // from one with a status it takes, and the status and its text from the route's own response
+        const web = HttpServerResponse.toWeb(
+          status < 200 ? HttpServerResponse.setStatus(data.response, 200) : data.response,
+          {
+            context
+          }
+        )
         const headers: Record<string, string> = {}
         web.headers.forEach((value, name) => {
           if (name !== "set-cookie") headers[name] = value
@@ -231,7 +239,7 @@ const toAdapter = (
         // Several cookies in one record, a line each, which the adapters send as separate headers
         const cookies = web.headers.getSetCookie()
         if (cookies.length > 0) headers["set-cookie"] = cookies.join("\n")
-        return { _tag: "Fulfill", status: web.status, headers, body: yield* bytesOf(web) }
+        return { _tag: "Fulfill", status, statusText, headers, body: yield* bytesOf(web) }
       }
       case "Abort":
         return { _tag: "Fail", error: data.reason }

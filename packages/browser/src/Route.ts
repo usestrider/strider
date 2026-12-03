@@ -419,6 +419,10 @@ export const continueWith: {
  * The response is read whole, with its cookies as `Set-Cookie` headers. A fulfilled cross-origin response
  * needs CORS headers, as the server's would.
  *
+ * The page reads the response's status text as given. Without one, it reads the status's standard reason phrase
+ * (`Unprocessable Content` for 422), or `Unknown` for a status with none, such as 430. Any status from 100 to
+ * 599 can be fulfilled, an informational one such as 100 included.
+ *
  * **Gotchas**
  *
  * Firefox can't fulfill at the `response` phase (`interception.responseFulfill`).
