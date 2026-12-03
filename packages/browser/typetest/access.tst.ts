@@ -253,4 +253,14 @@ describe("evaluation results are what arrives", () => {
       JSHandle.NotSerializable<"DOM nodes don't cross by value; use evaluateHandle">
     >()
   })
+
+  it("Errors don't cross by value, alone, nested, or as a subclass", () => {
+    type Refused = JSHandle.NotSerializable<
+      "Errors don't cross by value; return { name, message, stack } yourself, or use evaluateHandle"
+    >
+    expect<JSHandle.Serialized<Error>>().type.toBe<Refused>()
+    expect<JSHandle.Serialized<TypeError>>().type.toBe<Refused>()
+    expect<JSHandle.Serialized<{ readonly e: Error }>>().type.toBe<{ readonly e: Refused }>()
+    expect<JSHandle.Serialized<Array<Error>>>().type.toBe<Array<Refused>>()
+  })
 })
