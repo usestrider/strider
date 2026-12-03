@@ -1554,6 +1554,45 @@ describe("Wire.decode", () => {
   })
 })
 
+describe("BiDi errors", () => {
+  const bidi = (method: string, code: string, message: string) =>
+    new Protocol.ProtocolError({ reason: ProtocolClient.classify(BidiWire.errors, method, { code, message }) })
+
+  it("treats Firefox's refusal of a too-tall capture as an invalid area, with Firefox's message", () => {
+    const message = "70000 exceeds the maximum allowed screenshot height of 65535 pixels"
+    const error = bidi("browsingContext.captureScreenshot", "unsupported operation", message)
+    assert.deepInclude(error.reason, {
+      _tag: "Rejected",
+      method: "browsingContext.captureScreenshot",
+      reason: "InvalidArgument",
+      code: "unsupported operation",
+      description: message
+    })
+    const reason = Adapter.protocolError(error).reason
+    assert.strictEqual(reason._tag, "InvalidInput")
+    assert.deepInclude(reason, {
+      input: "area",
+      expected: "an area this browser can capture",
+      hint: `the browser refused it: ${message}`
+    })
+  })
+
+  it("keeps the browser's description in an unsupported command's hint", () => {
+    const message = "Argument \"ignoreCache\" is not supported yet."
+    const error = bidi("browsingContext.reload", "unsupported operation", message)
+    assert.deepStrictEqual(Adapter.protocolError(error).reason, {
+      _tag: "Unsupported",
+      capability: "browsingContext.reload",
+      hint: `This browser doesn't implement it: ${message}`
+    })
+    assert.deepStrictEqual(Adapter.protocolError(bidi("Nope.nothing", "unknown command", "")).reason, {
+      _tag: "Unsupported",
+      capability: "Nope.nothing",
+      hint: "This browser doesn't implement it"
+    })
+  })
+})
+
 it.effect("publishes scoped-out events to explicit protocol subscribers without folding them", () =>
   Effect.gen(function*() {
     const browser = yield* makeBrowser

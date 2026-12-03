@@ -18,7 +18,8 @@ const recorded = "Firefox 158.0, recorded 2026-10-20; checked by test/integratio
  * Firefox reports a command it doesn't implement as `unknown command`, and an argument it doesn't implement as
  * `unsupported operation`; both are `Unsupported`. Firefox also answers `unsupported operation` to a navigation to a
  * URL it won't load, such as one with a scheme it has no handler for: that is the URL refused, not a gap in the
- * browser, so the command's navigation fails like any other it never started.
+ * browser, so the command's navigation fails like any other it never started. It answers the same to a capture
+ * taller than it can take (65535 rows): that is the capture's size refused, not the command.
  */
 export const errors: ReadonlyArray<ErrorMatcher> = [
   {
@@ -38,6 +39,12 @@ export const errors: ReadonlyArray<ErrorMatcher> = [
     becomes: { _tag: "Rejected", reason: "InvalidArgument" },
     evidence:
       `${spec}: "unsupported operation"; browsingContext.navigate to nosuchscheme:x, "Navigation to "nosuchscheme:x" is not allowed in this context", ${recorded}`
+  },
+  {
+    match: { code: "unsupported operation", message: { includes: "exceeds the maximum allowed screenshot height" } },
+    becomes: { _tag: "Rejected", reason: "InvalidArgument" },
+    evidence:
+      `${spec}: "unsupported operation"; browsingContext.captureScreenshot of a 70000-row page, "70000 exceeds the maximum allowed screenshot height of 65535 pixels", Firefox 158.0, recorded 2026-12-02; checked by test/integration/slice/contents.ts`
   },
   {
     match: { code: "invalid argument" },
