@@ -8,7 +8,8 @@
  * symbols inside an object, a `Map` or a `Set` are left out, as `Serialized` leaves them out, and in an array
  * keep their place as `undefined`; anything else that
  * can't cross (a function or symbol on its own, a DOM node, a cycle, a value nested deeper than the browser
- * serializes) is an error.
+ * serializes) is an error. An argument's caller can have an object cross by reference instead, as a handle does,
+ * wherever it is nested.
  */
 import type * as Adapter from "./adapter.ts"
 
@@ -33,9 +34,16 @@ const number = (value: number): Adapter.RemoteValue => {
 
 const skipped = (value: unknown) => typeof value === "function" || typeof value === "symbol"
 
-/** A value as a local value for an evaluation's argument. */
-export const toRemote = (value: unknown, path = "argument", seen = new Set<object>()): Adapter.RemoteValue =>
-  encode(value, path, seen)
+/**
+ * A value as a local value for an evaluation's argument. `reference` gives an object that crosses by reference, such
+ * as a handle, as the remote value that stands for it, wherever it is nested; it throws `Unserializable` for one
+ * that can't cross.
+ */
+export const toRemote = (
+  value: unknown,
+  path = "argument",
+  reference?: (value: object, path: string) => Adapter.RemoteValue | undefined
+): Adapter.RemoteValue => encode(value, path, new Set(), undefined, reference)
 
 /** A local result under the same rules as evaluation, optionally replacing application handles. */
 export const result = (
@@ -47,7 +55,8 @@ const encode = (
   value: unknown,
   path: string,
   seen: Set<object>,
-  replace?: (value: object, path: string) => Adapter.RemoteValue | undefined
+  replace?: (value: object, path: string) => Adapter.RemoteValue | undefined,
+  reference?: (value: object, path: string) => Adapter.RemoteValue | undefined
 ): Adapter.RemoteValue => {
   switch (typeof value) {
     case "undefined":
@@ -69,7 +78,7 @@ const encode = (
   }
   if (value === null) return { type: "null" }
   const object = value as object
-  const replaced = replace?.(object, path)
+  const replaced = (replace ?? reference)?.(object, path)
   if (replaced !== undefined) return replaced
   if (replace !== undefined && seen.size >= 64) throw deeper(path)
   if (replace !== undefined && (object instanceof Promise || object instanceof WeakMap || object instanceof WeakSet)) {
@@ -84,7 +93,13 @@ const encode = (
       return {
         type: "array",
         value: (replace === undefined ? object : Array.from(object)).map((item, index) =>
-          encode(replace !== undefined && skipped(item) ? undefined : item, `${path}[${index}]`, seen, replace)
+          encode(
+            replace !== undefined && skipped(item) ? undefined : item,
+            `${path}[${index}]`,
+            seen,
+            replace,
+            reference
+          )
         )
       }
     }
@@ -92,7 +107,7 @@ const encode = (
       return {
         type: "set",
         value: [...object].filter((item) => !skipped(item)).map((item, index) =>
-          encode(item, `${path}.<set ${index}>`, seen, replace)
+          encode(item, `${path}.<set ${index}>`, seen, replace, reference)
         )
       }
     }
@@ -101,8 +116,8 @@ const encode = (
         type: "map",
         value: [...object].filter(([, item]) => !skipped(item)).map(([key, item]) =>
           [
-            typeof key === "string" ? key : encode(key, `${path}.<key>`, seen, replace),
-            encode(item, `${path}.get(${String(key)})`, seen, replace)
+            typeof key === "string" ? key : encode(key, `${path}.<key>`, seen, replace, reference),
+            encode(item, `${path}.get(${String(key)})`, seen, replace, reference)
           ] as const
         )
       }
@@ -110,7 +125,7 @@ const encode = (
     return {
       type: "object",
       value: Object.entries(object).filter(([, item]) => !skipped(item)).map(([key, item]) =>
-        [key, encode(item, `${path}.${key}`, seen, replace)] as const
+        [key, encode(item, `${path}.${key}`, seen, replace, reference)] as const
       )
     }
   } finally {
