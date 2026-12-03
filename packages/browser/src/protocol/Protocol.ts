@@ -838,7 +838,8 @@ export class Encode extends Schema.Error<Encode>("@usestrider/browser/protocol/P
  * `why` is `detached` when the browser detached the session or no longer knows it, `targetDestroyed` when its
  * target went away, `connectionLost` when the connection ended, `swapped` when the target moved to a new
  * session, and `modelUnavailable` when the session's events could no longer be followed and a fresh snapshot of
- * its state couldn't be taken.
+ * its state couldn't be taken. When `why` is `connectionLost`, `description` says what ended the connection, such
+ * as the code and reason a WebSocket closed with, and the message quotes it.
  *
  * @stability experimental
  * @category reasons
@@ -846,10 +847,14 @@ export class Encode extends Schema.Error<Encode>("@usestrider/browser/protocol/P
  */
 export class SessionEnded extends Schema.Error<SessionEnded>("@usestrider/browser/protocol/Protocol/SessionEnded")({
   _tag: Schema.tag("SessionEnded"),
-  why: Schema.Literals(["detached", "targetDestroyed", "connectionLost", "swapped", "modelUnavailable"])
+  why: Schema.Literals(["detached", "targetDestroyed", "connectionLost", "swapped", "modelUnavailable"]),
+  /** What ended the connection, when `why` is `connectionLost`. */
+  description: Schema.optional(Schema.String)
 }) {
   override get message(): string {
-    return `The session ended: ${this.why}`
+    return this.description === undefined
+      ? `The session ended: ${this.why}`
+      : `The session ended: ${this.why}: ${this.description}`
   }
 }
 

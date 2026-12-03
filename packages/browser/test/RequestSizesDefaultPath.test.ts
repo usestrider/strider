@@ -31,7 +31,7 @@ const setup = Effect.fnUntraced(function*() {
     end: () => {
       throw new Error("Unexpected session loss")
     },
-    lost: () => false,
+    lost: () => undefined,
     decoder: (codec, method) => (params) =>
       Effect.sync(() => {
         decodes.push(method)

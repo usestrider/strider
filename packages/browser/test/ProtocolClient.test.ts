@@ -1496,6 +1496,29 @@ describe("ProtocolClient", () => {
       assert.sameMembers(recorder.ended, ["browser connectionLost", "S1 connectionLost"])
     }))
 
+  it.effect("quotes what ended the connection in the end of a command still waiting, and of a later one", () =>
+    Effect.gen(function*() {
+      const browser = yield* makeBrowser
+      const client = yield* ProtocolClient.make(browser.transport, CdpWire.wire)
+      const page = yield* attach(browser, client, "S1")
+      const fiber = yield* page.send(Page.enable()).pipe(Effect.forkChild)
+      yield* browser.next
+      yield* browser.lose("The WebSocket closed with code 4123: Oh my!")
+      const pending = reasonOf(yield* Fiber.await(fiber))
+      assert.deepInclude(pending, {
+        _tag: "SessionEnded",
+        why: "connectionLost",
+        description: "The WebSocket closed with code 4123: Oh my!"
+      })
+      assert.strictEqual(
+        pending.message,
+        "The session ended: connectionLost: The WebSocket closed with code 4123: Oh my!"
+      )
+      assert.strictEqual((yield* page.ended).description, "The WebSocket closed with code 4123: Oh my!")
+      const later = reasonOf(yield* client.root.send(Page.enable()).pipe(Effect.exit))
+      assert.include(later.message, "The WebSocket closed with code 4123: Oh my!")
+    }))
+
   it.effect("checks only what needs no transformation under trust", () =>
     Effect.sync(() => {
       assert.isTrue(ProtocolClient.checksOnly(Page.LoadEventFiredParams.ast))
