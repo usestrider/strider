@@ -299,7 +299,12 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         request.sentBodies[request.redirects] = sentBody(state, target, params.request)
         state.hops.set(request.hop, request)
       } else {
-        const frame = frameOf(state, params.frameId)
+        // A CORS preflight names no frame, only the request it precedes on this target, whose frame it takes
+        const frame = params.frameId !== undefined
+          ? frameOf(state, params.frameId)
+          : params.initiator.requestId !== undefined
+          ? state.requests.get(requestKey(target, params.initiator.requestId))?.frame
+          : undefined
         const navigation = params.type === "Document" ? state.navigations.get(params.loaderId) : undefined
         const id = pending?.attribution.request ?? state.ids.request()
         request = {
