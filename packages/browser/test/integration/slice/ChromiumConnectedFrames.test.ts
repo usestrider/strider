@@ -1,6 +1,7 @@
 /**
  * A client that connects to a running Chromium sees the frames a page already has: its same-site child, its
- * cross-site child, which runs in a process of its own, and that child's own child, as the client that loaded it does.
+ * cross-site child, which runs in a process of its own, and that child's own children, one in its process and one
+ * back on the page's site, in another, as the client that loaded it does.
  */
 import * as NodeServices from "@effect/platform-node/NodeServices"
 import * as NodeSocket from "@effect/platform-node/NodeSocket"
@@ -38,12 +39,16 @@ describe("Chromium connected frames", () => {
       Effect.gen(function*() {
         const { crossSite, origin } = yield* site
         const nested = fixtureUrl(crossSite, "<p>nested</p>")
-        const outer = fixtureUrl(crossSite, `<p>outer</p>${frame(nested)}`)
+        const back = fixtureUrl(origin, "<p>back</p>")
+        const outer = fixtureUrl(crossSite, `<p>outer</p>${frame(nested)}${frame(back)}`)
         const sameSite = fixtureUrl(origin, "<p>same</p>")
         const main = fixtureUrl(origin, `<h1>Frames</h1>${frame(sameSite)}${frame(outer)}`)
         const expected: Shape = {
           url: main,
-          children: [{ url: sameSite, children: [] }, { url: outer, children: [{ url: nested, children: [] }] }]
+          children: [{ url: sameSite, children: [] }, {
+            url: outer,
+            children: [{ url: nested, children: [] }, { url: back, children: [] }]
+          }]
         }
 
         const { endpoint } = yield* startable.start
@@ -51,7 +56,7 @@ describe("Chromium connected frames", () => {
         const loaded = yield* first.newPage()
         yield* loaded.goto(main)
         const loadedAll = (tree: Page.FrameTree) => JSON.stringify(shape(tree)) === JSON.stringify(expected)
-        // The client that loaded the page sees all four frames once each has committed its document
+        // The client that loaded the page sees all five frames once each has committed its document
         yield* loaded.frames.waitFor(loadedAll)
 
         const second = yield* connect(endpoint)
@@ -59,7 +64,7 @@ describe("Chromium connected frames", () => {
         const tabs = yield* Effect.filter(pages, (page) => Effect.map(page.url, (url) => url === main))
         assert.strictEqual(tabs.length, 1, "the connecting client lists the page once")
         const tab = tabs[0]!
-        // The connecting client may still be reading the frames' trees: it has five seconds to see all four
+        // The connecting client may still be reading the frames' trees: it has five seconds to see all five
         const settled = (page: Page.ObservedPage) =>
           page.frames.waitFor(loadedAll).pipe(Effect.timeoutOption("5 seconds"), Effect.andThen(page.frames))
         const inspected = yield* Effect.scoped(Effect.flatMap(tab.inspect, settled))
