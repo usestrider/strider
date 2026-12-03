@@ -2331,11 +2331,15 @@ export const declarations = (
 
       it.effect("lets a public page fetch a loopback address once local network access is granted", () =>
         Effect.gen(function*() {
-          if (!(yield* supports("permissions"))) {
-            return
-          }
           const publicOrigin = "https://public.example"
           yield* Effect.scoped(Effect.gen(function*() {
+            if (!(yield* supports("permissions.localNetwork"))) {
+              const page = yield* SharedContext.newPage
+              const error = yield* Effect.flip(page.context.grant(["local-network-access"], { origin: publicOrigin }))
+              const refusal = (yield* supports("permissions")) ? "InvalidInput" : "Unsupported"
+              assert(Declaration.isDeclarationError(error) && error.reason._tag === refusal, String(error))
+              return
+            }
             const server = yield* Effect.acquireRelease(
               Effect.promise(() =>
                 new Promise<http.Server>((resolve, reject) => {

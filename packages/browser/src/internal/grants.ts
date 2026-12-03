@@ -63,13 +63,18 @@ export const resolve = (grants: ReadonlyArray<Model.GrantEntry>): ReadonlyArray<
   for (const declaration of grants) {
     for (const name of declaration.permissions) {
       if (Option.isSome(declaration.origin)) {
-        each.set(key(declaration.origin.value, name), {
+        // Entries are sent in the order their latest declarations came, so a name that stands for others on a
+        // backend, such as `local-network-access` on Chromium, doesn't undo a later declaration of one of them
+        const at = key(declaration.origin.value, name)
+        each.delete(at)
+        each.set(at, {
           origin: declaration.origin,
           permissions: [name],
           setting: declaration.setting
         })
         continue
       }
+      everywhere.delete(name)
       everywhere.set(name, declaration.setting)
       for (const [at, setting] of each) {
         if (setting.permissions[0] === name) each.set(at, { ...setting, setting: declaration.setting })

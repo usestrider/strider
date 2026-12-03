@@ -162,6 +162,12 @@ export interface ObservedUserContext extends Pipeable.Pipeable, Equal.Equal, Ins
  *
  * The type takes any other name too, for permissions added after this list.
  *
+ * `local-network-access` lets a page reach addresses on the local network and on the machine itself, such as
+ * `192.168.0.2` or `127.0.0.1`, from a public origin. Chromium checks those requests against `local-network` for
+ * private addresses and `loopback-network` for loopback ones, so granting or denying `local-network-access` there
+ * sets all three; `local-network` and `loopback-network` can also be set alone. Firefox has none of the three and
+ * refuses them with `InvalidInput` (`permissions.localNetwork`).
+ *
  * @stability unstable
  * @category models
  * @since 0.1.0
@@ -183,6 +189,9 @@ export type Permission =
   | "storage-access"
   | "local-fonts"
   | "screen-wake-lock"
+  | "local-network-access"
+  | "local-network"
+  | "loopback-network"
   | (string & {})
 
 /**

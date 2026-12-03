@@ -259,6 +259,9 @@ export const capabilities = (
       entry("cookies", "supported"),
       entry("permissions", "supported", ["granted per origin; reset sets the ones granted here back to prompt"]),
       entry("permissions.anyOrigin", "unsupported", ["WebDriver BiDi grants a permission to one origin"]),
+      entry("permissions.localNetwork", "unsupported", [
+        "Firefox has no local-network-access, local-network or loopback-network permission and refuses their names; it doesn't hold back a public page's requests to a loopback address"
+      ]),
       entry("interception.responseBody", "unsupported", [
         "Firefox's network.getData doesn't answer for a response paused as it starts until it's continued"
       ]),

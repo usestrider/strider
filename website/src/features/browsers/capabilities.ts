@@ -121,7 +121,8 @@ export const groups: ReadonlyArray<{ readonly label: string; readonly names: Rea
       "cookies.nameless": "Cookies with an empty name",
       "storageState.partitioned": "Partitioned storage in a saved storage state",
       permissions: "Permission grants",
-      "permissions.anyOrigin": "Granting to every origin at once"
+      "permissions.anyOrigin": "Granting to every origin at once",
+      "permissions.localNetwork": "Local network access"
     }
   },
   {

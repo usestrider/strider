@@ -46,6 +46,17 @@ describe("permission declarations in force", () => {
       [[undefined, "notifications", "denied"], ["https://a.test", "notifications", "granted"]]
     )
   })
+
+  it("sends what's in force in the order its latest declarations came", () => {
+    assert.deepStrictEqual(
+      settled([
+        at("https://a.test", ["loopback-network"], "denied"),
+        at("https://a.test", ["local-network-access"], "granted"),
+        at("https://a.test", ["loopback-network"], "denied")
+      ]),
+      [["https://a.test", "local-network-access", "granted"], ["https://a.test", "loopback-network", "denied"]]
+    )
+  })
 })
 
 it.effect("keeps overlapping permission calls consistent with their replay", () =>

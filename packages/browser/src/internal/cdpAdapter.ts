@@ -220,6 +220,9 @@ export const capabilities = (
       entry("cookies", "supported"),
       entry("permissions", "supported"),
       entry("permissions.anyOrigin", "supported"),
+      entry("permissions.localNetwork", "supported", [
+        "local-network-access grants local-network and loopback-network too, which Chromium checks a request to a private or loopback address against"
+      ]),
       entry("interception.responseBody", "supported"),
       entry("interception.responseFulfill", "supported"),
       entry("interception.responseHeaders", "supported"),

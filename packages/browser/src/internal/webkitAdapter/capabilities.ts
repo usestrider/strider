@@ -225,6 +225,7 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
       ]),
       entry("permissions", "unsupported", [noEmulation]),
       entry("permissions.anyOrigin", "unsupported", [noEmulation]),
+      entry("permissions.localNetwork", "unsupported", [noEmulation]),
       ...[
         "emulation.viewport",
         "emulation.viewport.mobile",
