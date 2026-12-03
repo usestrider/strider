@@ -59,7 +59,11 @@ export interface Options extends Settings {
   readonly executablePath: string
 }
 
-/** The arguments a launch passes. */
+/**
+ * The arguments a launch passes. Firefox opens a page it's given among them as its first tab, and otherwise its startup
+ * page, which `startupPagePrefs` makes `about:blank`; so Firefox, not Strider, reads which arguments are pages, and a
+ * value such as `-width 800`'s is never taken for one.
+ */
 export const argsFor = (options: Settings, profile: string): ReadonlyArray<string> => [
   ...(options.headless ?? true ? ["--headless"] : []),
   "--remote-debugging-port=0",
@@ -67,8 +71,7 @@ export const argsFor = (options: Settings, profile: string): ReadonlyArray<strin
   ...(options.allowSystemAccess === true ? ["--remote-allow-system-access"] : []),
   "--profile",
   profile,
-  ...(options.args ?? []),
-  "about:blank"
+  ...(options.args ?? [])
 ]
 
 /**
@@ -118,6 +121,13 @@ export const loopbackProxyPrefs: Prefs = { "network.proxy.allow_hijacking_localh
  */
 export const testUtilsPrefs: Prefs = { "dom.testing.testutils.enabled": true }
 
+/**
+ * Makes the page Firefox starts with, when no argument names one, `about:blank` rather than its home page. Written
+ * before the caller's `user.js` lines, so a line of theirs, a profile's own preference, or the launch's `prefs` sets it
+ * otherwise.
+ */
+export const startupPagePrefs: Prefs = { "browser.startup.page": 0, "browser.startup.homepage": "about:blank" }
+
 /** A `user.js` that sets preferences. */
 export const userJs = (prefs: Prefs): string =>
   Object.entries(prefs).map(([name, value]) => `user_pref(${JSON.stringify(name)}, ${JSON.stringify(value)});\n`)
@@ -156,6 +166,9 @@ export const profileUserJs = (existing: string, prefs: Prefs, defaults: Prefs = 
   return `${blockOf(defaultsBlock, defaults)}${kept === "" ? "" : `${kept}\n`}${blockOf(profileBlock, prefs)}`
 }
 
+/** The preferences a launch writes before the caller's `user.js` lines. */
+const launchDefaults: Prefs = { ...untaggedPdfPrefs, ...startupPagePrefs }
+
 /** Launches Firefox and connects to its WebDriver BiDi endpoint. */
 export const launch = Effect.fnUntraced(function*(options: Options) {
   const fs = yield* FileSystem.FileSystem
@@ -169,9 +182,9 @@ export const launch = Effect.fnUntraced(function*(options: Options) {
   const args = argsFor(options, profile)
   yield* Effect.annotateCurrentSpan({
     "browser.launch.args": args,
-    "browser.launch.prefs": JSON.stringify({ ...untaggedPdfPrefs, ...prefs })
+    "browser.launch.prefs": JSON.stringify({ ...launchDefaults, ...prefs })
   })
-  yield* fs.writeFileString(`${profile}/user.js`, profileUserJs(existing, prefs, untaggedPdfPrefs)).pipe(
+  yield* fs.writeFileString(`${profile}/user.js`, profileUserJs(existing, prefs, launchDefaults)).pipe(
     Effect.catch((error) =>
       Launch.fail(
         new Browser.ConnectionFailed({ stage: "refused", hint: `Couldn't write the profile: ${error.message}` }),

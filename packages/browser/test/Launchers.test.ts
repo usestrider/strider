@@ -411,6 +411,21 @@ describe("Chromium launcher", () => {
         )
       }))
 
+    it.effect("opens about:blank as the first tab unless an argument of the caller's is a page", () =>
+      Effect.sync(() => {
+        assert.strictEqual(
+          ChromiumLauncher.argsFor({ args: ["--window-size=800,600"] }, "/p", "pipe").at(-1),
+          "about:blank"
+        )
+        const args = ChromiumLauncher.argsFor({ args: ["--lang=de", "http://127.0.0.1/"] }, "/p", "pipe")
+        assert.notInclude(args, "about:blank")
+        assert.strictEqual(args.at(-1), "--user-data-dir=/p")
+        assert.notInclude(
+          ChromiumLauncher.argsFor({ profileArgs: ["file:///start.html"] }, "/p", "pipe"),
+          "about:blank"
+        )
+      }))
+
     it.effect("states a fine pointer with hover when headless, before the caller's arguments, and not when headed", () =>
       Effect.sync(() => {
         const [pointer] = ChromiumLauncher.headlessPointerArgs
@@ -955,6 +970,17 @@ describe("Firefox launcher", () => {
           )
           assert.strictEqual(FirefoxLauncher.userJs(FirefoxLauncher.profilePrefs.stock), "")
           assert.include(FirefoxLauncher.argsFor({}, "/p"), "--headless")
+        }))
+
+      it.effect("leaves the first tab to Firefox, whose startup page is about:blank unless the caller's user.js says", () =>
+        Effect.sync(() => {
+          assert.notInclude(FirefoxLauncher.argsFor({ args: ["-width", "800"] }, "/p"), "about:blank")
+          const userJs = FirefoxLauncher.profileUserJs(
+            `user_pref("browser.startup.page", 1);`,
+            FirefoxLauncher.prefsFor({ profile: "stock" }),
+            { ...FirefoxLauncher.untaggedPdfPrefs, ...FirefoxLauncher.startupPagePrefs }
+          )
+          assert.isBelow(userJs.indexOf(`"browser.startup.page", 0`), userJs.indexOf(`"browser.startup.page", 1`))
         }))
 
       it.effect("allows system access only when the launch asks for it", () =>

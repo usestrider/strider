@@ -451,6 +451,18 @@ export interface LaunchOptions {
   /**
    * Extra command-line arguments, added after the profile's.
    *
+   * **Details**
+   *
+   * A page among them opens as the browser's first tab, in place of `about:blank`. On Chromium, a page is an argument
+   * that doesn't start with `-`; a switch's value is joined to it with `=`, as in `--window-size=800,600`. Firefox
+   * reads its own arguments, so a value it takes apart, as in `-width 800`, is never a page; with none, it opens its
+   * startup page, which a launch sets to `about:blank` unless the profile directory's `user.js` or `prefs` sets
+   * `browser.startup.page` otherwise.
+   *
+   * **Gotchas**
+   *
+   * WebKit's MiniBrowser opens a page it's given as a second tab, beside its first, `about:blank`.
+   *
    * @default none
    */
   readonly args?: ReadonlyArray<string> | undefined

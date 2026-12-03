@@ -83,8 +83,15 @@ export const proxyArgs = (proxy: Adapter.ProxyOptions | undefined): ReadonlyArra
   ]
 
 /**
+ * Whether Chromium opens a page from these arguments: it reads one that doesn't start with `-` as a page to open, and
+ * a switch's value is always joined to it with `=`, so no value is read as a page.
+ */
+export const opensPage = (args: ReadonlyArray<string>): boolean => args.some((arg) => !arg.startsWith("-"))
+
+/**
  * The arguments a launch passes, in order: the profile's, headless with its pointer, the proxy's, the caller's, then
- * ours. A caller's own `--blink-settings` comes later, so it wins.
+ * ours, ending with `about:blank` as the first tab unless the caller's name a page, which Chromium opens instead. A
+ * caller's own `--blink-settings` comes later, so it wins.
  */
 export const argsFor = (options: Settings, userDataDir: string, debugging: "pipe" | "port"): ReadonlyArray<string> => [
   ...(options.profileArgs ?? profileArgs[options.profile ?? "automation"]),
@@ -93,7 +100,7 @@ export const argsFor = (options: Settings, userDataDir: string, debugging: "pipe
   ...(options.args ?? []),
   debugging === "pipe" ? "--remote-debugging-pipe" : "--remote-debugging-port=0",
   `--user-data-dir=${userDataDir}`,
-  "about:blank"
+  ...(opensPage([...(options.profileArgs ?? []), ...(options.args ?? [])]) ? [] : ["about:blank"])
 ]
 
 /** Launches over the pipe. */
