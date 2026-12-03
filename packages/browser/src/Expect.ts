@@ -201,6 +201,8 @@ export const toBeHidden: Matcher<Locator.ReadonlyLocator> = (locator) => ExpectI
  * when it and the nearest such control both are. The control is found through shadow roots and the slots the
  * element is assigned to: a span inside a disabled button is disabled. Inputs, textareas, selects, and editable
  * content are read on themselves alone. Native `disabled`, a disabled `fieldset`, and `aria-disabled` all count.
+ * `aria-disabled` counts only on an element whose role supports it, such as a button, checkbox, or textbox, set on
+ * it or an ancestor: a heading inside a wrapper with `aria-disabled` stays enabled.
  *
  * **Example** (Checking that a complete form can be submitted)
  *
@@ -229,6 +231,8 @@ export const toBeEnabled: Matcher<Locator.ReadonlyLocator> = (locator) => Expect
  * when it and the nearest such control both are. The control is found through shadow roots and the slots the
  * element is assigned to: a span inside a disabled button is disabled. Inputs, textareas, selects, and editable
  * content are read on themselves alone. Native `disabled`, a disabled `fieldset`, and `aria-disabled` all count.
+ * `aria-disabled` counts only on an element whose role supports it, such as a button, checkbox, or textbox, set on
+ * it or an ancestor: a heading inside a wrapper with `aria-disabled` stays enabled.
  *
  * **Example** (Checking that a sold-out item can't be added)
  *
