@@ -1841,6 +1841,29 @@ describe("CDP restoration cleanup", () => {
       assert.strictEqual(state.downloads.get("late")?.context, context, "retirement still needs download attribution")
     })))
 
+  it.effect("leaves a new context's download behavior to the declaration that follows its creation", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const sent: Array<string> = []
+      const mock = {
+        ...session,
+        send: (command: { readonly method: string }) =>
+          Effect.sync(() => {
+            sent.push(command.method)
+            return command.method === "Target.createBrowserContext" ? { browserContextId: "created" } : {}
+          })
+      } as unknown as ProtocolClient.Session
+      const { state } = yield* withPage(mock)
+      sent.length = 0
+      yield* Contexts.createUserContext(state, {
+        proxy: Option.none(),
+        acceptInsecureCerts: false,
+        downloadsDeclared: true
+      })
+      assert.deepStrictEqual(sent, ["Target.createBrowserContext"])
+      yield* Contexts.createUserContext(state, { proxy: Option.none(), acceptInsecureCerts: false })
+      assert.deepStrictEqual(sent.slice(1), ["Target.createBrowserContext", "Browser.setDownloadBehavior"])
+    })))
+
   it.effect("attributes a retired frame's download in a context created after browser-wide Allow", () =>
     Effect.scoped(Effect.gen(function*() {
       const applied: Array<string | undefined> = []
