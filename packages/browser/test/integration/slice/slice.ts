@@ -14,7 +14,12 @@ import * as Schedule from "effect/Schedule"
 import * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
 import { site } from "../adapter/harness.ts"
-import { cachesFetches, endsUnloadablePageNavigation, fetchesSiteIcon, reloadAsksFramesForFresh } from "./capabilities.ts"
+import {
+  cachesFetches,
+  endsUnloadablePageNavigation,
+  fetchesSiteIcon,
+  reloadAsksFramesForFresh
+} from "./capabilities.ts"
 import * as SharedContext from "./sharedContext.ts"
 
 const timeout = 60_000
@@ -384,10 +389,14 @@ export const slice = (
             const page = yield* SharedContext.newPage
             const routed: Array<string> = []
             yield* page.route("**/favicon.ico", ({ request }) =>
-              Effect.sync(() => routed.push(request.url)).pipe(Effect.andThen(Route.fallthrough)))
+              Effect.sync(() =>
+                routed.push(request.url)
+              ).pipe(Effect.andThen(Route.fallthrough)))
             const requests = yield* NetworkRequest.stream(page)
             const collected = yield* requests.pipe(
-              Stream.map((request) => request.url),
+              Stream.map((request) =>
+                request.url
+              ),
               Stream.takeUntil((url) => url === sentinel),
               Stream.runCollect,
               Effect.forkChild
