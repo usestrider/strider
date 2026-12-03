@@ -33,6 +33,23 @@ import type * as UserContext from "../UserContext.ts"
  * Settings for launching Chromium, Chrome, or Edge: `Browser.LaunchOptions`, and whether the browser opens its
  * startup window.
  *
+ * **Example** (Launching headed Chrome with its startup window)
+ *
+ * ```ts import.meta.vitest
+ * import { NodeServices } from "@effect/platform-node"
+ * import { Chromium } from "@usestrider/browser/chromium"
+ * import { Layer } from "effect"
+ *
+ * const options: Chromium.LaunchOptions = {
+ *   executablePath: "/usr/bin/google-chrome",
+ *   headless: false,
+ *   args: ["--window-size=1440,900"],
+ *   startupWindow: true
+ * }
+ *
+ * const ChromeLive = Chromium.layer(options).pipe(Layer.provide(NodeServices.layer))
+ * ```
+ *
  * @stability unstable
  * @category models
  * @since 0.1.0
