@@ -57,6 +57,11 @@ const initialProgress = (method: string) =>
   method.startsWith("Network.") || method === Page.frameStartedNavigating.method ||
   method === Fetch.requestPaused.method || method === Fetch.authRequired.method
 
+// A page's crash ends it while its sync waits, since the replies the sync waits on don't come from a renderer that
+// is gone (`snapshot`)
+const crash = (method: string) => method === Inspector.targetCrashed.method
+const initialProgressOrCrash = (method: string) => crash(method) || initialProgress(method)
+
 const newTarget = (
   state: State,
   kind: TargetEntry["kind"],
@@ -122,6 +127,7 @@ const attached = (state: State, parent: TargetEntry | undefined, params: Target.
         openerId: info.openerId,
         ready: Deferred.makeUnsafe(),
         treeRead: Deferred.makeUnsafe(),
+        rendererChecked: Deferred.makeUnsafe(),
         closing: undefined,
         closeRequested: undefined,
         ended: false
@@ -150,7 +156,7 @@ const attached = (state: State, parent: TargetEntry | undefined, params: Target.
       state.control.sync(
         session,
         context.gate(state, entry, page, params.waitingForDebugger, state.attachedAtConnect),
-        params.waitingForDebugger ? initialProgress : undefined
+        params.waitingForDebugger ? initialProgressOrCrash : crash
       )
       return
     }
@@ -330,7 +336,8 @@ const installTree = (state: State, target: TargetEntry, tree: Page.FrameTree, ad
 }
 
 interface InitialSnapshot {
-  readonly result: Page.GetFrameTreeResult
+  /** The frame tree, or none for a page that ended first, as by a crash. */
+  readonly result: Page.GetFrameTreeResult | undefined
   readonly received: number
   readonly failure: Option.Option<Protocol.ProtocolError>
 }
@@ -360,15 +367,44 @@ const snapshot = Effect.fnUntraced(function*(
   const read = Effect.sync(() => {
     if (page !== undefined && target.kind === "page") Deferred.doneUnsafe(page.treeRead, Effect.void)
   })
+  // A page whose renderer is gone, as one that crashed before this connection attached, answers none of the
+  // commands below until it has a renderer again. The browser answers `Inspector.enable` itself, and for such a page
+  // reports `Inspector.targetCrashed` before the reply (recorded on Chromium 155). So it goes first, the crash ends
+  // the page as it's received (`crash`, folded during the sync), and the snapshot then stops waiting, with no tree.
+  const crashable = page !== undefined && target.kind === "page" ? page : undefined
+  const inspect = Effect.fnUntraced(function*(scope: Scope.Scope) {
+    if (crashable === undefined) return undefined
+    const reply = yield* target.session.start(Inspector.enable(), scope)
+    // Once what came before the reply is folded, the page's crash, if any, has ended it
+    const checked = reply.pipe(
+      Effect.exit,
+      Effect.andThen(state.control.run(Effect.sync(() => Deferred.doneUnsafe(crashable.rendererChecked, Effect.void))))
+    )
+    return { reply, checked }
+  })
+  const untilEnded = (
+    inspector: Effect.Success<ReturnType<typeof inspect>>,
+    waiting: Effect.Effect<InitialSnapshot, Protocol.ProtocolError, Scope.Scope>
+  ): Effect.Effect<InitialSnapshot, Protocol.ProtocolError, Scope.Scope> =>
+    crashable === undefined || inspector === undefined ? waiting : Effect.raceFirst(
+      Effect.all([inspector.checked, waiting], { concurrency: "unbounded" }).pipe(
+        Effect.map(([, snapshot]) => snapshot)
+      ),
+      Deferred.await(crashable.ready).pipe(
+        Effect.exit,
+        Effect.andThen(inspector.reply),
+        Effect.map(({ received }): InitialSnapshot => ({ result: undefined, received, failure: Option.none() }))
+      )
+    )
   const autoAttach = Target.setAutoAttach({
     autoAttach: true,
     waitForDebuggerOnStart: true,
     flatten: true,
     filter: [{ type: "service_worker", exclude: true }, { type: "shared_worker", exclude: true }, {}]
   })
-  const initialized = waiting
-    ? Effect.gen(function*(): Effect.fn.Return<InitialSnapshot, Protocol.ProtocolError, Scope.Scope> {
-      const scope = yield* Effect.scope
+  // A target waiting for the debugger has its setup queued and sent with its resume, and then awaited
+  const staged = Effect.fnUntraced(
+    function*(scope: Scope.Scope): Effect.fn.Return<InitialSnapshot, Protocol.ProtocolError, Scope.Scope> {
       const replies: Array<Effect.Effect<void, Protocol.ProtocolError>> = []
       const declarations: Array<Effect.Effect<void, Protocol.ProtocolError>> = []
       const setup: Setup = {
@@ -413,29 +449,37 @@ const snapshot = Effect.fnUntraced(function*(
           )
       ], { concurrency: "unbounded" })
       return { ...snapshot, failure: Option.orElse(writeFailure, () => declarationFailure) }
-    })
-    : Effect.gen(function*(): Effect.fn.Return<InitialSnapshot, Protocol.ProtocolError, Scope.Scope> {
-      yield* Effect.all([
-        Page.enable().pipe(on),
-        Page.setLifecycleEventsEnabled({ enabled: true }).pipe(on),
-        Network.enable({}).pipe(on),
-        page?.context.ignoreCertificateErrors
-          ? Security.setIgnoreCertificateErrors({ ignore: true }).pipe(on)
-          : Effect.void,
-        Option.isSome(watch) ? watch.value.pipe(on, Effect.ignore) : Effect.void
-      ], { concurrency: "unbounded", discard: true })
-      const tree = yield* target.session.sendSequenced(Page.getFrameTree())
-      yield* read
-      yield* Effect.all([Runtime.enable().pipe(on), Log.enable().pipe(on)], { concurrency: "unbounded", discard: true })
-      yield* autoAttach.pipe(on)
-      const failure = yield* (configure && page !== undefined ? configureTarget(state, target, page) : Effect.void)
-        .pipe(Effect.flip, Effect.option)
-      return { ...tree, failure }
-    })
+    }
+  )
+  const unstaged = Effect.gen(function*(): Effect.fn.Return<InitialSnapshot, Protocol.ProtocolError, Scope.Scope> {
+    yield* Effect.all([
+      Page.enable().pipe(on),
+      Page.setLifecycleEventsEnabled({ enabled: true }).pipe(on),
+      Network.enable({}).pipe(on),
+      page?.context.ignoreCertificateErrors
+        ? Security.setIgnoreCertificateErrors({ ignore: true }).pipe(on)
+        : Effect.void,
+      Option.isSome(watch) ? watch.value.pipe(on, Effect.ignore) : Effect.void
+    ], { concurrency: "unbounded", discard: true })
+    const tree = yield* target.session.sendSequenced(Page.getFrameTree())
+    yield* read
+    yield* Effect.all([Runtime.enable().pipe(on), Log.enable().pipe(on)], { concurrency: "unbounded", discard: true })
+    yield* autoAttach.pipe(on)
+    const failure = yield* (configure && page !== undefined ? configureTarget(state, target, page) : Effect.void)
+      .pipe(Effect.flip, Effect.option)
+    return { ...tree, failure }
+  })
+  const initialized = Effect.gen(function*() {
+    const scope = yield* Effect.scope
+    const inspector = yield* inspect(scope)
+    return yield* untilEnded(inspector, waiting ? staged(scope) : unstaged)
+  })
   const { result, received, failure } = yield* initialized
   return {
     through: received,
     apply: Effect.suspend(() => {
+      // A page that ended during the sync, as by its crash, has nothing to install, and its end settled it
+      if (result === undefined || crashable?.ended) return state.buffer.flush
       installTree(state, target, result.frameTree, adopted)
       if (page !== undefined && target.kind === "page") {
         if (failure._tag === "Some") {

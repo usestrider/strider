@@ -99,6 +99,7 @@ const withPage = Effect.fnUntraced(function*(protocolSession = session, requestT
     target,
     ready: Deferred.makeUnsafe(),
     treeRead: Deferred.makeUnsafe(),
+    rendererChecked: Deferred.makeUnsafe(),
     closing: undefined,
     closeRequested: undefined,
     ended: false

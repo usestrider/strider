@@ -181,6 +181,11 @@ export interface PageEntry {
    * discarded, so a declaration may write to the page from then on. The page's end also completes it.
    */
   readonly treeRead: Deferred.Deferred<void>
+  /**
+   * Done once the browser has said whether the page has a live renderer, and a crash it reported has ended the page:
+   * a connection lists the pages it adopts only after this. The page's end also completes it.
+   */
+  readonly rendererChecked: Deferred.Deferred<void>
   closing: L1Target.CloseReason | undefined
   /**
    * A close that runs `beforeunload` was sent and its prompt, if any, hasn't refused it: the page's end is the

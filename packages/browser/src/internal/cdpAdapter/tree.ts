@@ -162,6 +162,8 @@ export const endPage = (state: State, page: PageEntry, reason: L1Target.CloseRea
   }
   Deferred.doneUnsafe(page.ready, Effect.fail(Kit.gone({ _tag: "Page", id: page.id }, reason)))
   Deferred.doneUnsafe(page.treeRead, Effect.void)
+  // After the flush, so a connection that waits on it lists pages without this one
+  state.buffer.later(Effect.sync(() => Deferred.doneUnsafe(page.rendererChecked, Effect.void)))
 }
 
 // ── Documents and navigations ─────────────────────────────────────────────────────────────────────────────

@@ -13,6 +13,7 @@
  *   the first same-origin document, children of a replaced document end without a CDP event, and navigation
  *   outcomes are reported only on affirmative evidence.
  */
+import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Option from "effect/Option"
 import type * as Scope from "effect/Scope"
@@ -417,6 +418,9 @@ export const connect: (
     }).pipe(Protocol.on(root), Effect.catch(failConnect))
     // Targets that existed before are attached by now; from here on, new pages were created
     yield* root.drainObserved
+    // A page whose renderer is gone, as one that crashed before, ends as soon as the browser says so, and isn't
+    // listed (`snapshot` in cdpAdapter/targets.ts)
+    yield* Effect.forEach(state.pages.values(), (page) => Deferred.await(page.rendererChecked), { discard: true })
     state.attachedAtConnect = false
     const writer = yield* Effect.serviceOption(VideoWriter.VideoWriter)
     const capabilitySet = yield* SubscriptionRef.make(

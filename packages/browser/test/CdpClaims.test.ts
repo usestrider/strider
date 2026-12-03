@@ -34,7 +34,8 @@ const harness = Effect.fnUntraced(function*(sibling?: "closing" | "empty", dropp
     targetId: "subject-page",
     ended: false,
     ready: Deferred.makeUnsafe(),
-    treeRead: Deferred.makeUnsafe()
+    treeRead: Deferred.makeUnsafe(),
+    rendererChecked: Deferred.makeUnsafe()
   } as PageEntry
   Deferred.doneUnsafe(page.ready, Effect.void)
   Deferred.doneUnsafe(page.treeRead, Effect.void)
