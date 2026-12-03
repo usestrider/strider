@@ -543,7 +543,8 @@ export const toHaveAccessibleName: DualMatcher<
  * **Details**
  *
  * The description comes from the first of these that applies, even when its text is empty: the elements
- * `aria-describedby` names, joined by a space, when at least one of its IDs names an element; `aria-description`,
+ * `aria-describedby` names, joined by a space, when at least one of its IDs names an element or, when it has no IDs,
+ * `ariaDescribedByElements` holds one; `aria-description`,
  * when present; a table's caption or a button, submit, or reset input's `value`, when that didn't give the element
  * its name; a `summary` element's content, when `aria-label` or `aria-labelledby` gave it its name; and the `title`
  * attribute, when it isn't the element's name. An element named there counts even when it's hidden, with its
