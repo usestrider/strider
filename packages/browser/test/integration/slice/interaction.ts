@@ -6088,6 +6088,32 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
         )
       }
 
+      it.effect("reads the state of the control a label stands for", () =>
+        Effect.gen(function*() {
+          const { url } = yield* fixture(() =>
+            `<label id="agree">Agree <input type="checkbox" checked></label><label id="name">Name <input value="Ada"></label>`
+          )
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* newPage
+            yield* page.goto(url)
+            assert.isTrue(yield* page.locator("#agree").isChecked)
+            yield* page.locator("#name").pipe(Expect.toHaveValue("Ada"), Deadline.within("1 second"))
+          }))
+        }), timeout)
+
+      it.effect("sets the files of the input a label stands for", () =>
+        Effect.gen(function*() {
+          const { url } = yield* fixture(() =>
+            `<label id="upload">Upload <input type="file" onchange="${say("this.files[0].name")}"></label>${out}`
+          )
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* newPage
+            yield* page.goto(url)
+            yield* page.locator("#upload").setInputFiles(FileInput.local(import.meta.filename))
+            yield* page.getByText(path.basename(import.meta.filename)).pipe(Expect.toBeVisible)
+          }))
+        }), timeout)
+
       it.effect("rejects labels without an associated checkable control", () =>
         Effect.gen(function*() {
           const { url } = yield* fixture(() =>

@@ -3647,6 +3647,71 @@ document.getElementById("outer").attachShadow({ mode: "open" }).innerHTML =
             assert.strictEqual(count(yield* send({ op: "count", steps: chain })), 1)
           }), timeout)
 
+        it.effect("reads and acts on the control a label stands for", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<label id="off">Off <input disabled value="x"></label>
+<label id="locked">Locked <input readonly value="kept"></label>
+<label id="agree">Agree <input type="checkbox" checked></label>
+<label id="own" role="checkbox" aria-checked="false">Own <input type="checkbox" checked></label>
+<label id="name">Name <input value="Ada"></label>
+<label id="colour">Colour <select><option>Red</option><option>Blue</option></select></label>
+<label id="upload">Upload <input type="file"></label>`
+            )
+            const steps = (id: string): ReadonlyArray<Engine.Step> => [{ _tag: "Css", selector: `#${id}` }]
+            const read = Effect.fnUntraced(function*(id: string, read: Engine.Read) {
+              const response = yield* send({ op: "read", steps: steps(id), read })
+              assert(response._tag === "Read", JSON.stringify(response))
+              return response.value
+            })
+            const expect = Effect.fnUntraced(function*(id: string, expectation: Engine.Expectation) {
+              const response = yield* send({ op: "expect", steps: steps(id), cap: 0, expectation })
+              assert(response._tag === "Expected", JSON.stringify(response))
+              return response.passed
+            })
+            const edit: Engine.Checks = { ...all, editable: true, inViewport: false, stable: 0, receivesPointer: false }
+            const act = (id: string, action: Engine.Action, checks: Engine.Checks = edit) =>
+              send({ op: "act", steps: steps(id), checks, cap: 1000, action, apply: true, sample: true })
+            assert.isFalse(yield* read("off", { _tag: "Enabled" }))
+            assert.isTrue(yield* expect("off", { _tag: "Disabled" }))
+            assert.isFalse(yield* read("locked", { _tag: "Editable" }))
+            assert.isFalse(yield* expect("locked", { _tag: "Editable" }))
+            assert.isTrue(yield* read("name", { _tag: "Editable" }))
+            assert.isTrue(yield* read("agree", { _tag: "Checked" }))
+            assert.isTrue(yield* expect("agree", { _tag: "Checked", expected: "checked" }))
+            // An ARIA checkable label keeps its own state
+            assert.isFalse(yield* read("own", { _tag: "Checked" }))
+            assert.strictEqual(yield* read("name", { _tag: "Value" }), "Ada")
+            assert.isTrue(
+              yield* expect("name", { _tag: "Value", expected: { _tag: "String", value: "Ada", exact: true } })
+            )
+            const disabled = yield* act("off", { _tag: "Fill", value: "y" })
+            assert(disabled._tag === "NotReady", JSON.stringify(disabled))
+            assert.deepStrictEqual(disabled.reason, { _tag: "Disabled" })
+            const locked = yield* act("locked", { _tag: "Fill", value: "y" })
+            assert(locked._tag === "NotReady", JSON.stringify(locked))
+            assert.deepStrictEqual(locked.reason, { _tag: "ReadOnly" })
+            const filled = yield* act("name", { _tag: "Fill", value: "Grace" })
+            assert(filled._tag === "Ready", JSON.stringify(filled))
+            assert.strictEqual(filled.fill, "type")
+            const focused = yield* send({
+              op: "expect",
+              steps: [{ _tag: "Css", selector: "#name input" }],
+              cap: 0,
+              expectation: { _tag: "Focused" }
+            })
+            assert(focused._tag === "Expected" && focused.passed, JSON.stringify(focused))
+            const selected = yield* act("colour", { _tag: "Select", choices: [{ label: "Blue" }] }, {
+              ...edit,
+              editable: false
+            })
+            assert(selected._tag === "Ready", JSON.stringify(selected))
+            assert.deepStrictEqual(selected.selected, ["Blue"])
+            assert.strictEqual(yield* read("colour", { _tag: "Value" }), "Blue")
+            const upload = yield* act("upload", { _tag: "FileInput" }, { ...edit, editable: false, visible: false })
+            assert(upload._tag === "Ready", JSON.stringify(upload))
+          }), timeout)
         it.effect("checks actionability at each frame: ready, covered, disabled, scrolled into view", () =>
           Effect.gen(function*() {
             const { send } = yield* open(
