@@ -47,12 +47,10 @@ export interface Settings {
   /** The whole browser's proxy, which the default context uses. */
   readonly proxy?: Adapter.ProxyOptions | undefined
   /**
-   * Open Chromium's startup window, with its first tab at `about:blank`; without it, `--no-startup-window`.
-   * `Chromium.layer` states its own default, `false`.
-   *
-   * @default true
+   * Open Chromium's startup window, with its first tab at `about:blank`; without it, `--no-startup-window`. Every
+   * launch states it: `Chromium.layer` passes its own default, `false`.
    */
-  readonly startupWindow?: boolean | undefined
+  readonly startupWindow: boolean
 }
 
 /** A launch: the executable it names, as an absolute path, and its settings. */
@@ -101,7 +99,7 @@ export const argsFor = (options: Settings, userDataDir: string, debugging: "pipe
   ...(options.args ?? []),
   debugging === "pipe" ? "--remote-debugging-pipe" : "--remote-debugging-port=0",
   `--user-data-dir=${userDataDir}`,
-  options.startupWindow ?? true ? "about:blank" : "--no-startup-window"
+  options.startupWindow ? "about:blank" : "--no-startup-window"
 ]
 
 /**
@@ -109,7 +107,7 @@ export const argsFor = (options: Settings, userDataDir: string, debugging: "pipe
  * starts: Chromium would open no window, and the launch would claim one.
  */
 const refuseConflict = (options: Settings) =>
-  options.startupWindow === true && options.args?.includes("--no-startup-window") === true
+  options.startupWindow && options.args?.includes("--no-startup-window") === true
     ? Launch.invalidInput({
       input: "args",
       expected: "no --no-startup-window when startupWindow is true",

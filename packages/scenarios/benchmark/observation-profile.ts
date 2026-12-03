@@ -156,7 +156,7 @@ const snapshot = () =>
     })
   )
 const layer = BrowserImpl.layer(Effect.fnUntraced(function*(sink) {
-  const { transport } = yield* ChromiumLauncher.launch({ executablePath })
+  const { transport } = yield* ChromiumLauncher.launch({ startupWindow: true, executablePath })
   return yield* CdpAdapter.connect(instrumented ? instrument(transport) : transport, { sink, ownership: "launched" })
 })).pipe(Layer.provideMerge(NodeServices.layer))
 const require = createRequire(import.meta.url)
