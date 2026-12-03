@@ -488,8 +488,9 @@ export interface LaunchOptions {
    */
   readonly profile?: LaunchProfile.LaunchProfile | undefined
   /**
-   * A profile directory you own, never deleted. Chromium and Firefox lock it while they run, so two browsers can't
-   * share one. On WebKit, it's the default context's only. Closing `Chromium.layer` or `Firefox.layer` closes the
+   * A profile directory you own, never deleted. A directory that isn't there is created, with its parents, before
+   * the browser starts, and a relative path is taken from the working directory. Chromium and Firefox lock it while
+   * they run, so two browsers can't share one. On WebKit, it's the default context's only. Closing `Chromium.layer` or `Firefox.layer` closes the
    * browser it launched cleanly to preserve recent writes to this profile, stopping it if it does not exit within
    * five seconds.
    *

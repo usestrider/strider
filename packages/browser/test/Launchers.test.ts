@@ -25,6 +25,7 @@ import * as Socket from "effect/socket/Socket"
 import * as Stream from "effect/Stream"
 import * as TestClock from "effect/testing/TestClock"
 import { readFile } from "node:fs/promises"
+import { relative as relativePath } from "node:path"
 import { inspect } from "node:util"
 import { vi } from "vitest"
 import * as Adapter from "../src/internal/adapter.ts"
@@ -318,6 +319,7 @@ describe("Chromium launcher", () => {
           Effect.provideService(FileSystem.FileSystem, {
             ...fs,
             exists: () => Effect.succeed(true),
+            makeDirectory: () => Effect.void,
             readFileString: () => Effect.fail(error)
           }),
           Effect.provideService(
@@ -449,6 +451,7 @@ describe("Chromium launcher", () => {
         const partialWrites: FileSystem.FileSystem = {
           ...fs,
           exists: (path) => path === "/fake/chromium" ? Effect.succeed(true) : fs.exists(path),
+          makeDirectory: () => Effect.void,
           readFileString: (path, options) =>
             path === "/fake/profile/DevToolsActivePort"
               ? Effect.sync(() => {
@@ -506,7 +509,8 @@ describe("Chromium launcher", () => {
         const noEndpoint: FileSystem.FileSystem = {
           ...fs,
           // Nothing is at /fake/profile, so DevToolsActivePort is never readable.
-          exists: (path) => path === "/fake/chromium" ? Effect.succeed(true) : fs.exists(path)
+          exists: (path) => path === "/fake/chromium" ? Effect.succeed(true) : fs.exists(path),
+          makeDirectory: () => Effect.void
         }
         const spawner = ChildProcessSpawner.make(() =>
           Effect.succeed(ChildProcessSpawner.makeHandle({
@@ -925,6 +929,7 @@ describe("Firefox launcher", () => {
                 Effect.provideService(FileSystem.FileSystem, {
                   ...fs,
                   exists: () => Effect.succeed(true),
+                  makeDirectory: () => Effect.void,
                   readFileString: () => Effect.succeed(""),
                   writeFileString: () => Effect.void
                 }),
@@ -2401,8 +2406,26 @@ describe("Launch profile location and environment", () => {
           return profile
         }))
         assert.isFalse(yield* fs.exists(profile))
-        // A userDataDir is the caller's, and used as it is
-        assert.strictEqual(yield* Launch.profileDirectory({ userDataDir: "/kept" }, "strider-chromium-"), "/kept")
+        // A userDataDir is the caller's: made with its parents if it's missing, and kept after the scope closes
+        const kept = `${directory}/one/kept`
+        assert.strictEqual(
+          yield* Effect.scoped(Launch.profileDirectory({ userDataDir: kept }, "strider-chromium-")),
+          kept
+        )
+        assert.isTrue(yield* fs.exists(kept))
+        // A relative one is taken from the working directory
+        const relative = `${relativePath(process.cwd(), directory)}/two/kept`
+        assert.strictEqual(
+          yield* Effect.scoped(Launch.profileDirectory({ userDataDir: relative }, "strider-chromium-")),
+          yield* fs.realPath(`${directory}/two/kept`)
+        )
+        // One that can't be made fails before anything starts
+        yield* fs.writeFileString(`${directory}/file`, "")
+        const error = yield* Effect.scoped(
+          Launch.profileDirectory({ userDataDir: `${directory}/file/kept` }, "strider-chromium-")
+        ).pipe(Effect.flip)
+        assert(error.reason._tag === "ConnectionFailed")
+        assert.include(error.reason.hint, "Couldn't create the profile directory")
       }))
 
     const printEnvironment = ["-e", "process.stderr.write(`env ${JSON.stringify(process.env)}\\n`)"]
