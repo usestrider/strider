@@ -2844,8 +2844,52 @@ export function engine(render: (root: SnapNode) => string) {
     return out
   }
 
-  /** `aria-disabled` on the element or a flat-tree ancestor, so a slotted element inherits its slot's. */
+  /**
+   * The roles that support `aria-disabled` in ARIA 1.2: the widget roles, `application`, `group` and their
+   * subclasses. On an element of any other role, such as a heading or plain text, `aria-disabled` has no effect.
+   */
+  const ARIA_DISABLED_ROLES = new Set([
+    "application",
+    "button",
+    "checkbox",
+    "columnheader",
+    "combobox",
+    "grid",
+    "gridcell",
+    "group",
+    "link",
+    "listbox",
+    "menu",
+    "menubar",
+    "menuitem",
+    "menuitemcheckbox",
+    "menuitemradio",
+    "option",
+    "radio",
+    "radiogroup",
+    "row",
+    "rowheader",
+    "scrollbar",
+    "searchbox",
+    "separator",
+    "slider",
+    "spinbutton",
+    "switch",
+    "tab",
+    "tablist",
+    "textbox",
+    "toolbar",
+    "tree",
+    "treegrid",
+    "treeitem"
+  ])
+
+  /**
+   * `aria-disabled="true"` on an element whose role supports it, or on a flat-tree ancestor of one, so a slotted
+   * element inherits its slot's. A nearer `aria-disabled="false"` doesn't re-enable a descendant of a disabled one.
+   */
   const ariaDisabled = (element: Element): boolean => {
+    if (!ARIA_DISABLED_ROLES.has(roleOf(element) ?? "")) return false
     for (let current: Element | null = element; current !== null; current = flatParent(current)) {
       if (dom.getAttribute(current, "aria-disabled") === "true") return true
     }
@@ -4569,25 +4613,6 @@ export function engine(render: (root: SnapNode) => string) {
   }
 
   // Snapshots
-  const INTERACTIVE = new Set([
-    "button",
-    "checkbox",
-    "combobox",
-    "link",
-    "listbox",
-    "menuitem",
-    "menuitemcheckbox",
-    "menuitemradio",
-    "option",
-    "radio",
-    "searchbox",
-    "slider",
-    "spinbutton",
-    "switch",
-    "tab",
-    "textbox",
-    "treeitem"
-  ])
 
   interface Walk {
     readonly interactivity: boolean
@@ -4638,14 +4663,14 @@ export function engine(render: (root: SnapNode) => string) {
     return { interactivity, depth, owns, owned: new Set(owners.keys()), visited: new Set() }
   }
 
-  const statesOf = (element: Element, role: string | null): Array<string> => {
+  const statesOf = (element: Element): Array<string> => {
     const states: Array<string> = []
     const checked = checkedState(element).state
     if (checked === "mixed") states.push("checked=mixed")
     else if (checked === true) states.push("checked")
     if (expandedOf(element) === true) states.push("expanded")
     if (selectedOf(element) === true) states.push("selected")
-    if ((INTERACTIVE.has(role ?? "") || dom.matches(element, ":disabled")) && !enabled(element)) states.push("disabled")
+    if (!enabled(element)) states.push("disabled")
     if (deepActive() === element) states.push("focused")
     const pressed = pressedOf(element)
     if (pressed === "mixed") states.push("pressed=mixed")
@@ -4947,7 +4972,7 @@ export function engine(render: (root: SnapNode) => string) {
       ref: refFor(element),
       role,
       name,
-      states: statesOf(element, role._tag === "Aria" ? role.role : null),
+      states: statesOf(element),
       ...(level_ > 0 ? { level: level_ } : {}),
       ...(field ? { editable: true } : {}),
       validationMessage: validationMessageOf(element),

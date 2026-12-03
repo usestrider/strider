@@ -3396,7 +3396,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                 ? "target.style.display = \"none\"; setTimeout(() => target.style.display = \"\", 100)"
                 : change.startsWith("readonly")
                 ? "target.setAttribute(\"aria-readonly\", \"true\")"
-                : "target.setAttribute(\"aria-disabled\", \"true\")"
+                : "target.setAttribute(\"role\", \"textbox\"); target.setAttribute(\"aria-disabled\", \"true\")"
               const { url } = yield* fixture(() =>
                 `<input id="other"><p id="target">old</p><script>
               document.designMode = "on";
@@ -5838,7 +5838,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                   }</fieldset>`
                   : control
               }
-              <label for="box"><span id="go" ${mode === "target" ? "aria-disabled=\"true\"" : ""} ${
+              <label for="box"><span id="go" ${mode === "target" ? "role=\"group\" aria-disabled=\"true\"" : ""} ${
                 mode === "own"
                   ? `role="checkbox" aria-checked="false" onclick="this.setAttribute('aria-checked', 'true')"`
                   : ""
