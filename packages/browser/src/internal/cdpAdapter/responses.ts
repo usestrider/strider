@@ -33,16 +33,20 @@ const serverAddress = (response: Network.Response) =>
     : Option.none()
 
 export const emitResponse = (state: State, request: RequestEntry, response: Network.Response) => {
+  // What the page got decides whether a navigation commits: a revalidated document commits the cached one
   if (request.navigation !== undefined && request.requestId === request.navigation.loaderId) {
     request.navigation.status = response.status
   }
+  // The status the server sent, where `ExtraInfo` said it: a revalidation's 304, not the cached response's status
+  const sent = request.receivedStatus
+  const status = sent?.code ?? response.status
   state.buffer.emit({
     _tag: "ResponseReceived",
     response: new NetworkResponse.NetworkResponse({
       hop: request.hop,
       url: Urls.reported(response.url),
-      status: Math.min(599, Math.max(100, response.status || 200)) as NetworkResponse.StatusCode,
-      statusText: response.statusText,
+      status: Math.min(599, Math.max(100, status || 200)) as NetworkResponse.StatusCode,
+      statusText: sent === undefined || sent.code === response.status ? response.statusText : sent.text,
       httpVersion: Option.fromUndefinedOr(response.protocol || undefined),
       serverAddress: serverAddress(response),
       securityDetails: Option.map(

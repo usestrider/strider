@@ -62,7 +62,7 @@ export type StatusCode = typeof StatusCode.Type
  *
  * **Details**
  *
- * - `network`: the server, over the network.
+ * - `network`: the server, over the network, including a 304 that revalidated a cached response.
  * - `cache`: the browser's HTTP cache, in memory or on disk.
  * - `serviceWorker`: a service worker's `respondWith`, whether the worker made the response or fetched it.
  * - `cacheOrServiceWorker`: not the network, and the browser doesn't say which. Firefox reports both the same
@@ -175,6 +175,8 @@ export class SecurityDetails extends Schema.Class<SecurityDetails>(
  *
  * **Details**
  *
+ * - `status` is the status the server sent. A revalidated response is the server's 304, not the cached response
+ *   the page gets, and its `servedBy` is `network`.
  * - `servedBy` says what answered: the network, a cache, a service worker, or a route.
  * - `statusText` is the status line's reason phrase as the browser reports it, empty for HTTP/2 and later.
  * - `httpVersion` is the protocol as the browser names it, such as `http/1.1` or `h2`. It's `None` where the

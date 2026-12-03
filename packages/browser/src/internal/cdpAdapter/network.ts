@@ -61,12 +61,16 @@ const sentBody = (state: State, target: TargetEntry, request: Network.Request) =
   }
 }
 
+/** The reason phrase of a raw HTTP/1 status line, as `HTTP/1.1 304 Not Modified`. */
+const reasonPhrase = (headersText: string | undefined) =>
+  headersText === undefined ? undefined : /^HTTP\/\S+ \d{3} ?([^\r\n]*)/.exec(headersText)?.[1]
+
 /** Reports headers the network sent or received for a hop; the current hop's received ones go with its response. */
 const deliver = (
   state: State,
   request: RequestEntry,
   hop: NetworkRequest.HopId,
-  { headers, phase, statusCode }: ExtraInfo
+  { headers, phase, statusCode, statusText }: ExtraInfo
 ) => {
   // A 304 says only here that the response is the cache's, revalidated
   if (statusCode === 304 && hop === request.hop) request.network = false
@@ -74,6 +78,8 @@ const deliver = (
   if (hop !== request.hop) return
   if (phase === "response") {
     request.received = headers
+    // A reloaded document's response event gives the cached 200 its revalidation answered; this, the server's 304
+    if (statusCode !== undefined) request.receivedStatus = { code: statusCode, text: statusText ?? "" }
     release(state, request)
   } else request.sentReported = true
 }
@@ -288,6 +294,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         withdrawHop(state, request.attribution)
         request.servedFromCache = false
         request.received = undefined
+        request.receivedStatus = undefined
         request.requestHeaders = params.request.headers
         request.sentReported = false
         request.redirects++
@@ -317,6 +324,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           attribution: pending?.attribution ?? { target, fulfilled: false },
           resourceType: resourceTypes[params.type ?? "Other"] ?? "other",
           received: undefined,
+          receivedStatus: undefined,
           held: undefined,
           requestHeaders: params.request.headers,
           sentReported: false,
@@ -380,7 +388,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       rawHeaders(state, requestKey(target, params.requestId), {
         phase: "response",
         headers: params.headers,
-        statusCode: params.statusCode
+        statusCode: params.statusCode,
+        statusText: reasonPhrase(params.headersText)
       })
     })
     .on(Network.requestServedFromCache, (params, { state, target }) => {
