@@ -5461,15 +5461,15 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                         yield* action()
                         assert.strictEqual(yield* page.locator("#out").readText, "reset")
                       }
-                      if (!own) {
+                      if (!own && kind === "inert-link") {
+                        // A link stands for itself in reads, so it has no checked state to read
                         const error = yield* target.isChecked.pipe(Effect.flip)
                         assert(Locator.isLocatorError(error) && error.reason._tag === "WrongElement", String(error))
-                        const expectation = yield* target.pipe(
-                          Expect.toBeChecked,
-                          Deadline.within("1 second"),
-                          Effect.flip
-                        )
-                        assert(expectation instanceof Expect.ExpectationFailed, String(expectation))
+                      } else if (!own) {
+                        // Other descendants stand for the label's control in reads too
+                        const state = kind === "prevented" ? !checked : checked
+                        assert.strictEqual(yield* target.isChecked, state)
+                        yield* target.pipe(Expect.toBeChecked({ checked: state }), Deadline.within("1 second"))
                       } else assert.strictEqual(yield* page.locator("#box").isChecked, !checked)
                     } else {
                       for (const state of [false, true]) {
@@ -5843,7 +5843,8 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
               yield* go.click({ trial: true, checks: { enabled: false } })
               assert.strictEqual(yield* page.locator("#box").isChecked, false)
               assert.strictEqual(yield* page.locator("#out").readText, "")
-              const blocked = ["fieldset", "aria", "target", "trial"].includes(mode)
+              // A click on a label waits for the control it stands for to be enabled, as check does
+              const blocked = ["fieldset", "aria", "target", "trial", "click"].includes(mode)
               const action = mode === "click" ? go.click() : go.check({
                 checks: mode === "override" ? { enabled: false } : {},
                 trial: mode === "trial"
@@ -6080,8 +6081,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                 }
                 assert.strictEqual(yield* page.locator("#box").isChecked, !checked)
                 assert.strictEqual(yield* page.locator("#out").readText, "prevented true")
-                const read = yield* label.isChecked.pipe(Effect.flip)
-                assert(Locator.isLocatorError(read) && read.reason._tag === "WrongElement", String(read))
+                assert.strictEqual(yield* label.isChecked, !checked)
               }))
             }),
           timeout
@@ -6095,7 +6095,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           )
           yield* Effect.scoped(Effect.gen(function*() {
             const page = yield* newPage
-            yield* page.goto(url)
+            yield* page.goto(url, { waitUntil: "load" })
             assert.isTrue(yield* page.locator("#agree").isChecked)
             yield* page.locator("#name").pipe(Expect.toHaveValue("Ada"), Deadline.within("1 second"))
           }))
