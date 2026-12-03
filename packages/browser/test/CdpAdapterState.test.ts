@@ -4727,3 +4727,56 @@ it.effect("registers proxy authentication for an Other pause while an earlier wo
     yield* Deferred.succeed(firstReply, undefined)
     yield* Fiber.join(writing)
   }).pipe(Effect.scoped))
+
+describe("WebSocket handshake lifetime", () => {
+  it.effect("retains every pending socket URL until its handshake is sent", () =>
+    Effect.gen(function*() {
+      const { state, target, facts } = yield* withPage()
+      const handlers = Network.register(Kit.handlers<State.Event>())
+      for (let i = 0; i < 501; i++) {
+        handlers.apply("Network.webSocketCreated", { requestId: `socket-${i}`, url: `ws://localhost/${i}` }, {
+          state,
+          target
+        })
+      }
+      handlers.apply("Network.webSocketWillSendHandshakeRequest", {
+        requestId: "socket-0",
+        timestamp: 1,
+        wallTime: 1,
+        request: { headers: {} }
+      }, { state, target })
+      yield* state.buffer.flush
+      const sent = facts.flatMap((fact) => fact._tag === "RequestSent" ? [fact.request.url] : [])
+      assert.deepStrictEqual(sent, ["ws://localhost/0"])
+    }).pipe(Effect.scoped))
+
+  for (const first of ["Network.webSocketFrameError", "Network.webSocketClosed"]) {
+    it.effect(`ends a handshake once after ${first}`, () =>
+      Effect.gen(function*() {
+        const { state, target, facts } = yield* withPage()
+        const handlers = Network.register(Kit.handlers<State.Event>())
+        const event = { state, target }
+        handlers.apply("Network.webSocketCreated", { requestId: "socket", url: "ws://localhost/ws" }, event)
+        handlers.apply("Network.webSocketWillSendHandshakeRequest", {
+          requestId: "socket",
+          timestamp: 1,
+          wallTime: 1,
+          request: { headers: {} }
+        }, event)
+        handlers.apply(first, { requestId: "socket", timestamp: 2, errorMessage: "refused" }, event)
+        handlers.apply("Network.webSocketClosed", { requestId: "socket", timestamp: 3 }, event)
+        handlers.apply("Network.webSocketHandshakeResponseReceived", {
+          requestId: "socket",
+          timestamp: 4,
+          response: { status: 101, statusText: "Switching Protocols", headers: {} }
+        }, event)
+        yield* state.buffer.flush
+        assert.deepStrictEqual(
+          facts.filter((fact) => ["RequestFailed", "RequestFinished", "ResponseReceived"].includes(fact._tag)).map((
+            fact
+          ) => fact._tag),
+          ["RequestFailed"]
+        )
+      }).pipe(Effect.scoped))
+  }
+})

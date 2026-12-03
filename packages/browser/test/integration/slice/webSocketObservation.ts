@@ -296,6 +296,72 @@ export const webSocketObservation = (name: string, backend: Layer.Layer<Browser.
       )
 
       it.effect(
+        "records WebSocket frames when event history is disabled",
+        () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            const context = yield* Browser.newContext({ eventLog: 0 })
+            const page = yield* context.newPage
+            const native = yield* supports("webSocketFrames")
+            if (!native) {
+              const error = yield* Effect.flip(Har.record(page, { content: "embed", webSocketFrames: true }))
+              assert.strictEqual(error._tag === "HarError" ? error.reason._tag : error._tag, "Unsupported")
+            }
+            const script = yield* Har.record(page, { content: "embed", webSocketFrames: { implementation: "script" } })
+            const browser = native ? yield* Har.record(page, { content: "embed", webSocketFrames: true }) : undefined
+            const watched = yield* NetworkConnection.next(page, { kind: "webSocket", observedBy: "script" })
+            const html = opener("/ws", "ping") + "<script>window.connect(); window.release()</script>"
+            yield* page.goto(`${origin}/fixture?html=${encodeURIComponent(html)}`)
+            yield* (yield* watched).closed
+            const out = directory()
+            const read = Effect.fnUntraced(function*(recording: Har.Recording, fileName: string) {
+              const file = path.join(out, fileName)
+              yield* recording.exportHar(file)
+              return handshakes(JSON.parse(fs.readFileSync(file, "utf8")).log.entries)
+            })
+            const once = (observedBy: "script" | undefined) => [{ observedBy, messages: pingPong }]
+            assert.deepStrictEqual(yield* read(script, "script.har"), once("script"))
+            if (browser !== undefined) assert.deepStrictEqual(yield* read(browser, "browser.har"), once(undefined))
+          }),
+        timeout
+      )
+
+      it.effect(
+        "records an iframe WebSocket in both script and native HARs",
+        () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            const page = yield* Browser.newPage()
+            const native = yield* supports("webSocketFrames")
+            if (!native) {
+              const error = yield* Effect.flip(Har.record(page, { content: "embed", webSocketFrames: true }))
+              assert.strictEqual(error._tag === "HarError" ? error.reason._tag : error._tag, "Unsupported")
+            }
+            const script = yield* Har.record(page, { content: "embed", webSocketFrames: { implementation: "script" } })
+            const browser = native ? yield* Har.record(page, { content: "embed", webSocketFrames: true }) : undefined
+            const child = `${origin}/fixture?html=${encodeURIComponent(opener("/ws", "ping"))}`
+            yield* page.goto(`${origin}/fixture?html=${encodeURIComponent(`<iframe src="${child}"></iframe>`)}`)
+            yield* page.evaluateInMainWorld(() => {
+              const child = document.querySelector("iframe")!.contentWindow as any
+              ;(window as any).connect = () => child.connect()
+              ;(window as any).release = () => child.release()
+              ;(window as any).closed = child.closed
+            })
+            yield* exchange(page)
+            const out = directory()
+            const read = Effect.fnUntraced(function*(recording: Har.Recording, fileName: string) {
+              const file = path.join(out, fileName)
+              yield* recording.exportHar(file)
+              return handshakes(JSON.parse(fs.readFileSync(file, "utf8")).log.entries)
+            })
+            const once = (observedBy: "script" | undefined) => [{ observedBy, messages: pingPong }]
+            if (browser !== undefined) assert.deepStrictEqual(yield* read(browser, "browser.har"), once(undefined))
+            assert.deepStrictEqual(yield* read(script, "script.har"), once("script"))
+          }),
+        timeout
+      )
+
+      it.effect(
         "records a context HAR's WebSocket frames from the page script with the timing it asks for",
         () =>
           Effect.gen(function*() {

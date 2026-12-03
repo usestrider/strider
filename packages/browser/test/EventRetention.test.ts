@@ -77,3 +77,18 @@ describe("event history clearing", () => {
       assert.strictEqual((yield* Queue.take(recording)).value, "after")
     })))
 })
+
+describe("recording retained events", () => {
+  it.effect("queues logged and live events once across revision and log trimming", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const events = Events.make<string>({ _tag: "Browser" }, () => 1)
+      const logged = Events.publish(events, "logged")
+      const recording = yield* Events.recorded(events, () => true, { logged: true })
+      Events.revise(events, logged)
+      const live = Events.publish(events, "live")
+      Events.revise(events, live)
+      Events.clear(events)
+      Events.publish(events, "after")
+      assert.deepStrictEqual((yield* Queue.clear(recording)).map((entry) => entry.value), ["logged", "live", "after"])
+    })))
+})
