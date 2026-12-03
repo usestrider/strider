@@ -27,7 +27,7 @@ describe("Serialization.fromRemote", () => {
   })
 
   it("keeps the generic hint for other values", () => {
-    const error = refusal(() => Serialization.fromRemote({ type: "weakref" }))
-    assert.strictEqual(error.hint, "A weakref doesn't cross by value; use evaluateHandle")
+    const error = refusal(() => Serialization.fromRemote({ type: "weakmap" }))
+    assert.strictEqual(error.hint, "A weakmap doesn't cross by value; use evaluateHandle")
   })
 })
