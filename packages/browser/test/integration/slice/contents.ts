@@ -2460,9 +2460,7 @@ export const contents = (
               ),
               [1, 0]
             )
-            const primitive = yield* page.evaluateHandleInMainWorld(() =>
-              7
-            )
+            const primitive = yield* page.evaluateHandleInMainWorld(() => 7)
             assert.strictEqual((yield* primitive.properties).size, 0)
             yield* data.release
             const released = yield* Effect.exit(Effect.scoped(data.properties))
@@ -2509,9 +2507,7 @@ export const contents = (
             // Without isolated worlds the call itself is refused before its arguments are
             assert.strictEqual(crossed?.reason?._tag, worlds ? "NotSerializable" : "Unsupported")
             // The preview comes from the call that made the handle
-            const number = yield* page.evaluateHandleInMainWorld(() =>
-              42
-            )
+            const number = yield* page.evaluateHandleInMainWorld(() => 42)
             assert.strictEqual(String(number), `JSHandle(${number.realm} 42)`)
             const text = yield* page.evaluateHandleInMainWorld(() => "hi")
             assert.strictEqual(String(text), `JSHandle(${text.realm} "hi")`)
