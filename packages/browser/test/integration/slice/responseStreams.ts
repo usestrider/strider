@@ -291,8 +291,13 @@ export const responseStreams = (name: string, backend: Layer.Layer<Browser.Brows
 
       it.effect(
         "decodes the body of a cross-site iframe's document",
-        () =>
+        (context) =>
           Effect.gen(function*() {
+            if (name === "WebKit") {
+              // Stock WebKit sends an iframe's document request on the page's target before the frame is known
+              // (no `Page.frameAttached` comes first), and no response is reported for it, same-site or cross-site
+              context.skip("Stock WebKit reports no response for an iframe's document")
+            }
             // `/frames` holds a same-site `/child` and a cross-site one, which Chromium runs out of process
             const { crossSite, origin } = yield* frames
             const page = yield* SharedContext.newPage
