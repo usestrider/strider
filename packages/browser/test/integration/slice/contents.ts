@@ -1440,9 +1440,11 @@ export const contents = (
             yield* page.locator("#box").boundingBox,
             Option.some({ x: 35, y: 47, width: 40, height: 20 })
           )
-          for (const id of ["hidden", "contents"]) {
-            assert.deepStrictEqual(yield* page.locator(`#${id}`).boundingBox, Option.none())
-          }
+          assert.deepStrictEqual(yield* page.locator("#hidden").boundingBox, Option.none())
+          // An element with display: contents has no box of its own: it measures what it renders
+          const contents = yield* page.locator("#contents").boundingBox
+          assert(Option.isSome(contents), "no bounding box for display: contents")
+          assert.deepStrictEqual(contents, yield* page.locator("#contents span").boundingBox)
           for (const id of ["invisible", "transparent", "zero"]) {
             assert.isTrue(Option.isSome(yield* page.locator(`#${id}`).boundingBox))
           }
