@@ -912,6 +912,10 @@ export interface ReadonlyLocator
   /**
    * The value of the one matching form control.
    *
+   * **Details**
+   *
+   * A match that is a label, or text inside one, stands for the label's control, whose value this reads.
+   *
    * **Example** (Reading a quantity field)
    *
    * ```ts import.meta.vitest
@@ -978,6 +982,8 @@ export interface ReadonlyLocator
    *
    * **Details**
    *
+   * A match that is a label, or text inside one, stands for the label's control, whose state this reads.
+   *
    * Text inputs, settable inputs (date, datetime-local, month, week, time, color, and range),
    * textareas, and inherited contenteditable elements qualify when enabled and not read-only.
    * Native disabled state, including disabled fieldsets, and aria-disabled="true" on the element
@@ -1010,6 +1016,8 @@ export interface ReadonlyLocator
    *
    * **Details**
    *
+   * A match that is a label, or text inside one, stands for the label's control, whose state this reads.
+   *
    * An element inside a button, or inside an element with the role `button`, `checkbox`, or `radio`, is enabled only
    * when it and the nearest such control both are. The control is found through shadow roots and the slots the
    * element is assigned to: a span inside a disabled button is disabled. Inputs, textareas, selects, and editable
@@ -1031,6 +1039,9 @@ export interface ReadonlyLocator
    * Whether the one match is checked now.
    *
    * **Details**
+   *
+   * A match that is a label, or text inside one, stands for the label's control, whose state this reads;
+   * a label that is itself an ARIA checkable keeps its own state.
    *
    * Native checkbox and radio inputs use their checked property, including when indeterminate.
    * ARIA roles checkbox, radio, switch, menuitemcheckbox, menuitemradio, option, and treeitem use
@@ -1935,6 +1946,8 @@ export interface Locator extends ReadonlyLocator {
    *
    * **Details**
    *
+   * A match that is a label, or text inside one, stands for the label's control: the action acts on that control, and checks visibility on the match itself.
+   *
    * It's `fill("")`: the contents are selected and deleted with a key, or a value that isn't typed is set to empty.
    *
    * **Example** (Removing a coupon code)
@@ -1972,6 +1985,8 @@ export interface Locator extends ReadonlyLocator {
    * Replaces the value of an input or editable element. Checks: visible, enabled, editable, notInert.
    *
    * **Details**
+   *
+   * A match that is a label, or text inside one, stands for the label's control: the action acts on that control, and checks visibility on the match itself.
    *
    * - A text input, a textarea, or a `contenteditable` element is focused and its contents selected from an
    *   isolated world of Strider's, then the value is inserted as text, as an input method would: with no key
@@ -2108,6 +2123,8 @@ export interface Locator extends ReadonlyLocator {
    *
    * **Details**
    *
+   * A match that is a label, or text inside one, stands for the label's control: the action acts on that control, and checks visibility on the match itself.
+   *
    * The values are those of the chosen options that are still selected once `input` and `change` have run, read
    * as they are then, in document order. The action selects every matching option on a `<select>` with
    * `multiple`, and only the matching option that comes last on one without it, so that gives one value; an empty
@@ -2142,6 +2159,8 @@ export interface Locator extends ReadonlyLocator {
    * Sets the files of a file input. Checks: none.
    *
    * **Details**
+   *
+   * A match that is a label, or text inside one, stands for the label's control: the action acts on that control, and checks visibility on the match itself.
    *
    * Launched browsers read local paths directly; relative paths require the captured Effect `Path` service.
    * Attached browsers transfer local files through captured `FileSystem` and `Path` services. A local read failure

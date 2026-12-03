@@ -197,6 +197,8 @@ export const toBeHidden: Matcher<Locator.ReadonlyLocator> = (locator) => ExpectI
  *
  * **Details**
  *
+ * A match that is a label, or text inside one, stands for the label's control, whose state this reads.
+ *
  * An element inside a button, or inside an element with the role `button`, `checkbox`, or `radio`, is enabled only
  * when it and the nearest such control both are. The control is found through shadow roots and the slots the
  * element is assigned to: a span inside a disabled button is disabled. Inputs, textareas, selects, and editable
@@ -225,6 +227,8 @@ export const toBeEnabled: Matcher<Locator.ReadonlyLocator> = (locator) => Expect
  *
  * **Details**
  *
+ * A match that is a label, or text inside one, stands for the label's control, whose state this reads.
+ *
  * An element inside a button, or inside an element with the role `button`, `checkbox`, or `radio`, is enabled only
  * when it and the nearest such control both are. The control is found through shadow roots and the slots the
  * element is assigned to: a span inside a disabled button is disabled. Inputs, textareas, selects, and editable
@@ -251,6 +255,9 @@ export const toBeDisabled: Matcher<Locator.ReadonlyLocator> = (locator) => Expec
  * Expects the one match to be checked, unchecked, or indeterminate.
  *
  * **Details**
+ *
+ * A match that is a label, or text inside one, stands for the label's control, whose state this reads;
+ * a label that is itself an ARIA checkable keeps its own state.
  *
  * With no options it waits for a checked element, and with `checked: false` for an unchecked one; both read what
  * `isChecked` reads. With `indeterminate: true` it waits for the mixed state instead: a checkbox input whose
@@ -391,6 +398,10 @@ export const toBeEmpty: Matcher<Locator.ReadonlyLocator> = (locator) => ExpectIm
 
 /**
  * Expects the one match to accept input.
+ *
+ * **Details**
+ *
+ * A match that is a label, or text inside one, stands for the label's control, whose state this reads.
  *
  * **Example** (Waiting for an address field to unlock)
  *
@@ -768,6 +779,10 @@ export const toContainText: DualMatcher<
 
 /**
  * Expects the value of the one matching form control to match.
+ *
+ * **Details**
+ *
+ * A match that is a label, or text inside one, stands for the label's control, whose value this reads.
  *
  * **Example** (Checking a quantity after a click)
  *
