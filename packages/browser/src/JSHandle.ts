@@ -49,6 +49,8 @@ export interface NotSerializable<Message extends string> {
  * - Functions and symbols are dropped, including methods on objects.
  * - Class instances arrive as plain objects with their data fields.
  * - DOM nodes are a compile error; use `evaluateHandle`.
+ * - Errors, including subclasses such as `TypeError`, are a compile error: the browser sends no name, message, or
+ *   stack. Return `{ name, message, stack }` from the function, or use `evaluateHandle`.
  *
  * @stability unstable
  * @category utility types
@@ -59,6 +61,8 @@ export type Serialized<A> = A extends string | number | boolean | bigint | null 
   : A extends ReadonlySet<infer T> ? Set<Serialized<T>>
   : A extends ReadonlyArray<infer T> ? Array<Serialized<T>>
   : A extends Node ? NotSerializable<"DOM nodes don't cross by value; use evaluateHandle">
+  : A extends Error ?
+    NotSerializable<"Errors don't cross by value; return { name, message, stack } yourself, or use evaluateHandle">
   : A extends Function | symbol ? never
   : { [K in keyof A as A[K] extends Function | symbol ? never : K]: Serialized<A[K]> }
 

@@ -7,7 +7,7 @@
  * `Date`, `RegExp`, arrays, `Map`, `Set` and objects, by their own enumerable string keys. Functions and
  * symbols inside an object, a `Map` or a `Set` are left out, as `Serialized` leaves them out, and in an array
  * keep their place as `undefined`; anything else that
- * can't cross (a function or symbol on its own, a DOM node, a cycle, a value nested deeper than the browser
+ * can't cross (a function or symbol on its own, a DOM node, an Error, a cycle, a value nested deeper than the browser
  * serializes) is an error.
  */
 import type * as Adapter from "./adapter.ts"
@@ -173,6 +173,12 @@ export const fromRemote = (value: Adapter.RemoteValue, path = "result"): unknown
     }
     case "node":
       throw new Unserializable(path, "DOM nodes don't cross by value; use evaluateHandle")
+    case "error":
+      // The browser sends an Error with no name, message or stack, so there is nothing to read
+      throw new Unserializable(
+        path,
+        "Errors don't cross by value; return { name, message, stack } yourself, or use evaluateHandle"
+      )
     default:
       throw new Unserializable(path, `A ${value.type} doesn't cross by value; use evaluateHandle`)
   }

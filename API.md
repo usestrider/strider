@@ -524,6 +524,7 @@ type Serialized<A> =                                   // what actually arrives:
   : A extends ReadonlySet<infer T> ? Set<Serialized<T>>
   : A extends ReadonlyArray<infer T> ? Array<Serialized<T>>
   : A extends Node ? NotSerializable<"DOM nodes don't cross by value; use evaluateHandle">
+  : A extends Error ? NotSerializable<"Errors don't cross by value; return { name, message, stack } yourself, or use evaluateHandle">   // the browser sends an Error with no data
   : A extends Function | symbol ? never
   : { [K in keyof A as A[K] extends Function | symbol ? never : K]: Serialized<A[K]> }   // class instances arrive as their data
 
