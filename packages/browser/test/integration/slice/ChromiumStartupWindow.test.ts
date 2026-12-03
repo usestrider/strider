@@ -35,13 +35,17 @@ describe("Chromium's startup window", () => {
       assert.lengthOf(yield* browser.pages, 1)
     }).pipe(Effect.scoped, Effect.provide(launch({ startupWindow: true }))), timeout)
 
-  it.live("refuses the window with the switch that removes it, before the browser starts", () =>
-    Effect.gen(function*() {
-      const error = yield* Layer.build(launch({ startupWindow: true, args: ["--no-startup-window"] })).pipe(
-        Effect.flip
-      )
-      assert(Browser.isBrowserError(error), String(error))
-      assert.strictEqual(error.reason._tag, "InvalidInput")
-      assert.deepInclude(error.reason, { input: "args" })
-    }).pipe(Effect.scoped), timeout)
+  it.live(
+    "refuses the window with the switch that removes it, before the browser starts",
+    () =>
+      Effect.gen(function*() {
+        const error = yield* Layer.build(launch({ startupWindow: true, args: ["--no-startup-window"] })).pipe(
+          Effect.flip
+        )
+        assert(Browser.isBrowserError(error), String(error))
+        assert.strictEqual(error.reason._tag, "InvalidInput")
+        assert.deepInclude(error.reason, { input: "args" })
+      }).pipe(Effect.scoped),
+    timeout
+  )
 })
