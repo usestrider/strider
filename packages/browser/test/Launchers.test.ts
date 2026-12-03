@@ -2369,6 +2369,60 @@ describe("Core dumps", () => {
 describe("Launch profile location and environment", () => {
   layer(NodeServices.layer, { excludeTestServices: true })((it) => {
     describe("a profile switch in args", () => {
+      for (
+        const [transport, launch] of [
+          ["pipe", ChromiumLauncher.launch],
+          ["port", ChromiumLauncher.launchWithPort]
+        ] as const
+      ) {
+        it.effect(`on Chromium ${transport}, refuses a profile switch after trimming ASCII whitespace`, () =>
+          Effect.gen(function*() {
+            const error = yield* Effect.scoped(launch({
+              executablePath: "/nowhere/chrome",
+              args: [" --user-data-dir=/kept"]
+            })).pipe(Effect.flip, Effect.provide(NodeSocket.layerWebSocketConstructor))
+            assert.strictEqual(error.reason._tag, "InvalidInput")
+          }))
+
+        it.effect(`on Chromium ${transport}, refuses a profile directory in custom profile arguments`, () =>
+          Effect.gen(function*() {
+            const error = yield* Effect.scoped(launch({
+              executablePath: "/nowhere/chrome",
+              profileArgs: ["--user-data-dir=/kept"]
+            })).pipe(Effect.flip, Effect.provide(NodeSocket.layerWebSocketConstructor))
+            assert.strictEqual(error.reason._tag, "InvalidInput")
+          }))
+      }
+
+      it.effect("on Chromium, does not treat an argument after -- as a profile switch", () =>
+        Effect.gen(function*() {
+          const error = yield* Effect.scoped(ChromiumLauncher.launch({
+            executablePath: "/nowhere/chrome",
+            args: ["--", "--user-data-dir=/kept"]
+          })).pipe(Effect.flip)
+          assert.strictEqual(error.reason._tag, "ExecutableNotFound")
+        }))
+
+      for (
+        const [name, args] of [
+          ["an argument after --", ["--", "--profile-dir=kept"]],
+          ["a cookies-file value", ["--cookies-file", "--profile-dir=kept"]]
+        ] as const
+      ) {
+        it.effect(`on WebKit, does not treat ${name} as a profile switch`, () =>
+          Effect.gen(function*() {
+            const error = yield* Effect.scoped(WebKitAutomation.start({
+              executablePath: "/nowhere/MiniBrowser",
+              args
+            })).pipe(
+              Effect.flip,
+              onPlatform("linux"),
+              Effect.provide(SocketConnector.layer(() => Effect.die(new Error("no socket in these tests"))))
+            )
+            assert.strictEqual(error.reason._tag, "ExecutableNotFound")
+          }))
+      }
+
       // Nothing is at these paths, so a launch that got past its arguments would fail with ExecutableNotFound
       const launches = [
         {
