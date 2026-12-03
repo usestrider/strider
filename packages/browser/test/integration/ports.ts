@@ -25,3 +25,12 @@ export const listening = (port: number) =>
       resume(Effect.succeed(false))
     })
   })
+
+/** A free port a server holds, on every address, until the scope closes. */
+export const heldPort = Effect.acquireRelease(
+  Effect.callback<net.Server>((resume) => {
+    const server = net.createServer()
+    server.listen(0, () => resume(Effect.succeed(server)))
+  }),
+  (server) => Effect.callback<void>((resume) => void server.close(() => resume(Effect.void)))
+).pipe(Effect.map((server) => (server.address() as net.AddressInfo).port))

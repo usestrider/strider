@@ -26,7 +26,7 @@ import * as ChromiumLauncher from "../../src/internal/chromiumLauncher.ts"
 import * as DevToolsActivePort from "../../src/internal/devToolsActivePort.ts"
 import * as ProtocolClient from "../../src/internal/protocolClient.ts"
 import { assertPinned, chromium } from "./browsers.ts"
-import { freePort, listening } from "./ports.ts"
+import { freePort, heldPort, listening } from "./ports.ts"
 import { fixtures, record } from "./record.ts"
 
 const executable = chromium.executable
@@ -127,6 +127,21 @@ describe("Chromium over CDP", () => {
           timeout
         )
       }
+
+      it.effect(
+        "fails naming the debugging port the caller's args set when launched over a port another process holds",
+        () =>
+          Effect.gen(function*() {
+            const port = yield* heldPort
+            const error = yield* ChromiumLauncher.launchWithPort({
+              executablePath: executable,
+              args: [`--remote-debugging-port=${port}`]
+            }).pipe(Effect.flip)
+            assert.strictEqual(error.reason._tag, "ConnectionFailed")
+            assert.include(error.reason.hint, `port ${port}`)
+          }),
+        timeout
+      )
 
       it.effect("drives a page over the pipe", () =>
         Effect.gen(function*() {
