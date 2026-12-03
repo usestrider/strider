@@ -11,6 +11,7 @@ import type * as Target from "../Target.ts"
 import type * as Engine from "./engine.ts"
 import * as ExpectImpl from "./expect.ts"
 import type * as Model from "./model.ts"
+import type * as Operation from "./operation.ts"
 import * as Runtime from "./runtime.ts"
 
 export type Failure = Runtime.SendFailure | Deadline.Timeout | Target.TargetGone | {
@@ -50,6 +51,11 @@ export interface Dispatch {
   readonly handle: Effect.Effect<boolean, Failure>
   /** Whether the page has locator handlers registered, which `handle` would run. */
   readonly handlers: boolean
+  /**
+   * The trigger a locator handler run for the operation is waiting to be hidden, or was waiting for when the
+   * operation's deadline passed.
+   */
+  readonly hiding: (record: Operation.Record) => string | undefined
   /**
    * Draws an input action's annotation and waits before its input, on a page that shows its actions: absent on
    * every other page, so an action there makes no added call.
@@ -100,6 +106,7 @@ export const ordinary: Dispatch = {
   expect: Runtime.send,
   handle: Effect.succeed(false),
   handlers: false,
+  hiding: () => undefined,
   beforeCheck: Effect.void,
   url: (page, expected, options) => ExpectImpl.watchURL(page, expected, options)
 }

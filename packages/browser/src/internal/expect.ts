@@ -125,13 +125,15 @@ const failure = (
   explained: Explained = { nearest: Option.none(), suggestions: [] },
   matcherName: string = "that",
   source?: object,
-  handlerFailure?: Reason.LocatorHandlerFailed
+  handlerFailure?: Reason.LocatorHandlerFailed,
+  handlerTrigger?: string
 ) =>
   classifyFailure(
     new Expect.ExpectationFailed({
       subject,
       condition,
       ...(handlerFailure === undefined ? {} : { handlerFailure }),
+      ...(handlerTrigger === undefined ? {} : { handlerTrigger }),
       last: Option.fromNullishOr(history.at(-1)),
       history: [...history],
       elapsed: Duration.millis((now() - started) / 1e6),
@@ -253,6 +255,8 @@ const expectUsing = (
     let checks = 0
     // Whether the last observation is provisional, so the next round answers with the first complete one
     let provisional = false
+    // The locator handler trigger whose wait to be hidden the deadline ended, if one's did
+    const handlerTrigger = () => record.left() <= 0 ? subject.page.execution.hiding(record) : undefined
     const failed = (handlerFailure?: Reason.LocatorHandlerFailed) =>
       Effect.flatMap(
         // A count or absence is about matching nothing, and a title has no locator: nothing to explain
@@ -273,7 +277,8 @@ const expectUsing = (
               explained,
               matcherName,
               undefined,
-              handlerFailure
+              handlerFailure,
+              handlerTrigger()
             )
           )
       )
@@ -1012,6 +1017,8 @@ export const toSatisfy = (locator: Locator.ReadonlyLocator, fn: Function, args: 
       // Where no world of Strider's own can run the function, no check could pass
       yield* impl.requires(operation, "isolatedWorlds", id)
       let checks = 0
+      // The locator handler trigger whose wait to be hidden the deadline ended, if one's did
+      const handlerTrigger = () => record.left() <= 0 ? subject.page.execution.hiding(record) : undefined
       const failed = (handlerFailure?: Reason.LocatorHandlerFailed) =>
         Effect.flatMap(
           handlerFailure === undefined
@@ -1030,7 +1037,8 @@ export const toSatisfy = (locator: Locator.ReadonlyLocator, fn: Function, args: 
                 explained,
                 "toSatisfy",
                 undefined,
-                handlerFailure
+                handlerFailure,
+                handlerTrigger()
               )
             )
         )
@@ -1238,6 +1246,8 @@ export const toHaveJSProperty = (
       const history: Array<Diagnostics.ObservedValue> = []
       const triggers = new Set<"initial" | "change" | "interval">(["initial"])
       let checks = 0
+      // The locator handler trigger whose wait to be hidden the deadline ended, if one's did
+      const handlerTrigger = () => record.left() <= 0 ? subject.owner.page.execution.hiding(record) : undefined
       const failed = (handlerFailure?: Reason.LocatorHandlerFailed) =>
         failure(
           id,
@@ -1250,7 +1260,8 @@ export const toHaveJSProperty = (
           undefined,
           "toHaveJSProperty",
           undefined,
-          handlerFailure
+          handlerFailure,
+          handlerTrigger()
         )
       const refused = (reason: WaitReason) => {
         Operation.appendObservation(history, { error: reason.message })

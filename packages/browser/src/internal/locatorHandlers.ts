@@ -48,6 +48,8 @@ interface State {
    * record, which an expectation's checks share.
    */
   readonly serviced: WeakMap<object, Set<Entry>>
+  /** The trigger each operation's handler run waits, or waited when its deadline passed, to be hidden. */
+  readonly hiding: WeakMap<Operation.Record, string>
   running: number
   busy: boolean
 }
@@ -94,21 +96,14 @@ const probe = Effect.fnUntraced(function*(entry: Entry, record: Operation.Record
     })
   })
 })
-/**
- * How `check` reports the operation's deadline passing in a wait of its own: an action's `Timeout`, as it is.
- * `trigger` names the handler trigger it was waiting to be hidden, when it was.
- */
-type Expiry = (timeout: Deadline.Timeout, trigger?: string) => Execution.Failure
+/** How `check` reports the operation's deadline passing in a wait of its own: an action's `Timeout`, as it is. */
+type Expiry = (timeout: Deadline.Timeout) => Execution.Failure
 const asTimeout: Expiry = (timeout) => timeout
 /**
  * An expectation's: as the deadline cutting a check, which ends it with what it observed, apart from a callback's
  * own `Timeout`, which passes through.
  */
-const asDeadline: Expiry = (timeout, trigger) => ({
-  _tag: "Deadline",
-  error: timeout,
-  ...(trigger === undefined ? {} : { trigger })
-})
+const asDeadline: Expiry = (timeout) => ({ _tag: "Deadline", error: timeout })
 
 /**
  * `self`, bounded by the operation's deadline, whose expiry is reported as `expiry` says. A callback that inherits
@@ -119,15 +114,14 @@ const bounded = <A>(
   record: Operation.Record,
   self: Effect.Effect<A, Execution.Failure>,
   hint: () => Option.Option<string>,
-  expiry: Expiry,
-  trigger: () => string | undefined = () => undefined
+  expiry: Expiry
 ): Effect.Effect<A, Execution.Failure> =>
   record.bound(Effect.mapError(self, (failure) => ({ failure })), hint).pipe(
     Effect.mapError((error) =>
       Deadline.isTimeout(error)
-        ? expiry(error, trigger())
+        ? expiry(error)
         : error.failure._tag === "Timeout" && record.left() <= 0
-        ? expiry(error.failure, trigger())
+        ? expiry(error.failure)
         : error.failure
     )
   )
@@ -169,8 +163,6 @@ const check = (
         state.busy = true
         const done = yield* Deferred.make<void>()
         entry.done = done
-        // The trigger the callback's run is waiting to be hidden, once the callback has returned
-        let hiding: string | undefined
         const invoke = Effect.gen(function*() {
           entry.invokingFiber = Fiber.getCurrent()
           if (entry.stopped) return yield* Effect.interrupt
@@ -189,7 +181,7 @@ const check = (
           }))
           if (entry.stopped) return yield* Effect.interrupt
           if (!entry.noWaitAfter) {
-            hiding = entry.locator.displayName
+            state.hiding.set(record, entry.locator.displayName)
             while (true) {
               yield* Access.check(entry.pageGrant)
               yield* Access.check(entry.locator.owner.grant)
@@ -208,7 +200,7 @@ const check = (
               if (response._tag === "Expected" && response.passed) break
               if (record.left() <= 0) {
                 return yield* Effect.fail(
-                  expiry(record.timeout(Option.some("Waiting for the locator handler trigger to disappear")), hiding)
+                  expiry(record.timeout(Option.some("Waiting for the locator handler trigger to disappear")))
                 )
               }
             }
@@ -218,14 +210,15 @@ const check = (
           Effect.raceFirst(Deferred.await(entry.closed).pipe(Effect.andThen(Effect.interrupt))),
           Effect.ensuring(Effect.sync(() => {
             state.busy = false
+            // Kept when the deadline ended the wait, for the operation's failure to name
+            if (record.left() > 0) state.hiding.delete(record)
           }))
         )
         yield* bounded(
           record,
           invoke,
           () => Option.some("Waiting for the locator handler callback and disappearance"),
-          expiry,
-          () => hiding
+          expiry
         ).pipe(
           Effect.ensuring(Effect.andThen(
             Deferred.succeed(done, undefined),
@@ -310,6 +303,7 @@ const activate = (page: Model.PageEntry, state: State) => {
       Effect.succeed(false)
     ),
     handlers: true,
+    hiding: (record) => state.hiding.get(record),
     beforeCheck: dispatch(check(state, false, asDeadline).pipe(Effect.asVoid), Effect.void)
   })
 }
@@ -386,7 +380,14 @@ export const add = Effect.fnUntraced(function*<E, R>(
   const page = owner.page
   let state = states.get(page)
   if (state === undefined) {
-    state = { entries: new Set(), serial: yield* Semaphore.make(1), running: 0, busy: false, serviced: new WeakMap() }
+    state = {
+      entries: new Set(),
+      serial: yield* Semaphore.make(1),
+      running: 0,
+      busy: false,
+      serviced: new WeakMap(),
+      hiding: new WeakMap()
+    }
   }
   const registry = state
   const remove = Effect.sync(() => {

@@ -121,15 +121,9 @@ export type SendFailure =
   | { readonly _tag: "Reason"; readonly reason: Reason.PromptBlocking }
   /**
    * The deadline passed; `hint` says why when the page never had a document to send to, and `error` is the
-   * operation's `Timeout` when a wait outside the page ran out, and `trigger` the locator handler trigger that
-   * wait was for to be hidden, when it was one.
+   * operation's `Timeout` when a wait outside the page ran out.
    */
-  | {
-    readonly _tag: "Deadline"
-    readonly hint?: string | undefined
-    readonly error?: Deadline.Timeout | undefined
-    readonly trigger?: string | undefined
-  }
+  | { readonly _tag: "Deadline"; readonly hint?: string | undefined; readonly error?: Deadline.Timeout | undefined }
 
 /** The reason for an operation on a page whose open dialog nothing will decide. */
 export const promptBlocking = (prompt: Model.UndecidedPrompt, dispatched: boolean): Reason.PromptBlocking =>

@@ -198,6 +198,7 @@ export const locatorHandlers = (name: string, backend: Layer.Layer<Browser.Brows
           assert(Expect.isExpectationFailed(failure), `after ${calls} handler calls: ${String(failure)}`)
           assert.strictEqual(calls, 1)
           assert.include(failure.message, "locator handler")
+          assert.strictEqual(failure.handlerTrigger, "page.locator(\"div\")")
         }).pipe(Effect.scoped))
 
       it.effect("dismisses an overlay before resolving a file input for upload", () =>
