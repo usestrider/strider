@@ -306,7 +306,7 @@ const nameAndValue = (pair: string): { readonly name: string; readonly value: st
   return at < 0 ? { name: "", value: pair } : { name: pair.slice(0, at), value: pair.slice(at + 1) }
 }
 
-/** Header fields as HAR lists them, in order, a repeated one once per value, with secrets redacted. */
+/** Header fields as HAR lists them, in order, names lower case, a repeated one once per value, secrets redacted. */
 const headersOf = (
   fields: ReadonlyArray<HeaderFields.Field>,
   writing: Writing
@@ -314,7 +314,7 @@ const headersOf = (
   fields.map(({ name, value }) => {
     const lower = name.toLowerCase()
     return {
-      name,
+      name: lower,
       value: isAuthorization(lower) && !writing.include.has("authorizationHeaders")
         ? redacted
         : lower === "cookie"
