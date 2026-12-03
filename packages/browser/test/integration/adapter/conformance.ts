@@ -1916,8 +1916,8 @@ export const conformance = (backend: Backend) =>
             )
             assert.strictEqual(all[3], "[Array(2), Object] Map(1) {'k' => 1} Set(1) {1} null undefined -0 1n str")
             assert.strictEqual(all[4], "div#d #document")
-            // An Error reads as its browser describes it, which may include its stack
-            assert.match(all[5]!, /^an error Error: boom/)
+            // An Error reads as its name and its whole message, without its stack
+            assert.strictEqual(all[5], "an error Error: boom\nsecond line")
             // A format takes the arguments it names, and the rest follow it. Firefox applies the format itself and
             // sends the text around an object `%o` took as arguments of their own, which join with a space
             assert.deepStrictEqual(all.slice(6, 8), [
