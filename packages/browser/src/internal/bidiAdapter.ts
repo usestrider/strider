@@ -33,6 +33,7 @@ import * as L1Target from "../Target.ts"
 import * as Adapter from "./adapter.ts"
 import * as Kit from "./adapterKit.ts"
 import * as Capture from "./bidiAdapter/capture.ts"
+import * as CaptureGuard from "./bidiAdapter/captureGuard.ts"
 import * as Contexts from "./bidiAdapter/contexts.ts"
 import * as Declare from "./bidiAdapter/declare.ts"
 import * as Evaluation from "./bidiAdapter/evaluation.ts"
@@ -388,6 +389,7 @@ const fold = (state: State.State): ProtocolClient.Fold => ({
   apply: (_session, method, params, received) =>
     Effect.suspend(() => {
       handlers.apply(method, params, { state, received })
+      CaptureGuard.observe(state, received)
       return state.buffer.flush
     }),
   lost: (session) =>
@@ -399,6 +401,7 @@ const fold = (state: State.State): ProtocolClient.Fold => ({
           through: received,
           apply: Effect.suspend(() => {
             Tree.reconcile(state, tree)
+            CaptureGuard.observe(state, received)
             return state.buffer.flush
           })
         }))
@@ -591,6 +594,7 @@ export const connect: (
       pausedRequestBody: (obligation) => Obligations.pausedRequestBody(state, obligation),
       pausedResponseBody: (obligation) => Obligations.pausedResponseBody(state, obligation),
       declare: (scope, declaration) => Declare.declare(state, scope, declaration),
+      captureGuard: { run: (page, effect) => CaptureGuard.guard(state, page, effect) },
       screenshot: (page, options) => Capture.screenshot(state, page, options),
       pdf: (page, options) => Capture.pdf(state, page, options),
       pdfStream: (page, options) => Capture.pdfStream(state, page, options),

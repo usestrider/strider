@@ -11,6 +11,7 @@ import * as Script from "../../bidi-protocol/Script.ts"
 import type * as L1Target from "../../Target.ts"
 import type * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
+import * as CaptureGuard from "./captureGuard.ts"
 import { navigableById, type State } from "./state.ts"
 
 export const screenshot = Effect.fnUntraced(
@@ -70,16 +71,18 @@ export const screenshot = Effect.fnUntraced(
       box = area.box
       imageSize = area.imageSize
     }
-    const { data } = yield* Kit.protocol(state.send(BrowsingContext.captureScreenshot({
-      context: navigable.bidi,
-      origin,
-      format: {
-        type: `image/${options.format}`,
-        ...(Option.isSome(options.quality) ? { quality: options.quality.value / 100 } : {})
-      },
-      ...(box === undefined ? {} : { clip: { type: "box", ...box } }),
-      ...(imageSize === undefined ? {} : { imageSize })
-    })))
+    const { data } = yield* Kit.protocol(
+      state.send(BrowsingContext.captureScreenshot({
+        context: navigable.bidi,
+        origin,
+        format: {
+          type: `image/${options.format}`,
+          ...(Option.isSome(options.quality) ? { quality: options.quality.value / 100 } : {})
+        },
+        ...(box === undefined ? {} : { clip: { type: "box", ...box } }),
+        ...(imageSize === undefined ? {} : { imageSize })
+      })).pipe(CaptureGuard.native)
+    )
     return yield* Kit.decodeBase64(data, "browsingContext.captureScreenshot")
   }
 )

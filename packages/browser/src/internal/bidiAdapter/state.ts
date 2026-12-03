@@ -256,6 +256,13 @@ export interface HandleEntry {
 
 // ── The state ─────────────────────────────────────────────────────────────────────────────────────────────
 
+/** A screenshot bound to its page's main document until its native reply (`captureGuard.ts`). */
+export interface CaptureGuard {
+  readonly page: L1Target.NavigableId
+  readonly document: L1Target.DocumentId | undefined
+  readonly replaced: (document: L1Target.DocumentId, received: number) => void
+}
+
 export interface State extends Kit.Ending {
   readonly proxyBindings: Map<string, {
     readonly credentials: Adapter.ProxyOptions["credentials"]
@@ -304,6 +311,8 @@ export interface State extends Kit.Ending {
   /** Why each page that ended did, for an operation that names it after. */
   readonly endedPages: Map<L1Target.NavigableId, L1Target.CloseReason>
   readonly documents: Map<L1Target.DocumentId, DocumentEntry>
+  /** The screenshots in flight, each bound to its page's document. */
+  readonly captures: Set<CaptureGuard>
   readonly realms: Map<string, RealmEntry>
   readonly realmsById: Map<L1Target.RealmId, RealmEntry>
   /** The page of each dedicated worker, from its owner. */
@@ -408,6 +417,7 @@ export const make = (options: {
     pointerIn: new Map(),
     endedPages: new Map(),
     documents: new Map(),
+    captures: new Set(),
     realms: new Map(),
     realmsById: new Map(),
     workerPages: new Map(),

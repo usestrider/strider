@@ -1127,15 +1127,16 @@ export interface ReadonlyPage extends ObservedPage, Locator.Queries<Locator.Read
    * The browser may hold this read while it processes a navigation. It does not wait for the page to load
    * or an earlier screenshot to finish, and another navigation can still intervene before dispatch.
    *
-   * On Chromium, committed main-document replacement before the native capture reply fails with
-   * `CaptureInvalidated`, naming both documents, including a same-URL reload. Preparation belongs to the
-   * original document too. Same-document changes and canceled navigations do not invalidate capture. The
-   * first received native reply keeps its result across a later replacement, even while decoding.
-   * This does not cancel Chromium's pending command, restore its temporary settings, or retry. A caller
-   * may explicitly capture again. In a controlled overlap on Chromium 155.0.8059.79, an immediate second
-   * capture returned replacement-document pixels at the requested viewport dimensions. Completion and
-   * unchanged dimensions are not guaranteed for every invalidation.
-   * Other backends, subframe replacement, and hangs without a main-document commit keep the existing deadline.
+   * On Chromium and Firefox, committed main-document replacement before the native capture reply fails with
+   * `CaptureInvalidated`, naming both documents, including a same-URL reload, whether the browser then answered
+   * with an image or an error. Preparation belongs to the original document too. Same-document changes and
+   * canceled navigations do not invalidate capture. The first received native reply keeps its result across a
+   * later replacement, even while decoding. This does not cancel the browser's pending command, restore its
+   * temporary settings, or retry. A caller may explicitly capture again. In a controlled overlap on Chromium
+   * 155.0.8059.79, an immediate second capture returned replacement-document pixels at the requested viewport
+   * dimensions. Completion and unchanged dimensions are not guaranteed for every invalidation. On a page that
+   * keeps replacing its document, most captures fail this way. Stock WebKit, subframe replacement, and hangs
+   * without a main-document commit keep the existing deadline.
    *
    * **Example** (Capturing one element)
    *
@@ -2235,15 +2236,16 @@ export class CloseCanceled extends Schema.Error<CloseCanceled>("@usestrider/brow
 }
 
 /**
- * A Chromium `page.screenshot` call's main document was replaced before its native capture reply arrived.
+ * A `page.screenshot` call's main document was replaced before its native capture reply arrived, on Chromium or
+ * Firefox.
  *
  * **Details**
  *
- * The capture is not retried. Chromium's outstanding command cannot be canceled, and its temporary capture
- * settings may remain changed. A caller may explicitly capture the replacement document, but this error does
- * not guarantee that a subsequent capture will complete. An immediate explicit replacement capture completed
+ * The capture is not retried. The browser's outstanding command cannot be canceled, and on Chromium its temporary
+ * capture settings may remain changed. A caller may explicitly capture the replacement document, but this error
+ * does not guarantee that a subsequent capture will complete. An immediate explicit replacement capture completed
  * with the expected pixels and viewport dimensions in a controlled Chromium 155.0.8059.79 overlap.
- * Other backends retain their existing behavior.
+ * Stock WebKit retains its existing behavior.
  *
  * @stability unstable
  * @category errors
