@@ -246,8 +246,10 @@ describe("CookieJar.set sameSite", () => {
       const { cookies } = yield* Browser.newContext()
       yield* cookies.set({ name: "unset", value: "1", scope: { url: "https://example.test/" } })
       yield* cookies.set({ name: "lax", value: "1", scope: { url: "https://example.test/" }, sameSite: "lax" })
-      const listed = (yield* cookies.list).map((cookie) => [cookie.name, cookie.sameSite] as const).sort()
-      assert.deepStrictEqual(listed, [["lax", Option.some("lax")], ["unset", Option.none()]])
+      const listed = (yield* cookies.list).map((cookie) =>
+        `${cookie.name}: ${Option.getOrElse(cookie.sameSite, () => "unset")}`
+      ).sort()
+      assert.deepStrictEqual(listed, ["lax: lax", "unset: unset"])
     })).pipe(Effect.provide(Browser.layerTest(""))))
 })
 
