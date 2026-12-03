@@ -200,7 +200,7 @@ const mockPrices = Effect.fn("mockPrices")(function*(page: Page.Page) {
 })
 ```
 
-**A cut-off favicon request never ends.** A HAR marks it incomplete; [`inFlightAtStop: "wait"`](/docs/tools/recordings#har-files) waits until the
+**A cut-off request for an icon the page declares never ends.** A HAR marks it incomplete; [`inFlightAtStop: "wait"`](/docs/tools/recordings#har-files) waits until the
 deadline.
 
 **[`back`](/docs/api/browser/Page#Page.back) can restore a cached page,** reported as

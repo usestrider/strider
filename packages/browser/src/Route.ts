@@ -15,7 +15,9 @@
  *
  * **Gotchas**
  *
- * A `data:` or `blob:` URL can't be routed: the browser answers it without the network, so no route sees it.
+ * A `data:` or `blob:` URL can't be routed: the browser answers it without the network, so no route sees it. Nor
+ * does a route see the request the browser makes on its own for a site's `/favicon.ico`, which goes to the network
+ * untouched; a page's own request for that URL is routed.
  *
  * This module uses `effect/http`'s types, which Effect marks unstable, so it can change when they do.
  *

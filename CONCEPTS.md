@@ -485,6 +485,10 @@ A `data:` or `blob:` URL is no network request: the browser answers it from the 
 no request, response, or route pause for one, on any backend, though Chromium and stock WebKit report both and Firefox
 reports `data:` ones; a navigation to one commits with no response, as one to `about:blank` does.
 [No requests for URLs the browser answers](docs/decisions.md#no-requests-for-urls-the-browser-answers) says why.
+Nor does it report the browser's own ask for a site's icon: Firefox's request for the document origin's
+`/favicon.ico` after each load, and Chromium's after some, which each adapter knows by the URL and the mark the
+browser puts on its own request; a page's own request for that URL is reported
+([No requests for the browser's own site icon](docs/decisions.md#no-requests-for-the-browsers-own-site-icon)).
 
 A new context may carry a normalized proxy endpoint (an `http`, `https`, `socks5`, or `socks4` scheme with a host and
 port), a bypass host list (default empty), and optional credentials with a Redacted password. An omitted proxy

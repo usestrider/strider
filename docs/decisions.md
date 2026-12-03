@@ -1955,6 +1955,20 @@ report both kinds as requests, and Firefox reports `data:` but not `blob:`. Repo
 rejected: the same page would report different requests on each backend, and a `data:` navigation would carry a
 response with no network behind it. `file:` URLs stay requests.
 
+## No requests for the browser's own site icon
+
+After a document that declares no icon loads, Firefox asks for its origin's `/favicon.ico`, and Chromium does after
+some loads; stock WebKit doesn't. Strider reports no request, response, or route pause for that ask, on any backend,
+for the same reason as the URLs the browser answers: the same page reports the same requests on every backend, and a
+catch-all route or a HAR sees only what the page asked for. Each adapter drops such a request where it receives it,
+continues any pause for it untouched, and drops its redirects with it. The test is the URL and the browser's mark
+together: Chromium gives its ask the type `Other` and the initiator `other`, which a page's own request never has, and
+Firefox an `image` destination with no initiator type and no navigation, where a page's `<img>` says `img` and its
+`fetch` says `fetch`. The URL alone, as Playwright tests it, was rejected: it hides a page's own `fetch` or `<img>` of
+`/favicon.ico`, and Playwright aborts those under interception. Turning the ask off at launch was rejected too: Firefox
+has a preference for it but Chromium has no switch, and an attached browser or a stock profile keeps asking. An icon
+the page declares with `<link rel="icon">` at another URL stays a request.
+
 ## Names from content follow the descendant rule of w3c/aria#1821
 
 When an element is named from its content, a descendant in that content contributes only if its role allows it: the

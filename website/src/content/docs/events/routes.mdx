@@ -55,6 +55,8 @@ const asTestAccount = Effect.fn("asTestAccount")(function*(page: Page.Page) {
 
 - A pattern is a glob, a URL, or a `URLPattern` string, or a `RegExp` or `URLPattern` object ([patterns](#patterns)).
 - A `data:` or `blob:` URL can't be routed: the browser answers it without the network, so no route sees it.
+- No route sees the request the browser makes on its own for a site's `/favicon.ico` after a page loads; it goes to
+  the network untouched. A page's own `fetch` or `<img>` of that URL is routed.
 - A handler runs in the request phase, before the request is sent, unless given a `phase`.
 - On Chromium, a request already underway without response interception may miss a later response route, even
   before its headers arrive. Existing response pauses select the current routes by precedence.
