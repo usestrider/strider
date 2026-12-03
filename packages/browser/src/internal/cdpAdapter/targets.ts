@@ -32,6 +32,7 @@ import { configureTarget, configureWorker, type Setup, workerCache } from "./dec
 import * as HostBridge from "./hostBridge.ts"
 import * as Input from "./input.ts"
 import { frameUrl, targetKind } from "./mapping.ts"
+import { releaseHeld } from "./responses.ts"
 import {
   closingReason,
   ContextEntry,
@@ -215,6 +216,8 @@ export const ended = (state: State, session: ProtocolClient.Session, reason: Pro
   const target = state.targets.get(session)
   if (target === undefined || target.ended) return
   target.ended = true
+  // Its requests' `ExtraInfo` and ends can't come now: their held responses go with the headers they have
+  releaseHeld(state, (request) => request.target === target)
   release(target)
   interceptsWritten(target)
   target.proxyAuth?.clear()
@@ -278,6 +281,8 @@ export const lost = (state: State, session: ProtocolClient.Session) => {
     const sizes = request.frame?.page.context.requestSizes?.get(request.hop)
     if (sizes !== undefined) sizes.decoded = undefined
   }
+  // Nor can it say whether a held response's `ExtraInfo` or end was among what it discarded, so they go now
+  releaseHeld(state, (request) => request.target.session === session)
   const target = state.targets.get(session)
   if (target?.kind === "page" && target.page !== undefined) {
     state.control.sync(session, snapshot(state, target, target.page, false, false).pipe(Effect.scoped))
