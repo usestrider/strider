@@ -9,9 +9,8 @@ and each section below says what it gives up.
 
 ## Chromium's startup window
 
-Chromium opens a window as it starts, and Strider keeps it. Chromium's own trace puts about 129 ms of its startup in
-building that window; `--no-startup-window` skips it, which, measured from launch to the first page, saves about 40
-to 60 ms, once per launch:
+Chromium can open a window with a first tab as it starts. Strider launches it without one, which saves about
+125 ms of launch and first page, and you open pages with `Browser.newPage`. `startupWindow: true` keeps the window:
 
 ```ts
 import { NodeServices } from "@effect/platform-node"
@@ -20,14 +19,15 @@ import { Layer } from "effect"
 
 const ChromiumLive = Chromium.layer({
   executablePath: "/usr/bin/chromium",
-  args: ["--no-startup-window"]
+  startupWindow: true
 }).pipe(Layer.provide(NodeServices.layer))
 ```
 
-- Without the window, a page you open in the [default context](/docs/pages/contexts#logging-in-once) is its last, so
-  closing it drops the context's session cookies. Contexts made with `Browser.newContext` or `Browser.newPage()` keep
-  theirs.
-- Until you open a page, the agent toolkit's [`tabs`](/docs/agents/toolkit#browser-access) lists nothing.
+- Without the window, a page you open in the [default context](/docs/pages/contexts#logging-in-once) can be its
+  last, so closing it drops the context's session cookies. Contexts made with `Browser.newContext` or
+  `Browser.newPage()` keep theirs.
+- The `strider` command keeps the window, so the agent toolkit's [`tabs`](/docs/agents/toolkit#browser-access) lists
+  the first tab.
 
 ## Focus
 
