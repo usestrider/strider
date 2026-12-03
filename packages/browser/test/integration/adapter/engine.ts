@@ -2931,16 +2931,20 @@ export const engine = (backend: Backend) =>
           Effect.gen(function*() {
             const { send, call } = yield* open(
               backend,
-              `<span id="label">Remove item</span><span id="note">Cannot be undone</span><button id="go">−</button>`
+              `<span id="label">Remove item</span><span id="note">Cannot be undone</span><button id="go">−</button>
+<input id="field" aria-invalid="true"><span id="problem">Too short</span>`
             )
             const set = yield* call(
               `() => {
   const button = document.getElementById("go")
   button.ariaLabelledByElements = [document.getElementById("label")]
   button.ariaDescribedByElements = [document.getElementById("note")]
+  document.getElementById("field").ariaErrorMessageElements = [document.getElementById("problem")]
   // The browser reflects the references, so the attributes name no ids
   return "ariaLabelledByElements" in Element.prototype && "ariaDescribedByElements" in Element.prototype &&
-    button.getAttribute("aria-labelledby") === "" && button.getAttribute("aria-describedby") === ""
+    "ariaErrorMessageElements" in Element.prototype && button.getAttribute("aria-labelledby") === "" &&
+    button.getAttribute("aria-describedby") === "" &&
+    document.getElementById("field").getAttribute("aria-errormessage") === ""
 }`,
               []
             )
@@ -2959,6 +2963,19 @@ export const engine = (backend: Backend) =>
               ),
               1
             )
+            const error = yield* send({
+              op: "expect",
+              steps: [{ _tag: "Css", selector: "#field" }],
+              cap: 0,
+              expectation: {
+                _tag: "AccessibleErrorMessage",
+                expected: { _tag: "String", value: "Too short", exact: true },
+                ignoreCase: false,
+                not: false
+              }
+            })
+            assert(error._tag === "Expected")
+            assert.deepStrictEqual([error.passed, error.observed], [true, "Too short"])
           }), timeout)
 
         it.effect("names from a reference skip its hidden descendants unless the reference itself is hidden", () =>
