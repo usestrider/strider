@@ -111,7 +111,9 @@ export interface Download extends Pipeable.Pipeable, Inspectable.Inspectable {
   readonly suggestedFilename: FileInput.FileName
   /**
    * The page the download came from. It is the `Page` itself where the program controls that page, and an
-   * observed handle otherwise.
+   * observed handle otherwise. A download that starts in a new page still showing its first blank document, as
+   * when a `target="_blank"` link or `window.open` opens a page to load an attachment, came from the page that
+   * opened it, since the browser closes the new page once the download starts.
    *
    * **Example** (The address of the page an export came from)
    *
@@ -314,6 +316,8 @@ export interface Filter {
  * - On a backend without the `downloads` capability, such as WebKit, it fails at once with `SubscriptionError`,
  *   reason `Unsupported`.
  * - It takes a `Page` or a `UserContext`: a page you only observe can't start or save a download.
+ * - A link or script on the page that opens a new page to load an attachment, such as a `target="_blank"` link,
+ *   starts a download of the page's own, not of the new page.
  *
  * **Example** (Waiting for an export by its URL)
  *
