@@ -50,7 +50,7 @@ import * as os from "node:os"
 import * as path from "node:path"
 import * as Handles from "../../../src/internal/handles.ts"
 import { site } from "../adapter/harness.ts"
-import { fullySupports, requestCausesInPart, status, supports } from "./capabilities.ts"
+import { emptyErrorNameReads, fullySupports, requestCausesInPart, status, supports } from "./capabilities.ts"
 import { navigationFailure } from "./navigationFailure.ts"
 import * as SharedContext from "./sharedContext.ts"
 
@@ -668,14 +668,16 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
 
       it.effect("names an uncaught exception by the thrown error's own name and message", () =>
         Effect.gen(function*() {
-          // Each throw, with the name and message the error itself reads in the page
+          // Each throw, with the name and message the error itself reads in the page; a thrown value that isn't an
+          // Error reads as an Error whose message is the value
           const throws: ReadonlyArray<readonly [string, string, string]> = [
             [`const e = new Error("x"); e.name = "AbortError"; throw e`, "AbortError", "x"],
             [`throw new DOMException("bad", "AbortError")`, "AbortError", "bad"],
-            [`const e = new Error("unnamed"); e.name = ""; throw e`, "", "unnamed"],
+            [`const e = new Error("unnamed"); e.name = ""; throw e`, ...emptyErrorNameReads[name]],
             [`const e = new Error("hyphenated"); e.name = "my-name"; throw e`, "my-name", "hyphenated"],
             [`throw new Error("line1\\nline2")`, "Error", "line1\nline2"],
-            [`throw undefined`, "Error", ""]
+            [`class ValidationError extends Error {}; throw new ValidationError("v")`, "Error", "v"],
+            [`throw undefined`, "Error", "undefined"]
           ]
           // Thrown from the page's own script: Chromium sends no exception object for one thrown from evaluated code
           const { url } = yield* fixture(() =>
@@ -683,7 +685,7 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
           )
           yield* Effect.scoped(Effect.gen(function*() {
             const page = yield* SharedContext.newPage
-            yield* page.goto(url)
+            yield* page.goto(url, { waitUntil: "load" })
             const reported: Array<readonly [string, string, string]> = []
             for (const [index, [source]] of throws.entries()) {
               const thrown = yield* UncaughtException.next(page)

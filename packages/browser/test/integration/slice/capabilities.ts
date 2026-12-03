@@ -45,6 +45,17 @@ export const beforeUnloadMessage: Readonly<Record<string, string>> = {
   Firefox: "This page is asking you to confirm that you want to leave — information you’ve entered may not be saved."
 }
 
+/**
+ * The name and message each backend reports for an uncaught Error whose name is `""` and whose message is
+ * `unnamed`: stock WebKit renders it as the bare message, which reads the same as a thrown string, so it reads as an
+ * Error whose message is that text.
+ */
+export const emptyErrorNameReads: Readonly<Record<"Chromium" | "Firefox" | "WebKit", readonly [string, string]>> = {
+  Chromium: ["", "unnamed"],
+  Firefox: ["", "unnamed"],
+  WebKit: ["Error", "unnamed"]
+}
+
 /** Native upload metadata supplied by the pinned browsers, independently of transferred File construction. */
 export const nativeFileModificationTime: Readonly<Record<string, "disk" | "creation">> = {
   Chromium: "disk",
