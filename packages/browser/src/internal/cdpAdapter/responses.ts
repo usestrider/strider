@@ -82,9 +82,15 @@ export const release = (state: State, request: RequestEntry) => {
  * A navigation's response comes before its end and its document's commit, as the model expects: a response still
  * waiting for its headers takes its place here, and the facts after it, the commit's first, wait until it is
  * reported, by its `ExtraInfo`, its request's end or failure, its page's end, or its retirement (QUIRKS.md, Q158).
+ * A document that commits in a session other than its request's, as a frame moving out of process does, has its
+ * `ExtraInfo` and its end reported in that session, which doesn't hold the request: nothing would report the
+ * response, so it goes now with the headers it has.
  */
 export const holdForDocument = (state: State, navigation: NavigationEntry | undefined) => {
-  const hop = navigation?.documentHop
-  const held = hop === undefined ? undefined : state.hops.get(hop)?.held
-  if (held !== undefined && held.place === undefined) held.place = state.buffer.hold()
+  if (navigation?.documentHop === undefined) return
+  const request = state.hops.get(navigation.documentHop)
+  const held = request?.held
+  if (request === undefined || held === undefined || held.place !== undefined) return
+  if (request.target === navigation.frame.owner) held.place = state.buffer.hold()
+  else release(state, request)
 }

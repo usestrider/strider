@@ -284,8 +284,9 @@ const landed = landedAs()
 describe("CdpAdapter headers of a document response", () => {
   const url = `${origin}/cookie`
 
-  // A document whose response says its `ExtraInfo` will follow, committed before it comes
-  const committedAhead = Effect.gen(function*() {
+  // A document whose response says its `ExtraInfo` will follow, committed before it comes; `outOfProcess` moves
+  // the frame to a session of its own before the commit, as a cross-site frame does
+  const committedAhead = Effect.fnUntraced(function*(outOfProcess = false) {
     const { facts, state, target } = yield* withPage()
     const handlers = Navigation.register(Network.register(Kit.handlers<State.Event>()))
     const event = { state, target, received: 0 }
@@ -304,6 +305,7 @@ describe("CdpAdapter headers of a document response", () => {
       type: "Document",
       response: { ...landed.response, url, headers: { "content-type": "text/html" }, mimeType: "text/html" }
     })
+    if (outOfProcess) state.frames.get("T1")!.owner = { ...target, targetId: "C1" }
     apply("Page.frameNavigated", {
       frame: {
         id: "T1",
@@ -336,7 +338,7 @@ describe("CdpAdapter headers of a document response", () => {
   // macOS Chrome for Testing 155, where `responseReceivedExtraInfo` came 11 ms after `Page.frameNavigated`
   it.effect("gives a document its Set-Cookie when the ExtraInfo comes after the commit", () =>
     Effect.gen(function*() {
-      const { apply, facts, state } = yield* committedAhead
+      const { apply, facts, state } = yield* committedAhead()
       // The commit and what follows it wait for the response
       assert.deepStrictEqual(tags(facts), [])
       apply("Network.requestWillBeSentExtraInfo", { ...sentAs({}), requestId: "L1" })
@@ -351,16 +353,23 @@ describe("CdpAdapter headers of a document response", () => {
 
   it.effect("reports a held document response before its commit when its request fails", () =>
     Effect.gen(function*() {
-      const { apply, facts, state } = yield* committedAhead
+      const { apply, facts, state } = yield* committedAhead()
       apply("Network.loadingFailed", { requestId: "L1", timestamp: 0, type: "Document", errorText: "net::ERR_ABORTED" })
       yield* state.buffer.flush
       assert.deepStrictEqual(tags(facts), ["ResponseReceived", "DocumentCommitted", "NavigationEnded", "RequestFailed"])
       assert.strictEqual(responses(facts)[0]!.headers["set-cookie"], undefined)
     }).pipe(Effect.scoped))
 
+  it.effect("reports a held document response at once when its document commits in another session", () =>
+    Effect.gen(function*() {
+      // That session reports the ExtraInfo and the load's end, for a request it doesn't hold
+      const { facts } = yield* committedAhead(true)
+      assert.deepStrictEqual(tags(facts), ["ResponseReceived", "DocumentCommitted", "NavigationEnded"])
+    }).pipe(Effect.scoped))
+
   it.effect("reports a held document response before its commit when its load finishes first", () =>
     Effect.gen(function*() {
-      const { apply, facts, state } = yield* committedAhead
+      const { apply, facts, state } = yield* committedAhead()
       apply("Network.loadingFinished", { requestId: "L1", timestamp: 0, encodedDataLength: 20 })
       yield* state.buffer.flush
       assert.deepStrictEqual(tags(facts), [
