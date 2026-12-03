@@ -24,6 +24,7 @@ import {
   Page,
   PageLifecycle,
   PageNavigation,
+  Popup,
   Reason,
   Route,
   Subscription,
@@ -222,22 +223,35 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
           }))
         }), timeout)
 
-      // A link that opens a new page and is answered with an attachment downloads instead: the download is the
-      // opener's, which is where the link was clicked
+      // A page opened to load an attachment downloads it instead: the download is the opener's, where the link was
+      // clicked or the script ran. A popup that loaded a page of its own keeps the downloads it starts.
       it.effect(
         "reports a download a target=_blank link starts on the page that opened it",
         () =>
           Effect.gen(function*() {
             if (yield* refused("downloads", (page) => Download.next(page))) return
-            const { url } = yield* fixture(() => `<a href="/download" target="_blank">Export</a>`)
+            const { url } = yield* fixture((origin) =>
+              `<a href="/download" target="_blank">Export</a>${button("Export by script", "window.open('/download')")}` +
+              `<a href="${fixtureUrl(origin, `<a href="/download">Export here</a>`)}" target="_blank">Open</a>`
+            )
             yield* Effect.scoped(Effect.gen(function*() {
               const page = yield* Browser.newPage()
               yield* page.goto(url)
-              const download = yield* Download.next(page)
-              yield* page.getByText("Export").click()
+              for (const name of ["Export", "Export by script"]) {
+                const download = yield* Download.next(page)
+                yield* page.getByText(name, { exact: true }).click()
+                const file = yield* download
+                assert.isTrue(file.page === page, name)
+                assert.strictEqual(file.suggestedFilename, "hello.txt")
+                yield* file.finished
+              }
+              const opened = yield* Popup.next(page)
+              yield* page.getByText("Open", { exact: true }).click()
+              const popup = yield* (yield* opened).control
+              const download = yield* Download.next(popup)
+              yield* popup.getByText("Export here").click()
               const file = yield* download
-              assert.isTrue(file.page === page)
-              assert.strictEqual(file.suggestedFilename, "hello.txt")
+              assert.isTrue(file.page === popup)
               yield* file.finished
             }))
           }),
