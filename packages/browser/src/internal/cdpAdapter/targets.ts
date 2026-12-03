@@ -483,7 +483,9 @@ const gate = Effect.fnUntraced(
 )
 
 // A service worker waiting for the debugger hasn't started, and answers `Runtime.enable` only once it has
-// (recorded): the domains are enabled and the worker resumed in one go, in that order, before any reply.
+// (recorded): the domains are enabled and the worker resumed in one go, in that order, before any reply. A service
+// worker started again on its session is resumed by `Inspector.targetReloadedAfterCrash` (`register`), without
+// this gate, whose setup the session keeps.
 const workerGate = Effect.fnUntraced(function*(state: State, target: TargetEntry, waiting: boolean) {
   const on = Protocol.on(target.session)
   // A dedicated worker that gets init scripts pauses before its first script, where its global is whole: one
@@ -624,4 +626,16 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       if (target?.kind === "page" && target.page !== undefined) {
         endPage(state, target.page, new L1Target.PageCrashed({}), "cdp:Inspector.targetCrashed")
       }
+    })
+    // A service worker that stopped, as `ServiceWorker.stopWorker` stops one, starts again on the session that
+    // holds it, with no new attach: `Inspector.targetCrashed`, then this event, then its old realm cleared and a new
+    // one created. It waits for the debugger as a new worker does, so it is resumed here. The rest of its gate's
+    // setup holds across the restart: the session's domains stay enabled, its interception and overrides stay
+    // written (recorded on Chromium 155). A shared worker that ends detaches, and one started again is a new target
+    .on(Inspector.targetReloadedAfterCrash, (_params, { state, target }) => {
+      if (target?.kind !== "service_worker") return
+      state.control.sync(
+        target.session,
+        resume(target.session, true).pipe(Effect.as({ through: 0, apply: Effect.void } satisfies ProtocolClient.Synced))
+      )
     })
