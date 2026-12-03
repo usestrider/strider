@@ -773,6 +773,113 @@ describe("CDP request attribution snapshots", () => {
     }).pipe(Effect.scoped))
 })
 
+describe("CDP CORS preflight attribution", () => {
+  // Chromium's preflight names no frame, only the request it precedes, under an id of its own
+  const fetch = {
+    ...sent(`${origin}/data`),
+    request: { url: `${origin}/data`, method: "GET", headers: { "x-probe": "1" } }
+  }
+  const preflight = {
+    ...fetch,
+    requestId: "P1",
+    loaderId: "",
+    request: { url: `${origin}/data`, method: "OPTIONS", headers: { "Access-Control-Request-Method": "GET" } },
+    initiator: { type: "preflight", requestId: "R1" },
+    type: "Other",
+    frameId: undefined
+  }
+  const answered = {
+    ...landedAs(),
+    requestId: "P1",
+    loaderId: "",
+    type: "Preflight",
+    frameId: undefined,
+    response: { ...landedAs().response, url: `${origin}/data`, status: 204, statusText: "No Content" }
+  }
+  const preflightSent = (facts: ReadonlyArray<Adapter.Fact>) =>
+    facts.flatMap((fact) => fact._tag === "RequestSent" && fact.request.method === "OPTIONS" ? [fact.request] : [])
+
+  for (const paused of [false, true]) {
+    it.effect(`gives a page's preflight the frame of the fetch it precedes${paused ? ", a route's pause first" : ""}`, () =>
+      Effect.gen(function*() {
+        const { state, target, page, facts } = yield* withPage()
+        if (paused) {
+          state.registry.add({ _tag: "Page", page: page.id }, {
+            _tag: "Intercept",
+            patterns: ["*"],
+            phases: ["request"]
+          }, state.ids.registration())
+        }
+        const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
+        const event = { state, target }
+        handlers.apply("Network.requestWillBeSent", fetch, event)
+        if (paused) {
+          handlers.apply("Fetch.requestPaused", {
+            requestId: "F1",
+            networkId: "P1",
+            frameId: "T1",
+            resourceType: "Preflight",
+            request: preflight.request
+          }, event)
+        }
+        handlers.apply("Network.requestWillBeSent", preflight, event)
+        handlers.apply("Network.requestWillBeSentExtraInfo", { ...sentAs({}), requestId: "P1" }, event)
+        handlers.apply("Network.responseReceivedExtraInfo", { ...received(204, {}), requestId: "P1" }, event)
+        handlers.apply("Network.responseReceived", answered, event)
+        yield* state.buffer.flush
+        const [request] = preflightSent(facts)
+        assert(request !== undefined, "the preflight is reported")
+        assert.deepStrictEqual(request.initiator, {
+          _tag: "Document",
+          navigable: page.id,
+          navigation: Option.none()
+        })
+        assert.deepStrictEqual(request.cause, Option.some<Request.Cause>({ _tag: "Preflight" }))
+        const response = facts.find((fact) => fact._tag === "ResponseReceived" && fact.response.hop === request.hop)
+        assert(response !== undefined && response._tag === "ResponseReceived", "its response is reported")
+        assert.strictEqual(response.response.status, 204)
+        if (paused) {
+          const pause = facts.find((fact) => fact._tag === "ObligationOpened")!
+          assert(pause._tag === "ObligationOpened" && pause.subject._tag === "PausedRequest")
+          assert.strictEqual(pause.subject.request.hop, request.hop, "the route's pause joins the preflight")
+        }
+      }).pipe(Effect.scoped))
+  }
+
+  it.effect("keeps a dedicated worker's preflight the worker's", () =>
+    Effect.gen(function*() {
+      const { state, target, page, facts } = yield* withPage()
+      const worker: State.TargetEntry = {
+        ...target,
+        page,
+        kind: "worker",
+        ownerFrameId: "T1",
+        session: { ...session, key: "worker" as Protocol.SessionKey }
+      }
+      state.targets.set(worker.session, worker)
+      worker.realm = Tree.addRealm(state, {
+        uniqueId: "worker-realm",
+        contextId: 1,
+        target: worker,
+        frame: undefined,
+        world: { _tag: "Main" },
+        origin
+      })
+      const handlers = Network.register(Kit.handlers<State.Event>())
+      const event = { state, target: worker }
+      handlers.apply("Network.requestWillBeSent", { ...fetch, frameId: undefined }, event)
+      handlers.apply("Network.requestWillBeSent", preflight, event)
+      yield* state.buffer.flush
+      const [request] = preflightSent(facts)
+      assert(request !== undefined, "the preflight is reported")
+      assert.deepStrictEqual(request.initiator, {
+        _tag: "Worker",
+        realm: worker.realm.id,
+        navigable: Option.some(page.id)
+      })
+    }).pipe(Effect.scoped))
+})
+
 describe("CdpAdapter redirect headers", () => {
   // The page's events, and the network's, which come in hop order but can overtake the page's
   const first = ["Network.requestWillBeSent", sent(`${origin}/redirect`)] as const
