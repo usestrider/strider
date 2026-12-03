@@ -3689,6 +3689,36 @@ export const contents = (
           }))
         }), timeout)
 
+      it.effect("a frame's ref from before it navigated fails with StaleRef", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            const second = fixtureUrl(origin, counter("Two"))
+            yield* page.goto(
+              fixtureUrl(origin, `<iframe id="one" title="One" src="${fixtureUrl(origin, counter("One"))}"></iframe>`)
+            )
+            const frame = page.frame(page.locator("#one"))
+            yield* frame.getByRole("heading").pipe(Expect.toHaveText("One"))
+            const addInFrame =
+              /- iframe "One" \[ref=e\d+\]:\n {4}- heading "\w+" \[level=1\] \[ref=\w+\]\n {4}- button "Add" \[ref=(\w+)\]/
+            const before = yield* page.snapshot()
+            const kept = addInFrame.exec(before.text)?.[1]
+            assert.isDefined(kept, before.text)
+            yield* page.evaluateInMainWorld((url) => {
+              ;(document.getElementById("one") as HTMLIFrameElement).src = url
+            }, second)
+            yield* frame.getByRole("heading").pipe(Expect.toHaveText("Two"))
+            const after = yield* page.snapshot()
+            const now = addInFrame.exec(after.text)?.[1]
+            assert.isDefined(now, after.text)
+            assert.notStrictEqual(now, kept, after.text)
+            const stale = yield* Effect.flip(after.ref(Snapshot.RefId.make(kept!)).click())
+            assert.strictEqual(Locator.isLocatorError(stale) ? stale.reason._tag : stale._tag, "StaleRef")
+            yield* frame.locator("#count").pipe(Expect.toHaveText("0"))
+          }))
+        }), timeout)
+
       it.effect("matches structure with toMatchAria, waiting in the page (call site 16)", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
