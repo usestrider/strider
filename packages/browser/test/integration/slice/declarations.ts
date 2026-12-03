@@ -288,7 +288,7 @@ export const declarations = (
           const orientation = Effect.fnUntraced(function*(width: number, height: number) {
             const page = yield* SharedContext.newPage
             yield* page.emulate({ viewport: { width, height, mobile: true } })
-            yield* page.goto(fixtureUrl(origin, "<p>Turned</p>"))
+            yield* page.goto(fixtureUrl(origin, "<p>Turned</p>"), { waitUntil: "load" })
             return yield* page.evaluateInMainWorld(
               () => [window.screen.orientation.type, Reflect.get(window, "orientation")]
             )
