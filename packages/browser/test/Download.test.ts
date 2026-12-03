@@ -9,6 +9,7 @@ import * as FileSystem from "effect/FileSystem"
 import * as Option from "effect/Option"
 import * as Stream from "effect/Stream"
 import * as SubscriptionRef from "effect/SubscriptionRef"
+import * as path from "node:path"
 import * as DownloadImpl from "../src/internal/download.ts"
 import type * as Model from "../src/internal/model.ts"
 import * as Readable from "../src/internal/readable.ts"
@@ -59,4 +60,36 @@ it.effect("reports DownloadDeleted when delete wins before a download stream ope
     const error = yield* Fiber.join(reading)
     assert(Download.isDownloadError(error), String(error))
     assert.strictEqual(error.reason._tag, "DownloadDeleted")
+  })).pipe(Effect.provide(NodeServices.layer)))
+
+it.effect("saves a download with a literal backslash in its POSIX filename", () =>
+  Effect.scoped(Effect.gen(function*() {
+    if (path.sep !== "/") return
+    const fs = yield* FileSystem.FileSystem
+    const directory = yield* fs.makeTempDirectoryScoped()
+    const source = `${directory}/download.txt`
+    yield* fs.writeFileString(source, "download contents")
+    yield* fs.writeFileString(`${directory}/existing-file`, "unrelated file")
+    const state = Readable.of(
+      yield* SubscriptionRef.make<Model.DownloadState>({
+        status: { _tag: "Completed" },
+        path: Option.some(source)
+      })
+    )
+    const entry = {
+      id: "download" as Download.Id,
+      url: "https://example.test/download" as Url.Url,
+      suggestedFilename: "download.txt",
+      state,
+      context: { state: { get: Effect.succeed({ closed: Option.none() }) } }
+    } as unknown as Model.DownloadEntry
+    const runtime = {
+      backend: "test",
+      fileSystem: Option.some(fs)
+    } as unknown as Runtime.Runtime
+    const download = DownloadImpl.make(runtime, entry)
+    const target = `${directory}/existing-file\\download.csv`
+    yield* download.saveAs(target)
+    assert.strictEqual(yield* fs.readFileString(target), "download contents")
+    assert.strictEqual(yield* fs.readFileString(`${directory}/existing-file`), "unrelated file")
   })).pipe(Effect.provide(NodeServices.layer)))
