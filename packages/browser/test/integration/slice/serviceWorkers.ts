@@ -290,7 +290,7 @@ export const serviceWorkers = (name: string, backend: Layer.Layer<Browser.Browse
         )
 
         // A client of its own, on the browser's debugging port, stops the worker and starts it again: the restarted
-        // worker reaches `running` and answers the page
+        // worker reaches `running`, answers the page through the context's route, and is the context's one worker
         it.effect(
           "runs a service worker that another CDP client stops and starts again",
           () =>
@@ -339,6 +339,8 @@ export const serviceWorkers = (name: string, backend: Layer.Layer<Browser.Browse
                 )
                 const versionId = version.versionId
 
+                yield* page.context.route(`${origin}/routed`, () => Route.fulfill(HttpServerResponse.text("routed")))
+                assert.strictEqual(yield* fromServiceWorker(page, "/routed"), "ok:routed")
                 const stopped = yield* session.subscribe(CdpServiceWorker.workerVersionUpdated)
                 yield* CdpServiceWorker.stopWorker({ versionId }).pipe(Protocol.on(session))
                 assert.isTrue(Option.isSome(yield* reaches(stopped, "stopped")), "the worker never stopped")
@@ -347,6 +349,11 @@ export const serviceWorkers = (name: string, backend: Layer.Layer<Browser.Browse
                 yield* CdpServiceWorker.startWorker({ scopeURL }).pipe(Protocol.on(session))
                 assert.isTrue(Option.isSome(yield* reaches(running, "running")), "the restarted worker never ran")
                 assert.strictEqual(yield* fromServiceWorker(page, "/data"), "ok:network")
+                assert.strictEqual(yield* fromServiceWorker(page, "/routed"), "ok:routed")
+                // The stopped worker's realm went with it, and the restarted one evaluates
+                const workers = yield* page.context.workers
+                assert.strictEqual(workers.length, 1)
+                assert.isTrue(yield* workers[0]!.evaluate(() => (self as unknown as { imported: boolean }).imported))
               }).pipe(
                 Effect.provide(
                   Chromium.layer({
