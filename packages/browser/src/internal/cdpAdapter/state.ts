@@ -215,6 +215,8 @@ export interface DocumentEntry {
   loaderId: string | undefined
   url: string
   generation: number
+  /** The frame's initial `about:blank`, which a page opened to load a URL shows until that URL commits. */
+  readonly initialBlank: boolean
   readonly realms: Set<RealmEntry>
 }
 

@@ -309,7 +309,8 @@ const installTree = (state: State, target: TargetEntry, tree: Page.FrameTree, ad
         (navigation) =>
           navigation !== undefined
             ? { _tag: "Navigation", navigation: navigation.id }
-            : adopted || node.frame.url !== "about:blank"
+            // A page `window.open` opened lists its initial empty document with no URL until its first commit
+            : adopted || (node.frame.url !== "about:blank" && node.frame.url !== "")
             ? { _tag: "Adopted" }
             : { _tag: "InitialBlank" },
         navigation,
