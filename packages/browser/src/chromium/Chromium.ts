@@ -41,6 +41,11 @@ import type * as UserContext from "../UserContext.ts"
  * roughly ten seconds to stop, plus process-group cleanup. If startup fails after spawning the browser, cleanup
  * skips the graceful-close wait and uses signals.
  *
+ * The launch is the `Browser.launch` operation, from starting the browser to configuring its default context, so it
+ * has the deadline around it, from `Deadline.within`, or else the default budget. A browser still starting when that
+ * deadline passes fails the layer with `Deadline.Timeout` and is stopped; one that exited fails it with
+ * `ProcessExited`.
+ *
  * This best-effort shutdown helps preserve recent storage in a supplied profile; crashes and forced termination
  * can still lose writes. The layer starts the browser with the platform's `ChildProcessSpawner` and `FileSystem`,
  * which `NodeServices.layer` from `@effect/platform-node` provides.
