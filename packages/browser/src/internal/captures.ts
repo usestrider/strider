@@ -103,6 +103,19 @@ const elementBox = (
     return Option.some({ x: x + scroll.x, y: y + scroll.y, width: response.rect.width, height: response.rect.height })
   })
 
+/**
+ * The smallest rectangle of whole CSS pixels that holds a box, so an element with fractional edges is captured with
+ * its last row and column. Each edge is pulled in by a thousandth of a pixel first, so a box a rounding error past a
+ * whole pixel, as at 10.0000001, isn't widened by one.
+ */
+const enclosing = (box: Box): Box => {
+  const x = Math.floor(box.x + 1e-3)
+  const y = Math.floor(box.y + 1e-3)
+  const right = Math.ceil(box.x + box.width - 1e-3)
+  const bottom = Math.ceil(box.y + box.height - 1e-3)
+  return { x, y, width: Math.max(right - x, 0), height: Math.max(bottom - y, 0) }
+}
+
 /** The page's current documents, its frames' included, each with the frame it is the document of. */
 const documentsOf = (
   state: Model.PageState,
@@ -420,7 +433,8 @@ export const screenshot = (
             invalid(operation, id, "area", "an element in a frame that is there", "a frame on its way went")
           )
         }
-        return box
+        // The element's measured box, unlike a caller's clip, which is captured as given
+        return Option.map(box, enclosing)
       }
       return Option.none<Box>()
     })

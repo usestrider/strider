@@ -253,8 +253,9 @@ export const FrameTree: Schema.Codec<FrameTree, FrameTreeEncoded> = Schema.Struc
 export type ScreenshotOptions = ScreenshotFormat & {
   /**
    * What to capture: `"viewport"`, `"fullPage"`, `{ clip }`, a rectangle of the page in CSS pixels, or
-   * `{ element }`, the one element a locator matches. A clip or an element is captured beyond the viewport if
-   * needed, unless `beyondViewport` is `false`, never by scrolling.
+   * `{ element }`, the one element a locator matches: the smallest rectangle of whole CSS pixels that holds its box,
+   * so an element with fractional edges keeps its last row and column. A clip is captured as given. A clip or an
+   * element is captured beyond the viewport if needed, unless `beyondViewport` is `false`, never by scrolling.
    *
    * @default "viewport"
    */
