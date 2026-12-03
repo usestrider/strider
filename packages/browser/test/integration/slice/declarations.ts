@@ -1347,6 +1347,85 @@ export const declarations = (
         timeout
       )
 
+      // A route declared while the document's response is held disables the cache for that document: the fetch its
+      // first script makes as it commits goes to the server, though an earlier document of the page left the URL in
+      // the cache
+      it.effect(
+        "sends a cached URL's fetch from the first script of a document whose navigation was held as its route was declared",
+        () =>
+          Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            let arrived!: () => void
+            const arrival = new Promise<void>((resolve) => {
+              arrived = resolve
+            })
+            let release!: () => void
+            let served = 0
+            const server = yield* Effect.acquireRelease(
+              Effect.promise(() =>
+                new Promise<http.Server>((resolve, reject) => {
+                  const server = http.createServer((request, response) => {
+                    if (request.url === "/cached.js") {
+                      served++
+                      response.writeHead(200, { "content-type": "text/javascript", "cache-control": "max-age=3600" })
+                      response.end("// cached")
+                      return
+                    }
+                    const html =
+                      `<script>window.probe = fetch('/cached.js').then((r) => r.status)</script><pre id="out">pending</pre><script>probe.then((value) => { document.getElementById('out').textContent = JSON.stringify(value) })</script>`
+                    if (request.url === "/warm") {
+                      response.writeHead(200, { "content-type": "text/html", "cache-control": "no-store" })
+                      response.end(html)
+                      return
+                    }
+                    if (request.url !== "/held") {
+                      response.writeHead(404)
+                      response.end()
+                      return
+                    }
+                    release = () => {
+                      response.writeHead(200, { "content-type": "text/html", "cache-control": "no-store" })
+                      response.end(html)
+                    }
+                    arrived()
+                  })
+                  server.once("error", reject)
+                  server.listen(0, "127.0.0.1", () =>
+                    resolve(server))
+                })
+              ),
+              (server) =>
+                Effect.promise(() =>
+                  new Promise<void>((resolve) => {
+                    server.close(() =>
+                      resolve()
+                    )
+                    server.closeAllConnections()
+                  })
+                )
+            )
+            const origin = `http://127.0.0.1:${(server.address() as net.AddressInfo).port}`
+            const out = page.locator("#out")
+            const finished = Condition.make("finished", (text: string) =>
+              text !== "pending")
+            yield* page.goto(`${origin}/warm`)
+            yield* Expect.that(out.readText, finished)
+            assert.deepStrictEqual({ served }, { served: 1 })
+            const navigation = yield* page.goto(`${origin}/held`).pipe(Effect.forkChild)
+            yield* Effect.promise(() =>
+              arrival
+            ).pipe(Effect.timeout("10 seconds"))
+            const route = yield* page.route(`${origin}/cached.js`, () =>
+              Route.continue)
+            release()
+            yield* Fiber.join(navigation)
+            yield* Expect.that(out.readText, finished)
+            assert.deepStrictEqual(JSON.parse(yield* out.readText), 200)
+            assert.deepStrictEqual({ routed: yield* route.hits, served }, { routed: 1, served: 2 })
+          }),
+        timeout
+      )
+
       it.effect(
         "answers a cacheable URL from the cache in a context without routes while another context's route is in force",
         () =>
