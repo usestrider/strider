@@ -27,7 +27,7 @@ const pausedRequest = (
   new NetworkRequest.NetworkRequest({
     hop,
     method: Kit.methodOf(request.method),
-    url: Urls.reported(request.url),
+    url: Urls.reportedSent(request.url),
     headers: Kit.headersOf(request.headers),
     resourceType: entry?.resourceType ?? "other",
     initiator: entry?.frame !== undefined
@@ -160,7 +160,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           response: Option.some(
             new NetworkResponse.NetworkResponse({
               hop,
-              url: Urls.reported(params.response.url),
+              url: Urls.reportedSent(params.response.url),
               status: Math.min(599, Math.max(100, params.response.status || 200)) as NetworkResponse.StatusCode,
               statusText: params.response.statusText,
               httpVersion: Option.none(),

@@ -70,7 +70,7 @@ const emitResponse = (state: State, request: RequestEntry, response: Network.Res
     _tag: "ResponseReceived",
     response: new NetworkResponse.NetworkResponse({
       hop: request.hop,
-      url: Urls.reported(response.url),
+      url: Urls.reportedSent(response.url),
       status: Math.min(599, Math.max(100, response.status || 200)) as NetworkResponse.StatusCode,
       statusText: response.statusText,
       httpVersion: Option.none(),
@@ -239,7 +239,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         request: new NetworkRequest.NetworkRequest({
           hop: request.hop,
           method: Kit.methodOf(params.request.method),
-          url: Urls.reported(params.request.url),
+          url: Urls.reportedSent(params.request.url),
           headers: Kit.headersOf(params.request.headers),
           resourceType: resourceTypes[params.type ?? "Other"] ?? "other",
           initiator: request.frame !== undefined
@@ -337,7 +337,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         request: new NetworkRequest.NetworkRequest({
           hop: request.hop,
           method: "GET",
-          url: Urls.reported(resource.url),
+          url: Urls.reportedSent(resource.url),
           headers: Kit.headersOf(resource.response?.requestHeaders),
           resourceType: resourceTypes[resource.type] ?? "other",
           initiator: frame !== undefined
@@ -358,7 +358,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         _tag: "ResponseReceived",
         response: new NetworkResponse.NetworkResponse({
           hop: request.hop,
-          url: Urls.reported(resource.url),
+          url: Urls.reportedSent(resource.url),
           status: Math.min(599, Math.max(100, resource.response?.status || 200)) as NetworkResponse.StatusCode,
           statusText: resource.response?.statusText ?? "",
           httpVersion: Option.none(),

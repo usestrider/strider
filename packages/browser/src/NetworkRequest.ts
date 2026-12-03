@@ -234,6 +234,9 @@ export const Method = Schema.Literals(
  *
  * **Details**
  *
+ * `url` is the URL the request was sent to, without a fragment, which is never sent: a navigation to
+ * `https://example.com/docs#intro` requests `https://example.com/docs`. The page's URL keeps the fragment.
+ *
  * `initiator` is what made the request, and `cause` how it started, `None` where the browser reported nothing: a
  * request a route paused on Chromium before Chromium reported it has none.
  *
