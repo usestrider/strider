@@ -430,6 +430,34 @@ describe("CdpAdapter headers of a document response", () => {
       assert.strictEqual(facts.at(-1)?._tag, "NavigableRemoved")
     }).pipe(Effect.scoped))
 
+  it.effect("reports a held document response at once when its navigation becomes a download", () =>
+    Effect.gen(function*() {
+      const { facts, state, target } = yield* pendingDocument()
+      // The download's request leaves the frame, which may never see its ExtraInfo or its end
+      Contexts.register(Kit.handlers<State.Event>()).apply("Browser.downloadWillBegin", {
+        frameId: "T1",
+        guid: "G1",
+        url,
+        suggestedFilename: "cookie"
+      }, { state, target, received: 0 })
+      state.buffer.emit({ _tag: "UserContextAdded", context: state.defaultContext, isDefault: true })
+      yield* state.buffer.flush
+      assert.deepStrictEqual(tags(facts), ["ResponseReceived", "NavigationEnded"])
+      assert.strictEqual(facts.at(-1)?._tag, "UserContextAdded")
+    }).pipe(Effect.scoped))
+
+  it.effect("releases a held document response when its session loses events", () =>
+    Effect.gen(function*() {
+      const { commit, facts, state, target } = yield* pendingDocument()
+      commit()
+      // What the session discarded may have been the response's ExtraInfo or its end
+      Targets.lost(state, target.session)
+      state.buffer.emit({ _tag: "UserContextAdded", context: state.defaultContext, isDefault: true })
+      yield* state.buffer.flush
+      assert.deepStrictEqual(tags(facts), ["ResponseReceived", "DocumentCommitted", "NavigationEnded"])
+      assert.strictEqual(facts.at(-1)?._tag, "UserContextAdded")
+    }).pipe(Effect.scoped))
+
   it.effect("reports a held document response before its commit when its page ends", () =>
     Effect.gen(function*() {
       const { facts, page, state } = yield* committedAhead()
