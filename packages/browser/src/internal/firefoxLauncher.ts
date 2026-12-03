@@ -34,7 +34,9 @@ export interface Settings {
   readonly profilePrefs?: Prefs | undefined
   /** The caller's preferences, written after every other, so their values win. */
   readonly prefs?: Prefs | undefined
-  /** Added after ours. */
+  /**
+   * Added after ours. A `--remote-debugging-port` here replaces ours, `=0`, so Firefox listens on the caller's port.
+   */
   readonly args?: ReadonlyArray<string> | undefined
   /** Passes `--remote-allow-system-access`, opening the privileged channel the BiDi adapter uses. @default false */
   readonly allowSystemAccess?: boolean | undefined
@@ -59,10 +61,26 @@ export interface Options extends Settings {
   readonly executablePath: string
 }
 
-/** The arguments a launch passes. */
+/**
+ * The debugging port arguments set, if any: `--remote-debugging-port` or `-remote-debugging-port`, with `=N`, a
+ * separate `N`, or no value, which Firefox takes as 9222.
+ */
+export const debuggingPort = (args: ReadonlyArray<string>): string | undefined => {
+  const index = args.findIndex((arg) => /^--?remote-debugging-port(=|$)/.test(arg))
+  if (index === -1) return undefined
+  const [, value] = args[index]!.split(/=(.*)/s)
+  if (value !== undefined) return value
+  const next = args[index + 1]
+  return next !== undefined && /^\d+$/.test(next) ? next : "9222"
+}
+
+/**
+ * The arguments a launch passes. Firefox takes the first `--remote-debugging-port` it's given, so ours, `=0`, which
+ * lets Firefox pick a free port, is left out when the caller's `args` set one.
+ */
 export const argsFor = (options: Settings, profile: string): ReadonlyArray<string> => [
   ...(options.headless ?? true ? ["--headless"] : []),
-  "--remote-debugging-port=0",
+  ...(debuggingPort(options.args ?? []) === undefined ? ["--remote-debugging-port=0"] : []),
   "--no-remote",
   ...(options.allowSystemAccess === true ? ["--remote-allow-system-access"] : []),
   "--profile",
@@ -192,9 +210,14 @@ export const launch = Effect.fnUntraced(function*(options: Options) {
     BrowserClock.onLive
   )
   if (Option.isNone(listening)) {
+    const port = debuggingPort(options.args ?? [])
     return yield* Launch.notReady(
       launched,
-      `It didn't report a WebDriver BiDi endpoint within ${Duration.format(Duration.fromInputUnsafe(timeout))}`,
+      `It didn't report a WebDriver BiDi endpoint within ${Duration.format(Duration.fromInputUnsafe(timeout))}${
+        port === undefined
+          ? ""
+          : `; Firefox exits when it can't listen on port ${port}, which args set, as when another process listens there`
+      }`,
       deadline
     )
   }

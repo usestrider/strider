@@ -426,6 +426,22 @@ describe("Chromium launcher", () => {
         assert.notInclude(ChromiumLauncher.argsFor({ headless: false }, "/p", "pipe"), pointer)
       }))
 
+    it.effect("leaves out its own debugging port when launching with a port and the caller's args set one", () =>
+      Effect.sync(() => {
+        for (const arg of ["--remote-debugging-port=9470", "-remote-debugging-port=9470"]) {
+          const args = ChromiumLauncher.argsFor({ args: [arg] }, "/p", "port")
+          assert.include(args, arg)
+          assert.notInclude(args, "--remote-debugging-port=0", arg)
+          assert.include(ChromiumLauncher.argsFor({ args: [arg] }, "/p", "pipe"), "--remote-debugging-pipe", arg)
+        }
+        assert.strictEqual(ChromiumLauncher.debuggingPort(["--lang=de", "-remote-debugging-port=9470"]), "9470")
+        assert.include(ChromiumLauncher.argsFor({}, "/p", "port"), "--remote-debugging-port=0")
+        assert.include(
+          ChromiumLauncher.argsFor({ args: ["--remote-debugging-address=0.0.0.0"] }, "/p", "port"),
+          "--remote-debugging-port=0"
+        )
+      }))
+
     it.effect("hides infobars in the automation and concurrent profiles, not the stock one", () =>
       Effect.sync(() => {
         for (const profile of ["automation", "concurrent"] as const) {
@@ -955,6 +971,36 @@ describe("Firefox launcher", () => {
           )
           assert.strictEqual(FirefoxLauncher.userJs(FirefoxLauncher.profilePrefs.stock), "")
           assert.include(FirefoxLauncher.argsFor({}, "/p"), "--headless")
+        }))
+
+      it.effect("leaves out its own debugging port when the caller's args set one", () =>
+        Effect.sync(() => {
+          const forms = [
+            ["--remote-debugging-port=9470"],
+            ["-remote-debugging-port=9470"],
+            ["--remote-debugging-port", "9470"],
+            ["-remote-debugging-port", "9470"],
+            ["--remote-debugging-port"],
+            ["-remote-debugging-port"]
+          ]
+          for (const args of forms) {
+            const all = FirefoxLauncher.argsFor({ args }, "/p")
+            assert.notInclude(all, "--remote-debugging-port=0", args.join(" "))
+            assert.deepStrictEqual(all.slice(-args.length - 1, -1), args)
+          }
+          assert.deepStrictEqual(forms.map(FirefoxLauncher.debuggingPort), [
+            "9470",
+            "9470",
+            "9470",
+            "9470",
+            "9222",
+            "9222"
+          ])
+          assert.include(FirefoxLauncher.argsFor({}, "/p"), "--remote-debugging-port=0")
+          assert.include(
+            FirefoxLauncher.argsFor({ args: ["--remote-debugging-portal"] }, "/p"),
+            "--remote-debugging-port=0"
+          )
         }))
 
       it.effect("allows system access only when the launch asks for it", () =>

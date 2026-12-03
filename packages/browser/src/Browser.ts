@@ -451,6 +451,16 @@ export interface LaunchOptions {
   /**
    * Extra command-line arguments, added after the profile's.
    *
+   * **Details**
+   *
+   * On Chromium and Firefox, a `--remote-debugging-port=N` here sets the port the browser listens on for debugging
+   * clients, in place of the free one it would otherwise pick, so another client can connect to it at a known port.
+   *
+   * **Gotchas**
+   *
+   * Firefox serves one WebDriver BiDi session at a time, and Strider holds it, so another client can connect to that
+   * port but can't start a session of its own while the browser is open.
+   *
    * @default none
    */
   readonly args?: ReadonlyArray<string> | undefined
