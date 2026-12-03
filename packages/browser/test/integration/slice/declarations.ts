@@ -1128,6 +1128,27 @@ export const declarations = (
           }))
         }), timeout)
 
+      // A changed status is sent with its own phrase and the response's headers, which Chromium needs both of
+      it.effect("continues a response with only an unassigned status where the backend can", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const changes = yield* supports("interception.responseHeaders")
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.route(`${origin}/json*`, () =>
+              Route.continueWith({ status: 430 }), { phase: "response" })
+            const result = yield* run(
+              page,
+              origin,
+              `return fetch('/json').then(async (r) => [r.status, r.statusText, r.headers.get('x-test'), await r.text()])`
+            )
+            assert.deepStrictEqual(
+              result,
+              changes ? [430, "Unknown", "yes", `{"hello":"world"}`] : [200, "OK", "yes", `{"hello":"world"}`]
+            )
+          }))
+        }), timeout)
+
       it.effect("routes an exact origin written without its trailing slash", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
