@@ -31,6 +31,18 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         if (params.isBlocked) state.buffer.later(continued(state, "request", data.request))
         return
       }
+      if (
+        request === undefined &&
+        (state.siteIcons.has(data.request) ||
+          (data.initiatorType === null && data.destination === "image" && params.navigation === null &&
+            Urls.siteIcon(data.url, navigableOf(state, params.context)?.document?.url)))
+      ) {
+        // The browser's own ask for the site's icon, or a redirect of it: not the page's request, so it goes on unseen
+        state.siteIcons.add(data.request)
+        if (state.siteIcons.size > 500) state.siteIcons.delete(state.siteIcons.values().next().value!)
+        if (params.isBlocked) state.buffer.later(continued(state, "request", data.request))
+        return
+      }
       if (request !== undefined && params.redirectCount > request.redirects) {
         // The earlier hop's id stays, so a body read for it says it was a redirect (QUIRKS.md, Q39)
         const previous = request.finished
@@ -119,7 +131,9 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     .on(Network.responseStarted, (params, { state }) => {
       const request = state.requests.get(params.request.request)
       if (request === undefined) {
-        if (params.isBlocked && Urls.answeredLocally(params.request.url)) {
+        if (
+          params.isBlocked && (Urls.answeredLocally(params.request.url) || state.siteIcons.has(params.request.request))
+        ) {
           state.buffer.later(continued(state, "response", params.request.request))
         }
         return
@@ -159,6 +173,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     .on(Network.responseCompleted, (params, { state }) => {
       ;(state.contextsByBidi.get(params.userContext ?? "") ?? navigableOf(state, params.context)?.context)
         ?.proxyAttempts?.delete(params.request.request)
+      // A redirect the browser follows goes on with the same id
+      if (![301, 302, 303, 307, 308].includes(params.response.status)) state.siteIcons.delete(params.request.request)
       const request = state.requests.get(params.request.request)
       if (request === undefined) return
       if (request.navigable?.context.requestSizes && !request.fulfilled) {
@@ -188,6 +204,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     })
     .on(Network.fetchError, (params, { state }) => {
       Carry.drop(state, params.request.request)
+      state.siteIcons.delete(params.request.request)
       ;(state.contextsByBidi.get(params.userContext ?? "") ?? navigableOf(state, params.context)?.context)
         ?.proxyAttempts?.delete(params.request.request)
       const request = state.requests.get(params.request.request)

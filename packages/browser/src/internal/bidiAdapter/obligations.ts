@@ -154,6 +154,10 @@ export const register = (handlers: Kit.Handlers<Event>) =>
   handlers
     .on(Network.authRequired, (params, { state }) => {
       const request = state.requests.get(params.request.request)
+      if (request === undefined && params.isBlocked && state.siteIcons.has(params.request.request)) {
+        // The browser's own ask for the site's icon: no route sees it, so the browser answers its challenge as it would
+        return void state.buffer.later(continued(state, "auth", params.request.request, "server"))
+      }
       if (request === undefined || !params.isBlocked) return
       const context = state.contextsByBidi.get(params.userContext ?? "") ?? navigableOf(state, params.context)?.context
       const proxyHeader = params.response.headers.find((header) => header.name.toLowerCase() === "proxy-authenticate")

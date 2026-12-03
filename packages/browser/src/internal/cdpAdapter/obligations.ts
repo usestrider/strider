@@ -107,14 +107,32 @@ const onlyForWorkerScripts = (state: State, target: TargetEntry, params: Fetch.R
   )
 }
 
+/**
+ * Whether a pause is of the browser's own ask for the site's icon (`Urls.siteIcon`), or of a later hop of one. A pause
+ * names no initiator, and can come before its request's `Network` event, so it is known by the type that event gives
+ * it, which a page's own `fetch` or `<img>` never has.
+ */
+const siteIcon = (
+  state: State,
+  target: TargetEntry,
+  params: {
+    readonly request: Network.Request
+    readonly resourceType: string
+    readonly frameId?: string | undefined
+    readonly networkId?: string | undefined
+  }
+) =>
+  (params.networkId !== undefined && state.unreported.has(requestKey(target, params.networkId))) ||
+  (params.resourceType === "Other" && Urls.siteIcon(params.request.url, frameOf(state, params.frameId)?.document?.url))
+
 const paused = (state: State, target: TargetEntry, params: Fetch.RequestPausedParams): void => {
   if (onlyForWorkerScripts(state, target, params)) {
     // Not a request a route wants, so no route, event or attribution sees it
     state.buffer.later(Fetch.continueRequest({ requestId: params.requestId }).pipe(Protocol.on(target.session)))
     return
   }
-  if (Urls.answeredLocally(params.request.url)) {
-    // Not a request, so no route sees it
+  if (Urls.answeredLocally(params.request.url) || siteIcon(state, target, params)) {
+    // Not a request of the page's, so no route sees it
     const on = Protocol.on(target.session)
     state.buffer.later(
       params.responseStatusCode !== undefined || params.responseErrorReason !== undefined
@@ -256,8 +274,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     })
     .on(Fetch.authRequired, (params, { state, target }) => {
       if (target === undefined) return
-      if (Urls.answeredLocally(params.request.url)) {
-        // Not a request, so no route sees it
+      if (Urls.answeredLocally(params.request.url) || siteIcon(state, target, params)) {
+        // Not a request of the page's, so no route sees it
         state.buffer.later(
           Fetch.continueWithAuth({ requestId: params.requestId, authChallengeResponse: { response: "Default" } })
             .pipe(Protocol.on(target.session))

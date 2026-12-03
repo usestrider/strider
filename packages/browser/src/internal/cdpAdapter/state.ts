@@ -491,8 +491,12 @@ export interface State extends Kit.Ending {
   readonly credentialsAttempted: Map<string, Set<string>>
   /** ExtraInfo that came before its request, by request key; a few hundred at most. */
   readonly earlyHeaders: Map<string, Array<ExtraInfo>>
-  /** Requests the browser answers itself (`data:`, `blob:`), by request key, until they end: their ExtraInfo is dropped; a few hundred at most. */
-  readonly answeredLocally: Set<string>
+  /**
+   * Requests the model doesn't report, by request key, until they end: those the browser answers itself (`data:`,
+   * `blob:`) and its own asks for a site's icon (`Urls.siteIcon`). Their ExtraInfo, redirects and pauses are dropped
+   * too; a few hundred at most.
+   */
+  readonly unreported: Set<string>
   /** Requests a route failed, by their `Network` key: an abort a route made has nothing after it to end it. */
   readonly routeFailed: Set<string>
   /**
@@ -602,7 +606,7 @@ export const make = (options: {
     bodyStreams: new Set(),
     credentialsAttempted: new Map(),
     earlyHeaders: new Map(),
-    answeredLocally: new Set(),
+    unreported: new Set(),
     routeFailed: new Set(),
     carried: new Map(),
     obligations: new Map(),

@@ -310,6 +310,11 @@ export interface State extends Kit.Ending {
   readonly workerPages: Map<RealmEntry, NavigableEntry>
   readonly navigations: Map<string, NavigationEntry>
   readonly requests: Map<string, RequestEntry>
+  /**
+   * The browser's own requests for a site's icon (`Urls.siteIcon`), by BiDi id, until they end, so their redirects and
+   * pauses go on unreported too; a few hundred at most.
+   */
+  readonly siteIcons: Set<string>
   readonly hops: Map<NetworkRequest.HopId, RequestEntry>
   /** Retires a finished request by its BiDi id: finished requests stay answerable while there is room (Q177). */
   readonly retire: (key: string) => void
@@ -413,6 +418,7 @@ export const make = (options: {
     workerPages: new Map(),
     navigations: new Map(),
     requests,
+    siteIcons: new Set(),
     hops,
     retire: Retired.make((key: string) => {
       const request = requests.get(key)
