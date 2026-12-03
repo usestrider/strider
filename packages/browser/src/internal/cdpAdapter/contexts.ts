@@ -36,8 +36,8 @@ import {
   type FrameEntry,
   frameOf,
   keepEndedFramesIfDeclared,
-  pageNow,
   type PageEntry,
+  pageNow,
   pageOf,
   type State,
   type TargetEntry
