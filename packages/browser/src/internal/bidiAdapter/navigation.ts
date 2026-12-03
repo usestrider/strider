@@ -142,7 +142,12 @@ const committed = (state: State, navigable: NavigableEntry, params: BrowsingCont
   const bidi = params.navigation ?? `committed:${navigable.bidi}:${url}`
   // A duplicate commit for the current document is not another document or outcome; the same identity committing
   // another URL is (see the earlier error page below).
-  if (navigable.document?.navigation === bidi && navigable.document.url === url) return
+  // Firefox 158 commits each of a page's own same-URL navigations (`location.href = location.href`) under the
+  // identity of the navigation before it, with no start, so only a commit at the same time is the same document.
+  if (
+    navigable.document?.navigation === bidi && navigable.document.url === url &&
+    (navigable.document.committedAt === undefined || navigable.document.committedAt === params.timestamp)
+  ) return
   const isError = errorPage(url)
   const known = state.navigations.get(bidi)
   const bound = navigable.commandNavigations.has(bidi)
