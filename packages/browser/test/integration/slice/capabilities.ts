@@ -61,6 +61,16 @@ export const responseRouteInFlight: Readonly<Record<"Chromium" | "Firefox" | "We
 }
 
 /**
+ * Whether the browser asks for a document's `/favicon.ico` on its own after a load that declares no icon: stock
+ * WebKit's MiniBrowser doesn't.
+ */
+export const fetchesSiteIcon: Readonly<Record<"Chromium" | "Firefox" | "WebKit", boolean>> = {
+  Chromium: true,
+  Firefox: true,
+  WebKit: false
+}
+
+/**
  * Whether a page's second fetch of a cacheable URL, with no route in force, is answered from the HTTP cache: stock
  * WebKit's MiniBrowser sends it to the server again.
  */

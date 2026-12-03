@@ -4,7 +4,7 @@
  * the cases around it that the design says how to handle.
  */
 import { assert, describe, layer } from "@effect/vitest"
-import { Browser, Deadline, Expect, Locator, NetworkRequest, PageNavigation } from "@usestrider/browser"
+import { Browser, Deadline, Expect, Locator, NetworkRequest, PageNavigation, Route } from "@usestrider/browser"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
@@ -14,7 +14,7 @@ import * as Schedule from "effect/Schedule"
 import * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
 import { site } from "../adapter/harness.ts"
-import { cachesFetches, endsUnloadablePageNavigation, reloadAsksFramesForFresh } from "./capabilities.ts"
+import { cachesFetches, endsUnloadablePageNavigation, fetchesSiteIcon, reloadAsksFramesForFresh } from "./capabilities.ts"
 import * as SharedContext from "./sharedContext.ts"
 
 const timeout = 60_000
@@ -371,6 +371,38 @@ export const slice = (
             // A request to the site after the load marks the end of what the page reported
             yield* page.evaluateInMainWorld((url) => void fetch(url, { mode: "no-cors" }).catch(() => {}), sentinel)
             assert.deepStrictEqual(Array.from(yield* Fiber.join(collected)), [sentinel])
+          }))
+        }), timeout)
+
+      it.effect("reports no request for the browser's own /favicon.ico, and does for the page's", () =>
+        Effect.gen(function*() {
+          const served = yield* site
+          const url = `${served.origin}/fixture?html=${encodeURIComponent("<p>no icon declared</p>")}`
+          const icon = `${served.origin}/favicon.ico`
+          const sentinel = `${served.origin}/json?after=icon`
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            const routed: Array<string> = []
+            yield* page.route("**/favicon.ico", ({ request }) =>
+              Effect.sync(() => routed.push(request.url)).pipe(Effect.andThen(Route.fallthrough)))
+            const requests = yield* NetworkRequest.stream(page)
+            const collected = yield* requests.pipe(
+              Stream.map((request) => request.url),
+              Stream.takeUntil((url) => url === sentinel),
+              Stream.runCollect,
+              Effect.forkChild
+            )
+            yield* page.goto(url, { waitUntil: "load" })
+            // The site answers the icon, so a browser that asks for one has asked before the page's own fetch
+            if (fetchesSiteIcon[name as keyof typeof fetchesSiteIcon] ?? true) {
+              yield* served.requested("/favicon.ico").pipe(Deadline.within("5 seconds"))
+            }
+            yield* page.evaluateInMainWorld(async ([icon, sentinel]) => {
+              await fetch(icon)
+              void fetch(sentinel).catch(() => {})
+            }, [icon, sentinel] as const)
+            assert.deepStrictEqual(Array.from(yield* Fiber.join(collected)), [url, icon, sentinel])
+            assert.deepStrictEqual(routed, [icon])
           }))
         }), timeout)
 
