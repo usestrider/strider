@@ -29,6 +29,7 @@ import * as Contexts from "../src/internal/cdpAdapter/contexts.ts"
 import * as Declare from "../src/internal/cdpAdapter/declare.ts"
 import * as Evaluation from "../src/internal/cdpAdapter/evaluation.ts"
 import * as CdpInput from "../src/internal/cdpAdapter/input.ts"
+import * as Navigation from "../src/internal/cdpAdapter/navigation.ts"
 import * as Network from "../src/internal/cdpAdapter/network.ts"
 import * as Obligations from "../src/internal/cdpAdapter/obligations.ts"
 import * as Responses from "../src/internal/cdpAdapter/responses.ts"
@@ -279,6 +280,62 @@ const landedAs = (served?: { readonly hasExtraInfo: boolean; readonly fromDiskCa
 })
 
 const landed = landedAs()
+
+describe("CdpAdapter headers of a document response", () => {
+  // Chromium can send a document response's ExtraInfo, with its `Set-Cookie`, after the document commits: seen on
+  // macOS Chrome for Testing 155, where `responseReceivedExtraInfo` came 11 ms after `Page.frameNavigated`
+  it.effect("gives a document its Set-Cookie when the ExtraInfo comes after the commit", () =>
+    Effect.gen(function*() {
+      const { facts, state, target } = yield* withPage()
+      const handlers = Navigation.register(Network.register(Kit.handlers<State.Event>()))
+      const event = { state, target, received: 0 }
+      const url = `${origin}/cookie`
+      handlers.apply("Page.frameStartedNavigating", {
+        frameId: "T1",
+        url,
+        loaderId: "L1",
+        navigationType: "differentDocument"
+      }, event)
+      handlers.apply("Network.requestWillBeSent", {
+        ...sent(url),
+        requestId: "L1",
+        documentURL: url,
+        initiator: { type: "other" },
+        type: "Document"
+      }, event)
+      handlers.apply("Network.responseReceived", {
+        ...landed,
+        requestId: "L1",
+        type: "Document",
+        response: { ...landed.response, url, headers: { "content-type": "text/html" }, mimeType: "text/html" }
+      }, event)
+      handlers.apply("Page.frameNavigated", {
+        frame: {
+          id: "T1",
+          loaderId: "L1",
+          url,
+          domainAndRegistry: "",
+          securityOrigin: origin,
+          mimeType: "text/html",
+          secureContextType: "InsecureScheme",
+          crossOriginIsolatedContextType: "NotIsolated",
+          gatedAPIFeatures: []
+        },
+        type: "Navigation"
+      }, event)
+      handlers.apply("Network.requestWillBeSentExtraInfo", { ...sentAs({}), requestId: "L1" }, event)
+      handlers.apply("Network.responseReceivedExtraInfo", {
+        ...received(200, { "content-type": "text/html", "set-cookie": "flavor=oat; Path=/" }),
+        requestId: "L1"
+      }, event)
+      yield* state.buffer.flush
+      const committed = facts.findIndex((fact) => fact._tag === "DocumentCommitted")
+      const responses = facts.flatMap((fact) => fact._tag === "ResponseReceived" ? [fact.response] : [])
+      assert.notStrictEqual(committed, -1)
+      assert.strictEqual(responses.length, 1)
+      assert.strictEqual(responses[0]!.headers["set-cookie"], "flavor=oat; Path=/")
+    }).pipe(Effect.scoped))
+})
 
 describe("CDP events after a locally answered request", () => {
   it.effect("does not retain extra headers after dropping a request", () =>
