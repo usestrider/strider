@@ -103,43 +103,55 @@ const settlesReadable = Effect.fnUntraced(function*(file: Effect.Effect<string, 
 
 describe("Firefox video file", () => {
   layer(launched, { excludeTestServices: true })((it) => {
-    it.effect("settles the file when the page closes while the recording scope stays open", () =>
-      Effect.gen(function*() {
-        const target = path.join(yield* directory, "closed.webm")
-        const page = yield* Browser.newPage()
-        yield* page.goto(drawing, { waitUntil: "load" })
-        const recording = yield* page.capability(Capability.Video, { path: target })
-        yield* Effect.sleep("800 millis")
-        yield* page.close()
-        yield* settlesReadable(recording.file, "Page closed inside the scope")
-      }), 60_000)
-
-    it.effect("hands back a readable file, or fails, when the page closed before the recording scope", () =>
-      Effect.gen(function*() {
-        const target = path.join(yield* directory, "closed-first.webm")
-        const recording = yield* Effect.scoped(Effect.gen(function*() {
+    it.effect(
+      "settles the file when the page closes while the recording scope stays open",
+      () =>
+        Effect.gen(function*() {
+          const target = path.join(yield* directory, "closed.webm")
           const page = yield* Browser.newPage()
           yield* page.goto(drawing, { waitUntil: "load" })
-          return yield* Effect.scoped(Effect.gen(function*() {
-            const recording = yield* page.capability(Capability.Video, { path: target })
-            yield* Effect.sleep("800 millis")
-            yield* page.close()
-            return recording
-          }))
-        }))
-        yield* settlesReadable(recording.file, "Page closed before the scope")
-      }), 60_000)
+          const recording = yield* page.capability(Capability.Video, { path: target })
+          yield* Effect.sleep("800 millis")
+          yield* page.close()
+          yield* settlesReadable(recording.file, "Page closed inside the scope")
+        }),
+      60_000
+    )
 
-    it.effect("hands back a readable file, or fails, when the recording stops before its first frame", () =>
-      Effect.gen(function*() {
-        const target = path.join(yield* directory, "still.webm")
-        const recording = yield* Effect.scoped(Effect.gen(function*() {
-          const page = yield* Browser.newPage()
-          yield* page.goto("data:text/html,<p>still</p>", { waitUntil: "load" })
-          return yield* Effect.scoped(page.capability(Capability.Video, { path: target }))
-        }))
-        yield* settlesReadable(recording.file, "Stopped before the first frame")
-      }), 60_000)
+    it.effect(
+      "hands back a readable file, or fails, when the page closed before the recording scope",
+      () =>
+        Effect.gen(function*() {
+          const target = path.join(yield* directory, "closed-first.webm")
+          const recording = yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* Browser.newPage()
+            yield* page.goto(drawing, { waitUntil: "load" })
+            return yield* Effect.scoped(Effect.gen(function*() {
+              const recording = yield* page.capability(Capability.Video, { path: target })
+              yield* Effect.sleep("800 millis")
+              yield* page.close()
+              return recording
+            }))
+          }))
+          yield* settlesReadable(recording.file, "Page closed before the scope")
+        }),
+      60_000
+    )
+
+    it.effect(
+      "hands back a readable file, or fails, when the recording stops before its first frame",
+      () =>
+        Effect.gen(function*() {
+          const target = path.join(yield* directory, "still.webm")
+          const recording = yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* Browser.newPage()
+            yield* page.goto("data:text/html,<p>still</p>", { waitUntil: "load" })
+            return yield* Effect.scoped(page.capability(Capability.Video, { path: target }))
+          }))
+          yield* settlesReadable(recording.file, "Stopped before the first frame")
+        }),
+      60_000
+    )
 
     it.effect("writes a duration into a finished file", () =>
       Effect.gen(function*() {
@@ -156,27 +168,34 @@ describe("Firefox video file", () => {
         }))
         const read = probe(file)
         const packets: Array<{ pts_time?: string }> = read.packets ?? []
-        console.log("Finished file", JSON.stringify({
-          format: read.format,
-          packets: packets.length,
-          firstPts: packets[0]?.pts_time,
-          lastPts: packets.at(-1)?.pts_time
-        }))
+        console.log(
+          "Finished file",
+          JSON.stringify({
+            format: read.format,
+            packets: packets.length,
+            firstPts: packets[0]?.pts_time,
+            lastPts: packets.at(-1)?.pts_time
+          })
+        )
         assert.isAbove(Number(read.format?.duration ?? 0), 0, `format.duration is ${read.format?.duration}`)
       }), 60_000)
   })
 
-  it.live("settles the file when the browser closes while the recording scope stays open", () =>
-    Effect.gen(function*() {
-      const target = path.join(yield* directory, "browser-closed.webm")
-      yield* Effect.gen(function*() {
-        const browser = yield* Browser.Browser
-        const page = yield* Browser.newPage()
-        yield* page.goto(drawing, { waitUntil: "load" })
-        const recording = yield* page.capability(Capability.Video, { path: target })
-        yield* Effect.sleep("800 millis")
-        yield* browser.close
-        yield* settlesReadable(recording.file, "Browser closed inside the scope")
-      }).pipe(Effect.provide(launched))
-    }).pipe(Effect.scoped), 60_000)
+  it.live(
+    "settles the file when the browser closes while the recording scope stays open",
+    () =>
+      Effect.gen(function*() {
+        const target = path.join(yield* directory, "browser-closed.webm")
+        yield* Effect.gen(function*() {
+          const browser = yield* Browser.Browser
+          const page = yield* Browser.newPage()
+          yield* page.goto(drawing, { waitUntil: "load" })
+          const recording = yield* page.capability(Capability.Video, { path: target })
+          yield* Effect.sleep("800 millis")
+          yield* browser.close
+          yield* settlesReadable(recording.file, "Browser closed inside the scope")
+        }).pipe(Effect.provide(launched))
+      }).pipe(Effect.scoped),
+    60_000
+  )
 })
