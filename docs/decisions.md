@@ -498,6 +498,14 @@ end of a list. Both it and `first` match nothing on an empty list. Rejected: cou
 end, which makes the same index mean something different from Effect's collections, and rejecting `last`
 along with negative indexing, which removes a useful selection.
 
+**A CSS locator's combinators cross open shadow boundaries.** `>` and the descendant combinator step from a shadow
+root's top-level element to its host, so `my-host > .child` and `section .child` find content in a host's shadow
+tree, as Playwright's CSS engine does; `+` and `~` stay among the siblings of one tree, and a pseudo-class's argument
+keeps the browser's own meaning within one tree. The engine matches a selector's last compound in each root and tests
+the ones to its left with the browser's `matches`, so each compound keeps the browser's grammar. Rejected: running
+the whole selector natively in each root, which can't relate a host to its shadow content, so a selector written
+across the boundary matches nothing; and a CSS parser of Strider's own, which would trail the browsers' grammar.
+
 **Locator diagnostics preserve the selection the caller wrote.** The step model keeps `First`, `Last`, and
 `Nth` separately, so errors and traces say `nth(0)`, `nth(-1)`, `first`, or `last` without guessing from an
 index. Rejected: canonicalizing `nth(0)` to `first` and `nth(-1)` to `last`, which hides the call a user
