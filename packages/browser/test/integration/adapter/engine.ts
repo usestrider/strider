@@ -3100,6 +3100,71 @@ export const engine = (backend: Backend) =>
             assert.deepStrictEqual(textbox.children, [])
           }), timeout)
 
+        it.effect("snapshot text keeps display contents transparent to inline text", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(backend, `<span>One<span style="display:contents">Two</span>Three</span>`)
+            const snapshot = yield* send({ op: "snapshot", steps: null, interactivity: false, depth: null })
+            assert(snapshot._tag === "Snapshot")
+            assert.deepStrictEqual(
+              snapshot.root.children.map((child) =>
+                child.name
+              ),
+              [
+                { _tag: "Accessible", value: "OneTwoThree" }
+              ]
+            )
+          }), timeout)
+
+        it.effect("snapshot text puts a block boundary after its owned inline content", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<div aria-owns="owned">One</div><span>Three</span><span id="owned">Two</span>`
+            )
+            const snapshot = yield* send({ op: "snapshot", steps: null, interactivity: false, depth: null })
+            assert(snapshot._tag === "Snapshot")
+            assert.deepStrictEqual(
+              snapshot.root.children.map((child) =>
+                child.name
+              ),
+              [
+                { _tag: "Accessible", value: "OneTwo Three" }
+              ]
+            )
+          }), timeout)
+
+        it.effect("snapshot inferred text excludes the hidden content of closed details", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<div tabindex="0"><details><summary>Summary</summary>Hidden</details></div>`
+            )
+            const snapshot = yield* send({
+              op: "snapshot",
+              steps: [{ _tag: "Css", selector: "div" }],
+              interactivity: true,
+              depth: 0
+            })
+            assert(snapshot._tag === "Snapshot")
+            assert.deepStrictEqual(snapshot.root.name, { _tag: "Inferred", value: "Summary", from: "text" })
+          }), timeout)
+
+        it.effect("snapshot nearby labels exclude the hidden content of closed details", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<details><summary>Summary</summary>Hidden</details><div tabindex="0"></div>`
+            )
+            const snapshot = yield* send({
+              op: "snapshot",
+              steps: [{ _tag: "Css", selector: "div" }],
+              interactivity: true,
+              depth: 0
+            })
+            assert(snapshot._tag === "Snapshot")
+            assert.deepStrictEqual(snapshot.root.name, { _tag: "Inferred", value: "Summary", from: "nearbyLabel" })
+          }), timeout)
+
         it.effect("snapshot names show a non-breaking space as a space, and names keep it", () =>
           Effect.gen(function*() {
             const { send } = yield* open(backend, `<button data-t>a&nbsp;b</button>`)
