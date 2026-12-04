@@ -56,7 +56,7 @@ const html = (response: http.ServerResponse, body: string, status = 200) => {
   response.end(body)
 }
 
-/** The responses `/unended` has sent its whole body for, without ending, by their query. */
+/** The responses `/unended` has sent its whole body for, and `/stalled` nothing of, without ending, by their query. */
 const unended = new Map<string, http.ServerResponse>()
 
 const routes: Record<string, Route> = {
@@ -289,6 +289,10 @@ const routes: Record<string, Route> = {
   "/unended": (request, response) => {
     response.writeHead(200, { "content-type": "text/html; charset=utf-8" })
     response.write(`<title>unended</title><!--${" ".repeat(4096)}-->`)
+    unended.set(new URL(request.url ?? "/", "http://site").search, response)
+  },
+  // A document whose server answers nothing until the site is asked for `/end` with the same query
+  "/stalled": (request, response) => {
     unended.set(new URL(request.url ?? "/", "http://site").search, response)
   },
   "/end": (request, response) => {

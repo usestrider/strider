@@ -253,6 +253,33 @@ export const conformance = (backend: Backend) =>
             yield* Effect.promise(() => fetch(`${world.site.origin}/end${query}`))
           }), timeout)
 
+        it.effect("ends a navigation another command replaces before its response as superseded by that one", () =>
+          Effect.gen(function*() {
+            const world = yield* setup(backend)
+            const { page } = yield* newPage(world)
+            const query = `?${crypto.randomUUID()}`
+            // The server answers the first document nothing until the case ends
+            yield* Effect.addFinalizer(() =>
+              Effect.promise(() =>
+                fetch(`${world.site.origin}/end${query}`)
+              )
+            )
+            // Chromium answers a navigate command only once the document's response starts
+            yield* world.adapter.navigate(page, `${world.site.origin}/stalled${query}`, {
+              referrer: Option.none(),
+              referrerPolicy: Option.none()
+            }).pipe(Effect.ignore, Effect.forkScoped)
+            const first = yield* world.facts.when(
+              "NavigationStarted",
+              (fact) => fact.navigable === page && fact.url.endsWith(`/stalled${query}`)
+            )
+            yield* world.facts.when("RequestSent", (fact) => fact.request.url.endsWith(`/stalled${query}`))
+            const next = yield* goto(world, page, `${world.site.origin}/hello`)
+            assert.strictEqual(next.outcome._tag, "Committed")
+            const ended = yield* world.facts.when("NavigationEnded", (fact) => fact.navigation === first.navigation)
+            assert.deepStrictEqual(ended.outcome, { _tag: "Superseded", by: next.navigation })
+          }), timeout)
+
         it.effect("reports same-document navigations with the document they changed", () =>
           Effect.gen(function*() {
             const world = yield* setup(backend)
