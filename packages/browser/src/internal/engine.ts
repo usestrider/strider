@@ -1531,9 +1531,9 @@ export function engine(render: (root: SnapNode) => string) {
     "treeitem"
   ])
 
+  // A form or section is a landmark only when an author names it with ARIA; a title alone doesn't make one.
   const hasAccessibleNameAttribute = (element: Element): boolean =>
-    (dom.getAttribute(element, "aria-label") ?? "").trim() !== "" || dom.hasAttribute(element, "aria-labelledby") ||
-    (dom.getAttribute(element, "title") ?? "").trim() !== ""
+    (dom.getAttribute(element, "aria-label") ?? "").trim() !== "" || dom.hasAttribute(element, "aria-labelledby")
 
   // HTML integer parsing only needs to succeed here: ASCII whitespace, optional sign, then a digit.
   // Trailing text is ignored; Number/trim accept different inputs (notably non-ASCII whitespace).
@@ -1615,9 +1615,14 @@ export function engine(render: (root: SnapNode) => string) {
   ])
 
   const inputRole = (input: HTMLInputElement): string | null => {
-    const list = dom.hasAttribute(input, "list")
+    // A suggestion list makes a combobox only when its id names a datalist in the input's tree.
+    const listId = dom.getAttribute(input, "list")
+    const datalist = listId === null || listId === "" ? null : byId(input, listId)
+    const list = datalist !== null && dom.localName(datalist) === "datalist"
+    // An unsupported type, such as week or month where a browser has no picker for it, reads as "text".
     switch (input.type) {
       case "button":
+      case "file":
       case "image":
       case "reset":
       case "submit":
@@ -1637,16 +1642,62 @@ export function engine(render: (root: SnapNode) => string) {
       case "text":
       case "url":
         return list ? "combobox" : "textbox"
+      case "date":
+      case "datetime-local":
+      case "month":
+      case "time":
+      case "week":
+        return "textbox"
       default:
         return null
     }
   }
 
+  /** The first role token the engine knows, as the `role` attribute names it; `null` for none. */
+  const explicitRole = (element: Element): string | null => {
+    for (const token of (dom.getAttribute(element, "role") ?? "").split(/\s+/)) {
+      if (KNOWN_ROLES.has(token)) return token
+    }
+    return null
+  }
+
+  const SECTIONING_TAGS = new Set(["article", "aside", "main", "nav", "section"])
+  const SECTIONING_ROLES = new Set(["article", "complementary", "main", "navigation", "region"])
+  // An ancestor scopes a header or footer when it is a sectioning element its author left without a role, or has a
+  // sectioning role of its own.
   const sectioningAncestor = (element: Element): boolean => {
     for (let current = composedParent(element); current !== null; current = composedParent(current)) {
-      if (["article", "aside", "main", "nav", "section"].includes(dom.localName(current))) return true
+      if (dom.hasAttribute(current, "role")) {
+        if (SECTIONING_ROLES.has(explicitRole(current) ?? "")) return true
+      } else if (SECTIONING_TAGS.has(dom.localName(current))) return true
     }
     return false
+  }
+
+  /** A th's role: from `scope`, or else from its row and its table. */
+  const headerCellRole = (th: Element): string | null => {
+    switch ((dom.getAttribute(th, "scope") ?? "").toLowerCase()) {
+      case "col":
+      case "colgroup":
+        return "columnheader"
+      case "row":
+      case "rowgroup":
+        return "rowheader"
+    }
+    const row = dom.parentElement(th)
+    if (row === null || dom.localName(row) !== "tr") return "columnheader"
+    const cells = Array.from(dom.children(row)).filter((each) => {
+      const tag = dom.localName(each)
+      return tag === "td" || tag === "th"
+    })
+    // A header beside data in its row heads that row.
+    if (
+      cells.some((each) => dom.localName(each) === "td" && (dom.textContent(each) ?? "").trim() !== "")
+    ) return "rowheader"
+    // A header alone in a table of one row heads nothing.
+    const table = dom.closest(row, "table")
+    if (cells.length === 1 && table !== null && (table as HTMLTableElement).rows.length === 1) return null
+    return "columnheader"
   }
 
   /** The implicit role under HTML-AAM, for the elements the engine knows; `null` for none. */
@@ -1706,7 +1757,10 @@ export function engine(render: (root: SnapNode) => string) {
       case "html":
         return "document"
       case "img":
-        return dom.getAttribute(element, "alt") === "" && !hasAccessibleNameAttribute(element) ? "presentation" : "img"
+        return dom.getAttribute(element, "alt") === "" && (dom.getAttribute(element, "title") ?? "").trim() === "" &&
+            !presentationConflict(element, "img")
+          ? "presentation"
+          : "img"
       case "input":
         return inputRole(element as HTMLInputElement)
       case "ins":
@@ -1749,6 +1803,8 @@ export function engine(render: (root: SnapNode) => string) {
         return "subscript"
       case "sup":
         return "superscript"
+      case "svg":
+        return "img"
       case "table":
         return "table"
       case "tbody":
@@ -1763,7 +1819,7 @@ export function engine(render: (root: SnapNode) => string) {
       case "textarea":
         return "textbox"
       case "th":
-        return dom.getAttribute(element, "scope") === "row" ? "rowheader" : "columnheader"
+        return headerCellRole(element)
       case "time":
         return "time"
       case "tr":
@@ -1790,12 +1846,7 @@ export function engine(render: (root: SnapNode) => string) {
   /** Shared role computation, including ARIA presentation conflict resolution and required-child inheritance. */
   const roleOf = (element: Element): string | null => {
     if (roleCache.has(element)) return roleCache.get(element)!
-    let explicit: string | null = null
-    for (const token of (dom.getAttribute(element, "role") ?? "").split(/\s+/)) {
-      if (!KNOWN_ROLES.has(token)) continue
-      explicit = token
-      break
-    }
+    const explicit = explicitRole(element)
     let role = explicit
     if (explicit === null || explicit === "none" || explicit === "presentation") {
       const implicit = implicitRole(element)
