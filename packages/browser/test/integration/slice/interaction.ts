@@ -2618,6 +2618,30 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
       }
 
       it.effect(
+        "clicks normally after a click whose mousedown removes its iframe",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<iframe srcdoc='<div id="go" style="height:40px">Go</div><script>go.addEventListener("mousedown",()=>frameElement.remove())</script>'></iframe><button id="b" style="display:block;width:100px;height:40px">Next</button><script>window.events=[];for(const type of ["mousedown","mouseup","click"])document.addEventListener(type,e=>events.push(e.type+" "+e.target.id+" "+e.buttons),true)</script>`
+            )
+            const page = yield* newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            yield* page.frame(page.locator("iframe")).locator("#go").click().pipe(Deadline.within("1 second"))
+            yield* page.locator("#b").click().pipe(Deadline.within("1 second"))
+            const events = yield* page.evaluateInMainWorld(() =>
+              (globalThis as unknown as { events: Array<string> }).events
+            )
+            // Nothing of the first click's button stays down: the next click's press is a press of the left button
+            assert.deepStrictEqual(events.filter((event) => event.includes(" b ")), [
+              "mousedown b 1",
+              "mouseup b 0",
+              "click b 0"
+            ])
+          })),
+        timeout
+      )
+
+      it.effect(
         "clicks a pointer-events none target through its pointer-events auto descendant",
         () =>
           Effect.scoped(Effect.gen(function*() {
