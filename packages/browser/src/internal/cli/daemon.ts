@@ -1607,7 +1607,8 @@ const layerOf = (
   }
   switch (browser.backend) {
     case "chromium":
-      return Chromium.layer(options)
+      // The session keeps Chromium's first tab, which `tabs` lists, unless its arguments remove the window
+      return Chromium.layer({ ...options, startupWindow: browser.args?.includes("--no-startup-window") !== true })
     case "firefox":
       return Firefox.layer(options)
     case "webkit":

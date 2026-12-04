@@ -80,6 +80,7 @@ describe("Chromium reconnect identity probes", () => {
           Effect.gen(function*() {
             const { origin, crossSite } = yield* serve
             const { launched, transport } = yield* ChromiumLauncher.launchWithPort({
+              startupWindow: true,
               executablePath: chromium.executable,
               args: ["--site-per-process"]
             })
