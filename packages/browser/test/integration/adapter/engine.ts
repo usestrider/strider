@@ -3053,6 +3053,33 @@ export const engine = (backend: Backend) =>
             assert.deepStrictEqual(namesOf(yield* send(marked)), ["States", "Go", "Send", "Tip", "Submit", "Submit"])
           }), timeout)
 
+        it.effect("button-like inputs use their associated label before their value or default", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<label for="send">Send form</label><input data-t id="send" type="submit" value="Go">
+<label for="clear">Clear form</label><input data-t id="clear" type="reset">
+<label for="run">Run action</label><input data-t id="run" type="button" value="Go">`
+            )
+            assert.deepStrictEqual(namesOf(yield* send(marked)), ["Send form", "Clear form", "Run action"])
+          }), timeout)
+
+        it.effect("an image input ignores placeholder when falling back to its default name", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(backend, `<input data-t type="image" placeholder="Wrong">`)
+            assert.deepStrictEqual(namesOf(yield* send(marked)), ["Submit"])
+          }), timeout)
+
+        it.effect("submit and reset inputs with an explicit blank value fall back to title", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<input data-t type="submit" value=" " title="Send form">
+<input data-t type="reset" value="" title="Clear form">`
+            )
+            assert.deepStrictEqual(namesOf(yield* send(marked)), ["Send form", "Clear form"])
+          }), timeout)
+
         it.effect("a summary is named by its content, then its title", () =>
           Effect.gen(function*() {
             const { send } = yield* open(
