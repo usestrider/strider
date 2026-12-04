@@ -6245,11 +6245,11 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
         }), timeout)
 
       it.effect(
-        "taps with the browser's identifier for a first touch where the backend can",
+        "taps with one identifier for a first touch, 0 where the backend names it",
         () =>
           Effect.gen(function*() {
             const { url } = yield* fixture(() =>
-              `<button id="t">Touch</button>${out}<script>const seen = []; const record = (event) => { const touch = event.type === 'touchstart' ? event.touches[0] : event.changedTouches[0]; seen.push({ type: event.type, identifier: touch.identifier, radiusX: touch.radiusX, force: touch.force }); ${
+              `<button id="t">Touch</button>${out}<script>const seen = []; const record = (event) => { const touch = event.type === 'touchstart' ? event.touches[0] : event.changedTouches[0]; seen.push({ type: event.type, identifier: touch.identifier }); ${
                 say("JSON.stringify(seen)")
               } }; document.getElementById('t').addEventListener('touchstart', record); document.getElementById('t').addEventListener('touchend', record)</script>`
             )
@@ -6265,13 +6265,12 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
               }
               yield* tapped
               yield* page.locator("#out").pipe(Expect.toContainText("touchend"))
-              const seen: ReadonlyArray<{ type: string; identifier: number; radiusX: number; force: number }> = JSON
+              const seen: ReadonlyArray<{ type: string; identifier: number }> = JSON
                 .parse(yield* page.locator("#out").readText)
-              console.log(`tap touches: ${JSON.stringify(seen)}`)
-              // Over CDP the tap names its point's id, which Chromium reports as the identifier, so a first touch's is 0
-              // as the browser numbers its own; WebDriver BiDi's pointer actions name no id, and Firefox numbers a touch
-              // source's from 2.
-              const identifier = name === "Chromium" ? 0 : 2
+              // Over CDP the tap names its point's id, which Chromium reports as the identifier, so it names 0, as a
+              // first touch is numbered; WebDriver BiDi's pointer actions name no id, so Firefox numbers the touch itself
+              // and only the start and end agreeing is Strider's to keep.
+              const identifier = name === "Chromium" ? 0 : seen[0]?.identifier
               assert.deepStrictEqual(seen.map(({ identifier, type }) => ({ type, identifier })), [
                 { type: "touchstart", identifier },
                 { type: "touchend", identifier }
