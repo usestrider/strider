@@ -244,6 +244,8 @@ A trial that passes succeeds; one whose checks never pass times out, like the ac
   has its value set, and a value it refuses fails with [`InvalidInput`](/docs/errors#three-kinds-of-failure).
 - `pressSequentially` sends a key per character, for fields that react to each keystroke. `delay` spaces them, for
   a field that drops keys typed faster than it handles them.
+- `press` and `pressSequentially` type at the caret. An `<input>` that wasn't focused gets its caret at the start of
+  its value first; a focused input, a textarea, and editable content keep their caret and selection.
 - Pass secrets as `Redacted`. The value is typed, and never appears in errors, spans, logs, or traces:
 
 ```ts
