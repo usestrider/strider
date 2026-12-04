@@ -252,7 +252,22 @@ export interface Hop {
    * removed: the engine's answers for the steps say whether the iframe they find still has this identity.
    */
   readonly identity: string
+  /** How the iframe shows the frame's document, in the document it is in, as its lookup answered. */
+  readonly shown: Engine.FrameShown
 }
+
+/**
+ * How the iframes on the way show the document they lead to: hidden when one isn't rendered, rendered when one is
+ * transparent, and nothing to say for a page's own document.
+ */
+const frameShown = (hops: ReadonlyArray<Hop>): { readonly frameShown?: Engine.FrameShown } =>
+  hops.length === 0 ? {} : {
+    frameShown: hops.some((hop) => hop.shown === "hidden")
+      ? "hidden"
+      : hops.some((hop) => hop.shown === "rendered")
+      ? "rendered"
+      : "visible"
+  }
 
 /**
  * Where a request went: its document, and the iframes entered on the way, outermost first. For a lookup that
@@ -431,8 +446,13 @@ type Element =
     readonly node: Adapter.NodeBinding
     /** Asked for, the iframe's identity with the frame it holds; `null` when it holds none. */
     readonly identity?: string | null
+    /** Asked for with the identity, how the iframe shows the document it holds, in its own document. */
+    readonly shown?: Engine.FrameShown
   }
   | { readonly _tag: "Response"; readonly response: Engine.Response }
+
+const isFrameShown = (value: unknown): value is Engine.FrameShown =>
+  value === "visible" || value === "rendered" || value === "hidden"
 
 export const elementIn = (
   runtime: Runtime,
@@ -466,16 +486,18 @@ export const elementIn = (
         if (value.type === "node" && value.node !== undefined) {
           return Effect.succeed(Option.some<Element>({ _tag: "Found", node: value.node }))
         }
-        if (value.type === "array" && value.value?.length === 2) {
-          const [node, identity] = value.value
+        if (value.type === "array" && value.value?.length === 3) {
+          const [node, identity, shown] = value.value
           if (
             node!.type === "node" && node!.node !== undefined &&
-            (identity!.type === "string" || identity!.type === "null")
+            (identity!.type === "string" || identity!.type === "null") &&
+            shown!.type === "string" && isFrameShown(shown!.value)
           ) {
             return Effect.succeed(Option.some<Element>({
               _tag: "Found",
               node: node!.node,
-              identity: identity!.type === "string" ? identity!.value : null
+              identity: identity!.type === "string" ? identity!.value : null,
+              shown: shown!.value
             }))
           }
         }
@@ -527,7 +549,8 @@ const descendants = (
       const element = yield* elementIn(runtime, document, steps, { scroll: false, identify: true }, id)
       if (Option.isNone(element) || element.value._tag !== "Found") continue
       const identity = element.value.identity
-      if (identity === undefined || identity === null) continue
+      const shown = element.value.shown
+      if (identity === undefined || identity === null || shown === undefined) continue
       const frame = yield* runtime.model.adapter.contentFrame(element.value.node).pipe(
         Effect.catch((error) =>
           isMoved(error) ? Effect.succeedNone : Effect.fail(fromAdapter(error, id, runtime.backend))
@@ -536,7 +559,7 @@ const descendants = (
       if (Option.isNone(frame)) continue
       const child = yield* runtime.model.documentOf(frame.value)
       if (Option.isNone(child)) continue
-      const path = [...hops, { document, steps, frame: frame.value, identity }]
+      const path = [...hops, { document, steps, frame: frame.value, identity, shown }]
       found.push({ document: child.value, hops: path }, ...yield* descendants(runtime, child.value, id, path))
     }
     return found
@@ -570,7 +593,7 @@ const search = (
     }
     const matched: Array<{ readonly each: (typeof documents)[number]; readonly response: Engine.Response }> = []
     for (const each of documents) {
-      const found = yield* askIn(runtime, each.document, { op: "candidates", steps }, id)
+      const found = yield* askIn(runtime, each.document, { op: "candidates", steps, ...frameShown(each.hops) }, id)
       if (Option.isNone(found)) continue
       if (found.value._tag !== "Strict") return { _tag: "Answer", response: found.value }
       if (found.value.count > 0) matched.push({ each, response: found.value })
@@ -659,8 +682,11 @@ const route = (
       const next = yield* runtime.model.documentOf(frame.value.value)
       if (Option.isNone(next)) return Option.some<Route>({ _tag: "Missing", routed })
       const identity = found.value.identity
-      if (identity === undefined || identity === null) return Option.some<Route>({ _tag: "Missing", routed })
-      hops.push({ document, steps, frame: frame.value.value, identity })
+      const shown = found.value.shown
+      if (identity === undefined || identity === null || shown === undefined) {
+        return Option.some<Route>({ _tag: "Missing", routed })
+      }
+      hops.push({ document, steps, frame: frame.value.value, identity, shown })
       document = next.value
     }
     return Option.some<Route>({ _tag: "Entered", routed: { document, hops } })
@@ -864,13 +890,14 @@ export const sendRouted = (
                   cap: Math.min(request.cap, roundCap(yield* BrowserClock.left(at)))
                 }
                 : request
-              return JSON.stringify(
-                retarget(
+              return JSON.stringify({
+                ...retarget(
                   current.op === "act" && clip !== undefined ? { ...current, clip } : current,
                   last,
                   route._tag === "Missing"
-                )
-              )
+                ),
+                ...frameShown(routed.hops)
+              })
             }),
             id,
             undefined,
@@ -1032,13 +1059,16 @@ export const sendCooperative = <E, R>(
         })
         const drive = Effect.gen(function*() {
           const budget = yield* BrowserClock.left(at)
-          const current = retarget(
-            request.op === "act" && prepared._tag === "Prepared" && prepared.clip !== undefined
-              ? { ...request, clip: prepared.clip }
-              : request,
-            last,
-            routed._tag === "Missing"
-          ) as Engine.CooperativeRequest
+          const current = {
+            ...retarget(
+              request.op === "act" && prepared._tag === "Prepared" && prepared.clip !== undefined
+                ? { ...request, clip: prepared.clip }
+                : request,
+              last,
+              routed._tag === "Missing"
+            ),
+            ...frameShown(destination.hops)
+          } as Engine.CooperativeRequest
           let reply = yield* command({ command: "start", request: current, budget, final: options?.final === true })
           while (Option.isSome(reply)) {
             const response = reply.value

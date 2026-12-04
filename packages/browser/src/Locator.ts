@@ -957,8 +957,9 @@ export interface ReadonlyLocator
    */
   readAttribute(name: string): Effect.Effect<Option.Option<string>, LocatorError | Target.TargetGone | Deadline.Timeout>
   /**
-   * Whether the one match is visible now; `false` when nothing matches or the element has `opacity: 0` on
-   * itself or any ancestor.
+   * Whether the one match is visible now; `false` when nothing matches, the element has `opacity: 0` on
+   * itself or any ancestor, or it is inside a frame whose iframe, or one of the iframes around it, is hidden or
+   * transparent.
    *
    * **Example** (Dismissing a banner only when it shows)
    *
@@ -1180,6 +1181,12 @@ export interface ReadonlyLocator
  * the element or any ancestor. For that element, `isVisible` returns false, `Expect.toBeVisible` waits,
  * `filter({ visible: true })` excludes it, and `filter({ visible: false })` includes it. Opacity alone does
  * not make an action wait for a fade-in.
+ *
+ * Inside a frame, an element is visible only when every iframe on the way to it is visible in its own document,
+ * cross-origin ones too, since the frame's content inherits none of its iframe's styles: content in an iframe with
+ * `visibility: hidden`, `display: none`, or an empty box is hidden, and an action on it waits with `NotVisible`. An
+ * iframe with `opacity: 0` hides its content from `isVisible` and expectations, not from actions. A wait reads the
+ * iframes again on each of its rounds, so it sees an iframe shown or hidden on its next round.
  *
  * The action's `visible` check requires CSS visibility, content visibility, and a nonempty box. An element with
  * `display: contents` has no box, so it needs a visible child element or visible text instead. Pointer actions

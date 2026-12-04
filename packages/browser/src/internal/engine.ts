@@ -379,6 +379,17 @@ export type Final = typeof Final.Type
 const Clip = Schema.Struct({ left: Schema.Number, top: Schema.Number, right: Schema.Number, bottom: Schema.Number })
 export type Clip = typeof Clip.Type
 
+/**
+ * How the iframes that embed a document show it, as the documents they are in judge them: `visible` when every one
+ * is visible, `rendered` when every one is rendered but one is fully transparent, `hidden` when one isn't rendered.
+ */
+export type FrameShown = "visible" | "rendered" | "hidden"
+
+/** A request routed into a frame carries how the iframes on the way show its document. */
+interface Embedded {
+  readonly frameShown?: FrameShown
+}
+
 /** What a `change` wait counts as a change: every signal, only animation frames, or only DOM mutations. */
 export type ChangeSignals = "all" | "frames" | "mutations"
 
@@ -1960,12 +1971,12 @@ export function engine(render: (root: SnapNode) => string) {
    * rendered when one of its flat-tree children is: an element, or text it shows. A slot among them is judged as an
    * element of its own, so the text it holds is shown or hidden by the slot's style, which that text inherits.
    */
-  const rendered = (element: Element, opacityProperty: boolean): boolean => {
+  const renderedHere = (element: Element, opacityProperty: boolean): boolean => {
     if (getComputedStyle(element).display === "contents") {
       let text = false
       for (const child of flatChildNodes(element)) {
         if (child instanceof Element) {
-          if (rendered(child, opacityProperty)) return true
+          if (renderedHere(child, opacityProperty)) return true
         } else if (child instanceof Text) text ||= renderedText(child)
       }
       return text && contentsShown(element, { contentVisibilityAuto: true, opacityProperty })
@@ -1977,7 +1988,26 @@ export function engine(render: (root: SnapNode) => string) {
     return rect.width > 0 && rect.height > 0
   }
 
+  /**
+   * How the iframes that embed this document show it, as the last request routed through them read it: a document's
+   * iframes are the same for every request that reaches it, so the latest reading holds for all. Until one says, it
+   * is shown, as a page's own document always is.
+   */
+  let embedding: FrameShown = "visible"
+
+  /**
+   * An element is rendered when its own document renders it and the iframes that embed the document are rendered
+   * too: content inherits nothing from the iframe's styles, so its own checks alone count it as shown.
+   */
+  const rendered = (element: Element, opacityProperty: boolean): boolean =>
+    (embedding === "visible" || (embedding === "rendered" && !opacityProperty)) &&
+    renderedHere(element, opacityProperty)
+
   const visible = (element: Element): boolean => rendered(element, true)
+
+  /** How an iframe shows the document it holds, in this document alone. */
+  const frameShown = (iframe: Element): FrameShown =>
+    renderedHere(iframe, true) ? "visible" : renderedHere(iframe, false) ? "rendered" : "hidden"
 
   // Accessible names (accname 1.2)
   /**
@@ -5308,7 +5338,9 @@ export function engine(render: (root: SnapNode) => string) {
    * `setInputFiles`, `Locator.evaluate` and a frame's iframe need. Otherwise a `Response` as JSON text: no match,
    * several, an invalid selector, or, for an iframe, an element that isn't one.
    */
-  const element = (text: string): Element | Array<Element> | readonly [Element, string | null] | string => {
+  const element = (
+    text: string
+  ): Element | Array<Element> | readonly [Element, string | null, FrameShown] | string => {
     const request = JSON.parse(text) as {
       readonly steps: ReadonlyArray<Step>
       /** The complete query, before frame routing splits it. */
@@ -5317,7 +5349,10 @@ export function engine(render: (root: SnapNode) => string) {
       readonly frame?: boolean
       /** For an iframe on an action's way: scrolled into view, so its frame renders (QUIRKS.md, Q110). */
       readonly scroll?: boolean
-      /** For an iframe: answer it with its identity, `[element, identity]`, which later requests check. */
+      /**
+       * For an iframe: answer it with its identity, which later requests check, and how it shows its document here,
+       * `[element, identity, shown]`.
+       */
       readonly identify?: boolean
     }
     clearTreeCaches()
@@ -5354,7 +5389,7 @@ export function engine(render: (root: SnapNode) => string) {
     if (request.scroll === true && !inViewport(one)) {
       dom.scrollIntoView(one, { block: "center", inline: "center", behavior: "instant" })
     }
-    return request.identify === true ? [one, frameIdentity(one)] : one
+    return request.identify === true ? [one, frameIdentity(one), frameShown(one)] : one
   }
 
   /** An iframe's content box origin, scrolled into view when asked, and what the pointer would hit at a point. */
@@ -5587,8 +5622,14 @@ export function engine(render: (root: SnapNode) => string) {
     })
   }
 
+  /** Takes the embedding a request routed into a frame carries. */
+  const embedded = (request: Embedded) => {
+    if (request.frameShown !== undefined) embedding = request.frameShown
+  }
+
   const run = async (text: string): Promise<string> => {
     const request = JSON.parse(text) as Request
+    embedded(request as Embedded)
     clearTreeCaches()
     try {
       switch (request.op) {
@@ -5698,6 +5739,7 @@ export function engine(render: (root: SnapNode) => string) {
   }
 
   const cooperativeHelpers = () => ({
+    embedded,
     createAction,
     checkAction,
     stopAction,
@@ -5981,6 +6023,7 @@ function cooperativeEngine(helpers: ReturnType<ReturnType<typeof engine>["cooper
       if (!Number.isFinite(command.budget) || command.budget <= 0 || !Number.isFinite(command.request.cap)) {
         return disposed
       }
+      helpers.embedded(command.request as Embedded)
       const session: Session = {
         document: command.document,
         operation: command.operation,
