@@ -707,6 +707,37 @@ export const tooling = (name: string, backend: Layer.Layer<Browser.Browser, unkn
       )
 
       it.effect(
+        "navigates right after a refused beforeunload close when the handler accepts the next prompt",
+        () =>
+          Effect.gen(function*() {
+            if (!(yield* supports("close.runBeforeUnload"))) return
+            const url = yield* fixture(
+              `<button>Edit</button><script>window.addEventListener("beforeunload", (e) => { e.preventDefault(); e.returnValue = "" })</script>`
+            )
+            const next = yield* fixture("<p>Left</p>")
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              // A page prompts before unloading only after the user has interacted with it
+              yield* page.getByRole("button", { name: "Edit" }).click()
+              let prompts = 0
+              const handler = yield* Dialog.handle(page, (dialog) =>
+                Effect.suspend(() => {
+                  prompts += 1
+                  return prompts === 1 ? Dialog.dismissAll(dialog) : Dialog.acceptAll(dialog)
+                }))
+              const canceled = yield* page.close({ runBeforeUnload: true, reason: "Close refused" }).pipe(Effect.flip)
+              assert(canceled._tag === "PageError", String(canceled))
+              assert.strictEqual(canceled.reason._tag, "CloseCanceled")
+              yield* page.goto(next)
+              yield* page.getByText("Left").pipe(Expect.toBeVisible)
+              yield* handler.handled.waitFor((count) => count === 2)
+            }))
+          }),
+        timeout
+      )
+
+      it.effect(
         "reports a beforeunload dialog with the browser's message when goto leaves the page",
         () =>
           Effect.gen(function*() {
