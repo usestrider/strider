@@ -21,11 +21,18 @@ import { endNavigation, startNavigation } from "./tree.ts"
 
 // ── Events ────────────────────────────────────────────────────────────────────────────────────────────────
 
+/** A challenge held at its response that the hop ended on: it was the hop's response after all. */
+const settleChallenge = (state: State, request: RequestEntry) => {
+  for (const fact of request.challenge ?? []) state.buffer.emit(fact)
+  request.challenge = undefined
+}
+
 export const register = (handlers: Kit.Handlers<Event>) =>
   handlers
     .on(Network.beforeRequestSent, (params, { state }) => {
       const data = params.request
       let request = state.requests.get(data.request)
+      let retry = false
       if (request === undefined && Urls.answeredLocally(data.url)) {
         // The browser answers it itself: no request, and no route sees it, so a pause for it goes on at once
         if (params.isBlocked) state.buffer.later(continued(state, "request", data.request))
@@ -41,6 +48,11 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         request.bodySizes[request.redirects] = data.bodySize
         state.hops.set(request.hop, request)
         Deferred.doneUnsafe(previous, Effect.void)
+      } else if (request?.challenge !== undefined && params.redirectCount === request.redirects) {
+        // Firefox retries a request whose challenge got credentials under the same id and redirect count: the same
+        // hop, sent again with the credentials, so the 401 or 407 wasn't its response, as Chromium reports it
+        request.challenge = undefined
+        retry = true
       } else if (request === undefined) {
         let navigation = params.navigation === null ? undefined : state.navigations.get(params.navigation)
         if (
@@ -108,11 +120,11 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         cause: request.cause,
         at: Adapter.now()
       })
-      state.buffer.emit({ _tag: "RequestSent", request: snapshot })
+      if (!retry) state.buffer.emit({ _tag: "RequestSent", request: snapshot })
       if (request.navigable?.context.requestTiming) {
         state.buffer.emit({ _tag: "HopTiming", hop: request.hop, timing: Timing.bidi(data.timings, false) })
       }
-      // The headers the request event gives are the ones sent, cookies included
+      // The headers the request event gives are the ones sent, cookies included, and a retry's credentials
       state.buffer.emit({ _tag: "HopHeaders", hop: snapshot.hop, phase: "request", headers: snapshot.headers })
       if (params.isBlocked) pause(state, params, "request", snapshot, Option.none())
     })
@@ -124,15 +136,16 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         }
         return
       }
+      const facts: Array<Adapter.Fact> = []
       if (request.navigable?.context.requestSizes && !request.fulfilled) {
-        state.buffer.emit({
+        facts.push({
           _tag: "HopSizes",
           hop: state.ids.hop(request.id, params.redirectCount),
           sizes: Sizes.bidi(params.response, false)
         })
       }
       if (request.navigable?.context.requestTiming) {
-        state.buffer.emit({ _tag: "HopTiming", hop: request.hop, timing: Timing.bidi(params.request.timings, false) })
+        facts.push({ _tag: "HopTiming", hop: request.hop, timing: Timing.bidi(params.request.timings, false) })
       }
       request.terminalRedirect = [301, 302, 303, 307, 308].includes(params.response.status) &&
         headersOf(params.response.headers)["location"] === undefined
@@ -151,7 +164,14 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         servedBy: request.fulfilled ? "route" : params.response.fromCache ? "cacheOrServiceWorker" : "network",
         at: Adapter.now()
       })
-      state.buffer.emit({ _tag: "ResponseReceived", response })
+      facts.push({ _tag: "ResponseReceived", response })
+      // A challenge is the hop's response only if nothing answers it: Firefox then completes the hop with it, where
+      // credentials make it send the hop again (beforeRequestSent above). A route still sees it paused here
+      if (params.response.status === 401 || params.response.status === 407) request.challenge = facts
+      else {
+        request.challenge = undefined
+        for (const fact of facts) state.buffer.emit(fact)
+      }
       if (params.isBlocked) {
         pause(state, params, "response", requestSnapshot(params, request), Option.some(response))
       }
@@ -161,6 +181,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         ?.proxyAttempts?.delete(params.request.request)
       const request = state.requests.get(params.request.request)
       if (request === undefined) return
+      settleChallenge(state, request)
       if (request.navigable?.context.requestSizes && !request.fulfilled) {
         state.buffer.emit({
           _tag: "HopSizes",
@@ -192,6 +213,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         ?.proxyAttempts?.delete(params.request.request)
       const request = state.requests.get(params.request.request)
       if (request === undefined) return
+      settleChallenge(state, request)
       state.buffer.emit({
         _tag: "RequestFailed",
         hop: request.hop,

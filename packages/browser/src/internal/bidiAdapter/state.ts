@@ -176,6 +176,12 @@ export interface NavigationEntry extends Kit.NavigationNode {
 
 export interface RequestEntry {
   credentialsAttempted?: boolean | undefined
+  /**
+   * The current hop's 401 or 407 and its sizes and timing, held until Firefox shows whether the challenge was
+   * answered: a retry under the same id and redirect count drops them, and the hop's completion or failure reports
+   * them as its response.
+   */
+  challenge?: ReadonlyArray<Adapter.Fact> | undefined
   terminalRedirect: boolean
   readonly id: NetworkRequest.Id
   readonly bidi: Network.Request
