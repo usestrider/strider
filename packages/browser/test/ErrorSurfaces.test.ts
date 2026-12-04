@@ -159,8 +159,8 @@ describe("a Timeout's observation reaches the toolkit and the CLI", () => {
     assert.strictEqual(phases.length, 5)
   })
 
-  const timeout = (phase: Deadline.Timeout["phase"], hint: Option.Option<string>) => {
-    const last = { at: MonotonicInstant.MonotonicInstant.make(1), value: `<last of ${phase}>` }
+  const timeout = (phase: Deadline.Timeout["phase"], hint: Option.Option<string>, observed: unknown) => {
+    const last = { at: MonotonicInstant.MonotonicInstant.make(1), value: observed }
     return new Deadline.Timeout({
       operation: "Toolkit.click",
       phase,
@@ -172,9 +172,12 @@ describe("a Timeout's observation reaches the toolkit and the CLI", () => {
     })
   }
 
+  /** One of Strider's own observations, named by its tag. */
+  const tagged = (phase: string) => ({ _tag: `Observed-${phase}` })
+
   for (const phase of phases) {
     it(`${phase}, with a hint`, () => {
-      const error = timeout(phase, Option.some(`<hint of ${phase}>`))
+      const error = timeout(phase, Option.some(`<hint of ${phase}>`), tagged(phase))
       const { failure, printed } = surfaces(error)
       assert.strictEqual(failure.error, "Timeout")
       assert.isUndefined(failure.reason)
@@ -185,11 +188,18 @@ describe("a Timeout's observation reaches the toolkit and the CLI", () => {
     })
 
     it(`${phase}, with what it last observed and no hint`, () => {
-      const error = timeout(phase, Option.none())
+      const error = timeout(phase, Option.none(), tagged(phase))
       const { failure, printed } = surfaces(error)
       assert.strictEqual(failure.message, error.message)
-      assert.include(error.message, `<last of ${phase}>`, "the message drops what the operation last observed")
-      assert.include(printed, `<last of ${phase}>`)
+      assert.strictEqual(error.message, `Toolkit.click timed out while ${phase}: last observed Observed-${phase}`)
+      assert.strictEqual(printed, `Timeout: ${error.message}`)
+    })
+
+    it(`${phase}, with a watched value and no hint, leaves the value out`, () => {
+      const error = timeout(phase, Option.none(), `<watched in ${phase}>`)
+      const { failure, printed } = surfaces(error)
+      assert.strictEqual(failure.message, `Toolkit.click timed out while ${phase}`)
+      assert.notInclude(printed, `<watched in ${phase}>`)
     })
   }
 })

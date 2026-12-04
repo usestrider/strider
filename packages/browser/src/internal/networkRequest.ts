@@ -101,6 +101,37 @@ type BodyFilter = NetworkRequest.Filter & {
   readonly body?: NetworkRequest.BodyDecoder<unknown, unknown, unknown> | undefined
 }
 
+const otherOwner = "Read it through the page or context that observed it"
+
+const requestUnavailableHints: Record<NetworkRequest.RequestUnavailable["why"], string> = {
+  notRetained:
+    "Strider no longer holds this request; a snapshot, a decoded copy, or an evicted request has no live state",
+  foreignTarget: otherOwner,
+  ownerLost: "Its page, context, frame, worker, or browser connection is gone",
+  timingNotEnabled: "Create the context with `requestTiming: true` to collect timings",
+  sizesNotEnabled: "Create the context with `requestSizes: true` to collect sizes"
+}
+
+const responseUnavailableHints: Record<NetworkRequest.ResponseUnavailable["why"], string> = {
+  evicted: "Strider's bounded request index forgot this request; read its response sooner",
+  foreignTarget: otherOwner,
+  released: "The scope that acquired the response closed; read it inside that scope",
+  targetClosed: "The page or context closed before a response arrived"
+}
+
+const redirectUnavailableHints: Record<NetworkRequest.RedirectUnavailable["why"], string> = {
+  evicted: "Strider no longer holds this request or its neighbor in the chain",
+  foreignTarget: otherOwner,
+  unavailable: "The request was reconstructed, or the browser never reported what the link needs",
+  released: "The scope that acquired the chain closed; read it inside that scope",
+  targetClosed: "The page, context, or browser connection closed"
+}
+
+const redirectUnknownHints: Record<NetworkRequest.RedirectUnknown["why"], string> = {
+  inFlight: "The request hasn't ended; read the link again once it has",
+  completedRedirect: "The browser didn't report what followed the redirect"
+}
+
 const requestError = (request: NetworkRequest.NetworkRequest, reason: NetworkRequest.RequestErrorReason) =>
   new NetworkRequest.RequestError({
     hop: request.hop,
@@ -396,7 +427,7 @@ const observation = <A>(
       Effect.fail(
         new NetworkRequest.RequestError({
           hop: request.hop,
-          reason: new NetworkRequest.RequestUnavailable({ why }),
+          reason: new NetworkRequest.RequestUnavailable({ why, hint: requestUnavailableHints[why] }),
           diagnostics: Operation.diagnosticsNow()
         })
       )
@@ -517,7 +548,7 @@ export const response = (
     const unavailable = (why: NetworkRequest.ResponseUnavailable["why"]) =>
       new NetworkRequest.RequestError({
         hop: request.hop,
-        reason: new NetworkRequest.ResponseUnavailable({ why }),
+        reason: new NetworkRequest.ResponseUnavailable({ why, hint: responseUnavailableHints[why] }),
         diagnostics: Operation.diagnosticsNow()
       })
     const targetClosed = found.behind.entry.closed
@@ -573,7 +604,7 @@ export const end = (
     const unavailable = (why: NetworkRequest.ResponseUnavailable["why"]) =>
       new NetworkRequest.RequestError({
         hop: request.hop,
-        reason: new NetworkRequest.ResponseUnavailable({ why }),
+        reason: new NetworkRequest.ResponseUnavailable({ why, hint: responseUnavailableHints[why] }),
         diagnostics: Operation.diagnosticsNow()
       })
     const targetClosed = found.behind.entry.closed
@@ -635,7 +666,7 @@ export const failure = (
       Effect.fail(
         new NetworkRequest.RequestError({
           hop: request.hop,
-          reason: new NetworkRequest.RequestUnavailable({ why }),
+          reason: new NetworkRequest.RequestUnavailable({ why, hint: requestUnavailableHints[why] }),
           diagnostics: Operation.diagnosticsNow()
         })
       )
@@ -704,7 +735,7 @@ export const redirects: (
           Effect.fail(
             new NetworkRequest.RequestError({
               hop: request.hop,
-              reason: new NetworkRequest.RedirectUnavailable({ why }),
+              reason: new NetworkRequest.RedirectUnavailable({ why, hint: redirectUnavailableHints[why] }),
               diagnostics: Operation.diagnosticsNow()
             })
           )
@@ -712,7 +743,7 @@ export const redirects: (
           Effect.fail(
             new NetworkRequest.RequestError({
               hop: request.hop,
-              reason: new NetworkRequest.RedirectUnknown({ why }),
+              reason: new NetworkRequest.RedirectUnknown({ why, hint: redirectUnknownHints[why] }),
               diagnostics: Operation.diagnosticsNow()
             })
           )

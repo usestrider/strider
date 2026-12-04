@@ -201,7 +201,10 @@ const TimeoutTypeId = "~@usestrider/browser/Deadline/Timeout"
  * that is inert because of an ancestor with the `inert` attribute and a modal dialog that's open. When nothing the
  * operation observed or sent explains it, and the browser left a call unanswered at the deadline, the hint names that
  * call, such as "The browser didn't answer the call into the page before the deadline". The message ends with the
- * hint when there is one, so the failure says what the operation waited on wherever it's printed.
+ * hint when there is one, so the failure says what the operation waited on wherever it's printed. Without a hint,
+ * it ends with "last observed" and the tag of `last` when `last` is one of Strider's own observations, such as
+ * `NotVisible`; a value the operation watched, which can come from the page or your own code, stays out of the
+ * message and is read from `last`.
  *
  * **Example** (Recovering when a click may have happened)
  *
@@ -243,7 +246,12 @@ export class Timeout extends Schema.TaggedError<Timeout>(TimeoutTypeId)("Timeout
   readonly [TimeoutTypeId] = TimeoutTypeId
   override get message(): string {
     const base = `${this.operation} timed out while ${this.phase}`
-    return Option.isSome(this.hint) ? `${base}: ${this.hint.value}` : base
+    if (Option.isSome(this.hint)) return `${base}: ${this.hint.value}`
+    // Only Strider's own observations are named: a watched value can be page or user data
+    const last = Option.getOrUndefined(this.last)?.value
+    return Predicate.hasProperty(last, "_tag") && typeof last._tag === "string"
+      ? `${base}: last observed ${last._tag}`
+      : base
   }
 }
 

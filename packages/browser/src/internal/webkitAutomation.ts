@@ -463,7 +463,7 @@ const spawnProcess = Effect.fnUntraced(function*(
               code: Exit.isSuccess(outcome.exit) ? Option.some(Number(outcome.exit.value)) : Option.none(),
               stderrTail,
               hint:
-                `The spawned process exited before inspector ownership was verified; its stderr is in stderrTail. ${ownershipGuidance}`
+                `The spawned process exited before inspector ownership was verified, and the message ends with its last lines of standard error. ${ownershipGuidance}`
             }),
             "connect"
           )

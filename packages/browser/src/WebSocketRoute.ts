@@ -99,10 +99,11 @@ export type Message = typeof Message.Type
  */
 export class Overflow extends Schema.Error<Overflow>("@usestrider/browser/WebSocketRoute/Overflow")({
   _tag: Schema.tag("Overflow"),
-  limit: Schema.Literals(["1 MiB message", "2 MiB or 256 pending host sends", "14 MiB browser reservations"])
+  limit: Schema.Literals(["1 MiB message", "2 MiB or 256 pending host sends", "14 MiB browser reservations"]),
+  hint: Schema.String
 }) {
   override get message(): string {
-    return `WebSocket routing admission exceeded ${this.limit}`
+    return `WebSocket routing admission exceeded ${this.limit} (${this.hint})`
   }
 }
 /**
@@ -114,10 +115,11 @@ export class Overflow extends Schema.Error<Overflow>("@usestrider/browser/WebSoc
  */
 export class InvalidState extends Schema.Error<InvalidState>("@usestrider/browser/WebSocketRoute/InvalidState")({
   _tag: Schema.tag("InvalidState"),
-  state: Schema.Literals(["connecting", "open", "closed", "already opened"])
+  state: Schema.Literals(["connecting", "open", "closed", "already opened"]),
+  hint: Schema.String
 }) {
   override get message(): string {
-    return `WebSocket connection is ${this.state}`
+    return `WebSocket connection is ${this.state} (${this.hint})`
   }
 }
 /**

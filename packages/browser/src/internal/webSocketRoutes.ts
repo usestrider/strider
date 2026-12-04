@@ -48,6 +48,26 @@ export const installed = (entry: Model.ContextEntry, realm: Target.RealmId): Ada
   installations.get(entry)?.get(realm)?.handle
 
 const MiB = Allocation.messageBytes
+const overflowHints: Record<WebSocketRoute.Overflow["limit"], string> = {
+  "1 MiB message": "Send messages of at most 1 MiB; the connection was closed",
+  "2 MiB or 256 pending host sends": "Wait for earlier sends to finish before sending more; the connection was closed",
+  "14 MiB browser reservations":
+    "Proxied connections already hold the browser's reservations; mock this one, or close others"
+}
+
+const overflow = (limit: WebSocketRoute.Overflow["limit"]) =>
+  new WebSocketRoute.Overflow({ limit, hint: overflowHints[limit] })
+
+const invalidStateHints: Record<WebSocketRoute.InvalidState["state"], string> = {
+  connecting: "Choose mock or proxy for the connection before sending on it",
+  open: "The connection is already open",
+  closed: "The connection closed, so nothing more can be sent or chosen on it",
+  "already opened": "A handler already chose mock or proxy for this connection; choose once"
+}
+
+const invalidState = (state: WebSocketRoute.InvalidState["state"]) =>
+  new WebSocketRoute.InvalidState({ state, hint: invalidStateHints[state] })
+
 const WireMessage = Schema.Union([
   Schema.TaggedStruct("Text", { data: Schema.String }),
   Schema.TaggedStruct("Binary", { data: Schema.String })
@@ -343,7 +363,7 @@ export const register = <E, R>(
       send: Effect.fnUntraced(function*(message: WebSocketRoute.Message) {
         if (SubscriptionRef.getUnsafe(connection.status) !== "open") {
           return yield* Effect.fail(
-            fail(new WebSocketRoute.InvalidState({ state: SubscriptionRef.getUnsafe(connection.status) }))
+            fail(invalidState(SubscriptionRef.getUnsafe(connection.status)))
           )
         }
         const bytes = message._tag === "Binary" ? message.data.byteLength : Admission.textBytes(message.data)
@@ -352,7 +372,7 @@ export const register = <E, R>(
           yield* terminate(connection, "routing overflow")
           return yield* Effect.fail(
             fail(
-              new WebSocketRoute.Overflow({ limit: bytes > MiB ? "1 MiB message" : "2 MiB or 256 pending host sends" })
+              overflow(bytes > MiB ? "1 MiB message" : "2 MiB or 256 pending host sends")
             )
           )
         }
@@ -429,10 +449,10 @@ export const register = <E, R>(
             protocol?: string
           ) {
             if (SubscriptionRef.getUnsafe(status) === "closed") {
-              return yield* Effect.fail(fail(new WebSocketRoute.InvalidState({ state: "closed" })))
+              return yield* Effect.fail(fail(invalidState("closed")))
             }
             if (connection.mode !== undefined) {
-              return yield* Effect.fail(fail(new WebSocketRoute.InvalidState({ state: "already opened" })))
+              return yield* Effect.fail(fail(invalidState("already opened")))
             }
             if (protocol !== undefined && !(message.protocols ?? []).includes(protocol)) {
               return yield* Effect.fail(
@@ -446,7 +466,7 @@ export const register = <E, R>(
               )
             }
             if (mode === "proxy" && !allocation.proxy(lease)) {
-              return yield* Effect.fail(fail(new WebSocketRoute.Overflow({ limit: "14 MiB browser reservations" })))
+              return yield* Effect.fail(fail(overflow("14 MiB browser reservations")))
             }
             const services = yield* Effect.context<R2>()
             connection.mode = mode

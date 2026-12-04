@@ -419,7 +419,7 @@ export const notReady = Effect.fnUntraced(function*(
     new Browser.ProcessExited({
       code: Option.map(code, (code) => code as number),
       stderrTail,
-      hint: `The browser exited before it was ready; its stderr is in stderrTail. ${description}`
+      hint: `The message ends with the browser's last lines of standard error. ${description}`
     }),
     "connect"
   )

@@ -827,11 +827,12 @@ export type End = Finished | Failed
 export class RequestUnavailable
   extends Schema.Error<RequestUnavailable>("@usestrider/browser/NetworkRequest/RequestUnavailable")({
     _tag: Schema.tag("RequestUnavailable"),
-    why: Schema.Literals(["notRetained", "foreignTarget", "ownerLost", "timingNotEnabled", "sizesNotEnabled"])
+    why: Schema.Literals(["notRetained", "foreignTarget", "ownerLost", "timingNotEnabled", "sizesNotEnabled"]),
+    hint: Schema.String
   })
 {
   override get message(): string {
-    return `Request observation unavailable: ${this.why}`
+    return `Request observation unavailable: ${this.why} (${this.hint})`
   }
 }
 
@@ -851,11 +852,12 @@ export class RequestUnavailable
 export class ResponseUnavailable
   extends Schema.Error<ResponseUnavailable>("@usestrider/browser/NetworkRequest/ResponseUnavailable")({
     _tag: Schema.tag("ResponseUnavailable"),
-    why: Schema.Literals(["evicted", "foreignTarget", "released", "targetClosed"])
+    why: Schema.Literals(["evicted", "foreignTarget", "released", "targetClosed"]),
+    hint: Schema.String
   })
 {
   override get message(): string {
-    return `Request response unavailable: ${this.why}`
+    return `Request response unavailable: ${this.why} (${this.hint})`
   }
 }
 
@@ -875,11 +877,12 @@ export class ResponseUnavailable
 export class RedirectUnavailable
   extends Schema.Error<RedirectUnavailable>("@usestrider/browser/NetworkRequest/RedirectUnavailable")({
     _tag: Schema.tag("RedirectUnavailable"),
-    why: Schema.Literals(["evicted", "foreignTarget", "unavailable", "released", "targetClosed"])
+    why: Schema.Literals(["evicted", "foreignTarget", "unavailable", "released", "targetClosed"]),
+    hint: Schema.String
   })
 {
   override get message(): string {
-    return `Redirect evidence is ${this.why}`
+    return `Redirect evidence is ${this.why} (${this.hint})`
   }
 }
 
@@ -899,11 +902,12 @@ export class RedirectUnavailable
 export class RedirectUnknown
   extends Schema.Error<RedirectUnknown>("@usestrider/browser/NetworkRequest/RedirectUnknown")({
     _tag: Schema.tag("RedirectUnknown"),
-    why: Schema.Literals(["inFlight", "completedRedirect"])
+    why: Schema.Literals(["inFlight", "completedRedirect"]),
+    hint: Schema.String
   })
 {
   override get message(): string {
-    return `Redirect successor is unknown: ${this.why}`
+    return `Redirect successor is unknown: ${this.why} (${this.hint})`
   }
 }
 

@@ -153,7 +153,15 @@ export const expose = <A extends ReadonlyArray<unknown>, B, E, R>(
       : names.pages.get(page.id)?.has(name)
       ? "page"
       : undefined
-    if (taken !== undefined) return yield* Effect.fail(fail(new Binding.NameTaken({ name, by: taken })))
+    if (taken !== undefined) {
+      return yield* Effect.fail(fail(
+        new Binding.NameTaken({
+          name,
+          by: taken,
+          hint: `Release the binding that exposes it on the ${taken} first, or choose another name`
+        })
+      ))
+    }
     const owned = page === undefined ? names.context : (() => {
       let set = names.pages.get(page.id)
       if (set === undefined) names.pages.set(page.id, set = new Set())

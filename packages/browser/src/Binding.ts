@@ -173,10 +173,11 @@ export interface Registration extends Declaration.Registration {}
 export class NameTaken extends Schema.Error<NameTaken>("@usestrider/browser/Binding/NameTaken")({
   _tag: Schema.tag("NameTaken"),
   name: Schema.String,
-  by: Schema.Literals(["page", "context"])
+  by: Schema.Literals(["page", "context"]),
+  hint: Schema.String
 }) {
   override get message(): string {
-    return `"${this.name}" is already exposed on the ${this.by}`
+    return `"${this.name}" is already exposed on the ${this.by} (${this.hint})`
   }
 }
 

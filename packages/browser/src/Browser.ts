@@ -835,8 +835,17 @@ export class ExecutableNotFound
   }
 }
 
+/** How many of the last lines of a browser's standard error `ProcessExited`'s message shows. */
+const stderrLines = 20
+
 /**
  * Reason for a browser process that exited before it was ready.
+ *
+ * **Details**
+ *
+ * `stderrTail` is the end of what the browser wrote to its standard error, up to 8 KiB, and `code` its exit
+ * code when it has one. The message ends with the tail's last 20 lines, so a printed failure shows why the
+ * browser exited.
  *
  * @stability unstable
  * @category reasons
@@ -849,7 +858,9 @@ export class ProcessExited extends Schema.Error<ProcessExited>("@usestrider/brow
   hint: Schema.String
 }) {
   override get message(): string {
-    return `The browser exited before it was ready (${this.hint})`
+    const tail = this.stderrTail.trim().split("\n").slice(-stderrLines).join("\n").trim()
+    const base = `The browser exited before it was ready (${this.hint})`
+    return tail === "" ? base : `${base}; its standard error ended:\n${tail}`
   }
 }
 
