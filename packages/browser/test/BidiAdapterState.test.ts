@@ -4640,6 +4640,41 @@ it.effect("forgets a page's window when its context's removal answers before the
     assert.isFalse(Windows.of(state).pages.has("alone"), "the removed page's window is still recorded")
   }))
 
+it.effect("idles a reused window's blank tab when its page's context removal answers before the page's contextDestroyed", () =>
+  Effect.gen(function*() {
+    let state!: State.State
+    const handlers = Contexts.register(Kit.handlers<State.Event>())
+    const info = {
+      context: "reusing" as BrowsingContext.BrowsingContext,
+      userContext: "removed" as BrowsingContext.Info["userContext"],
+      originalOpener: null,
+      clientWindow: "window" as BrowsingContext.Info["clientWindow"],
+      url: "about:blank",
+      children: null,
+      parent: null
+    }
+    const world = yield* withPage({
+      "browser.createUserContext": { userContext: "removed" },
+      "browsingContext.create": Effect.sync(() => {
+        handlers.apply("browsingContext.contextCreated", info, { state })
+        return { context: "reusing" }
+      }),
+      "browser.removeUserContext": {}
+    })
+    state = world.state
+    // An idle window, kept by its blank tab, which the page reuses
+    Windows.of(state).blanks.add("blank")
+    Windows.of(state).idle.push("blank")
+    const id = yield* Contexts.createUserContext(state, { proxy: Option.none(), acceptInsecureCerts: false })
+    yield* Contexts.createPage(state, id)
+    assert.strictEqual(Windows.of(state).pages.get("reusing"), "blank", "the page reuses the idle window")
+    assert.deepStrictEqual(Windows.of(state).idle, [])
+    yield* Contexts.removeUserContext(state, id)
+    handlers.apply("browsingContext.contextDestroyed", info, { state })
+    assert.isFalse(Windows.of(state).pages.has("reusing"))
+    assert.deepStrictEqual(Windows.of(state).idle, ["blank"], "the window is idle again")
+  }))
+
 it.effect("removes a context's proxy auth interceptor and attempts, retaining only the browser-cache binding", () =>
   Effect.gen(function*() {
     const { state, commands } = yield* withPage({
