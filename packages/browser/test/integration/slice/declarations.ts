@@ -707,25 +707,35 @@ export const declarations = (
           }))
         }), timeout)
 
-      it.effect("leaves a header a continue removes off the request and the headers it was sent with", () =>
+      it.effect("gives the headers a continue changes as the ones the request was sent with", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
           yield* Effect.scoped(Effect.gen(function*() {
             const page = yield* SharedContext.newPage
             yield* page.route(`${origin}/echo*`, () =>
-              Route.continueWith(HttpClientRequest.removeHeader("x-removed")))
+              Route.continueWith((request) =>
+                request.pipe(
+                  HttpClientRequest.removeHeader("x-removed"),
+                  HttpClientRequest.setHeader("x-added", "1")
+                )
+              ))
             const request = yield* NetworkRequest.next(page, { url: `${origin}/echo` })
+            // The cookie is the echo's alone, and gone before the next case
             const result = yield* run(
               page,
               origin,
-              `const echo = await fetch('/echo', { headers: { 'x-removed': '1', 'x-kept': '1' } }).then((r) => r.json());
-               return [echo.headers['x-removed'] ?? null, echo.headers['x-kept'] ?? null]`
+              `document.cookie = 'flavor=oat; path=/echo';
+               const echo = await fetch('/echo', { headers: { 'x-removed': '1', 'x-kept': '1' } }).then((r) => r.json());
+               document.cookie = 'flavor=; path=/echo; max-age=0';
+               return ['x-removed', 'x-kept', 'x-added'].map((name) => echo.headers[name] ?? null)`
             )
             const sent = yield* NetworkRequest.headersSent(page, yield* request).pipe(Deadline.within("1 second"))
             assert.deepStrictEqual(
-              [result, sent["x-removed"] ?? null, sent["x-kept"] ?? null],
-              [[null, "1"], null, "1"]
+              [result, ["x-removed", "x-kept", "x-added"].map((name) => sent[name] ?? null)],
+              [[null, "1", "1"], [null, "1", "1"]]
             )
+            // Firefox's headers as sent after the route still carry the cookie; stock WebKit reports none (Q226)
+            if (yield* fullySupports("network.headersSent")) assert.include(sent.cookie, "flavor=oat")
           }))
         }), timeout)
 
