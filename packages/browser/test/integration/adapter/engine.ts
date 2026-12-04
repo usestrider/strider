@@ -3585,6 +3585,42 @@ document.getElementById("list").attachShadow({ mode: "open" }).innerHTML = '<ul>
             assert.strictEqual(yield* css("section .child"), 1)
           }), timeout)
 
+        it.effect(
+          "walks CSS combinators over open shadow trees, keeping siblings and pseudo-class arguments in one tree",
+          () =>
+            Effect.gen(function*() {
+              const { send } = yield* open(
+                backend,
+                `<section><span class="before"></span><outer-host id="outer"></outer-host><closed-host id="closed"></closed-host></section>
+<script>
+document.getElementById("outer").attachShadow({ mode: "open" }).innerHTML =
+  '<i class="first"></i><div class="mid"><inner-host id="inner"></inner-host></div>'
+document.getElementById("outer").shadowRoot.getElementById("inner").attachShadow({ mode: "open" }).innerHTML =
+  '<p class="deep">Deep</p>'
+document.getElementById("closed").attachShadow({ mode: "closed" }).innerHTML = '<p class="deep">Closed</p>'
+</script>`
+              )
+              const css = (selector: string) =>
+                send({ op: "count", steps: [{ _tag: "Css", selector }] })
+              // A descendant combinator crosses each open boundary on the way up, through a nested root
+              assert.strictEqual(count(yield* css("section .deep")), 1)
+              assert.strictEqual(count(yield* css(".mid .deep")), 1)
+              assert.strictEqual(count(yield* css("section > outer-host .mid > inner-host > .deep")), 1)
+              // Siblings stay in their tree: the host's light siblings aren't its shadow tree's
+              assert.strictEqual(count(yield* css(".first + .mid")), 1)
+              assert.strictEqual(count(yield* css(".before + .first")), 0)
+              assert.strictEqual(count(yield* css(".before ~ .mid")), 0)
+              // A combinator inside a pseudo-class's argument keeps its native meaning, within one tree
+              assert.strictEqual(count(yield* css(":is(outer-host > .mid)")), 0)
+              assert.strictEqual(count(yield* css("outer-host:has(> .mid)")), 0)
+              // A closed root is never searched
+              assert.strictEqual(count(yield* css("closed-host > .deep")), 0)
+              const invalid = yield* css("section > p[")
+              assert.strictEqual(invalid._tag, "InvalidSelector")
+            }),
+          timeout
+        )
+
         it.effect("matches test ids exactly as written, by string or by pattern", () =>
           Effect.gen(function*() {
             const { send } = yield* open(
