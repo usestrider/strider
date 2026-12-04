@@ -58,7 +58,7 @@ export const pendingNavigation = (name: string, backend: Layer.Layer<Browser.Bro
             const context = yield* Browser.newContext()
             yield* Trace.record(context, { domSnapshots: true, network: true })
             const page = yield* context.newPage
-            yield* page.goto(`${served.origin}/a`)
+            yield* page.goto(`${served.origin}/a`, { waitUntil: "load" })
             yield* page.evaluateInMainWorld(() => {
               setTimeout(() => location.pathname = "/c")
             })
