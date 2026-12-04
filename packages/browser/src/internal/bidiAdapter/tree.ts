@@ -230,6 +230,10 @@ export const removeNavigable = (
       if (realm.navigable === navigable) removeRealm(state, realm, reason)
     }
     if (navigable.parent !== undefined) return
+    const extra = Windows.pageEnded(state, navigable.bidi)
+    if (extra.length > 0) {
+      state.buffer.later(Effect.forEach(extra, (tab) => Windows.close(state, tab), { discard: true }))
+    }
     releaseReserved(state, navigable.id)
     state.endedPages.set(navigable.id, reason)
     for (const [id, obligation] of state.obligations) {

@@ -329,8 +329,9 @@ has ended, as everything has once the connection is lost, sends nothing and isn'
   no adapter reads, so a browser that never ended a page held the scope's close forever, silently. The wait belongs
   in L1 because only the end differs by backend, and each adapter already knows its own: Chromium may answer the
   dispose before its pages' sessions end, a stock WebKit context's pages end with its process's connection, and
-  Firefox answers `browser.removeUserContext` after the `contextDestroyed` events of its pages, which the adapter
-  folds before it reports the end. So each adapter reports the end as a fact, as it does a page's, and L1 has one wait
+  Firefox answers `browser.removeUserContext` once the context's tabs are gone, but before the `contextDestroyed` of
+  a page that takes its window with it, so the adapter ends the context's pages itself when the reply comes, before
+  it reports the end. So each adapter reports the end as a fact, as it does a page's, and L1 has one wait
   for both, with one set of warnings.
 - **Rejected:** bounding each adapter's wait in its own way, three mechanisms with three warnings and the dispose
   still in the finalizer's fiber; keeping the wait in the adapter and racing the whole call in L1, whose warning
