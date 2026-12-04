@@ -1116,6 +1116,17 @@ and predicates; draining or evaluating queued work during scope closure, which d
 work after ownership ended; retaining completed subscriptions until their acquiring scope closes, which keeps
 unusable entries and callbacks alive. This is a correctness rule, not an observation optimization.
 
+## An action's own input may close its page
+
+An action races its page's end only until its input may have reached the browser; from then, the input's answer is
+the action's outcome. So a click whose release runs `window.close()` completes, and the page reports its close,
+while input the browser refused because its page had already gone (Firefox's `NoSuchFrame`, a CDP session that
+ended before the release was written) fails with `TargetGone` and the page's reason. Chromium never answers a
+release whose page it closes, so a release written before the page's session ended counts as delivered. Rejected:
+failing every action whose page ends while it runs, which made a click that closes its own popup fail always on
+Firefox and now and then on Chromium, though the browser had taken all of its input; and treating any session end
+during a gesture as delivered, which would report a press the page closed before as a completed click.
+
 ## Validation observation during toolkit clicks
 
 Keep snapshot invalidity as current state, including before interaction. Observe native invalid events only

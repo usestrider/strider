@@ -1553,6 +1553,10 @@ type ActionEffect = Effect.Effect<void, LocatorError | Target.TargetGone | Deadl
  * Each action checks that its element is ready, then dispatches at most once. Every action takes a trailing
  * `options`, whose `checks` override the documented checks.
  *
+ * An action whose page closes before the browser takes its input fails with `TargetGone`. Once its input is sent,
+ * the page closing is what that input did: a click on a button that calls `window.close()` when released
+ * completes, and the page reports its close.
+ *
  * **Example** (Filling and submitting a form)
  *
  * ```ts import.meta.vitest
@@ -1688,6 +1692,10 @@ export interface Locator extends ReadonlyLocator {
    *
    * On stock WebKit, a `mousedown` handler that opens a dialog causes the browser to lose the `mouseup` and
    * `click` events, even though this operation can succeed.
+   *
+   * A click whose press closes the page fails with `TargetGone` on Firefox and stock WebKit, which close the page
+   * before the release reaches it. Chromium closes a window that a press closes only after the release, so the
+   * click completes there.
    *
    * A click that fails, or is cut short, after it may have pressed a button leaves that button's release to the next
    * gesture: when the browser didn't confirm the release, it is sent again before that gesture, which can deliver
