@@ -127,6 +127,11 @@ export interface Fold {
   readonly stayed: (page: Model.PageEntry) => Effect.Effect<void>
   /** The page's open prompt, which nothing will decide: operations on the page fail with `PromptBlocking`. */
   readonly undecided: (page: Model.PageEntry, prompt: Model.PromptEvent) => Effect.Effect<void>
+  /**
+   * Records on a hop the request as a route's changes sent it, once the browser took them; on a hop whose request
+   * event hasn't come yet, the hop the event makes.
+   */
+  readonly continued: (hop: NetworkRequest.HopId, request: Model.ContinuedRequest) => Effect.Effect<void>
   /** Publishes a decision a policy or the default made, on the page's and the context's channels. */
   readonly autoResolved: (owner: Model.Owner, event: Model.AutoResolutionEvent) => Effect.Effect<void>
   /** Publishes a handler's decision for a dialog, which the browser applied, on the page's channel. */
@@ -251,6 +256,8 @@ export const make = Effect.fnUntraced(function*(options: {
     issued.delete(hop)
     Deferred.doneUnsafe(waiting, Effect.succeed(settled))
   }
+  // The requests routes changed before their request event came, which the event's hop takes, bounded as the hops are
+  const continuedEarly = new Map<NetworkRequest.HopId, Model.ContinuedRequest>()
   const realmDocuments = new Map<Target.RealmId, Target.DocumentId>()
   /** Each window realm's frame, which a page script's connection reports came from. */
   const realmFrames = new Map<Target.RealmId, Target.NavigableId>()
@@ -1061,13 +1068,15 @@ export const make = Effect.fnUntraced(function*(options: {
             state: yield* cell<Model.HopState>({
               response: Option.none(),
               sent: Option.none(),
-              received: Option.none()
+              received: Option.none(),
+              continued: Option.fromUndefinedOr(continuedEarly.get(fact.request.hop))
             }),
             sentKnown: Deferred.makeUnsafe<void>(),
             end: Deferred.makeUnsafe<Model.HopEnd>(),
             page: owner.page,
             context: owner.context
           })
+          continuedEarly.delete(fact.request.hop)
           publish(owner, fact.request, (events) => events.request, (events) => events.request)
           const kept = hops.get(fact.request.hop)
           if (Option.isSome(kept)) settleIssued(fact.request.hop, { _tag: "Reported", hop: kept.value })
@@ -1083,6 +1092,7 @@ export const make = Effect.fnUntraced(function*(options: {
           return
         }
         case "HopWithdrawn": {
+          continuedEarly.delete(fact.hop)
           settleIssued(fact.hop, { _tag: "Withdrawn", targetClosed: fact.targetClosed })
           return
         }
@@ -1445,6 +1455,16 @@ export const make = Effect.fnUntraced(function*(options: {
         Option.isSome(open.prompt) && open.prompt.value.id === prompt.prompt
           ? { ...open, undecided: Option.some({ kind: prompt.kind, text: prompt.message }) }
           : open)),
+    continued: (hop, request) =>
+      apply(Effect.gen(function*() {
+        const found = hops.get(hop)
+        if (Option.isSome(found)) {
+          return yield* update(found.value.state, (state) => ({ ...state, continued: Option.some(request) }))
+        }
+        if (!issued.has(hop)) return
+        continuedEarly.set(hop, request)
+        if (continuedEarly.size > maxHops) continuedEarly.delete(continuedEarly.keys().next().value!)
+      })),
     autoResolved: (owner, event) =>
       apply(
         Effect.sync(() => publish(owner, event, (events) => events.autoResolution, (events) => events.autoResolution))

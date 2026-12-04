@@ -1559,6 +1559,7 @@ describe("CDP adapter redirect headers", () => {
                       yield* SubscriptionRef.make({
                         response: Option.none(),
                         received: Option.none(),
+                        continued: Option.none(),
                         sent: Option.fromUndefinedOr(headers.findLast((fact) => fact.hop === request.hop)?.headers)
                       })
                     ),

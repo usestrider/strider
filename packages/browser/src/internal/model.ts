@@ -235,6 +235,21 @@ export interface HopState {
   readonly sent: Option.Option<Headers.Headers>
   /** The headers as the network received them, likewise. */
   readonly received: Option.Option<Headers.Headers>
+  /** The request as a route's changes sent it, once the browser took them (`ContinuedRequest`). */
+  readonly continued: Option.Option<ContinuedRequest>
+}
+
+/**
+ * A request as a route's changes sent it: what continuing it told the browser to send, set once the browser took
+ * the changes. A change the backend refused, so the request went on unchanged, leaves none.
+ */
+export interface ContinuedRequest {
+  readonly url: Url.Url
+  readonly method: NetworkRequest.NetworkRequest["method"]
+  /** The whole set of headers it was given, when a change set them. */
+  readonly headers: Option.Option<Readonly<Record<string, string>>>
+  /** The body it was given, when a change set one: empty when a change cleared it. */
+  readonly body: Option.Option<Uint8Array>
 }
 
 /** One redirect hop of a request, kept until it ends and then while there is room (`maxHops`). */

@@ -521,6 +521,8 @@ export const toHttpClientRequest = (request: NetworkRequest): HttpClientRequest.
  *   or browser connection before its sent headers are known, this
  *   returns the available sent headers, or the request event's headers if none were reported. Those can omit
  *   network additions such as `Cookie`.
+ * - Where a route changed the request's headers and the browser took the change, they are the headers the route
+ *   set, with those the browser adds as it sends, such as `Cookie`.
  * - `target` is the page or context the request was seen on.
  * - Strider keeps the last 1000 redirect hops; for an older request, this gives its event's headers.
  * - On Chromium, a route handler can get its request before the browser has reported the request itself; this

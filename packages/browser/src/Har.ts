@@ -207,6 +207,10 @@ export interface Recording extends Declaration.Registration {
  *   unless `include` names their class.
  * - A response's body, where it is embedded, is `text` when its MIME type is textual and its bytes are valid UTF-8,
  *   and base64 otherwise. A `mimeType` is the `Content-Type` as sent, with parameters such as its charset.
+ * - An entry's request is the one sent: where a route changed its URL, method, headers or body with
+ *   `Route.continueWith` or `Route.fallthroughWith`, the entry has the changes, with the headers the browser adds
+ *   as it sends, such as `Cookie`. A change the browser refused leaves the request as the page made it: Firefox
+ *   sends a new URL only for a navigation.
  * - The body each request sent is recorded whatever `content` says, and written as `postData` only when
  *   `include` names `"requestBodies"`. A text body that is valid UTF-8 is written as `text`, with a form's
  *   `params`; any other is base64 (marked with `_encoding`) or a file beside the HAR when bodies are attached. A

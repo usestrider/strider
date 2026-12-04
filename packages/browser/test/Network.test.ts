@@ -537,7 +537,8 @@ describe("A HAR an export writes", () => {
         })
       ),
       sent: Option.none(),
-      received: Option.none()
+      received: Option.none(),
+      continued: Option.none()
     }
     const hop: Model.HopEntry = {
       request,

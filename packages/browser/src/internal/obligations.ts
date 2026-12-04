@@ -11,6 +11,7 @@ import * as Option from "effect/Option"
 import * as Queue from "effect/Queue"
 import * as References from "effect/References"
 import * as Diagnostics from "../Diagnostics.ts"
+import type * as Url from "../Url.ts"
 import * as Adapter from "./adapter.ts"
 import type * as Fold from "./fold.ts"
 import * as Handoff from "./handoff.ts"
@@ -215,6 +216,24 @@ const decideRequest = (
   )
 }
 
+/**
+ * Records on the request's hop what a decision the browser took sent, when it continued the request with changes,
+ * so what reads the request as sent, such as a HAR, sees them.
+ */
+const continued = (fold: Fold.Fold, paused: Model.PausedRequestEvent, decision: Adapter.Decision) => {
+  if (paused.phase !== "request" || decision._tag !== "Continue" || Option.isNone(decision.overrides)) {
+    return Effect.void
+  }
+  const { body, headers, method, url } = decision.overrides.value
+  if (url === undefined && method === undefined && headers === undefined && body === undefined) return Effect.void
+  return fold.continued(paused.request.hop, {
+    url: (url ?? paused.request.url) as Url.Url,
+    method: (method ?? paused.request.method) as Model.ContinuedRequest["method"],
+    headers: Option.fromUndefinedOr(headers),
+    body: Option.fromUndefinedOr(body)
+  })
+}
+
 const decideByRoutes = Effect.fnUntraced(function*(
   fold: Fold.Fold,
   adapter: Adapter.AdapterConnection,
@@ -240,7 +259,7 @@ const decideByRoutes = Effect.fnUntraced(function*(
     }
     if (answer._tag === "Decided") {
       const sent = yield* Effect.exit(adapter.resolve(obligation, answer.decision))
-      if (Exit.isSuccess(sent)) return
+      if (Exit.isSuccess(sent)) return yield* continued(fold, paused, answer.decision)
       // A request that ended has nothing left to decide; one the backend refused a decision for still waits for
       // one, so it gets the default
       const why = refused(sent)
@@ -258,6 +277,7 @@ const decideByRoutes = Effect.fnUntraced(function*(
   })
   if (changed !== undefined) {
     const sent = yield* Effect.exit(adapter.resolve(obligation, changed.decision))
+    if (Exit.isSuccess(sent)) return yield* continued(fold, paused, changed.decision)
     const why = refused(sent)
     if (Option.isNone(why)) return
     yield* logUnhandled(
