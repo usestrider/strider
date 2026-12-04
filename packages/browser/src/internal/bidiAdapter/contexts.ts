@@ -516,33 +516,34 @@ export const closePage = Effect.fnUntraced(
     // A page alone in a window Strider opened leaves the window idle for the next page, kept by a blank tab, unless
     // Strider is disconnecting
     const keep = !windows.ending && windows.pages.has(navigable.bidi) && windows.pages.get(navigable.bidi) === undefined
-    // The reply may wait on a beforeunload prompt, which the context's end reports
-    state.buffer.start(
-      (keep
-        ? openBlank(state, navigable.bidi).pipe(
-          Effect.tap((created) =>
-            Effect.sync(() => {
-              windows.pages.set(navigable.bidi, created.context)
-              windows.added.add(navigable.bidi)
-            })
-          ),
-          Effect.ignore
+    const close = (keep
+      ? openBlank(state, navigable.bidi).pipe(
+        Effect.tap((created) =>
+          Effect.sync(() => {
+            windows.pages.set(navigable.bidi, created.context)
+            windows.added.add(navigable.bidi)
+          })
+        ),
+        Effect.ignore
+      )
+      : Effect.void).pipe(
+        Effect.andThen(
+          state.send(BrowsingContext.close({ context: navigable.bidi, promptUnload: options.runBeforeUnload }))
+        ),
+        Effect.onError((cause) =>
+          Effect.gen(function*() {
+            if (closing === undefined) navigable.closeRequested = undefined
+            if (navigable.closing !== closing) return
+            navigable.closing = undefined
+            if (Option.exists(Cause.findErrorOption(cause), Cleanup.sessionEnded)) return
+            if (!navigable.removed) yield* recoverViewport(state, { _tag: "Page", page: navigable.id })
+          })
         )
-        : Effect.void).pipe(
-          Effect.andThen(
-            state.send(BrowsingContext.close({ context: navigable.bidi, promptUnload: options.runBeforeUnload }))
-          ),
-          Effect.onError((cause) =>
-            Effect.gen(function*() {
-              if (closing === undefined) navigable.closeRequested = undefined
-              if (navigable.closing !== closing) return
-              navigable.closing = undefined
-              if (Option.exists(Cause.findErrorOption(cause), Cleanup.sessionEnded)) return
-              if (!navigable.removed) yield* recoverViewport(state, { _tag: "Page", page: navigable.id })
-            })
-          )
-        )
-    )
+      )
+    // With a beforeunload prompt, the reply waits on the prompt's decision, so the close is started apart and the
+    // context's end reports it; a forced close has no prompt to wait on, and returns once Firefox answers it
+    if (options.runBeforeUnload) return state.buffer.start(close)
+    yield* Kit.protocol(close)
   }
 )
 

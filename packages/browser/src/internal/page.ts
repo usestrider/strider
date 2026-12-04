@@ -906,12 +906,15 @@ export const make = (owner: PageOwner): Page.Page => {
             Effect.raceFirst(Effect.as(stayed, "stayed" as const)),
             Effect.raceFirst(refused)
           ),
+          // Without the prompt, the close returns at the browser's answer, so its fiber says whether it came
           () =>
             Option.some(
               runBeforeUnload
                 ? "The browser was asked to close the page, and hadn't confirmed it by the deadline; a " +
                   "beforeunload prompt nothing decided keeps it open"
-                : "The browser was asked to close the page, and hadn't confirmed it by the deadline"
+                : close.pollUnsafe() === undefined
+                ? "The browser was asked to close the page, and hadn't confirmed it by the deadline"
+                : "The browser answered the command to close the page, and the page hadn't ended by the deadline"
             )
         )
         if (outcome === "stayed") {
