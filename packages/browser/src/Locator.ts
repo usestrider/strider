@@ -1164,8 +1164,11 @@ export interface ReadonlyLocator
  * wholly clips the target, including scrollers in parent documents. Non-scrollable clipping alone does not scroll.
  * A pointer action whose target is in view but covered, as by a fixed header, scrolls it with the next alignment
  * of `end`, `center`, `start`, instantly, and checks again; a cover no alignment escapes fails with `Covered` at the
- * deadline, and a parent document's element over an iframe scrolls nothing. Disabling `receivesPointer` preserves
- * the scrolling for clipping; disabling `inViewport` prevents both. Explicit positions remain padding-box offsets.
+ * deadline, and a parent document's element over an iframe scrolls nothing. With an explicit `position`, the scrolls
+ * move the point rather than the element: a point outside the viewport or a scrolling ancestor is scrolled to the
+ * centre of each, even when the element is partly in view, and a covered point is aligned at the edges and centre in
+ * turn. Disabling `receivesPointer` preserves the scrolling for clipping; disabling `inViewport` prevents both.
+ * Explicit positions remain padding-box offsets.
  *
  * Each action documents which checks it runs. An override is recorded in the action's span. `stable` waits for
  * the element's box to stay the same for 2 animation frames, or as many as `{ frames }` says, and a timeout says
@@ -1302,6 +1305,8 @@ export interface DispatchEventOptions {
 export interface PointerOptions extends ActionOptions {
   /**
    * Where to point, from the top left of the element's padding box.
+   * With `inViewport` enabled, the point itself is scrolled into view, in the page and in each scrolling ancestor,
+   * so a point far inside an element larger than the viewport is reached.
    * With no position, client rectangles are clipped by the viewport and all parent frames.
    * With `receivesPointer` enabled, the first centre hitting the target or a descendant and its iframe in every parent is selected
    * (for a target inside a `button`, `a`, or `role=button` or `role=link` element other than a form field or editable element,

@@ -838,6 +838,10 @@ export function engine(render: (root: SnapNode) => string) {
     scrollHeight: getter(Element.prototype, "scrollHeight"),
     clientWidth: getter(Element.prototype, "clientWidth"),
     clientHeight: getter(Element.prototype, "clientHeight"),
+    clientLeft: getter(Element.prototype, "clientLeft"),
+    clientTop: getter(Element.prototype, "clientTop"),
+    // The options overload, which `method` can't pick from the two, so the scroll is instant whatever CSS says
+    scrollBy: method(Element.prototype, "scrollBy") as unknown as (receiver: Element, options: ScrollToOptions) => void,
     shadowRoot: getter(Element.prototype, "shadowRoot"),
     attachShadow: method(Element.prototype, "attachShadow"),
     getHTML: method(Element.prototype, "getHTML"),
@@ -868,6 +872,7 @@ export function engine(render: (root: SnapNode) => string) {
     innerText: getter(HTMLElement.prototype, "innerText"),
     activeElement: getter(Document.prototype, "activeElement"),
     documentElement: getter(Document.prototype, "documentElement"),
+    scrollingElement: getter(Document.prototype, "scrollingElement"),
     doctype: getter(Document.prototype, "doctype"),
     title: getter(Document.prototype, "title"),
     designMode: getter(Document.prototype, "designMode"),
@@ -3273,11 +3278,74 @@ export function engine(render: (root: SnapNode) => string) {
    * rendering update. `nearest` is left out: it doesn't move an element already in view.
    */
   const coverAlignments = ["end", "center", "start"] as const
-  // It leaves `scrolled`, which says the target was scrolled into view, and allows that scroll once a round
-  const scrollAside = (element: Element, state: { alignment: number }) => {
+  // It leaves `scrolled`, which says the target was scrolled into view, and allows that scroll once a round.
+  // With an explicit position, the point is aligned rather than the element.
+  const scrollAside = (
+    element: Element,
+    position: { readonly x: number; readonly y: number } | null,
+    inherited: Clip | undefined,
+    state: { alignment: number }
+  ) => {
     const alignment = coverAlignments[state.alignment % coverAlignments.length]!
-    dom.scrollIntoView(element, { block: alignment, inline: alignment, behavior: "instant" })
+    if (position === null) dom.scrollIntoView(element, { block: alignment, inline: alignment, behavior: "instant" })
+    else scrollToPoint(element, position, inherited, alignment)
     state.alignment = (state.alignment + 1) % coverAlignments.length
+  }
+
+  /** An explicit position's point: the element's padding-box origin plus the offset. */
+  const positionPoint = (element: Element, position: { readonly x: number; readonly y: number }) => {
+    const rect = dom.getBoundingClientRect(element)
+    const style = getComputedStyle(element)
+    return {
+      x: rect.left + parseFloat(style.borderLeftWidth) + position.x,
+      y: rect.top + parseFloat(style.borderTopWidth) + position.y
+    }
+  }
+
+  /**
+   * Scrolls an explicit position's point into view: in each scrolling ancestor, innermost first, then in the
+   * viewport, as far as the inherited clip leaves it. Aligning the element can't reach a point far inside an element
+   * larger than the scrollport. Without an alignment, only a scroller the point lies outside is scrolled, to put it
+   * at the centre; with one, every scroller puts it at that edge or the centre. Answers whether the point lay outside
+   * any of them.
+   */
+  const scrollToPoint = (
+    element: Element,
+    position: { readonly x: number; readonly y: number },
+    inherited?: Clip,
+    alignment?: typeof coverAlignments[number]
+  ): boolean => {
+    let outside = false
+    const offset = (point: number, low: number, high: number): number => {
+      const inside = point >= low && point < high
+      if (!inside) outside = true
+      if (inside && alignment === undefined) return 0
+      return point - (alignment === "start" ? low : alignment === "end" ? high - 1 : (low + high) / 2)
+    }
+    const viewport = dom.scrollingElement(document)
+    for (let ancestor = flatParent(element); ancestor !== null; ancestor = flatParent(ancestor)) {
+      if (ancestor === viewport) continue
+      const style = getComputedStyle(ancestor)
+      const x = /^(auto|scroll|hidden)$/.test(style.overflowX) && dom.scrollWidth(ancestor) > dom.clientWidth(ancestor)
+      const y = /^(auto|scroll|hidden)$/.test(style.overflowY) &&
+        dom.scrollHeight(ancestor) > dom.clientHeight(ancestor)
+      if (!x && !y) continue
+      const point = positionPoint(element, position)
+      const rect = dom.getBoundingClientRect(ancestor)
+      const left = rect.left + dom.clientLeft(ancestor)
+      const top = rect.top + dom.clientTop(ancestor)
+      const dx = x ? offset(point.x, left, left + dom.clientWidth(ancestor)) : 0
+      const dy = y ? offset(point.y, top, top + dom.clientHeight(ancestor)) : 0
+      if (dx !== 0 || dy !== 0) dom.scrollBy(ancestor, { left: dx, top: dy, behavior: "instant" })
+    }
+    if (viewport !== null) {
+      const point = positionPoint(element, position)
+      const bounds = viewportBounds(inherited)
+      const dx = offset(point.x, bounds.left, bounds.right)
+      const dy = offset(point.y, bounds.top, bounds.bottom)
+      if (dx !== 0 || dy !== 0) dom.scrollBy(viewport, { left: dx, top: dy, behavior: "instant" })
+    }
+    return outside
   }
 
   /** Keep integer-coordinate backends inside the fragment whenever it contains an integer point. */
@@ -3313,12 +3381,7 @@ export function engine(render: (root: SnapNode) => string) {
       }
       return points.length > 0 ? points : first === null ? [] : [first]
     }
-    const rect = dom.getBoundingClientRect(element)
-    const style = getComputedStyle(element)
-    return [{
-      x: rect.left + parseFloat(style.borderLeftWidth) + position.x,
-      y: rect.top + parseFloat(style.borderTopWidth) + position.y
-    }]
+    return [positionPoint(element, position)]
   }
 
   /**
@@ -3730,6 +3793,7 @@ export function engine(render: (root: SnapNode) => string) {
       let reason: NotReady | null = null
       // Computed once: its dialog search may walk the whole document
       let inert: NotReady | null = null
+      const position = action._tag === "Point" ? action.position : null
       if (element === undefined) reason = { _tag: "NoMatch" }
       else if (checks.visible && !rendered(element, false)) reason = { _tag: "NotVisible" }
       else if (
@@ -3743,7 +3807,8 @@ export function engine(render: (root: SnapNode) => string) {
       else if (checks.inViewport && (visibleFragment(element, request.clip) === null || clipped)) {
         reason = { _tag: "OutsideViewport" }
         if (!state.scrolled) {
-          scrollToFragments(element, request.clip)
+          if (position === null) scrollToFragments(element, request.clip)
+          else scrollToPoint(element, position, request.clip)
           state.scrolled = true
         }
       } else if (checks.stable > 0) {
@@ -3759,7 +3824,14 @@ export function engine(render: (root: SnapNode) => string) {
           reason = { _tag: "NotStable" }
         }
       }
-      const position = action._tag === "Point" ? action.position : null
+      // The element is in view, but an explicit position's point may not be: scroll the point itself
+      if (
+        reason === null && element !== undefined && position !== null && checks.inViewport &&
+        scrollToPoint(element, position, request.clip)
+      ) {
+        reason = { _tag: "OutsideViewport" }
+        state.scrolled = true
+      }
       const points = reason === null && element !== undefined && (action._tag === "Point" || checks.receivesPointer)
         ? actionPoints(element, position, request.clip, checks.receivesPointer)
         : []
@@ -3770,7 +3842,7 @@ export function engine(render: (root: SnapNode) => string) {
           const hit = hitTarget(point.x, point.y)
           if (hit === null || !flatContains(pointerRecipient(element), hit)) {
             reason = missed(element, hit)
-            if (reason._tag === "Covered" && checks.inViewport) scrollAside(element, state)
+            if (reason._tag === "Covered" && checks.inViewport) scrollAside(element, position, request.clip, state)
           }
         }
       }
