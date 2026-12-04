@@ -186,6 +186,7 @@ export const commit = (
     loaderId: snapshot.loaderId,
     url: snapshot.url,
     generation: 0,
+    readiness: undefined,
     realms: new Set()
   }
   state.documents.set(document.id, document)

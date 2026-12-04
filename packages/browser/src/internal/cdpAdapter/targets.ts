@@ -390,11 +390,12 @@ const snapshot = Effect.fnUntraced(function*(
         replies.push((yield* target.session.start(command, scope)).pipe(Effect.asVoid))
       })
       yield* enable(Page.enable())
-      yield* enable(Page.setLifecycleEventsEnabled({ enabled: true }))
       yield* enable(Network.enable({}))
       if (page?.context.ignoreCertificateErrors) yield* enable(Security.setIgnoreCertificateErrors({ ignore: true }))
       const tree = yield* target.session.start(Page.getFrameTree(), scope)
-      // Runtime's replay follows the tree on the wire, so its contexts survive the snapshot's boundary.
+      // Runtime's replay, and the lifecycle events Chromium replays for the documents the tree shows, follow the
+      // tree on the wire, so its contexts and its documents' readiness survive the snapshot's boundary.
+      yield* enable(Page.setLifecycleEventsEnabled({ enabled: true }))
       replies.push((yield* target.session.start(Runtime.enable(), scope)).pipe(Effect.asVoid))
       // What the browser writes to the console itself comes only through the Log domain
       yield* enable(Log.enable())
@@ -417,7 +418,6 @@ const snapshot = Effect.fnUntraced(function*(
     : Effect.gen(function*(): Effect.fn.Return<InitialSnapshot, Protocol.ProtocolError, Scope.Scope> {
       yield* Effect.all([
         Page.enable().pipe(on),
-        Page.setLifecycleEventsEnabled({ enabled: true }).pipe(on),
         Network.enable({}).pipe(on),
         page?.context.ignoreCertificateErrors
           ? Security.setIgnoreCertificateErrors({ ignore: true }).pipe(on)
@@ -426,7 +426,13 @@ const snapshot = Effect.fnUntraced(function*(
       ], { concurrency: "unbounded", discard: true })
       const tree = yield* target.session.sendSequenced(Page.getFrameTree())
       yield* read
-      yield* Effect.all([Runtime.enable().pipe(on), Log.enable().pipe(on)], { concurrency: "unbounded", discard: true })
+      // Enabled after the tree, as the gate does, so the lifecycle events Chromium replays for its documents are
+      // folded on top of it
+      yield* Effect.all([
+        Page.setLifecycleEventsEnabled({ enabled: true }).pipe(on),
+        Runtime.enable().pipe(on),
+        Log.enable().pipe(on)
+      ], { concurrency: "unbounded", discard: true })
       yield* autoAttach.pipe(on)
       const failure = yield* (configure && page !== undefined ? configureTarget(state, target, page) : Effect.void)
         .pipe(Effect.flip, Effect.option)

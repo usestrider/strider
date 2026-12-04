@@ -220,6 +220,8 @@ export interface DocumentEntry {
   loaderId: string | undefined
   url: string
   generation: number
+  /** How far the document has loaded, as its frame's lifecycle events last reported; it only moves forward. */
+  readiness: "interactive" | "complete" | undefined
   readonly realms: Set<RealmEntry>
 }
 
