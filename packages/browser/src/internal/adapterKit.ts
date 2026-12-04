@@ -484,6 +484,16 @@ export const take = (expectations: Expectations, url: string): Expected | undefi
 }
 
 /**
+ * The command's navigation that replaced one the browser cancelled before it announced the replacement's start: the
+ * oldest of the navigable's expected navigations. Firefox and stock WebKit report the old load's cancel before the new
+ * navigation starts, so a navigate command still waiting for its navigation to start is what cancelled it; with none,
+ * the cancel is the navigation's own failure. The replacement's later start takes the expectation, as any command's
+ * does, and so reports under the same id. The cancelled navigation's own expectation is no longer waiting: its start
+ * took it.
+ */
+export const replacement = (candidates: ReadonlyArray<Expected>): Expected | undefined => candidates[0]
+
+/**
  * A command that never started its navigation: once the events before its reply are folded (`drained`), its
  * expectation is taken back and the navigation reported started and failed, in one step of the worker. An event
  * that announced it first took the expectation, and then nothing is reported here (QUIRKS.md, Q233).

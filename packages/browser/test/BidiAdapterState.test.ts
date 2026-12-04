@@ -2239,9 +2239,10 @@ describe("BidiAdapter state", () => {
       const started = facts.filter((fact) => fact._tag === "NavigationStarted")
       const first = started.find((fact) => fact.url === slow)!
       assert.notStrictEqual(first.navigation, reserved)
+      // It failed with no document error while the command waited for its navigation to start: the command replaced it
       assert.deepStrictEqual(
-        ends.filter((fact) => fact.navigation === first.navigation).map((fact) => fact.outcome._tag),
-        ["Failed"]
+        ends.filter((fact) => fact.navigation === first.navigation).map((fact) => fact.outcome),
+        [{ _tag: "Superseded", by: reserved }]
       )
       assert.isEmpty(page.expected.list)
       assert.isEmpty(page.commandNavigations)

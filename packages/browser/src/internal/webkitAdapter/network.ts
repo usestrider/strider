@@ -408,8 +408,22 @@ export const register = (handlers: Kit.Handlers<Event>) =>
             "webkit:Network.loadingFailed"
           )
         } else {
-          failLoad(state, navigation, params.errorText, "webkit:Network.loadingFailed")
-          if (!params.canceled) state.errorPageFor.set(navigation.frame, navigation.id)
+          // WebKit cancels the old load before the request that starts its replacement, a command's still waiting to
+          // start
+          const replacement = params.canceled
+            ? Kit.replacement(navigation.frame.expected.list)
+            : undefined
+          if (replacement !== undefined) {
+            endNavigation(
+              state,
+              navigation,
+              { _tag: "Superseded", by: replacement.id },
+              "webkit:Network.loadingFailed"
+            )
+          } else {
+            failLoad(state, navigation, params.errorText, "webkit:Network.loadingFailed")
+            if (!params.canceled) state.errorPageFor.set(navigation.frame, navigation.id)
+          }
         }
       }
     })

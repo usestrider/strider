@@ -228,6 +228,20 @@ const failed = (state: State, navigable: NavigableEntry, params: BrowsingContext
       ? startNavigation(state, navigable, params.navigation, intended(params.url ?? ""), "crossDocument", false, null)
       : undefined)
   if (navigation === undefined) return
+  // Firefox fails the old navigation before it starts the one replacing it, a command's still waiting to start,
+  // unless its document request had failed on its own
+  const replacement = navigation.fetchFailed === undefined && !navigation.sameDocument
+    ? Kit.replacement([...navigable.commandNavigations.values(), ...navigable.expected.list])
+    : undefined
+  if (replacement !== undefined) {
+    endNavigation(
+      state,
+      navigation,
+      { _tag: "Superseded", by: replacement.id },
+      `bidi:browsingContext.${aborted ? "navigationAborted" : "navigationFailed"}`
+    )
+    return
+  }
   endNavigation(
     state,
     navigation,

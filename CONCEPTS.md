@@ -423,7 +423,7 @@ contexts must not be enabled by a host until expiry cleanup is available.
   - Node results become `NodeRef`s bound to the current epoch and generation.
   - Channels carry page-to-driver messages as typed streams; they are the transport for in-page observers.
 - **Navigation outcomes.** An outcome is reported only with affirmative evidence; otherwise the navigation stays `unresolved` and waiting callers get `Timeout{phase: postcondition}`.
-  - `Superseded` needs proof that the navigation was replaced.
+  - `Superseded` needs proof that the navigation was replaced: a newer cross-document navigation's start in its frame, or, where the browser reports the old load's cancel before that start (Firefox, stock WebKit), the cancel while a navigation command for the frame is still waiting for its navigation to start. That command's navigation is the replacement.
   - A `historyUpdated` event with no attribution does not finish a pending navigation.
   - Silence never means `Canceled` or `NoOp`.
   - A failure after a successful commit is a loading result of the document; the commit outcome is not revised. No backend reports one yet, so a document's `loading` isn't observed.
