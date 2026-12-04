@@ -975,8 +975,8 @@ export class RequestError
  * | Field | Chromium | Firefox | Stock WebKit |
  * | --- | --- | --- | --- |
  * | Request headers/body | None | None | Native sent bytes |
- * | Response headers | None | Native headers | Native headers |
- * | Response body | None | Native encoded size | Decoded size where not content-coded; received body where content-coded over HTTP/1.x unchunked; else None |
+ * | Response headers | Received headers over HTTP/1.x; else None | Native headers | Native headers |
+ * | Response body | Decoded size where not content-coded; total less headers where content-coded over HTTP/1.x unchunked; else None | Native encoded size | Decoded size where not content-coded; received body where content-coded over HTTP/1.x unchunked; else None |
  * | Encoded entity | None | Native encoded size | None |
  * | Decoded entity | Native chunks on completion | None | Native decoded size |
  * | Response total | Native total | Native total | Native headers plus received body, framing included |
@@ -984,12 +984,14 @@ export class RequestError
  * Firefox decoded size is unavailable because the browser reports zero for nonempty bodies. Stock WebKit counts a
  * received body only with its framing, so its response body is its decoded size where the response has no content
  * coding, on any protocol; where it has one, the received count over HTTP/1.x without chunking, and `None` when
- * chunked or over HTTP/2 or HTTP/3.
+ * chunked or over HTTP/2 or HTTP/3. Chromium counts a response's headers only over HTTP/1.x, and the rest of its
+ * total, framing included, is the body: so its response body follows the same rule, taking a content-coded body as
+ * the total less its headers.
  * Sums and differences require valid counts from the same completed network hop. Cache,
  * revalidation, routed responses, and uncollected worker requests can leave every field unavailable.
  * Chromium returns `None` for every size field when `loadingFinished` arrives before
  * `responseReceivedExtraInfo`, which is common for images.
- * Stock WebKit's received `Transfer-Encoding` and `Content-Encoding` headers and its native protocol select
+ * Chromium's and stock WebKit's received `Transfer-Encoding` and `Content-Encoding` headers and native protocol select
  * which native count is the response body; no size is estimated from header objects, Content-Length, or downloaded bodies.
  *
  * @stability unstable
