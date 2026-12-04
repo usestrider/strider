@@ -10,6 +10,7 @@ import * as Redacted from "effect/Redacted"
 import * as Fetch from "../../cdp/Fetch.ts"
 import * as Network from "../../cdp/Network.ts"
 import * as Page from "../../cdp/Page.ts"
+import * as Runtime from "../../cdp/Runtime.ts"
 import * as NetworkRequest from "../../NetworkRequest.ts"
 import * as NetworkResponse from "../../NetworkResponse.ts"
 import * as Protocol from "../../protocol/Protocol.ts"
@@ -570,6 +571,14 @@ export const resolve = Effect.fnUntraced(
               : {})
           }).pipe(on)
         )
+        // Chromium closes a refused beforeunload prompt before its close or navigation attempt has ended: that ends
+        // when the renderer's beforeunload answer reaches the browser, and until then the browser folds a new close
+        // or navigation into the attempt, so it never prompts and never happens. The renderer sends that answer
+        // before it can run a command of this session, on the same ordered channel, so this command's reply comes
+        // back only once the attempt has ended and the page takes the next close or navigation.
+        if (obligation.beforeUnload && decision._tag === "Dismiss") {
+          yield* Kit.protocol(Runtime.getIsolateId().pipe(on))
+        }
         return
       }
       case "FileChooser": {

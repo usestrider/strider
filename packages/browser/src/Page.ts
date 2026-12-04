@@ -2078,7 +2078,8 @@ export interface Page extends ReadonlyPage {
    * - The prompt is decided as any dialog is: by the page's `Dialog.handle`, or else by its context's `dialogs`
    *   policy. `"dismiss"` and `"accept"` both leave; under `"leaveOpen"` the prompt stays open and the close times
    *   out.
-   * - A handler that decides `stay` fails the close with `CloseCanceled`, and the page stays usable.
+   * - A handler that decides `stay` fails the close with `CloseCanceled` once the browser has ended the close, and
+   *   the page stays usable: another close or a navigation can follow at once.
    * - Browsers prompt only once the user has interacted with the page, so a page nobody has touched closes at once.
    * - `Unsupported` on WebKit (`close.runBeforeUnload`).
    *

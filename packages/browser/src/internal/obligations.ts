@@ -122,7 +122,8 @@ const decidePrompt = Effect.fnUntraced(function*(
       const sent = yield* Effect.exit(adapter.resolve(obligation, decision.value))
       if (Exit.isSuccess(sent)) {
         if (Option.isSome(page)) {
-          // A stay, which a `close` waiting on the prompt fails with
+          // A stay, which a `close` waiting on the prompt fails with. The adapter's `resolve` of a stay returns once the
+          // browser has ended the close or navigation the prompt held, so the next one the caller makes isn't folded into it
           if (prompt.kind === "beforeunload" && decision.value._tag === "Dismiss") yield* fold.stayed(page.value)
           yield* fold.handledPrompt(page.value, {
             prompt,
