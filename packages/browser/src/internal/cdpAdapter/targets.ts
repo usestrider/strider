@@ -5,8 +5,9 @@
  *   session auto-attaches its out-of-process frames and its workers. A launched browser pauses every new page
  *   before its scripts run; an attached one pauses only frames and workers of pages it attached to, so a user's
  *   tab is never paused (probe 22).
- * - **The gate** writes domain enablement, the frame tree snapshot, Runtime's replay, auto-attachment and the
- *   declarations before resuming a paused target, then collects their replies. Waiting for renderer replies
+ * - **The gate** writes domain enablement, the frame tree snapshot, the lifecycle and Runtime replays, which
+ *   follow the snapshot so they fold on top of it, auto-attachment and the declarations before resuming a paused
+ *   target, then collects their replies. Waiting for renderer replies
  *   before resume deadlocks a popup in a new browsing context group. Resume also runs on failure. The gate
  *   never waits on another target: a paused popup blocks its opener.
  */
