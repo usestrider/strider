@@ -2097,6 +2097,35 @@ export const contents = (
           }))
         }), timeout)
 
+      it.effect("refuses a built-in browser object by name, and a value too deep as too deep", () =>
+        Effect.gen(function*() {
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            const evaluate = yield* evaluator(page)
+            const refusal = Effect.fnUntraced(function*(fn: () => unknown) {
+              const failure = reasonOf(yield* Effect.exit(evaluate(fn))) as unknown as Page.PageError
+              assert.strictEqual(failure.reason._tag, "NotSerializable")
+              return failure.reason as { readonly path: string; readonly hint: string }
+            })
+            const url = yield* refusal(() => ({ url: new URL("https://example.com/") as unknown }))
+            assert.strictEqual(url.path, "result.url")
+            assert.include(url.hint, "Built-in browser objects")
+            const measure = yield* refusal(() => {
+              performance.mark("start")
+              performance.measure("measure", "start")
+              return performance.getEntriesByType("measure") as unknown
+            })
+            assert.strictEqual(measure.path, "result[0]")
+            assert.include(measure.hint, "Built-in browser objects")
+            const deep = yield* refusal(() => {
+              let value: unknown = { leaf: 1 }
+              for (let i = 0; i < 80; i++) value = { value }
+              return value
+            })
+            assert.include(deep.hint, "nested deeper")
+          }))
+        }), timeout)
+
       it.effect("fails with a thrown value that isn't an Error as an Error whose message is the value", () =>
         Effect.gen(function*() {
           yield* Effect.scoped(Effect.gen(function*() {
