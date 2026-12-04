@@ -3324,7 +3324,8 @@ export function engine(render: (root: SnapNode) => string) {
     }
     const viewport = dom.scrollingElement(document)
     for (let ancestor = flatParent(element); ancestor !== null; ancestor = flatParent(ancestor)) {
-      if (ancestor === viewport) continue
+      // An inline or boxless ancestor has no scrollport, and reports an empty one, whatever its `overflow` says
+      if (ancestor === viewport || dom.clientWidth(ancestor) === 0 || dom.clientHeight(ancestor) === 0) continue
       const style = getComputedStyle(ancestor)
       const x = /^(auto|scroll|hidden)$/.test(style.overflowX) && dom.scrollWidth(ancestor) > dom.clientWidth(ancestor)
       const y = /^(auto|scroll|hidden)$/.test(style.overflowY) &&
