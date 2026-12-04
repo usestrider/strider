@@ -2311,3 +2311,14 @@ keeps it. Rejected: keeping the interceptor installed from each target's start w
 made a new route in force at once, the dialog case included, but gives up the saving on every Chromium page load; it
 stays only for worker targets, whose loaders no command is known to follow. Rejected too: refusing a route declared
 while a dialog is open, which would refuse a call that works today to close the same rare gap.
+
+## Implicit roles beyond HTML-AAM's table
+
+The engine's implicit roles follow HTML-AAM, with two additions where its table gives no role: an `svg` is an `img`,
+as Chromium exposes it and Playwright reports it, and an input of type `file` is a `button`, while `date`, `time`,
+`datetime-local`, `month`, and `week` are a `textbox`, as Playwright reports them. A browser that doesn't support a
+type, as Firefox doesn't support `week` and `month`, treats the input as `text`, so it is a `textbox` there too.
+`password` and `color` stay roleless ([Password snapshot designation](#password-snapshot-designation)). Rejected:
+HTML-AAM's "no role" for these, which leaves controls a user sees with nothing `getByRole` finds; and each
+browser's own accessibility roles, which differ between Chromium, Firefox, and WebKit and would make the same
+query match differently on each.
