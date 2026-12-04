@@ -167,7 +167,11 @@ export type Action =
     readonly guard: boolean
     readonly checked?: boolean | undefined
   }
-  | { readonly _tag: "Focus" }
+  | {
+    readonly _tag: "Focus"
+    /** Whether to put the caret at the start of an `<input>` that wasn't focused, for the keys typed next. */
+    readonly forTyping?: boolean | undefined
+  }
   | { readonly _tag: "SelectText" }
   | { readonly _tag: "Blur" }
   | { readonly _tag: "Scroll" }
@@ -867,6 +871,7 @@ export function engine(render: (root: SnapNode) => string) {
     tabIndex: getter(HTMLElement.prototype, "tabIndex"),
     innerText: getter(HTMLElement.prototype, "innerText"),
     activeElement: getter(Document.prototype, "activeElement"),
+    setSelectionRange: method(HTMLInputElement.prototype, "setSelectionRange"),
     documentElement: getter(Document.prototype, "documentElement"),
     doctype: getter(Document.prototype, "doctype"),
     title: getter(Document.prototype, "title"),
@@ -3951,9 +3956,23 @@ export function engine(render: (root: SnapNode) => string) {
         }
         return answer
       }
-      case "Focus":
-        if (element instanceof HTMLElement || element instanceof SVGElement) focus(element)
+      case "Focus": {
+        if (!(element instanceof HTMLElement || element instanceof SVGElement)) return answer
+        // Whether the page's focus is already on it, read without `document.hasFocus()`, which is false in a window
+        // without the system's focus, as stock WebKit's always is: the caret would go back to the start on every key
+        const wasFocused = deepActiveElement() === element
+        focus(element)
+        // Keys typed into an input that wasn't focused go at the start of its value, not over a selection it kept
+        // from before or the whole value, which stock WebKit selects when an input gains focus
+        if (action.forTyping === true && !wasFocused && element instanceof HTMLInputElement) {
+          try {
+            dom.setSelectionRange(element, 0, 0)
+          } catch {
+            // Types without a text selection, such as checkbox or number, throw
+          }
+        }
         return answer
+      }
       case "Scroll":
         dom.scrollIntoView(element, { block: "center", inline: "center", behavior: "instant" })
         return answer

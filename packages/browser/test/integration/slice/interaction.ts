@@ -3224,6 +3224,8 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
               const page = yield* newPage
               yield* page.goto(url, { waitUntil: "load" })
               yield* page.locator("#kept").press("w")
+              // An input already focused keeps its caret, so the next key follows the last
+              yield* page.locator("#kept").press("x")
               yield* page.locator("#keptSequence").pressSequentially("world")
               yield* page.locator("#fresh").press("w")
               yield* page.locator("#freshSequence").pressSequentially("world")
@@ -3232,7 +3234,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                 keptSequence: yield* page.locator("#keptSequence").readValue,
                 fresh: yield* page.locator("#fresh").readValue,
                 freshSequence: yield* page.locator("#freshSequence").readValue
-              }, { kept: "whello", keptSequence: "worldhello", fresh: "whello", freshSequence: "worldhello" })
+              }, { kept: "wxhello", keptSequence: "worldhello", fresh: "whello", freshSequence: "worldhello" })
             }))
           }),
         timeout

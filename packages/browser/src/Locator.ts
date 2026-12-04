@@ -2023,6 +2023,10 @@ export interface Locator extends ReadonlyLocator {
    * A key is a UI Events `key` value (`"Enter"`, `"a"`, `"ArrowDown"`), one character, or a key's UI Events `code`
    * (`"ControlRight"`, `"Numpad1"`, `"KeyW"`), as `Keyboard.Key` describes; anything else fails with `InvalidInput`. `modifiers` are pressed before it and released after, and Shift turns `"a"` into `"A"`.
    *
+   * An `<input>` that wasn't focused gets its caret at the start of its value first, so the key goes there rather
+   * than over a selection it kept or one the browser makes on focus; a focused input, a textarea, and editable content
+   * keep their caret and selection.
+   *
    * **Example** (Submitting a search with Enter)
    *
    * ```ts import.meta.vitest
@@ -2046,6 +2050,10 @@ export interface Locator extends ReadonlyLocator {
    * Accepts a string or a `Redacted` string; any other value fails with `InvalidInput` before contacting the browser.
    * `\n` is Enter and `\t` is Tab; `delay` waits between keys. A `Redacted` text is never shown in spans, traces, or
    * errors.
+   *
+   * An `<input>` that wasn't focused gets its caret at the start of its value first, so the text goes there rather
+   * than over a selection it kept or one the browser makes on focus; a focused input, a textarea, and editable content
+   * keep their caret and selection.
    *
    * **Example** (Typing into an autocomplete)
    *
