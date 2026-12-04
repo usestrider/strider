@@ -7,13 +7,13 @@ import * as Option from "effect/Option"
 import * as Redacted from "effect/Redacted"
 import * as Input from "../../bidi-protocol/Input.ts"
 import * as Script from "../../bidi-protocol/Script.ts"
-import type * as L1Target from "../../Target.ts"
+import * as L1Target from "../../Target.ts"
 import * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import * as Keys from "../keys.ts"
 import * as Operation from "../operation.ts"
 import { buttons, keyValue } from "./mapping.ts"
-import { documentOf, navigableById, type NavigableEntry, navigableOf, type State } from "./state.ts"
+import { closingReason, documentOf, navigableById, type NavigableEntry, navigableOf, type State } from "./state.ts"
 
 /** A context pointer input goes on, the origin of its viewport in the page's coordinates, and its size. */
 export interface PointerTarget {
@@ -230,26 +230,24 @@ const viewportWidth = (state: State, navigable: NavigableEntry) =>
 /** A source of actions as it is built, its actions added in order. */
 type Building =
   | {
-    readonly context: BrowsingContext
+    readonly navigable: NavigableEntry
     readonly type: "pointer"
     readonly id: "strider-mouse" | "strider-touch"
     readonly parameters: Input.PointerParameters
     readonly actions: Array<Input.PointerSourceAction>
   }
   | {
-    readonly context: BrowsingContext
+    readonly navigable: NavigableEntry
     readonly type: "wheel"
     readonly id: "strider-wheel"
     readonly actions: Array<Input.WheelSourceAction>
   }
   | {
-    readonly context: BrowsingContext
+    readonly navigable: NavigableEntry
     readonly type: "key"
     readonly id: "strider-keyboard"
     readonly actions: Array<Input.KeySourceAction>
   }
-
-type BrowsingContext = NavigableEntry["bidi"]
 
 export const dispatchInput = Effect.fnUntraced(
   function*(
@@ -312,12 +310,14 @@ export const dispatchInput = Effect.fnUntraced(
     const dy = () => sent.y
     // Consecutive events of one kind to one context go in one source of actions, in order
     const sources: Array<Building> = []
-    const pointer = (id: "strider-mouse" | "strider-touch", context: BrowsingContext = sent.navigable.bidi) => {
+    // Where each pointer source's last event was, in the page's coordinates
+    const lastPoint = new Map<Building, { readonly x: number; readonly y: number }>()
+    const pointer = (id: "strider-mouse" | "strider-touch", to: NavigableEntry = sent.navigable) => {
       const last = sources.at(-1)
-      if (last?.type === "pointer" && last.id === id && last.context === context) return last.actions
+      if (last?.type === "pointer" && last.id === id && last.navigable === to) return last.actions
       const actions: Array<Input.PointerSourceAction> = []
       sources.push({
-        context,
+        navigable: to,
         type: "pointer",
         id,
         parameters: { pointerType: id === "strider-mouse" ? "mouse" : "touch" },
@@ -327,16 +327,16 @@ export const dispatchInput = Effect.fnUntraced(
     }
     const wheel = () => {
       const last = sources.at(-1)
-      if (last?.type === "wheel" && last.context === sent.navigable.bidi) return last.actions
+      if (last?.type === "wheel" && last.navigable === sent.navigable) return last.actions
       const actions: Array<Input.WheelSourceAction> = []
-      sources.push({ context: sent.navigable.bidi, type: "wheel", id: "strider-wheel", actions })
+      sources.push({ navigable: sent.navigable, type: "wheel", id: "strider-wheel", actions })
       return actions
     }
     const key = () => {
       const last = sources.at(-1)
       if (last?.type === "key") return last.actions
       const actions: Array<Input.KeySourceAction> = []
-      sources.push({ context: named.navigable.bidi, type: "key", id: "strider-keyboard", actions })
+      sources.push({ navigable: named.navigable, type: "key", id: "strider-keyboard", actions })
       return actions
     }
     // Firefox delivers a move sent to a frame of another origin to that frame's document alone, and one sent to the
@@ -373,7 +373,7 @@ export const dispatchInput = Effect.fnUntraced(
         if (!ownOrigin(left)) continue
         // Every action is written after the loop, so a failed read sends nothing
         const width = yield* viewportWidth(state, left)
-        if (width !== undefined) pointer("strider-mouse", left.bidi).push({ type: "pointerMove", x: width, y: 0 })
+        if (width !== undefined) pointer("strider-mouse", left).push({ type: "pointerMove", x: width, y: 0 })
       }
       const entered: Array<PointerTarget> = []
       for (let at = frameless ? sent : namedChain(); at.above !== undefined; at = at.above) {
@@ -381,7 +381,7 @@ export const dispatchInput = Effect.fnUntraced(
         if (ownOrigin(at.navigable)) entered.push(at.above)
       }
       for (const above of entered.reverse()) {
-        pointer("strider-mouse", above.navigable.bidi).push({ type: "pointerMove", x: x - above.x, y: y - above.y })
+        pointer("strider-mouse", above.navigable).push({ type: "pointerMove", x: x - above.x, y: y - above.y })
       }
     })
     for (const event of events) {
@@ -394,6 +394,7 @@ export const dispatchInput = Effect.fnUntraced(
           }
           yield* crossFrames(event.x, event.y)
           const actions = pointer("strider-mouse")
+          lastPoint.set(sources.at(-1)!, { x: event.x, y: event.y })
           const button = buttons[event.button] ?? 0
           if (inside(event.x, event.y)) actions.push({ type: "pointerMove", x: event.x - dx(), y: event.y - dy() })
           if (event.type !== "move") actions.push({ type: event.type === "down" ? "pointerDown" : "pointerUp", button })
@@ -432,6 +433,8 @@ export const dispatchInput = Effect.fnUntraced(
             else state.touchCapture.set(navigable.page.id, sent)
           }
           const actions = pointer("strider-touch")
+          const last = event.points.at(-1)
+          if (last !== undefined) lastPoint.set(sources.at(-1)!, { x: last.x, y: last.y })
           for (const point of event.points) {
             if ((event.type === "move" || event.type === "start") && inside(point.x, point.y)) {
               actions.push({ type: "pointerMove", x: point.x - dx(), y: point.y - dy() })
@@ -443,13 +446,83 @@ export const dispatchInput = Effect.fnUntraced(
         }
       }
     }
+    // Firefox runs a source's actions until the frame it names is discarded, then rejects the whole command with
+    // `no such frame`, even when every action had run, as when a click's handler removes its frame. A frame removed
+    // once the input started is input that ran until the frame went: what came after has nowhere to land, so a
+    // later source for it is skipped, and the buttons and keys the source releases are released on the page. A
+    // frame removed before the input started, the page's own
+    // context, or a frame whose context wasn't seen to end keeps the rejection; a page closing meanwhile ends it
+    const removedBefore = new Set(sources.map((source) => source.navigable).filter((each) => each.removed))
     for (const source of sources) {
-      const { context, ...action } = source
+      const { navigable: to, ...action } = source
       if (action.actions.length === 0) continue
-      yield* Kit.protocol(state.send(Input.performActions({ context, actions: [action] })))
+      if (to.removed && !removedBefore.has(to)) {
+        yield* ranUntilRemoved(state, source, lastPoint)
+        continue
+      }
+      yield* state.send(Input.performActions({ context: to.bidi, actions: [action] })).pipe(
+        Effect.catch((error) =>
+          error.reason._tag === "Rejected" && error.reason.reason === "NoSuchFrame" && to.removed &&
+            to.parent !== undefined && !removedBefore.has(to)
+            ? ranUntilRemoved(state, source, lastPoint)
+            : Effect.fail(Kit.protocolError(error))
+        )
+      )
     }
   }
 )
+
+/**
+ * Settles a source whose frame was removed while its input ran, as input delivered until then. A page that is
+ * closing, or gone, ends it with the page's reason. Otherwise the buttons and keys the source releases are released
+ * on the page. WebDriver BiDi keeps one input state for a page and all its frames, so a button the frame's press
+ * left down would stay down for the page's next click; Firefox 158.0 leaves none down, and there the release
+ * changes nothing. A pointer first moves to where the source's last event was, in the page's coordinates, so its
+ * release lands on what is now under it. A release of what isn't pressed does nothing.
+ */
+const ranUntilRemoved = Effect.fnUntraced(function*(
+  state: State,
+  source: Building,
+  lastPoint: ReadonlyMap<Building, { readonly x: number; readonly y: number }>
+) {
+  const page = source.navigable.page
+  const closing = closingReason(state, page)
+  if (page.removed || closing !== undefined) {
+    return yield* Effect.fail(Kit.gone({ _tag: "Page", id: page.id }, closing ?? new L1Target.Vanished({})))
+  }
+  if (source.type === "wheel") return
+  const releases = source.type === "pointer"
+    ? new Set(source.actions.flatMap((action) => action.type === "pointerUp" ? [action.button] : []))
+    : new Map(
+      source.actions.flatMap((action) =>
+        action.type === "keyUp" ? [[Redacted.value(action.value), action.value] as const] : []
+      )
+    )
+  if (releases.size === 0) return
+  const actions = source.type === "pointer"
+    ? {
+      type: "pointer" as const,
+      id: source.id,
+      parameters: source.parameters,
+      actions: [
+        ...Option.toArray(Option.fromUndefinedOr(lastPoint.get(source))).map((point) => ({
+          type: "pointerMove" as const,
+          x: point.x,
+          y: point.y
+        })),
+        ...Array.from((releases as Set<number>).values(), (button) => ({ type: "pointerUp" as const, button }))
+      ]
+    }
+    : {
+      type: "key" as const,
+      id: source.id,
+      actions: Array.from(
+        (releases as Map<string, Redacted.Redacted<string>>).values(),
+        (value) => ({ type: "keyUp" as const, value })
+      )
+    }
+  yield* Kit.protocol(state.send(Input.performActions({ context: page.bidi, actions: [actions] })))
+})
 
 export const setInputFiles = Effect.fnUntraced(
   function*(state: State, node: Adapter.NodeBinding, files: ReadonlyArray<string>) {
