@@ -112,8 +112,6 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       if (request.navigable?.context.requestTiming) {
         state.buffer.emit({ _tag: "HopTiming", hop: request.hop, timing: Timing.bidi(data.timings, false) })
       }
-      // The headers the request event gives are the ones sent, cookies included
-      state.buffer.emit({ _tag: "HopHeaders", hop: snapshot.hop, phase: "request", headers: snapshot.headers })
       if (params.isBlocked) pause(state, params, "request", snapshot, Option.none())
     })
     .on(Network.responseStarted, (params, { state }) => {
@@ -134,6 +132,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       if (request.navigable?.context.requestTiming) {
         state.buffer.emit({ _tag: "HopTiming", hop: request.hop, timing: Timing.bidi(params.request.timings, false) })
       }
+      sent(state, request, params)
       request.terminalRedirect = [301, 302, 303, 307, 308].includes(params.response.status) &&
         headersOf(params.response.headers)["location"] === undefined
       if (request.navigation !== undefined) request.navigation.status = params.response.status
@@ -192,6 +191,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         ?.proxyAttempts?.delete(params.request.request)
       const request = state.requests.get(params.request.request)
       if (request === undefined) return
+      sent(state, request, params)
       state.buffer.emit({
         _tag: "RequestFailed",
         hop: request.hop,
@@ -227,6 +227,25 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         )
       }
     })
+
+/**
+ * The headers a hop sent, from a response's or a failure's event: Firefox's request event gives them before its
+ * HTTP layer adds `Priority`, and these later events carry the set it sent. A response a route fulfilled was never
+ * sent, so its hop ends without them and gives the request event's headers.
+ */
+const sent = (
+  state: State,
+  request: RequestEntry,
+  params: { readonly redirectCount: number; readonly request: Network.RequestData }
+) => {
+  if (request.fulfilled) return
+  state.buffer.emit({
+    _tag: "HopHeaders",
+    hop: state.ids.hop(request.id, params.redirectCount),
+    phase: "request",
+    headers: headersOf(params.request.headers)
+  })
+}
 
 // ── Bodies ────────────────────────────────────────────────────────────────────────────────────────────────
 
