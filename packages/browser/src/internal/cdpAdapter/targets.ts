@@ -8,7 +8,8 @@
  * - **The gate** writes domain enablement, the frame tree snapshot, Runtime's replay, auto-attachment and the
  *   declarations before resuming a paused target, then collects their replies. Waiting for renderer replies
  *   before resume deadlocks a popup in a new browsing context group. Resume also runs on failure. The gate
- *   never waits on another target: a paused popup blocks its opener.
+ *   never waits on another target: a paused popup blocks its opener. A page's dialogs fold while its gate waits,
+ *   since a dialog holds back the renderer's replies until it closes.
  */
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
@@ -50,12 +51,18 @@ import { addFrame, commit, contextFor, endNavigation, endPage, newFrame, removeR
 
 // ── Attaching and ending ──────────────────────────────────────────────────────────────────────────────────
 
+// A dialog blocks its renderer, and Chromium leaves a reply the renderer owes unanswered until the dialog closes,
+// so a page's dialogs reach the dialog policy while its initial sync still waits on replies: the policy answers
+// through the browser, which needs no renderer.
+const dialogs = (method: string) =>
+  method === Page.javascriptDialogOpening.method || method === Page.javascriptDialogClosed.method
+
 // A new browsing context group's renderer may not exist until the first response is answered. These
 // decisions and their network/navigation attribution are independent of the frame snapshot and must run
 // even while its renderer replies are pending. Network history must retain the first request too.
 const initialProgress = (method: string) =>
   method.startsWith("Network.") || method === Page.frameStartedNavigating.method ||
-  method === Fetch.requestPaused.method || method === Fetch.authRequired.method
+  method === Fetch.requestPaused.method || method === Fetch.authRequired.method || dialogs(method)
 
 const newTarget = (
   state: State,
@@ -150,7 +157,7 @@ const attached = (state: State, parent: TargetEntry | undefined, params: Target.
       state.control.sync(
         session,
         context.gate(state, entry, page, params.waitingForDebugger, state.attachedAtConnect),
-        params.waitingForDebugger ? initialProgress : undefined
+        params.waitingForDebugger ? initialProgress : dialogs
       )
       return
     }
