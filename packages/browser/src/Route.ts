@@ -341,7 +341,8 @@ export interface ResponseChange {
  * **Details**
  *
  * Only what the change altered is sent to the browser, so adding a header doesn't send the body again. At the
- * `response` phase, the change sets the status or headers, and the body stays as the server sent it.
+ * `response` phase, the change sets the status or headers, and the body stays as the server sent it. The response's
+ * event, reported once the route has decided, has the changed status and headers.
  *
  * A request header the change sets or removes carries to each later hop of the request's redirects, applied to the
  * headers the browser sends that hop. The headers the change leaves alone follow the browser's redirect rules: a

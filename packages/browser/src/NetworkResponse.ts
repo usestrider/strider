@@ -176,6 +176,8 @@ export class SecurityDetails extends Schema.Class<SecurityDetails>(
  * **Details**
  *
  * - `servedBy` says what answered: the network, a cache, a service worker, or a route.
+ * - `headers` are the headers the page received, `Set-Cookie` included. For a response a route fulfilled, or
+ *   continued with new headers, they are the route's.
  * - `statusText` is the status line's reason phrase as the browser reports it, empty for HTTP/2 and later.
  * - `httpVersion` is the protocol as the browser names it, such as `http/1.1` or `h2`. It's `None` where the
  *   browser doesn't report it with the response, as WebKit doesn't: it reports it only when the response ends.
