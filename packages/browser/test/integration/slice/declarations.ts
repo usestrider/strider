@@ -731,11 +731,18 @@ export const declarations = (
             )
             const sent = yield* NetworkRequest.headersSent(page, yield* request).pipe(Deadline.within("1 second"))
             assert.deepStrictEqual(
-              [result, ["x-removed", "x-kept", "x-added"].map((name) => sent[name] ?? null)],
+              [
+                result,
+                ["x-removed", "x-kept", "x-added"].map((name) =>
+                  sent[name] ?? null
+                )
+              ],
               [[null, "1", "1"], [null, "1", "1"]]
             )
             // Firefox's headers as sent after the route still carry the cookie; stock WebKit reports none (Q226)
-            if (yield* fullySupports("network.headersSent")) assert.include(sent.cookie, "flavor=oat")
+            if (yield* fullySupports("network.headersSent")) {
+              assert.include(sent.cookie, "flavor=oat")
+            }
           }))
         }), timeout)
 
