@@ -11,6 +11,7 @@ import type * as Fiber from "effect/Fiber"
 import * as Option from "effect/Option"
 import type * as Scope from "effect/Scope"
 import * as Semaphore from "effect/Semaphore"
+import type * as Fetch from "../../cdp/Fetch.ts"
 import type * as Input from "../../cdp/Input.ts"
 import type * as Network from "../../cdp/Network.ts"
 import type * as Dialog from "../../Dialog.ts"
@@ -276,6 +277,11 @@ export interface ExtraInfo {
 export interface Attribution {
   readonly target: TargetEntry
   fulfilled: boolean
+  /**
+   * The headers a route fulfilled or continued the response with, which its response event reports: Chromium's
+   * events give the network's, or leave out cookies (QUIRKS.md, Q158).
+   */
+  answered?: Readonly<Record<string, string>> | undefined
   fetchId?: string | undefined
   /** The target whose session received the pause with `fetchId`: a dedicated worker's, or its page's. */
   pausedOn?: TargetEntry | undefined
@@ -384,6 +390,8 @@ export type ObligationEntry =
     readonly headers: Readonly<Record<string, string>>
     /** For a later hop of a redirect chain: the header change an earlier hop's continue made, which it carries. */
     readonly carried: Kit.HeaderChange | undefined
+    /** A response-phase pause's status and headers, which a continue changing only one of them sends the other of. */
+    readonly response: { readonly status: number; readonly headers: ReadonlyArray<Fetch.HeaderEntry> } | undefined
   }
   | {
     readonly _tag: "Prompt"

@@ -56,8 +56,9 @@ export const emitResponse = (state: State, request: RequestEntry, response: Netw
             validTo: Option.some(details.validTo)
           })
       ),
-      // The headers as received, where `ExtraInfo` said them: the main event leaves out cookies (Q158)
-      headers: Kit.headersOf(request.received ?? response.headers),
+      // The headers a route answered with, which the page got; else the headers as received, where `ExtraInfo`
+      // said them: the main event leaves out cookies, and `ExtraInfo` gives the network's, not a route's (Q158)
+      headers: Kit.headersOf(request.attribution.answered ?? request.received ?? response.headers),
       servedBy: servedBy(request, response),
       at: Adapter.now()
     })

@@ -196,7 +196,10 @@ const paused = (state: State, target: TargetEntry, params: Fetch.RequestPausedPa
     networkId: params.networkId,
     hasBody: params.request.hasPostData === true,
     headers: Kit.headersOf(params.request.headers),
-    carried
+    carried,
+    response: params.responseStatusCode === undefined
+      ? undefined
+      : { status: params.responseStatusCode, headers: params.responseHeaders ?? [] }
   })
   // A pause can come before its request's Network event; the hop it names is the one that event takes
   const hop = request?.hop ??
@@ -312,7 +315,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         networkId: undefined,
         hasBody: params.request.hasPostData === true,
         headers: Kit.headersOf(params.request.headers),
-        carried: undefined
+        carried: undefined,
+        response: undefined
       })
       // The challenge names the Fetch id an earlier pause of the same hop had, which its request kept
       const request = requestPausedAs(state, target, params.requestId)
@@ -478,15 +482,28 @@ const decide = (
         Effect.andThen(send)
       )
     }
-    case "ContinueResponse":
+    case "ContinueResponse": {
+      // Chromium refuses a status without headers, or headers without a status, so the paused response's own
+      // fill in the one the route left
+      const status = Option.getOrUndefined(decision.status) ?? obligation.response?.status
+      const headers = Option.isSome(decision.headers)
+        ? fetchHeaders(decision.headers.value)
+        : obligation.response?.headers
+      if (Option.isSome(decision.headers) && obligation.attribution !== undefined) {
+        obligation.attribution.answered = decision.headers.value
+      }
       return Fetch.continueResponse({
         requestId,
-        ...(Option.isSome(decision.status) ? { responseCode: decision.status.value } : {}),
-        ...(Option.isSome(decision.headers) ? { responseHeaders: fetchHeaders(decision.headers.value) } : {})
+        ...(status === undefined ? {} : { responseCode: status }),
+        ...(headers === undefined ? {} : { responseHeaders: [...headers] })
       }).pipe(on)
+    }
     case "Fulfill":
-      // The browser reports what a route made as an ordinary response
-      if (obligation.attribution !== undefined) obligation.attribution.fulfilled = true
+      // The browser reports what a route made as an ordinary response, with the headers the route gave
+      if (obligation.attribution !== undefined) {
+        obligation.attribution.fulfilled = true
+        obligation.attribution.answered = decision.headers
+      }
       return Fetch.fulfillRequest({
         requestId,
         responseCode: decision.status,
