@@ -4815,6 +4815,30 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           }))
         }), timeout)
 
+      it.effect(
+        "sets a local file with the type its name's extension gives",
+        () =>
+          Effect.gen(function*() {
+            const folder = fs.mkdtempSync(path.join(os.tmpdir(), "strider-types-"))
+            yield* Effect.addFinalizer(() => Effect.sync(() => fs.rmSync(folder, { recursive: true, force: true })))
+            const names = ["a.txt", "b.png", "c.json"]
+            for (const name of names) fs.writeFileSync(path.join(folder, name), "x")
+            const { url } = yield* fixture(() => `<input id="f" type="file" multiple>`)
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url)
+              yield* page.locator("#f").setInputFiles(names.map((name) => FileInput.local(path.join(folder, name))))
+              assert.deepStrictEqual(
+                yield* page.evaluateInMainWorld(() =>
+                  [...(document.getElementById("f") as HTMLInputElement).files!].map((file) => [file.name, file.type])
+                ),
+                [["a.txt", "text/plain"], ["b.png", "image/png"], ["c.json", "application/json"]]
+              )
+            }))
+          }).pipe(Effect.scoped),
+        timeout
+      )
+
       /** A folder holding `a.txt` and `sub/b.txt`, removed with the scope. */
       const folderOnDisk = Effect.gen(function*() {
         const folder = fs.mkdtempSync(path.join(os.tmpdir(), "strider-folder-"))

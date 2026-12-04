@@ -284,7 +284,7 @@ const bodyBytes = Effect.fnUntraced(function*(
   if (end._tag === "Forgotten") {
     return yield* Effect.fail(unavailable(url, "evicted", "Too many requests were in flight to keep this one"))
   }
-  // The body as transferred, where the backend counts it apart from the headers; otherwise as read, below
+  // The body's own length, where the backend counts it; otherwise as read, below
   const overLimit = (bytes: number) =>
     Effect.fail(unavailable(url, "overLimit", `The body is ${bytes} bytes, over BodyLimit's ${limit}`))
   if (Option.isSome(end.bodyBytes) && end.bodyBytes.value > limit) return yield* overLimit(end.bodyBytes.value)

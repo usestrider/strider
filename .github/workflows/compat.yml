@@ -1,0 +1,39 @@
+# The compat harness: an experimental port of upstream projects' test suites, run by hand to find bugs. It doesn't gate
+# anything, lives on its own branch, `compat-upstream-ports`, and never runs on a schedule, a push or a pull request.
+#
+# This file only exists so GitHub, which dispatches only workflows on the default branch, can dispatch the branch's
+# version: `gh workflow run compat.yml --ref compat-upstream-ports`. Its inputs match the branch's; dispatched on any
+# other ref, it fails at once.
+name: Compat
+
+on:
+  workflow_dispatch:
+    inputs:
+      browsers:
+        description: Browsers, comma-separated
+        type: string
+        default: chromium,firefox,webkit
+      files:
+        description: Port files to run, as globs relative to packages/compat, separated by spaces; empty runs them all
+        type: string
+        default: ""
+      target:
+        description: Seconds of tests per shard
+        type: string
+        default: "900"
+      macos:
+        description: Run the macOS shards too, on Chromium and Firefox
+        type: boolean
+        default: false
+
+permissions: {}
+
+jobs:
+  refuse:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 1
+    steps:
+      - name: Point to the harness's branch
+        run: |
+          echo "::error::The compat harness lives on the compat-upstream-ports branch. Dispatch it there: gh workflow run compat.yml --ref compat-upstream-ports"
+          exit 1

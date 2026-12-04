@@ -38,24 +38,30 @@ import { toolkit } from "./toolkit.ts"
 import { webauthn } from "./webauthn.ts"
 
 const backend = Chromium.layer({ executablePath: chromium.executable }).pipe(Layer.provide(NodeServices.layer))
+// For the suites with cases about the launched browser's own first tab, which Chromium opens only when asked
+const windowed = Chromium.layer({ executablePath: chromium.executable, startupWindow: true }).pipe(
+  Layer.provide(NodeServices.layer)
+)
 
 slice("Chromium", backend, (info) => assertPinned("Chromium", info.version, chromium.version))
 events("Chromium", backend)
 modules("Chromium", backend)
 interaction("Chromium", backend)
 anyFrame("Chromium", backend)
-declarations("Chromium", backend)
+declarations("Chromium", windowed)
 contents("Chromium", backend)
 tooling("Chromium", backend)
 recordings("Chromium", backend)
-toolkit("Chromium", backend)
+toolkit("Chromium", windowed)
 deadlines("Chromium", backend)
 attaching(
   "Chromium",
-  backend,
+  windowed,
   Option.some(chromiumAttachable((endpoint) => Chromium.layerConnect(endpoint))),
   Option.some((userDataDir) =>
-    Chromium.layer({ executablePath: chromium.executable, userDataDir }).pipe(Layer.provide(NodeServices.layer))
+    Chromium.layer({ executablePath: chromium.executable, userDataDir, startupWindow: true }).pipe(
+      Layer.provide(NodeServices.layer)
+    )
   )
 )
 
@@ -65,7 +71,7 @@ locatorHandlers("Chromium", backend)
 requestBodies("Chromium", backend)
 requestTiming("Chromium", backend)
 
-storageReplacement("Chromium", backend)
+storageReplacement("Chromium", windowed)
 requestSizes("Chromium", backend)
 responseStreams("Chromium", backend)
 sharedContextChecks("Chromium", backend)
@@ -73,7 +79,7 @@ sharedContextChecks("Chromium", backend)
 stalledReadProbes("Chromium", backend)
 styleTags("Chromium", backend)
 
-bindings("Chromium", backend)
+bindings("Chromium", windowed)
 clientCertificates("Chromium", backend)
 screenshotBaselines("Chromium", backend)
 responseSecurityCases("Chromium", backend)

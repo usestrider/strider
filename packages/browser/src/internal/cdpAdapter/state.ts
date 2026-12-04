@@ -87,6 +87,11 @@ export type TargetKind = "page" | "iframe" | "worker" | "service_worker" | "shar
 
 export interface TargetEntry {
   event: DispatchContext
+  /**
+   * The receive sequence number of the last `Network.policyUpdated` on the target's session: the browser process
+   * sends it as it takes in a document a frame of the target committed.
+   */
+  policyUpdated?: number | undefined
   proxyAuth?: Map<string, { readonly networkId: string | undefined; attempted: boolean }> | undefined
   readonly kind: TargetKind
   readonly targetId: string
@@ -356,9 +361,16 @@ export interface RequestEntry {
   readonly sentBodies: Array<{ readonly hasBody: boolean; readonly carried: Option.Option<Uint8Array> }>
   /**
    * A response that said `hasExtraInfo`, held until its `ExtraInfo` arrives, with the facts that came after it
-   * (QUIRKS.md, Q158).
+   * (QUIRKS.md, Q158). A document's also takes its place before its navigation's commit or end (`place`), where
+   * every later fact waits for it, for as long as its frame lasts. `State.held` lists every held response.
    */
-  held: { readonly response: Network.Response; readonly after: Array<Adapter.Fact> } | undefined
+  held:
+    | {
+      readonly response: Network.Response
+      readonly after: Array<() => void>
+      place: { readonly frame: FrameEntry; readonly fill: (first: () => void) => void } | undefined
+    }
+    | undefined
 }
 
 export type ObligationEntry =
@@ -468,6 +480,8 @@ export interface State extends Kit.Ending {
   readonly navigations: Map<string, NavigationEntry>
   readonly requests: Map<string, RequestEntry>
   readonly hops: Map<NetworkRequest.HopId, RequestEntry>
+  /** The requests whose response is held (`RequestEntry.held`), which `releaseHeld` reports when its wait ends. */
+  readonly held: Set<RequestEntry>
   /** Retires a finished request by its key: finished requests stay answerable while there is room (Q177). */
   readonly retire: (key: string) => void
   /** A Fetch pause preceding its Network request shares this hop record until the request arrives or ends. */
@@ -584,6 +598,7 @@ export const make = (options: {
     navigations: new Map(),
     requests,
     hops,
+    held: new Set(),
     retire: Retired.make((key: string) => {
       const request = requests.get(key)
       if (request === undefined) return
@@ -627,16 +642,20 @@ export const make = (options: {
 export interface Event {
   readonly state: State
   readonly target: TargetEntry | undefined
+  /** The receive sequence number of the event. */
+  readonly received: number
 }
 
 /** The native target's cached dispatch. Ordinary targets share the connection's default table. */
 export interface DispatchContext extends Event {
   target: TargetEntry | undefined
+  received: number
   handlers: Kit.Handlers<Event>
 }
 export const dispatchContext = (state: State, target: TargetEntry | undefined): DispatchContext => ({
   state,
   target,
+  received: 0,
   handlers: state.handlers
 })
 
