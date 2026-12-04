@@ -186,7 +186,8 @@ const call = (
   realm: Target.RealmId,
   functionDeclaration: string,
   args: ReadonlyArray<Adapter.LocalValue>,
-  releaseResult?: boolean
+  releaseResult?: boolean,
+  userActivation = false
 ) =>
   runtime.model.adapter.evaluate(realm, {
     functionDeclaration,
@@ -194,7 +195,7 @@ const call = (
     awaitPromise: true,
     result: "value",
     ...(releaseResult === true ? { releaseResult: true } : {}),
-    userActivation: false
+    userActivation
   })
 
 /** The most documents whose engine's realm is remembered at once; a document forgotten installs it again, once. */
@@ -354,7 +355,9 @@ const callInDocument = Effect.fnUntraced(function*(
   replay = true,
   prepareRealm: Effect.Effect<Target.RealmId, Adapter.AdapterError | Deadline.Timeout> = engineRealm(runtime, document),
   // Called when the realm or document was gone, so `None` is not the engine's own `missing`
-  onGone?: () => void
+  onGone?: () => void,
+  // Whether the call runs as a user gesture, as an action's round that moves the focus does
+  userActivation = false
 ) {
   let sent = false
   return yield* prepareRealm.pipe(
@@ -369,8 +372,8 @@ const callInDocument = Effect.fnUntraced(function*(
           }
           sent = true
           return yield* encoded === undefined
-            ? call(runtime, realm, functionDeclaration, [], releaseResult)
-            : call(runtime, realm, functionDeclaration, [string(encoded)], releaseResult)
+            ? call(runtime, realm, functionDeclaration, [], releaseResult, userActivation)
+            : call(runtime, realm, functionDeclaration, [string(encoded)], releaseResult, userActivation)
         })
       )
     ),
@@ -874,7 +877,10 @@ export const sendRouted = (
             }),
             id,
             undefined,
-            request.op !== "act" || !request.apply || !Engine.appliesInRound(request.action)
+            request.op !== "act" || !request.apply || !Engine.appliesInRound(request.action),
+            undefined,
+            undefined,
+            request.op === "act" && request.apply && Engine.focusesInRound(request.action)
           )
         const owned = token === undefined ? pending : pending.pipe(
           Effect.onExit((exit) =>
@@ -965,7 +971,10 @@ export const sendCooperative = <E, R>(
               }),
               id,
               undefined,
-              request.op !== "act" || !request.apply || !Engine.appliesInRound(request.action)
+              request.op !== "act" || !request.apply || !Engine.appliesInRound(request.action),
+              undefined,
+              undefined,
+              request.op === "act" && request.apply && Engine.focusesInRound(request.action)
             ),
             (reply) => {
               if (Option.isNone(reply)) return Effect.succeed(Option.none<Engine.CooperativeResponse>())
@@ -1164,7 +1173,9 @@ export const insertsInPage = (
  * Inserts text through the page's editing command, in the document that has focus, the deepest across frames,
  * for a backend whose protocol has no command to insert text (`Adapter.textInsertion`). With `beforeInput`, the
  * engine first dispatches the cancelable `beforeinput` the browser leaves out of the command, and inserts nothing
- * when the page cancels it.
+ * when the page cancels it. Succeeds with `false` when the editing command inserted nothing, as where the focus
+ * isn't in an editable element, or the focused frame went before the text reached it; a page's cancelled
+ * `beforeinput` or an armed fill guard's refusal is `true`, since the page decided it.
  */
 export const insertText = (
   runtime: Runtime,
@@ -1172,7 +1183,7 @@ export const insertText = (
   text: string,
   beforeInput: boolean,
   id: Diagnostics.OperationId
-): Effect.Effect<void, SendFailure> =>
+): Effect.Effect<boolean, SendFailure> =>
   Effect.gen(function*() {
     const { at } = yield* Operation.budget
     let document = (yield* openState(page, id)).document.id
@@ -1187,23 +1198,25 @@ export const insertText = (
         document = (yield* openState(page, id)).document.id
         continue
       }
-      if (answer.value._tag !== "InFrame") return
+      const response = answer.value
+      if (response._tag === "Inserted") return response.inserted || response.declined
+      if (response._tag !== "InFrame") return false
       const found = yield* elementIn(
         runtime,
         document,
         [
           { _tag: "Css", selector: "iframe, frame" },
-          { _tag: "Nth", index: answer.value.index }
+          { _tag: "Nth", index: response.index }
         ],
         null,
         id
       )
-      if (Option.isNone(found) || found.value._tag !== "Found") return
+      if (Option.isNone(found) || found.value._tag !== "Found") return false
       const frame = yield* runtime.model.adapter.contentFrame(found.value.node).pipe(
         Effect.mapError((error) => fromAdapter(error, id, runtime.backend))
       )
       const next = Option.isNone(frame) ? Option.none() : yield* runtime.model.documentOf(frame.value)
-      if (Option.isNone(next)) return
+      if (Option.isNone(next)) return false
       document = next.value
     }
   })

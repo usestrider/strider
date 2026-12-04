@@ -1979,6 +1979,12 @@ export interface Locator extends ReadonlyLocator {
    *   are deleted by pressing Delete. An editor that cancels the `beforeinput` and writes the
    *   text itself is filled. Firefox's `beforeinput` here is dispatched by Strider, untrusted (`isTrusted` is
    *   `false`), since Firefox's editing command fires none; see `Keyboard.insertText`.
+   * - The step that focuses the element runs as a user gesture, as `focus`, `press`, `pressSequentially`, and
+   *   `selectText` do, since a browser may refuse focus from a script without one, as stock WebKit does in a
+   *   cross-origin frame. The page sees that step's user activation.
+   * - On Firefox and stock WebKit, which insert with the page's editing command, a fill whose command inserted
+   *   nothing, as when the focus left the element before the text arrived, fails with `BackendFailure`
+   *   (`method: "insertText"`). A canceled `beforeinput` isn't a failure.
    * - An input whose value isn't typed (`date`, `time`, `color`, `range`, and their kin) has it set from that
    *   world, with `input` then `change` dispatched. Equivalent browser serialization is accepted, such as
    *   lowercase color hex or omitted zero seconds. A malformed value, or a range value changed by clamping

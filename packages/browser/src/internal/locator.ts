@@ -2331,7 +2331,24 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
                 inserted.value.text,
                 inserted.value.beforeInput,
                 id
-              ).pipe(Effect.mapError((failure) => this.sendFailure(operation, failure, record)))
+              ).pipe(
+                Effect.mapError((failure) => this.sendFailure(operation, failure, record)),
+                // A fill that left the focus where the text can't go would otherwise succeed with the element
+                // unchanged
+                Effect.flatMap((done) =>
+                  done ? Effect.void : Effect.fail(this.error(
+                    operation,
+                    new Reason.BackendFailure({
+                      kind: "Rejected",
+                      method: "insertText",
+                      hint: "The page's editing command inserted nothing: the focus wasn't in an editable element " +
+                        "when the text was inserted"
+                    }),
+                    id,
+                    record.dispatch
+                  ))
+                )
+              )
             }
             return owner.runtime.model.adapter.dispatchInput(
               owner.page.id,

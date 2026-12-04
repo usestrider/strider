@@ -156,14 +156,14 @@ export const instrument = (source: string, id: string) => {
   if (runtime) {
     source = "let __roundSequence = 0;" + source
     replace(
-      "call(runtime, realm, functionDeclaration, [string(encoded)], releaseResult)",
+      "call(runtime, realm, functionDeclaration, [string(encoded)], releaseResult, userActivation)",
       [
         "(() => { const __trace = __failureConnection(\"engine-round\"); const parsed = JSON.parse(encoded);",
         "const metadata = { round: ++__roundSequence, operationId: id, document, realm, call: functionDeclaration === Engine.element ? \"element\" : functionDeclaration === Engine.run ? \"run\" : \"other\", op: parsed.op, cap: parsed.cap ?? null };",
         "__trace(\"engine-round-start\", { ...metadata, hostEpochMs: Date.now() });",
         "const __stop = __pageCallWatch(runtime.backend, metadata, __trace);",
         "const diagnostic = { ...metadata, events: [], omitted: 0 };",
-        "return call(runtime, realm, functionDeclaration, [string(JSON.stringify({ ...parsed, __rendering: diagnostic }))], releaseResult).pipe(Effect.onExit(() => Effect.sync(__stop)), Effect.tap((reply) => Effect.sync(() => {",
+        "return call(runtime, realm, functionDeclaration, [string(JSON.stringify({ ...parsed, __rendering: diagnostic }))], releaseResult, userActivation).pipe(Effect.onExit(() => Effect.sync(__stop)), Effect.tap((reply) => Effect.sync(() => {",
         "const hostEpochMs = Date.now(); let rendering = null; let response = null; let page = null; try { const value = JSON.parse((reply as any).value.value); rendering = value.__rendering ?? null; page = value.__page ?? null; response = { tag: value._tag, reason: value.reason ?? null, checked: value.checked ?? null } } catch {}",
         "__trace(\"engine-round-reply\", { ...metadata, hostEpochMs, page, rendering, response }); }))); })()"
       ].join(" "),

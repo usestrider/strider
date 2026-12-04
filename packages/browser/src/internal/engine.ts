@@ -182,6 +182,13 @@ export const appliesInRound = (action: Action): boolean =>
   action._tag === "Focus" || action._tag === "Scroll" || action._tag === "Fill" ||
   action._tag === "Select" || action._tag === "SelectText" || action._tag === "Blur"
 
+/**
+ * Whether the action moves the focus in its applying round. That round runs as a user gesture, since a browser may
+ * refuse a script's focus without one, as stock WebKit does in a cross-origin frame.
+ */
+export const focusesInRound = (action: Action): boolean =>
+  action._tag === "Focus" || action._tag === "Fill" || action._tag === "SelectText"
+
 /** A one-shot read of the one match. */
 export type Read =
   | { readonly _tag: "Text" }
@@ -653,7 +660,11 @@ export const Response = Schema.Union([
   Schema.TaggedStruct("InvalidColor", {}),
   /** A `style` adopted, or an `unstyle` removed. */
   Schema.TaggedStruct("Styled", {}),
-  Schema.TaggedStruct("Inserted", { inserted: Schema.Boolean }),
+  /**
+   * An `insert`'s outcome: `declined` when an armed fill guard or the page's cancelled `beforeinput` stopped it,
+   * and otherwise whether the editing command inserted the text.
+   */
+  Schema.TaggedStruct("Inserted", { inserted: Schema.Boolean, declined: Schema.Boolean }),
   /** The focused element is the `index`th of the document's frames, in the order a `"iframe, frame"` query finds them. */
   Schema.TaggedStruct("InFrame", { index: Schema.Number }),
   Schema.TaggedStruct("FillGuard", {
@@ -3583,7 +3594,7 @@ export function engine(render: (root: SnapNode) => string) {
       guard.blocked ??= guard.check()
       return guard.blocked !== null
     }
-    if (blocked()) return { _tag: "Inserted", inserted: false }
+    if (blocked()) return { _tag: "Inserted", inserted: false, declined: true }
     if (active instanceof HTMLIFrameElement || active instanceof HTMLFrameElement) {
       return { _tag: "InFrame", index: resolve([{ _tag: "Css", selector: "iframe, frame" }]).indexOf(active) }
     }
@@ -3595,15 +3606,15 @@ export function engine(render: (root: SnapNode) => string) {
         cancelable: true,
         composed: true
       })
-      if (!dom.dispatchEvent(active, event)) return { _tag: "Inserted", inserted: false }
+      if (!dom.dispatchEvent(active, event)) return { _tag: "Inserted", inserted: false, declined: true }
       // Its handlers may have moved the focus or the selection
-      if (blocked()) return { _tag: "Inserted", inserted: false }
+      if (blocked()) return { _tag: "Inserted", inserted: false, declined: true }
     }
     if (guard !== null) {
       guard.accepted = true
       guard.inserting = true
     }
-    return { _tag: "Inserted", inserted: dom.execCommand(document, "insertText", false, text) }
+    return { _tag: "Inserted", inserted: dom.execCommand(document, "insertText", false, text), declined: false }
   }
 
   // Actions
