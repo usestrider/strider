@@ -25,6 +25,7 @@ import * as Option from "effect/Option"
 import { pipeArguments } from "effect/Pipeable"
 import * as Redacted from "effect/Redacted"
 import type * as Scope from "effect/Scope"
+import * as Stream from "effect/Stream"
 import * as SubscriptionRef from "effect/SubscriptionRef"
 import type * as AriaRole from "../AriaRole.ts"
 import * as Deadline from "../Deadline.ts"
@@ -2042,9 +2043,12 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
     )
   }
 
-  /** Removes the guard an action armed in a document: the element that stopped the gesture, if one did. */
+  /**
+   * Removes the guard an action armed in a document: the element that stopped the gesture, if one did. Read before
+   * the gesture, so a navigation to another document that starts in the document's frame after it ends the wait.
+   */
   private disarm(document: Target.DocumentId, id: Diagnostics.OperationId) {
-    return Runtime.sendToDocument(this.owner.runtime, this.owner.page, document, { op: "disarm" }, id).pipe(
+    const ask = Runtime.sendToDocument(this.owner.runtime, this.owner.page, document, { op: "disarm" }, id).pipe(
       Effect.option,
       // A document that went with the gesture took its guard with it: nothing stopped it
       Effect.map((response) =>
@@ -2054,6 +2058,21 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           : Option.none<string>()
       )
     )
+    const entry = this.owner.runtime.model.document(document)
+    if (Option.isNone(entry)) return Effect.succeed(ask)
+    const departures = entry.value.departures
+    return Effect.map(departures.get, (before) =>
+      Effect.raceFirst(
+        ask,
+        // Chromium answers no call into a document whose frame is loading another until that navigation ends. A guard
+        // that stopped the gesture stopped any navigation the gesture would have started, and a document on its way
+        // out takes its guard with it, so nothing stopped the gesture
+        departures.changes.pipe(
+          Stream.filter((count) => count > before),
+          Stream.runHead,
+          Effect.flatMap(Option.match({ onNone: () => Effect.never, onSome: () => Effect.succeedNone }))
+        )
+      ))
   }
 
   /**
@@ -2415,7 +2434,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
               record.markNotSent()
               return "again" as const
             }
-            const disarm = this.disarm(answer.routed.document, id)
+            const disarm = yield* this.disarm(answer.routed.document, id)
             const again = yield* settle(answer).pipe(
               // A guard the round armed comes off when the point outside its frame wasn't ready
               Effect.tap((ready) =>

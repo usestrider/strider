@@ -543,6 +543,11 @@ export interface DocumentEntry {
   /** Fixed: no backend built activates a prerender, which is all that moves a document (CONCEPTS.md §4). */
   readonly navigable: Target.NavigableId
   readonly state: Readable<DocumentState>
+  /**
+   * How many navigations to another document started in its navigable while it was current. Once one has, the
+   * document is on its way out, and Chromium answers no call into it until that navigation ends.
+   */
+  readonly departures: Readable<number>
   readonly ended: Deferred.Deferred<Target.CloseReason>
 }
 
