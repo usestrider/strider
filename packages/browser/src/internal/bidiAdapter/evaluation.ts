@@ -387,6 +387,19 @@ export const realm = Effect.fnUntraced(function*(state: State, id: L1Target.Docu
   return created.id
 })
 
+/**
+ * A function that calls `declaration` with its arguments and waits for what it returns, a thenable included: BiDi's
+ * `awaitPromise` waits only for a native promise, so the result is awaited in an async function, whose await takes
+ * the realm's own `Promise`, not the page's `window.Promise`, and calls a thenable's `then`. The call itself is
+ * synchronous, so a throw leaves it as before. The wrapper is an arrow function, so the function's `this` and an
+ * arrow's `arguments` are what BiDi gives a call of it alone, and its parameters have names a page won't use, since
+ * the function sees them.
+ */
+const awaiting = (declaration: string, count: number) => {
+  const params = Array.from({ length: count }, (_, i) => `__strider_argument_${i}`).join(", ")
+  return `(${params}) => (async (__strider_result) => await __strider_result)((${declaration})(${params}))`
+}
+
 export const evaluate = Effect.fnUntraced(function*(state: State, id: L1Target.RealmId, call: Adapter.EvaluationCall) {
   const realm = yield* realmOf(state, id)
   const keep = call.result === "handle"
@@ -405,7 +418,9 @@ export const evaluate = Effect.fnUntraced(function*(state: State, id: L1Target.R
   // Firefox may never answer an awaited promise in a destroyed realm. End the call
   // through the model lifecycle; interrupting send preserves protocol late-reply cleanup.
   const reply = yield* state.send(Script.callFunction({
-    functionDeclaration: call.functionDeclaration,
+    functionDeclaration: call.awaitPromise
+      ? awaiting(call.functionDeclaration, args.length)
+      : call.functionDeclaration,
     awaitPromise: call.awaitPromise,
     target: { realm: realm.bidi },
     arguments: args,
