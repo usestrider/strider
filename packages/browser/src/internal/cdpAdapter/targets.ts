@@ -335,6 +335,18 @@ interface InitialSnapshot {
   readonly failure: Option.Option<Protocol.ProtocolError>
 }
 
+/**
+ * What a page, frame or dedicated worker asks to be told of: the frames and dedicated workers it starts, each held
+ * until its gate resumes it. Service and shared workers belong to the context, and are attached from the browser's
+ * session. A dedicated worker reports the workers it starts only if asked on its own session.
+ */
+const autoAttach = Target.setAutoAttach({
+  autoAttach: true,
+  waitForDebuggerOnStart: true,
+  flatten: true,
+  filter: [{ type: "service_worker", exclude: true }, { type: "shared_worker", exclude: true }, {}]
+})
+
 const snapshot = Effect.fnUntraced(function*(
   state: State,
   target: TargetEntry,
@@ -359,12 +371,6 @@ const snapshot = Effect.fnUntraced(function*(
     : Option.none()
   const read = Effect.sync(() => {
     if (page !== undefined && target.kind === "page") Deferred.doneUnsafe(page.treeRead, Effect.void)
-  })
-  const autoAttach = Target.setAutoAttach({
-    autoAttach: true,
-    waitForDebuggerOnStart: true,
-    flatten: true,
-    filter: [{ type: "service_worker", exclude: true }, { type: "shared_worker", exclude: true }, {}]
   })
   const initialized = waiting
     ? Effect.gen(function*(): Effect.fn.Return<InitialSnapshot, Protocol.ProtocolError, Scope.Scope> {
@@ -513,6 +519,8 @@ const workerGate = Effect.fnUntraced(function*(state: State, target: TargetEntry
     Runtime.enable().pipe(on),
     Log.enable().pipe(on),
     Network.enable({}).pipe(on),
+    // Sent before the resume, so a worker this one starts at once is held for its own gate
+    ...(target.kind === "worker" ? [autoAttach.pipe(on)] : []),
     ...(pageless(target)
       ? configureWorker(state, target, (command) => command.pipe(on, Effect.asVoid), written)
       : [workerCache(state, target, (command) => command.pipe(on, Effect.asVoid))]),
