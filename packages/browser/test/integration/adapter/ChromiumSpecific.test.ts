@@ -5,7 +5,7 @@
 import * as NodeServices from "@effect/platform-node/NodeServices"
 import * as NodeSocket from "@effect/platform-node/NodeSocket"
 import { assert, describe, layer } from "@effect/vitest"
-import { Browser, BrowserWorker, Deadline, Dialog, Expect, Ledger } from "@usestrider/browser"
+import { Browser, BrowserWorker, Deadline, Dialog, Expect, Ledger, Trace } from "@usestrider/browser"
 import * as BrowserCdp from "@usestrider/browser/cdp/Browser"
 import * as Page from "@usestrider/browser/cdp/Page"
 import * as Runtime from "@usestrider/browser/cdp/Runtime"
@@ -14,11 +14,13 @@ import { Chromium } from "@usestrider/browser/chromium"
 import { CdpConnection, Protocol, Transport } from "@usestrider/browser/protocol"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
+import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import * as FileSystem from "effect/FileSystem"
 import * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
 import * as Schedule from "effect/Schedule"
+import * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
 import * as SubscriptionRef from "effect/SubscriptionRef"
 import type * as Adapter from "../../../src/internal/adapter.ts"
@@ -1965,6 +1967,40 @@ describe("Chromium adapter, CDP only", () => {
             const removed = yield* facts.when("NavigableRemoved", (fact) => fact.navigable === page)
             assert.deepStrictEqual(removed.reason, new L1Target.PageCrashed({}))
           }),
+        timeout
+      )
+
+      it.effect(
+        "settles a command in flight on a page when the page crashes",
+        () =>
+          Effect.gen(function*() {
+            const browser = yield* Browser.Browser
+            const scope = yield* Scope.make()
+            const { page } = yield* Effect.gen(function*() {
+              const context = yield* browser.newContext({ emulation: { viewport: { width: 1280, height: 720 } } })
+              yield* Trace.record(context, {
+                screenshots: "perAction",
+                screencast: "off",
+                domSnapshots: true,
+                network: true
+              })
+              return { page: yield* context.newPage }
+            }).pipe(Scope.provide(scope))
+            yield* page.setContent("<p>crash me</p>")
+            // chrome://crash ends the navigation with net::ERR_ABORTED, then the renderer crashes. The recording's
+            // capture after the goto is in flight on the page's session when the crash arrives.
+            const [reason] = yield* Effect.all([
+              page.closed,
+              page.goto("chrome://crash").pipe(Effect.ignore)
+            ], { concurrency: "unbounded" }).pipe(
+              Effect.timeoutOrElse({
+                duration: "2 seconds",
+                orElse: () => Effect.die(new Error("the crashed page's goto and close didn't settle within 2 seconds"))
+              })
+            )
+            assert.strictEqual(reason._tag, "PageCrashed")
+            yield* Scope.close(scope, Exit.void)
+          }).pipe(Effect.provide(Chromium.layer({ executablePath: executable }))),
         timeout
       )
 
