@@ -425,6 +425,9 @@ export const continueWith: {
  *
  * Firefox can't fulfill at the `response` phase (`interception.responseFulfill`).
  *
+ * On stock WebKit, a response with no `Content-Type` is `text/plain`, so an HTML body shows as text, where Chromium
+ * and Firefox read the type from the body.
+ *
  * **Example** (Stubbing an API response)
  *
  * ```ts import.meta.vitest
