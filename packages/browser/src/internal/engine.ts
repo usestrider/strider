@@ -2622,6 +2622,128 @@ export function engine(render: (root: SnapNode) => string) {
    */
   let xpathProbe: Element | undefined
 
+  /** A compound of a complex selector, with the combinator that joins it to the compound on its left. */
+  interface CssPart {
+    readonly combinator: " " | ">" | "+" | "~" | null
+    readonly compound: string
+  }
+
+  /**
+   * A selector list that parses, split at its top-level commas, each member into its compounds: `a > b c` is `a`,
+   * `>` `b` and ` ` `c`. Brackets, parentheses, strings, escapes and comments are read through, so a combinator
+   * inside `:is()`, `:has()`, `:not()`, `:where()` or an attribute value stays in its compound.
+   */
+  const splitSelector = (selector: string): Array<Array<CssPart>> => {
+    const list: Array<Array<CssPart>> = []
+    let parts: Array<CssPart> = []
+    let compound = ""
+    let combinator: CssPart["combinator"] = null
+    let depth = 0
+    const flush = () => {
+      if (compound === "") return
+      parts.push({ combinator: parts.length === 0 ? null : combinator ?? " ", compound })
+      compound = ""
+      combinator = null
+    }
+    for (let index = 0; index < selector.length; index++) {
+      const char = selector[index]!
+      if (char === "\\") {
+        // An escape: the next character, or up to six hex digits and the one space that ends them
+        const hex = /^[0-9a-fA-F]{1,6}[ \t\n\r\f]?/.exec(selector.slice(index + 1))
+        const length = hex === null ? 1 : hex[0].length
+        compound += selector.slice(index, index + 1 + length)
+        index += length
+      } else if (char === "\"" || char === "'") {
+        let end = index + 1
+        while (end < selector.length && selector[end] !== char) end += selector[end] === "\\" ? 2 : 1
+        compound += selector.slice(index, end + 1)
+        index = end
+      } else if (char === "/" && selector[index + 1] === "*") {
+        const end = selector.indexOf("*/", index + 2)
+        index = end < 0 ? selector.length : end + 1
+        if (depth === 0) {
+          flush()
+          combinator ??= " "
+        }
+      } else if (depth > 0) {
+        if (char === "(" || char === "[") depth++
+        else if (char === ")" || char === "]") depth--
+        compound += char
+      } else if (char === "(" || char === "[") {
+        depth++
+        compound += char
+      } else if (char === ",") {
+        flush()
+        list.push(parts)
+        parts = []
+        combinator = null
+      } else if (char === ">" || char === "+" || char === "~") {
+        flush()
+        combinator = char
+      } else if (/\s/.test(char)) {
+        flush()
+        combinator ??= " "
+      } else {
+        compound += char
+      }
+    }
+    flush()
+    list.push(parts)
+    return list
+  }
+
+  /**
+   * Whether `element`, which matches a complex selector's last compound, matches the compounds to its left, over
+   * the composed tree: `>` and the descendant combinator step from a shadow root's top-level element to its host,
+   * and `+` and `~` stay among the siblings of one tree. Each compound is tested natively, so what it holds keeps
+   * its meaning within one tree. `failed` holds, for each compound, the elements already found not to match from
+   * it, so a query tests each pair once.
+   */
+  const composedMatch = (
+    element: Element,
+    parts: ReadonlyArray<CssPart>,
+    failed: ReadonlyArray<Set<Element>>
+  ): boolean => {
+    const from = (current: Element, index: number): boolean => {
+      if (index === 0) return true
+      if (failed[index]!.has(current)) return false
+      const left = parts[index - 1]!.compound
+      const test = (other: Element) => dom.matches(other, left) && from(other, index - 1)
+      let matched = false
+      switch (parts[index]!.combinator) {
+        case ">": {
+          const parent = composedParent(current)
+          matched = parent !== null && test(parent)
+          break
+        }
+        case "+": {
+          const previous = dom.previousElementSibling(current)
+          matched = previous !== null && test(previous)
+          break
+        }
+        case "~": {
+          for (let other = dom.previousElementSibling(current); other !== null && !matched;) {
+            matched = test(other)
+            other = dom.previousElementSibling(other)
+          }
+          break
+        }
+        default: {
+          for (let other = composedParent(current); other !== null && !matched;) {
+            matched = test(other)
+            other = composedParent(other)
+          }
+        }
+      }
+      if (!matched) failed[index]!.add(current)
+      return matched
+    }
+    return from(element, parts.length - 1)
+  }
+
+  /** The detached element a CSS selector is parsed against, so a malformed one fails before any root is searched. */
+  let selectorProbe: Element | undefined
+
   /** The candidates of one query under `scope`, in tree order. */
   const query = (scope: Document | Element, step: Step): Array<Element> => {
     if (step._tag === "XPath") {
@@ -2638,22 +2760,46 @@ export function engine(render: (root: SnapNode) => string) {
           const shadow = dom.shadowRoot(element)
           if (shadow !== null) roots.push(shadow)
         }
-        const found = new Set<Element>()
-        for (const root of roots) {
-          try {
-            const all = root instanceof Document
-              ? dom.documentQuerySelectorAll(root, step.selector)
+        const invalid = (error: unknown): InvalidSelector => ({
+          invalidSelector: true,
+          selector: step.selector,
+          message: error instanceof Error ? error.message : String(error)
+        })
+        const native = (root: Document | Element | ShadowRoot, selector: string): Array<Element> =>
+          Array.from(
+            root instanceof Document
+              ? dom.documentQuerySelectorAll(root, selector)
               : root instanceof Element
-              ? dom.querySelectorAll(root, step.selector)
-              : root.querySelectorAll(step.selector)
-            for (const element of Array.from(all)) found.add(element)
-          } catch (error) {
-            throw {
-              invalidSelector: true,
-              selector: step.selector,
-              message: error instanceof Error ? error.message : String(error)
-            } satisfies InvalidSelector
+              ? dom.querySelectorAll(root, selector)
+              : root.querySelectorAll(selector)
+          )
+        try {
+          dom.matches(selectorProbe ??= dom.createElement(document, "div"), step.selector)
+        } catch (error) {
+          throw invalid(error)
+        }
+        // `:scope` means the element a native query runs from, which a compound tested on its own can't say, so a
+        // selector that names it keeps native matching in each root
+        const members = step.selector.includes(":scope") ? null : splitSelector(step.selector)
+        const simple = members === null
+          ? step.selector
+          : members.filter((parts) => parts.length === 1).map((parts) => parts[0]!.compound).join(", ")
+        const complex = members === null ? [] : members.filter((parts) => parts.length > 1)
+        const found = new Set<Element>()
+        try {
+          for (const root of roots) {
+            if (simple !== "") { for (const element of native(root, simple)) found.add(element) }
           }
+          for (const parts of complex) {
+            const failed = parts.map(() => new Set<Element>())
+            for (const root of roots) {
+              for (const element of native(root, parts[parts.length - 1]!.compound)) {
+                if (!found.has(element) && composedMatch(element, parts, failed)) found.add(element)
+              }
+            }
+          }
+        } catch (error) {
+          throw invalid(error)
         }
         return under.filter((element) => found.has(element))
       }
