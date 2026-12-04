@@ -28,6 +28,7 @@ import type * as Target from "../Target.ts"
 import * as Url from "../Url.ts"
 import type * as UserContext from "../UserContext.ts"
 import type * as Adapter from "./adapter.ts"
+import * as CookieUrls from "./cookieUrls.ts"
 import * as Evaluation from "./evaluation.ts"
 import type * as Model from "./model.ts"
 import * as Operation from "./operation.ts"
@@ -153,31 +154,9 @@ const fromInput = (input: CookieJar.Input): Adapter.Cookie | Reason.InvalidInput
   }
 }
 
-/** Whether a host is in a cookie's domain: the domain itself, or under it for a domain cookie. */
-const domainMatches = (host: string, domain: string) =>
-  domain.startsWith(".") ? host === domain.slice(1) || host.endsWith(domain) : host === domain
-
-/** RFC 6265's path-match. */
-const pathMatches = (requestPath: string, cookiePath: string) =>
-  requestPath === cookiePath ||
-  (requestPath.startsWith(cookiePath) && (cookiePath.endsWith("/") || requestPath[cookiePath.length] === "/"))
-
-/**
- * Whether a URL is a secure context's, to which browsers send `Secure` cookies: an `https:` or `wss:` URL, or any URL
- * to a local host, which is `localhost`, a host under `localhost`, either written with a final dot, 127.0.0.0/8 or
- * `[::1]`.
- */
-const secure = (url: URL) => {
-  if (url.protocol === "https:" || url.protocol === "wss:") return true
-  const host = url.hostname.endsWith(".") ? url.hostname.slice(0, -1) : url.hostname
-  return host === "localhost" || host.endsWith(".localhost") || host === "[::1]" || /^127\.\d+\.\d+\.\d+$/.test(host)
-}
-
 /** Whether a top-level request to `url` sends the cookie. */
 const sends = (url: URL, cookie: CookieJar.Cookie, now: number) => {
-  if (!domainMatches(url.hostname, cookie.domain)) return false
-  if (!pathMatches(url.pathname === "" ? "/" : url.pathname, cookie.path)) return false
-  if (cookie.secure && !secure(url)) return false
+  if (!CookieUrls.matches(url, cookie)) return false
   if (Option.isSome(cookie.expires) && DateTime.toEpochMillis(cookie.expires.value) <= now) return false
   if (cookie.partitionKey._tag === "Partitioned") {
     // A partitioned cookie is sent only in its own top-level site, which a top-level request is in

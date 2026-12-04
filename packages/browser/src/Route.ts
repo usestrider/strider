@@ -343,6 +343,13 @@ export interface ResponseChange {
  * Only what the change altered is sent to the browser, so adding a header doesn't send the body again. At the
  * `response` phase, the change sets the status or headers, and the body stays as the server sent it.
  *
+ * A change can't set or remove a request header the browser owns, the ones a page's script can't set either:
+ * `Cookie`, `Origin`, `Host`, `Referer`, `Content-Length`, `Trailer`, `Connection`, `Accept-Encoding`, the other
+ * forbidden request headers of the Fetch standard, any `Sec-` or `Proxy-` header, and a method override naming
+ * `CONNECT`, `TRACE` or `TRACK`. The request keeps the browser's value, and the routes below see that value too. A
+ * continued request's `Cookie` is the context's cookies as they are when it goes, so a cookie the route set through
+ * `page.context.cookies` is sent; to send other cookies, set them there.
+ *
  * A request header the change sets or removes carries to each later hop of the request's redirects, applied to the
  * headers the browser sends that hop. The headers the change leaves alone follow the browser's redirect rules: a
  * POST that a 303 turns into a GET drops its body's headers, unless the change set one. A route that matches a later

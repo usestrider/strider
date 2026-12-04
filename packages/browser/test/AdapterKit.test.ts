@@ -474,13 +474,13 @@ describe("carried header changes", () => {
     assert.deepStrictEqual(Kit.headerChange({}, before), { set: {}, removed: ["constructor", "__proto__"] })
   })
 
-  it("compares header names without case and preserves the complete Cookie value", () => {
+  it("compares header names without case and leaves the browser's own headers out", () => {
     assert.deepStrictEqual(
       Kit.headerChange(
-        { Cookie: "a=1; b=2", "X-KEEP": "same", "Content-Length": "20" },
-        { cookie: "a=0", "x-keep": "same", "content-length": "10" }
+        { Cookie: "a=1; b=2", "X-KEEP": "same", "X-New": "a; b", "Content-Length": "20", "Sec-Fetch-Mode": "cors" },
+        { cookie: "a=0", "x-keep": "same", "content-length": "10", origin: "http://localhost" }
       ),
-      { set: { cookie: "a=1; b=2" }, removed: [] }
+      { set: { "x-new": "a; b" }, removed: [] }
     )
   })
 })

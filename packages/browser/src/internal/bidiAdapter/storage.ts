@@ -30,7 +30,7 @@ const partition = (context: ContextEntry, topLevelSite?: string): Storage.Partit
  * hosts that share their last two labels count as one site, so a cookie that may be the site's own is never taken for
  * a partitioned one.
  */
-const maySiteOf = (domain: string, host: string) => {
+export const maySiteOf = (domain: string, host: string) => {
   const last = (name: string) =>
     /^\d+\.\d+\.\d+\.\d+$/.test(name) || name.startsWith("[") ? name : name.split(".").slice(-2).join(".")
   return last(domain.replace(/^\./, "").toLowerCase()) === last(host.toLowerCase())
