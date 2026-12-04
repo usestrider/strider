@@ -395,7 +395,7 @@ describe("BidiAdapter state", () => {
         assert.isFalse(state.navigables.has("P1"))
         assert.isFalse(state.navigables.has("P2"))
         assert.deepStrictEqual(
-          facts.filter((fact) => fact._tag === "PageAdded" || fact._tag === "PageClosed").map((fact) => fact._tag),
+          facts.filter((fact) => fact._tag === "PageAdded" || fact._tag === "NavigableRemoved").map((fact) => fact._tag),
           ["PageAdded"]
         )
       }))
