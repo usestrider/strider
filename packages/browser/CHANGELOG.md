@@ -1,5 +1,31 @@
 # @usestrider/browser
 
+## 0.16.0
+
+### Breaking changes
+
+- **Chromium launches without its startup window** (#540): `Chromium.LaunchOptions` gains `startupWindow`, `false` by default, so a launch passes `--no-startup-window` and starts with no page. `browser.defaultContext.pages` is empty at launch, and the default context's session cookies are cleared when its last page closes while the browser runs. Open a first page with `Browser.newPage`, or launch with `startupWindow: true` to open the first tab in the default context as before. `startupWindow: true` with `--no-startup-window` in `args` fails with `InvalidInput` before the browser starts. The `strider` command keeps the first tab.
+- **On Chromium, a navigation whose HTTP authentication challenge no route answers fails** (#536), with `net::ERR_INVALID_AUTH_CREDENTIALS`, where it committed at the server's `401`. The new `UserContext.Options.cancelChallenges` cancels a challenge no route answers, so the page gets the server's response. It defaults to `true` on Firefox and `false` on Chromium, where it keeps request interception on for every document the context loads, and it fails with `Unsupported` on stock WebKit (`network.challenges`). Pass `cancelChallenges: true` to keep Chromium's old behavior. A reclaimed context keeps the setting it was claimed with, unless the reclaim sets it.
+- **A response body's size leaves out its transfer framing** (#537): `NetworkRequest.Sizes.responseBodySize`, and a HAR's response `bodySize`, is the body as sent, content-coded, without HTTP/1.1's chunks or HTTP/2's and HTTP/3's frames. Firefox and stock WebKit counted the framing, so an empty chunked body measured 5 bytes and a chunked body's HAR `compression` came out negative and was left out. Firefox now reports its native body size, and its `network.sizes.responseBody` capability is `supported`. Stock WebKit counts a received body only with its framing, so its capability is now `partial`: the size is the decoded size where the response has no content coding; where it has one, the received count over HTTP/1.x without chunking, and `None` (`bodySize: -1` in a HAR), where it was a number, when the body is chunked or comes over HTTP/2 or HTTP/3. `BodyLimit` compares the same count where there is one, and the decoded body as read where there isn't, so on stock WebKit a limit set close to a compressed body's size can now fail with `overLimit`: raise it to cover the decoded size. `responseTransferSize` still counts the whole response as received.
+
+### Performance
+
+- **On Chromium, request interception is on only while something needs it** (#536): a route, credentials, a proxy, or challenge handling. It was on for every page, which slowed every request, and a page of 100 images now loads in about a quarter less time. A route declared on a live page is still in force when its declaration returns, except that a route added while a dialog is open, on a page with no route yet, can miss the request the page's script starts as that dialog returns.
+- **Chromium reaches its first page about 125 ms sooner** (#540), launched without its startup window. Creating a Chromium context also sends one download command fewer.
+
+### Added
+
+- **File choosers on launched stock WebKit** (#539): `FileChooser.next`, `stream`, `history`, and `handle` work there, and a handler's files are set on the input that opened the chooser. As on Firefox, the browser cancels the chooser as it opens, so the input gets a `cancel` event before any decision and the chosen files arrive after it (`fileChooser`, `partial`). A chooser opened by an input inside a closed shadow root, other than by a script's `click` or `showPicker`, is reported without its input, and files for it are refused (`fileChooser`); files given by path to an input that isn't in the document are refused too (`fileChooser.detachedInput`).
+- **`screenshot.crossSiteFrames` in the capability table** (#531): `partial` on Chromium, where a screenshot shows an iframe from another site as that iframe last drew it, so a mask, `style`, or hidden caret there may be missing from the image.
+
+### Fixed
+
+- **On Chromium, a document's response keeps `Set-Cookie` and the other headers the network received** (#541) when the browser reports them after the document commits. The document's commit and its navigation's end now wait for that response, which comes before them as before, instead of reporting it without them. They wait no longer than the response's load, frame, session, or page lasts, and a download's response doesn't wait.
+- **On Chromium, a request whose load finished before its raw response headers arrived has its sizes** (#536): its transferred bytes are in `NetworkRequest.sizes` and on its end, where there were none.
+- **A file chooser decision the browser refuses cancels the chooser** (#539), on every backend, and is reported as an `AutoResolution`; it left the chooser undecided and unreported.
+- **On Chromium, a file chooser opened in a cross-site frame is reported and answered** (#539); it opened unintercepted, so no handler saw it.
+- **On stock WebKit, a page that replaces `IntersectionObserver` no longer breaks viewport checks** (#531): `Expect.toBeInViewport` and an action's check on an element inside a scroller failed with `The engine threw`.
+
 ## 0.15.0
 
 ### Breaking changes
