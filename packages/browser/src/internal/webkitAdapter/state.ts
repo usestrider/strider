@@ -105,6 +105,8 @@ export interface WorkerEntry {
   readonly workerId: string
   readonly session: ProtocolClient.Session
   readonly target: TargetEntry
+  /** The worker that started it, or none for one its target's document started. */
+  readonly starter: WorkerEntry | undefined
   readonly url: string
   realm: RealmEntry | undefined
   lastConsole: Console.ConsoleMessage | undefined

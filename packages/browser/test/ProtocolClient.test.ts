@@ -803,7 +803,7 @@ describe("ProtocolClient", () => {
       const targetSynced = yield* Deferred.make<void>()
       const folded: Array<string> = []
       const event = (method: string) => ({ method, Params: undefined }) as unknown as Protocol.EventDef<string, any>
-      const worker = WebKitWire.workerKey("5", "t", "w")
+      const worker = WebKitWire.workerKey(WebKitWire.route(WebKitWire.targetKey("5", "t")), "w")!
       const client = yield* ProtocolClient.make(browser.transport, WebKitWire.wire, {
         fold: (control) => {
           // Each session is synced as its announcement folds, from the session the fold finds by its key
@@ -1551,6 +1551,32 @@ describe("Wire.decode", () => {
         params: { timestamp: 1 }
       })
     )
+  })
+
+  it("routes a WebKit worker that a worker started through its starter, both ways", () => {
+    const target = WebKitWire.route(WebKitWire.targetKey("5", "t"))
+    const outer = WebKitWire.workerKey(target, "w1")!
+    const nested = WebKitWire.workerKey(WebKitWire.route(outer), "w2")!
+    const fromWorker = (workerId: string, message: string) =>
+      JSON.stringify({ method: "Worker.dispatchMessageFromWorker", params: { workerId, message } })
+    assert.deepStrictEqual(
+      WebKitWire.wire.decode(
+        fromTarget(fromWorker("w1", fromWorker("w2", JSON.stringify({ method: "Console.messageAdded", params: {} }))))
+      ),
+      Result.succeed<ProtocolClient.Incoming>({
+        _tag: "Event",
+        key: nested,
+        method: "Console.messageAdded",
+        params: {}
+      })
+    )
+    const toTarget = JSON.parse(WebKitWire.wire.encode(3, "Runtime.enable", {}, nested))
+    assert.deepStrictEqual([toTarget.pageProxyId, toTarget.method], ["5", "Target.sendMessageToTarget"])
+    const toOuter = JSON.parse(toTarget.params.message)
+    assert.deepStrictEqual([toOuter.method, toOuter.params.workerId], ["Worker.sendMessageToWorker", "w1"])
+    const toNested = JSON.parse(toOuter.params.message)
+    assert.deepStrictEqual([toNested.method, toNested.params.workerId], ["Worker.sendMessageToWorker", "w2"])
+    assert.deepStrictEqual(JSON.parse(toNested.params.message), { id: 3, method: "Runtime.enable", params: {} })
   })
 })
 
