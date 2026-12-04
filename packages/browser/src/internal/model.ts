@@ -208,6 +208,10 @@ export type HopEnd =
     readonly transferBytes: Option.Option<number>
     /** The response body's own length, content-coded, without transfer framing, where the backend reports it. */
     readonly bodyBytes: Option.Option<number>
+    /** The request's header block as sent, in bytes, where the backend reports it. */
+    readonly requestHeadersBytes: Option.Option<number>
+    /** The response's header block as received, in bytes, where the backend reports it. */
+    readonly responseHeadersBytes: Option.Option<number>
     readonly at: MonotonicInstant.MonotonicInstant
     /** The protocol, where the backend says it only now (WebKit). */
     readonly httpVersion: Option.Option<string>

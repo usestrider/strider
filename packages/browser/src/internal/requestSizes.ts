@@ -89,18 +89,28 @@ export const bidi = (native: Response, complete: boolean): Sizes => {
   })
 }
 /**
- * What a hop's end says of its response's bytes, by the same rules as its `Sizes`: `transferBytes` as
- * transferred, headers and framing and all, and `bodyBytes`, its body's own length, content-coded, without transfer
- * framing; `None` where the backend doesn't report it.
+ * What a hop's end says of its bytes, by the same rules as its `Sizes`: `transferBytes`, the response as
+ * transferred, headers and framing and all; `bodyBytes`, its body's own length, content-coded, without transfer
+ * framing; and `requestHeadersBytes` and `responseHeadersBytes`, the header blocks as sent and received; `None`
+ * where the backend doesn't report them.
  */
 export interface Transferred {
   readonly transferBytes: Option.Option<number>
   readonly bodyBytes: Option.Option<number>
+  readonly requestHeadersBytes: Option.Option<number>
+  readonly responseHeadersBytes: Option.Option<number>
 }
-export const unknown: Transferred = { transferBytes: Option.none(), bodyBytes: Option.none() }
+export const unknown: Transferred = {
+  transferBytes: Option.none(),
+  bodyBytes: Option.none(),
+  requestHeadersBytes: Option.none(),
+  responseHeadersBytes: Option.none()
+}
 export const transferred = (sizes: Sizes): Transferred => ({
   transferBytes: sizes.responseTransferSize,
-  bodyBytes: sizes.responseBodySize
+  bodyBytes: sizes.responseBodySize,
+  requestHeadersBytes: sizes.requestHeadersSize,
+  responseHeadersBytes: sizes.responseHeadersSize
 })
 export const cdp = (total: number, decoded: number | undefined): Sizes =>
   new Sizes({

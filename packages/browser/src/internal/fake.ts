@@ -326,6 +326,8 @@ export const connect = (
                   hop,
                   transferBytes: Option.none(),
                   bodyBytes: Option.none(),
+                  requestHeadersBytes: Option.none(),
+                  responseHeadersBytes: Option.none(),
                   at: Adapter.now()
                 }
               )

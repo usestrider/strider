@@ -15,7 +15,8 @@
  *   textual and its bytes are valid UTF-8, and base64 otherwise. A request's `bodySize` is 0 where it sent no
  *   body and -1 where its body wasn't read. A `Set-Cookie`'s `Max-Age` gives its `expires`, ahead of `Expires`,
  *   and a cookie with no `=` has the name `""`. A response's `bodySize` is its body as sent, content-coded,
- *   without transfer framing, and `_transferSize` the whole response as received: the hop's end's counts, by
+ *   without transfer framing, `_transferSize` the whole response as received, and each `headersSize` its
+ *   header block as sent or received: the hop's end's counts, by
  *   `requestSizes.ts`'s rules, and -1 where the backend has none; `compression` follows from the body's. The creator's version is the package's, generated into `version.ts`.
  * - **Files.** With `content: "attach"`, a body that isn't embedded, and a WebSocket's frames, one message a line
  *   of a `.jsonl` file, are files an entry names by `_file`: in the zip beside `har.har`, or in `resourcesDir`,
@@ -591,7 +592,7 @@ export const entryOf = (
       headers: minimal ? [] : headersOf(requestHeaders, writing),
       queryString: queryOf(request.url),
       ...(Option.isSome(sentBody) ? { postData: sentBody.value.postData } : {}),
-      headersSize: -1,
+      headersSize: Option.getOrElse(Option.flatMap(finished, (end) => end.requestHeadersBytes), () => -1),
       // 0 for a request that sent no body, and -1 where its body wasn't read
       bodySize: Option.match(recorded.requestBody, {
         onNone: () => -1,
@@ -610,7 +611,7 @@ export const entryOf = (
       headers: minimal ? [] : headersOf(responseHeaders, writing),
       content,
       redirectURL: status >= 300 && status < 400 ? (responseHeaders.location ?? "") : "",
-      headersSize: -1,
+      headersSize: Option.getOrElse(Option.flatMap(finished, (end) => end.responseHeadersBytes), () => -1),
       bodySize: Option.getOrElse(bodyBytes, () => -1),
       _transferSize: Option.getOrElse(
         Option.flatMap(finished, (end) => end.transferBytes),

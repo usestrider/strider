@@ -96,6 +96,8 @@ describe("Scoped redirect evidence", () => {
           hop: request.hop,
           transferBytes: Option.none(),
           bodyBytes: Option.none(),
+          requestHeadersBytes: Option.none(),
+          responseHeadersBytes: Option.none(),
           at: request.at
         })
         if (status === 302) {
@@ -110,6 +112,8 @@ describe("Scoped redirect evidence", () => {
         hop: missing.hop,
         transferBytes: Option.none(),
         bodyBytes: Option.none(),
+        requestHeadersBytes: Option.none(),
+        responseHeadersBytes: Option.none(),
         at: missing.at
       })
       const redirectError4 = yield* Effect.flip(links.to(missing))
@@ -183,6 +187,8 @@ describe("Scoped redirect evidence", () => {
         hop: first.hop,
         transferBytes: Option.none(),
         bodyBytes: Option.none(),
+        requestHeadersBytes: Option.none(),
+        responseHeadersBytes: Option.none(),
         at: first.at
       })
       const unknown = yield* Effect.flip(links.to(first))
@@ -231,6 +237,8 @@ describe("Scoped redirect evidence", () => {
           hop: first.hop,
           transferBytes: Option.none(),
           bodyBytes: Option.none(),
+          requestHeadersBytes: Option.none(),
+          responseHeadersBytes: Option.none(),
           at: first.at
         })
         assert.strictEqual(
@@ -291,6 +299,8 @@ describe("Scoped redirect evidence", () => {
         hop: request.hop,
         transferBytes: Option.none(),
         bodyBytes: Option.none(),
+        requestHeadersBytes: Option.none(),
+        responseHeadersBytes: Option.none(),
         at: request.at
       })
       yield* fold.sink({

@@ -1151,6 +1151,8 @@ export const make = Effect.fnUntraced(function*(options: {
             _tag: "Finished",
             transferBytes: fact.transferBytes,
             bodyBytes: fact.bodyBytes,
+            requestHeadersBytes: fact.requestHeadersBytes,
+            responseHeadersBytes: fact.responseHeadersBytes,
             at: fact.at,
             httpVersion: Option.fromUndefinedOr(fact.httpVersion),
             serverAddress: Option.fromUndefinedOr(fact.serverAddress),

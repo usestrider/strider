@@ -47,6 +47,8 @@ describe("Request header lifetime", () => {
         hop: first.hop,
         transferBytes: Option.none(),
         bodyBytes: Option.none(),
+        requestHeadersBytes: Option.none(),
+        responseHeadersBytes: Option.none(),
         at: first.at
       })
       assert.isTrue(Deferred.isDoneUnsafe(retained.sentKnown), "eviction must release the existing header waiter")
@@ -214,6 +216,8 @@ describe("Request response lifetime", () => {
         hop: sent.hop,
         transferBytes: Option.none(),
         bodyBytes: Option.none(),
+        requestHeadersBytes: Option.none(),
+        responseHeadersBytes: Option.none(),
         at: sent.at
       })
       const next = new NetworkRequest.NetworkRequest({ ...sent, hop: "request-0.1" as NetworkRequest.HopId })
@@ -320,6 +324,8 @@ describe("Request response lifetime", () => {
         hop: sent.hop,
         transferBytes: Option.none(),
         bodyBytes: Option.none(),
+        requestHeadersBytes: Option.none(),
+        responseHeadersBytes: Option.none(),
         at: sent.at
       })
       const wait = yield* NetworkRequest.response(target, sent)

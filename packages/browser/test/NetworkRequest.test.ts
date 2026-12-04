@@ -92,6 +92,8 @@ describe("NetworkRequest.failure", () => {
         hop: request.hop,
         transferBytes: Option.none(),
         bodyBytes: Option.none(),
+        requestHeadersBytes: Option.none(),
+        responseHeadersBytes: Option.none(),
         at: request.at
       })
       assert.isTrue(Option.isNone(yield* NetworkRequest.failure(context, request)))
