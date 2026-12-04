@@ -122,6 +122,8 @@ Page captures are opt-in:
 
 DOM snapshots change nothing in the page. They're taken in an
 [isolated world](/docs/pages/expectations#evaluating-in-the-page), except on WebKit, which has none.
+A frame's snapshot is left out when a navigation to a new document is under way in the frame or the page,
+rather than holding the action until the new document arrives, and when it takes longer than 5 seconds.
 
 Expectation screenshots show the page when the check finishes, including when its deadline expires.
 Each action, navigation, or expectation waits for its screenshot, with a fixed one-second budget on the browser's

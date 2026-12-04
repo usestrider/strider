@@ -750,6 +750,7 @@ export const make = Effect.fnUntraced(function*(options: {
               status: { _tag: "Opening", url: fact.url },
               frames: [],
               workers: [],
+              navigating: [],
               owner,
               promptHandlers: [],
               chooserHandlers: [],
@@ -858,6 +859,12 @@ export const make = Effect.fnUntraced(function*(options: {
           const page = pageOf(fact.navigable)
           if (Option.isSome(page)) {
             started.set(fact.navigation, { page: page.value, frame: fact.navigable, url: fact.url })
+            if (fact.initiatedAs === "crossDocument" || fact.initiatedAs === "reload") {
+              yield* update(page.value.state, (state) => ({
+                ...state,
+                navigating: [...state.navigating, { navigation: fact.navigation, frame: fact.navigable }]
+              }))
+            }
           }
           return
         }
@@ -1025,6 +1032,12 @@ export const make = Effect.fnUntraced(function*(options: {
           const start = started.get(fact.navigation)
           if (Option.isSome(start)) {
             started.delete(fact.navigation)
+            if (start.value.page.state.getUnsafe().navigating.some((each) => each.navigation === fact.navigation)) {
+              yield* update(start.value.page.state, (state) => ({
+                ...state,
+                navigating: state.navigating.filter((each) => each.navigation !== fact.navigation)
+              }))
+            }
             if (pages.has(start.value.page.id)) {
               publish(
                 ownerOfPage(Option.some(start.value.page)),

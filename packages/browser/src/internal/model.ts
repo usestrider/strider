@@ -398,6 +398,11 @@ export interface PageState {
   /** Its dedicated workers. */
   readonly workers: ReadonlyArray<WorkerEntry>
   /**
+   * The navigations to a new document under way in the page's frames, its main frame's included, from their start
+   * to their end. A browser may answer nothing evaluated in a frame's document until such a navigation commits.
+   */
+  readonly navigating: ReadonlyArray<{ readonly navigation: PageNavigation.Id; readonly frame: Target.NavigableId }>
+  /**
    * The scope that releases the page, when the library owns it (CONCEPTS.md §3): its creator's, or for a popup,
    * its opener's; a transfer moves it.
    */

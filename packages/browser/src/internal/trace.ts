@@ -465,7 +465,10 @@ export const start = Effect.fnUntraced(function*(
     return Option.some(callId)
   }
 
-  /** Every frame of the page, captured for the step; a page with a prompt open can't be read, so it isn't. */
+  /**
+   * Every frame of the page, captured for the step; a page with a prompt open can't be read, so it isn't, and a
+   * frame whose document is being replaced isn't waited for, so the action the step records goes on at once.
+   */
   const snapshot = (
     callId: string,
     phase: Snapshot["phase"],

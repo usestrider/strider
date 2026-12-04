@@ -17,6 +17,9 @@
  *   network recording.
  * - **Streams.** A recording's captures in a document are one stream, with their own numbering, so two
  *   recordings never refer into each other's. A failed capture is followed by one with no references.
+ * - **Navigations.** A document's capture is given up, as failed, once a navigation to a new document is under way
+ *   in its frame or the page's main frame: Chromium answers nothing evaluated in a frame whose document is being
+ *   replaced until the new one commits, so a capture would hold the action it records until then.
  * - **Secrets** are flagged, not redacted: a password input's value, and the value of a field filled with
  *   `Redacted` text, carry `__strider_secret__`, which the export removes, redacting the value under the strict
  *   preset.
@@ -26,6 +29,7 @@
 import * as Data from "effect/Data"
 import * as Effect from "effect/Effect"
 import * as Option from "effect/Option"
+import * as Stream from "effect/Stream"
 import type * as Target from "../Target.ts"
 import type * as Adapter from "./adapter.ts"
 import * as BrowserClock from "./browserClock.ts"
@@ -439,10 +443,23 @@ const captureDocument = Effect.fnUntraced(function*(
   return JSON.parse(captured.value) as Captured
 })
 
+/** Whether a navigation to a new document is under way in the frame, or in the page's main frame, which replaces it. */
+export const navigating = (state: Model.PageState, page: Target.NavigableId, frame: Target.NavigableId): boolean =>
+  state.navigating.some((each) => each.frame === frame || each.frame === page)
+
+/** Fails once a navigation to a new document is under way in the frame or the page's main frame, at once if one is. */
+const replaced = (page: Model.PageEntry, frame: Target.NavigableId) =>
+  page.state.changes.pipe(
+    Stream.filter((state) => navigating(state, page.id, frame)),
+    Stream.runHead,
+    Effect.andThen(Effect.fail(new CaptureFailed({ message: "The frame's document is being replaced" })))
+  )
+
 /**
  * Captures every current document of a page, its frames' included, for a recording's stream; a frame whose capture
  * fails is left out, and its next capture is made with no references, since its numbering went on without it. A
- * page with a prompt open isn't captured.
+ * page with a prompt open isn't captured, and a document's capture is given up once a navigation to a new document
+ * is under way in its frame or the main frame, or after 5 seconds.
  */
 export const capturePage = (
   runtime: Runtime.Runtime,
@@ -474,6 +491,8 @@ export const capturePage = (
             Effect.fail(new CaptureFailed({ message: "The capture took longer than 5 seconds" })),
           onSome: Effect.succeed
         })),
+        // Chromium holds the capture's replies until a navigation under way in the frame commits
+        (capture) => Effect.raceFirst(capture, replaced(page, frame)),
         Effect.map((captured): Option.Option<FrameCapture> => {
           failed.delete(document)
           return Option.some({ frame, main, captured })

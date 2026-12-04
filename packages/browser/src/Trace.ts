@@ -183,6 +183,9 @@ export interface Recording extends Declaration.Registration {
  *   with `InvalidInput`.
  * - Snapshots are taken in an isolated world of Strider's, which the page can't see, and each one reads every
  *   stylesheet again. Stock WebKit has no isolated worlds, so there they run in the page's own.
+ * - A frame's snapshot is left out once a navigation to a new document is under way in the frame or the page,
+ *   rather than holding the action until the new document arrives, as Chromium would, and when it takes longer
+ *   than 5 seconds.
  * - The viewer draws a snapshot's canvas from the action's screenshot, so canvases need
  *   `screenshots: "perAction"`.
  * - Failed expectations keep their original message plus the last observation, observation history, check
