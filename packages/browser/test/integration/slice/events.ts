@@ -228,6 +228,20 @@ export const events = (name: string, backend: Layer.Layer<Browser.Browser, unkno
           }))
         }), timeout)
 
+      it.effect("reports a new page's initial about:blank document as complete", () =>
+        Effect.gen(function*() {
+          // The CDP adapter doesn't yet report its own new tab's initial document as loaded
+          if (name === "Chromium") return
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            const status = yield* page.status.waitFor((status) =>
+              status._tag === "Open" && status.document.readiness === "complete"
+            ).pipe(Deadline.within("1 second"))
+            assert(status._tag === "Open")
+            assert.strictEqual(status.url, "about:blank")
+          }))
+        }), timeout)
+
       it.effect("names the event a late next missed", () =>
         Effect.gen(function*() {
           if (yield* popupsRefused()) return
