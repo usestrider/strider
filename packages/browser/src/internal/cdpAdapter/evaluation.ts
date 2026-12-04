@@ -65,6 +65,7 @@ type Opaque =
   | "typedarray"
   | "arraybuffer"
   | "window"
+  | "platformobject"
 
 const opaque: ReadonlySet<string> = new Set<Opaque>([
   "symbol",
@@ -77,7 +78,8 @@ const opaque: ReadonlySet<string> = new Set<Opaque>([
   "promise",
   "typedarray",
   "arraybuffer",
-  "window"
+  "window",
+  "platformobject"
 ])
 
 const isOpaque = (type: string): type is Opaque => opaque.has(type)

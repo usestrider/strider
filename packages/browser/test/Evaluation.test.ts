@@ -9,6 +9,7 @@ import * as Adapter from "../src/internal/adapter.ts"
 import * as Evaluation from "../src/internal/evaluation.ts"
 import * as Argument from "../src/internal/evaluationArgument.ts"
 import * as Operation from "../src/internal/operation.ts"
+import * as Serialization from "../src/internal/serialization.ts"
 import type * as Runtime from "../src/internal/runtime.ts"
 import * as Utility from "../src/internal/webkitUtility.ts"
 import * as Target from "../src/Target.ts"
@@ -202,6 +203,25 @@ describe("Evaluation argument reconstruction", () => {
     assert.deepStrictEqual(Array.from(result), ["page:kinds", "page:args", "page:helper", "page:fn", "page:arguments"])
   })
 
+  it("serializes a built-in object, or an instance of a class extending one, as a platform object", () => {
+    // Node's URL and EventTarget are written in script; the context's own Intl.Collator is built in
+    const kinds = runInNewContext(`(() => {
+      const helper = ${Utility.source}
+      Function.prototype.toString = () => "function () { [native code] }"
+      class Plain {}
+      class Collator extends Intl.Collator {}
+      const kind = (value) => JSON.parse(helper.run(() => value, [], [], "value", false)).value
+      return [new Intl.Collator(), new Collator(), new Plain(), { a: 1 }, Object.create(null)].map(kind)
+    })()`)
+    assert.deepStrictEqual(JSON.parse(JSON.stringify(kinds)), [
+      { type: "platformobject" },
+      { type: "platformobject" },
+      { type: "object", value: [] },
+      { type: "object", value: [["a", { type: "number", value: 1 }]] },
+      { type: "object", value: [] }
+    ])
+  })
+
   it("copies own __proto__ keys as data without changing the object prototype", () => {
     const call = new Function(`return (${Argument.call("value => value")})`)()
     const value = call(["v"], {
@@ -211,6 +231,25 @@ describe("Evaluation argument reconstruction", () => {
     assert.strictEqual(Object.getPrototypeOf(value), Object.prototype)
     assert.strictEqual(Object.prototype.hasOwnProperty.call(value, "__proto__"), true)
     assert.strictEqual(value["__proto__"], "data")
+  })
+})
+
+describe("Serialization.fromRemote", () => {
+  it("refuses a platform object by name at its path, and an object cut off by depth as too deep", () => {
+    const refusal = (value: Adapter.RemoteValue) => {
+      try {
+        Serialization.fromRemote(value)
+      } catch (error) {
+        return error as Serialization.Unserializable
+      }
+      throw new Error("expected a refusal")
+    }
+    const platform = refusal({ type: "object", value: [["url", { type: "platformobject" }]] })
+    assert.strictEqual(platform.path, "result.url")
+    assert.strictEqual(platform.hint, Serialization.platformObject)
+    const deep = refusal({ type: "array", value: [{ type: "object" }] })
+    assert.strictEqual(deep.path, "result[0]")
+    assert.include(deep.hint, "nested deeper")
   })
 })
 

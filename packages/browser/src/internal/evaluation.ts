@@ -119,7 +119,8 @@ const byReferenceOnly: ReadonlySet<Adapter.RemoteValue["type"]> = new Set([
   "promise",
   "typedarray",
   "arraybuffer",
-  "window"
+  "window",
+  "platformobject"
 ])
 
 /**

@@ -121,6 +121,10 @@ const encode = (
 const deeper = (path: string) =>
   new Unserializable(path, "The value is nested deeper than the browser serializes; return less of it")
 
+/** A built-in browser object such as a `URL` keeps its fields in getters on its prototype, so it has no data of its own. */
+export const platformObject =
+  "Built-in browser objects such as URL don't cross by value; return the fields you need, or use evaluateHandle"
+
 const leftOut = (value: Adapter.RemoteValue) => value.type === "function" || value.type === "symbol"
 
 /** A result, as a JavaScript value. */
@@ -173,6 +177,8 @@ export const fromRemote = (value: Adapter.RemoteValue, path = "result"): unknown
     }
     case "node":
       throw new Unserializable(path, "DOM nodes don't cross by value; use evaluateHandle")
+    case "platformobject":
+      throw new Unserializable(path, platformObject)
     default:
       throw new Unserializable(path, `A ${value.type} doesn't cross by value; use evaluateHandle`)
   }

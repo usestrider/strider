@@ -58,6 +58,10 @@ export const source = String.raw`(() => {
   const join = Array.prototype.join
   const trim = String.prototype.trim
   const functionSource = Function.prototype.toString
+  const prototypeOf = Object.getPrototypeOf
+  const ownProperty = Object.getOwnPropertyDescriptor
+  const test = RegExp.prototype.test
+  const nativeCode = /\{\s*\[native code\]\s*\}$/
   const compile = eval
   // The encoder's built-ins, or why there are none: whatever the page made of them, the helper installs, and only
   // encodeImage refuses
@@ -125,6 +129,18 @@ export const source = String.raw`(() => {
 
   const tag = (value) => apply(toStringTag, value, []).slice(8, -1)
 
+  // A built-in browser object, such as a URL, keeps its fields in getters on its prototype, so it has no data of its
+  // own: one that a constructor of the browser's, other than the root prototype's Object, is on the prototype chain
+  // of. A user's class is written in script, unless it extends one of the browser's, such as EventTarget.
+  const isPlatformObject = (value) => {
+    for (let prototype = prototypeOf(value); prototype !== null; prototype = prototypeOf(prototype)) {
+      if (prototypeOf(prototype) === null) return false
+      const constructor = ownProperty(prototype, "constructor")?.value
+      if (typeof constructor === "function" && apply(test, nativeCode, [apply(functionSource, constructor, [])])) return true
+    }
+    return false
+  }
+
   const kindOf = (value) => {
     if (isArray(value)) return "array"
     if (NodeType !== undefined && value instanceof NodeType) return "node"
@@ -145,7 +161,7 @@ export const source = String.raw`(() => {
     }
     if (isView(value)) return "typedarray"
     if (value instanceof ErrorType) return "error"
-    return "object"
+    return isPlatformObject(value) ? "platformobject" : "object"
   }
 
   const number = (value) =>
