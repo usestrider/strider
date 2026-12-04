@@ -108,6 +108,8 @@ export interface NavigableEntry extends Kit.NavigableNode<NavigableEntry> {
    * with the URLs of their hops: the navigation it starts takes them as its own.
    */
   readonly earlyDocumentRequests: Map<string, { readonly request: RequestEntry; readonly urls: Set<string> }>
+  /** Cross-document navigations started on it, counted, so an answer asked before one knows it may be stale. */
+  crossDocumentStarts: number
   /** The documents it had, by URL: what a restore from the back/forward cache restores. */
   readonly past: Map<string, L1Target.DocumentId>
   /**
@@ -137,6 +139,8 @@ export interface DocumentEntry {
   navigationStarts?: ReadonlyMap<string, number> | undefined
   readonly realms: Set<RealmEntry>
   hadMainRealm: boolean
+  /** Reported parsed, since it was committed or last opened again. */
+  interactive: boolean
   complete: boolean
 }
 

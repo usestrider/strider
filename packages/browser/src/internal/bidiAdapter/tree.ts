@@ -7,6 +7,7 @@ import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Option from "effect/Option"
 import type * as BrowsingContext from "../../bidi-protocol/BrowsingContext.ts"
+import * as Script from "../../bidi-protocol/Script.ts"
 import type * as PageNavigation from "../../PageNavigation.ts"
 import * as L1Target from "../../Target.ts"
 import type * as Adapter from "../adapter.ts"
@@ -262,6 +263,7 @@ export const commit = (
     navigation,
     realms: new Set(),
     hadMainRealm: false,
+    interactive: false,
     complete: false
   }
   state.documents.set(document.id, document)
@@ -354,6 +356,7 @@ export const startNavigation = (
       }
     }
   }
+  if (!sameDocument) navigable.crossDocumentStarts++
   navigable.navigations.set(bidi, navigation)
   state.navigations.set(bidi, navigation)
   state.buffer.emit({
@@ -427,6 +430,7 @@ export const addNavigable = (state: State, info: {
     past: new Map(),
     navigations: new Map(),
     earlyDocumentRequests: new Map(),
+    crossDocumentStarts: 0,
     removed: false
   }
   state.navigables.set(info.context, navigable)
@@ -455,7 +459,7 @@ export const addNavigable = (state: State, info: {
     parent.children.add(navigable)
     state.buffer.emit({ _tag: "FrameAdded", frame: navigable.id, parent: parent.id, page: navigable.page.id })
   }
-  commit(
+  const document = commit(
     state,
     navigable,
     info.url,
@@ -464,6 +468,7 @@ export const addNavigable = (state: State, info: {
     undefined,
     "bidi:browsingContext.contextCreated"
   )
+  state.buffer.later(askReadiness(state, document))
   // BiDi scopes declarations natively, so a new page is ready as it appears, but for Firefox's scripts-off
   // switch, which an observer sets outside BiDi: it is held, published and returned once the switch is confirmed off
   if (parent === undefined) {
@@ -473,6 +478,46 @@ export const addNavigable = (state: State, info: {
     } else state.buffer.emit({ _tag: "PageReady", page: navigable.id })
   }
   return navigable
+}
+
+/**
+ * Asks a context's first document how far it has loaded. Firefox sends no navigation or load events for the
+ * initial about:blank of a popup, a new tab or a frame, and an adopted document loaded before we came, so no event
+ * will say it is parsed or complete. The answer applies only while that document is still current, opened no
+ * second time, and no cross-document navigation has started since it was asked: one that started may have
+ * replaced the document the answer read, and the next document's own events report its readiness. It is read in
+ * Strider's sandbox, which runs with the page's scripts off; a failure, such as a context that closed, reports
+ * nothing.
+ */
+const askReadiness = (state: State, document: DocumentEntry) => {
+  const navigable = document.navigable
+  const starts = navigable.crossDocumentStarts
+  const generation = document.generation
+  return state.send(Script.evaluate({
+    expression: "document.readyState",
+    target: { context: navigable.bidi, sandbox: "__strider_utility__" },
+    awaitPromise: false,
+    resultOwnership: "none"
+  })).pipe(
+    Effect.flatMap((reply) =>
+      state.buffer.run(() => {
+        if (
+          navigable.removed || navigable.document !== document || document.generation !== generation ||
+          navigable.crossDocumentStarts !== starts
+        ) return
+        const readyState = reply.type === "success" && reply.result.type === "string" ? reply.result.value : undefined
+        if (readyState !== "interactive" && readyState !== "complete") return
+        if (!document.interactive && !document.complete) {
+          document.interactive = true
+          state.buffer.emit({ _tag: "DocumentReadiness", document: document.id, readiness: "interactive" })
+        }
+        if (readyState === "complete" && !document.complete) {
+          document.complete = true
+          state.buffer.emit({ _tag: "DocumentReadiness", document: document.id, readiness: "complete" })
+        }
+      })
+    )
+  )
 }
 
 /** Adds a context and the frames in it, as a rebuild from the tree finds them, returning the context's navigable. */
