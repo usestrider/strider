@@ -2119,7 +2119,9 @@ export const contents = (
             assert.include(measure.hint, "Built-in browser objects")
             const deep = yield* refusal(() => {
               let value: unknown = { leaf: 1 }
-              for (let i = 0; i < 80; i++) value = { value }
+              for (let i = 0; i < 80; i++) {
+                value = { value }
+              }
               return value
             })
             assert.include(deep.hint, "nested deeper")
@@ -2459,11 +2461,15 @@ export const contents = (
               42
             )
             assert.strictEqual(String(number), `JSHandle(${number.realm} 42)`)
-            const text = yield* page.evaluateHandleInMainWorld(() => "hi")
+            const text = yield* page.evaluateHandleInMainWorld(() =>
+              "hi"
+            )
             assert.strictEqual(String(text), `JSHandle(${text.realm} "hi")`)
             const array = yield* page.evaluateHandleInMainWorld(() => [1, 2, 3])
             assert.strictEqual(String(array), `JSHandle(${array.realm} array)`)
-            const node = yield* page.evaluateHandleInMainWorld(() => document.querySelector("p"))
+            const node = yield* page.evaluateHandleInMainWorld(() =>
+              document.querySelector("p")
+            )
             assert.strictEqual(String(node), `JSHandle(${node.realm} node <p>)`)
             assert.strictEqual(String(secret), `JSHandle(${secret.realm} object)`)
             if (yield* isolatedRefused(page.locator("#x").evaluateHandle((element) => element))) return

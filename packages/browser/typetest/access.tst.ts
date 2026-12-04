@@ -253,4 +253,13 @@ describe("evaluation results are what arrives", () => {
       JSHandle.NotSerializable<"DOM nodes don't cross by value; use evaluateHandle">
     >()
   })
+
+  it("built-in browser objects don't cross by value", () => {
+    type Refused = JSHandle.NotSerializable<
+      "Built-in browser objects such as URL don't cross by value; return the fields you need, or use evaluateHandle"
+    >
+    expect<JSHandle.Serialized<{ readonly url: URL }>>().type.toBe<{ readonly url: Refused }>()
+    expect<JSHandle.Serialized<Array<PerformanceMeasure>>>().type.toBe<Array<Refused>>()
+    expect<JSHandle.Serialized<Performance>>().type.toBe<Refused>()
+  })
 })

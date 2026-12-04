@@ -461,7 +461,10 @@ export const evaluate = Effect.fnUntraced(function*(state: State, id: L1Target.R
       stack: Option.none()
     } satisfies Adapter.RemoteResult
   }
-  return { _tag: "Value", value: toRemote(state, reply.result, realm, keep, keep ? 0 : valueDepth) } satisfies Adapter.RemoteResult
+  return {
+    _tag: "Value",
+    value: toRemote(state, reply.result, realm, keep, keep ? 0 : valueDepth)
+  } satisfies Adapter.RemoteResult
 })
 
 /** A realm's handles go in one command (QUIRKS.md, Q132). */

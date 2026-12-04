@@ -2,7 +2,8 @@
  * Handles to values in the page, and the type of what an evaluation returns by value.
  *
  * An evaluated function's result comes back by value, and `Serialized<A>` is the type of what arrives, the same on
- * every backend: a `Date` survives, a class instance arrives as its data, and a DOM node doesn't come back at all.
+ * every backend: a `Date` survives, a class instance arrives as its data, and a DOM node or a built-in browser object,
+ * such as a `URL`, doesn't come back at all.
  * A handle is the alternative you opt into: a reference to a value that stays in the page, in one realm, released
  * when the caller's scope closes.
  *
@@ -49,6 +50,11 @@ export interface NotSerializable<Message extends string> {
  * - Functions and symbols are dropped, including methods on objects.
  * - Class instances arrive as plain objects with their data fields.
  * - DOM nodes are a compile error; use `evaluateHandle`.
+ * - Built-in browser objects, such as a `URL` or a `PerformanceEntry`, keep their fields in getters the browser
+ *   doesn't serialize, so they don't cross either. `EventTarget` (which includes `Window` and `Performance`), `URL`,
+ *   `URLSearchParams`, `PerformanceEntry`, `Blob`, `ImageBitmap`, `Headers`, `Request`, `Response`, `FormData`, and
+ *   `DOMRectReadOnly` are a compile error. Any other built-in browser object compiles, typed by its fields, but
+ *   reading it fails with `NotSerializable` at run time. Return the fields you need, or use `evaluateHandle`.
  *
  * @stability unstable
  * @category utility types
@@ -59,8 +65,25 @@ export type Serialized<A> = A extends string | number | boolean | bigint | null 
   : A extends ReadonlySet<infer T> ? Set<Serialized<T>>
   : A extends ReadonlyArray<infer T> ? Array<Serialized<T>>
   : A extends Node ? NotSerializable<"DOM nodes don't cross by value; use evaluateHandle">
+  : A extends PlatformObject ? NotSerializable<
+      "Built-in browser objects such as URL don't cross by value; return the fields you need, or use evaluateHandle"
+    >
   : A extends Function | symbol ? never
   : { [K in keyof A as A[K] extends Function | symbol ? never : K]: Serialized<A[K]> }
+
+/** The built-in browser objects `Serialized` refuses by type; the browser refuses every one at run time. */
+type PlatformObject =
+  | EventTarget
+  | URL
+  | URLSearchParams
+  | PerformanceEntry
+  | Blob
+  | ImageBitmap
+  | Headers
+  | Request
+  | Response
+  | FormData
+  | DOMRectReadOnly
 
 const TypeId = "~@usestrider/browser/JSHandle"
 

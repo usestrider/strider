@@ -524,6 +524,8 @@ type Serialized<A> =                                   // what actually arrives:
   : A extends ReadonlySet<infer T> ? Set<Serialized<T>>
   : A extends ReadonlyArray<infer T> ? Array<Serialized<T>>
   : A extends Node ? NotSerializable<"DOM nodes don't cross by value; use evaluateHandle">
+  : A extends EventTarget | URL | URLSearchParams | PerformanceEntry | Blob | ImageBitmap | Headers | Request | Response | FormData | DOMRectReadOnly
+    ? NotSerializable<"Built-in browser objects such as URL don't cross by value; return the fields you need, or use evaluateHandle">   // the common built-in browser objects; any other compiles, and fails as NotSerializable when read
   : A extends Function | symbol ? never
   : { [K in keyof A as A[K] extends Function | symbol ? never : K]: Serialized<A[K]> }   // class instances arrive as their data
 
