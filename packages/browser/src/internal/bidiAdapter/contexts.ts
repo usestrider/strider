@@ -24,6 +24,7 @@ import * as Proxy from "../proxy.ts"
 import * as Urls from "../urls.ts"
 import * as Cleanup from "./cleanup.ts"
 import { applyCache, applyKind, recoverViewport } from "./declare.ts"
+import * as Preloads from "./preloads.ts"
 import {
   closingReason,
   type ContextEntry,
@@ -41,12 +42,33 @@ import * as Windows from "./windows.ts"
 
 // ── Events ────────────────────────────────────────────────────────────────────────────────────────────────
 
+/**
+ * Settles the possible preloads held so far by a tree received after their announcements, in the worker after every
+ * event received before it: the contexts it lists are tabs, and are folded with their frames.
+ */
+export const settlePreloads = (state: State) =>
+  Effect.flatMap(
+    state.root().sendSequenced(BrowsingContext.getTree({})),
+    ({ received, result }) =>
+      state.buffer.run(() => {
+        for (const info of Preloads.settle(state, result, received)) {
+          const navigable = addTree(state, info, false)
+          if (navigable !== undefined) state.buffer.later(applyCache(state))
+        }
+      })
+  )
+
 export const register = (handlers: Kit.Handlers<Event>) =>
   handlers
-    .on(BrowsingContext.contextCreated, (params, { state }) => {
+    .on(BrowsingContext.contextCreated, (params, { received, state }) => {
       if (Windows.hidden(state, params.context)) return
       // It may be a blank tab whose creation hasn't answered: held until it does
       if (Windows.hold(state, params, state.adopting)) return
+      // It may be Firefox's hidden new-tab preload, which no tab holds: held until a tree taken after this event
+      // settles it, as only the tree tells a preload from a tab (`preloads.ts`)
+      const preload = Preloads.hold(state, params, received)
+      if (preload === "candidate") state.buffer.later(settlePreloads(state))
+      if (preload !== undefined) return
       const known = state.navigables.has(params.context)
       const navigable = addNavigable(state, params, state.adopting)
       // A page the session's cache setting doesn't suit, as one in a context without routes while another
@@ -63,7 +85,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       }
       const navigable = state.navigables.get(params.context)
       if (navigable === undefined) {
-        Windows.unpark(state, params.context)
+        if (!Preloads.ended(state, params.context)) Windows.unpark(state, params.context)
         return
       }
       if (windows.pages.has(params.context)) {

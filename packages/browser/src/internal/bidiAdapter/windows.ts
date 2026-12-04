@@ -27,10 +27,10 @@ export interface Held extends BrowsingContext.Info {
   readonly children: Array<Held>
 }
 
-const own = (info: BrowsingContext.Info): Held => ({ ...info, children: (info.children ?? []).map(own) })
+export const own = (info: BrowsingContext.Info): Held => ({ ...info, children: (info.children ?? []).map(own) })
 
 /** The held context or frame of that id, if any. */
-const find = (contexts: ReadonlyArray<Held>, context: string): Held | undefined => {
+export const find = (contexts: ReadonlyArray<Held>, context: string): Held | undefined => {
   for (const info of contexts) {
     if (info.context === context) return info
     const found = find(info.children, context)
@@ -43,7 +43,7 @@ const find = (contexts: ReadonlyArray<Held>, context: string): Held | undefined 
  * Refreshes a held context from a later view of it, as a rebuild from the tree: its fields are the view's, a frame the
  * view adds is held, and a frame held since that the view doesn't list stays, for its end event removes it.
  */
-const refresh = (held: Held, info: BrowsingContext.Info) => {
+export const refresh = (held: Held, info: BrowsingContext.Info) => {
   const { children, ...fields } = info
   Object.assign(held, fields)
   for (const child of children ?? []) {
@@ -54,7 +54,7 @@ const refresh = (held: Held, info: BrowsingContext.Info) => {
 }
 
 /** Removes the held context or frame of that id, with its frames. */
-const remove = (contexts: Array<Held>, context: string): boolean => {
+export const remove = (contexts: Array<Held>, context: string): boolean => {
   const at = contexts.findIndex((info) => info.context === context)
   if (at !== -1) {
     contexts.splice(at, 1)

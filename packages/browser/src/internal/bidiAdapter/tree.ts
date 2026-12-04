@@ -15,6 +15,7 @@ import * as Urls from "../urls.ts"
 import * as Carry from "./carry.ts"
 import * as Cleanup from "./cleanup.ts"
 import { applyCache } from "./declare.ts"
+import * as Preloads from "./preloads.ts"
 import type {
   CacheHold,
   ContextEntry,
@@ -487,6 +488,8 @@ export const reconcile = (state: State, tree: BrowsingContext.GetTreeResult) => 
   const seen = new Set<string>()
   const visit = (info: BrowsingContext.Info) => {
     seen.add(info.context)
+    // A held new-tab preload the tree lists is a tab, folded from this view
+    Preloads.listed(state, info.context)
     // A possible blank tab whose creation hasn't answered is held back, with its frames, as its creation event would be
     if (Windows.hold(state, info, true)) return
     addNavigable(state, info, true)
