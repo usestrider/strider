@@ -38,6 +38,7 @@ const setup = Effect.fnUntraced(function*() {
       resourceType: "document",
       cause: Option.none(),
       initiator: { _tag: "Document", navigable: id, navigation },
+      wallTime: 0,
       at: 0 as NetworkRequest.NetworkRequest["at"]
     })
     return fold.sink({ _tag: "RequestSent", request }).pipe(Effect.as(request))

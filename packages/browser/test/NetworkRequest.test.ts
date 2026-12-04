@@ -50,6 +50,7 @@ const setup = Effect.fnUntraced(function*(protocol: "cdp" | "bidi" | "webkit" = 
       resourceType: "fetch",
       cause: Option.none(),
       initiator,
+      wallTime: 0,
       at: 0 as NetworkRequest.NetworkRequest["at"]
     })
   const request = sent()

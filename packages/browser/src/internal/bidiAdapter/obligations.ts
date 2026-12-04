@@ -51,6 +51,7 @@ export const requestSnapshot = (
         navigation: Option.fromUndefinedOr(request.navigation?.id)
       },
     cause: request.cause,
+    wallTime: request.wallTime,
     at: Adapter.now()
   })
 

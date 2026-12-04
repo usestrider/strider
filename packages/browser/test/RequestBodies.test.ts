@@ -25,6 +25,7 @@ const sent = (headers: Record<string, string> = {}) =>
     resourceType: "fetch",
     cause: Option.none(),
     initiator: { _tag: "Unattributed" },
+    wallTime: 0,
     at: 0 as NetworkRequest.NetworkRequest["at"]
   })
 

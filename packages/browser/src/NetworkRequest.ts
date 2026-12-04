@@ -237,6 +237,16 @@ export const Method = Schema.Literals(
  * `initiator` is what made the request, and `cause` how it started, `None` where the browser reported nothing: a
  * request a route paused on Chromium before Chromium reported it has none.
  *
+ * `wallTime` is when the browser started this hop, by the browser's wall clock, in milliseconds since the Unix
+ * epoch, so a host busy when the request event arrives doesn't move it. Each redirect hop has its own. `at` is when
+ * Strider handled the request's event, on its monotonic clock.
+ *
+ * **Gotchas**
+ *
+ * Where the browser gives no wall time, `wallTime` is the host's wall clock as Strider handled the event: a hop a
+ * route paused before the browser reported its request, a response stock WebKit served from its memory cache, and
+ * requests in `Browser.layerTest`.
+ *
  * @stability unstable
  * @category models
  * @since 0.1.0
@@ -249,6 +259,7 @@ export class NetworkRequest extends Schema.Class<NetworkRequest>("@usestrider/br
   resourceType: ResourceType,
   initiator: Initiator,
   cause: Schema.Option(Cause),
+  wallTime: Schema.Number,
   at: MonotonicInstant.MonotonicInstant
 }) {
   [Redactable.symbolRedactable](context: Context.Context<never>): unknown {

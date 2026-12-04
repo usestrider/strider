@@ -314,6 +314,8 @@ export interface RequestEntry {
   readonly requestId: string
   redirects: number
   hop: NetworkRequest.HopId
+  /** When the browser started the current hop, by its wall clock, in milliseconds since the epoch. */
+  wallTime: number
   url: string
   readonly frame: FrameEntry | undefined
   readonly navigation: NavigationEntry | undefined

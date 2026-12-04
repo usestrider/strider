@@ -32,10 +32,6 @@ export const millis = (at: MonotonicInstant.MonotonicInstant): number => Math.ro
 export const between = (from: MonotonicInstant.MonotonicInstant, to: MonotonicInstant.MonotonicInstant): number =>
   Math.max(0, Math.round((to - from) / 1e3) / 1e3)
 
-/** The wall time of an instant, as an ISO 8601 string. */
-export const wallTime = (clock: Clock, at: MonotonicInstant.MonotonicInstant): string =>
-  new Date(clock.wall + (at - clock.monotonic) / 1e6).toISOString()
-
 /** Why a file couldn't be written, for the module's `WriteFailed`. */
 export interface WriteFailure {
   readonly path: string

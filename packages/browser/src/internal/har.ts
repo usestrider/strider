@@ -5,9 +5,11 @@
  * - **What is recorded.** Each request the target's channel delivers while the recording lives, with the
  *   response its hop got and how the hop ended; as the hop finishes, the body its request sent is read, and its
  *   response's unless `content` is `omit`. A recording keeps every entry: its subscription has no bound.
- * - **Timings** come from the library's clock, so they mean the same on every backend: `send` is 0, `wait`
- *   runs from the request to its response, and `receive` from the response to the hop's end. The phases no
- *   backend reports alike (`blocked`, `dns`, `connect`, `ssl`) are -1.
+ * - **Times.** An entry's `startedDateTime`, and a page's, which is its first entry's, is when the browser started
+ *   the hop, by the browser's wall clock (`NetworkRequest`'s `wallTime`), so a busy host doesn't date it late.
+ *   Timings come from the library's clock, so they mean the same on every backend: `send` is 0, `wait` runs from
+ *   the request to its response, and `receive` from the response to the hop's end. The phases no backend reports
+ *   alike (`blocked`, `dns`, `connect`, `ssl`) are -1.
  * - **Redaction.** Cookie values, a nameless cookie's whole pair among them, `Authorization` and
  *   `Proxy-Authorization`, and a URL's credentials are `REDACTED` unless the export includes their class; a
  *   request's body is left out unless it includes `requestBodies`.
@@ -581,7 +583,7 @@ export const entryOf = (
   }
   const entry: HarLog.Entry = {
     ...Option.match(frame, { onNone: () => ({}), onSome: (frame) => ({ pageref: frame }) }),
-    startedDateTime: Recordings.wallTime(clock, request.at),
+    startedDateTime: new Date(request.wallTime).toISOString(),
     time,
     request: {
       method: request.method,
@@ -666,7 +668,7 @@ export const logOf = (
       pages: writing.detail === "minimal" ? [] : pages.map((id) => {
         const first = entries.find((recorded) => Option.contains(NetworkRequest.frame(recorded.request), id))!
         return {
-          startedDateTime: Recordings.wallTime(clock, first.request.at),
+          startedDateTime: new Date(first.request.wallTime).toISOString(),
           id,
           title: id,
           pageTimings: {}

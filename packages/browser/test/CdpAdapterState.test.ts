@@ -3785,6 +3785,7 @@ describe("CDP request body identity", () => {
         resourceType: "fetch",
         cause: Option.none(),
         initiator: { _tag: "Unattributed" },
+        wallTime: 0,
         at: 0 as Request.NetworkRequest["at"]
       })
       const reading = yield* Network.captureRequestBody(state, snapshot, 100).pipe(Effect.forkChild)
@@ -3824,6 +3825,7 @@ describe("CDP request body fallback completeness", () => {
         resourceType: "fetch",
         cause: Option.none(),
         initiator: { _tag: "Unattributed" },
+        wallTime: 0,
         at: 0 as Request.NetworkRequest["at"]
       })
       assert.deepStrictEqual(yield* Network.captureRequestBody(state, snapshot, 100), {
@@ -3869,6 +3871,24 @@ describe("CDP request timing opt-in dispatch", () => {
       }).pipe(Effect.scoped))
   }
 })
+
+it.effect("dates each hop by its own request event's wall time", () =>
+  Effect.gen(function*() {
+    const { state, target, facts } = yield* withPage(session, false)
+    const handlers = Network.register(Kit.handlers<State.Event>())
+    const event = { state, target, received: 0 }
+    handlers.apply("Network.requestWillBeSent", { ...sent(`${origin}/redirect`), wallTime: 1000.5 }, event)
+    handlers.apply(
+      "Network.requestWillBeSent",
+      { ...sent(`${origin}/landed`, { location: "/landed" }), wallTime: 1001.25 },
+      event
+    )
+    yield* state.buffer.flush
+    assert.deepStrictEqual(
+      facts.flatMap((fact) => fact._tag === "RequestSent" ? [fact.request.wallTime] : []),
+      [1_000_500, 1_001_250]
+    )
+  }).pipe(Effect.scoped))
 
 it.effect("bounds active native baselines and clears them when their frame closes", () =>
   Effect.gen(function*() {

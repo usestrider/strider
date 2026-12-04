@@ -303,6 +303,7 @@ export const connect = (
                     resourceType: "fetch",
                     cause: Option.none(),
                     initiator: { _tag: "Document", navigable: page.id, navigation: Option.none() },
+                    wallTime: Date.now(),
                     at: Adapter.now()
                   })
                 },

@@ -49,6 +49,7 @@ const setup = Effect.fnUntraced(function*(protocol: "cdp" | "bidi" | "webkit" = 
       resourceType: "fetch",
       cause: Option.none(),
       initiator: { _tag: "Document", navigable, navigation: Option.none() },
+      wallTime: 0,
       at: 0 as NetworkRequest.NetworkRequest["at"]
     })
     yield* fold.sink({ _tag: "RequestSent", request })

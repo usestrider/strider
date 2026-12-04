@@ -292,6 +292,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         request.sentReported = false
         request.redirects++
         request.hop = state.ids.hop(request.id, request.redirects)
+        request.wallTime = params.wallTime * 1000
         if (request.navigation !== undefined && request.requestId === request.navigation.loaderId) {
           request.navigation.responded = false
         }
@@ -308,6 +309,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           requestId: params.requestId,
           redirects: 0,
           hop: state.ids.hop(id, 0),
+          wallTime: params.wallTime * 1000,
           url: params.request.url,
           frame,
           navigation,
@@ -362,6 +364,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           resourceType: resourceTypes[params.type ?? "Other"] ?? "other",
           initiator: requestInitiator(state, target, request, undefined),
           cause: request.cause,
+          wallTime: request.wallTime,
           at: Adapter.now()
         })
       })

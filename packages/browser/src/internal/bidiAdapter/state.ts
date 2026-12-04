@@ -181,6 +181,8 @@ export interface RequestEntry {
   readonly bidi: Network.Request
   redirects: number
   hop: NetworkRequest.HopId
+  /** When the browser started the current hop, by its wall clock, in milliseconds since the epoch. */
+  wallTime: number
   readonly navigable: NavigableEntry | undefined
   /** For a document request, its navigation; one that arrived before its navigation's start takes it at the start. */
   navigation: NavigationEntry | undefined

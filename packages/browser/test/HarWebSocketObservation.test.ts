@@ -51,6 +51,7 @@ it.effect("matches same-URL script connections to handshakes from their own page
             headers: Headers.empty,
             cause: Option.none(),
             initiator: { _tag: "Document", navigable: Target.NavigableId.make(id), navigation: Option.none() },
+            wallTime: 0,
             at: 0 as NetworkRequest.NetworkRequest["at"]
           })
         )

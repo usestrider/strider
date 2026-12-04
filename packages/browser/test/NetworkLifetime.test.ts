@@ -25,6 +25,7 @@ const request = (id: number, initiator: NetworkRequest.Initiator) =>
     resourceType: "fetch",
     cause: Option.none(),
     initiator,
+    wallTime: 0,
     at: 0 as NetworkRequest.NetworkRequest["at"]
   })
 

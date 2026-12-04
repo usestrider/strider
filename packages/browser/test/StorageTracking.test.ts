@@ -40,6 +40,7 @@ it.effect("dispatches storage tracking only to its context using the existing re
         resourceType: "fetch",
         cause: Option.none(),
         initiator: { _tag: "Document", navigable: name as Target.NavigableId, navigation: Option.none() },
+        wallTime: 0,
         at: 0 as NetworkRequest.NetworkRequest["at"]
       })
       // Count entry into owner resolution, not just delivered callbacks: filtering a browser-wide

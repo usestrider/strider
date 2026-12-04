@@ -174,6 +174,8 @@ export interface RequestEntry {
    */
   network: boolean
   hop: NetworkRequest.HopId
+  /** When the browser started the current hop, by its wall clock, in milliseconds since the epoch. */
+  wallTime: number
   /** The last hop a response was reported for: WebKit can report one twice. */
   responded: NetworkRequest.HopId | undefined
   /** The current hop's response headers as received, which say how its body was framed and coded. */

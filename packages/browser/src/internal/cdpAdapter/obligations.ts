@@ -60,6 +60,8 @@ const pausedRequest = (
     initiator: requestInitiator(state, target, entry, frameOf(state, frameId) ?? target.page),
     // `Fetch.requestPaused` carries no initiator: a hop paused before its `Network.requestWillBeSent` has none yet
     cause: entry?.cause ?? Option.none(),
+    // A hop paused before its `Network.requestWillBeSent` has no browser time yet
+    wallTime: entry !== undefined && entry.hop === hop ? entry.wallTime : Date.now(),
     at: Adapter.now()
   })
 

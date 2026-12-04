@@ -175,6 +175,7 @@ class Captured<B> extends Inspectable.Class implements NetworkRequest.CapturedRe
   readonly resourceType: NetworkRequest.ResourceType
   readonly initiator: NetworkRequest.Initiator
   readonly cause: Option.Option<NetworkRequest.Cause>
+  readonly wallTime: number
   readonly at: NetworkRequest.NetworkRequest["at"]
   readonly body: Option.Option<B>
   constructor(request: NetworkRequest.NetworkRequest, body: Option.Option<B>) {
@@ -186,6 +187,7 @@ class Captured<B> extends Inspectable.Class implements NetworkRequest.CapturedRe
     this.resourceType = request.resourceType
     this.initiator = request.initiator
     this.cause = request.cause
+    this.wallTime = request.wallTime
     this.at = request.at
     this.body = body
   }

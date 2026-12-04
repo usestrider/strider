@@ -69,6 +69,7 @@ const request = (method: NetworkRequest.NetworkRequest["method"], url: string, h
     resourceType: "fetch",
     cause: Option.none(),
     initiator: { _tag: "Unattributed" },
+    wallTime: 0,
     at: 0 as NetworkRequest.NetworkRequest["at"]
   })
 

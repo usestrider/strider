@@ -70,6 +70,7 @@ const routed = (
           resourceType: "fetch",
           cause: Option.none(),
           initiator: { _tag: "Document", navigable: Handles.page(page).entry.id, navigation: Option.none() },
+          wallTime: 0,
           at: Adapter.now()
         })
       }

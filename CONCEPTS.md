@@ -233,6 +233,7 @@ interface RequestSnapshot {
     | { _tag: "Preflight" } | { _tag: "Other" }>
   readonly method: HttpMethod; readonly url: Url; readonly headers: Headers   // classified values are Redacted
   readonly resourceType: ResourceType
+  readonly wallTime: number                             // when the browser started the hop, by its wall clock, ms since the epoch
 }
 interface ResponseSnapshot {
   readonly hop: RequestHopId; readonly status: StatusCode; readonly url: Url; readonly headers: Headers

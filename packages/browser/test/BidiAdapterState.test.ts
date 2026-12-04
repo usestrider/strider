@@ -5072,6 +5072,7 @@ describe("BiDi request body identity", () => {
         resourceType: "fetch",
         cause: Option.none(),
         initiator: { _tag: "Unattributed" },
+        wallTime: 0,
         at: 0 as Request.NetworkRequest["at"]
       })
       const reading = yield* Network.captureRequestBody(state, snapshot, 100).pipe(Effect.forkChild)
