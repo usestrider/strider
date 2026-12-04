@@ -390,6 +390,41 @@ describe("Route.fromHar", () => {
       }
     }).pipe(Effect.provide(NodeServices.layer)))
 
+  it.effect("reads a nested HAR and ignores directory entries ending in .har/", () =>
+    Effect.gen(function*() {
+      const zipped = yield* Stream.make(
+        Zip.directory("other.har"),
+        Zip.directory("dir"),
+        Zip.file("dir/x.har", harOf([entry("GET", "https://shop.example.com/", { status: 200, text: "nested" })]))
+      ).pipe(Stream.pipeThroughChannel(Zip.encode()), Stream.runCollect)
+      const bytes = new Uint8Array(Array.from(zipped).flatMap((chunk) => Array.from(chunk)))
+      const handler = yield* Route.fromHar(write("nested.zip", bytes))
+      assert.strictEqual(bodyText(fulfilled(yield* handler(paused("GET", "https://shop.example.com/")))), "nested")
+    }).pipe(Effect.provide(NodeServices.layer)))
+
+  it.effect("refuses two HAR entries even when they have the same name", () =>
+    Effect.gen(function*() {
+      const zipped = yield* Stream.make(
+        Zip.file("har.har", harOf([entry("GET", "https://shop.example.com/", { status: 200, text: "first" })])),
+        Zip.file("har.har", harOf([entry("GET", "https://shop.example.com/", { status: 200, text: "second" })]))
+      ).pipe(Stream.pipeThroughChannel(Zip.encode()), Stream.runCollect)
+      const bytes = new Uint8Array(Array.from(zipped).flatMap((chunk) => Array.from(chunk)))
+      const error = yield* Effect.flip(Route.fromHar(write("duplicate.zip", bytes)))
+      assert.strictEqual(error.reason._tag, "InvalidInput")
+      assert.include(error.message, "har.har")
+    }).pipe(Effect.provide(NodeServices.layer)))
+
+  it.effect("reports an empty zip as holding no HAR entries", () =>
+    Effect.gen(function*() {
+      const zipped = yield* Stream.empty.pipe(Stream.pipeThroughChannel(Zip.encode()), Stream.runCollect)
+      const bytes = new Uint8Array(Array.from(zipped).flatMap((chunk) => Array.from(chunk)))
+      const file = write("empty.zip", bytes)
+      const error = yield* Effect.flip(Route.fromHar(file))
+      assert.strictEqual(error.reason._tag, "InvalidInput")
+      assert.include(error.message, "zip holding one entry named *.har")
+      assert.include(error.message, `${file} holds nothing`)
+    }).pipe(Effect.provide(NodeServices.layer)))
+
   it.effect("reads the files a plain HAR's entries name, relative to its directory", () =>
     Effect.gen(function*() {
       fs.mkdirSync(path.join(directory, "plain", "bodies"), { recursive: true })
