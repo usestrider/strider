@@ -161,6 +161,20 @@ export interface TargetEntry {
   viewport?: { readonly width: number; readonly height: number } | null | undefined
   /** For a page: the browser window that holds it, once read. */
   windowId?: number | undefined
+  /**
+   * For a page: whether each `window.open` it called asked for a width or height, oldest first, until its popup
+   * attaches. Chromium names no popup in `Page.windowOpen`, so a popup takes its opener's oldest.
+   */
+  windowOpens?: Array<boolean> | undefined
+  /** For a popup: whether the `window.open` that opened it asked for a width or height, as its opener recorded it. */
+  sizeAsked?: boolean | undefined
+  /**
+   * For a popup its opener asked a width or height for, in a window of its own, which Chromium sized from them: its
+   * context's viewport doesn't size it. Decided at its gate.
+   */
+  keepsWindowSize?: boolean | undefined
+  /** The override in force leaves the page's size to its window, so clearing it changes no size to confirm. */
+  sizeKept?: boolean | undefined
   overrideLock?: Semaphore.Semaphore | undefined
   viewportLock?: Semaphore.Semaphore | undefined
   scriptLock?: Semaphore.Semaphore | undefined

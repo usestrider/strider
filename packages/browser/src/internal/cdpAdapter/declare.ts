@@ -121,6 +121,17 @@ const dimensions = Effect.fnUntraced(function*(target: TargetEntry) {
   return { width: value[0], height: value[1] }
 })
 
+/**
+ * The size a viewport override gives a page: the override's, or none for a popup that keeps its window's size,
+ * which its context's viewport doesn't size (`width` and `height` of 0 leave a page's size to its window). A viewport
+ * declared on the popup itself sizes it.
+ */
+const overrideSize = (state: State, target: TargetEntry, override: Adapter.Override & { readonly _tag: "Viewport" }) =>
+  target.keepsWindowSize === true && target.page !== undefined &&
+    override === state.registry.overrides({ context: target.page.context.id }).get("Viewport")
+    ? { width: 0, height: 0 }
+    : { width: override.width, height: override.height }
+
 const viewport = (
   state: State,
   target: TargetEntry,
@@ -142,9 +153,10 @@ const viewport = (
             Effect.match({ onFailure: () => null, onSuccess: (value) => value })
           )
         }
+        const size = overrideSize(state, target, override)
+        target.sizeKept = size.width === 0 && !override.mobile
         yield* Emulation.setDeviceMetricsOverride({
-          width: override.width,
-          height: override.height,
+          ...size,
           deviceScaleFactor: override.deviceScaleFactor,
           mobile: override.mobile
         }).pipe(Protocol.on(target.session))
@@ -158,6 +170,12 @@ const viewport = (
       yield* Emulation.clearDeviceMetricsOverride().pipe(Protocol.on(target.session))
       if (Option.isSome(operation)) operation.value.markConfirmed()
       const original = target.viewport
+      if ((original === undefined || original === null) && target.sizeKept === true) {
+        // The override left the page's size to its window, so clearing it changed no size
+        target.sizeKept = false
+        target.viewport = undefined
+        return
+      }
       if (original === undefined || original === null) {
         return yield* Effect.logWarning(
           "CDP viewport restoration could not be verified: original dimensions are unknown"
@@ -747,6 +765,19 @@ const popupBaseline = Effect.fnUntraced(function*(
   return mate?.viewport ?? null
 })
 
+/**
+ * Whether a popup is in a window of its own, not its opener's: Chromium opens a popup its opener asked a size for
+ * in a new window of that size, and one in its opener's window is a tab, whose size is the window's. A window that
+ * can't be read, or an opener Strider doesn't track, reads as not.
+ */
+const inOwnWindow = Effect.fnUntraced(function*(state: State, target: TargetEntry, page: PageEntry) {
+  const opener = page.openerId === undefined ? undefined : state.targetsById.get(page.openerId)
+  if (opener === undefined || opener.ended) return false
+  const own = yield* windowOf(state, target).pipe(Effect.option)
+  const theirs = yield* windowOf(state, opener).pipe(Effect.option)
+  return Option.isSome(own) && Option.isSome(theirs) && own.value !== theirs.value
+})
+
 /** What a new page or frame gets before its scripts run: the declarations in force for its page. */
 /**
  * The cache setting a dedicated worker starts with, written before it resumes, with the replies of its other
@@ -878,8 +909,14 @@ export const configureTarget = Effect.fnUntraced(
           if (override?._tag !== "Viewport") {
             return
           }
-          const baseline = yield* popupBaseline(state, target, page)
-          if (baseline !== undefined) {
+          if (target.sizeAsked === true) target.keepsWindowSize = yield* inOwnWindow(state, target, page)
+          const size = overrideSize(state, target, override)
+          target.sizeKept = size.width === 0 && !override.mobile
+          const baseline = size.width === 0 ? undefined : yield* popupBaseline(state, target, page)
+          if (size.width === 0) {
+            // Its size stays its window's, which it measures once it runs, before a size applies
+            target.viewport = undefined
+          } else if (baseline !== undefined) {
             target.viewport = baseline
           } else {
             // Queued before the override, with nothing awaited before resume: a page whose first request is routed
@@ -908,8 +945,7 @@ export const configureTarget = Effect.fnUntraced(
             )
           }
           yield* setup.send(Emulation.setDeviceMetricsOverride({
-            width: override.width,
-            height: override.height,
+            ...size,
             deviceScaleFactor: override.deviceScaleFactor,
             mobile: override.mobile
           }))

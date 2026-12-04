@@ -108,6 +108,7 @@ const attached = (state: State, parent: TargetEntry | undefined, params: Target.
     case "page": {
       const context = contextFor(state, info.browserContextId)
       const target = newTarget(state, kind, info, session, undefined, undefined)
+      if (info.openerId !== undefined) target.sizeAsked = state.targetsById.get(info.openerId)?.windowOpens?.shift()
       const reserved = state.reservedIds.get(info.targetId)
       state.reservedIds.delete(info.targetId)
       const id = reserved?.id ?? state.ids.navigable()
@@ -593,6 +594,13 @@ export const installHostBridgeGates = Effect.fnUntraced(
 export const register = (handlers: Kit.Handlers<Event>) =>
   handlers
     .on(Target.attachedToTarget, (params, { state, target }) => attached(state, target, params))
+    // Arrives on the opener before its popup attaches
+    .on(Page.windowOpen, (params, { target }) => {
+      if (target?.kind !== "page") return
+      ;(target.windowOpens ??= []).push(
+        params.windowFeatures.some((feature) => /^(inner)?(width|height)=/i.test(feature))
+      )
+    })
     // The session's own end, delivered by `ended`, carries everything
     .on(Target.detachedFromTarget, () => {})
     // A dedicated worker paused before its first script by its gate's breakpoint: its init scripts run, and it
