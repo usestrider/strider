@@ -5,6 +5,9 @@
  * - **What is recorded.** Each request the target's channel delivers while the recording lives, with the
  *   response its hop got and how the hop ended; as the hop finishes, the body its request sent is read, and its
  *   response's unless `content` is `omit`. A recording keeps every entry: its subscription has no bound.
+ * - **Pages.** One for each navigable a top-level document committed in while the recording lived, whether or
+ *   not the browser reported a request for it (a `data:` document has none), whatever the URL filter, which
+ *   chooses entries; and one for each frame an entry names. A page starts at its first load or request.
  * - **Timings** come from the library's clock, so they mean the same on every backend: `send` is 0, `wait`
  *   runs from the request to its response, and `receive` from the response to the hop's end. The phases no
  *   backend reports alike (`blocked`, `dns`, `connect`, `ssl`) are -1.
@@ -38,10 +41,12 @@ import type * as Types from "effect/Types"
 import type * as Deadline from "../Deadline.ts"
 import type * as Diagnostics from "../Diagnostics.ts"
 import type * as Har from "../Har.ts"
+import type * as MonotonicInstant from "../MonotonicInstant.ts"
 import type * as NetworkConnection from "../NetworkConnection.ts"
 import * as NetworkRequest from "../NetworkRequest.ts"
 import * as NetworkResponse from "../NetworkResponse.ts"
 import * as Reason from "../Reason.ts"
+import type * as Target from "../Target.ts"
 import type * as Adapter from "./adapter.ts"
 import * as BrowserClock from "./browserClock.ts"
 import * as Events from "./events.ts"
@@ -70,6 +75,14 @@ export interface Recorded {
   readonly done: Deferred.Deferred<void>
 }
 
+/** A document a page's top-level navigable committed while the recording lived, which its HAR writes a page for. */
+export interface Load {
+  readonly navigable: Target.NavigableId
+  readonly document: Target.DocumentId
+  /** When the recording saw it commit. */
+  readonly at: MonotonicInstant.MonotonicInstant
+}
+
 /** What a recording asks for. */
 export interface Settings {
   readonly content: "embed" | "attach" | "omit"
@@ -85,6 +98,8 @@ export interface Settings {
 export interface Recorder {
   readonly clock: Recordings.Clock
   readonly entries: ReadonlyArray<Recorded>
+  /** The top-level document loads it saw, whether or not the browser reported a request for them. */
+  readonly loads: ReadonlyArray<Load>
   readonly count: SubscriptionRef.SubscriptionRef<number>
   /** Waits, within the deadline in force, for the hops still in flight and their bodies. */
   readonly settle: Effect.Effect<void>
@@ -142,6 +157,7 @@ export const start = (
   Effect.gen(function*() {
     const own = yield* Scope.fork(scope)
     const entries: Array<Recorded> = []
+    const loads: Array<Load> = []
     const count = yield* SubscriptionRef.make(0)
     const hops = yield* FiberSet.make<void>().pipe(Scope.provide(own))
     let stopped = false
@@ -188,6 +204,18 @@ export const start = (
         // Followed before it is counted, so a wait woken by the count finds it in flight
         yield* FiberSet.run(hops, follow(recorded))
         yield* SubscriptionRef.set(count, entries.length)
+      }
+    }).pipe(Effect.ignore, Operation.detached, Effect.forkIn(own))
+    // A load has a page whatever its URL, as the filter chooses entries, not pages; a frame's load has none
+    const navigations = yield* Events.recorded(
+      target.events.navigation,
+      (entry) => entry.value.frame === entry.value.page && entry.value.outcome._tag === "Committed"
+    ).pipe(Scope.provide(own))
+    yield* Effect.gen(function*() {
+      while (true) {
+        const entry = yield* Queue.take(navigations)
+        if (stopped || entry.value.outcome._tag !== "Committed") continue
+        loads.push({ navigable: entry.value.page, document: entry.value.outcome.document, at: entry.at })
       }
     }).pipe(Effect.ignore, Operation.detached, Effect.forkIn(own))
     if (settings.webSocketFrames !== undefined) {
@@ -259,7 +287,7 @@ export const start = (
       })
     )
     return {
-      recorder: { clock: Recordings.anchor(), entries, count, settle, flush },
+      recorder: { clock: Recordings.anchor(), entries, loads, count, settle, flush },
       stop: Scope.close(own, Exit.void)
     }
   })
@@ -644,9 +672,13 @@ export const entryOf = (
   }
 }
 
-/** A HAR 1.2 log of entries, and the body files they name, its creator Strider at the package's version. */
+/**
+ * A HAR 1.2 log of entries, and the body files they name, its creator Strider at the package's version. It has a
+ * page for each navigable a load or an entry names, starting at the first of either.
+ */
 export const logOf = (
   entries: ReadonlyArray<Recorded>,
+  loads: ReadonlyArray<Load>,
   clock: Recordings.Clock,
   writing: Writing,
   browser: { readonly name: string; readonly version: string }
@@ -657,21 +689,29 @@ export const logOf = (
     files.push(...named)
     return entry
   })
-  const pages = [...new Set(entries.flatMap((recorded) => Option.toArray(NetworkRequest.frame(recorded.request))))]
+  // Each page starts at its navigable's first load or first request, whichever came first
+  const started = new Map<Target.NavigableId, MonotonicInstant.MonotonicInstant>()
+  const see = (id: Target.NavigableId, at: MonotonicInstant.MonotonicInstant) => {
+    const first = started.get(id)
+    if (first === undefined || at < first) started.set(id, at)
+  }
+  for (const load of loads) see(load.navigable, load.at)
+  for (const recorded of entries) {
+    const frame = NetworkRequest.frame(recorded.request)
+    if (Option.isSome(frame)) see(frame.value, recorded.request.at)
+  }
+  const pages = [...started].sort(([, a], [, b]) => a - b)
   const log: HarLog.Log = {
     log: {
       version: "1.2",
       creator: { name: "Strider", version: Version.version },
       browser,
-      pages: writing.detail === "minimal" ? [] : pages.map((id) => {
-        const first = entries.find((recorded) => Option.contains(NetworkRequest.frame(recorded.request), id))!
-        return {
-          startedDateTime: Recordings.wallTime(clock, first.request.at),
-          id,
-          title: id,
-          pageTimings: {}
-        }
-      }),
+      pages: writing.detail === "minimal" ? [] : pages.map(([id, at]) => ({
+        startedDateTime: Recordings.wallTime(clock, at),
+        id,
+        title: id,
+        pageTimings: {}
+      })),
       entries: written
     }
   }

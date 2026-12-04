@@ -195,6 +195,10 @@ export interface Recording extends Declaration.Registration {
  *
  * - From now on, each redirect hop of each request the target makes is an entry, with its response and, unless
  *   `content` is `"omit"`, the response body, read as the hop finishes.
+ * - Its `pages` have one page for each page of the target that loads a document while it records, even one the
+ *   browser sends no request for, such as a `data:` URL, and whatever `url` filters out. A frame's request names its
+ *   frame as its page. A page's `startedDateTime` is its first load or request. With `detail: "minimal"`,
+ *   `pages` is empty.
  * - Timings come from Strider's clock, so they mean the same on every backend: `send` is 0, `wait` runs from the
  *   request to its response, `receive` from the response to the end, and `blocked`, `dns`, `connect`, and `ssl`
  *   are -1.
@@ -398,6 +402,7 @@ export const record = (
           }
           const { log, files } = HarImpl.logOf(
             recorder.entries,
+            recorder.loads,
             recorder.clock,
             {
               detail: options.detail ?? "full",
