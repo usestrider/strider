@@ -136,6 +136,12 @@ const fromInput = (input: CookieJar.Input): Adapter.Cookie | Reason.InvalidInput
     if (Option.isNone(when)) return invalid("expires", "a date", "It isn't one")
     expires = Option.some(DateTime.toEpochMillis(when.value) / 1000)
   }
+  const secure = input.secure ?? false
+  const sameSite = input.sameSite ?? "lax"
+  // Every browser refuses a SameSite=None cookie that isn't Secure, so it could never be stored
+  if (sameSite === "none" && !secure) {
+    return invalid("sameSite", "\"lax\" or \"strict\", for a cookie that isn't Secure", "SameSite=None needs Secure")
+  }
   const partition = input.partitionKey
   return {
     name: input.name,
@@ -144,8 +150,8 @@ const fromInput = (input: CookieJar.Input): Adapter.Cookie | Reason.InvalidInput
     path,
     expires,
     httpOnly: input.httpOnly ?? false,
-    secure: input.secure ?? false,
-    sameSite: Option.some(capitalized(input.sameSite ?? "lax")),
+    secure,
+    sameSite: Option.some(capitalized(sameSite)),
     partitionKey: partition === undefined || partition._tag === "Unpartitioned"
       ? Option.none()
       : Option.some({ topLevelSite: partition.topLevelSite, crossSiteAncestor: partition.crossSiteAncestor }),

@@ -150,13 +150,14 @@ export interface Input {
    */
   readonly httpOnly?: boolean | undefined
   /**
-   * Send the cookie over HTTPS only.
+   * Send the cookie over HTTPS only. A cookie with `sameSite: "none"` must be `Secure`.
    *
    * @default false
    */
   readonly secure?: boolean | undefined
   /**
-   * Which cross-site requests send the cookie.
+   * Which cross-site requests send the cookie. `"none"` sends it on every cross-site request, and needs `secure:
+   * true`: browsers refuse a `SameSite=None` cookie that isn't `Secure`, so `set` fails with `InvalidInput` for one.
    *
    * @default "lax"
    */
@@ -304,7 +305,7 @@ export interface CookieJar {
    *
    * A cookie with an empty name is set, and sent as its value alone, on Chromium and WebKit; Firefox refuses it as
    * `Unsupported` (`cookies.nameless`). A cookie whose name and value are both empty is `InvalidInput`, since a
-   * browser ignores one.
+   * browser ignores one, and so is a `sameSite: "none"` cookie that isn't `secure`, which browsers refuse.
    *
    * A partitioned cookie is `Unsupported` on WebKit (`cookies.partitioned`). Firefox sets one in its top-level site's
    * partition, but lists it as `Unpartitioned`, and refuses a `crossSiteAncestor` of `true`

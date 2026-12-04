@@ -506,6 +506,8 @@ const lastVisit = Effect.fn("lastVisit")(function*(page: Page.Page) {
 - A cookie's name may be empty (`name: ""`), and the browser sends it as its value alone. Firefox can't set one, so
   [`set`](/docs/api/browser/CookieJar#CookieJar) fails there with `Unsupported`, and so do `newContext` and
   `setStorageState` for a saved state that holds one, before they change anything.
+- A cookie with `sameSite: "none"` must be `secure: true`. Browsers refuse one that isn't, so `set` fails with
+  `InvalidInput` for it.
 
 ## Replacing storage in a live context
 
