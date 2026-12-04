@@ -24,6 +24,7 @@ import * as Kit from "../adapterKit.ts"
 import * as Declarations from "../declarations.ts"
 import * as Groups from "../objectGroups.ts"
 import type * as ProtocolClient from "../protocolClient.ts"
+import type * as Sizes from "../requestSizes.ts"
 import * as Retired from "../retired.ts"
 
 // ── Entries ───────────────────────────────────────────────────────────────────────────────────────────────
@@ -335,6 +336,8 @@ export interface RequestEntry {
    * route, and not a 304's revalidation: only then are its byte counts its own.
    */
   network: boolean
+  /** What the current hop's response said of its bytes as it arrived, for the counts at its end. */
+  framing?: Sizes.CdpFraming | undefined
   /** The current hop's route attribution, shared with its Fetch pauses. */
   attribution: Attribution
   /** What the `Network` domain calls it: `Fetch` calls a `fetch()` an `XHR`. */

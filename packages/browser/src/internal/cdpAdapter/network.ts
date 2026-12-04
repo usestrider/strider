@@ -394,6 +394,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       const request = state.requests.get(requestKey(target, params.requestId))
       if (request === undefined) return
       request.network = servedBy(request, params.response) === "network" && params.response.status !== 304
+      request.framing = Sizes.cdpFraming(params.response)
       if (request.navigation !== undefined && request.requestId === request.navigation.loaderId) {
         request.navigation.responded = true
       }
@@ -457,13 +458,15 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           state.buffer.emit({
             _tag: "HopSizes",
             hop: request.hop,
-            sizes: Sizes.cdp(params.encodedDataLength, sizes.decoded)
+            sizes: Sizes.cdp(params.encodedDataLength, request.framing, sizes.decoded)
           })
         }
         state.buffer.emit({
           _tag: "RequestFinished",
           hop: request.hop,
-          ...(counted ? Sizes.transferred(Sizes.cdp(params.encodedDataLength, undefined)) : Sizes.unknown),
+          ...(counted
+            ? Sizes.transferred(Sizes.cdp(params.encodedDataLength, request.framing, sizes?.decoded))
+            : Sizes.unknown),
           at
         })
       }

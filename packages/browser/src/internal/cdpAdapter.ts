@@ -71,8 +71,12 @@ export const capabilities = (
       ]),
       entry("network.sizes.request", "unsupported", ["no proven native sent-byte counts"]),
       entry("browser.close", "supported"),
-      entry("network.sizes.responseHeaders", "unsupported"),
-      entry("network.sizes.responseBody", "unsupported"),
+      entry("network.sizes.responseHeaders", "supported", [
+        "unavailable over HTTP/2 and HTTP/3: Chromium counts their headers only as compressed frames"
+      ]),
+      entry("network.sizes.responseBody", "partial", [
+        "unavailable for a content-coded body sent chunked or over HTTP/2 or HTTP/3: Chromium counts it only with its framing"
+      ]),
       entry("network.sizes.encoded", "unsupported"),
       entry("network.sizes.decoded", "supported"),
       entry("network.bodyChunks", "partial", [
