@@ -1,6 +1,6 @@
 /**
  * Native Firefox recording: defaults in a small, non-emulated window, and the file a recording hands back when its
- * page or browser ends inside the recording's scope, when it drew nothing, and its duration.
+ * page or browser ends inside the recording's scope, when it stops before a frame, and its duration.
  */
 import * as NodeServices from "@effect/platform-node/NodeServices"
 import * as NodeSocket from "@effect/platform-node/NodeSocket"
@@ -130,7 +130,7 @@ describe("Firefox video file", () => {
         yield* settlesReadable(recording.file, "Page closed before the scope")
       }), 60_000)
 
-    it.effect("hands back a readable file, or fails, when the page drew nothing", () =>
+    it.effect("hands back a readable file, or fails, when the recording stops before its first frame", () =>
       Effect.gen(function*() {
         const target = path.join(yield* directory, "still.webm")
         const recording = yield* Effect.scoped(Effect.gen(function*() {
@@ -138,7 +138,7 @@ describe("Firefox video file", () => {
           yield* page.goto("data:text/html,<p>still</p>", { waitUntil: "load" })
           return yield* Effect.scoped(page.capability(Capability.Video, { path: target }))
         }))
-        yield* settlesReadable(recording.file, "Page drew nothing")
+        yield* settlesReadable(recording.file, "Stopped before the first frame")
       }), 60_000)
 
     it.effect("writes a duration into a finished file", () =>
