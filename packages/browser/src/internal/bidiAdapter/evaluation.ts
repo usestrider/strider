@@ -322,7 +322,6 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         const colon = primitive ? -1 : text.indexOf(": ")
         const name = colon > 0 ? text.slice(0, colon) : "Error"
         const message = primitive ? text.slice(uncaughtValue.length) : colon > 0 ? text.slice(colon + 2) : text
-        const frames = params.stackTrace?.callFrames ?? []
         const fact: Adapter.Fact = {
           _tag: "UncaughtException",
           realm: Option.fromUndefinedOr(realm?.id),
@@ -331,16 +330,10 @@ export const register = (handlers: Kit.Handlers<Event>) =>
             kind: "unknown",
             name,
             message,
-            stack: frames.length === 0 ? Option.none() : Option.some(
-              [
-                `${name}: ${message}`,
-                ...frames.map((frame) =>
-                  `    at ${frame.functionName === "" ? "<anonymous>" : frame.functionName} (${frame.url}:${
-                    frame.lineNumber + 1
-                  }:${frame.columnNumber + 1})`
-                )
-              ].join("\n")
-            ),
+            // A thrown value that isn't an Error has no stack in the page
+            stack: primitive || stackTrace.length === 0
+              ? Option.none()
+              : Option.some(Kit.formatStack(name, message, stackTrace)),
             stackTrace,
             location,
             origin,

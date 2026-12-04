@@ -677,6 +677,25 @@ export const stackFrames = (
     scriptId: frame.scriptId === undefined || frame.scriptId === "" ? Option.none() : Option.some(frame.scriptId)
   }))
 
+/**
+ * An error's stack as V8 writes one, from its name, message and frames, innermost first: the header `Name: message`
+ * (the name alone where the message is empty), then a line for each frame, `    at fn (url:line:column)` for a named
+ * one and `    at url:line:column` for an unnamed one, such as a script's top level, with `<anonymous>` for the URL of
+ * a script that has none.
+ */
+export const formatStack = (
+  name: string,
+  message: string,
+  frames: ReadonlyArray<ConsoleMessage.StackFrame>
+): string =>
+  [
+    name === "" ? message : message === "" ? name : `${name}: ${message}`,
+    ...frames.map((frame) => {
+      const place = `${Option.getOrElse(frame.url, () => "<anonymous>")}:${frame.line}:${frame.column}`
+      return frame.functionName === "" ? `    at ${place}` : `    at ${frame.functionName} (${place})`
+    })
+  ].join("\n")
+
 /** An initiator as every wire sends one: its type, a parser's place in the document, and a script's stack. */
 export interface WireInitiator {
   readonly type?: string | undefined

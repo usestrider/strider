@@ -413,7 +413,15 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           kind: details.text.startsWith("Uncaught (in promise)") ? "unhandledRejection" : "thrown",
           name: primitive ? "Error" : exception?.className ?? (colon > 0 ? first.slice(0, colon) : "Error"),
           message: colon > 0 ? first.slice(colon + 2) : first,
-          stack: !primitive && rest.length > 0 ? Option.some(description) : Option.none(),
+          // V8's own stack where it sent the exception object; a script from another origin with no CORS has its
+          // exception sent without one, but with its frames, from which the stack is written as V8 writes it
+          stack: primitive
+            ? Option.none()
+            : exception !== undefined
+            ? rest.length > 0 ? Option.some(description) : Option.none()
+            : colon > 0 && stackTrace.length > 0
+            ? Option.some(Kit.formatStack(first.slice(0, colon), first.slice(colon + 2), stackTrace))
+            : Option.none(),
           stackTrace,
           location,
           origin: realm?.frame !== undefined

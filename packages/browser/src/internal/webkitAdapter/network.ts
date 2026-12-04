@@ -17,6 +17,7 @@ import type * as ProtocolClient from "../protocolClient.ts"
 import * as Sizes from "../requestSizes.ts"
 import * as Timing from "../requestTiming.ts"
 import * as Urls from "../urls.ts"
+import { wireFrames } from "./console.ts"
 import {
   type Event,
   frameKey,
@@ -210,7 +211,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           finished: Deferred.makeUnsafe(),
           fulfilled: false,
           resourceType: resourceTypes[params.type ?? "Other"] ?? "other",
-          cause: Kit.requestCause(params.initiator, params.initiator.stackTrace?.callFrames, 1),
+          cause: Kit.requestCause(params.initiator, wireFrames(params.initiator.stackTrace?.callFrames), 1),
           postData: [params.request.postData],
           requestHeaders: params.request.headers,
           kept: undefined
@@ -332,7 +333,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         finished: Deferred.makeUnsafe(),
         fulfilled: false,
         resourceType: resourceTypes[resource.type] ?? "other",
-        cause: Kit.requestCause(params.initiator, params.initiator.stackTrace?.callFrames, 1),
+        cause: Kit.requestCause(params.initiator, wireFrames(params.initiator.stackTrace?.callFrames), 1),
         postData: [],
         requestHeaders: resource.response?.requestHeaders ?? ({} as Network.Headers),
         kept: undefined

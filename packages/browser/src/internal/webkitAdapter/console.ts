@@ -24,6 +24,23 @@ import {
   type WorkerEntry
 } from "./state.ts"
 
+// ── Frames ────────────────────────────────────────────────────────────────────────────────────────────────
+
+/** JavaScriptCore's names for a frame that runs no function, which the other engines leave unnamed. */
+const topLevel = new Set(["global code", "module code", "eval code"])
+
+/**
+ * WebKit's frames as the wire's frames, with JavaScriptCore's name for a script's top level, `global code` (or a
+ * module's or an `eval`'s), read as no name, as the other engines send it.
+ */
+export const wireFrames = <Frame extends Kit.WireFrame>(
+  frames: ReadonlyArray<Frame> | undefined
+): ReadonlyArray<Frame> | undefined =>
+  frames?.map((frame) => topLevel.has(frame.functionName) ? { ...frame, functionName: "" } : frame)
+
+/** WebKit's frames, innermost first; its lines and columns are 1-based. */
+const stackFrames = (frames: ReadonlyArray<Kit.WireFrame> | undefined) => Kit.stackFrames(wireFrames(frames), 1)
+
 // ── Messages ──────────────────────────────────────────────────────────────────────────────────────────────
 
 /** The realm of a page's main frame, for what WebKit doesn't attribute to one. */
@@ -80,7 +97,7 @@ const consoleMessage = (
     realmOfObject(state, target, message.parameters?.find((parameter) => parameter.objectId !== undefined)?.objectId) ??
     mainRealmOf(target)
   if (realm === undefined) return
-  const stackTrace = Kit.stackFrames(message.stackTrace?.callFrames, 1)
+  const stackTrace = stackFrames(message.stackTrace?.callFrames)
   // Only where a subscriber asked for them does a message keep its arguments, each object as a handle
   const args = message.parameters !== undefined && state.registry.consoleArguments(placement(target.page))
     ? consoleArguments(state, realm, message.parameters)
@@ -119,26 +136,23 @@ const uncaught = (
   const rejection = message.text.startsWith("Unhandled Promise Rejection: ")
   const text = rejection ? message.text.slice("Unhandled Promise Rejection: ".length) : message.text
   const colon = text.indexOf(": ")
+  // An Error's text is `Name: message`; a thrown value that isn't one, such as a string, is the value alone, and has
+  // no stack in the page
+  const error = colon > 0 && /^\w+$/.test(text.slice(0, colon))
+  const name = error ? text.slice(0, colon) : "Error"
+  const errorMessage = error ? text.slice(colon + 2) : text
   const realm = worker?.realm ?? mainRealmOf(target)
-  const frames = message.stackTrace?.callFrames ?? []
-  const stackTrace = Kit.stackFrames(frames, 1)
+  const stackTrace = stackFrames(message.stackTrace?.callFrames)
   state.buffer.emit({
     _tag: "UncaughtException",
     realm: Option.fromUndefinedOr(realm?.id),
     exception: new UncaughtException.UncaughtException({
       kind: rejection ? "unhandledRejection" : "thrown",
-      name: colon > 0 && /^\w+$/.test(text.slice(0, colon)) ? text.slice(0, colon) : "Error",
-      message: colon > 0 && /^\w+$/.test(text.slice(0, colon)) ? text.slice(colon + 2) : text,
-      stack: frames.length === 0 ? Option.none() : Option.some(
-        [
-          text,
-          ...frames.map((frame) =>
-            `    at ${
-              frame.functionName === "" ? "<anonymous>" : frame.functionName
-            } (${frame.url}:${frame.lineNumber}:${frame.columnNumber})`
-          )
-        ].join("\n")
-      ),
+      name,
+      message: errorMessage,
+      stack: error && stackTrace.length > 0
+        ? Option.some(Kit.formatStack(name, errorMessage, stackTrace))
+        : Option.none(),
       stackTrace,
       location: stackTrace.length > 0 ? Kit.topLocation(stackTrace) : messageLocation(message),
       origin: worker?.realm !== undefined

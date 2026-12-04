@@ -33,7 +33,10 @@ import type * as UserContext from "./UserContext.ts"
  * - `kind` is `"thrown"` or `"unhandledRejection"`, or `"unknown"` where the browser reports both the same way, as
  *   Firefox does (`exceptions.kind`).
  * - A thrown value that isn't an `Error`, such as a string, reads as an `Error` whose `message` is the value.
- * - `stack` is the browser's, where it gives one.
+ * - `stack` is the error's stack as Chromium writes `error.stack`, on every browser: `Name: message`, then a line for
+ *   each frame, `    at fn (url:line:column)`, or `    at url:line:column` for a script's top level. Chromium's is the
+ *   page's own; elsewhere, and on Chromium for a script from another origin, it is written from `stackTrace`, so its
+ *   lines and columns are that browser's. A thrown value that isn't an `Error`, such as a string, has none.
  * - `stackTrace` is the stack it was thrown from, the innermost frame first, and empty where the browser sent none.
  * - `location` is where it was thrown: the top frame's, or where there are no frames, as for a script that doesn't
  *   parse, the script's URL, line, and column as the browser reports them. It is `none` where the browser names no

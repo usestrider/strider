@@ -700,6 +700,8 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
               yield* page.goto(url)
               const error = yield* thrown
               assert.strictEqual(Option.getOrUndefined(error.stack), chainedStack(script))
+              // The top level's frame has no name on every backend, though JavaScriptCore calls it `global code`
+              assert.deepStrictEqual(error.stackTrace.map((frame) => frame.functionName), ["b", "a", ""])
             }))
           }),
         timeout

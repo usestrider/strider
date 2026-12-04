@@ -484,3 +484,26 @@ describe("carried header changes", () => {
     )
   })
 })
+
+describe("formatStack", () => {
+  // A frame as a wire sends it, 1-based; a script with no URL sends ""
+  const frame = (functionName: string, url: string, lineNumber: number, columnNumber: number) =>
+    Kit.stackFrames([{ functionName, url, lineNumber, columnNumber }], 1)[0]!
+
+  it("writes a stack as V8 does, with an unnamed frame's place alone", () => {
+    assert.strictEqual(
+      Kit.formatStack("TypeError", "bad", [
+        frame("b", "https://a.test/s.js", 6, 9),
+        frame("", "https://a.test/s.js", 1, 1)
+      ]),
+      "TypeError: bad\n    at b (https://a.test/s.js:6:9)\n    at https://a.test/s.js:1:1"
+    )
+  })
+
+  it("writes <anonymous> for a script with no URL, and the name alone for an empty message", () => {
+    assert.strictEqual(
+      Kit.formatStack("Error", "", [frame("f", "", 1, 2), frame("", "", 3, 4)]),
+      "Error\n    at f (<anonymous>:1:2)\n    at <anonymous>:3:4"
+    )
+  })
+})
