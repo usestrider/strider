@@ -522,7 +522,8 @@ export type Request =
    */
   | { readonly op: "animationsResume"; readonly token: string }
   /**
-   * The document's doctype and HTML. With `includeShadow`, each open shadow root is serialized inside its host as
+   * The document's HTML: each of its child nodes in order, the doctype and any comment or processing instruction
+   * outside the document element included. With `includeShadow`, each open shadow root is serialized inside its host as
    * declarative shadow DOM, a `<template shadowrootmode="open">` before the host's children.
    */
   | { readonly op: "html"; readonly includeShadow?: boolean | undefined }
@@ -5116,14 +5117,25 @@ export function engine(render: (root: SnapNode) => string) {
     }
   }
 
+  /**
+   * The document's child nodes serialized in order: the doctype, and any comment or processing instruction before
+   * or after the document element, as they are, and the document element through `rootHtml`.
+   */
   const html = (includeShadow: boolean): Response => {
-    const type = dom.doctype(document)
-    const doctype = type === null ? "" : dom.serializeToString(xmlSerializer, type)
-    const root = dom.documentElement(document)
-    if (root === null) return { _tag: "Read", value: doctype }
-    if (includeShadow) return { _tag: "Read", value: doctype + withShadow(root) }
+    let value = ""
+    for (const node of dom.childNodes(document)) {
+      value += dom.nodeType(node) === Node.ELEMENT_NODE
+        ? rootHtml(node as Element, includeShadow)
+        : dom.serializeToString(xmlSerializer, node)
+    }
+    return { _tag: "Read", value }
+  }
+
+  /** The document element's HTML, with its open shadow roots when `includeShadow`, and without the library's hosts. */
+  const rootHtml = (root: Element, includeShadow: boolean): string => {
+    if (includeShadow) return withShadow(root)
     const hosts = [overlayHost, maskHost].filter((host): host is Element => host !== null && dom.contains(root, host))
-    if (hosts.length === 0) return { _tag: "Read", value: doctype + dom.outerHTML(root) }
+    if (hosts.length === 0) return dom.outerHTML(root)
     // The library's hosts leave the page's HTML by node, wherever the page moved them: the document element is
     // copied into a document with no browsing context, where nothing upgrades, loads or observes, and each host's
     // copy, found by its path of child indices, is removed before serializing. The page's tree is never touched
@@ -5148,7 +5160,7 @@ export function engine(render: (root: SnapNode) => string) {
       return twin
     })
     for (const twin of twins) remove(twin)
-    return { _tag: "Read", value: doctype + dom.outerHTML(copy) }
+    return dom.outerHTML(copy)
   }
 
   /** Removes a node of a copy from its parent, if it has one. */
