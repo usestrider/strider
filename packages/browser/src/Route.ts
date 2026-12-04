@@ -546,7 +546,8 @@ export const fallthrough: Effect.Effect<Decision<Phase>> = Effect.succeed(RouteD
  * - `Route.continue`, and the default when no route is left or a route fails, send the request with every change
  *   made. `continueWith` applies its own change on top. Only what differs from the request the browser paused is
  *   sent. `fulfill` and `abort` leave the changes unsent.
- * - To remove a header, use `HttpClientRequest.removeHeader`.
+ * - To remove a header, use `HttpClientRequest.removeHeader`. A header the browser owns, such as `Cookie` or
+ *   `Origin`, keeps the browser's value, as with `continueWith`.
  *
  * **Gotchas**
  *

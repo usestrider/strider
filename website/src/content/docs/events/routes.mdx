@@ -65,6 +65,9 @@ const asTestAccount = Effect.fn("asTestAccount")(function*(page: Page.Page) {
 - The page's routes are asked before its context's, the newest first; `fallthrough` passes to the next.
 - A route's handle counts the requests it was asked about in [`hits`](/docs/pages/attaching#access-levels), a
   watchable number.
+- A `continueWith` can't set or remove a header the browser owns, such as `Cookie`, `Origin`, `Host`, or a `Sec-`
+  header: the request keeps the browser's value. It sends the context's cookies as they are when it goes, so to send
+  another cookie, set it with `page.context.cookies.set`.
 - A request header a `continueWith` sets or removes carries to the request's redirects, so the redirect's target
   gets it too; headers it leaves alone follow the browser's redirect rules. On Chromium and Firefox, while a page
   has such a request in flight, every request of the page pauses for a round trip, matched or not. On Firefox a
