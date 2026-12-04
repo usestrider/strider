@@ -18,6 +18,7 @@ import * as HttpClientRequest from "effect/http/HttpClientRequest"
 import * as HttpServerResponse from "effect/http/HttpServerResponse"
 import * as Option from "effect/Option"
 import * as Redacted from "effect/Redacted"
+import * as Result from "effect/Result"
 import * as Scope from "effect/Scope"
 import * as SubscriptionRef from "effect/SubscriptionRef"
 import * as Deadline from "../Deadline.ts"
@@ -127,6 +128,8 @@ const unchanged = (paused: Model.PausedRequestEvent): HttpClientRequest.HttpClie
  * A paused request, changed by `change` on top of the changes before it: what the routes below see, and what
  * continuing it sends, which is only what differs from the request the browser paused, so a header added doesn't
  * resend the body. A body a change set, an empty one included, is read once, and reused while later changes keep it.
+ * A new URL of another scheme can't be continued to, as a browser would load it without the network or not at all,
+ * so the request continues unchanged; the routes below still see it, and one of them may fulfill it.
  */
 const changedTo = (
   paused: Model.PausedRequestEvent,
@@ -176,17 +179,25 @@ const changedTo = (
         headers: request.headers
       }),
       body: Option.fromUndefinedOr(body),
-      decision: {
-        _tag: "Continue",
-        overrides: Option.some({
-          ...(after === before ? {} : { url: after }),
-          ...(request.method === original.method ? {} : { method: request.method }),
-          ...(withType === undefined ? {} : { headers: withType }),
-          ...(body === undefined ? {} : { body })
+      decision: new URL(after).protocol !== new URL(before).protocol
+        ? Result.fail(`its new URL, ${after}, has another scheme than the request's, ${before}`)
+        : Result.succeed({
+          _tag: "Continue",
+          overrides: Option.some({
+            ...(after === before ? {} : { url: after }),
+            ...(request.method === original.method ? {} : { method: request.method }),
+            ...(withType === undefined ? {} : { headers: withType }),
+            ...(body === undefined ? {} : { body })
+          })
         })
-      }
     }
   })
+
+/** Continuing a changed request, unless it can't be continued with its changes. */
+const continued = (changed: Model.ChangedRequest): Effect.Effect<Adapter.Decision, Undecidable> =>
+  Result.isSuccess(changed.decision)
+    ? Effect.succeed(changed.decision.success)
+    : Effect.fail(new Undecidable({ message: changed.decision.failure }))
 
 /**
  * The adapter's decision for a route's, about the request as the routes before it changed it. `continue` sends
@@ -202,9 +213,11 @@ const toAdapter = (
       case "Continue":
         return paused.phase === "auth"
           ? { _tag: "CancelAuth" }
-          : changed?.decision ?? { _tag: "Continue", overrides: Option.none() }
+          : changed === undefined
+          ? { _tag: "Continue", overrides: Option.none() }
+          : yield* continued(changed)
       case "ContinueWith": {
-        return (yield* changedTo(paused, data.change, changed)).decision
+        return yield* continued(yield* changedTo(paused, data.change, changed))
       }
       case "ContinueResponse": {
         let headers: Record<string, string> | undefined
