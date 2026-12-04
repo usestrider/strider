@@ -1,10 +1,12 @@
-/** Firefox's sent headers against the headers a server received, for a request that is answered and one that fails. */
+/** Firefox's sent headers against the headers a server received: answered, failed, routed and fulfilled. */
 import * as NodeServices from "@effect/platform-node/NodeServices"
 import * as NodeSocket from "@effect/platform-node/NodeSocket"
 import { assert, describe, layer } from "@effect/vitest"
-import { Browser, Deadline, NetworkRequest } from "@usestrider/browser"
+import { Browser, Deadline, NetworkRequest, Route } from "@usestrider/browser"
 import { Firefox } from "@usestrider/browser/firefox"
 import * as Effect from "effect/Effect"
+import * as HttpClientRequest from "effect/http/HttpClientRequest"
+import * as HttpServerResponse from "effect/http/HttpServerResponse"
 import * as Layer from "effect/Layer"
 import * as http from "node:http"
 import type { AddressInfo } from "node:net"
@@ -56,6 +58,28 @@ describe("Firefox sent headers", () => {
         yield* page.evaluateInMainWorld(async () => fetch("/drop").then(() => "answered", () => "failed"))
         const droppedSent = yield* NetworkRequest.headersSent(page, yield* dropped).pipe(Deadline.within("1 second"))
         assert.deepStrictEqual({ ...droppedSent }, { ...received.get("/drop") })
+      })))
+
+    it.effect("headersSent has a route's header change, and a fulfilled request's are its event's", () =>
+      Effect.scoped(Effect.gen(function*() {
+        const { origin, received } = yield* server
+        const page = yield* Browser.newPage()
+        yield* page.goto(`${origin}/`)
+        yield* page.route(`${origin}/routed`, () => Route.continueWith(HttpClientRequest.setHeader("x-routed", "yes")))
+        yield* page.route(`${origin}/stubbed`, () => Route.fulfill(HttpServerResponse.text("stubbed")))
+
+        const routed = yield* NetworkRequest.next(page, { url: `${origin}/routed` })
+        yield* page.evaluateInMainWorld(async () => (await fetch("/routed")).status)
+        const routedSent = yield* NetworkRequest.headersSent(page, yield* routed).pipe(Deadline.within("1 second"))
+        assert.strictEqual(routedSent["x-routed"], "yes")
+        assert.deepStrictEqual({ ...routedSent }, { ...received.get("/routed") })
+
+        const stubbed = yield* NetworkRequest.next(page, { url: `${origin}/stubbed` })
+        yield* page.evaluateInMainWorld(async () => (await fetch("/stubbed")).text())
+        const request = yield* stubbed
+        const stubbedSent = yield* NetworkRequest.headersSent(page, request).pipe(Deadline.within("1 second"))
+        assert.isFalse(received.has("/stubbed"))
+        assert.deepStrictEqual({ ...stubbedSent }, { ...request.headers })
       })))
   })
 })
