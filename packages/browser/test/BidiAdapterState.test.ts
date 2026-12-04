@@ -88,13 +88,27 @@ const withPage = Effect.fnUntraced(function*(
   const buffer = yield* Kit.makeFactBuffer((fact) => Effect.sync(() => void facts.push(fact)))
   buffer.connect(control)
   const { root, sent, commands } = session(replies, failures)
+  // The page's first document asks its readiness as it's added: answered here, still loading, before the case's
+  // own session takes the commands
+  const asked = yield* Deferred.make<void>()
+  const setup = {
+    key: undefined,
+    send: () =>
+      Effect.as(Deferred.succeed(asked, undefined), {
+        type: "success",
+        realm: "R0",
+        result: { type: "string", value: "loading" }
+      }),
+    drainObserved: Effect.void
+  } as unknown as ProtocolClient.Session
+  let setupDone = false
   const state = State.make({
     cleanupScope: yield* Effect.scope,
     connect: { sink: () => Effect.void, ownership: "launched" },
     ids: Kit.makeIds(),
     buffer,
     control,
-    root: () => protocolRoot ?? root
+    root: () => setupDone ? protocolRoot ?? root : setup
   })
   const page = Tree.addNavigable(state, {
     context: "C1" as BrowsingContext.BrowsingContext,
@@ -102,6 +116,9 @@ const withPage = Effect.fnUntraced(function*(
     originalOpener: null,
     url: "about:blank"
   }, false)!
+  yield* buffer.flush
+  yield* Deferred.await(asked)
+  setupDone = true
   const document = page.document!
   const realm: State.RealmEntry = {
     id: state.ids.realm(),
@@ -5804,6 +5821,62 @@ it.effect("does not retain a preload removed before its reply timed out", () =>
     assert.deepStrictEqual(state.unconfirmedPreloads, [])
   }).pipe(Effect.provideServiceEffect(BrowserClock.CurrentClock, Effect.map(Clock.Clock, BrowserClock.fromClock))))
 
+describe("BiDi readiness of a context's first document", () => {
+  const settle = Effect.forEach(Array.from({ length: 20 }), () => Effect.yieldNow, { discard: true })
+  const readyState = (value: string) => ({ type: "success", realm: "PR", result: { type: "string", value } })
+
+  // Firefox sends no navigation or load events for a popup's initial about:blank, so its readiness is asked
+  const openPopup = Effect.fnUntraced(function*(answer: Effect.Effect<unknown>) {
+    const setup = yield* withPage({ "script.evaluate": answer })
+    const popup = Tree.addNavigable(setup.state, {
+      context: "C2" as BrowsingContext.BrowsingContext,
+      userContext: "default",
+      originalOpener: "C1",
+      url: "about:blank"
+    }, false)!
+    const document = popup.document!
+    const readiness = () =>
+      setup.facts.flatMap((fact) =>
+        fact._tag === "DocumentReadiness" && fact.document === document.id ? [fact.readiness] : []
+      )
+    yield* setup.state.buffer.flush
+    yield* settle
+    return { ...setup, popup, document, readiness }
+  })
+
+  it.effect("reports the readiness the document answers", () =>
+    Effect.gen(function*() {
+      const { commands, readiness } = yield* openPopup(Effect.succeed(readyState("complete")))
+      assert.deepStrictEqual(commands.map((command) => command.params), [{
+        expression: "document.readyState",
+        target: { context: "C2", sandbox: "__strider_utility__" },
+        awaitPromise: false,
+        resultOwnership: "none"
+      }])
+      assert.deepStrictEqual(readiness(), ["interactive", "complete"])
+    }))
+
+  it.effect("drops an answer when a navigation started after it was asked", () =>
+    Effect.gen(function*() {
+      const gate = yield* Deferred.make<void>()
+      const { document, popup, readiness, state } = yield* openPopup(
+        Effect.as(Deferred.await(gate), readyState("complete"))
+      )
+      const handlers = Navigation.register(Kit.handlers<State.Event>())
+      handlers.apply("browsingContext.navigationStarted", {
+        context: popup.bidi,
+        navigation: "N1",
+        url: "http://next.example/",
+        timestamp: 1
+      }, { state })
+      yield* state.buffer.flush
+      yield* Deferred.succeed(gate, undefined)
+      yield* settle
+      assert.strictEqual(popup.document, document)
+      assert.deepStrictEqual(readiness(), [])
+    }))
+})
+
 describe("BiDi frame removal without contextDestroyed", () => {
   const evaluated = { type: "success", realm: "PR", result: { type: "number", value: 0 } }
   const tree = (children: ReadonlyArray<string>) => ({
@@ -5853,6 +5926,10 @@ describe("BiDi frame removal without contextDestroyed", () => {
     created("FR")
     created("FS", "__strider_utility__")
     yield* setup.state.buffer.flush
+    // The frame's first document asks its readiness as it's added, which isn't the probe
+    yield* settle
+    setup.commands.length = 0
+    setup.sent.length = 0
     const destroyRealms = Effect.fnUntraced(function*() {
       handlers.apply("script.realmDestroyed", { realm: "FR" }, { state: setup.state })
       handlers.apply("script.realmDestroyed", { realm: "FS" }, { state: setup.state })
