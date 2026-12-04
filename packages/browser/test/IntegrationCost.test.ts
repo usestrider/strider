@@ -107,6 +107,65 @@ describe("integration cost", () => {
       assert.deepStrictEqual(removed, [listed("firefox", "slice/Firefox.test.ts", "Firefox slice > gone")])
     })
 
+    it("finds a changed case through transitive shared imports, including a cycle", () => {
+      const cases: Array<Listed> = [{ job: "firefox", file: "Firefox.test.ts", name: "Firefox > clicks" }]
+      const graph: Record<string, Array<string>> = {
+        "Firefox.test.ts": ["slice.ts"],
+        "slice.ts": ["shared.ts"],
+        "shared.ts": ["slice.ts"]
+      }
+      const { targets } = select(cases, cases, new Map([["shared.ts", [/clicks$/]]]), (file) => graph[file] ?? [])
+      assert.deepStrictEqual(targets, [{ ...cases[0]!, kind: "changed" }])
+    })
+
+    it("keeps the enclosing suite when two changed-call candidates share a title", () => {
+      const source = [
+        "describe(\"first\", () => {",
+        "  it(\"clicks\", () => {",
+        "    click(\"changed\")",
+        "  })",
+        "})",
+        "describe(\"second\", () => {",
+        "  it(\"clicks\", () => click(\"unchanged\"))",
+        "})"
+      ].join("\n")
+      const cases: Array<Listed> = [
+        { job: "firefox", file: "Firefox.test.ts", name: "first > clicks" },
+        { job: "firefox", file: "Firefox.test.ts", name: "second > clicks" }
+      ]
+      const { titles } = touchedCalls(new Map([["Firefox.test.ts", [[3, 3]]]]), () => source)
+      assert.deepStrictEqual(select(cases, cases, titles, () => []).targets, [{ ...cases[0]!, kind: "changed" }])
+    })
+
+    it("does not end a test call at a parenthesis in a regular expression", () => {
+      const source = [
+        "it(\"checks text\", () => {",
+        "  expect(text).toMatch(/\\)/)",
+        "  expect(changed).toBe(true)",
+        "})"
+      ].join("\n")
+      const { titles } = touchedCalls(new Map([["case.ts", [[3, 3]]]]), () => source)
+      assert.isTrue(titles.get("case.ts")?.some((pattern) => pattern.test("checks text")) ?? false)
+    })
+
+    it("finds changes inside conditionally registered tests", () => {
+      const source = [
+        "it.skipIf(unavailable)(\"clicks\", () => {",
+        "  click(\"changed\")",
+        "})"
+      ].join("\n")
+      const { titles } = touchedCalls(new Map([["case.ts", [[2, 2]]]]), () => source)
+      assert.isTrue(titles.get("case.ts")?.some((pattern) => pattern.test("clicks")) ?? false)
+    })
+
+    it("runs only the selected full title, not sibling suites or longer titles", () => {
+      const pattern = new RegExp(namePattern(["first > clicks"]))
+      // Vitest 5 applies -t to fullTestName, joined with " > ".
+      assert.isTrue(pattern.test("first > clicks"))
+      assert.isFalse(pattern.test("second > clicks"))
+      assert.isFalse(pattern.test("first > clicks twice"))
+    })
+
     it("selects cases by their own titles, escaped", () => {
       assert.strictEqual(namePattern(["a > b (c)", "d > b (c)", "e > f.g"]), "b \\(c\\)|f\\.g")
     })
@@ -238,6 +297,41 @@ describe("integration cost", () => {
       assert.include(report, "[Nightly](https://github.com/o/r/actions/runs/99)")
       assert.include(report, "has no literal title")
       assert.include(report, "- The last scheduled nightly's other job: job failure.")
+    })
+
+    it("subtracts a faster changed case and removed cases from the nightly totals", () => {
+      const report = renderReport({
+        plan: { ...plan, targets: [plan.targets[1]!], notes: [] },
+        runs: 3,
+        measured: [{ target: plan.targets[1]!, seconds: [0.5, 1, 1.5], outcomes: { passed: 3 }, nightly: 2 }],
+        nightly,
+        notes: []
+      })
+      assert.include(report, "| firefox | -1.50 / -1.00 / -0.50 | 0.50 | 1000.00 | 998.00–999.00 |")
+      assert.include(
+        report,
+        "| **Aggregate file execution** | -1.50 / -1.00 / -0.50 | 0.50 | 3290.00 | 3288.00–3289.00 |"
+      )
+    })
+
+    it("does not conclude that a partial sum is under the goal", () => {
+      const report = renderReport({ plan, runs: 3, measured, nightly, notes: [] })
+      const partialRows = report.split("\n").filter((line) => line.startsWith("|") && line.includes("(partial)"))
+      assert.isAbove(partialRows.length, 0)
+      for (const row of partialRows) assert.notInclude(row, "under goal")
+    })
+
+    it("does not compare a failed nightly job with the goal", () => {
+      const report = renderReport({
+        plan,
+        runs: 3,
+        measured,
+        nightly: { ...nightly, issues: { firefox: "job failure" } },
+        notes: []
+      })
+      const row = report.split("\n").find((line) => line.startsWith("| firefox | 2.00 /"))!
+      assert.isString(row)
+      assert.notInclude(row, "under goal")
     })
 
     it("says when the nightly's totals are unavailable", () => {
