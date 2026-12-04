@@ -191,6 +191,11 @@ export interface RequestEntry {
   /** A route fulfilled it, which Firefox reports as an ordinary response. */
   fulfilled: boolean
   /**
+   * The hop paused at its request phase, whose sent headers its response gives: a route can change them after
+   * `network.beforeRequestSent`, which carries them as they were before.
+   */
+  pausedHop?: NetworkRequest.HopId | undefined
+  /**
    * Each hop's request body size, `null` where Firefox doesn't say: a request's data is its first body, which a
    * hop that sent none still answers with (QUIRKS.md, Q183).
    */

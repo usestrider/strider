@@ -192,7 +192,10 @@ export interface RequestEntry {
   readonly cause: Option.Option<NetworkRequest.Cause>
   /** Each hop's body, as `Network.requestWillBeSent` carried it, text (Q164; Q221). */
   readonly postData: Array<string | undefined>
-  /** The current hop's headers as the request event gave them, which leave its cookies out (Q158). */
+  /**
+   * The current hop's headers as the request event gave them, which leave its cookies out (Q158), or as a route's
+   * continue replaced them.
+   */
   requestHeaders: Network.Headers
   /**
    * A document's response body, read as its load finished where a body collection is declared: WebKit forgets it

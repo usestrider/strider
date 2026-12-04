@@ -52,7 +52,7 @@ const emitResponse = (state: State, request: RequestEntry, response: Network.Res
   if (request.responded === request.hop) return
   request.responded = request.hop
   // The headers sent, cookies included, come with the response: the request event's leave cookies out, and a
-  // redirect's response has none (QUIRKS.md, Q181)
+  // redirect's response has none (QUIRKS.md, Q181), nor has one a route continued, whose headers the route sent
   const sent = response.requestHeaders
   state.buffer.emit({
     _tag: "HopHeaders",

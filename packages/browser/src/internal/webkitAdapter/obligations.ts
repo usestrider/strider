@@ -196,6 +196,11 @@ export const resolve = Effect.fnUntraced(function*(
         switch (decision._tag) {
           case "Continue": {
             const overrides = Option.getOrUndefined(decision.overrides)
+            if (obligation.phase === "request" && overrides?.headers !== undefined) {
+              // WebKit reports the headers a route sends nowhere, so they are the only record of the hop's
+              const entry = state.requests.get(requestKey(obligation.target.session, obligation.requestId))
+              if (entry !== undefined) entry.requestHeaders = overrides.headers as Network.Headers
+            }
             return obligation.phase === "response" || overrides === undefined
               ? Network.interceptContinue({ requestId, stage: obligation.phase }).pipe(on)
               : Network.interceptWithRequest({

@@ -112,9 +112,14 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       if (request.navigable?.context.requestTiming) {
         state.buffer.emit({ _tag: "HopTiming", hop: request.hop, timing: Timing.bidi(data.timings, false) })
       }
-      // The headers the request event gives are the ones sent, cookies included
-      state.buffer.emit({ _tag: "HopHeaders", hop: snapshot.hop, phase: "request", headers: snapshot.headers })
-      if (params.isBlocked) pause(state, params, "request", snapshot, Option.none())
+      if (params.isBlocked) {
+        // A route can still change the headers, so the response gives the ones sent
+        request.pausedHop = snapshot.hop
+        pause(state, params, "request", snapshot, Option.none())
+      } else {
+        // The headers the request event gives are the ones sent, cookies included
+        state.buffer.emit({ _tag: "HopHeaders", hop: snapshot.hop, phase: "request", headers: snapshot.headers })
+      }
     })
     .on(Network.responseStarted, (params, { state }) => {
       const request = state.requests.get(params.request.request)
@@ -130,6 +135,12 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           hop: state.ids.hop(request.id, params.redirectCount),
           sizes: Sizes.bidi(params.response, false)
         })
+      }
+      const hop = state.ids.hop(request.id, params.redirectCount)
+      if (request.pausedHop === hop) {
+        // The headers as sent, after a route's changes, cookies included
+        request.pausedHop = undefined
+        state.buffer.emit({ _tag: "HopHeaders", hop, phase: "request", headers: headersOf(params.request.headers) })
       }
       if (request.navigable?.context.requestTiming) {
         state.buffer.emit({ _tag: "HopTiming", hop: request.hop, timing: Timing.bidi(params.request.timings, false) })

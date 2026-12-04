@@ -516,7 +516,9 @@ export const toHttpClientRequest = (request: NetworkRequest): HttpClientRequest.
  * - A request's `headers` are the ones its event gives, which on Chromium and WebKit leave out what the network
  *   adds, such as `Cookie`. On Chromium this can wait for response or redirect information even after the extra
  *   headers arrive, so they cannot be confused with another redirect hop's headers. On WebKit it waits for the
- *   response. On Firefox it returns at once. The operation's deadline bounds the wait.
+ *   response. On Firefox it returns at once, unless a route paused the request, when it waits for the response.
+ *   The operation's deadline bounds the wait.
+ * - After a route continues a request with changed headers, these are the headers the route sent.
  * - If the request finishes, fails, is canceled, is evicted from retention, or loses its frame, worker, context, page,
  *   or browser connection before its sent headers are known, this
  *   returns the available sent headers, or the request event's headers if none were reported. Those can omit
