@@ -7,13 +7,13 @@ import * as Option from "effect/Option"
 import * as Redacted from "effect/Redacted"
 import * as Input from "../../bidi-protocol/Input.ts"
 import * as Script from "../../bidi-protocol/Script.ts"
-import type * as L1Target from "../../Target.ts"
+import * as L1Target from "../../Target.ts"
 import * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import * as Keys from "../keys.ts"
 import * as Operation from "../operation.ts"
 import { buttons, keyValue } from "./mapping.ts"
-import { documentOf, navigableById, type NavigableEntry, navigableOf, type State } from "./state.ts"
+import { closingReason, documentOf, navigableById, type NavigableEntry, navigableOf, type State } from "./state.ts"
 
 /** A context pointer input goes on, the origin of its viewport in the page's coordinates, and its size. */
 export interface PointerTarget {
@@ -446,7 +446,20 @@ export const dispatchInput = Effect.fnUntraced(
     for (const source of sources) {
       const { context, ...action } = source
       if (action.actions.length === 0) continue
-      yield* Kit.protocol(state.send(Input.performActions({ context, actions: [action] })))
+      yield* state.send(Input.performActions({ context, actions: [action] })).pipe(
+        // Firefox refuses actions for a page that closed before it took them, as a press whose handler closes
+        // the page leaves its release: that is the page gone, for its reason
+        Effect.mapError((error) =>
+          error.reason._tag === "Rejected" && error.reason.reason === "NoSuchFrame" &&
+            context === navigable.page.bidi
+            ? Kit.gone(
+              { _tag: "Page", id: navigable.page.id },
+              state.endedPages.get(navigable.page.id) ?? closingReason(state, navigable.page) ??
+                new L1Target.PageClosed({ by: "script" })
+            )
+            : Kit.protocolError(error)
+        )
+      )
     }
   }
 )

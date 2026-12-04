@@ -11,7 +11,7 @@ import * as DOM from "../../cdp/DOM.ts"
 import * as Input from "../../cdp/Input.ts"
 import * as Runtime from "../../cdp/Runtime.ts"
 import * as Protocol from "../../protocol/Protocol.ts"
-import type * as L1Target from "../../Target.ts"
+import * as L1Target from "../../Target.ts"
 import * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import * as Gestures from "../input.ts"
@@ -21,6 +21,7 @@ import * as Evaluation from "./evaluation.ts"
 import { heldButton, keyCode, keyLocation, modifierBits } from "./mapping.ts"
 import {
   closingOf,
+  closingReason,
   type DocumentEntry,
   documentOf,
   type DragEntry,
@@ -434,6 +435,14 @@ const leaveSessions = Effect.fnUntraced(function*(
   }
 })
 
+/** Why a page whose session ended under a command ends: as its detach ends it (`targets.ts`), if it hasn't yet. */
+const pageEnd = (state: State, page: PageEntry, ended: Protocol.SessionEnded): L1Target.CloseReason =>
+  state.endedPages.get(page.id) ?? (ended.why === "connectionLost"
+    ? Kit.closed(state)
+    : ended.why === "modelUnavailable"
+    ? new L1Target.ModelUnavailable({})
+    : closingReason(state, page) ?? new L1Target.PageClosed({ by: "script" }))
+
 /**
  * Input in the page's coordinates goes on the page's session; pages with child frames keep sequential
  * acknowledgments. Pointer input aimed into frames of one out-of-process session goes on that session, in its own
@@ -475,6 +484,13 @@ export const dispatchInput = Effect.fnUntraced(
             return found
           })
         )
+    // The page's session ending under a command is the page gone, for the reason the page ends with: a release
+    // whose handler closes the page ends its session, and Chromium never replies to it
+    const protocol = <A, R>(effect: Effect.Effect<A, Protocol.ProtocolError, R>) =>
+      Effect.mapError(effect, (error) =>
+        error.reason._tag === "SessionEnded" && sent.target === page.target
+          ? Kit.gone({ _tag: "Page", id: page.id }, pageEnd(state, page, error.reason))
+          : Kit.protocolError(error))
     const on = <M extends string, P, A>(command: Protocol.Command<M, P, A>) => Protocol.on(command, sent.target.session)
     const onPageSession = Protocol.on(page.target.session)
     const click = Gestures.singleClick(events)
@@ -490,11 +506,18 @@ export const dispatchInput = Effect.fnUntraced(
       // must only abandon the reply, since another release would deliver an extra mouseup to the page.
       yield* leaveSessions(state, page, sent.target, modifierBits(click[0].modifiers))
       let releaseWritten = false
-      const release = Kit.protocol(sent.target.session.sendOrdered([mouseCommand(click[2], sent)], () => {
+      // A release written whose session then ended was delivered: its handler closed the page, and Chromium
+      // drops the reply of a command whose page it closes
+      const release = protocol(sent.target.session.sendOrdered([mouseCommand(click[2], sent)], () => {
         releaseWritten = true
-      }))
+      })).pipe(
+        Effect.catchIf(
+          (error) => releaseWritten && error.reason._tag === "Gone" && error.reason.target._tag === "Page",
+          () => Effect.void
+        )
+      )
       yield* Effect.gen(function*() {
-        yield* Kit.protocol(sent.target.session.sendOrdered(click.slice(0, 2).map((each) => mouseCommand(each, sent))))
+        yield* protocol(sent.target.session.sendOrdered(click.slice(0, 2).map((each) => mouseCommand(each, sent))))
         yield* release
       }).pipe(
         // The release is owed until the browser is known to have accepted one: the caller's accounting records it
@@ -586,13 +609,13 @@ export const dispatchInput = Effect.fnUntraced(
           const held = event.type === "move" && event.buttons !== 0
           if (held && !state.interceptingDrags.has(page.id)) {
             state.interceptingDrags.add(page.id)
-            yield* Kit.protocol(Input.setInterceptDrags({ enabled: true }).pipe(onPageSession))
+            yield* protocol(Input.setInterceptDrags({ enabled: true }).pipe(onPageSession))
           }
           if (!held) {
             if (event.type === "up" && event.buttons === 0) releasePress(state, page)
             const to = event.type === "down" ? sent : captured
             yield* leaveSessions(state, page, to.target, modifierBits(event.modifiers))
-            yield* Kit.protocol(mouseCommand(event, to).pipe(Protocol.on(to.target.session)))
+            yield* protocol(mouseCommand(event, to).pipe(Protocol.on(to.target.session)))
             break
           }
           // Chromium announces the drag a held move starts after the move's reply, in no fixed order with it, but
@@ -601,7 +624,7 @@ export const dispatchInput = Effect.fnUntraced(
           const documents = dragDocuments(state, page, state.pressedIn.get(page.id), landed)
           yield* Effect.forEach(documents, (document) => watchDragStart(state, document), { concurrency: "unbounded" })
           yield* leaveSessions(state, page, captured.target, modifierBits(event.modifiers))
-          yield* Kit.protocol(mouseCommand(event, captured).pipe(onCaptured))
+          yield* protocol(mouseCommand(event, captured).pipe(onCaptured))
           const started = yield* Effect.forEach(documents, (document) => dragStarted(state, document), {
             concurrency: "unbounded"
           })
@@ -615,7 +638,7 @@ export const dispatchInput = Effect.fnUntraced(
         case "Wheel":
           // A wheel goes to what is under its point, a button held or not
           if (frameless) sent = yield* aim(event.x, event.y)
-          yield* Kit.protocol(
+          yield* protocol(
             Input.dispatchMouseEvent({
               type: "mouseWheel",
               x: event.x - sent.x,
@@ -636,12 +659,12 @@ export const dispatchInput = Effect.fnUntraced(
             // `dragleave`, and the source then sees `dragend`
             state.drags.delete(page.id)
             state.escapeCanceled.add(page.id)
-            yield* Kit.protocol(
+            yield* protocol(
               Input.dispatchDragEvent({ type: "dragOver", x: -1, y: -1, data: drag.data }).pipe(
                 Protocol.on(drag.at.target.session)
               )
             )
-            yield* Kit.protocol(
+            yield* protocol(
               Input.dispatchDragEvent({ type: "dragCancel", x: drag.at.x, y: drag.at.y, data: drag.data }).pipe(
                 Protocol.on(drag.at.target.session)
               )
@@ -651,7 +674,7 @@ export const dispatchInput = Effect.fnUntraced(
           if (event.key === "Escape" && event.type === "up" && state.escapeCanceled.delete(page.id)) break
           const text = Option.getOrUndefined(event.text)
           const code = keyCode(event.key, event.code)
-          yield* Kit.protocol(
+          yield* protocol(
             Input.dispatchKeyEvent({
               type: event.type === "up" ? "keyUp" : text === undefined ? "rawKeyDown" : "keyDown",
               key: event.key,
@@ -667,7 +690,7 @@ export const dispatchInput = Effect.fnUntraced(
           break
         }
         case "InsertText":
-          yield* Kit.protocol(Input.insertText({ text: Redacted.make(event.text) }).pipe(onPageSession))
+          yield* protocol(Input.insertText({ text: Redacted.make(event.text) }).pipe(onPageSession))
           break
         case "Touch":
           if (frameless) {
@@ -677,7 +700,7 @@ export const dispatchInput = Effect.fnUntraced(
             if (event.type === "end" || event.type === "cancel") state.touchCapture.delete(page.id)
             else state.touchCapture.set(page.id, sent)
           }
-          yield* Kit.protocol(
+          yield* protocol(
             Input.dispatchTouchEvent({
               type: event.type === "start"
                 ? "touchStart"

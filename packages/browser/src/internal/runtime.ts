@@ -1392,3 +1392,15 @@ export const pageEnded = (page: Model.PageEntry) =>
       Effect.flatMap(Operation.currentDiagnostics, (diagnostics) =>
         Effect.fail(new Target.TargetGone({ target: { _tag: "Page", id: page.id }, reason, diagnostics })))
   )
+
+/**
+ * The page's end, as `pageEnded`, for an action that sends input: while input it sent may have reached the page,
+ * the page ending is that input's to answer, so this waits on. Input that closes its own page, as a release whose
+ * handler calls `window.close()`, then completes the action, and input the page ended before taking fails it with
+ * the page's close.
+ */
+export const pageEndedUnlessSent = (page: Model.PageEntry, record: Operation.Record) =>
+  Effect.flatMap(
+    Deferred.await(page.closed),
+    () => record.dispatch._tag === "MayHaveBeenSent" ? Effect.never : pageEnded(page)
+  )

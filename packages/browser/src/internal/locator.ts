@@ -2458,9 +2458,12 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           if (outcome !== "again") return extra.result === undefined ? undefined as A : extra.result(outcome.done)
         }
       })
-      return yield* attempts.pipe(Effect.catchTag("Deadline", (failure) => Effect.fail(timedOut(failure.hint))))
+      return yield* attempts.pipe(
+        Effect.catchTag("Deadline", (failure) => Effect.fail(timedOut(failure.hint))),
+        // Input the action sent answers for the page's end: the action's own input may close its page
+        Effect.raceFirst(Runtime.pageEndedUnlessSent(owner.page, record))
+      )
     }).pipe(
-      Effect.raceFirst(Runtime.pageEnded(owner.page)),
       Operation.named(operation, {
         attributes: {
           "browser.locator": this.displayName,
