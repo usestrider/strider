@@ -1,6 +1,9 @@
 import { assert, describe, it } from "@effect/vitest"
+import * as Cause from "effect/Cause"
 import * as Effect from "effect/Effect"
+import * as Exit from "effect/Exit"
 import * as Schema from "effect/Schema"
+import * as Stream from "effect/Stream"
 import * as HarLog from "../src/internal/harLog.ts"
 
 const entry = (url: string, text: string): HarLog.Entry => ({
@@ -42,6 +45,57 @@ const log = (entries: ReadonlyArray<HarLog.Entry>): HarLog.Log => ({
 })
 
 describe("HarLog.text", () => {
+  it.effect("reports an entry over the string limit as an encoding failure", () =>
+    Effect.gen(function*() {
+      const body = "a".repeat(20 * 1024 * 1024)
+      const item = entry("https://a.test/", "")
+      const value = log([{
+        ...item,
+        request: {
+          ...item.request,
+          postData: {
+            mimeType: "application/x-www-form-urlencoded",
+            params: Array.from({ length: 30 }, (_, index) => ({ name: `field${index}`, value: body }))
+          }
+        }
+      }])
+      const result = yield* HarLog.text(value).pipe(
+        Effect.flatMap((pieces) => Stream.runDrain(Stream.fromIterable(pieces))),
+        Effect.exit
+      )
+      assert.isTrue(Exit.isFailure(result))
+      if (Exit.isFailure(result)) {
+        assert.isTrue(Cause.hasFails(result.cause), Cause.pretty(result.cause))
+        assert.isFalse(Cause.hasDies(result.cause))
+      }
+    }), { timeout: 60_000 })
+
+  it.effect("preserves optional log fields and empty arrays", () =>
+    Effect.gen(function*() {
+      const complete = log([]).log
+      for (const browser of [undefined, complete.browser]) {
+        for (const pages of [undefined, [], complete.pages]) {
+          for (const entries of [[], [entry("https://a.test/", "é😀\n")]]) {
+            const value: HarLog.Log = {
+              log: {
+                version: complete.version,
+                creator: complete.creator,
+                ...(browser === undefined ? {} : { browser }),
+                ...(pages === undefined ? {} : { pages }),
+                entries
+              }
+            }
+            const encoded = yield* Schema.encodeEffect(HarLog.Log)(value)
+            const pieces = yield* HarLog.text(value)
+            assert.deepStrictEqual(
+              new TextEncoder().encode([...pieces].join("")),
+              new TextEncoder().encode(JSON.stringify(encoded, null, 2))
+            )
+          }
+        }
+      }
+    }))
+
   it.effect("writes a log as JSON.stringify indents it", () =>
     Effect.gen(function*() {
       for (
