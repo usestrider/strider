@@ -596,7 +596,21 @@ export type Override =
     readonly deviceScaleFactor: number
     readonly mobile: boolean
   }
-  | { readonly _tag: "UserAgent"; readonly userAgent: string; readonly platform: Option.Option<string> }
+  | {
+    readonly _tag: "UserAgent"
+    readonly userAgent: string
+    readonly platform: Option.Option<string>
+    /** The user-agent client hints that describe it; CDP's alone. */
+    readonly clientHints: Option.Option<
+      {
+        readonly platform: string
+        readonly platformVersion: string
+        readonly architecture: string
+        readonly model: string
+        readonly mobile: boolean
+      }
+    >
+  }
   | { readonly _tag: "Locale"; readonly locale: string }
   | { readonly _tag: "TimeZone"; readonly timeZone: string }
   | {

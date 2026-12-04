@@ -231,6 +231,7 @@ export const capabilities = (
       entry("emulation.viewport.mobile", "supported"),
       entry("emulation.viewport.deviceScaleFactor", "supported"),
       entry("emulation.userAgent", "supported"),
+      entry("emulation.clientHints", "supported"),
       entry("emulation.locale", "supported"),
       entry("emulation.timezone", "supported"),
       entry("emulation.geolocation", "supported"),

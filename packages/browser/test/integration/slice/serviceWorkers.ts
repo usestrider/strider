@@ -28,7 +28,7 @@ const timeout = 60_000
 
 /**
  * The service worker's script: it imports `/imported.js`, takes control at once, and answers a message on its port
- * with the outcome of a `fetch` it makes itself.
+ * with the outcome of a `fetch` it makes itself, or for `/userAgentData`, with what its `navigator.userAgentData` says.
  */
 const serviceWorker = `importScripts('/imported.js');
 self.addEventListener('install', () => self.skipWaiting());
@@ -36,6 +36,10 @@ self.addEventListener('activate', (event) => event.waitUntil(self.clients.claim(
 self.addEventListener('message', (event) => {
   const { path, init } = event.data;
   if (path === "/console") console.log("worker arguments", { value: 42 });
+  if (path === "/userAgentData") {
+    const data = navigator.userAgentData;
+    return event.ports[0].postMessage('ok:' + JSON.stringify(data && { platform: data.platform, mobile: data.mobile }));
+  }
   fetch(path, init).then((r) => r.text()).then((text) => 'ok:' + text, (error) => 'failed:' + error.message)
     .then((outcome) => event.ports[0].postMessage(outcome));
 });`
@@ -154,14 +158,16 @@ export const serviceWorkers = (name: string, backend: Layer.Layer<Browser.Browse
         }), timeout)
 
       it.effect(
-        "sends its context's extra headers and user agent on a service worker's fetch",
+        "sends its context's extra headers and user agent on a service worker's fetch, and gives it the client hints",
         () =>
           Effect.gen(function*() {
             const userAgent = yield* supports("emulation.userAgent")
+            const clientHints = userAgent && (yield* supports("emulation.clientHints"))
             const { origin, page } = yield* open({
               emulation: {
                 extraHTTPHeaders: { "x-strider-worker": "context" },
-                ...(userAgent ? { userAgent: "Strider-ServiceWorker/1" } : {})
+                ...(userAgent ? { userAgent: "Strider-ServiceWorker/1" } : {}),
+                ...(clientHints ? { clientHints: { platform: "Android", model: "Pixel 7", mobile: true } } : {})
               }
             })
             yield* page.goto(`${origin}/`, { waitUntil: "load" })
@@ -171,6 +177,14 @@ export const serviceWorkers = (name: string, backend: Layer.Layer<Browser.Browse
             if (!(yield* reachesWorkers)) return assert.isUndefined(headers["x-strider-worker"])
             assert.strictEqual(headers["x-strider-worker"], "context")
             if (userAgent) assert.strictEqual(headers["user-agent"], "Strider-ServiceWorker/1")
+            // Chromium sends no Sec-CH-UA headers on a service worker's fetch, emulated or not, so the worker's own
+            // navigator.userAgentData is what shows its hints
+            if (clientHints) {
+              assert.strictEqual(
+                yield* fromServiceWorker(page, "/userAgentData"),
+                `ok:${JSON.stringify({ platform: "Android", mobile: true })}`
+              )
+            }
           }),
         timeout
       )

@@ -188,6 +188,16 @@ const zoneForCdp = (timeZone: string) => {
   return zone === undefined ? timeZone : TimeZone.cdp(zone)
 }
 
+/**
+ * A user-agent override's platform and client hints, as both domains take them. Without `userAgentMetadata`, Chromium
+ * sends no client hints for the override; with it and no brands, it keeps its own brands.
+ */
+const userAgentFields = (userAgent: Adapter.Override | undefined) =>
+  userAgent?._tag !== "UserAgent" ? {} : {
+    ...(Option.isSome(userAgent.platform) ? { platform: userAgent.platform.value } : {}),
+    ...(Option.isSome(userAgent.clientHints) ? { userAgentMetadata: userAgent.clientHints.value } : {})
+  }
+
 const applyOverride = (
   state: State,
   target: TargetEntry,
@@ -212,9 +222,7 @@ const applyOverride = (
     const locale = effective.get("Locale")
     const combined = Emulation.setUserAgentOverride({
       userAgent: userAgent?._tag === "UserAgent" ? userAgent.userAgent : state.defaultUserAgent,
-      ...(userAgent?._tag === "UserAgent" && Option.isSome(userAgent.platform)
-        ? { platform: userAgent.platform.value }
-        : {}),
+      ...userAgentFields(userAgent),
       ...(locale?._tag === "Locale" ? { acceptLanguage: locale.locale } : {})
     }).pipe(on)
     if (kind === "UserAgent") return combined
@@ -783,9 +791,7 @@ const workerOverride = (
       const locale = effective.get("Locale")
       return Network.setUserAgentOverride({
         userAgent: userAgent?._tag === "UserAgent" ? userAgent.userAgent : state.defaultUserAgent,
-        ...(userAgent?._tag === "UserAgent" && Option.isSome(userAgent.platform)
-          ? { platform: userAgent.platform.value }
-          : {}),
+        ...userAgentFields(userAgent),
         ...(locale?._tag === "Locale" ? { acceptLanguage: locale.locale } : {})
       }).pipe(on)
     }

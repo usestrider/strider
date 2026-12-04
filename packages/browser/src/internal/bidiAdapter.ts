@@ -280,6 +280,7 @@ export const capabilities = (
       ]),
       entry("emulation.viewport.deviceScaleFactor", "supported"),
       entry("emulation.userAgent", "supported"),
+      entry("emulation.clientHints", "unsupported", ["Firefox doesn't implement user-agent client hints"]),
       entry("emulation.locale", "supported"),
       entry("emulation.timezone", "supported"),
       entry("emulation.geolocation", "supported"),

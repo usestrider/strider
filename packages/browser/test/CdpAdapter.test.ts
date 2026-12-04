@@ -707,7 +707,7 @@ describe("CDP combined locale and user-agent declarations", () => {
                 params: {
                   userAgent,
                   ...(locale === undefined ? {} : { acceptLanguage: locale }),
-                  ...(platform === undefined ? {} : { platform })
+                  ...(platform === undefined ? {} : { platform, userAgentMetadata: hints(platform) })
                 }
               })
             }
@@ -722,7 +722,8 @@ describe("CDP combined locale and user-agent declarations", () => {
           const ua = (value: string): Adapter.Override => ({
             _tag: "UserAgent",
             userAgent: `${value} UA`,
-            platform: Option.some(`${value} platform`)
+            platform: Option.some(`${value} platform`),
+            clientHints: Option.some(hints(`${value} platform`))
           })
           const browserScope: Adapter.DeclarationScope = { _tag: "Browser" }
           const contextScope: Adapter.DeclarationScope = { _tag: "UserContext", context: adapter.defaultContext }
@@ -876,7 +877,8 @@ describe("CDP complete intermediate locale and user-agent payloads", () => {
           const ua = (value: string): Adapter.Override => ({
             _tag: "UserAgent",
             userAgent: `${value} UA`,
-            platform: Option.some(`${value} platform`)
+            platform: Option.some(`${value} platform`),
+            clientHints: Option.none()
           })
           const browserScope: Adapter.DeclarationScope = { _tag: "Browser" }
           const first = order === "Locale first" ? locale("en-GB") : ua("Browser")
@@ -893,7 +895,8 @@ describe("CDP complete intermediate locale and user-agent payloads", () => {
           const releaseReplacement = yield* install(browserScope, {
             _tag: "UserAgent",
             userAgent: "Replacement UA",
-            platform: Option.none()
+            platform: Option.none(),
+            clientHints: Option.none()
           })
           yield* snapshot("replace without platform", "Replacement UA", "en-GB")
           const releaseLocale = yield* install(browserScope, locale("fr-FR"))
@@ -1608,6 +1611,9 @@ const metrics = {
   },
   cssContentSize: { x: 0, y: 0, width: 900, height: 1800 }
 }
+/** Client hints named for the platform they describe. */
+const hints = (platform: string) => ({ platform, platformVersion: "1", architecture: "", model: "", mobile: false })
+
 const replyMetrics = (browser: Effect.Success<typeof makeBrowser>, command: Sent) =>
   browser.receive({ id: command.id, sessionId: command.sessionId, result: metrics })
 
