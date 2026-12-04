@@ -57,6 +57,21 @@ const fixture = Effect.fnUntraced(function*(html: (origin: string) => string) {
   return { url: fixtureUrl(served.origin, html(served.origin)), origin: served.origin }
 })
 
+/**
+ * Whether a fill into a target that can't take text fails as inserting nothing: where Strider dispatches the
+ * `beforeinput` and then runs the editing command, which answers so (Firefox). CDP's command answers nothing, and
+ * stock WebKit's editing command answers that it inserted into such a target.
+ */
+const failsUninserted = (locator: Locator.Locator) => {
+  assert(locator instanceof LocatorImpl)
+  return locator.owner.runtime.model.adapter.textInsertion === "beforeInputAndEditingCommand"
+}
+
+/** The failure of a fill whose editing command inserted nothing. */
+const isUninserted = (failure: unknown) =>
+  Locator.isLocatorError(failure) && failure.reason._tag === "BackendFailure" &&
+  failure.reason.method === "insertText"
+
 /** An element whose text a script writes, for asserting what happened. */
 const out = `<p id="out">nothing yet</p>`
 const say = (text: string) => `document.getElementById('out').textContent = ${text}`
@@ -2927,6 +2942,14 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                   assert(result.failure.history.some((entry) => (entry.value as { _tag: string })._tag === reason))
                   assert.strictEqual(yield* target.readValue, old)
                   assert.strictEqual(yield* page.locator("#out").readText, "untouched")
+                } else if (type === "text" && mode === "override" && failsUninserted(target)) {
+                  // An override skips readiness; the editing command can still refuse a hidden or inert target, and
+                  // the fill's outcome says whether it did
+                  const filled = (yield* target.readValue) === value
+                  assert(
+                    filled ? result._tag === "Success" : result._tag === "Failure" && isUninserted(result.failure),
+                    String(result)
+                  )
                 } else {
                   assert.strictEqual(result._tag, "Success")
                   if (mode === "recovery") {
@@ -3021,7 +3044,15 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                   assert.strictEqual(yield* page.locator("#before").readText, "old|focus;")
                 } else {
                   // Skipping actionability does not bypass the browser's native typing restrictions.
-                  assert.deepStrictEqual(state, { result: "Success", value: "old", events: "focus;" })
+                  const uninserted = failsUninserted(page.locator("#field"))
+                  assert.deepStrictEqual(state, {
+                    result: uninserted ? "Failure" : "Success",
+                    value: "old",
+                    events: "focus;"
+                  })
+                  if (uninserted) {
+                    assert(result._tag === "Failure" && isUninserted(result.failure), String(result))
+                  }
                 }
               }))
             }), timeout)
@@ -3069,7 +3100,9 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                     assert.deepStrictEqual(state, { notEditable: false, value: "new", events: "input;" })
                     return
                   }
-                  assert.strictEqual(result._tag, editable ? "Failure" : "Success")
+                  const uninserted = !editable && failsUninserted(field)
+                  assert.strictEqual(result._tag, editable || uninserted ? "Failure" : "Success")
+                  if (uninserted) assert(result._tag === "Failure" && isUninserted(result.failure), String(result))
                   assert.deepStrictEqual(
                     state,
                     { notEditable: editable, value: "old", events: "focus;" },
