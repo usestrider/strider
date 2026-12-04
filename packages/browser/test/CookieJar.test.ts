@@ -11,7 +11,7 @@ const sentOver = (host: string) =>
     const context = yield* Browser.newContext()
     const jar = context.cookies
     yield* jar.set({ name: "secure", value: "1", scope: { url: `https://${host}/` }, secure: true })
-    yield* jar.set({ name: "plain", value: "1", scope: { url: `https://${host}/` } })
+    yield* jar.set({ name: "plain", value: "1", scope: { url: `https://${host}/` }, secure: false })
     const sent = yield* jar.listFor(`http://${host}:8080/`)
     return sent.map((cookie) => cookie.name).sort()
   })).pipe(Effect.provide(Browser.layerTest("")))
