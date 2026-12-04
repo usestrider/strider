@@ -151,10 +151,10 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         servedBy: request.fulfilled ? "route" : params.response.fromCache ? "cacheOrServiceWorker" : "network",
         at: Adapter.now()
       })
-      state.buffer.emit({ _tag: "ResponseReceived", response })
-      if (params.isBlocked) {
+      // A response a route holds is reported once the route decides, as the page gets it
+      const held = params.isBlocked &&
         pause(state, params, "response", requestSnapshot(params, request), Option.some(response))
-      }
+      if (!held) state.buffer.emit({ _tag: "ResponseReceived", response })
     })
     .on(Network.responseCompleted, (params, { state }) => {
       ;(state.contextsByBidi.get(params.userContext ?? "") ?? navigableOf(state, params.context)?.context)
