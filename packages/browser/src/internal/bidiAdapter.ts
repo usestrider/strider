@@ -73,7 +73,7 @@ export const capabilities = (
       entry("network.sizes", "partial", [
         "context opt-in; native counts only; ambiguous cache and redirect evidence unavailable"
       ]),
-      entry("network.sizes.request", "unsupported", ["no proven native sent-byte counts"]),
+      entry("network.sizes.request", "partial", ["sent header bytes only; no proven native sent body counts"]),
       entry("browser.close", "supported"),
       entry("network.sizes.responseHeaders", "supported"),
       entry("network.sizes.responseBody", "supported"),

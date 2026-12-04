@@ -63,21 +63,31 @@ describe("native request sizes", () => {
     }
   })
   it("takes Firefox's body length natively and never accepts its decoded zero", () => {
-    const result = Sizes.bidi({
-      status: 200,
-      fromCache: false,
-      bytesReceived: 292,
-      headersSize: 205,
-      bodySize: 76,
-      content: { size: 0 }
-    }, true)
+    const result = Sizes.bidi(
+      {
+        status: 200,
+        fromCache: false,
+        bytesReceived: 292,
+        headersSize: 205,
+        bodySize: 76,
+        content: { size: 0 }
+      },
+      undefined,
+      true
+    )
     // 11 bytes of chunked framing are in the total, not in the body
     assert.deepStrictEqual(result.responseBodySize, Option.some(76))
     assert.deepStrictEqual(result.responseBodyEncodedSize, Option.some(76))
     assert.deepStrictEqual(result.responseTransferSize, Option.some(292))
     assert.deepStrictEqual(result.responseBodyDecodedSize, Option.none())
+    assert.deepStrictEqual(result.requestHeadersSize, Option.none())
     assert.deepStrictEqual(
-      Sizes.bidi({ status: 200, fromCache: false, bytesReceived: 4, headersSize: 205 }, true).responseBodySize,
+      Sizes.bidi({ status: 200, fromCache: false, bytesReceived: 4, headersSize: 205 }, 363, false).requestHeadersSize,
+      Option.some(363)
+    )
+    assert.deepStrictEqual(
+      Sizes.bidi({ status: 200, fromCache: false, bytesReceived: 4, headersSize: 205 }, undefined, true)
+        .responseBodySize,
       Option.none()
     )
   })
@@ -89,11 +99,11 @@ describe("native request sizes", () => {
       headersSize: 205,
       bodySize: 65
     }
-    assert.deepStrictEqual(Sizes.bidi(native, false).responseTransferSize, Option.none())
-    assert.deepStrictEqual(Sizes.bidi(native, false).responseBodySize, Option.none())
-    assert.deepStrictEqual(Sizes.bidi(native, false).responseBodyEncodedSize, Option.none())
-    assert.deepStrictEqual(Sizes.bidi({ ...native, fromCache: true }, true), Sizes.empty())
-    assert.deepStrictEqual(Sizes.bidi({ ...native, status: 304 }, true), Sizes.empty())
+    assert.deepStrictEqual(Sizes.bidi(native, 363, false).responseTransferSize, Option.none())
+    assert.deepStrictEqual(Sizes.bidi(native, 363, false).responseBodySize, Option.none())
+    assert.deepStrictEqual(Sizes.bidi(native, 363, false).responseBodyEncodedSize, Option.none())
+    assert.deepStrictEqual(Sizes.bidi({ ...native, fromCache: true }, 363, true), Sizes.empty())
+    assert.deepStrictEqual(Sizes.bidi({ ...native, status: 304 }, 363, true), Sizes.empty())
     assert.deepStrictEqual(Sizes.cdp(281, 4124).responseTransferSize, Option.some(281))
     assert.deepStrictEqual(Sizes.cdp(281, 4124).responseBodyDecodedSize, Option.some(4124))
     assert.deepStrictEqual(Sizes.cdp(281, undefined).responseBodyDecodedSize, Option.none())

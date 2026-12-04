@@ -199,6 +199,10 @@ export const requestSizes = (name: string, backend: Layer.Layer<Browser.Browser,
                 )
               } else assert.deepStrictEqual(sizes.responseBodySize, Option.none())
               if (yield* supports("network.sizes.request")) {
+                assert.isTrue(Option.isSome(sizes.requestHeadersSize), path)
+              } else assert.deepStrictEqual(sizes.requestHeadersSize, Option.none())
+              // Firefox counts a request's headers but not its body
+              if (yield* fullySupports("network.sizes.request")) {
                 assert.deepStrictEqual(sizes.requestBodySize, Option.some(path === "/fixed" ? 3 : 0))
               } else assert.deepStrictEqual(sizes.requestBodySize, Option.none())
             }

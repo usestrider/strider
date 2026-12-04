@@ -212,9 +212,10 @@ export interface Recording extends Declaration.Registration {
  *   `params`; any other is base64 (marked with `_encoding`) or a file beside the HAR when bodies are attached. A
  *   request that sent no body has a `bodySize` of 0.
  * - A response's `bodySize` is its body's bytes as transferred, `_transferSize` the whole response's, headers
- *   included, and `content.compression` the bytes decoding saved, each counted as `NetworkRequest.sizes` counts
- *   them. Each is -1, or left out, where the browser doesn't report it, as Chromium reports no body count, and for
- *   a response from a cache, a service worker or a route, or one a 304 revalidated.
+ *   included, `content.compression` the bytes decoding saved, and each `headersSize` the request's or response's
+ *   header block, each counted as `NetworkRequest.sizes` counts them. Each is -1, or left out, where the browser
+ *   doesn't report it, as Chromium reports no body or header count, and for a response from a cache, a service
+ *   worker or a route, or one a 304 revalidated.
  * - An entry's `serverIPAddress` and `_serverPort` are the address of the server that answered, and
  *   `_securityDetails` an HTTPS response's TLS `protocol`, `subjectName`, `issuer`, `validFrom`, and `validTo`, in
  *   seconds since the epoch. What the browser doesn't report is left out: Firefox reports none of them, and

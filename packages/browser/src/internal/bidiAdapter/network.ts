@@ -128,7 +128,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         state.buffer.emit({
           _tag: "HopSizes",
           hop: state.ids.hop(request.id, params.redirectCount),
-          sizes: Sizes.bidi(params.response, false)
+          sizes: Sizes.bidi(params.response, params.request.headersSize, false)
         })
       }
       if (request.navigable?.context.requestTiming) {
@@ -165,7 +165,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         state.buffer.emit({
           _tag: "HopSizes",
           hop: state.ids.hop(request.id, params.redirectCount),
-          sizes: Sizes.bidi(params.response, true)
+          sizes: Sizes.bidi(params.response, params.request.headersSize, true)
         })
       }
       if (request.navigable?.context.requestTiming) {
@@ -175,7 +175,9 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         _tag: "RequestFinished",
         hop: request.hop,
         // A response a route fulfilled has no transfer to count
-        ...(request.fulfilled ? Sizes.unknown : Sizes.transferred(Sizes.bidi(params.response, true))),
+        ...(request.fulfilled
+          ? Sizes.unknown
+          : Sizes.transferred(Sizes.bidi(params.response, params.request.headersSize, true))),
         at: Adapter.now()
       })
       // Completion belongs to this hop, including a terminal 3xx without a followed redirect.

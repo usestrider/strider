@@ -974,7 +974,8 @@ export class RequestError
  *
  * | Field | Chromium | Firefox | Stock WebKit |
  * | --- | --- | --- | --- |
- * | Request headers/body | None | None | Native sent bytes |
+ * | Request headers | None | Native sent headers | Native sent bytes |
+ * | Request body | None | None | Native sent bytes |
  * | Response headers | None | Native headers | Native headers |
  * | Response body | None | Native encoded size | Decoded size where not content-coded; received body where content-coded over HTTP/1.x unchunked; else None |
  * | Encoded entity | None | Native encoded size | None |

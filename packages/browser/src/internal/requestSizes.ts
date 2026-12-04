@@ -75,12 +75,14 @@ interface Response {
   readonly bodySize?: number | null | undefined
   readonly content?: { readonly size: number } | undefined
 }
-export const bidi = (native: Response, complete: boolean): Sizes => {
+/** Firefox's sizes from its response, and its request's header block as sent, which it counts exactly. */
+export const bidi = (native: Response, requestHeaders: number | null | undefined, complete: boolean): Sizes => {
   if (native.fromCache || native.status === 304) return empty()
   // Firefox's `bodySize` is the content-coded body without transfer framing, which `bytesReceived` counts
   const body = complete ? count(native.bodySize) : Option.none<number>()
   return new Sizes({
     ...empty(),
+    requestHeadersSize: count(requestHeaders),
     responseHeadersSize: count(native.headersSize),
     responseTransferSize: complete ? count(native.bytesReceived) : Option.none(),
     responseBodySize: body,
