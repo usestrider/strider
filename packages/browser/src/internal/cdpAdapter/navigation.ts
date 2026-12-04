@@ -171,6 +171,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       const document = state.frames.get(params.frame.id)?.document
       if (document === undefined) return
       document.generation++
+      // `document.open()` starts the document loading again, and it reports its lifecycle anew
+      document.readiness = undefined
       state.buffer.emit({ _tag: "DocumentOpened", document: document.id, generation: document.generation })
     })
     .on(Page.lifecycleEvent, (params, { state }) => {
