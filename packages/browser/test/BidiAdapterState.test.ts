@@ -280,6 +280,139 @@ describe("BidiAdapter state", () => {
       assert.isFalse(state.navigables.has("blank"), "the adapter's blank tab entered the model")
     }))
 
+  describe("Firefox's hidden new-tab preloads", () => {
+    const info = (context: string, url = "about:newtab") => ({
+      context: context as BrowsingContext.BrowsingContext,
+      userContext: "default" as BrowsingContext.Info["userContext"],
+      originalOpener: null,
+      clientWindow: "window" as BrowsingContext.Info["clientWindow"],
+      url,
+      children: null,
+      parent: null
+    })
+    /**
+     * A state with one page, C1, whose fold's handlers are applied by `event`, and whose `getTree` replies are given
+     * by `tree`, each with the receive sequence number it was received at.
+     */
+    const preloads = Effect.fnUntraced(function*() {
+      const trees: Array<Deferred.Deferred<{ result: BrowsingContext.GetTreeResult; received: number }>> = []
+      const root = {
+        key: undefined,
+        sendSequenced: () =>
+          Effect.suspend(() => {
+            const reply = Deferred.makeUnsafe<{ result: BrowsingContext.GetTreeResult; received: number }>()
+            trees.push(reply)
+            return Deferred.await(reply)
+          }),
+        drainObserved: Effect.void
+      } as unknown as ProtocolClient.Session
+      const world = yield* withPage({}, {}, root)
+      const handlers = Kit.handlers<State.Event>()
+      Contexts.register(handlers)
+      Navigation.register(handlers)
+      const event = (method: string, params: unknown, received: number) =>
+        Effect.suspend(() => {
+          handlers.apply(method, params, { state: world.state, received })
+          return world.state.buffer.flush
+        })
+      const tree = Effect.fnUntraced(function*(contexts: ReadonlyArray<string>, received: number) {
+        // The settle the announcement started asks for its tree after the flush
+        yield* Effect.yieldNow
+        const reply = trees.shift()
+        assert(reply !== undefined, "no tree was asked for")
+        yield* Deferred.succeed(reply, { result: { contexts: contexts.map((each) => info(each)) }, received })
+        yield* Effect.yieldNow
+      })
+      const pages = () =>
+        world.facts.flatMap((fact) => fact._tag === "PageAdded" ? [fact.url] : []).filter((url) =>
+          url !== "about:blank"
+        )
+      return { ...world, event, tree, pages }
+    })
+
+    it.effect("hides a preload the tree doesn't list, and adds it once a later tree lists it as a tab", () =>
+      Effect.gen(function*() {
+        const { event, pages, state, tree } = yield* preloads()
+        yield* event("browsingContext.contextCreated", info("P1"), 1)
+        assert.isFalse(state.navigables.has("P1"), "a possible preload entered the model before its tree")
+        yield* tree(["C1"], 2)
+        yield* event("browsingContext.load", { context: "P1", navigation: null, timestamp: 0, url: "about:newtab" }, 3)
+        assert.isFalse(state.navigables.has("P1"), "the hidden preload entered the model")
+        // Firefox's new-tab command makes P1 a tab without an event, and preloads the window's next browser
+        yield* event("browsingContext.contextCreated", info("P2"), 4)
+        yield* tree(["C1", "P1"], 5)
+        assert.isTrue(state.navigables.has("P1"), "the preload a tab took wasn't added")
+        assert.isFalse(state.navigables.has("P2"))
+        assert.deepStrictEqual(pages(), ["about:newtab"])
+      }))
+
+    it.effect("adds a hidden preload that navigates away from its own page", () =>
+      Effect.gen(function*() {
+        const { event, state, tree } = yield* preloads()
+        yield* event("browsingContext.contextCreated", info("P1"), 1)
+        yield* tree(["C1"], 2)
+        yield* event("browsingContext.navigationStarted", {
+          context: "P1",
+          navigation: "N1",
+          timestamp: 0,
+          url: "https://example.com/"
+        }, 3)
+        assert.isTrue(state.navigables.has("P1"), "the preload a tab navigated wasn't added")
+      }))
+
+    it.effect("adds a context announced at about:newtab that the tree lists", () =>
+      Effect.gen(function*() {
+        const { event, pages, state, tree } = yield* preloads()
+        yield* event("browsingContext.contextCreated", info("T1"), 1)
+        yield* tree(["C1", "T1"], 2)
+        assert.isTrue(state.navigables.has("T1"))
+        assert.deepStrictEqual(pages(), ["about:newtab"])
+      }))
+
+    it.effect("leaves a candidate announced after the tree was received for its own tree", () =>
+      Effect.gen(function*() {
+        const { event, state, tree } = yield* preloads()
+        yield* event("browsingContext.contextCreated", info("P1"), 1)
+        yield* event("browsingContext.contextCreated", info("T2"), 3)
+        // P1's tree, received before T2's announcement, can't settle T2
+        yield* tree(["C1"], 2)
+        yield* tree(["C1", "T2"], 4)
+        assert.isFalse(state.navigables.has("P1"))
+        assert.isTrue(state.navigables.has("T2"), "a tab announced after a tree was hidden by it")
+      }))
+
+    it.effect("ignores a preload destroyed while held, and a hidden one's end", () =>
+      Effect.gen(function*() {
+        const { event, facts, state, tree } = yield* preloads()
+        yield* event("browsingContext.contextCreated", info("P1"), 1)
+        yield* event("browsingContext.contextDestroyed", info("P1"), 2)
+        yield* tree(["C1"], 3)
+        yield* event("browsingContext.contextCreated", info("P2"), 4)
+        yield* tree(["C1"], 5)
+        yield* event("browsingContext.contextDestroyed", info("P2"), 6)
+        // A rebuild that no longer lists P2 doesn't revive or end it
+        Tree.reconcile(state, { contexts: [info("C1", "about:blank")] })
+        assert.isFalse(state.navigables.has("P1"))
+        assert.isFalse(state.navigables.has("P2"))
+        assert.deepStrictEqual(
+          facts.filter((fact) => fact._tag === "PageAdded" || fact._tag === "PageClosed").map((fact) => fact._tag),
+          ["PageAdded"]
+        )
+      }))
+
+    it.effect("adds a hidden preload a rebuild from the tree lists", () =>
+      Effect.gen(function*() {
+        const { event, state, tree } = yield* preloads()
+        yield* event("browsingContext.contextCreated", info("P1"), 1)
+        yield* tree(["C1"], 2)
+        Tree.reconcile(state, { contexts: [info("C1", "about:blank"), info("P1")] })
+        assert.isTrue(state.navigables.has("P1"))
+        // Its end now closes it as a page
+        yield* event("browsingContext.contextDestroyed", info("P1"), 3)
+        assert.isFalse(state.navigables.has("P1"))
+      }))
+  })
+
   it.effect("closes a window's blank tab whose creation is in flight as Strider disconnects", () =>
     Effect.gen(function*() {
       const requested = yield* Deferred.make<void>()

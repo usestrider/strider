@@ -196,6 +196,110 @@ describe("Firefox over WebDriver BiDi", () => {
         timeout
       )
 
+      it.effect(
+        "lists a stock profile's hidden new-tab preload as a default-context page once Firefox makes it a tab",
+        () =>
+          Effect.gen(function*() {
+            yield* useXvfb()
+            const started = Date.now()
+            const events: Array<{ at: number; method: string; context: string; userContext?: string; url?: string }> =
+              []
+            const created: Array<{ context: string; userContext: string; clientWindow: string; url: string }> = []
+            // Commands sent on the adapter's own connection, whose replies the adapter never sees
+            const replies = new Map<number, Deferred.Deferred<any>>()
+            let nextId = 2_000_000_000
+            let send!: (message: string) => Effect.Effect<void, unknown>
+            const call = Effect.fnUntraced(function*(method: string, params: object) {
+              const id = nextId++
+              const reply = yield* Deferred.make<any>()
+              replies.set(id, reply)
+              yield* send(JSON.stringify({ id, method, params }))
+              return yield* Deferred.await(reply)
+            })
+            const backend = BrowserImpl.layer(Effect.fnUntraced(function*(sink) {
+              const { transport } = yield* FirefoxLauncher.launch({
+                executablePath: executable,
+                headless: false,
+                profile: "stock",
+                allowSystemAccess: true
+              })
+              send = transport.send
+              return yield* BidiAdapter.connect({
+                ...transport,
+                messages: transport.messages.pipe(
+                  Stream.tap((message) =>
+                    Effect.suspend(() => {
+                      const wire = JSON.parse(message)
+                      const reply = replies.get(wire.id)
+                      if (reply !== undefined) return Deferred.succeed(reply, wire.result ?? wire)
+                      if (typeof wire.method === "string" && wire.method.startsWith("browsingContext.")) {
+                        const { context, userContext, url, parent } = wire.params
+                        if (parent == null) {
+                          events.push({ at: Date.now() - started, method: wire.method, context, userContext, url })
+                        }
+                        if (wire.method === "browsingContext.contextCreated" && parent == null) {
+                          created.push(wire.params)
+                        }
+                      }
+                      return Effect.void
+                    })
+                  ),
+                  Stream.filter((message) => !replies.has(JSON.parse(message).id))
+                )
+              }, { sink, ownership: "launched", allowSystemAccess: true })
+            }))
+            yield* Effect.gen(function*() {
+              const browser = yield* StriderBrowser.Browser
+              const context = yield* browser.defaultContext.control
+              yield* context.newPage
+              // The preload of the new tab's window
+              yield* Effect.sleep("4 seconds")
+              const tab = created.at(-2)
+              const preload = created.at(-1)
+              assert(
+                tab !== undefined && preload !== undefined && preload.url === "about:newtab",
+                JSON.stringify(created)
+              )
+              const chrome = (yield* call("browsingContext.getTree", { "moz:scope": "chrome", maxDepth: 0 })).contexts
+                .find((each: { url: string }) => each.url.startsWith("chrome://browser/"))
+              const swapAt = Date.now() - started
+              // Firefox's own new-tab command, which takes the window's preloaded browser for the tab it opens
+              const opened = yield* call("script.evaluate", {
+                expression: `(() => {
+                  const navigables = ChromeUtils.importESModule("chrome://remote/content/shared/NavigableManager.sys.mjs").NavigableManager
+                  const windows = [...Services.wm.getEnumerator("navigator:browser")]
+                  const window = windows.find((each) => each.gBrowser.preloadedBrowser
+                    && navigables.getIdForBrowser(each.gBrowser.preloadedBrowser) === ${
+                  JSON.stringify(preload.context)
+                })
+                  if (!window) return JSON.stringify(windows.map((each) => each.gBrowser.preloadedBrowser
+                    && navigables.getIdForBrowser(each.gBrowser.preloadedBrowser)))
+                  const before = navigables.getIdForBrowser(window.gBrowser.preloadedBrowser)
+                  window.BrowserCommands.openTab()
+                  const selected = window.gBrowser.selectedBrowser
+                  return JSON.stringify({ before, selected: navigables.getIdForBrowser(selected), url: selected.currentURI.spec })
+                })()`,
+                target: { context: chrome.context },
+                awaitPromise: false
+              })
+              yield* Effect.sleep("2 seconds")
+              const tree = (yield* call("browsingContext.getTree", { maxDepth: 0 })).contexts
+              const swap = JSON.stringify({ swapAt, opened, tree, events }, null, 2)
+              // The tab keeps the preload's context, which Firefox announces nothing more of
+              assert(opened.type === "success", swap)
+              const { before, selected } = JSON.parse(opened.result.value)
+              assert.strictEqual(selected, before, swap)
+              assert.strictEqual(before, preload.context, swap)
+              const tabs = tree.filter((each: { userContext: string }) => each.userContext === "default")
+                .map((each: { url: string }) => each.url).sort()
+              assert.include(tabs, "about:newtab", swap)
+              const pages = yield* Effect.forEach(yield* browser.defaultContext.pages, (each) => each.url)
+              assert.deepStrictEqual(pages.map(String).sort(), tabs, swap)
+            }).pipe(Effect.provide(backend))
+          }),
+        timeout
+      )
+
       it.effect("keeps the preferences a profile directory of the caller's sets", () =>
         Effect.gen(function*() {
           const fs = yield* FileSystem.FileSystem
