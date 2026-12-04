@@ -2302,3 +2302,12 @@ keeps it. Rejected: keeping the interceptor installed from each target's start w
 made a new route in force at once, the dialog case included, but gives up the saving on every Chromium page load; it
 stays only for worker targets, whose loaders no command is known to follow. Rejected too: refusing a route declared
 while a dialog is open, which would refuse a call that works today to close the same rare gap.
+
+## A timeout's message names only Strider's observations
+
+An error's message is all the toolkit and the CLI carry, so every reason's message includes its hint, and a
+`Timeout` with no hint ends with "last observed" and the tag of its `last` when that is one of Strider's own
+observations, such as `NotVisible`. A watched value, which can be page or user data, stays out of the message,
+so no capture preset has to mask it. A browser that exits at launch ends its message with its standard error's
+last 20 lines, which are the browser's output, not the page's. Rejected: rendering any `last`, which would put page
+content in every printed timeout and need the capture presets to mask it there too.
