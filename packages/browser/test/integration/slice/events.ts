@@ -160,6 +160,32 @@ export const events = (name: string, backend: Layer.Layer<Browser.Browser, unkno
           }))
         }), timeout)
 
+      it.effect("fails a click whose press closes its popup only as the popup's close", () =>
+        Effect.gen(function*() {
+          if (yield* popupsRefused()) return
+          const { url } = yield* fixture((origin) =>
+            opener("Open", fixtureUrl(origin, `<button onmousedown="window.close()">Close</button>`))
+          )
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url)
+            const popups = yield* Popup.next(page)
+            yield* page.getByText("Open").click()
+            const popup = yield* popups
+            // Firefox and stock WebKit close the page on the press, before the release reaches it, and the click
+            // fails with the page's close. Chromium closes it only after the release it has already been sent, which
+            // the page then takes, so the click completes there. Either way it never fails as the protocol's error
+            const failure = yield* popup.getByRole("button", { name: "Close" }).click().pipe(
+              Effect.as(undefined),
+              Effect.catch((error) => Effect.succeed(error))
+            )
+            if (failure !== undefined) {
+              assert.isTrue(failure._tag === "TargetGone" && failure.target._tag === "Page", failure.message)
+            }
+            assert.strictEqual((yield* popup.closed)._tag, "PageClosed")
+          }))
+        }), timeout)
+
       it.effect(
         "keeps a popup's opener rendering: on Firefox as launched, elsewhere with focus emulated",
         () =>
