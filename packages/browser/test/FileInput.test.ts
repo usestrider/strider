@@ -140,6 +140,10 @@ describe("FileInput across a connection", () => {
                 ownership,
                 realm: () => Effect.succeed("upload-realm" as Target.RealmId),
                 evaluate: (_realm, call) => {
+                  // The check of the selection against the input reads it, and answers nothing here
+                  if (call.functionDeclaration.includes("element.webkitdirectory ? 2")) {
+                    return Effect.succeed({ _tag: "Value", value: { type: "undefined" } })
+                  }
                   evaluations.push(call)
                   if (
                     source === "changed-cardinality" && call.functionDeclaration.includes("function commitUpload")
@@ -309,10 +313,7 @@ describe("FileInput across a connection", () => {
                     ? [directory]
                     : [source === "unreadable" ? path.join(directory, "missing.txt") : file]
                 )
-                assert.strictEqual(
-                  evaluations.length,
-                  source === "mixed" && operation === "Locator.setInputFiles" ? 1 : 0
-                )
+                assert.strictEqual(evaluations.length, 0)
               } else {
                 assert.notInclude(paths, file, "the caller's path is not a file on the browser host")
                 const chunks = evaluations.filter((call) => call.functionDeclaration.includes("function appendChunk"))
@@ -374,11 +375,15 @@ describe("file preparation", () => {
           FileInput.local("/caller/a.txt"),
           FileInput.remote(FilePath.Remote.make("/host/b.txt"))
         ])
-        assert.deepStrictEqual(prepared, { _tag: "Paths", files: ["/caller/a.txt", "/host/b.txt"] })
+        assert.deepStrictEqual(prepared, {
+          _tag: "Paths",
+          files: ["/caller/a.txt", "/host/b.txt"],
+          kinds: ["Unknown", "Unknown"]
+        })
         const relative = yield* Preparation.prepare({ ...launched, path: runtime.path }, [
           FileInput.local(path.relative(process.cwd(), import.meta.filename))
         ])
-        assert.deepStrictEqual(relative, { _tag: "Paths", files: [import.meta.filename] })
+        assert.deepStrictEqual(relative, { _tag: "Paths", files: [import.meta.filename], kinds: ["Unknown"] })
         assert.strictEqual(
           (yield* Preparation.prepare(launched, [FileInput.local("relative.txt")]).pipe(Effect.flip))._tag,
           "InvalidInput"
@@ -433,7 +438,17 @@ describe("file preparation", () => {
           assert.strictEqual(mixed._tag, "InvalidInput")
         }
         const empty = yield* Preparation.prepare({ ...runtime, fileSystem: Option.none(), path: Option.none() }, [])
-        assert.deepStrictEqual(empty, { _tag: "Made", files: [] })
+        assert.deepStrictEqual(empty, { _tag: "Made", files: [], kinds: [] })
+      })
+    ))
+
+  it.effect("refuses a folder in a transferred selection before reading", () =>
+    run((runtime) =>
+      Effect.gen(function*() {
+        const failure = yield* Preparation.prepare(runtime, [FileInput.local(path.dirname(import.meta.filename))]).pipe(
+          Effect.flip
+        )
+        assert.strictEqual(failure._tag, "InvalidInput")
       })
     ))
 })

@@ -88,7 +88,9 @@ export type FileChooser = typeof FileChooser.Type
  * **Details**
  *
  * `select` and `cancel` are Effects: return one directly from a handler, or use `return yield*` after other
- * work in a generator. Its result is the decision the handler machinery sends to the browser.
+ * work in a generator. Its result is the decision the handler machinery sends to the browser. `select` checks the
+ * files against the input that opened the chooser, where the browser names it, and fails with `FileChooserError`,
+ * reason `InvalidInput`, for a local folder on an input without `webkitdirectory`, or files on one with it.
  *
  * @stability unstable
  * @category models
@@ -97,12 +99,12 @@ export type FileChooser = typeof FileChooser.Type
 export type Pending =
   | {
     readonly _tag: "Single"
-    select(file: FileInput.FileInput): Effect.Effect<Decision>
+    select(file: FileInput.FileInput): Effect.Effect<Decision, FileChooserError>
     readonly cancel: Effect.Effect<Decision>
   }
   | {
     readonly _tag: "Multiple"
-    select(files: ReadonlyArray<FileInput.FileInput>): Effect.Effect<Decision>
+    select(files: ReadonlyArray<FileInput.FileInput>): Effect.Effect<Decision, FileChooserError>
     readonly cancel: Effect.Effect<Decision>
   }
 
@@ -286,7 +288,9 @@ export const handle = <E, R>(
  * **Gotchas**
  *
  * A `Single` chooser given several files fails the handler with `InvalidInput`, so the chooser is canceled
- * rather than given the first file.
+ * rather than given the first file. So does a selection of the wrong kind for the input that opened the chooser:
+ * a local folder for an input without `webkitdirectory`, or files for one with it. Where the browser didn't say
+ * which input opened the chooser, the kind is left to the browser.
  *
  * Launched local files use native paths, with `Path` needed only for relative paths, and may combine with
  * remote paths. Attached local files transfer through captured `FileSystem` and `Path` services and may combine

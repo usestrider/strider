@@ -86,7 +86,13 @@ export interface FileInput {
  *
  * A launched browser can take a folder, for an input with `webkitdirectory`, only where the capability
  * `upload.folders` says so (Chromium): Firefox and stock WebKit refuse one, `local` or `remote`, through an input
- * or a file chooser, with `Unsupported` before the input changes. An attached browser reads a folder as a file, which fails with `FileUnreadable`.
+ * or a file chooser, with `Unsupported` before the input changes. An attached browser is sent files only, so a folder
+ * there is `InvalidInput` before anything is read.
+ *
+ * A selection has to fit the input it is for, and one that doesn't fails with `InvalidInput` before the input
+ * changes: an input with `webkitdirectory` takes one folder and no files, and an input without it takes files and
+ * no folder. A `local` path is checked on this machine, through the captured `FileSystem`; a `remote` path is left
+ * to the browser.
  *
  * `Locator.drop` reads a local file on this machine and transfers it in chunks for launched and attached browsers
  * alike, so none of the above about native paths applies to a drop, and its files mix freely with `bytes`.
@@ -153,8 +159,9 @@ export const remote = (path: FilePath.Remote): FileInput => FileInputImpl.make({
  *
  * One upload may combine bytes and local files on attached connections. Mixing bytes with launched local paths
  * or remote paths in an upload fails with `InvalidInput`
- * before the selection changes. Multiple files for an input without `multiple` fail with `InvalidInput`
- * before changing the selection or dispatching events.
+ * before the selection changes. Multiple files for an input without `multiple`, and any file for an input
+ * with `webkitdirectory`, which takes a folder, fail with `InvalidInput` before changing the selection or
+ * dispatching events.
  *
  * **Example** (Uploading a generated report)
  *

@@ -5202,15 +5202,14 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
       )
 
       /** Whether a refusal is `InvalidInput`, or `Unsupported` folders where the backend takes no folder at all. */
-      const refusesKind = (error: unknown, folder: boolean) =>
-        Effect.gen(function*() {
-          const reason = Locator.isLocatorError(error) || FileChooser.isFileChooserError(error)
-            ? error.reason
-            : undefined
-          if (reason?._tag === "InvalidInput") return true
-          return folder && !(yield* supports("upload.folders")) && reason?._tag === "Unsupported" &&
-            reason.capability === "upload.folders"
-        })
+      const refusesKind = Effect.fnUntraced(function*(error: unknown, folder: boolean) {
+        const reason = Locator.isLocatorError(error) || FileChooser.isFileChooserError(error)
+          ? error.reason
+          : undefined
+        if (reason?._tag === "InvalidInput") return true
+        return folder && !(yield* supports("upload.folders")) && reason?._tag === "Unsupported" &&
+          reason.capability === "upload.folders"
+      })
 
       it.effect(
         "refuses a folder on an input without webkitdirectory, before the input changes",

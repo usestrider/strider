@@ -44,7 +44,9 @@ describe("decision Effects", () => {
       }
     }
     expect(chooser.cancel).type.toBe<Effect.Effect<FileChooser.Decision>>()
-    expect<ReturnType<typeof chooser.select>>().type.toBe<Effect.Effect<FileChooser.Decision>>()
+    expect<ReturnType<typeof chooser.select>>().type.toBe<
+      Effect.Effect<FileChooser.Decision, FileChooser.FileChooserError>
+    >()
   })
   it("requires Effect-only handler returns", () => {
     expect(page.route("**", () => plainRoute)).type.toRaiseError()

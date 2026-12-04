@@ -38,10 +38,44 @@ const canceled = decision(undefined)
 const toFileChooser = (chooser: Model.FileChooserEvent): FileChooser.FileChooser =>
   chooser.multiple ? { _tag: "Multiple" } : { _tag: "Single" }
 
-const toPending = (chooser: Model.FileChooserEvent): FileChooser.Pending =>
-  chooser.multiple
-    ? { _tag: "Multiple", select: (files) => decision(files), cancel: canceled }
-    : { _tag: "Single", select: (file) => decision([file]), cancel: canceled }
+/**
+ * Checks the files against the chooser's input before they are chosen, so a selection it doesn't take fails the
+ * handler: a folder for an input without `webkitdirectory`, or files for one with it. Where the browser didn't say
+ * which input opened the chooser, or the page can't be read, the browser decides.
+ */
+const fits = Effect.fnUntraced(function*(
+  runtime: Runtime.Runtime,
+  page: Model.PageEntry,
+  chooser: Model.FileChooserEvent,
+  files: ReadonlyArray<FileInput.FileInput>
+) {
+  if (Option.isNone(chooser.element)) return
+  const record = yield* Operation.start("FileChooser.handle")
+  const selected = yield* FileInputImpl.kinds(runtime, files.map(FileInputImpl.source))
+  yield* FileInputImpl.checkSelection(runtime, chooser.element.value, selected, {
+    page: Option.some(page),
+    at: record.budget.at,
+    id: record.id
+  }).pipe(Effect.catch((failure) =>
+    failure._tag === "Reason" && failure.reason._tag === "InvalidInput"
+      ? Effect.fail(
+        new FileChooser.FileChooserError({ reason: failure.reason, diagnostics: Operation.diagnosticsNow() })
+      )
+      : Effect.void
+  ))
+})
+
+const toPending = (
+  runtime: Runtime.Runtime,
+  page: Model.PageEntry,
+  chooser: Model.FileChooserEvent
+): FileChooser.Pending => {
+  const select = (files: ReadonlyArray<FileInput.FileInput>) =>
+    Effect.andThen(fits(runtime, page, chooser, files), decision(files))
+  return chooser.multiple
+    ? { _tag: "Multiple", select, cancel: canceled }
+    : { _tag: "Single", select: (file) => select([file]), cancel: canceled }
+}
 
 const isDecision = (u: unknown): u is FileChooser.Decision => Predicate.hasProperty(u, DecisionTypeId)
 
@@ -75,7 +109,7 @@ export const handle = <E, R>(
         page: entry,
         add: (handler) => runtime.model.handleChoosers(entry, handler),
         handler,
-        pending: toPending,
+        pending: (chooser: Model.FileChooserEvent) => toPending(runtime, entry, chooser),
         scopedDecision: true,
         decision: (
           chosen,
