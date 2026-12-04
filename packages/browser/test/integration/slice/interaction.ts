@@ -3926,6 +3926,30 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
         }), timeout)
 
       it.effect(
+        "fill fails when the element stops taking text before the text is inserted",
+        (context) =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<button id="away">away</button><div id="edit" contenteditable onbeforeinput="this.contentEditable = 'false'; getSelection().removeAllRanges(); document.getElementById('away').focus()">old</div>`
+            )
+            const page = yield* newPage
+            yield* page.goto(url)
+            const edit = page.locator("#edit")
+            assert(edit instanceof LocatorImpl)
+            // Only where Strider dispatches the beforeinput itself does the handler run before the editing command,
+            // which then answers that it inserted nothing; the protocol's own command answers nothing of the kind
+            if (edit.owner.runtime.model.adapter.textInsertion !== "beforeInputAndEditingCommand") {
+              context.skip("The browser's command dispatches beforeinput itself")
+            }
+            const error = yield* edit.fill("new").pipe(Effect.flip)
+            assert(Locator.isLocatorError(error) && error.reason._tag === "BackendFailure", String(error))
+            assert.strictEqual(error.reason.method, "insertText")
+            assert.strictEqual(yield* edit.readText, "old")
+          })),
+        timeout
+      )
+
+      it.effect(
         "fills safely or reports the blocker when a top-level design-mode blur handler refocuses the input",
         (context) =>
           Effect.gen(function*() {

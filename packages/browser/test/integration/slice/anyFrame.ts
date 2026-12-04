@@ -267,6 +267,25 @@ export const anyFrame = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer
       )
 
       it.effect(
+        "focuses and types into a field in a cross-site frame without a preceding click",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { origin, crossSite } = yield* site
+            const page = yield* newPage
+            yield* page.goto(
+              fixtureUrl(origin, frame(crossSite, "<input id=\"field\"><textarea id=\"area\"></textarea>"))
+            )
+            const inner = page.frame(page.locator("iframe"))
+            yield* inner.locator("#field").fill("new")
+            assert.strictEqual(yield* inner.locator("#field").readValue, "new")
+            yield* inner.locator("#area").focus()
+            yield* inner.locator("#area").press("x")
+            assert.strictEqual(yield* inner.locator("#area").readValue, "x")
+          })),
+        timeout
+      )
+
+      it.effect(
         "caps cross-frame candidate descriptions at ten while retaining the total",
         () =>
           Effect.scoped(Effect.gen(function*() {
