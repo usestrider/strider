@@ -4101,7 +4101,7 @@ document.getElementById("outer").attachShadow({ mode: "open" }).innerHTML =
           Effect.gen(function*() {
             const { send } = yield* open(
               backend,
-              `<form title="Signup"><input type="submit" name="labels" value="Wrong"><input type="submit" name="labels" value="Name"></form>`
+              `<form aria-labelledby="missing" title="Signup"><input type="submit" name="labels" value="Wrong"><input type="submit" name="labels" value="Name"></form>`
             )
             assert.strictEqual(count(yield* send({ op: "count", steps: [role("form", text("Signup", true))] })), 1)
           }), timeout)
