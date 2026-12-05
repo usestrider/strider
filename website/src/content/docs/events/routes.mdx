@@ -14,7 +14,7 @@ A declaration is a setting held for a scope: a route, an [init script](/docs/eve
 [emulated setting or a granted permission](/docs/pages/contexts#settings-for-a-while), a
 [dialog or file chooser handler](/docs/events/kinds#dialogs-and-file-choosers).
 
-- The browser confirms it before the call returns, except a route's [cache setting](#routes-and-the-cache) during a navigation. A route is in force for requests that start after its declaration returns.
+- The browser confirms it before the call returns, except a route's [cache setting](#routes-and-the-cache) during a navigation or while a dialog is open. A route is in force for requests that start after its declaration returns, except on Chromium for the request a page's script starts as a dialog returns, when the route was added while that dialog was open on a page with no route yet.
 - It's removed when its scope closes, or earlier with its handle's `remove`.
 
 ## Handlers and decisions
@@ -157,7 +157,9 @@ request a route lets through reaches the server. Once the last such route is rem
 authentication route leaves the cache alone.
 
 - On Chromium, the setting is confirmed before the route's declaration returns, unless a navigation is under way in
-  the page. Then it is sent before the declaration returns, and the new document has it from its commit.
+  the page or a dialog is open on it. Then it is sent before the declaration returns, and the page has it from the
+  dialog's close, or shortly after the new document commits. A route added while the page is navigating may not keep
+  that new document's earliest requests out of the cache; add the route before navigating to be sure.
 - On Firefox, a dedicated worker's requests still use the cache.
 - On Firefox, while a context's route is in force, a popup that another context opens may send its first requests
   past the cache, before it gets its own context's setting.
@@ -254,8 +256,10 @@ Stock WebKit refuses the option with `Unsupported`.
 For a handler that chooses credentials per challenge, register an auth route. Page routes run first, then context
 routes, then configured credentials if every route falls through. `Route.continue` cancels authentication and
 prevents the configured pair from being used; a failed handler also keeps the existing cancellation behavior.
-With neither credentials nor an auth route, the page gets the server's own `401` response on Chromium and Firefox,
-and `goto` returns it; on WebKit the navigation waits until it times out.
+With neither credentials nor an auth route, the page gets the server's own `401` response on Firefox, and `goto`
+returns it. On Chromium the navigation fails with `net::ERR_INVALID_AUTH_CREDENTIALS`, unless the context was
+created with `cancelChallenges: true`, which gets the server's `401` there too, at the cost of pausing every document
+the context loads. On WebKit the navigation waits until it times out.
 
 ```ts
 import { Page, Route } from "@usestrider/browser"

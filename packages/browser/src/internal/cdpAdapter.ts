@@ -187,6 +187,7 @@ export const capabilities = (
       entry("input.touch", "supported"),
       entry("close.runBeforeUnload", "supported"),
       entry("fileChooser", "supported"),
+      entry("fileChooser.detachedInput", "supported"),
       entry("downloads", "supported"),
       entry("downloads.progress", "supported"),
       entry("downloads.cancel", "supported"),
@@ -299,6 +300,7 @@ const fold = (state: State.State): ProtocolClient.Fold => ({
     Effect.suspend(() => {
       const target = session.key === undefined ? undefined : state.targets.get(session)
       const event = target === undefined ? State.dispatchContext(state, undefined) : target.event
+      event.received = received
       event.handlers.apply(method, params, event)
       for (const guard of state.captures) {
         const document = state.navigables.get(guard.page)?.document

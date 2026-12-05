@@ -45,6 +45,7 @@ for (const browser of ["chromium", "firefox"] as const) {
                 )
                 const { transport } = yield* (browser === "chromium"
                   ? ChromiumLauncher.launch({
+                    startupWindow: true,
                     executablePath: chromium.executable,
                     args: ["--ignore-certificate-errors"]
                   })
