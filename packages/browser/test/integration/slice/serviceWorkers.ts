@@ -33,6 +33,11 @@ const timeout = 60_000
 const serviceWorker = `importScripts('/imported.js');
 self.addEventListener('install', () => self.skipWaiting());
 self.addEventListener('activate', (event) => event.waitUntil(self.clients.claim()));
+self.addEventListener('fetch', (event) => {
+  if (new URL(event.request.url).pathname === '/worker-304') {
+    event.respondWith(new Response(null, { status: 304, statusText: 'Not Modified' }));
+  }
+});
 self.addEventListener('message', (event) => {
   const { path, init } = event.data;
   if (path === "/console") console.log("worker arguments", { value: 42 });
@@ -127,6 +132,28 @@ const reachesWorkers = Effect.map(status("network.serviceWorkers"), (found) => f
 export const serviceWorkers = (name: string, backend: Layer.Layer<Browser.Browser, unknown>) =>
   describe(`${name} service and shared workers`, () => {
     layer(backend, { excludeTestServices: true, timeout })((it) => {
+      it.effect("attributes a service worker's synthetic 304 to the worker", () =>
+        Effect.gen(function*() {
+          const { origin, page } = yield* open()
+          yield* page.goto(origin, { waitUntil: "load" })
+          yield* register(page)
+          yield* page.evaluateInMainWorld(() =>
+            navigator.serviceWorker.controller !== null
+              ? Promise.resolve()
+              : new Promise<void>((resolve) =>
+                navigator.serviceWorker.addEventListener("controllerchange", () => resolve(), { once: true })
+              )
+          )
+          const response = yield* NetworkResponse.next(page, { url: origin + "/worker-304" })
+          assert.strictEqual(yield* page.evaluateInMainWorld(() => fetch("/worker-304").then((r) => r.status)), 304)
+          const observed = yield* response
+          assert.strictEqual(observed.status, 304)
+          assert.strictEqual(
+            observed.servedBy,
+            (yield* fullySupports("network.servedBy")) ? "serviceWorker" : "cacheOrServiceWorker"
+          )
+        }), timeout)
+
       it.effect("fulfills a service worker's fetch by its context's route", () =>
         Effect.gen(function*() {
           const { context, origin, page } = yield* open()
