@@ -340,6 +340,79 @@ describe("BidiAdapter state", () => {
       )
     }))
 
+  it.effect("takes a main realm for the same window when nothing could commit another document", () =>
+    Effect.gen(function*() {
+      const { document, page, realm, state } = yield* withPage({
+        "script.evaluate": { type: "success", realm: "tools-again", result: { type: "number", value: 0 } }
+      })
+      const handlers = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+      const created = (id: string, sandbox?: string) =>
+        handlers.apply("script.realmCreated", {
+          realm: id,
+          context: page.bidi,
+          type: "window",
+          origin: "null",
+          sandbox
+        }, { state })
+      created("tools", "tools")
+      // A link navigation that became a download, then Firefox's new realm for the same window
+      const navigation = { context: page.bidi, navigation: "N1", url: "http://127.0.0.1/download", timestamp: 1 }
+      handlers.apply("browsingContext.navigationStarted", navigation, { state })
+      handlers.apply("browsingContext.downloadWillBegin", {
+        ...navigation,
+        download: "D1",
+        suggestedFilename: "file.txt"
+      }, { state })
+      created("same-window")
+      created("tools-again", "tools")
+      yield* state.buffer.flush
+      assert.strictEqual(page.document, document)
+      assert.isEmpty(page.pendingRealms)
+      assert.isTrue(realm.ended)
+      assert.isTrue(state.realms.get("tools") === undefined)
+      assert.strictEqual(
+        yield* Evaluation.realm(state, document.id, { _tag: "Main" }),
+        state.realms.get("same-window")!.id
+      )
+      assert.strictEqual(
+        yield* Evaluation.realm(state, document.id, { _tag: "Isolated", name: "tools" }),
+        state.realms.get("tools-again")!.id
+      )
+    }))
+
+  it.effect("holds a main realm for the next document while a navigation is in flight", () =>
+    Effect.gen(function*() {
+      const { page, realm, state } = yield* withPage()
+      const handlers = Evaluation.register(Navigation.register(Kit.handlers<State.Event>()))
+      handlers.apply("browsingContext.navigationStarted", {
+        context: page.bidi,
+        navigation: "N1",
+        url: "about:blank#next",
+        timestamp: 1
+      }, { state })
+      handlers.apply("script.realmCreated", { realm: "next", context: page.bidi, type: "window", origin: "null" }, {
+        state
+      })
+      yield* state.buffer.flush
+      assert.isFalse(realm.ended)
+      assert.strictEqual(page.pendingRealms[0], state.realms.get("next"))
+    }))
+
+  it.effect("holds another origin's main realm for the next document", () =>
+    Effect.gen(function*() {
+      const { page, realm, state } = yield* withPage()
+      const handlers = Evaluation.register(Kit.handlers<State.Event>())
+      handlers.apply("script.realmCreated", {
+        realm: "next",
+        context: page.bidi,
+        type: "window",
+        origin: "http://next.example"
+      }, { state })
+      yield* state.buffer.flush
+      assert.isFalse(realm.ended)
+      assert.strictEqual(page.pendingRealms[0], state.realms.get("next"))
+    }))
+
   it.effect("closing a replaced page preserves another page's current and pending realms", () =>
     Effect.gen(function*() {
       const { page, state } = yield* withPage()
@@ -351,13 +424,14 @@ describe("BidiAdapter state", () => {
       }, false)!
       const handlers = Evaluation.register(Kit.handlers<State.Event>())
       for (
-        const [context, realm] of [
-          [page.bidi, "replacement"],
-          [sibling.bidi, "sibling-main"],
-          [sibling.bidi, "sibling-pending"]
+        const [context, realm, origin] of [
+          [page.bidi, "replacement", "null"],
+          [sibling.bidi, "sibling-main", "null"],
+          // Another origin's main realm is the next document's
+          [sibling.bidi, "sibling-pending", "http://next.example"]
         ]
       ) {
-        handlers.apply("script.realmCreated", { context, realm, type: "window", origin: "null" }, { state })
+        handlers.apply("script.realmCreated", { context, realm, type: "window", origin }, { state })
       }
       Tree.commit(state, page, "http://next.example/", "http://next.example", { _tag: "InitialBlank" }, "next", "test")
       Tree.removeNavigable(state, page, new Target.PageClosed({ by: "command" }), "test")
