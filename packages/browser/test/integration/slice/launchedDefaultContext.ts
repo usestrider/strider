@@ -19,7 +19,7 @@ import * as https from "node:https"
 import type * as net from "node:net"
 import * as os from "node:os"
 import * as path from "node:path"
-import { launchArgUrlPages, status, supports } from "./capabilities.ts"
+import { status, supports } from "./capabilities.ts"
 
 const timeout = 60_000
 
@@ -344,20 +344,17 @@ export const launchedDefaultContext = (
         const origin = `http://127.0.0.1:${yield* plain}`
         const context = yield* Layer.build(launch({}, { args: [`${origin}/`] }))
         const browser = yield* Effect.provide(Browser.Browser, context)
-        const expected = launchArgUrlPages[name]!(`${origin}/`)
-        // Every tab the launch opens is listed by the time its pages have loaded what they were given
+        const url = `${origin}/`
+        // Every tab the launch opens is listed by the time it's connected, and one of them loads the page
         const listed = yield* browser.pages.waitFor((pages) =>
-          pages.length >= expected.length
+          pages.length > 0
         )
-        yield* Effect.forEach(listed.slice(0, expected.length), (page, index) =>
-          page.url.waitFor((url) =>
-            url === expected[index]
-          ))
-        assert.deepStrictEqual(
-          yield* Effect.forEach(yield* browser.pages, (page) =>
-            page.url),
-          expected
-        )
+        yield* Effect.raceAll(listed.map((page) =>
+          page.url.waitFor((loaded) =>
+            loaded === url
+          )
+        ))
+        assert.deepStrictEqual(yield* Effect.forEach(yield* browser.pages, (page) => page.url), [url])
       }).pipe(Effect.scoped), timeout)
 
     it.effect("refuses a creation-only option the backend can't set at launch", () =>
