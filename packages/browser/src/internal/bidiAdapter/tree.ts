@@ -203,6 +203,9 @@ export const removeNavigable = (
     for (const [key, request] of state.requests) {
       if (request.navigable === navigable) navigable.context.proxyAttempts?.delete(key)
     }
+    for (const [key, context] of state.siteIcons) {
+      if (context === navigable.bidi) state.siteIcons.delete(key)
+    }
     navigable.traversalCommands.clear()
     navigable.navigationCommands.clear()
     navigable.commandNavigations.clear()

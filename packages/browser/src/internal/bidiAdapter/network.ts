@@ -38,8 +38,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
             Urls.siteIcon(data.url, navigableOf(state, params.context)?.document?.url)))
       ) {
         // The browser's own ask for the site's icon, or a redirect of it: not the page's request, so it goes on unseen
-        state.siteIcons.add(data.request)
-        if (state.siteIcons.size > 500) state.siteIcons.delete(state.siteIcons.values().next().value!)
+        state.siteIcons.set(data.request, params.context)
         if (params.isBlocked) state.buffer.later(continued(state, "request", data.request))
         return
       }
@@ -173,8 +172,11 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     .on(Network.responseCompleted, (params, { state }) => {
       ;(state.contextsByBidi.get(params.userContext ?? "") ?? navigableOf(state, params.context)?.context)
         ?.proxyAttempts?.delete(params.request.request)
-      // A redirect the browser follows goes on with the same id
-      if (![301, 302, 303, 307, 308].includes(params.response.status)) state.siteIcons.delete(params.request.request)
+      // A redirect the browser follows goes on with the same id; one with no Location has no next hop
+      if (
+        ![301, 302, 303, 307, 308].includes(params.response.status) ||
+        headersOf(params.response.headers)["location"] === undefined
+      ) state.siteIcons.delete(params.request.request)
       const request = state.requests.get(params.request.request)
       if (request === undefined) return
       if (request.navigable?.context.requestSizes && !request.fulfilled) {
