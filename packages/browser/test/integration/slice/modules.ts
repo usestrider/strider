@@ -18,6 +18,7 @@ import {
   FileChooser,
   FileInput,
   Frame,
+  Locator,
   NetworkConnection,
   NetworkRequest,
   NetworkResponse,
@@ -39,6 +40,7 @@ import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import * as HttpIncomingMessage from "effect/http/HttpIncomingMessage"
 import type * as Layer from "effect/Layer"
+import * as Logger from "effect/Logger"
 import * as Option from "effect/Option"
 import * as Schema from "effect/Schema"
 import * as Scope from "effect/Scope"
@@ -416,6 +418,53 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
             assert.strictEqual(yield* handler.handled, 0)
           }))
         }), timeout)
+
+      it.effect(
+        "refuses a missing local file, or gives it to a chooser's input where the browser takes it",
+        () =>
+          Effect.gen(function*() {
+            if (yield* refused("fileChooser", (page) => FileChooser.next(page))) return
+            const missing = path.join(os.tmpdir(), "strider-nowhere", "missing.txt")
+            const { url } = yield* fixture(() => chooser)
+            const errors: Array<string> = []
+            const loggers = yield* Logger.CurrentLoggers
+            const logger = Logger.make((entry) => {
+              if (entry.logLevel === "Error") {
+                const parts = Array.isArray(entry.message) ? entry.message : [entry.message]
+                errors.push(
+                  [
+                    ...parts.map((part) => Cause.isCause(part) ? Cause.pretty(part) : String(part)),
+                    Cause.pretty(entry.cause)
+                  ]
+                    .join(" ")
+                )
+              }
+              for (const existing of loggers) existing.log(entry)
+            })
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              yield* page.goto(url)
+              // An input's launched local path is checked on this machine first, on every backend
+              const refusal = yield* page.locator("#f").setInputFiles(FileInput.local(missing)).pipe(Effect.flip)
+              assert(Locator.isLocatorError(refusal) && refusal.reason._tag === "FileUnreadable", String(refusal))
+              assert.strictEqual(refusal.reason.path, missing)
+              // A chooser's is the browser's to read: Firefox refuses it, and Chromium and stock WebKit put it on the
+              // input, whose read of it fails in the page
+              const decisions = yield* AutoResolution.next(page, { subject: "FileChooser" })
+              const handler = yield* FileChooser.handle(page, FileChooser.choose(FileInput.local(missing)))
+              yield* page.getByRole("button", { name: "Upload" }).click()
+              yield* handler.handled.waitFor((count) => count === 1)
+              if (name === "Firefox") {
+                assert.strictEqual((yield* decisions).decision, "cancel")
+                assert(errors.some((error) => error.includes(`Can't read ${missing}`)), errors.join("\n"))
+                yield* page.getByText("nothing yet").pipe(Expect.toBeVisible)
+              } else {
+                yield* page.getByText("missing.txt").pipe(Expect.toBeVisible)
+              }
+            })).pipe(Effect.provideService(Logger.CurrentLoggers, new Set([logger])))
+          }),
+        timeout
+      )
 
       // ── PageNavigation and PageLifecycle on a context ──
 
