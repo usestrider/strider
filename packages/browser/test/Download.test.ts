@@ -7,6 +7,7 @@ import * as Effect from "effect/Effect"
 import * as Fiber from "effect/Fiber"
 import * as FileSystem from "effect/FileSystem"
 import * as Option from "effect/Option"
+import * as Path from "effect/Path"
 import * as Stream from "effect/Stream"
 import * as SubscriptionRef from "effect/SubscriptionRef"
 import * as path from "node:path"
@@ -85,7 +86,8 @@ it.effect("saves a download with a literal backslash in its POSIX filename", () 
     } as unknown as Model.DownloadEntry
     const runtime = {
       backend: "test",
-      fileSystem: Option.some(fs)
+      fileSystem: Option.some(fs),
+      path: Option.some(yield* Path.Path)
     } as unknown as Runtime.Runtime
     const download = DownloadImpl.make(runtime, entry)
     const target = `${directory}/existing-file\\download.csv`
