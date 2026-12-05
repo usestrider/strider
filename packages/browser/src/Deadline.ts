@@ -202,7 +202,9 @@ const TimeoutTypeId = "~@usestrider/browser/Deadline/Timeout"
  * operation observed or sent explains it, and the browser left a call unanswered at the deadline, the hint names that
  * call, such as "The browser didn't answer the call into the page before the deadline". An event wait's hint always
  * starts with the event it waited for and what its filter asked, such as
- * `waited for a request whose URL matches "**\/foo.css"`, adding when a `where` predicate also had to accept it. The
+ * `waited for a request whose URL matches "**\/foo.css"`, adding when a `where` predicate also had to accept it. When
+ * an event its filter accepts came before the wait subscribed, the hint names it after that; with a `where`, it says
+ * the predicate wasn't checked against that event, since the predicate isn't run at the deadline. The
  * message ends with the hint when there is one, so the failure says what the operation waited on wherever it's
  * printed.
  *
