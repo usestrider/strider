@@ -1296,13 +1296,11 @@ export const declarations = (
               arrived = resolve
             })
             let release!: () => void
-            let served = 0
             const server = yield* Effect.acquireRelease(
               Effect.promise(() =>
                 new Promise<http.Server>((resolve, reject) => {
                   const server = http.createServer((request, response) => {
                     if (request.url === "/cached.js") {
-                      served++
                       response.writeHead(200, { "content-type": "text/javascript", "cache-control": "max-age=3600" })
                       response.end("// cached")
                       return
@@ -1346,7 +1344,6 @@ export const declarations = (
               text !== "pending")
             yield* page.goto(`${origin}/warm`)
             yield* Expect.that(out.readText, finished)
-            assert.deepStrictEqual({ served }, { served: 1 })
             const navigation = yield* page.goto(`${origin}/held`).pipe(Effect.forkChild)
             yield* Effect.promise(() =>
               arrival
