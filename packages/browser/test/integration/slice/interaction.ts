@@ -2654,7 +2654,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
         () =>
           Effect.scoped(Effect.gen(function*() {
             const { url } = yield* fixture(() =>
-              `<iframe srcdoc='<div id="go" style="height:40px">Go</div><script>go.onclick=()=>frameElement.remove()</script>'></iframe><input id="text">`
+              `<iframe srcdoc='<div id="go" style="height:40px">Go</div><script>go.onclick=()=>frameElement.remove()</script>'></iframe><input id="text" onkeydown="this.dataset.shift=String(event.shiftKey)">`
             )
             const page = yield* newPage
             yield* page.goto(url, { waitUntil: "load" })
@@ -2663,6 +2663,10 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             yield* page.locator("#text").focus()
             yield* page.keyboard.press("a")
             assert.strictEqual(yield* page.locator("#text").readValue, "A")
+            assert.strictEqual(
+              yield* page.evaluateInMainWorld(() => document.querySelector("#text")!.getAttribute("data-shift")),
+              "true"
+            )
           })),
         timeout
       )
