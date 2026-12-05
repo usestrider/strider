@@ -216,6 +216,35 @@ const referrerPolicies: Record<L2Page.ReferrerPolicy, Page.ReferrerPolicy> = {
   "unsafe-url": "unsafeUrl"
 }
 
+/**
+ * The WebUI pages that take Chromium down when a context the browser created over CDP navigates to them, the list
+ * Playwright keeps for the same crash (microsoft/playwright#41935). An off-the-record profile disallows them, so
+ * Chromium sends the navigation to the original profile, and when the profile was created by
+ * `Target.createBrowserContext` the browser segfaults before it replies.
+ */
+const crashingWebUiHosts = new Set(["apps", "extensions", "help", "history", "password-manager", "settings"])
+
+/**
+ * The crashing WebUI host `url` names, in any spelling Chromium reads as one: any case, `chrome:` with any number
+ * of slashes or backslashes, a `view-source:` prefix, tabs and newlines anywhere, surrounding spaces or controls,
+ * userinfo, a port, and escaped letters in the host.
+ */
+export const crashingWebUiHost = (url: string): string | undefined => {
+  // The URL parser removes tabs and newlines anywhere, and trims controls and spaces at either end
+  let rest = url.replace(/[\t\n\r]/g, "").replace(/^[\u0000-\u0020]+|[\u0000-\u0020]+$/g, "").toLowerCase()
+  while (rest.startsWith("view-source:")) rest = rest.slice("view-source:".length)
+  const authority = /^chrome:[/\\]*([^/\\?#]*)/.exec(rest)?.[1]
+  if (authority === undefined) return undefined
+  const named = authority.slice(authority.lastIndexOf("@") + 1).split(":")[0]!
+  let host: string
+  try {
+    host = decodeURIComponent(named).toLowerCase()
+  } catch {
+    host = named
+  }
+  return crashingWebUiHosts.has(host) ? host : undefined
+}
+
 export const navigate = Effect.fnUntraced(function*(
   state: State,
   navigable: L1Target.NavigableId,
@@ -238,6 +267,18 @@ export const navigate = Effect.fnUntraced(function*(
           input: given,
           expected: `no ${given} while the page's extra headers set Referer`,
           hint: `the page's extra headers set Referer; remove it from them, or leave out ${given}`
+        })
+      })
+    )
+  }
+  if (!frame.page.context.isDefault && crashingWebUiHost(url) !== undefined) {
+    return yield* Effect.fail(
+      new Adapter.AdapterError({
+        reason: new Reason.Unsupported({
+          capability: `navigation to ${url}`,
+          backend: "Chromium",
+          hint: "Chromium exits when a context it created over the protocol opens this page; " +
+            "open it in the browser's default context"
         })
       })
     )
