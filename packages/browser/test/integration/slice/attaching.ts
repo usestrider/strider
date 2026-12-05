@@ -342,7 +342,7 @@ export const attaching = (
               assert.deepStrictEqual(yield* browser.pages, [])
               const page = yield* Browser.newPage()
               yield* page.goto(tabUrl(origin, "Third"))
-              assert.strictEqual(yield* page.getByRole("heading").readText, "Third")
+              yield* page.getByRole("heading").pipe(Expect.toHaveText("Third"))
             })).pipe(Effect.provide(attached))
           }), timeout)
 
