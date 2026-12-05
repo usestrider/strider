@@ -1166,7 +1166,13 @@ export const declarations = (
           const seen = yield* Effect.scoped(
             fulfilledDocument("<p>Correct length \u{1F4CF}?</p>", { "content-type": "text/html; charset=utf-8" })
           )
-          assert.deepStrictEqual([seen.characterSet, seen.text], ["UTF-8", "Correct length \u{1F4CF}?"])
+          // Stock WebKit ignores the charset, so the UTF-8 bytes decode in its default encoding
+          assert.deepStrictEqual(
+            [seen.characterSet, seen.text],
+            (yield* fullySupports("interception.fulfillCharset"))
+              ? ["UTF-8", "Correct length \u{1F4CF}?"]
+              : ["windows-1252", "Correct length \u00F0\u0178\u201C\u008F?"]
+          )
         }), timeout)
 
       it.effect("routes an exact origin written without its trailing slash", () =>
