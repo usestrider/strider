@@ -3621,6 +3621,107 @@ document.getElementById("closed").attachShadow({ mode: "closed" }).innerHTML = '
           timeout
         )
 
+        it.effect("matches CSS compounds under a shadow host scope", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<section><host-tag id="host"></host-tag></section>
+<script>document.getElementById("host").attachShadow({ mode: "open" }).innerHTML = '<div class="a"><p data-label="x > y, (z)" class="b"></p></div>'</script>`
+            )
+            for (
+              const selector of [
+                ".a > .b",
+                "host-tag > .a > .b",
+                "section .b",
+                ":is(.a, :not(div)) > [data-label=\"x > y, (z)\"]"
+              ]
+            ) {
+              assert.strictEqual(
+                count(
+                  yield* send({
+                    op: "count",
+                    steps: [
+                      { _tag: "Css", selector: "host-tag" },
+                      { _tag: "Css", selector }
+                    ]
+                  })
+                ),
+                1,
+                selector
+              )
+            }
+            assert.strictEqual(
+              count(
+                yield* send({
+                  op: "count",
+                  steps: [
+                    { _tag: "Css", selector: ".a" },
+                    { _tag: "Css", selector: ":scope > .b" }
+                  ]
+                })
+              ),
+              1
+            )
+          }), timeout)
+
+        it.effect("keeps CSS comments inside compounds", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(backend, "<div class=\"target\"></div>")
+            assert.strictEqual(
+              count(yield* send({ op: "count", steps: [{ _tag: "Css", selector: "div/**/.target" }] })),
+              1
+            )
+          }), timeout)
+
+        it.effect("keeps non-ASCII whitespace in CSS identifiers", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(backend, "<div class=\"a\u00a0b\"></div>")
+            assert.strictEqual(count(yield* send({ op: "count", steps: [{ _tag: "Css", selector: ".a\u00a0b" }] })), 1)
+          }), timeout)
+
+        it.effect("preserves escaped CSS scope in a chained selector", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(backend, "<section><p></p><div><p></p></div></section>")
+            const steps: ReadonlyArray<Engine.Step> = [
+              { _tag: "Css", selector: "section" },
+              { _tag: "Css", selector: ":sc\\6f pe > p" }
+            ]
+            assert.strictEqual(count(yield* send({ op: "count", steps })), 1)
+          }), timeout)
+
+        it.effect("does not treat CSS attribute text as the scope pseudo-class", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<host-tag id="host" data-label=":scope"></host-tag>
+<script>document.getElementById("host").attachShadow({ mode: "open" }).innerHTML = '<p class="child"></p>'</script>`
+            )
+            assert.strictEqual(
+              count(
+                yield* send({
+                  op: "count",
+                  steps: [
+                    { _tag: "Css", selector: "host-tag[data-label=\":scope\"] > .child" }
+                  ]
+                })
+              ),
+              1
+            )
+          }), timeout)
+
+        it.effect("rejects malformed CSS after an empty scope", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(backend, "<p></p>")
+            const result = yield* send({
+              op: "count",
+              steps: [
+                { _tag: "Css", selector: ".missing" },
+                { _tag: "Css", selector: "section > p[" }
+              ]
+            })
+            assert.strictEqual(result._tag, "InvalidSelector")
+          }), timeout)
+
         it.effect("matches test ids exactly as written, by string or by pattern", () =>
           Effect.gen(function*() {
             const { send } = yield* open(
