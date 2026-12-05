@@ -310,19 +310,25 @@ describe("BidiAdapter state", () => {
       const handlers = Kit.handlers<State.Event>()
       Contexts.register(handlers)
       Navigation.register(handlers)
+      Evaluation.register(handlers)
       const event = (method: string, params: unknown, received: number) =>
         Effect.suspend(() => {
           handlers.apply(method, params, { state: world.state, received })
           return world.state.buffer.flush
         })
-      const tree = Effect.fnUntraced(function*(contexts: ReadonlyArray<string>, received: number) {
-        // The settle the announcement started asks for its tree after the flush
-        yield* Effect.yieldNow
-        const reply = trees.shift()
-        assert(reply !== undefined, "no tree was asked for")
-        yield* Deferred.succeed(reply, { result: { contexts: contexts.map((each) => info(each)) }, received })
-        yield* Effect.yieldNow
-      })
+      const tree = Effect.fnUntraced(
+        function*(contexts: ReadonlyArray<string | BrowsingContext.Info>, received: number) {
+          // The settle the announcement started asks for its tree after the flush
+          yield* Effect.yieldNow
+          const reply = trees.shift()
+          assert(reply !== undefined, "no tree was asked for")
+          yield* Deferred.succeed(reply, {
+            result: { contexts: contexts.map((each) => typeof each === "string" ? info(each) : each) },
+            received
+          })
+          yield* Effect.yieldNow
+        }
+      )
       const pages = () =>
         world.facts.flatMap((fact) => fact._tag === "PageAdded" ? [fact.url] : []).filter((url) =>
           url !== "about:blank"
@@ -400,6 +406,94 @@ describe("BidiAdapter state", () => {
           ),
           ["PageAdded"]
         )
+      }))
+
+    it.effect("holds a preload announced at about:blank after its new-tab navigation starts", () =>
+      Effect.gen(function*() {
+        const { event, state } = yield* preloads()
+        // Firefox can start the preload's navigation before announcing its still-blank context.
+        yield* event("browsingContext.navigationStarted", {
+          context: "P1",
+          navigation: "N1",
+          timestamp: 0,
+          url: "about:newtab",
+          userContext: null
+        }, 1)
+        yield* event("browsingContext.contextCreated", info("P1", "about:blank"), 2)
+        assert.isFalse(state.navigables.has("P1"), "a still-blank hidden preload entered the model")
+      }))
+
+    it.effect("ignores the unannounced startup preload's navigation and realm events", () =>
+      Effect.gen(function*() {
+        const { event, state } = yield* preloads()
+        const navigation = {
+          context: "startup-preload",
+          navigation: "N1",
+          timestamp: 0,
+          url: "about:newtab",
+          userContext: null
+        }
+        yield* event("browsingContext.navigationStarted", navigation, 1)
+        yield* event("script.realmCreated", {
+          realm: "startup-realm",
+          type: "window",
+          context: "startup-preload",
+          origin: "null"
+        }, 2)
+        yield* event("browsingContext.navigationCommitted", navigation, 3)
+        yield* event("browsingContext.domContentLoaded", navigation, 4)
+        yield* event("browsingContext.load", navigation, 5)
+        assert.isFalse(state.navigables.has("startup-preload"))
+        assert.isFalse(state.realms.has("startup-realm"))
+      }))
+
+    it.effect("keeps the main realm received while a preload was hidden when a tab takes it", () =>
+      Effect.gen(function*() {
+        const { event, state, tree } = yield* preloads()
+        yield* event("browsingContext.contextCreated", info("P1"), 1)
+        yield* tree(["C1"], 2)
+        yield* event("script.realmCreated", {
+          realm: "preload-realm",
+          type: "window",
+          context: "P1",
+          origin: "null"
+        }, 3)
+        yield* event("browsingContext.contextCreated", info("P2"), 4)
+        yield* tree(["C1", "P1"], 5)
+        assert.isTrue(state.realms.has("preload-realm"), "the adopted tab lost its existing main realm")
+      }))
+
+    it.effect("does not revive a held frame destroyed after the settle tree was received", () =>
+      Effect.gen(function*() {
+        const { event, state, tree } = yield* preloads()
+        const frame = { ...info("F1", "about:blank"), parent: "T1" as BrowsingContext.BrowsingContext }
+        yield* event("browsingContext.contextCreated", info("T1"), 1)
+        yield* event("browsingContext.contextCreated", frame, 2)
+        // buffer.run applies after events received since the tree reply as well.
+        yield* event("browsingContext.contextDestroyed", frame, 4)
+        yield* tree(["C1", { ...info("T1"), children: [frame] }], 3)
+        assert.isTrue(state.navigables.has("T1"))
+        assert.isFalse(state.navigables.has("F1"), "the stale tree revived the destroyed frame")
+      }))
+
+    it.effect("keeps a real tab's navigation folded after the settle tree was received", () =>
+      Effect.gen(function*() {
+        const { event, state, tree } = yield* preloads()
+        yield* event("browsingContext.contextCreated", info("T1"), 1)
+        const navigation = { context: "T1", navigation: "N1", timestamp: 0, url: "https://example.com/" }
+        yield* event("browsingContext.navigationStarted", navigation, 3)
+        yield* event("browsingContext.navigationCommitted", navigation, 4)
+        yield* tree(["C1", "T1"], 2)
+        assert.strictEqual(state.navigables.get("T1")!.document!.url, navigation.url)
+      }))
+
+    it.effect("does not revive a held tab destroyed after the settle tree was received", () =>
+      Effect.gen(function*() {
+        const { event, state, tree } = yield* preloads()
+        yield* event("browsingContext.contextCreated", info("T1"), 1)
+        yield* event("browsingContext.contextDestroyed", info("T1"), 3)
+        yield* tree(["C1", "T1"], 2)
+        assert.isFalse(state.navigables.has("T1"))
       }))
 
     it.effect("adds a hidden preload a rebuild from the tree lists", () =>

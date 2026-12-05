@@ -295,6 +295,23 @@ describe("Firefox over WebDriver BiDi", () => {
               assert.include(tabs, "about:newtab", swap)
               const pages = yield* Effect.forEach(yield* browser.defaultContext.pages, (each) => each.url)
               assert.deepStrictEqual(pages.map(String).sort(), tabs, swap)
+              const adopted = (yield* Effect.filter(yield* browser.defaultContext.pages, (each) =>
+                Effect.map(each.url, (url) =>
+                  String(url) === "about:newtab")))[0]!
+              const page = yield* adopted.control
+              assert.strictEqual(
+                yield* page.evaluate(() =>
+                  1 + 1
+                ),
+                2
+              )
+              assert.strictEqual(yield* page.locator("body").count, 1)
+              assert.strictEqual(yield* page.evaluateInMainWorld(() => 2), 2)
+              yield* page.goto("data:text/html,<title>Adopted</title><button>Ready</button>", { waitUntil: "load" })
+              assert.strictEqual(yield* page.evaluate(() => document.title), "Adopted")
+              assert.strictEqual(yield* page.getByRole("button", { name: "Ready" }).count, 1)
+              yield* page.close()
+              assert.isFalse((yield* browser.defaultContext.pages).some((each) => each.id === page.id))
             }).pipe(Effect.provide(backend))
           }),
         timeout
