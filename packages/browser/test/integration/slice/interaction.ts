@@ -2067,6 +2067,72 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           }), timeout)
       }
 
+      for (
+        const [title, html] of [
+          [
+            "a fixed target outside an ancestor scrollport",
+            `<div style="width:100px;height:100px;overflow:auto"><div style="height:1000px"></div><button id="go" style="position:fixed;left:300px;top:300px;width:100px;height:40px">Go</button></div>`
+          ],
+          [
+            "a target inside a scaled scrollport",
+            `<div style="width:200px;height:200px;overflow:auto;transform:scale(2);transform-origin:0 0"><button id="go" style="display:block;margin-top:120px;width:100px;height:40px">Go</button><div style="height:1000px"></div></div>`
+          ]
+        ] as const
+      ) {
+        it.effect(`clicks an explicit position on ${title}`, () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<!doctype html><style>body{margin:0}</style>${html}<output id="out"></output>${recordsClick}`
+            )
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            // Both points are already exposed; an ancestor's unrelated scroll extent must not hide them.
+            const hit = yield* page.evaluateInMainWorld(() => {
+              const rect = document.getElementById("go")!.getBoundingClientRect()
+              return document.elementFromPoint(rect.left + 12, rect.top + 12)?.id
+            })
+            assert.strictEqual(hit, "go")
+            yield* page.locator("#go").click({ position: { x: 10, y: 10 } }).pipe(Deadline.within("1 second"))
+            assert.strictEqual(JSON.parse(yield* page.locator("#out").readText).target, "go")
+          })), timeout)
+      }
+
+      it.effect(
+        "scrolls an explicit position within the exposed part of a clipped frame",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { origin } = yield* site
+            const child = fixtureUrl(
+              origin,
+              `<!doctype html><style>body{margin:0}#s{position:fixed;left:0;top:0;width:200px;height:600px;overflow:auto}#go{width:150px;height:6000px}</style><div id="s"><button id="go">Go</button></div><output id="out"></output>${recordsClick}`
+            )
+            const url = fixtureUrl(
+              origin,
+              `<!doctype html><iframe style="position:fixed;left:0;top:-400px;width:300px;height:600px;border:0" src="${child}"></iframe>`
+            )
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            const frame = page.frame(page.locator("iframe"))
+            const reachable = yield* page.evaluateInMainWorld(() => {
+              const childDocument = document.querySelector("iframe")!.contentDocument!
+              const scroller = childDocument.getElementById("s")!
+              const target = childDocument.getElementById("go")!
+              scroller.scrollTop = 1402
+              const rect = target.getBoundingClientRect()
+              const style = getComputedStyle(target)
+              const x = rect.left + parseFloat(style.borderLeftWidth) + 50
+              const y = rect.top + parseFloat(style.borderTopWidth) + 1900
+              const exposed = y >= 400 && y < 600 && childDocument.elementFromPoint(x, y) === target
+              scroller.scrollTop = 0
+              return exposed
+            })
+            assert.strictEqual(reachable, true)
+            yield* frame.locator("#go").click({ position: { x: 50, y: 1900 } }).pipe(Deadline.within("1 second"))
+            assert.strictEqual(JSON.parse(yield* frame.locator("#out").readText).target, "go")
+          })),
+        timeout
+      )
+
       it.effect(
         "clicks at an explicit position inside an inline ancestor whose overflow has no effect",
         () =>
