@@ -707,6 +707,36 @@ export const tooling = (name: string, backend: Layer.Layer<Browser.Browser, unkn
       )
 
       it.effect(
+        "refuses two beforeunload closes from a cross-site frame in a row",
+        () =>
+          Effect.gen(function*() {
+            if (!(yield* supports("close.runBeforeUnload"))) return
+            const { crossSite } = yield* site
+            const inner =
+              `<button>Edit</button><script>window.addEventListener("beforeunload", (e) => { e.preventDefault(); e.returnValue = "" })</script>`
+            const url = yield* fixture(`<iframe src="${crossSite}/fixture?html=${encodeURIComponent(inner)}"></iframe>`)
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              // A page prompts before unloading only after the user has interacted with it
+              yield* page.anyFrame.getByRole("button", { name: "Edit" }).click()
+              const staying = yield* Dialog.handle(page, Dialog.dismissAll)
+              for (const attempt of ["First", "Second"]) {
+                const canceled = yield* page.close({ runBeforeUnload: true, reason: `${attempt} close refused` }).pipe(
+                  Effect.flip
+                )
+                assert(canceled._tag === "PageError", `${attempt} close: ${String(canceled)}`)
+                assert.strictEqual(canceled.reason._tag, "CloseCanceled", `${attempt} close`)
+                assert.strictEqual((yield* page.status)._tag, "Open")
+              }
+              assert.strictEqual(yield* staying.handled, 2)
+              yield* page.anyFrame.getByRole("button", { name: "Edit" }).pipe(Expect.toBeVisible)
+            }))
+          }),
+        timeout
+      )
+
+      it.effect(
         "navigates right after a refused beforeunload close when the handler accepts the next prompt",
         () =>
           Effect.gen(function*() {
