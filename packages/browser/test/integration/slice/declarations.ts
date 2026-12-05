@@ -18,6 +18,7 @@ import {
   Popup,
   Route,
   UncaughtException,
+  Url,
   UserContext
 } from "@usestrider/browser"
 import * as Cause from "effect/Cause"
@@ -766,6 +767,111 @@ export const declarations = (
             assert.deepStrictEqual(result, ["foo=v2", "1"])
           }))
         }), timeout)
+
+      it.effect("keeps fetch credentials omitted when a continue changes another header", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const context = yield* Browser.newContext()
+            yield* context.cookies.set({ name: "secret", value: "1", scope: { url: origin } })
+            const page = yield* context.newPage
+            yield* page.route(`${origin}/echo*`, () =>
+              Route.continueWith(HttpClientRequest.setHeader("x-other", "1")))
+            const result = yield* run(
+              page,
+              origin,
+              `return fetch('/echo', { credentials: 'omit' }).then(r => r.json()).then(r => r.headers.cookie ?? null)`
+            )
+            assert.strictEqual(result, null)
+          }))
+        }), timeout)
+
+      it.effect("keeps Lax but excludes Strict cookies on a cross-site navigation with changed headers", () =>
+        Effect.gen(function*() {
+          const { crossSite, origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const context = yield* Browser.newContext()
+            yield* context.cookies.set({ name: "lax", value: "1", scope: { url: crossSite }, sameSite: "lax" })
+            yield* context.cookies.set({ name: "strict", value: "1", scope: { url: crossSite }, sameSite: "strict" })
+            const page = yield* context.newPage
+            yield* page.route(`${crossSite}/echo*`, () =>
+              Route.continueWith(HttpClientRequest.setHeader("x-other", "1")))
+            yield* page.goto(fixtureUrl(origin, `<a href="${crossSite}/echo">go</a>`))
+            yield* page.locator("a").click()
+            yield* Expect.that(
+              page.url,
+              Condition.make("at echo", (url) =>
+                url === `${crossSite}/echo`)
+            )
+            const result = yield* page.evaluateInMainWorld(() =>
+              JSON.parse(document.body.textContent!).headers.cookie
+            )
+            assert.strictEqual(result, "lax=1")
+          }))
+        }), timeout)
+
+      // Firefox permits non-Secure cookies in a storage partition.
+      if (name === "Firefox") {
+        it.effect("keeps distinct public-suffix sites separate when a continue changes another header", () =>
+          Effect.gen(function*() {
+            yield* Effect.scoped(Effect.gen(function*() {
+              const server = yield* Effect.acquireRelease(
+                Effect.promise(() =>
+                  new Promise<http.Server>((resolve) => {
+                    const server = http.createServer((request, response) => {
+                      const url = new URL(request.url!, "http://a.co.uk")
+                      if (url.pathname === "/echo") {
+                        response.writeHead(200, {
+                          "content-type": "application/json",
+                          "access-control-allow-origin": "http://a.co.uk",
+                          "access-control-allow-credentials": "true"
+                        })
+                        response.end(JSON.stringify(request.headers.cookie ?? null))
+                      } else {
+                        response.writeHead(200, { "content-type": "text/html" })
+                        response.end(url.searchParams.get("html") ?? "")
+                      }
+                    })
+                    server.listen(0, "127.0.0.1", () =>
+                      resolve(server))
+                  })
+                ),
+                (server) =>
+                  Effect.promise(() =>
+                    new Promise<void>((resolve) => {
+                      server.closeAllConnections()
+                      server.close(() =>
+                        resolve()
+                      )
+                    })
+                  )
+              )
+              const context = yield* Browser.newContext({
+                proxy: { server: `http://127.0.0.1:${(server.address() as net.AddressInfo).port}` }
+              })
+              yield* context.cookies.set({
+                name: "strict",
+                value: "1",
+                scope: { url: "http://b.co.uk" },
+                sameSite: "strict",
+                partitionKey: {
+                  _tag: "Partitioned",
+                  topLevelSite: Url.Site.make("http://a.co.uk"),
+                  crossSiteAncestor: Option.none()
+                }
+              })
+              const page = yield* context.newPage
+              yield* page.route("http://b.co.uk/echo", () =>
+                Route.continueWith(HttpClientRequest.setHeader("x-other", "1")))
+              const result = yield* run(
+                page,
+                "http://a.co.uk",
+                `return fetch('http://b.co.uk/echo', { credentials: 'include' }).then(r => r.json())`
+              )
+              assert.strictEqual(result, null)
+            }))
+          }), timeout)
+      }
 
       it.effect("sends a cross-origin fetch's Origin when a continue removes it", () =>
         Effect.gen(function*() {
