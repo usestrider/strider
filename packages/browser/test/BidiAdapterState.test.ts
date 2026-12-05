@@ -2248,6 +2248,85 @@ describe("BidiAdapter state", () => {
       assert.isEmpty(page.commandNavigations)
     }))
 
+  // Synthetic ordering: the failure is received before the second command even exists. Resolving the
+  // first command's identity later cannot make that second command the cause of its already observed failure.
+  it.effect("keeps a failure received before another command was sent when its reply resolves attribution", () =>
+    Effect.gen(function*() {
+      const first = "http://example.test/refused"
+      const second = "http://example.test/later"
+      const entered = yield* Deferred.make<void>()
+      const release = yield* Deferred.make<void>()
+      let calls = 0
+      const { facts, page, state } = yield* withPage({
+        "browsingContext.navigate": Effect.suspend(() =>
+          ++calls === 1
+            ? Effect.gen(function*() {
+              yield* Deferred.succeed(entered, undefined)
+              yield* Deferred.await(release)
+              return { navigation: "first", url: first }
+            })
+            : Effect.succeed({ navigation: "second", url: second })
+        )
+      })
+      const handlers = Navigation.register(Kit.handlers<State.Event>())
+      const running = yield* Effect.forkChild(
+        Navigation.navigate(state, page.id, first, { referrer: Option.none(), referrerPolicy: Option.none() })
+      )
+      yield* Deferred.await(entered)
+      handlers.apply("browsingContext.navigationFailed", {
+        context: "C1",
+        navigation: "first",
+        url: first,
+        timestamp: 1
+      }, { state })
+      assert.lengthOf(page.pendingTerminals, 1)
+      yield* Navigation.navigate(state, page.id, second, { referrer: Option.none(), referrerPolicy: Option.none() })
+      yield* Deferred.succeed(release, undefined)
+      const failed = yield* Fiber.join(running)
+      yield* state.buffer.flush
+      assert.deepStrictEqual(
+        facts.filter((fact) => fact._tag === "NavigationEnded").filter((fact) => fact.navigation === failed)
+          .map((fact) => fact.outcome._tag),
+        ["Failed"]
+      )
+    }))
+
+  // The terminal handler already recognizes a received 204 as NoContent, including before fetchError arrives.
+  it.effect("keeps a 204 navigation's no-content outcome while another command waits to start", () =>
+    Effect.gen(function*() {
+      const url = "http://example.test/204"
+      const { facts, page, state } = yield* withPage({
+        "browsingContext.navigate": { navigation: "later", url: "http://example.test/later" }
+      })
+      const handlers = Network.register(Navigation.register(Kit.handlers<State.Event>()))
+      const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+      const info = { context: "C1", navigation: "first", url, timestamp: 1 }
+      event("browsingContext.navigationStarted", info)
+      const first = state.navigations.get("first")!.id
+      const request = {
+        ...info,
+        redirectCount: 0,
+        isBlocked: false,
+        request: { request: "request", url, method: "GET", headers: [], destination: "document", bodySize: 0 }
+      }
+      event("network.beforeRequestSent", request)
+      event("network.responseStarted", {
+        ...request,
+        response: { url, status: 204, statusText: "", protocol: "HTTP/1.1", headers: [], fromCache: false }
+      })
+      yield* Navigation.navigate(state, page.id, "http://example.test/later", {
+        referrer: Option.none(),
+        referrerPolicy: Option.none()
+      })
+      event("browsingContext.navigationFailed", { ...info, timestamp: 2 })
+      yield* state.buffer.flush
+      assert.deepStrictEqual(
+        facts.filter((fact) => fact._tag === "NavigationEnded").filter((fact) => fact.navigation === first)
+          .map((fact) => fact.outcome._tag),
+        ["NoContent"]
+      )
+    }))
+
   // Reduced from Firefox 158 navigating twice to the same fixture before its first load:
   // the delayed load names A before A starts, B commits, and the successful command replies with A.
   it.effect("correlates an early stale load when the replacement commits and the command replies with the first identity", () =>
