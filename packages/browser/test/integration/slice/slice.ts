@@ -540,6 +540,23 @@ root.querySelector("#inner").attachShadow({mode:"open"}).innerHTML = "<button>Ne
           }))
         }), timeout)
 
+      it.effect("clips display: contents viewport ratios through a child iframe", () =>
+        Effect.gen(function*() {
+          const url = yield* fixture(
+            `<iframe style="position:absolute;top:3000px" srcdoc='<span id="go" style="display:contents">hello</span><span id="boxed">hello</span>'></iframe>`
+          )
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            const frame = page.frame(page.locator("iframe"))
+            yield* frame.locator("#boxed").pipe(
+              Expect.toBeInViewport({ inViewport: false }),
+              Deadline.within("1 second")
+            )
+            yield* frame.locator("#go").pipe(Expect.toBeInViewport({ inViewport: false }), Deadline.within("1 second"))
+          }))
+        }), timeout)
+
       it.effect("reports viewport ratio and match cardinality as typed expectation evidence", () =>
         Effect.gen(function*() {
           const url = yield* fixture(`<div class="box" style="width:100px;height:100px"></div><div class="box"></div>`)

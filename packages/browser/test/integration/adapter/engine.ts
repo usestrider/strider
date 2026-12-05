@@ -3192,6 +3192,81 @@ export const engine = (backend: Backend) =>
             assert(response._tag === "Ready", JSON.stringify(response))
           }), timeout)
 
+        for (
+          const [name, html, inViewport] of [
+            [
+              "ignores overflow on a boxless ancestor",
+              "<div style=\"display:contents;overflow:hidden\"><span id=\"go\" style=\"display:contents\">hello</span></div>",
+              true
+            ],
+            [
+              "clips only the overflow axis",
+              "<div style=\"width:50px;height:20px;overflow-x:clip;overflow-y:visible\"><span id=\"go\" style=\"display:contents\"><span style=\"display:block;position:relative;top:60px;width:20px;height:20px\">text</span></span></div>",
+              true
+            ],
+            [
+              "preserves a fixed child escaping overflow",
+              "<div style=\"width:50px;height:20px;overflow:hidden\"><span id=\"go\" style=\"display:contents\"><span style=\"position:fixed;left:100px;top:100px\">hello</span></span></div>",
+              true
+            ],
+            [
+              "counts ancestor clip paths",
+              "<div style=\"clip-path:inset(100%)\"><span id=\"go\" style=\"display:contents\">hello</span></div>",
+              false
+            ]
+          ] as const
+        ) {
+          it.effect(`display: contents viewport ${name}`, () =>
+            Effect.gen(function*() {
+              const { send } = yield* open(backend, html)
+              const response = yield* send({
+                op: "expect",
+                steps: [{ _tag: "Css", selector: "#go" }],
+                expectation: { _tag: "Viewport", ratio: 0, inViewport },
+                cap: 50
+              })
+              assert(response._tag === "Expected" && response.passed, JSON.stringify(response))
+            }), timeout)
+        }
+
+        it.effect("scrolls past an empty boxed child to display: contents text", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              "<div style=\"padding-top:3000px\"><span id=\"go\" style=\"display:contents\"><span style=\"position:absolute;top:0;left:0;width:0;height:0\"></span>hello</span></div>"
+            )
+            const response = yield* send(point(0))
+            assert(response._tag === "Ready", JSON.stringify(response))
+          }), timeout)
+
+        it.effect("scrolls display: contents text in a rotated scroller", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              "<div style=\"position:absolute;top:20px;left:220px;width:200px;height:80px;overflow:auto;transform:rotate(90deg);transform-origin:top left\"><div style=\"height:1000px\"></div><span id=\"go\" style=\"display:contents\">hello</span><div style=\"height:1000px\"></div></div>"
+            )
+            const response = yield* send(point(0))
+            assert(response._tag === "Ready", JSON.stringify(response))
+          }), timeout)
+
+        it.effect("measures nested slotted display: contents with wrapped text and boxed children", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              "<div id=\"host\" style=\"width:100px\">one two three four five six <b>boxed</b></div>",
+              `() => { document.getElementById('host').attachShadow({mode:'open'}).innerHTML = '<span id="go" style="display:contents"><span style="display:contents"><slot></slot></span></span>' }`
+            )
+            const response = yield* send(point(0))
+            assert(response._tag === "Ready", JSON.stringify(response))
+            const viewport = yield* send({
+              op: "expect",
+              steps: [{ _tag: "Css", selector: "#go" }],
+              expectation: { _tag: "Viewport", ratio: 1, inViewport: true },
+              cap: 50
+            })
+            assert(viewport._tag === "Expected" && viewport.passed, JSON.stringify(viewport))
+          }), timeout)
+
         it.effect("does not count a hidden slot's text as visible display: contents", () =>
           Effect.gen(function*() {
             const { send } = yield* open(
