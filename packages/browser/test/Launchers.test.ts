@@ -333,7 +333,7 @@ describe("Chromium launcher", () => {
               ChromiumLauncher.launchWithPort({
                 executablePath: "/fake/chromium",
                 userDataDir: "/fake/profile",
-                timeout: exited ? undefined : "10 seconds"
+                timeout: "10 seconds"
               }).pipe(
                 Effect.andThen(Effect.die("An endpoint was never published"))
               ))
