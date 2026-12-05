@@ -108,6 +108,32 @@ const surfaces = (error: unknown) => {
   return { failure, printed }
 }
 
+describe("the error-surface assertions cover identifying fields", () => {
+  it.effect("checks StrictViolation's numeric match count", () =>
+    Effect.gen(function*() {
+      const { expected } = yield* reasonOf("LocatorError", Strider.Locator.StrictViolation as ReasonClass)
+      assert.isTrue(expected.some(({ name }) => name === "count"), "a message dropping count must fail")
+    }))
+})
+
+describe("a public operation's watched data stays out of printed timeouts", () => {
+  for (const observed of [{ _tag: "private customer status" }, Option.some("private customer status")]) {
+    it.effect(`leaves the user value tagged ${observed._tag} in last only`, () =>
+      Effect.gen(function*() {
+        const error = yield* Effect.flip(
+          Strider.Operation.fn("Test.watch")(function*() {
+            yield* Strider.Operation.observe(observed)
+            return yield* Strider.Operation.bound(Effect.never)
+          }, Deadline.within("10 millis"))()
+        )
+        assert.deepStrictEqual(Option.map(error.last, ({ value }) => value), Option.some(observed))
+        const { failure, printed } = surfaces(error)
+        assert.strictEqual(failure.message, "Test.watch timed out while waitingForCondition")
+        assert.strictEqual(printed, "Timeout: Test.watch timed out while waitingForCondition")
+      }))
+  }
+})
+
 describe("every module error's reason reaches the toolkit and the CLI", () => {
   it("finds the errors from the exports", () => {
     assert.isAtLeast(errors.length, 20)
