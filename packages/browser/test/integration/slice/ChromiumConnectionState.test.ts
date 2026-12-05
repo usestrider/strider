@@ -26,7 +26,11 @@ const serve = Effect.acquireRelease(
     const server = http.createServer((request, response) => {
       const sw = request.url === "/sw.js"
       response.writeHead(200, { "content-type": sw ? "text/javascript" : "text/html", "cache-control": "no-store" })
-      response.end(sw ? "self.addEventListener('install', () => self.skipWaiting())" : "<title>worker</title>")
+      response.end(
+        sw
+          ? "self.addEventListener('install', () => self.skipWaiting()); self.addEventListener('message', e => { e.source.postMessage('busy'); while (true) {} })"
+          : "<title>worker</title>"
+      )
     })
     server.listen(0, "127.0.0.1", () => resume(Effect.succeed(server)))
   }),
@@ -82,29 +86,52 @@ const raw = (
 describe("connecting to a Chromium that has a service worker", () => {
   // A service worker registered before Strider connects, with no other client attached, is the default context's
   // as soon as the connection is made
-  it.live("a connection lists the default context's service worker at once", () =>
-    Effect.gen(function*() {
-      const origin = yield* serve
-      const { endpoint } = yield* startable.start
-      const created = yield* raw(endpoint, [{ method: "Target.createTarget", params: { url: "about:blank" } }])
-      const registered = yield* raw(endpoint, [
-        { method: "Target.attachToTarget", params: { targetId: created[0].targetId, flatten: true } },
-        { method: "Page.enable", session: true },
-        { method: "Page.navigate", params: { url: origin }, session: true, until: "Page.loadEventFired" },
-        {
-          method: "Runtime.evaluate",
-          params: {
-            expression:
-              "navigator.serviceWorker.register('/sw.js').then(() => navigator.serviceWorker.ready).then(() => 'ready')",
-            awaitPromise: true
-          },
-          session: true
-        }
-      ])
-      assert.strictEqual(registered[3].result.value, "ready", "the service worker is active")
-      const attached = Chromium.layerConnect(endpoint).pipe(Layer.provide(NodeSocket.layerWebSocketConstructor))
-      const browser = Context.get(yield* Layer.build(attached), Browser.Browser)
-      const workers = yield* browser.defaultContext.workers
-      assert.lengthOf(workers, 1, "the connection lists it")
-    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)), 60_000)
+  for (const busy of [false, true]) {
+    it.live(
+      busy
+        ? "connecting completes when an existing service worker is busy"
+        : "a connection lists the default context's service worker at once",
+      () =>
+        Effect.gen(function*() {
+          const origin = yield* serve
+          const { endpoint } = yield* startable.start
+          const created = yield* raw(endpoint, [{ method: "Target.createTarget", params: { url: "about:blank" } }])
+          const registered = yield* raw(endpoint, [
+            { method: "Target.attachToTarget", params: { targetId: created[0].targetId, flatten: true } },
+            { method: "Page.enable", session: true },
+            { method: "Page.navigate", params: { url: origin }, session: true, until: "Page.loadEventFired" },
+            {
+              method: "Runtime.evaluate",
+              params: {
+                expression:
+                  "navigator.serviceWorker.register('/sw.js').then(() => navigator.serviceWorker.ready).then(() => 'ready')",
+                awaitPromise: true
+              },
+              session: true
+            }
+          ])
+          assert.strictEqual(registered[3].result.value, "ready", "the service worker is active")
+          if (busy) {
+            const started = yield* raw(endpoint, [
+              { method: "Target.attachToTarget", params: { targetId: created[0].targetId, flatten: true } },
+              {
+                method: "Runtime.evaluate",
+                params: {
+                  expression:
+                    "new Promise(resolve => { navigator.serviceWorker.addEventListener('message', () => resolve('busy'), { once: true }); navigator.serviceWorker.ready.then(r => r.active.postMessage('start')) })",
+                  awaitPromise: true
+                },
+                session: true
+              }
+            ])
+            assert.strictEqual(started[1].result.value, "busy", "the worker entered its busy handler")
+          }
+          const attached = Chromium.layerConnect(endpoint).pipe(Layer.provide(NodeSocket.layerWebSocketConstructor))
+          const browser = Context.get(yield* Layer.build(attached).pipe(Effect.timeout("3 seconds")), Browser.Browser)
+          const workers = yield* browser.defaultContext.workers
+          assert.lengthOf(workers, 1, "the connection lists it")
+        }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+      60_000
+    )
+  }
 })
