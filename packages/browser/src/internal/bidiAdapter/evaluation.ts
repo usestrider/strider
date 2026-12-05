@@ -183,6 +183,16 @@ const frameOf = (state: State, realm: RealmEntry): Option.Option<L1Target.Naviga
 /** The suffix Firefox gives the URL of code run by `eval`, `Function`, or the like. */
 const introduced = / line \d+ > \w+$/
 
+/**
+ * The name an evaluation's code is given with a `sourceURL` comment. Without one, Firefox names its frames by the
+ * document's URL, and gives no way to tell them from the document's own.
+ */
+const evaluationUrl = "__strider_evaluation__"
+
+/** A frame's URL, or none for code that has no URL of its own: an evaluation's, or code run by `eval` or the like. */
+const ownUrl = <F extends { readonly url: string }>(frame: F): F =>
+  frame.url === evaluationUrl || introduced.test(frame.url) ? { ...frame, url: "" } : frame
+
 export const register = (handlers: Kit.Handlers<Event>) =>
   handlers
     .on(Script.realmCreated, (params, { state }) => {
@@ -274,11 +284,9 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       const realm = state.realms.get(params.source.realm)
       const navigable = navigableOf(state, params.source.context)
       // BiDi's frames name no script. Firefox names code run by `eval` or `Function` by the script that ran it
-      // (`https://example.com/ line 1 > eval`), which is not the code's own URL
-      const stackTrace = Kit.stackFrames(
-        params.stackTrace?.callFrames.map((frame) => introduced.test(frame.url) ? { ...frame, url: "" } : frame),
-        0
-      )
+      // (`https://example.com/ line 1 > eval`), which is not the code's own URL, and an evaluation's code by the
+      // name Strider gave it
+      const stackTrace = Kit.stackFrames(params.stackTrace?.callFrames.map(ownUrl), 0)
       const location = Kit.topLocation(stackTrace)
       const origin: L1Target.EventOrigin = navigable !== undefined
         ? { _tag: "Page", page: navigable.page.id }
@@ -405,7 +413,8 @@ export const evaluate = Effect.fnUntraced(function*(state: State, id: L1Target.R
   // Firefox may never answer an awaited promise in a destroyed realm. End the call
   // through the model lifecycle; interrupting send preserves protocol late-reply cleanup.
   const reply = yield* state.send(Script.callFunction({
-    functionDeclaration: call.functionDeclaration,
+    // Named, so its frames have the declaration's own lines and columns and can be told from the document's
+    functionDeclaration: `${call.functionDeclaration}\n/*# sourceURL=${evaluationUrl} */`,
     awaitPromise: call.awaitPromise,
     target: { realm: realm.bidi },
     arguments: args,
@@ -444,11 +453,28 @@ export const evaluate = Effect.fnUntraced(function*(state: State, id: L1Target.R
       _tag: "Exception",
       text: details.text,
       exception: toRemote(state, details.exception, realm, false),
-      stack: Option.none()
+      stack: details.exception.type === "error"
+        ? Option.some(Kit.v8Stack(details.text, Kit.stackFrames(ownFrames(call, details.stackTrace.callFrames), 0)))
+        : Option.none()
     } satisfies Adapter.RemoteResult
   }
   return { _tag: "Value", value: toRemote(state, reply.result, realm, keep) } satisfies Adapter.RemoteResult
 })
+
+/**
+ * The frames of a thrown error, without the last one when it is Firefox's own call of the declaration: unnamed, in
+ * the evaluation's code, on the line after the declaration's last, where the `sourceURL` comment is.
+ */
+const ownFrames = (
+  call: Adapter.EvaluationCall,
+  frames: ReadonlyArray<Script.StackFrame>
+): ReadonlyArray<Script.StackFrame> => {
+  const last = frames.at(-1)
+  const lastLine = call.functionDeclaration.split("\n").length - 1
+  const own = last !== undefined && last.functionName === "" && last.url === evaluationUrl &&
+    last.lineNumber >= lastLine
+  return (own ? frames.slice(0, -1) : frames).map(ownUrl)
+}
 
 /** A realm's handles go in one command (QUIRKS.md, Q132). */
 export const releaseHandles = (state: State, list: ReadonlyArray<Adapter.HandleId>) =>
