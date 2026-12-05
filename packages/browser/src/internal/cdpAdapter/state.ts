@@ -114,6 +114,11 @@ export interface TargetEntry {
    * for its main script, paused on the session of the frame that made it, waits on it (`Obligations`).
    */
   interceptsWritten?: Deferred.Deferred<void> | undefined
+  /**
+   * For a service worker: set once its version turned redundant and Strider detached from it, so Chromium can end
+   * it. Its realm then ends when Chromium destroys its target, not when its session ends (`releasedWorkers`).
+   */
+  released?: boolean | undefined
   /** The intercept patterns last applied, so a change is applied once. */
   intercepts: string
   /**
@@ -536,6 +541,8 @@ export interface State extends Kit.Ending {
   readonly pressedIn: Map<L1Target.NavigableId, ReadonlyArray<FrameEntry>>
   /** A worker no page owns belongs to the context its target names. */
   readonly workerContexts: Map<TargetEntry, ContextEntry>
+  /** Service workers Strider detached from once redundant, by target id, until Chromium destroys them. */
+  readonly releasedWorkers: Map<string, TargetEntry>
   /** Targets attached now existed before the connection: they are adopted. */
   attachedAtConnect: boolean
   defaultUserAgent: string
@@ -616,6 +623,7 @@ export const make = (options: {
     pointerOn: new Map(),
     escapeCanceled: new Set(),
     workerContexts: new Map(),
+    releasedWorkers: new Map(),
     attachedAtConnect: true,
     defaultUserAgent: "",
     launchProxy: false

@@ -213,7 +213,14 @@ const interceptsWritten = (target: TargetEntry): void => {
 /** A session ended: its target's realms end, and a page's session takes the page with it. */
 export const ended = (state: State, session: ProtocolClient.Session, reason: Protocol.SessionEnded) => {
   const target = state.targets.get(session)
-  if (target === undefined || target.ended) return
+  if (target === undefined) {
+    // The browser's session ended: so did every service worker Strider let go of
+    if (session.key === undefined) {
+      for (const worker of Array.from(state.releasedWorkers.values())) workerDestroyed(state, worker, Kit.closed(state))
+    }
+    return
+  }
+  if (target.ended) return
   target.ended = true
   release(target)
   interceptsWritten(target)
@@ -232,6 +239,11 @@ export const ended = (state: State, session: ProtocolClient.Session, reason: Pro
   }
   state.targets.delete(session)
   if (state.targetsById.get(target.targetId) === target) state.targetsById.delete(target.targetId)
+  // A service worker Strider let go of runs until Chromium ends it, which `Target.targetDestroyed` reports
+  if (target.released === true && reason.why === "detached") {
+    state.releasedWorkers.set(target.targetId, target)
+    return
+  }
   state.workerContexts.delete(target)
   const page = target.kind === "page" ? target.page : undefined
   const why: L1Target.CloseReason | undefined = page === undefined
@@ -267,6 +279,15 @@ export const ended = (state: State, session: ProtocolClient.Session, reason: Pro
     }
     default:
       return
+  }
+}
+
+/** A service worker Strider let go of has ended: its realm ends with it. */
+const workerDestroyed = (state: State, target: TargetEntry, why: L1Target.CloseReason) => {
+  state.releasedWorkers.delete(target.targetId)
+  state.workerContexts.delete(target)
+  for (const realm of Array.from(state.realms.values())) {
+    if (realm.target === target) removeRealm(state, realm, why)
   }
 }
 
@@ -521,8 +542,32 @@ const workerGate = Effect.fnUntraced(function*(state: State, target: TargetEntry
     concurrency: "unbounded",
     discard: true
   }).pipe(Effect.ensuring(written), Effect.ignore)
+  if (target.kind === "service_worker") yield* Effect.forkIn(releaseWhenRedundant(state, target), state.cleanupScope)
   return { through: 0, apply: Effect.void } satisfies ProtocolClient.Synced
 })
+
+// Resolves once the service worker's own version is redundant: unregistered with no page left to control, or
+// replaced by a newer version
+const whenRedundant = "new Promise((resolve) => { const version = self.serviceWorker; " +
+  "const check = () => { if (version.state === 'redundant') resolve(); }; " +
+  "version.addEventListener('statechange', check); check(); })"
+
+// Chromium doesn't end a service worker while a session is attached to it, even once its version is redundant and
+// nothing can use it again: Strider lets go of the worker then, and Chromium ends it at once (recorded on
+// Chromium 155). The worker's realm ends when Chromium destroys its target, not when Strider detaches (`ended`).
+// A worker that still controls a page isn't redundant, so it stays attached.
+const releaseWhenRedundant = (state: State, target: TargetEntry) =>
+  Runtime.evaluate({ expression: whenRedundant, awaitPromise: true }).pipe(
+    Protocol.on(target.session),
+    Effect.andThen(Effect.suspend(() => {
+      if (target.ended || target.session.key === undefined) return Effect.void
+      target.released = true
+      return Target.detachFromTarget({ sessionId: Target.SessionID.make(target.session.key) }).pipe(
+        Protocol.on(state.root())
+      )
+    })),
+    Effect.ignore
+  )
 
 // Ordinary contexts share the original gates. Only an opted-in context gets own gate properties.
 ContextEntry.prototype.gate = gate
@@ -595,6 +640,17 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     .on(Target.attachedToTarget, (params, { state, target }) => attached(state, target, params))
     // The session's own end, delivered by `ended`, carries everything
     .on(Target.detachedFromTarget, () => {})
+    // Discovery reports only service workers: one Strider let go of has ended. One destroyed before its detach
+    // reached Strider ends with its session.
+    .on(Target.targetDestroyed, (params, { state }) => {
+      const released = state.releasedWorkers.get(params.targetId)
+      if (released !== undefined) {
+        workerDestroyed(state, released, state.browserEnd ?? new L1Target.RealmDestroyed({}))
+        return
+      }
+      const target = state.targetsById.get(params.targetId)
+      if (target?.released === true) target.released = false
+    })
     // A dedicated worker paused before its first script by its gate's breakpoint: its init scripts run, and it
     // goes on
     .on(Debugger.paused, (params, { state, target }) => {

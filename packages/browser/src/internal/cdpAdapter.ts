@@ -401,6 +401,11 @@ export const connect: (
       }
     })
     yield* Declare.applyDownloads(state, defaultEntry).pipe(Effect.ignore)
+    // Reports when Chromium ends a service worker Strider has let go of (`Targets.ended`); no other target
+    yield* Target.setDiscoverTargets({ discover: true, filter: [{ type: "service_worker" }, { exclude: true }] }).pipe(
+      Protocol.on(root),
+      Effect.catch(failConnect)
+    )
     yield* Target.setAutoAttach({
       autoAttach: true,
       waitForDebuggerOnStart: options.ownership === "launched",

@@ -204,6 +204,11 @@ one it's `Unsupported`.
 
 **Cross-site frames render only in view,** so actions scroll each iframe into view first.
 
+**A service worker ends once nothing can use it.** Chromium keeps a worker running while a debugger is attached,
+so Strider lets go of a service worker once its registration is gone, by `unregister()` or a newer version taking its
+place, and its [`closed`](/docs/api/browser/BrowserWorker#ObservedBrowserWorker.closed) completes when Chromium ends it. A
+worker that still controls a page runs until that page leaves it.
+
 **`console.timeLog` reads as `log`.** Chromium sends it as a plain message, so its
 [`method`](/docs/events/console) is `log`. `countReset`, `timeLog`, and `timeEnd` of a counter or timer that doesn't
 exist come as a warning, so they read as `warn`, and `countReset` of one that exists sends nothing. The capability

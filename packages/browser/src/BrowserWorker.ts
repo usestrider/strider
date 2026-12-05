@@ -8,6 +8,10 @@
  * to its context. Shared and service workers are reported on Chromium only; asking for them on Firefox or WebKit
  * fails with `Unsupported` (`workers.shared`, `workers.service`).
  *
+ * A service worker lives until the browser ends it. Once its registration is gone, or a newer version replaces it,
+ * Strider lets go of it, so Chromium can end it and its `closed` gives the reason; one that still controls a page
+ * keeps running until that page leaves it, as the Service Workers specification has it.
+ *
  * @stability unstable
  * @since 0.1.0
  */
