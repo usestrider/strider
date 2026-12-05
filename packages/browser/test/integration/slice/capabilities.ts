@@ -101,6 +101,16 @@ export const keepsCutOffDocumentBody: Readonly<Record<"Chromium" | "Firefox" | "
 }
 
 /**
+ * Whether a backend keeps the body of a response served from the browser's cache: Firefox keeps none, and
+ * `network.getData` has no data for it, though a collector covers the page.
+ */
+export const keepsCachedResponseBody: Readonly<Record<"Chromium" | "Firefox" | "WebKit", boolean>> = {
+  Chromium: true,
+  Firefox: false,
+  WebKit: true
+}
+
+/**
  * How a backend that reports `input.fractionalPointer` as partial places a fractional pointer position: Firefox
  * rounds to the nearest whole pixel, and launched WebKit truncates the fraction.
  */

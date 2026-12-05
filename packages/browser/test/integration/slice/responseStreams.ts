@@ -10,7 +10,7 @@ import * as Option from "effect/Option"
 import * as Result from "effect/Result"
 import * as Stream from "effect/Stream"
 import * as http from "node:http"
-import { supports } from "./capabilities.ts"
+import { keepsCachedResponseBody, supports } from "./capabilities.ts"
 import * as SharedContext from "./sharedContext.ts"
 
 const timeout = 60_000
@@ -109,7 +109,7 @@ export const responseStreams = (name: string, backend: Layer.Layer<Browser.Brows
       )
 
       it.effect(
-        "reads the body of a stylesheet a reload serves from the browser's cache, or says why it can't",
+        "reads the body of a stylesheet a reload serves from the browser's cache, or refuses it where none is kept",
         () =>
           Effect.gen(function*() {
             const { page, served } = yield* open()
@@ -118,14 +118,15 @@ export const responseStreams = (name: string, backend: Layer.Layer<Browser.Brows
             yield* page.reload({ waitUntil: "load" })
             const response = yield* Effect.result(next)
             assert.strictEqual(served.stylesheets(), 1, "the reload took the stylesheet from the cache")
-            // Firefox emits the cached response's events but keeps no body for it, whatever collects: nothing was
-            // evicted, so the failure must not say so
-            if (Result.isFailure(response)) {
-              assert.instanceOf(response.failure, NetworkResponse.ResponseError)
-              assert.notDeepInclude(response.failure.reason, { _tag: "BodyUnavailable", why: "evicted" })
-            } else {
+            if (keepsCachedResponseBody[name as keyof typeof keepsCachedResponseBody]) {
+              assert(Result.isSuccess(response), `read the body: ${Result.isFailure(response) ? response.failure : ""}`)
               assert.strictEqual(response.success.status, 200)
               assert.strictEqual(response.success.body, "body { color: red }")
+            } else {
+              // Nothing was evicted: the browser kept no body for a response its cache served
+              assert(Result.isFailure(response), "the body of a cached response is refused")
+              assert.instanceOf(response.failure, NetworkResponse.ResponseError)
+              assert.deepInclude(response.failure.reason, { _tag: "BodyUnavailable", why: "notCollected" })
             }
           }),
         timeout
