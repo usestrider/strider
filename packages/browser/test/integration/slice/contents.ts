@@ -5249,6 +5249,40 @@ export const contents = (
           assert.strictEqual(yield* page.readHtml({ includeShadow: true }), html)
         }), timeout)
 
+      for (const patch of ["Node", "NodeList iterator"] as const) {
+        it.effect(`readHtml ignores page patches to ${patch}`, () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            const page = yield* SharedContext.newPage
+            yield* page.goto(fixtureUrl(origin, `<div>hello</div>`), { waitUntil: "load" })
+            const expected = yield* page.readHtml()
+            yield* page.evaluateInMainWorld((patch) => {
+              const target = patch === "Node" ? globalThis : NodeList.prototype
+              const key = patch === "Node" ? "Node" : Symbol.iterator
+              const descriptor = Object.getOwnPropertyDescriptor(target, key)!
+              Object.defineProperty(globalThis, "restoreHtmlTraversal", {
+                configurable: true,
+                value: () => {
+                  Object.defineProperty(target, key, descriptor)
+                  Reflect.deleteProperty(globalThis, "restoreHtmlTraversal")
+                }
+              })
+              Object.defineProperty(target, key, {
+                ...descriptor,
+                value: patch === "Node" ? { ELEMENT_NODE: -1 } : function*() {}
+              })
+            }, patch)
+            const result = yield* page.readHtml().pipe(
+              Effect.ensuring(
+                page.evaluateInMainWorld(() => {
+                  ;(globalThis as unknown as { restoreHtmlTraversal: () => void }).restoreHtmlTraversal()
+                }).pipe(Effect.orDie)
+              )
+            )
+            assert.strictEqual(result, expected)
+          }), timeout)
+      }
+
       it.effect("readHtml includes open roots in template contents and cloned shadow trees", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
