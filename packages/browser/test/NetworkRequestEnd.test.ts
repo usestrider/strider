@@ -153,6 +153,24 @@ describe("NetworkRequestEnd", () => {
 })
 
 describe("NetworkRequest.end", () => {
+  it.effect("does not say a received response never arrived when the connection closes before the end", () =>
+    Effect.gen(function*() {
+      const { fold, page, send, respond } = yield* setup()
+      const request = yield* send("responded")
+      yield* respond(request, 200)
+      const response = yield* NetworkRequest.response(page, request)
+      assert.isTrue(Option.isSome(yield* response))
+      const end = yield* NetworkRequest.end(page, request)
+      yield* fold.loseConnection(new Target.ConnectionLost({}))
+      const error = yield* Effect.flip(end)
+      assert.strictEqual(error._tag, "RequestError")
+      if (error._tag !== "RequestError") return
+      assert.strictEqual(error.reason._tag, "ResponseUnavailable")
+      if (error.reason._tag !== "ResponseUnavailable") return
+      assert.strictEqual(error.reason.why, "targetClosed")
+      assert.notInclude(error.reason.hint, "before a response arrived")
+    }).pipe(Effect.scoped))
+
   it.effect("gives an ended hop's end at once", () =>
     Effect.gen(function*() {
       const { page, send, respond, finish } = yield* setup()
