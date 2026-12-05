@@ -6,6 +6,7 @@
 import * as NodeServices from "@effect/platform-node/NodeServices"
 import { assert, describe, layer } from "@effect/vitest"
 import { AutoResolution, Browser, Dialog, Expect, FileChooser, FileInput, Route } from "@usestrider/browser"
+import { SocketConnector } from "@usestrider/browser/protocol"
 import { WebKit } from "@usestrider/browser/webkit"
 import * as Cause from "effect/Cause"
 import * as Deferred from "effect/Deferred"
@@ -22,9 +23,11 @@ import * as Random from "effect/Random"
 import * as Redacted from "effect/Redacted"
 import { createServer, type Server, type Socket } from "node:net"
 import * as BrowserImpl from "../../src/internal/browser.ts"
+import * as GVariant from "../../src/internal/gvariant.ts"
 import * as Launch from "../../src/internal/launch.ts"
 import * as WebKitAdapter from "../../src/internal/webkitAdapter.ts"
 import * as WebKitAutomation from "../../src/internal/webkitAutomation.ts"
+import * as InspectorSocket from "../../src/internal/webkitInspectorSocket.ts"
 import { site } from "./adapter/harness.ts"
 import { webkitgtk } from "./browsers.ts"
 import { socketConnector } from "./sockets.ts"
@@ -145,6 +148,78 @@ const silentListenerCases = [
 
 describe("Stock WebKit, launched in automation mode", () => {
   layer(NodeServices.layer, { excludeTestServices: true, timeout })((it) => {
+    it.effect("hides every unlisted startup window in a context launched with a URL", () =>
+      Effect.gen(function*() {
+        yield* useXvfb()
+        const served = yield* site
+        const base = yield* Layer.build(socketConnector)
+        const sockets = yield* Effect.provide(SocketConnector.SocketConnector, base)
+        const sessions: Array<{ first: Array<string>; hidden: Array<string> }> = []
+        const observed: SocketConnector.SocketConnector = {
+          connect: Effect.fnUntraced(function*(endpoint) {
+            const connection = yield* sockets.connect(endpoint)
+            const session = { first: [] as Array<string>, hidden: [] as Array<string> }
+            sessions.push(session)
+            const requests = new Map<number, { method: string; params: { handle?: string } }>()
+            const read = InspectorSocket.makeFrameReader()
+            const write: typeof connection.write = (chunk) => {
+              if (chunk instanceof Uint8Array) {
+                const nul = chunk.indexOf(0, 5)
+                if (new TextDecoder().decode(chunk.subarray(5, nul)) === "SendMessageToBackend") {
+                  const values = GVariant.decode("(tts)", chunk.subarray(nul + 1), true) as ReadonlyArray<
+                    GVariant.Value
+                  >
+                  const message = JSON.parse(values[2] as string)
+                  requests.set(message.id, message)
+                }
+              }
+              return connection.write(chunk)
+            }
+            return {
+              ...connection,
+              write,
+              writeAll: (chunks) => Effect.forEach(chunks, write, { discard: true }),
+              pull: connection.pull.pipe(Effect.tap((chunk) =>
+                Effect.sync(() => {
+                  for (
+                    const frame of chunk.flatMap((part) =>
+                      read(typeof part === "string" ? new TextEncoder().encode(part) : part)
+                    )
+                  ) {
+                    if (frame._tag !== "SendMessageToFrontend") continue
+                    const message = JSON.parse(frame.message)
+                    const request = requests.get(message.id)
+                    if (message.result === undefined || request === undefined) continue
+                    if (request.method === "Automation.getBrowsingContexts" && session.first.length === 0) {
+                      session.first = message.result.contexts.map((context: { handle: string }) => context.handle)
+                    }
+                    if (request.method === "Automation.hideWindowOfBrowsingContext") {
+                      session.hidden.push(request.params.handle!)
+                    }
+                  }
+                })
+              ))
+            }
+          })
+        }
+        yield* Effect.gen(function*() {
+          const context = yield* Browser.newContext()
+          assert.deepStrictEqual(yield* context.pages, [])
+          const session = sessions[1]!
+          assert.isNotEmpty(session.first, "the context process must report its startup window")
+          // All its startup windows are absent from context.pages, so none may remain visible to the user.
+          for (const handle of session.first) assert.include(session.hidden, handle)
+        }).pipe(Effect.provide(
+          WebKit.layer({
+            executablePath: webkitgtk.executable,
+            args: [served.origin]
+          }).pipe(Layer.provide(Layer.mergeAll(
+            NodeServices.layer,
+            Layer.succeed(SocketConnector.SocketConnector, observed)
+          )))
+        ))
+      }).pipe(Effect.scoped), timeout)
+
     it.effect(
       "reports refusal when a chooser's input cannot be identified",
       () =>

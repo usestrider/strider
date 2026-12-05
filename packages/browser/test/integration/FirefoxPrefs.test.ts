@@ -26,6 +26,26 @@ describe("Firefox launch preferences", () => {
           Effect.map((ratio) => assert.strictEqual(ratio, 1.5))
         ), timeout)
 
+      it.effect("keeps a retained profile's session-restore and homepage preferences", () =>
+        Effect.gen(function*() {
+          const fs = yield* FileSystem.FileSystem
+          const profile = yield* fs.makeTempDirectoryScoped({ prefix: "strider-firefox-startup-" })
+          // Firefox's settings UI saves these in prefs.js, not user.js.
+          yield* fs.writeFileString(
+            `${profile}/prefs.js`,
+            [
+              `user_pref("browser.startup.page", 3);`,
+              `user_pref("browser.startup.homepage", "https://example.com/");`
+            ].join("\n")
+          )
+          yield* devicePixelRatio.pipe(
+            Effect.provide(Firefox.layer({ executablePath: firefox.executable, userDataDir: profile }))
+          )
+          const saved = yield* fs.readFileString(`${profile}/prefs.js`)
+          assert.include(saved, `user_pref("browser.startup.page", 3);`)
+          assert.include(saved, `user_pref("browser.startup.homepage", "https://example.com/");`)
+        }).pipe(Effect.scoped), timeout)
+
       it.effect("sets the caller's preferences in a profile directory of the caller's", () =>
         Effect.gen(function*() {
           const fs = yield* FileSystem.FileSystem
