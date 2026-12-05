@@ -236,6 +236,13 @@ export class NetworkResponse extends Schema.Class<NetworkResponse>("@usestrider/
  * `body` is what the subscription's decoder produced. It's also an `HttpIncomingMessage`, so Effect's decoders
  * can read its bytes again.
  *
+ * **Gotchas**
+ *
+ * On Firefox and WebKit, a textual response's body, such as JavaScript or HTML, is the text the browser decoded, so
+ * bytes that aren't valid text in its encoding aren't returned exactly: Firefox gives a body that isn't valid UTF-8
+ * as Latin-1 text, and WebKit replaces invalid bytes and drops a byte-order mark (`Browser.capabilities`,
+ * `network.responseBody.textBytes`). Chromium returns the bytes as sent.
+ *
  * @stability unstable
  * @category models
  * @since 0.1.0
@@ -260,6 +267,11 @@ export interface CapturedResponse<B> extends NetworkResponse, HttpIncomingMessag
  * **Gotchas**
  *
  * The body is readable while the subscription's scope is open; it isn't kept once that scope closes.
+ *
+ * On Firefox and WebKit, a textual response's body, such as JavaScript or HTML, is the text the browser decoded, so
+ * bytes that aren't valid text in its encoding aren't returned exactly: Firefox gives a body that isn't valid UTF-8
+ * as Latin-1 text, and WebKit replaces invalid bytes and drops a byte-order mark (`Browser.capabilities`,
+ * `network.responseBody.textBytes`). Chromium returns the bytes as sent.
  *
  * **Example** (Counting a feed's bytes as they arrive)
  *
