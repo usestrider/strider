@@ -39,6 +39,11 @@ export interface NotSerializable<Message extends string> {
   readonly [NotSerializableTypeId]: Message
 }
 
+// An Error is told from data with its fields by `cause`, which every Error and subclass declares (ES2022) and plain
+// data rarely does. Data that declares `cause` beside `name` and `message` is taken for an Error, and an Error typed
+// through an interface without `cause` is taken for data, though it fails at run time.
+type IsError<A> = A extends Error ? "cause" extends keyof A ? true : false : false
+
 /**
  * What arrives when a value of type `A` crosses out of the page by value.
  *
@@ -61,7 +66,7 @@ export type Serialized<A> = A extends string | number | boolean | bigint | null 
   : A extends ReadonlySet<infer T> ? Set<Serialized<T>>
   : A extends ReadonlyArray<infer T> ? Array<Serialized<T>>
   : A extends Node ? NotSerializable<"DOM nodes don't cross by value; use evaluateHandle">
-  : A extends Error ?
+  : IsError<A> extends true ?
     NotSerializable<"Errors don't cross by value; return { name, message, stack } yourself, or use evaluateHandle">
   : A extends Function | symbol ? never
   : { [K in keyof A as A[K] extends Function | symbol ? never : K]: Serialized<A[K]> }
