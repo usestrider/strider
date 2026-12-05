@@ -3091,16 +3091,17 @@ export const engine = (backend: Backend) =>
             assert.deepStrictEqual(namesOf(yield* send(marked)), ["Shipping", "Show returns"])
           }), timeout)
 
-        it.effect("a table's summary follows its caption, and a figure's empty figcaption leaves it unnamed", () =>
+        it.effect("a table's caption, even empty, comes before its summary; a figure's empty figcaption is skipped", () =>
           Effect.gen(function*() {
             const { send } = yield* open(
               backend,
               `<table data-t summary="Totals" title="Tip"><caption>Sales</caption><tr><td>1</td></tr></table>
 <table data-t summary="Totals" title="Tip"><caption></caption><tr><td>1</td></tr></table>
+<table data-t summary="Totals" title="Tip"><tr><td>1</td></tr></table>
 <figure data-t title="Tip"><figcaption></figcaption>Chart</figure>
 <figure data-t title="Tip">Chart</figure>`
             )
-            assert.deepStrictEqual(namesOf(yield* send(marked)), ["Sales", "Totals", "", "Tip"])
+            assert.deepStrictEqual(namesOf(yield* send(marked)), ["Sales", "", "Totals", "Tip", "Tip"])
           }), timeout)
 
         it.effect("an SVG element is named by its title child, and an SVG link by xlink:title", () =>
