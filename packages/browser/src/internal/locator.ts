@@ -1908,7 +1908,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           const events = gesture(state, ready.point!, target)
           // The navigations the page had started before the input: Chromium reports one the input starts before
           // it answers the input
-          const started = (yield* owner.page.state.get).started
+          const started = yield* owner.page.started.get
           yield* io.send(events, target === undefined ? [] : [target.frame ?? this.owner.page.id])
           const last = events.filter((event): event is Extract<Adapter.InputEvent, { _tag: "Mouse" }> =>
             event._tag === "Mouse"
@@ -2081,8 +2081,8 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         Operation.detached,
         Effect.forkIn(this.owner.runtime.model.scope, { startImmediately: true })
       )
-      const navigated = page.state.changes.pipe(
-        Stream.filter((state) => state.started > started),
+      const navigated = page.started.changes.pipe(
+        Stream.filter((count) => count > started),
         Stream.runHead,
         Effect.as(Option.none<string>())
       )

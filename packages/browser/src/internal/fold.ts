@@ -754,12 +754,12 @@ export const make = Effect.fnUntraced(function*(options: {
               promptHandlers: [],
               chooserHandlers: [],
               routes: [],
-              stayed: 0,
-              started: 0
+              stayed: 0
             }),
             closed: yield* Deferred.make<Target.CloseReason>(),
             input: yield* Semaphore.make(1),
             inputState: Input.make(),
+            started: yield* cell(0),
             navigated: Events.navigated(),
             events: {
               popup: Events.make(target, cap),
@@ -859,7 +859,7 @@ export const make = Effect.fnUntraced(function*(options: {
           const page = pageOf(fact.navigable)
           if (Option.isSome(page)) {
             started.set(fact.navigation, { page: page.value, frame: fact.navigable, url: fact.url })
-            yield* update(page.value.state, (state) => ({ ...state, started: state.started + 1 }))
+            yield* update(page.value.started, (count) => count + 1)
           }
           return
         }

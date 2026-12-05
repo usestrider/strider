@@ -413,11 +413,6 @@ export interface PageState {
    * `close` that waits on the prompt fails once it grows.
    */
   readonly stayed: number
-  /**
-   * How many navigations the page and its frames have started: a gesture waits for its guard's removal only until
-   * one starts after its input.
-   */
-  readonly started: number
 }
 
 export interface PageEntry {
@@ -435,6 +430,11 @@ export interface PageEntry {
    * gesture holding `input`, the one state the fold doesn't write (CONCEPTS.md §5).
    */
   readonly inputState: Input.State
+  /**
+   * How many navigations the page and its frames have started: a gesture waits for its guard's removal only until
+   * one starts after its input.
+   */
+  readonly started: Readable<number>
   /** Where its main frame last committed a new document, among the events the fold publishes. */
   readonly navigated: Events.Navigated
   readonly events: PageEvents
