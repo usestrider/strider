@@ -262,5 +262,23 @@ describe("evaluation results are what arrives", () => {
     expect<JSHandle.Serialized<TypeError>>().type.toBe<Refused>()
     expect<JSHandle.Serialized<{ readonly e: Error }>>().type.toBe<{ readonly e: Refused }>()
     expect<JSHandle.Serialized<Array<Error>>>().type.toBe<Array<Refused>>()
+    class AppError extends Error {
+      readonly code = 42
+    }
+    expect<JSHandle.Serialized<AppError>>().type.toBe<Refused>()
+  })
+
+  it("data with an Error's fields still arrives as data", () => {
+    expect<JSHandle.Serialized<{ name: string; message: string }>>().type.toBe<{ name: string; message: string }>()
+    expect<JSHandle.Serialized<{ name: string; message: string; stack: string }>>().type.toBe<
+      { name: string; message: string; stack: string }
+    >()
+    const fields = () => {
+      const e = new Error("x")
+      return { name: e.name, message: e.message, stack: e.stack }
+    }
+    expect<JSHandle.Serialized<ReturnType<typeof fields>>>().type.toBe<
+      { name: string; message: string; stack: string | undefined }
+    >()
   })
 })
