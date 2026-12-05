@@ -18,40 +18,16 @@ export const categories = [
 ] as const
 export { flags } from "./nativeInputProcess.ts"
 import { flags } from "./nativeInputProcess.ts"
-// Temporary probe: the same session as `traceConfig` would set up, as a hand-encoded Perfetto TraceConfig.
-const probeSources: ReadonlyArray<"track_event" | "metadata"> = ["track_event"]
-const varint = (n: number): Array<number> => {
-  const out: Array<number> = []
-  while (n > 0x7f) {
-    out.push((n & 0x7f) | 0x80)
-    n >>>= 7
-  }
-  out.push(n)
-  return out
-}
-const field = (n: number, value: number | string | Array<number>): Array<number> => {
-  if (typeof value === "number") return [...varint(n << 3), ...varint(value)]
-  const bytes = typeof value === "string" ? [...Buffer.from(value)] : value
-  return [...varint((n << 3) | 2), ...varint(bytes.length), ...bytes]
-}
-const chromeTraceConfig = JSON.stringify({ record_mode: "record-until-full", included_categories: categories })
-const perfettoConfig = Buffer.from([
-  ...field(1, [...field(1, 65536), ...field(4, 2)]),
-  ...field(1, [...field(1, 100), ...field(4, 2)]),
-  ...(probeSources.includes("track_event")
-    ? field(2, field(1, [...field(1, "org.chromium.trace_event"), ...field(2, 0), ...field(101, [...field(1, chromeTraceConfig), ...field(3, 1)])]))
-    : []),
-  ...(probeSources.includes("metadata")
-    ? field(2, field(1, [...field(1, "org.chromium.trace_metadata2"), ...field(2, 1), ...field(101, field(3, 1))]))
-    : []),
-  ...field(20, field(5, 3)),
-  ...field(21, field(1, 500))
-]).toString("base64")
 export const startParams = {
   transferMode: "ReturnAsStream",
   streamFormat: "json",
   streamCompression: "none",
-  perfettoConfig
+  traceConfig: {
+    recordMode: "recordUntilFull",
+    enableArgumentFilter: false,
+    traceBufferSizeInKb: 65536,
+    includedCategories: categories
+  }
 }
 const firstId = 1_800_000_000 // Separate from adapter IDs and the recorder's 2^30 pointer-capture IDs.
 const write = (fd: number, data: string | Uint8Array) => {
@@ -69,7 +45,7 @@ class CaptureError extends Error {
 type Packet = { id?: number; method?: string; params?: any; result?: any; error?: unknown }
 
 export class NativeInputCapture {
-  readonly metadata: Record<string, unknown> = { categories, flags, startParams, probeSources, created: new Date().toISOString() }
+  readonly metadata: Record<string, unknown> = { categories, flags, startParams, created: new Date().toISOString() }
   private errors: Array<string> = []
   private nextId = firstId
   private pending = new Map<number, Deferred.Deferred<any, CaptureError>>()
