@@ -6250,8 +6250,8 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           Effect.gen(function*() {
             if (!(yield* supports("input.touch"))) return
             const served = yield* site
-            // The server never answers the link, so the navigation the tap starts stays pending until the scope closes
-            yield* Effect.asVoid(served.hold("/never-answers"))
+            // The server doesn't answer the link until the case ends, so the navigation the tap starts stays pending
+            const release = yield* served.hold("/never-answers")
             const page = yield* newPage
             if (yield* supports("emulation.touch")) yield* page.emulate({ touch: true })
             yield* page.goto(fixtureUrl(served.origin, `<a id="a" href="/never-answers">link</a>`), {
@@ -6263,9 +6263,36 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             assert(Option.isSome(sent), "the server never saw the link's request")
             assert(Option.isSome(returned), "the tap didn't return")
             yield* returned.value
+            // Chromium answers nothing sent to the page until the navigation has its response, the shared context's
+            // check of the page's storage among them
+            yield* release
           }).pipe(Effect.scoped),
         timeout
       )
+
+      it.effect("clicks again once a navigation a click started is cancelled", () =>
+        Effect.gen(function*() {
+          const served = yield* site
+          const release = yield* served.hold("/204")
+          const page = yield* newPage
+          yield* page.goto(
+            fixtureUrl(
+              served.origin,
+              `<a id="a" href="/204">link</a><button id="b" onclick="this.textContent = 'clicked'">button</button>`
+            ),
+            { waitUntil: "load" }
+          )
+          // The click returns while the navigation waits for its response; its guard's removal may still be on its way
+          yield* page.locator("#a").click().pipe(
+            Effect.timeoutOption("5 seconds"),
+            Effect.flatMap((returned) => Effect.sync(() => assert(Option.isSome(returned), "the click didn't return")))
+          )
+          yield* served.requested("/204")
+          // A 204 cancels the navigation: the page stays, and the removal arrives before the next click's guard
+          yield* release
+          yield* page.locator("#b").click()
+          yield* page.locator("#b").pipe(Expect.toHaveText("clicked"))
+        }).pipe(Effect.scoped), timeout)
 
       it.effect("selects a paragraph with a triple click", () =>
         Effect.gen(function*() {
