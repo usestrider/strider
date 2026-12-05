@@ -1331,9 +1331,15 @@ export function engine(render: (root: SnapNode) => string) {
     return summary === undefined ? [] : [summary]
   }
 
-  /** Whether a node's text runs into its neighbours': text and inline elements do, and `<br>` always separates. */
-  const runsInline = (node: Node): boolean =>
-    !(node instanceof Element) || (getComputedStyle(node).display === "inline" && dom.localName(node) !== "br")
+  /**
+   * Whether a node's text runs into its neighbours': text and inline elements do, and `<br>` always separates. A
+   * `display: contents` element has no box, so it adds no boundary of its own and its children decide.
+   */
+  const runsInline = (node: Node): boolean => {
+    if (!(node instanceof Element)) return true
+    const display = getComputedStyle(node).display
+    return display === "contents" || (display === "inline" && dom.localName(node) !== "br")
+  }
 
   const flatChildElements = (element: Element): Array<Element> => {
     const out: Array<Element> = []
@@ -1365,21 +1371,31 @@ export function engine(render: (root: SnapNode) => string) {
     element instanceof HTMLInputElement && ["button", "submit", "reset"].includes(element.type)
 
   const rawText = new Map<Node, string>()
-  const textOfNode = (node: Node): string => {
+  const shownText = new Map<Node, string>()
+  /** A node's flat-tree text content, or with `rendered` only the text of the children an element renders. */
+  const textOfNode = (node: Node, rendered = false): string => {
     if (dom.nodeType(node) === Node.TEXT_NODE) return dom.nodeValue(node) ?? ""
     if (!(node instanceof Element)) return ""
-    const cached = rawText.get(node)
+    const cache = rendered ? shownText : rawText
+    const cached = cache.get(node)
     if (cached !== undefined) return cached
     let text = ""
     if (SKIPPED.has(dom.localName(node))) text = ""
     else if (buttonLikeInput(node)) text = node.value
-    else for (const child of flatChildNodes(node)) text += textOfNode(child)
-    rawText.set(node, text)
+    else {
+      for (const child of rendered ? renderedChildNodes(node) : flatChildNodes(node)) {
+        text += textOfNode(child, rendered)
+      }
+    }
+    cache.set(node, text)
     return text
   }
 
   /** An element's text: flat-tree text content, whitespace collapsed. */
   const textOf = (element: Element): string => collapse(textOfNode(element))
+
+  /** An element's text as a snapshot infers a name from it: `textOf`, but only what its children render. */
+  const renderedTextOf = (element: Element): string => collapse(textOfNode(element, true))
 
   const matches = (matcher: TextMatcher, text: string): boolean => {
     if (matcher._tag === "RegExp") return new RegExp(matcher.source, matcher.flags).test(text)
@@ -2233,7 +2249,7 @@ export function engine(render: (root: SnapNode) => string) {
         const target = owned === "" ? null : byId(element, owned)
         if (target === null) continue
         const name = nameOfElement(target, child)
-        content += getComputedStyle(target).display === "inline" ? name : ` ${name} `
+        content += runsInline(target) ? name : ` ${name} `
       }
     }
     return content + (cssContent(element, "::after") ?? "")
@@ -4747,13 +4763,13 @@ export function engine(render: (root: SnapNode) => string) {
   const inField = (node: Node): boolean => provenance && withinField(node)
 
   const fieldText = new Map<Element, boolean>()
-  // Follow textOf's actual flat-tree contributors. Each subtree is classified at most once per walk.
+  // Follow renderedTextOf's actual contributors. Each subtree is classified at most once per walk.
   const textContainsField = (element: Element): boolean => {
     if (!provenance) return false
     const cached = fieldText.get(element)
     if (cached !== undefined) return cached
-    const field = textOfNode(element).trim() !== "" && (inField(element) ||
-      flatChildNodes(element).some((child) =>
+    const field = textOfNode(element, true).trim() !== "" && (inField(element) ||
+      renderedChildNodes(element).some((child) =>
         child instanceof Element
           ? textContainsField(child)
           : dom.nodeType(child) === Node.TEXT_NODE && (dom.nodeValue(child) ?? "").trim() !== "" && inField(child)
@@ -4764,6 +4780,7 @@ export function engine(render: (root: SnapNode) => string) {
 
   const clearTreeCaches = (): void => {
     rawText.clear()
+    shownText.clear()
     roleCache.clear()
     nameCache.clear()
     hiddenNameCache.clear()
@@ -4794,7 +4811,7 @@ export function engine(render: (root: SnapNode) => string) {
         ...(namesFromFields.has(element) ? { fieldContent: true } : {})
       }
     }
-    const text = textOf(element)
+    const text = renderedTextOf(element)
     if (text !== "") {
       return {
         _tag: "Inferred",
@@ -4821,7 +4838,7 @@ export function engine(render: (root: SnapNode) => string) {
       }
     }
     const previous = dom.previousElementSibling(element)
-    const nearby = previous === null ? "" : textOf(previous)
+    const nearby = previous === null ? "" : renderedTextOf(previous)
     if (nearby !== "" && nearby.length <= 40) {
       return {
         _tag: "Inferred",
@@ -4883,8 +4900,8 @@ export function engine(render: (root: SnapNode) => string) {
         if (shown) pending += cssContent(node, "::before") ?? ""
         for (const child of renderedChildNodes(node)) visit(child, shown)
         if (shown) pending += cssContent(node, "::after") ?? ""
-        pending += separator
         visitOwned(node)
+        pending += separator
         return
       }
       flush()
@@ -5577,6 +5594,7 @@ export function engine(render: (root: SnapNode) => string) {
       const message = validationMessageOf(element)
       if (message === null) return
       rawText.clear()
+      shownText.clear()
       roleCache.clear()
       nameCache.clear()
       hiddenNameCache.clear()
