@@ -1371,6 +1371,14 @@ export interface Page extends ReadonlyPage {
    * A URL that isn't absolute, such as `"/cart"`, resolves against the context's `baseURL`, as a link in a page at
    * the base would. Without a base it fails with `InvalidInput`.
    *
+   * **Gotchas**
+   *
+   * On Chromium, a page in any context but the browser's default one can't open the browser's own pages
+   * `chrome://apps`, `chrome://extensions`, `chrome://help`, `chrome://history`, `chrome://password-manager` and
+   * `chrome://settings`, however the URL is spelled (`chrome:settings`, `CHROME://SETTINGS`,
+   * `view-source:chrome://settings`): Chromium exits opening them there, so `goto` fails with `Unsupported` before
+   * anything is sent. A page in the default context opens them.
+   *
    * **Example** (Opening the cart once it has loaded)
    *
    * ```ts import.meta.vitest
