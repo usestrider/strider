@@ -189,6 +189,8 @@ export interface PageEntry {
    */
   closeRequested: L1Target.PageClosed | undefined
   ended: boolean
+  /** Held by a screenshot from its layout metrics to its reply: Chromium's clip is page-wide while it captures. */
+  captureLock?: Semaphore.Semaphore | undefined
 }
 
 export interface FrameEntry extends Kit.NavigableNode<FrameEntry> {
