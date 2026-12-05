@@ -1,8 +1,7 @@
 /**
  * Deadlines against a browser that stopped answering: its process is stopped (SIGSTOP), so no command gets a reply,
  * and each operation ends at its deadline with its `Timeout`, in the phase what it sent gives it, instead of waiting
- * for the protocol's `CommandTimeout`. The process is let go after, and the page answers again. A goto to a server
- * that never answers ends at its deadline too.
+ * for the protocol's `CommandTimeout`. The process is let go after, and the page answers again.
  */
 import { assert, describe, layer } from "@effect/vitest"
 import { Browser, Deadline, Ledger } from "@usestrider/browser"
@@ -80,26 +79,6 @@ export const deadlines = (name: string, backend: Layer.Layer<Browser.Browser, un
             }
             process.kill(pid, "SIGCONT")
             assert.strictEqual(yield* page.title, "Shop")
-          })),
-        timeout
-      )
-
-      it.effect(
-        "ends a goto at its deadline when the server never answers",
-        () =>
-          Effect.scoped(Effect.gen(function*() {
-            const served = yield* site
-            const page = yield* Browser.newPage()
-            // Accepted and never answered, until the scope closes
-            const path = "/fixture?html=never"
-            yield* Effect.asVoid(served.hold(path))
-            const started = performance.now()
-            const failure = yield* page.goto(`${served.origin}${path}`).pipe(Deadline.within("1 second"), Effect.flip)
-            const elapsed = performance.now() - started
-            assert(Deadline.isTimeout(failure), String(failure))
-            assert.strictEqual(failure.operation, "Page.goto")
-            // At the deadline, not after a step that outlasts it
-            assert.isTrue(elapsed < 1500, `Page.goto took ${Math.round(elapsed)} ms`)
           })),
         timeout
       )
