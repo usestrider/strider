@@ -5,10 +5,10 @@
  *   writes, told apart by the zip's signature, never by the file's extension. A zip's HAR is its one entry whose
  *   name ends in `.har`, in any case, so another tool's zip reads too; one with none, or more than one, fails as
  *   the handler is made. The HAR is decoded with the schema an export writes with (`harLog.ts`), so one that
- *   isn't HAR 1.2 fails as the handler is made. Bodies come from an
- *   entry's `text`, base64 where its `encoding` (a response's) or `_encoding` (a request's) says so, or the file
- *   its `_file` names: in the zip, or for a plain HAR beside it, relative to its directory. A plain HAR's files
- *   are all read as the handler is made, and one outside its directory, or one that can't be read, fails it then.
+ *   isn't HAR 1.2 fails as the handler is made. Bodies come from an entry's `text`, base64 where its `encoding`
+ *   (a response's) or `_encoding` (a request's) says so, or the file its `_file` names: in the zip, or for a
+ *   plain HAR beside it, relative to its directory. A plain HAR's files are all read as the handler is made, and
+ *   one outside its directory, or one that can't be read, fails it then.
  * - **Matching.** An entry matches a request by method and URL, and by body where both have one. Among those, the
  *   one whose recorded request headers the request sent most of wins (names in any case, values exact), and of
  *   those the latest, as a later recording of the same request is the newer answer.
@@ -40,7 +40,8 @@ export interface Options {
   readonly notFound?: "abort" | "fallthrough" | undefined
 }
 
-const zipSignature = [0x50, 0x4b, 0x03, 0x04]
+/** A zip starts with its first entry's header, or, when it holds nothing, with its end-of-central-directory record. */
+const zipSignatures = [[0x50, 0x4b, 0x03, 0x04], [0x50, 0x4b, 0x05, 0x06]]
 
 /** The headers a decoded body can't be replayed with. */
 const describesEncoding = new Set(["content-encoding", "content-length", "transfer-encoding"])
@@ -51,20 +52,24 @@ const read = Effect.fnUntraced(function*(path: string) {
   const bytes = yield* fs.readFile(path)
   const files = new Map<string, Uint8Array>()
   let har = bytes
-  if (zipSignature.every((byte, at) => bytes[at] === byte)) {
+  if (zipSignatures.some((signature) => signature.every((byte, at) => bytes[at] === byte))) {
+    // The zip's HAR is its one entry named `*.har`, in any case: `har.har` in Strider's export, any such name in
+    // another tool's or one renamed by hand. None, or more than one, is refused rather than one picked. They are
+    // counted as the zip is read, since two entries of one name are one in `files`
+    const names: Array<string> = []
+    const hars: Array<Uint8Array> = []
     yield* Stream.make(bytes).pipe(
       Stream.pipeThroughChannel(Zip.decode()),
       Stream.runForEach((entry) =>
         Stream.mkUint8Array(entry.body).pipe(Effect.map((content) => {
+          names.push(entry.header.path)
+          if (entry.header.type === "File" && entry.header.path.toLowerCase().endsWith(".har")) hars.push(content)
           files.set(entry.header.path, content)
         }))
       )
     )
-    // The zip's HAR is its one entry named `*.har`, in any case: `har.har` in Strider's export, any such name in
-    // another tool's or one renamed by hand. None, or more than one, is refused rather than one picked
-    const hars = Array.from(files.keys()).filter((name) => name.toLowerCase().endsWith(".har"))
     if (hars.length !== 1) {
-      const held = files.size === 0 ? "nothing" : Array.from(files.keys()).join(", ")
+      const held = names.length === 0 ? "nothing" : names.join(", ")
       return yield* Effect.fail(
         new Reason.InvalidInput({
           input: "path",
@@ -73,7 +78,7 @@ const read = Effect.fnUntraced(function*(path: string) {
         })
       )
     }
-    har = files.get(hars[0]!)!
+    har = hars[0]!
   }
   const log = yield* Schema.decodeUnknownEffect(HarLog.LogJson)(new TextDecoder().decode(har)).pipe(
     Effect.mapError((error) =>
