@@ -2116,10 +2116,11 @@ export interface Locator extends ReadonlyLocator {
    * the list can be shorter, or empty, when one selects another option. A `trial` selects nothing and gives `[]`.
    *
    * The options are chosen from an isolated world of Strider's, with `input` and `change` dispatched as for a
-   * user's choice. An option that isn't there yet is waited for, and a timeout reports it as `NoSuchOption`. Enabled
-   * covers the chosen options too: while a chosen option, or its `<optgroup>`, is disabled the action waits, and a
-   * timeout reports it as `DisabledOption`; `checks.enabled: false` skips this. Any
-   * element but a `<select>` fails at once with `WrongElement`.
+   * user's choice. The checks cover every option a choice matches, even on a `<select>` without `multiple`, which
+   * selects only the first. While a choice matches no option the action waits, and a timeout reports it as
+   * `NoSuchOption`. Enabled covers the matched options too: while one, or its `<optgroup>`, is disabled the action
+   * waits, and a timeout reports it as `DisabledOption`; `checks.enabled: false` skips this. Any element but a
+   * `<select>` fails at once with `WrongElement`.
    *
    * **Example** (Choosing a country)
    *
