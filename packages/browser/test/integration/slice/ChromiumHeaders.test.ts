@@ -98,5 +98,30 @@ describe("Chromium sent-header waiting", () => {
         })
         assert.deepStrictEqual(reported, { mobile: true, platform: "Android" })
       })))
+
+    it.effect("restores Client Hints through page and context user-agent removal", () =>
+      Effect.scoped(Effect.gen(function*() {
+        const { origin } = yield* site
+        const context = yield* Browser.newContext()
+        const page = yield* context.newPage
+        const headers = Effect.gen(function*() {
+          const request = yield* NetworkRequest.next(page, { url: `${origin}/hello` })
+          yield* page.goto(`${origin}/hello`)
+          const sent = yield* NetworkRequest.headersSent(page, yield* request).pipe(Deadline.within("1 second"))
+          return [sent["sec-ch-ua"], sent["sec-ch-ua-mobile"], sent["sec-ch-ua-platform"]]
+        })
+        const baseline = yield* headers
+        assert.isDefined(baseline[0])
+        const device = Device.descriptors["Pixel 7"]
+        const inherited = yield* context.emulate({ userAgent: device.userAgent, clientHints: device.clientHints })
+        const withHints = yield* headers
+        assert.deepStrictEqual(withHints.slice(1), ["?1", "\"Android\""])
+        const plain = yield* page.emulate({ userAgent: "Strider/1" })
+        assert.deepStrictEqual(yield* headers, [undefined, undefined, undefined])
+        yield* plain.remove
+        assert.deepStrictEqual(yield* headers, withHints)
+        yield* inherited.remove
+        assert.deepStrictEqual(yield* headers, baseline)
+      })))
   })
 })
