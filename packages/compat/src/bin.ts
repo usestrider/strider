@@ -12,6 +12,7 @@ import {
   check,
   compare,
   expectationFor,
+  platforms,
   readExpectations,
   report,
   type Run,
@@ -30,10 +31,11 @@ const help = `Usage: pnpm compat:ledger <command>
   todo <source> [<file glob>]      The tests not yet ported or classified, by file
   show <source> <key>              One upstream test: where it is, its annotations, its expectation, and its port
   report <run>... [--name N] [--fail-on-unexpected]
-                                   Merge runs (directories or run.json files) and print their report
-  shards [--browsers a,b] [--target S] [--max N] [--files glob]...
-                                   Plan CI shards as a GitHub matrix (JSON)
-  timings <run>...                 Record port files' times from runs in ledger/timings.json
+                                   Merge runs (directories or run.json files) by platform and print their report
+  shards [--browsers a,b] [--target S] [--max N] [--files glob]... [--macos]
+                                   Plan CI shards as a GitHub matrix (JSON); --macos adds Chromium and Firefox
+                                   shards on macOS
+  timings <run>...                 Record port files' times from Linux runs in ledger/timings.json
 `
 
 const sha = (content: Buffer) => createHash("sha256").update(content).digest("hex")
@@ -182,10 +184,16 @@ switch (command) {
       allowPositionals: true,
       options: { name: { type: "string" }, "fail-on-unexpected": { type: "boolean" } }
     })
-    const run = merge(positionals.map(readRun), values.name)
-    const findings = compare(run)
-    process.stdout.write(report(run, findings))
-    const unexpected = findings.some((finding) =>
+    const runs = positionals.map(readRun)
+    // Each platform's runs are merged and compared on their own: a test run on both has a result on each
+    const parts = platforms.flatMap((platform) => {
+      const ran = runs.filter((each) => (each.platform ?? "linux") === platform)
+      if (ran.length === 0) return []
+      const run = { ...merge(ran, values.name), platform }
+      return [{ run, findings: compare(run) }]
+    })
+    process.stdout.write(report(parts))
+    const unexpected = parts.flatMap((part) => part.findings).some((finding) =>
       finding.outcome === "failedUnexpectedly" || finding.outcome === "passedUnexpectedly"
     )
     if (values["fail-on-unexpected"] === true && unexpected) process.exitCode = 1
@@ -198,7 +206,8 @@ switch (command) {
         browsers: { type: "string", default: browserNames.join(",") },
         target: { type: "string", default: "900" },
         max: { type: "string", default: "8" },
-        files: { type: "string", multiple: true }
+        files: { type: "string", multiple: true },
+        macos: { type: "boolean", default: false }
       }
     })
     const browsers = values.browsers.split(",").map((each) => each.trim()).filter((each) => each !== "")
@@ -209,7 +218,8 @@ switch (command) {
       browsers: browsers as Array<BrowserName>,
       target: Number(values.target),
       maxPerBrowser: Number(values.max),
-      filter: values.files
+      filter: values.files,
+      macos: values.macos
     })
     process.stdout.write(JSON.stringify({ include }) + "\n")
     break

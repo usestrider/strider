@@ -13,6 +13,7 @@ import {
   type BrowserName,
   browserNames,
   compare,
+  currentPlatform,
   outputDirectory,
   report,
   type Result,
@@ -76,13 +77,14 @@ export default class CompatReporter implements Reporter {
       name,
       date: new Date().toISOString(),
       ...(revision === undefined ? {} : { revision }),
+      platform: currentPlatform(),
       browsers: browserNames.filter((browser) => ran.includes(browser) || (earlier?.browsers ?? []).includes(browser)),
       results: [...keptResults, ...this.results],
       files: [...keptFiles, ...this.files]
     }
     fs.writeFileSync(path.join(directory, "run.json"), JSON.stringify(run, null, 2) + "\n")
     const findings = compare(run)
-    const markdown = report(run, findings)
+    const markdown = report([{ run, findings }])
     fs.writeFileSync(path.join(directory, "report.md"), markdown)
     const unexpected =
       findings.filter((finding) => finding.outcome === "failedUnexpectedly" || finding.outcome === "passedUnexpectedly")

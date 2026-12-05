@@ -16,12 +16,31 @@ pnpm compat:ledger check                          # the ledger holds together (a
 `pnpm compat` runs in the integration tests' Nix environment, with their pinned browsers, one file at a time. On a
 machine others use, hold the browser lock (`clutch lock browser --`) and run only the files you're working on. A port
 you're writing runs on Chromium there (`STRIDER_COMPAT_BROWSERS=chromium`): other work waits on the lock, and the CI
-run covers every browser. Full
-runs go to CI: dispatch `.github/workflows/compat.yml` (`gh workflow run compat.yml --ref <branch>`), which splits
-each browser's files into shards by their recorded times and puts the merged report in the run's summary.
+run covers every browser. On a Mac, `pnpm compat:macos` runs them on the pinned Chrome for Testing and Firefox
+of the macOS integration tests (`scripts/integration-macos.md`), without Nix; stock WebKit runs only on Linux, so
+`STRIDER_COMPAT_BROWSERS` names `chromium`, `firefox`, or both.
 
 Each run writes `.data/compat/runs/<run>/run.json` and `report.md`, and a failed test's trace goes to
 `.data/compat/traces/<run>/<browser>/`. `STRIDER_COMPAT_RUN` names the run; `STRIDER_COMPAT_OUTPUT` moves both.
+
+## On CI
+
+Full runs go to CI, and only when dispatched: nothing runs `.github/workflows/compat.yml` on a push, a pull request,
+or a schedule. It splits each browser's files into shards by their recorded times and puts the merged report in the
+run's summary.
+
+```sh
+gh workflow run compat.yml --ref compat-upstream-ports                       # every port on every browser, on Linux
+gh workflow run compat.yml --ref compat-upstream-ports \
+  -f files='ports/playwright/library/chromium/oopif.test.ts' -f browsers=chromium  # one file on Chromium
+gh workflow run compat.yml --ref compat-upstream-ports \
+  -f files='ports/puppeteer/**' -f browsers=chromium,firefox -f macos=true     # on Linux and macOS
+```
+
+`files` takes globs relative to `packages/compat`, separated by spaces; `target` is a shard's seconds of tests
+(900). With `macos=true`, Chromium and Firefox run on macOS runners too, and the report counts each platform
+separately and labels each unexpected outcome with its platform. Shards on both are planned by Linux times: a run's
+macOS times aren't recorded in `ledger/timings.json`.
 
 ## The ledger
 

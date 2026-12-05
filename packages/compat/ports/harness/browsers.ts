@@ -58,11 +58,14 @@ const videoWriter = () => {
 const screen = "1920x1200x24"
 
 /**
- * An X server for a headed browser: the integration environment has no display, so a launch with `headless: false`
- * gets an Xvfb of its own, as the MiniBrowser always does. It comes up before the browser, and goes after it.
+ * An X server for a headed browser: the Linux integration environment has no display, so a launch with
+ * `headless: false` gets an Xvfb of its own, as the MiniBrowser always does. It comes up before the browser, and goes
+ * after it. On macOS a headed browser uses the runner's own window server.
  */
 const displayFor = (headless: boolean | undefined) =>
-  headless === false ? Layer.effectDiscard(useXvfb(screen)).pipe(Layer.provide(NodeServices.layer)) : Layer.empty
+  headless === false && process.platform !== "darwin"
+    ? Layer.effectDiscard(useXvfb(screen)).pipe(Layer.provide(NodeServices.layer))
+    : Layer.empty
 
 export const backend = (name: BrowserName, launch: Launch | undefined): Layer.Layer<Browser.Browser, unknown> => {
   switch (name) {

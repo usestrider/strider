@@ -11,6 +11,13 @@ export const browserNames = ["chromium", "firefox", "webkit"] as const
 export type BrowserName = typeof browserNames[number]
 
 /** What a run writes, and where traces go: `STRIDER_COMPAT_OUTPUT`, or `.data/compat` in the checkout. */
+/** Where a run ran: the Nix environment on Linux, or the pinned builds on macOS, which run no stock WebKit. */
+export const platforms = ["linux", "macos"] as const
+export type Platform = typeof platforms[number]
+
+/** The platform of this process. */
+export const currentPlatform = (): Platform => process.platform === "darwin" ? "macos" : "linux"
+
 export const outputDirectory = () => process.env["STRIDER_COMPAT_OUTPUT"] ?? path.resolve(root, "../../.data/compat")
 
 const layouts = {
@@ -248,6 +255,8 @@ export interface Run {
   readonly name: string
   readonly date: string
   readonly revision?: string
+  /** Where it ran; a run recorded without one ran on Linux. */
+  readonly platform?: Platform
   readonly browsers: ReadonlyArray<BrowserName>
   readonly results: ReadonlyArray<Result>
   /** Each port file's time on each browser, launch included, for planning shards. */
@@ -355,35 +364,48 @@ const plain: Record<Outcome, string> = {
   notApplicable: "not applicable"
 }
 
-/** The run's report in Markdown: counts per source and browser, then every unexpected outcome. */
-export const report = (run: Run, findings: ReadonlyArray<Finding>): string => {
-  const lines = [
-    `# Compat run ${run.name}`,
+/**
+ * The report in Markdown of one run per platform, each compared with the ledger on its own: counts per source,
+ * platform, and browser, then every unexpected outcome, labeled with its platform. The first run names the report.
+ */
+export const report = (
+  parts: ReadonlyArray<{ readonly run: Run; readonly findings: ReadonlyArray<Finding> }>
+): string => {
+  const first = parts[0]?.run
+  const lines = first === undefined ? [] : [
+    `# Compat run ${first.name}`,
     "",
-    `${run.date}${run.revision === undefined ? "" : `, ${run.revision}`}`,
+    `${first.date}${first.revision === undefined ? "" : `, ${first.revision}`}`,
     ""
   ]
-  lines.push(`| Source | Browser | ${outcomes.map((outcome) => plain[outcome]).join(" | ")} |`)
-  lines.push(`| --- | --- | ${outcomes.map(() => "---:").join(" | ")} |`)
+  lines.push(`| Source | Platform | Browser | ${outcomes.map((outcome) => plain[outcome]).join(" | ")} |`)
+  lines.push(`| --- | --- | --- | ${outcomes.map(() => "---:").join(" | ")} |`)
   for (const name of indexedSources()) {
-    for (const browser of run.browsers) {
-      const counts = outcomes.map((outcome) =>
-        findings.filter((finding) =>
-          finding.source === name && finding.browser === browser && finding.outcome === outcome
-        ).length
-      )
-      lines.push(`| ${name} | ${browser} | ${counts.join(" | ")} |`)
+    for (const { findings, run } of parts) {
+      for (const browser of run.browsers) {
+        const counts = outcomes.map((outcome) =>
+          findings.filter((finding) =>
+            finding.source === name && finding.browser === browser && finding.outcome === outcome
+          ).length
+        )
+        lines.push(`| ${name} | ${run.platform ?? "linux"} | ${browser} | ${counts.join(" | ")} |`)
+      }
     }
   }
   for (const outcome of ["failedUnexpectedly", "passedUnexpectedly"] as const) {
-    const listed = findings.filter((finding) => finding.outcome === outcome)
+    const listed = parts.flatMap(({ findings, run }) =>
+      findings.filter((finding) => finding.outcome === outcome).map((finding) => ({
+        finding,
+        platform: run.platform ?? "linux"
+      }))
+    )
     if (listed.length === 0) continue
     lines.push("", `## ${plain[outcome][0]!.toUpperCase()}${plain[outcome].slice(1)} (${listed.length})`, "")
-    for (const finding of listed) {
+    for (const { finding, platform } of listed) {
       const failed = finding.variants.find((result) => result.state === "failed")
       const error = failed?.errors[0]?.split("\n")[0]
       lines.push(
-        `- ${finding.browser} ${finding.source} \`${finding.key}\`` +
+        `- ${platform} ${finding.browser} ${finding.source} \`${finding.key}\`` +
           (finding.expectation?.issue === undefined ? "" : ` (${finding.expectation.issue})`) +
           (error === undefined ? "" : `: ${error}`)
       )
