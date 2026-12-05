@@ -12,6 +12,8 @@ import { WebKit } from "@usestrider/browser/webkit"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Layer from "effect/Layer"
+import * as Option from "effect/Option"
+import * as BrowserClock from "../../src/internal/browserClock.ts"
 import { chromium, firefox, webkitgtk } from "./browsers.ts"
 import { socketConnector } from "./sockets.ts"
 import { useXvfb } from "./stockWebKit.ts"
@@ -37,6 +39,21 @@ const backends: ReadonlyArray<readonly [string, Layer.Layer<Browser.Browser, unk
 ]
 
 describe("launch deadline", () => {
+  it.live(
+    "WebKit: a new context gets its own deadline after the launch deadline has passed",
+    () =>
+      Effect.gen(function*() {
+        const [services, at] = yield* Effect.gen(function*() {
+          const at = Option.getOrThrow(yield* Deadline.CurrentDeadline)
+          return [yield* Layer.build(backends[2]![1]), at] as const
+        }).pipe(Deadline.within("5 seconds"))
+        // Wait for the launch budget to end before beginning an independent operation.
+        yield* BrowserClock.sleep(BrowserClock.millisLeft(BrowserClock.live, at))
+        yield* Browser.newContext().pipe(Effect.provide(services), Deadline.within("5 seconds"))
+      }).pipe(Effect.scoped),
+    timeout
+  )
+
   for (const [name, backend] of backends) {
     it.live(
       `${name}: a launch under Deadline.within ends at that deadline as Browser.launch`,

@@ -5,7 +5,7 @@
 import * as NodeServices from "@effect/platform-node/NodeServices"
 import * as NodeSocket from "@effect/platform-node/NodeSocket"
 import { assert, describe, it, layer } from "@effect/vitest"
-import { Deadline } from "@usestrider/browser"
+import { Browser, Deadline } from "@usestrider/browser"
 import * as Clock from "effect/Clock"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
@@ -30,9 +30,11 @@ import { vi } from "vitest"
 import * as Adapter from "../src/internal/adapter.ts"
 import * as BidiContexts from "../src/internal/bidiAdapter/contexts.ts"
 import * as BoundedAdapter from "../src/internal/boundedAdapter.ts"
+import * as BrowserImpl from "../src/internal/browser.ts"
 import * as BrowserClock from "../src/internal/browserClock.ts"
 import * as ChromiumLauncher from "../src/internal/chromiumLauncher.ts"
 import * as DevToolsActivePort from "../src/internal/devToolsActivePort.ts"
+import * as Fake from "../src/internal/fake.ts"
 import * as FirefoxLauncher from "../src/internal/firefoxLauncher.ts"
 import * as GVariant from "../src/internal/gvariant.ts"
 import * as Launch from "../src/internal/launch.ts"
@@ -245,8 +247,125 @@ const onPlatform = (platform: NodeJS.Platform) => <A, E, R>(effect: Effect.Effec
       })
   )
 
+describe("launch default-context cleanup", () => {
+  for (const interrupt of [false, true]) {
+    it.live(`closes the connection when default-context setup ${interrupt ? "is interrupted" : "times out"}`, () =>
+      Effect.gen(function*() {
+        let closed = false
+        const configuring = yield* Deferred.make<void>()
+        const backend = BrowserImpl.layerLaunched("fake", {}, () => undefined, (sink) =>
+          Effect.gen(function*() {
+            yield* Effect.addFinalizer(() =>
+              Effect.sync(() => {
+                closed = true
+              })
+            )
+            const adapter = yield* Fake.connect([], {
+              info: new Browser.Info(Fake.info),
+              capabilities: new Browser.CapabilitySet({
+                entries: Fake.capabilities.map((entry) =>
+                  entry.name === "fileChooser"
+                    ? { ...entry, status: "supported" as const } :
+                    entry
+                )
+              })
+            })(sink)
+            return {
+              ...adapter,
+              declare: () => Deferred.succeed(configuring, undefined).pipe(Effect.andThen(Effect.never))
+            }
+          }))
+        const pending = yield* Layer.build(backend).pipe(
+          Deadline.within(interrupt ? "10 seconds" : "100 millis"),
+          Effect.forkChild
+        )
+        yield* Deferred.await(configuring)
+        if (interrupt) yield* Fiber.interrupt(pending)
+        const exit = yield* Fiber.await(pending)
+        assert.isTrue(closed, "the connection outlived the failed layer build")
+        if (!interrupt) {
+          assert(Exit.isFailure(exit))
+          const error = Option.getOrThrow(Exit.findErrorOption(exit))
+          assert(Deadline.isTimeout(error))
+          assert.strictEqual(error.operation, "Browser.launch")
+        }
+      }).pipe(Effect.scoped))
+  }
+})
+
 describe("Chromium launcher", () => {
   layer(NodeServices.layer, { excludeTestServices: true })((it) => {
+    for (const exited of [false, true]) {
+      it.effect(
+        exited
+          ? "preserves a known process exit when stderr stays open until the operation deadline"
+          : "names the endpoint wait when the launch operation interrupts a running browser",
+        () =>
+          Effect.gen(function*() {
+            const fs = yield* FileSystem.FileSystem
+            let spawned = false
+            let stopped = false
+            const spawner = ChildProcessSpawner.make(() =>
+              Effect.gen(function*() {
+                spawned = true
+                yield* Effect.addFinalizer(() =>
+                  Effect.sync(() => {
+                    stopped = true
+                  })
+                )
+                return ChildProcessSpawner.makeHandle({
+                  pid: ChildProcessSpawner.ProcessId(9000002),
+                  exitCode: exited ? Effect.succeed(ChildProcessSpawner.ExitCode(3)) : Effect.never,
+                  isRunning: Effect.succeed(!exited),
+                  kill: () => Effect.void,
+                  stdin: Sink.drain,
+                  stdout: Stream.empty,
+                  stderr: Stream.make(new TextEncoder().encode("early diagnostic\n")).pipe(Stream.concat(Stream.never)),
+                  all: Stream.never,
+                  getInputFd: () => Sink.drain,
+                  getOutputFd: () => Stream.empty,
+                  unref: Effect.succeed(Effect.void)
+                })
+              })
+            )
+            const backend = BrowserImpl.layerLaunched("Chromium", undefined, () => undefined, () =>
+              // Keep the readiness timer later so the operation's timer wins deterministically.
+              ChromiumLauncher.launchWithPort({
+                executablePath: "/fake/chromium",
+                userDataDir: "/fake/profile",
+                timeout: exited ? undefined : "10 seconds"
+              }).pipe(
+                Effect.andThen(Effect.die("An endpoint was never published"))
+              ))
+            const result = yield* Layer.build(backend).pipe(
+              Deadline.within("100 millis"),
+              Effect.provideService(FileSystem.FileSystem, {
+                ...fs,
+                exists: (path) => path === "/fake/chromium" ? Effect.succeed(true) : fs.exists(path)
+              }),
+              Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+              Effect.provideService(Socket.WebSocketConstructor, () => {
+                throw new Error("Unexpected connection")
+              }),
+              Effect.exit
+            )
+            assert.isTrue(spawned)
+            assert.isTrue(stopped, "a failed build must close its process before the caller's scope closes")
+            assert(Exit.isFailure(result))
+            const error = Option.getOrThrow(Exit.findErrorOption(result))
+            if (exited) {
+              assert(!Deadline.isTimeout(error), "a known process exit became Timeout while draining stderr")
+              assert(error._tag === "BrowserError" && error.reason._tag === "ProcessExited")
+              assert.include(error.reason.stderrTail, "early diagnostic")
+            } else {
+              assert(Deadline.isTimeout(error))
+              assert.strictEqual(error.operation, "Browser.launch")
+              assert.match(JSON.stringify({ hint: error.hint, history: error.history }), /DevToolsActivePort/)
+            }
+          })
+      )
+    }
+
     it.effect("does not connect to a complete endpoint left by a previous Chromium child", () =>
       Effect.gen(function*() {
         const fs = yield* FileSystem.FileSystem
