@@ -827,6 +827,89 @@ export const recordings = (name: string, backend: Layer.Layer<Browser.Browser, u
         timeout
       )
 
+      it.effect("records sent headers after a route replaces a POST body", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const served = yield* site
+          const out = path.join(directory(), "changed-headers.har")
+          const page = yield* Browser.newPage()
+          yield* page.goto(`${served.origin}/cookie`, { waitUntil: "load" })
+          const har = yield* Har.record(page, { content: "embed", url: "**/echo*", inFlightAtStop: "wait" })
+          const next = yield* NetworkRequest.next(page, { url: "**/echo*" })
+          yield* page.route("**/echo*", () =>
+            Route.continueWith((request) =>
+              request.pipe(
+                HttpClientRequest.removeHeader("x-removed"),
+                HttpClientRequest.setHeader("x-changed", "new"),
+                HttpClientRequest.bodyText("a longer replacement", "application/custom")
+              )
+            ))
+          const echo = (yield* page.evaluateInMainWorld(() =>
+            fetch("/echo", {
+              method: "POST",
+              headers: { "x-removed": "old", "x-changed": "old" },
+              body: "1"
+            }).then((response) => response.json())
+          )) as {
+            readonly headers: Readonly<Record<string, string>>
+            readonly body: string
+          }
+          assert.strictEqual(echo.body, "a longer replacement")
+          assert.isUndefined(echo.headers["x-removed"])
+          assert.strictEqual(echo.headers["x-changed"], "new")
+          const sent = yield* NetworkRequest.headersSent(page, yield* next)
+          yield* har.entries.waitFor((count) => count === 1)
+          yield* har.exportHar(out, { include: ["requestBodies", "cookies"] })
+          const entry = JSON.parse(fs.readFileSync(out, "utf8")).log.entries[0]
+          const recorded = Object.fromEntries(entry.request.headers.map(
+            (header: { name: string; value: string }) => [header.name.toLowerCase(), header.value]
+          ))
+          const names = ["x-removed", "x-changed", "content-type", "content-length"]
+          if (yield* fullySupports("network.headersSent")) names.push("cookie")
+          assert.deepStrictEqual(
+            { accessor: names.map((name) => sent[name]), har: names.map((name) => recorded[name]) },
+            { accessor: names.map((name) => echo.headers[name]), har: names.map((name) => echo.headers[name]) }
+          )
+        })), timeout)
+
+      it.effect(
+        "records an unchanged request when a route URL change is refused",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            if (yield* fullySupports("interception.continueUrl")) return
+            const served = yield* site
+            const out = path.join(directory(), "refused-change.har")
+            const page = yield* Browser.newPage()
+            yield* page.goto(`${served.origin}/cookie`, { waitUntil: "load" })
+            const har = yield* Har.record(page, { content: "embed", url: "**/echo*", inFlightAtStop: "wait" })
+            yield* page.route("**/echo?from", () =>
+              Route.continueWith((request) =>
+                request.pipe(
+                  HttpClientRequest.setUrl(`${served.origin}/echo?to`),
+                  HttpClientRequest.setMethod("PUT"),
+                  HttpClientRequest.bodyText("changed")
+                )
+              ))
+            const echo = (yield* page.evaluateInMainWorld(() =>
+              fetch("/echo?from", { method: "POST", body: "original" }).then((response) => response.json())
+            )) as {
+              readonly method: string
+              readonly url: string
+              readonly body: string
+            }
+            assert.deepStrictEqual([echo.method, echo.url, echo.body], ["POST", "/echo?from", "original"])
+            yield* har.entries.waitFor((count) =>
+              count === 1
+            )
+            yield* har.exportHar(out, { include: ["requestBodies"] })
+            const entry = JSON.parse(fs.readFileSync(out, "utf8")).log.entries[0]
+            assert.deepStrictEqual(
+              [entry.request.method, entry.request.url, entry.request.postData.text],
+              ["POST", `${served.origin}/echo?from`, "original"]
+            )
+          })),
+        timeout
+      )
+
       it.effect("records the request a route changed, as it was sent", () =>
         Effect.gen(function*() {
           const served = yield* site
