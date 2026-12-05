@@ -20,7 +20,7 @@ export { flags } from "./nativeInputProcess.ts"
 import { flags } from "./nativeInputProcess.ts"
 // Temporary probe: the same session as `traceConfig` would set up, as a hand-encoded Perfetto TraceConfig.
 const probeSources: ReadonlyArray<"track_event" | "metadata"> = ["track_event"]
-const probeCategories: ReadonlyArray<string> = categories
+const probeCategories: ReadonlyArray<string> = ["strider-probe-none"]
 const varint = (n: number): Array<number> => {
   const out: Array<number> = []
   while (n > 0x7f) {
@@ -36,14 +36,11 @@ const field = (n: number, value: number | string | Array<number>): Array<number>
   return [...varint((n << 3) | 2), ...varint(bytes.length), ...bytes]
 }
 const chromeTraceConfig = JSON.stringify({ record_mode: "record-until-full", included_categories: probeCategories })
-const perfettoConfigFor = (producers: ReadonlyArray<string>) => Buffer.from([
+const perfettoConfig = Buffer.from([
   ...field(1, [...field(1, 65536), ...field(4, 2)]),
   ...field(1, [...field(1, 100), ...field(4, 2)]),
   ...(probeSources.includes("track_event")
-    ? field(2, [
-      ...field(1, [...field(1, "org.chromium.trace_event"), ...field(2, 0), ...field(101, [...field(1, chromeTraceConfig), ...field(3, 1)])]),
-      ...producers.flatMap((producer) => field(2, producer))
-    ])
+    ? field(2, field(1, [...field(1, "org.chromium.trace_event"), ...field(2, 0), ...field(101, [...field(1, chromeTraceConfig), ...field(3, 1)])]))
     : []),
   ...(probeSources.includes("metadata")
     ? field(2, field(1, [...field(1, "org.chromium.trace_metadata2"), ...field(2, 1), ...field(101, field(3, 1))]))
@@ -55,7 +52,7 @@ export const startParams = {
   transferMode: "ReturnAsStream",
   streamFormat: "json",
   streamCompression: "none",
-  perfettoConfig: ""
+  perfettoConfig
 }
 const firstId = 1_800_000_000 // Separate from adapter IDs and the recorder's 2^30 pointer-capture IDs.
 const write = (fd: number, data: string | Uint8Array) => {
@@ -208,10 +205,7 @@ export class NativeInputCapture {
     )
   })
   start = Effect.fnUntraced(function*(this: NativeInputCapture) {
-    const pid = (this.metadata.process as { pid?: number } | undefined)?.pid
-    const producers = pid === undefined ? [] : [`org.chromium-${pid}`]
-    this.metadata.probeProducers = producers
-    yield* this.call("Tracing.start", { ...startParams, perfettoConfig: perfettoConfigFor(producers) })
+    yield* this.call("Tracing.start", startParams)
     this.metadata.started = new Date().toISOString()
     this.saveMetadata()
   })
