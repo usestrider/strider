@@ -44,7 +44,8 @@ import {
   pageless,
   placement,
   type State,
-  type TargetEntry
+  type TargetEntry,
+  type WindowSize
 } from "./state.ts"
 import { addFrame, commit, contextFor, endNavigation, endPage, newFrame, removeRealm } from "./tree.ts"
 
@@ -591,15 +592,30 @@ export const installHostBridgeGates = Effect.fnUntraced(
 
 // ── Events ────────────────────────────────────────────────────────────────────────────────────────────────
 
+/**
+ * The width and height a `window.open` call's features ask for, as `width` or `innerWidth` and `height` or
+ * `innerHeight`, 0 for one they leave out or don't give as a positive number.
+ */
+const askedSize = (features: ReadonlyArray<string>): WindowSize => {
+  let width = 0
+  let height = 0
+  for (const feature of features) {
+    const match = /^(?:inner)?(width|height)=(\d+)/i.exec(feature.trim())
+    if (match === null) continue
+    const value = Number(match[2])
+    if (match[1]!.toLowerCase() === "width") width = value
+    else height = value
+  }
+  return { width, height }
+}
+
 export const register = (handlers: Kit.Handlers<Event>) =>
   handlers
     .on(Target.attachedToTarget, (params, { state, target }) => attached(state, target, params))
     // Arrives on the opener before its popup attaches
     .on(Page.windowOpen, (params, { target }) => {
       if (target?.kind !== "page") return
-      ;(target.windowOpens ??= []).push(
-        params.windowFeatures.some((feature) => /^(inner)?(width|height)=/i.test(feature))
-      )
+      ;(target.windowOpens ??= []).push(askedSize(params.windowFeatures))
     })
     // The session's own end, delivered by `ended`, carries everything
     .on(Target.detachedFromTarget, () => {})

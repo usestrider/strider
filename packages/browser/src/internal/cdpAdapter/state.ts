@@ -162,22 +162,27 @@ export interface TargetEntry {
   /** For a page: the browser window that holds it, once read. */
   windowId?: number | undefined
   /**
-   * For a page: whether each `window.open` it called asked for a width or height, oldest first, until its popup
-   * attaches. Chromium names no popup in `Page.windowOpen`, so a popup takes its opener's oldest.
+   * For a page: the width and height each `window.open` it called asked for, oldest first, until its popup
+   * attaches, 0 for one it left out. Chromium names no popup in `Page.windowOpen`, so a popup takes its opener's
+   * oldest.
    */
-  windowOpens?: Array<boolean> | undefined
-  /** For a popup: whether the `window.open` that opened it asked for a width or height, as its opener recorded it. */
-  sizeAsked?: boolean | undefined
+  windowOpens?: Array<WindowSize> | undefined
+  /** For a popup: the size the `window.open` that opened it asked for, as its opener recorded it. */
+  sizeAsked?: WindowSize | undefined
   /**
-   * For a popup its opener asked a width or height for, in a window of its own, which Chromium sized from them: its
-   * context's viewport doesn't size it. Decided at its gate.
+   * For a popup in a window of its own that its opener asked a width or height for: that size, which its context's
+   * viewport doesn't change. Decided at its gate.
    */
-  keepsWindowSize?: boolean | undefined
-  /** The override in force leaves the page's size to its window, so clearing it changes no size to confirm. */
-  sizeKept?: boolean | undefined
+  windowSize?: WindowSize | undefined
   overrideLock?: Semaphore.Semaphore | undefined
   viewportLock?: Semaphore.Semaphore | undefined
   scriptLock?: Semaphore.Semaphore | undefined
+}
+
+/** A size `window.open` asked for, 0 in a dimension it left out, which the popup's window decides. */
+export interface WindowSize {
+  readonly width: number
+  readonly height: number
 }
 
 /** A session pointer input goes on, and the origin of its viewport in the page's coordinates. */
