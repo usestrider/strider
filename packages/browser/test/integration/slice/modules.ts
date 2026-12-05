@@ -699,6 +699,60 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
           }))
         }), timeout)
 
+      for (
+        const [label, source, expectedName, expectedMessage] of [
+          [
+            "long inherited name",
+            `class LongError extends Error {}; LongError.prototype.name = "N".repeat(500); throw new LongError("x")`,
+            "N".repeat(500),
+            "x"
+          ],
+          ["reassigned stack", `const e = new Error("x"); e.stack = "Custom: trace"; throw e`, "Error", "x"],
+          [
+            "custom stack formatter",
+            `Error.prepareStackTrace = () => "Custom: trace"; throw new Error("x")`,
+            "Error",
+            "x"
+          ],
+          [
+            "cached stack and own rename",
+            `const e = new Error("x"); void e.stack; e.name = "Renamed"; throw e`,
+            "Renamed",
+            "x"
+          ],
+          [
+            "cached stack and inherited rename",
+            `class CachedError extends Error {}; const e = new CachedError("x"); void e.stack; CachedError.prototype.name = "Renamed"; throw e`,
+            "Renamed",
+            "x"
+          ],
+          ["plain object", `throw {code: 1}`, "Error", undefined],
+          ["colon in message", `throw new Error("first: second")`, "Error", "first: second"],
+          [
+            "frame-like message line",
+            `throw new Error("first\\n    at message\\nlast")`,
+            "Error",
+            "first\n    at message\nlast"
+          ]
+        ] as const
+      ) {
+        it.effect(`reads an uncaught exception with ${label}`, () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture(() => `<script>globalThis.throwError = () => { ${source} }</script>`)
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              const thrown = yield* UncaughtException.next(page)
+              yield* page.evaluateInMainWorld(() => {
+                setTimeout((globalThis as unknown as { throwError: () => void }).throwError)
+              })
+              const error = yield* thrown
+              assert.strictEqual(error.name, expectedName)
+              if (expectedMessage !== undefined) assert.strictEqual(error.message, expectedMessage)
+            }))
+          }), timeout)
+      }
+
       it.effect("locates a syntax error at its script's line", () =>
         Effect.gen(function*() {
           const { url } = yield* fixture(() => "<p>broken</p>\n<script>\nlet = ;\n</script>")
