@@ -275,39 +275,6 @@ export class NativeInputCapture {
     ))
     this.metadata.finished = new Date().toISOString()
     this.saveMetadata()
-    // Temporary probe: one short session per child process, timing each stop.
-    const info = yield* this.call("SystemInfo.getProcessInfo")
-    const browserPid = (this.metadata.process as { pid?: number } | undefined)?.pid
-    const sessions: Array<unknown> = []
-    this.metadata.probeProcesses = info.processInfo
-    this.metadata.probeSessions = sessions
-    const children = (info.processInfo as Array<{ type: string; id: number }>).filter((p) => p.id !== browserPid)
-    for (const process of [...children, { type: "control: every process", id: 0 }]) {
-      this.complete = Deferred.makeUnsafe<any>()
-      yield* this.call("Tracing.start", {
-        ...startParams,
-        perfettoConfig: perfettoConfigFor(process.id === 0 ? [] : [`org.chromium-${process.id}`])
-      })
-      const started = Date.now()
-      yield* this.call("Tracing.end")
-      const done = yield* Deferred.await(this.complete)
-      const stopMs = Date.now() - started
-      let text = ""
-      if (typeof done?.stream === "string") {
-        while (true) {
-          const chunk = yield* this.call("IO.read", { handle: done.stream, size: 1024 * 1024 })
-          text += chunk.base64Encoded ? Buffer.from(chunk.data, "base64").toString() : chunk.data
-          if (chunk.eof) break
-        }
-        yield* this.call("IO.close", { handle: done.stream })
-      }
-      const pids = [...text.matchAll(/"pid":(\d+)/g)].reduce<Record<string, number>>((acc, m) => {
-        acc[m[1]] = (acc[m[1]] ?? 0) + 1
-        return acc
-      }, {})
-      sessions.push({ ...process, stopMs, pids })
-      this.saveMetadata()
-    }
   })
   processStarted(pid: number | undefined, args: unknown) {
     this.metadata.process = { pid, args }
