@@ -3959,6 +3959,28 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
         }), timeout)
 
       it.effect(
+        "does not fill another field when an overridden target cannot take focus",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<input id="other" value="keep"><input id="target" value="old" style="visibility:hidden">`
+            )
+            const page = yield* newPage
+            yield* page.goto(url)
+            yield* page.locator("#other").focus()
+            const result = yield* page.locator("#target").fill("new", {
+              checks: { visible: false }
+            }).pipe(Effect.result)
+            assert.deepStrictEqual({
+              result: result._tag,
+              other: yield* page.locator("#other").readValue,
+              target: yield* page.locator("#target").readValue
+            }, { result: "Failure", other: "keep", target: "old" })
+          })),
+        timeout
+      )
+
+      it.effect(
         "fill fails when the element stops taking text before the text is inserted",
         (context) =>
           Effect.scoped(Effect.gen(function*() {
