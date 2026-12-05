@@ -143,6 +143,21 @@ describe("Chromium over CDP", () => {
         timeout
       )
 
+      it.effect(
+        "names the last debugging port when duplicate switches select a busy port",
+        () =>
+          Effect.gen(function*() {
+            const port = yield* heldPort
+            const error = yield* ChromiumLauncher.launchWithPort({
+              executablePath: executable,
+              args: ["--remote-debugging-port=0", `--remote-debugging-port=${port}`]
+            }).pipe(Effect.flip)
+            assert.strictEqual(error.reason._tag, "ConnectionFailed")
+            assert.include(error.reason.hint, `port ${port}`)
+          }),
+        timeout
+      )
+
       it.effect("drives a page over the pipe", () =>
         Effect.gen(function*() {
           const { cdp } = yield* connect()

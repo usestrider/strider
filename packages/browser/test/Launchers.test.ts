@@ -442,6 +442,14 @@ describe("Chromium launcher", () => {
         )
       }))
 
+    it.effect("reports the last debugging port switch, as Chromium reads it", () =>
+      Effect.sync(() => {
+        assert.strictEqual(
+          ChromiumLauncher.debuggingPort(["--remote-debugging-port=12345", "--remote-debugging-port=23456"]),
+          "23456"
+        )
+      }))
+
     it.effect("hides infobars in the automation and concurrent profiles, not the stock one", () =>
       Effect.sync(() => {
         for (const profile of ["automation", "concurrent"] as const) {
@@ -1001,6 +1009,11 @@ describe("Firefox launcher", () => {
             FirefoxLauncher.argsFor({ args: ["--remote-debugging-portal"] }, "/p"),
             "--remote-debugging-port=0"
           )
+        }))
+
+      it.effect("reports Firefox's default port for a non-numeric equals value", () =>
+        Effect.sync(() => {
+          assert.strictEqual(FirefoxLauncher.debuggingPort(["--remote-debugging-port=abc"]), "9222")
         }))
 
       it.effect("allows system access only when the launch asks for it", () =>
