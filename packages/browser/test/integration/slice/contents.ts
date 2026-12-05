@@ -4164,30 +4164,33 @@ export const contents = (
           }))
         }), timeout)
 
-      it.effect("keeps a positive element box nonempty when applying the rounding tolerance", () =>
-        Effect.gen(function*() {
-          const { origin } = yield* site
-          yield* Effect.scoped(Effect.gen(function*() {
-            const page = yield* SharedContext.newPage
-            yield* page.goto(
-              fixtureUrl(
-                origin,
-                `<!DOCTYPE html><div id="tiny" style="position:absolute;left:10px;top:10px;width:1px;height:1px;transform-origin:top left;transform:scale(0.0005);background:red"></div>`
-              ),
-              { waitUntil: "load" }
-            )
-            const { height, ratio, width } = yield* page.evaluateInMainWorld(() => {
-              const box = document.querySelector("#tiny")!.getBoundingClientRect()
-              return { width: box.width, height: box.height, ratio: devicePixelRatio }
-            })
-            assert.isAbove(width, 0)
-            assert.isAbove(height, 0)
-            assert.isBelow(width, 0.001)
-            assert.isBelow(height, 0.001)
-            const image = yield* page.screenshot({ area: { element: page.locator("#tiny") } })
-            assert.deepStrictEqual(pngSize(image), { width: ratio, height: ratio })
-          }))
-        }), timeout)
+      // Firefox quantizes this transformed box to zero before the capture reads it.
+      if (name !== "Firefox") {
+        it.effect("keeps a positive element box nonempty when applying the rounding tolerance", () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              yield* page.goto(
+                fixtureUrl(
+                  origin,
+                  `<!DOCTYPE html><div id="tiny" style="position:absolute;left:10px;top:10px;width:1px;height:1px;transform-origin:top left;transform:scale(0.0005);background:red"></div>`
+                ),
+                { waitUntil: "load" }
+              )
+              const { height, ratio, width } = yield* page.evaluateInMainWorld(() => {
+                const box = document.querySelector("#tiny")!.getBoundingClientRect()
+                return { width: box.width, height: box.height, ratio: devicePixelRatio }
+              })
+              assert.isAbove(width, 0)
+              assert.isAbove(height, 0)
+              assert.isBelow(width, 0.001)
+              assert.isBelow(height, 0.001)
+              const image = yield* page.screenshot({ area: { element: page.locator("#tiny") } })
+              assert.deepStrictEqual(pngSize(image), { width: ratio, height: ratio })
+            }))
+          }), timeout)
+      }
 
       it.effect("captures the whole-pixel rectangle enclosing an element's fractional box", () =>
         Effect.gen(function*() {
