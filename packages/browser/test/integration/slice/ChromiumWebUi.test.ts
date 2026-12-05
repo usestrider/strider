@@ -15,7 +15,7 @@ const backend = Chromium.layer({ executablePath: chromium.executable }).pipe(Lay
 
 /** What stopped `goto` within 1 s: a `PageError`'s reason, or another error's tag; `undefined` if it returned. */
 const refusal = (page: Page.Page, url: string) =>
-  page.goto(url).pipe(
+  page.goto(url, { waitUntil: "commit" }).pipe(
     Effect.timeout("1 second"),
     Effect.match({
       onFailure: (error) => error._tag === "PageError" ? error.reason._tag : error._tag,
