@@ -4122,6 +4122,73 @@ export const contents = (
           }))
         }), timeout)
 
+      it.effect("encloses an element after frame translation and before viewport clipping", () =>
+        Effect.gen(function*() {
+          const { origin, crossSite } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(
+              fixtureUrl(
+                origin,
+                `<!DOCTYPE html><body style="margin:0;overflow:hidden">
+                <iframe id="frame" style="position:absolute;left:10.75px;top:10.75px;border:0;width:200px;height:200px" src="${
+                  fixtureUrl(
+                    crossSite,
+                    "<body style=\"margin:0\"><div id=\"inner\" style=\"position:absolute;left:10.75px;top:10.75px;width:50.25px;height:21.25px;background:red\"></div></body>"
+                  )
+                }"></iframe>
+                <div id="cut" style="position:fixed;right:-10.25px;bottom:-10.25px;width:50.5px;height:21.5px;background:red"></div>
+                </body>`
+              ),
+              { waitUntil: "load" }
+            )
+            const ratio = yield* page.evaluateInMainWorld(() =>
+              devicePixelRatio
+            )
+            const inner = page.frame(page.locator("#frame")).locator("#inner")
+            yield* inner.pipe(Expect.toBeVisible)
+            // Translate first: the box starts at 21.5, not at each document's separately rounded origin.
+            assert.deepStrictEqual(pngSize(yield* page.screenshot({ area: { element: inner } })), {
+              width: 51 * ratio,
+              height: 22 * ratio
+            })
+            assert.deepStrictEqual(
+              pngSize(
+                yield* page.screenshot({
+                  area: { element: page.locator("#cut") },
+                  beyondViewport: false
+                })
+              ),
+              { width: 41 * ratio, height: 12 * ratio }
+            )
+          }))
+        }), timeout)
+
+      it.effect("keeps a positive element box nonempty when applying the rounding tolerance", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(
+              fixtureUrl(
+                origin,
+                `<!DOCTYPE html><div id="tiny" style="position:absolute;left:10px;top:10px;width:1px;height:1px;transform-origin:top left;transform:scale(0.0005);background:red"></div>`
+              ),
+              { waitUntil: "load" }
+            )
+            const { height, ratio, width } = yield* page.evaluateInMainWorld(() => {
+              const box = document.querySelector("#tiny")!.getBoundingClientRect()
+              return { width: box.width, height: box.height, ratio: devicePixelRatio }
+            })
+            assert.isAbove(width, 0)
+            assert.isAbove(height, 0)
+            assert.isBelow(width, 0.001)
+            assert.isBelow(height, 0.001)
+            const image = yield* page.screenshot({ area: { element: page.locator("#tiny") } })
+            assert.deepStrictEqual(pngSize(image), { width: ratio, height: ratio })
+          }))
+        }), timeout)
+
       it.effect("captures the whole-pixel rectangle enclosing an element's fractional box", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
@@ -4867,7 +4934,11 @@ export const contents = (
             const hook = vi.spyOn(adapter, "screenshot").mockImplementation(() =>
               Deferred.succeed(ready, undefined).pipe(Effect.andThen(Effect.never))
             )
-            yield* Effect.addFinalizer(() => Effect.sync(() => hook.mockRestore()))
+            yield* Effect.addFinalizer(() =>
+              Effect.sync(() =>
+                hook.mockRestore()
+              )
+            )
             const pending = yield* page.screenshot().pipe(Effect.forkChild)
             yield* Deferred.await(ready)
             yield* page.locator("#second").focus()
@@ -4938,9 +5009,7 @@ export const contents = (
               { waitUntil: "load" }
             )
             yield* page.locator("#field").focus()
-            const ratio = yield* page.evaluateInMainWorld(() =>
-              devicePixelRatio
-            )
+            const ratio = yield* page.evaluateInMainWorld(() => devicePixelRatio)
             // Each capture of the field's box, a blink apart, so a caret that shows in any of them is seen
             for (let i = 0; i < 6; i++) {
               const png = yield* page.screenshot()
