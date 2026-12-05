@@ -8,8 +8,10 @@ import { Browser, Deadline } from "@usestrider/browser"
 import * as Effect from "effect/Effect"
 import * as Fiber from "effect/Fiber"
 import type * as Layer from "effect/Layer"
+import * as Option from "effect/Option"
 import * as http from "node:http"
 import type * as net from "node:net"
+import * as Handles from "../../../src/internal/handles.ts"
 
 const timeout = 60_000
 
@@ -94,6 +96,52 @@ export const stalledNavigation = <E>(name: string, backend: Layer.Layer<Browser.
             const { elapsed, exit } = yield* timed(page.getByRole("link").click().pipe(Deadline.within("1 second")))
             assert.isTrue(exit._tag === "Success", `click: ${String(exit)} after ${elapsed} ms`)
             yield* served.requested("/never")
+          })),
+        timeout
+      )
+
+      it.effect(
+        "does not acknowledge a covered click when pointer movement starts an unrelated navigation",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const served = yield* stallingServer
+            const page = yield* Browser.newPage()
+            yield* page.goto(
+              served.fixture(`
+              <button id="target" onclick="window.clicked = true"
+                onmousemove="document.getElementById('cover').style.display = 'block'; location.href = '/unrelated'">
+                Target
+              </button>
+              <div id="cover" style="display:none;position:fixed;inset:0;z-index:1">Cover</div>
+            `),
+              { waitUntil: "load" }
+            )
+            const { elapsed, exit } = yield* timed(page.locator("#target").click().pipe(Deadline.within("1 second")))
+            assert.isTrue(exit._tag === "Failure", `covered click: ${String(exit)} after ${elapsed} ms`)
+          })),
+        timeout
+      )
+
+      it.effect(
+        "does not count a same-document history traversal as a document departure",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const served = yield* stallingServer
+            const page = yield* Browser.newPage()
+            yield* page.goto(served.fixture("<p>history</p>"), { waitUntil: "load" })
+            const { entry, runtime } = Handles.page(page)
+            const document = Option.getOrThrow(yield* runtime.model.documentOf(entry.id))
+            const departures = Option.getOrThrow(runtime.model.document(document)).departures
+            const before = yield* departures.get
+            yield* page.evaluateInMainWorld(async () => {
+              history.pushState({}, "", "#next")
+              await new Promise<void>((resolve) => {
+                addEventListener("popstate", () => resolve(), { once: true })
+                history.back()
+              })
+            })
+            assert.strictEqual(Option.getOrThrow(yield* runtime.model.documentOf(entry.id)), document)
+            assert.strictEqual(yield* departures.get, before)
           })),
         timeout
       )
