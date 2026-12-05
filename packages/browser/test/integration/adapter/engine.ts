@@ -2920,6 +2920,44 @@ export const engine = (backend: Backend) =>
           timeout
         )
 
+        it.effect("names a closed select option from its descendant content", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<style>select, select::picker(select) { appearance: base-select }</style>
+<select><option><span>Rich</span></option></select>`
+            )
+            assert.strictEqual(count(yield* send({ op: "count", steps: [role("option")] })), 1)
+            assert.strictEqual(
+              count(yield* send({ op: "count", steps: [role("option", text("Rich", true))] })),
+              1
+            )
+          }), timeout)
+
+        it.effect("snapshots a closed select option nested in a picker container", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<style>select, select::picker(select) { appearance: base-select }</style>
+<select><div><option>Nested</option></div></select>`
+            )
+            assert.strictEqual(
+              count(yield* send({ op: "count", steps: [role("option", text("Nested", true))] })),
+              1
+            )
+            const snapshot = yield* send({
+              op: "snapshot",
+              steps: [{ _tag: "Css", selector: "select" }],
+              interactivity: false,
+              depth: null
+            })
+            assert(snapshot._tag === "Snapshot")
+            assert.deepStrictEqual(
+              snapshot.root.children.map((child) => [child.role, child.name]),
+              [[{ _tag: "Aria", role: "option" }, { _tag: "Accessible", value: "Nested" }]]
+            )
+          }), timeout)
+
         it.effect("matches role tokens ASCII case-insensitively", () =>
           Effect.gen(function*() {
             const { send } = yield* open(backend, `<div role="Button">Mixed</div><div role="LINK x">Upper</div>`)
