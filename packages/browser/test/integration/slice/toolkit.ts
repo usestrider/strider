@@ -474,6 +474,33 @@ export const toolkit = (name: string, backend: Layer.Layer<Browser.Browser, unkn
       )
 
       it.effect(
+        "exports a framed password query independently of earlier snapshots",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const served = yield* site
+            const html = "<iframe srcdoc='<input type=password>'></iframe>"
+            const url = `${served.origin}/fixture?html=${encodeURIComponent(html)}`
+            const recorded = yield* SharedContext.newPage
+            yield* recorded.goto(url)
+            yield* Expect.toHaveCount(recorded.frame(recorded.locator("iframe")).locator("input"), 1)
+            yield* recorded.snapshot()
+            yield* recorded.goto(url)
+            yield* Expect.toHaveCount(recorded.frame(recorded.locator("iframe")).locator("input"), 1)
+            const snapshot = yield* recorded.snapshot()
+            const node = [...snapshot.refs.values()].find((each) =>
+              each.role._tag === "Inferred" && each.role.evidence.includes("password")
+            )!
+            const query = ExportTest.locatorOf("page", Option.getOrThrow(node.ref), snapshot)
+            const replay = yield* SharedContext.newPage
+            yield* replay.goto(url)
+            yield* Expect.toHaveCount(replay.frame(replay.locator("iframe")).locator("input"), 1)
+            const locator = yield* exportedLocator(query, replay)
+            assert.strictEqual(yield* locator.count, 1, query)
+          })),
+        timeout
+      )
+
+      it.effect(
         "exports an unnamed password query selecting a nested recorded frame",
         () =>
           Effect.scoped(Effect.gen(function*() {

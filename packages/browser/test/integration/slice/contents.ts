@@ -3689,6 +3689,26 @@ export const contents = (
           }))
         }), timeout)
 
+      it.effect("a locator snapshot inside a frame keeps the page snapshot's ref", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(fixtureUrl(
+              origin,
+              `<iframe id="one" src="${fixtureUrl(origin, counter("One"))}"></iframe>`
+            ))
+            const frame = page.frame(page.locator("#one"))
+            yield* frame.getByRole("heading").pipe(Expect.toHaveText("One"))
+            const whole = yield* page.snapshot()
+            const kept = [...whole.refs].find(([, node]) => node.role.role === "button")![0]
+            const part = yield* frame.getByRole("button").snapshot()
+            assert.strictEqual(Option.getOrThrow(part.root.ref), kept, part.text)
+            yield* part.ref(kept).click()
+            yield* frame.locator("#count").pipe(Expect.toHaveText("1"))
+          }))
+        }), timeout)
+
       it.effect("a frame's ref from before it navigated fails with StaleRef", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
