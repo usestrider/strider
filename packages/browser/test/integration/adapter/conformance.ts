@@ -585,6 +585,41 @@ export const conformance = (backend: Backend) =>
             assert.strictEqual(yield* evaluate(world, popup.page, "() => window.seenByAuthor"), "string")
           }), timeout)
 
+        it.effect("evaluates: awaiting preserves a strict function's receiver", () =>
+          Effect.gen(function*() {
+            const world = yield* setup(backend)
+            const { page } = yield* newPage(world)
+            yield* gotoLoaded(world, page, `${world.site.origin}/form`)
+            const realm = yield* mainRealm(world, page)
+            const call = {
+              functionDeclaration: "function() { 'use strict'; return this === undefined }",
+              arguments: [],
+              result: "value" as const,
+              userActivation: false
+            }
+            const immediate = yield* world.adapter.evaluate(realm, { ...call, awaitPromise: false })
+            const awaited = yield* world.adapter.evaluate(realm, { ...call, awaitPromise: true })
+            assert.strictEqual(immediate._tag, "Value")
+            assert.deepStrictEqual(awaited, immediate)
+          }), timeout)
+
+        it.effect("evaluates: awaiting preserves global variable lookup", () =>
+          Effect.gen(function*() {
+            const world = yield* setup(backend)
+            const { page } = yield* newPage(world)
+            yield* gotoLoaded(world, page, `${world.site.origin}/form`)
+            yield* evaluate(world, page, "() => { globalThis.__strider_argument_0 = 42 }")
+            const realm = yield* mainRealm(world, page)
+            const result = yield* world.adapter.evaluate(realm, {
+              functionDeclaration: "() => __strider_argument_0",
+              arguments: [{ _tag: "Value", value: { type: "number", value: 9 } }],
+              awaitPromise: true,
+              result: "value",
+              userActivation: false
+            })
+            assert.deepStrictEqual(result, { _tag: "Value", value: { type: "number", value: 42 } })
+          }), timeout)
+
         it.effect("evaluates: values, exceptions, handles and nodes", () =>
           Effect.gen(function*() {
             const world = yield* setup(backend)
