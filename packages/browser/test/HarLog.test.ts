@@ -59,16 +59,21 @@ describe("HarLog.text", () => {
           }
         }
       }])
-      const result = yield* HarLog.text(value).pipe(
-        Effect.flatMap((pieces) => Stream.runDrain(Stream.fromIterable(pieces))),
-        Effect.exit
-      )
+      const result = yield* Effect.exit(Stream.runDrain(HarLog.text(value)))
       assert.isTrue(Exit.isFailure(result))
       if (Exit.isFailure(result)) {
         assert.isTrue(Cause.hasFails(result.cause), Cause.pretty(result.cause))
         assert.isFalse(Cause.hasDies(result.cause))
       }
     }), { timeout: 60_000 })
+
+  it.effect("serializes each piece as it is pulled, one at a time", () =>
+    Effect.gen(function*() {
+      const value = log(Array.from({ length: 30 }, (_, index) => entry(`https://a.test/${index}`, "body")))
+      const sizes = yield* Stream.runCollect(Stream.map(Stream.chunks(HarLog.text(value)), (chunk) => chunk.length))
+      assert.isAbove(sizes.length, 30)
+      assert.isTrue(sizes.every((size) => size === 1))
+    }))
 
   it.effect("preserves optional log fields and empty arrays", () =>
     Effect.gen(function*() {
@@ -86,7 +91,7 @@ describe("HarLog.text", () => {
               }
             }
             const encoded = yield* Schema.encodeEffect(HarLog.Log)(value)
-            const pieces = yield* HarLog.text(value)
+            const pieces = yield* Stream.runCollect(HarLog.text(value))
             assert.deepStrictEqual(
               new TextEncoder().encode([...pieces].join("")),
               new TextEncoder().encode(JSON.stringify(encoded, null, 2))
@@ -105,7 +110,7 @@ describe("HarLog.text", () => {
         ]]
       ) {
         const value = log(entries)
-        const pieces = yield* HarLog.text(value)
+        const pieces = yield* Stream.runCollect(HarLog.text(value))
         const encoded = yield* Schema.encodeEffect(HarLog.Log)(value)
         assert.strictEqual([...pieces].join(""), JSON.stringify(encoded, null, 2))
       }
@@ -119,11 +124,12 @@ describe("HarLog.text", () => {
       let length = 0
       let head = ""
       let tail = ""
-      for (const piece of yield* HarLog.text(value)) {
-        length += piece.length
-        if (head.length < 64) head += piece.slice(0, 64 - head.length)
-        tail = (tail + piece.slice(-64)).slice(-64)
-      }
+      yield* Stream.runForEach(HarLog.text(value), (piece) =>
+        Effect.sync(() => {
+          length += piece.length
+          if (head.length < 64) head += piece.slice(0, 64 - head.length)
+          tail = (tail + piece.slice(-64)).slice(-64)
+        }))
       assert.isAbove(length, 2 ** 29)
       assert.isTrue(head.startsWith("{\n  \"log\": {\n    \"version\": \"1.2\","))
       assert.isTrue(tail.endsWith("}\n    ]\n  }\n}"))

@@ -108,20 +108,27 @@ export const write = (
 ): Effect.Effect<FilePath.Local, WriteFailure> => writeWith(runtime, path, (fs) => fs.writeFile(path, content))
 
 /**
- * Writes a file a piece at a time, creating the directories on the way to it, so the file is never whole in
- * memory.
+ * Writes a file a piece at a time, creating the directories on the way to it: each piece is written before the next
+ * is pulled, so the file is never whole in memory. A write that fails or is interrupted once the file is open removes
+ * it, so no truncated file is left at the path.
  */
 export const writeStream = (
   runtime: Runtime.Runtime,
   path: FilePath.Local,
-  pieces: Iterable<Uint8Array>
+  pieces: Stream.Stream<Uint8Array, WriteFailure>
 ): Effect.Effect<FilePath.Local, WriteFailure> =>
-  writeWith(runtime, path, (fs) => Stream.run(Stream.fromIterable(pieces), fs.sink(path)))
+  writeWith(runtime, path, (fs) =>
+    Effect.scoped(
+      Effect.flatMap(fs.open(path, { flag: "w" }), (file) =>
+        Stream.runForEach(pieces, (piece) => file.writeAll(piece)).pipe(
+          Effect.onError(() => Effect.ignore(fs.remove(path)))
+        ))
+    ))
 
 const writeWith = (
   runtime: Runtime.Runtime,
   path: FilePath.Local,
-  writeFile: (fs: FileSystem.FileSystem) => Effect.Effect<void, PlatformError.PlatformError>
+  writeFile: (fs: FileSystem.FileSystem) => Effect.Effect<void, PlatformError.PlatformError | WriteFailure>
 ): Effect.Effect<FilePath.Local, WriteFailure> =>
   Option.match(runtime.fileSystem, {
     onNone: () => Effect.fail({ path, hint: "The browser's layer was built without Effect's FileSystem" }),
@@ -135,7 +142,13 @@ const writeWith = (
         })),
         Effect.andThen(
           writeFile(fs).pipe(
-            Effect.mapError((error): WriteFailure => ({ path, hint: error.message, cause: error }))
+            Effect.mapError((error): WriteFailure =>
+              "hint" in error ? { ...error, path: error.path === "" ? path : error.path } : {
+                path,
+                hint: error.message,
+                cause: error
+              }
+            )
           )
         ),
         Effect.as(path)
