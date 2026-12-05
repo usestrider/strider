@@ -1,5 +1,19 @@
 # @usestrider/browser
 
+## 0.17.0
+
+### Breaking changes
+
+- **A `color` or `range` input with the `readonly` attribute is editable** (#544), since HTML applies `readonly` only to textareas and to text-like, number, and date and time inputs. `fill` sets such an input at once, where it waited until its deadline and failed with `ReadOnly`, and `isEditable` and `Expect.toBeEditable` find it editable, where `isEditable` returned `false`. A readonly text, number, or date input is still refused as before. To make a `color` or `range` input read as not editable, disable it.
+
+### Fixed
+
+- **Stock WebKit's permission refusals give the real reason** (#546): a refused permission grant or reset, and the `permissions` and `permissions.anyOrigin` capability entries, say that neither its inspector nor its Automation protocol grants permissions, apart from a camera and microphone switch for the whole context. They said it has no Emulation domain.
+
+### Documentation
+
+- **On Chromium, a route added while a page navigates may not keep the new document's first requests out of the HTTP cache** (#547). Chromium applies the cache setting only once it has handled the document's commit, and by then the document's first script may have sent requests that the cache answers. `page.route` and `context.route` now say so: add the route before navigating to be sure.
+
 ## 0.16.0
 
 ### Breaking changes
