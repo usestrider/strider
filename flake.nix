@@ -91,6 +91,9 @@
             # The MiniBrowser isn't wrapped: GIO finds a TLS backend only where this says, or HTTPS fails with
             # "TLS support is not available" (QUIRKS.md, Q237)
             GIO_EXTRA_MODULES = "${pkgs.glib-networking}/lib/gio/modules";
+            # Nor does it find a MIME database but on this path: WebKitGTK types a local file from its name's
+            # extension through shared-mime-info's `mime.cache`, and without one a File set from a path has no type
+            XDG_DATA_DIRS = "${pkgs.shared-mime-info}/share";
             # No sound card: an ALSA configuration that defines no device, so the browsers reach no audio server
             # of the host's, as on a machine without one. Through the host's, Firefox's screencasts hung the
             # browser (QUIRKS.md, Q236)

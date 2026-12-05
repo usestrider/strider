@@ -312,12 +312,13 @@ export type ScreenshotOptions = ScreenshotFormat & {
  * `animations: "disabled"` gives a capture that doesn't depend on when it was taken.
  *
  * Each locator in `mask` hides every element it matches, in its own frame, behind a box of `maskColor` over the
- * element's border box, in every area a capture takes: the viewport, the full page or an element. A locator that
+ * element's border box, in every area a capture takes: the viewport, the full page, or an element, except in a
+ * frame from another site on Chromium (see Gotchas). A locator that
  * matches nothing hides nothing and isn't an error. A `maskColor` that isn't a CSS color fails the capture with
  * `InvalidInput` before any box is drawn.
  *
  * A capture hides the blinking caret of a focused field unless `caret` is `"initial"`, so two captures of the
- * same page give the same image. A focused element whose own `!important` caret color the stylesheet can't
+ * same page give the same image, apart from frames from another site on Chromium (see Gotchas). A focused element whose own `!important` caret color the stylesheet can't
  * override, or one focused during the capture, gets a transparent caret in its inline style, and its style is put
  * back once no capture of the page is hiding the caret.
  * `style` is a stylesheet applied to every frame's document and each open shadow root for the capture, before
@@ -325,6 +326,11 @@ export type ScreenshotOptions = ScreenshotFormat & {
  * CSS it can't parse is dropped, as the browser drops it, and `@import` rules are ignored.
  *
  * **Gotchas**
+ *
+ * On Chromium, a frame from another site draws in a process of its own, and a capture shows that frame as it last
+ * drew it, which may not have the masks, `style`, or hidden caret yet. A mask in such a frame doesn't guarantee
+ * that what it covers is hidden, and the frame's caret or changing content may make two captures differ. The
+ * capability table says so as `screenshot.crossSiteFrames`.
  *
  * The boxes and the stylesheet are put into the page for the capture, so a headed browser shows them for that
  * long, and the page's scripts can see the change: the stylesheet is in `adoptedStyleSheets`. They are removed
@@ -734,8 +740,11 @@ export interface ReloadOptions {
    * Reload without the HTTP cache: the document and what it and its frames load as the reload loads them are fetched
    * from the server again, not taken from the cache. Chromium and Firefox ask for them with
    * `cache-control: no-cache`; stock WebKit sends that header for the document, not always for what its frames load.
-   * On Firefox, the page's cache is bypassed until the browser has started the reload, then set back to what the
-   * page's routes and overrides say, whether the reload succeeds, fails, or is interrupted; a restore that fails is
+   * On Firefox, the page's cache is bypassed until the reloaded document has loaded, whatever `waitUntil` is, then
+   * set back to what the page's routes and overrides say. It is set back sooner when the reload fails, is
+   * interrupted before it starts, or is replaced by another navigation, and it ends with the page. A navigation
+   * Strider starts on the page, such as `goto` or another `reload`, is sent only once the setting is back; one the
+   * page starts itself, such as a link, may still send its first requests past the cache. A restore that fails is
    * logged as a warning, and the page keeps bypassing the cache until its next cache setting is sent.
    *
    * @default false
@@ -1109,7 +1118,8 @@ export interface ReadonlyPage extends ObservedPage, Locator.Queries<Locator.Read
    * On Chromium, an iframe from another site is drawn by a process of its own, and a screenshot shows what that
    * process last drew. So a change made in such an iframe just before the capture can be missing from it, including
    * the capture's own `style`, its masks, and the caret it hides. A mask over content in such an iframe is not a
-   * guarantee that the content is hidden in the image.
+   * guarantee that the content is hidden in the image. The capability table says so as `screenshot.crossSiteFrames`,
+   * partial on Chromium.
    *
    * Every Chromium screenshot first reads renderer layout metrics, including viewport captures. This adds a
    * renderer round trip and style/layout work within the existing deadline; a paused or slow renderer can
@@ -1322,6 +1332,12 @@ export interface Page extends ReadonlyPage {
   /**
    * A screenshot; the viewport as PNG unless options say otherwise. With control, it can also hide elements
    * behind a box (`mask`).
+   *
+   * **Gotchas**
+   *
+   * On Chromium, a frame from another site shows as it last drew, which may not have the capture's masks, `style`,
+   * or hidden caret yet, so a mask there doesn't guarantee that what it covers is hidden. `ControlScreenshotOptions`
+   * says more, and the capability table says so as `screenshot.crossSiteFrames`.
    *
    * **Example** (Hiding a timestamp that changes on every run)
    *
@@ -1611,8 +1627,15 @@ export interface Page extends ReadonlyPage {
    * route, even before its headers arrive. A response that does pause selects the current routes by precedence.
    *
    * On Chromium, the cache setting is confirmed before this returns, except while a navigation is under way in
-   * the page: then it is sent before this returns, and the new document has it from its commit. On Firefox, a
-   * dedicated worker's requests still use the cache.
+   * the page or a dialog is open on it: then it is sent before this returns, and the page has it from the dialog's
+   * close, or shortly after the new document commits. A route added while the page is navigating may not keep that
+   * new document's earliest requests out of the HTTP cache, so one its first script sends can still be answered
+   * from the cache; add the route before navigating to be sure. On Firefox, a dedicated worker's requests still use
+   * the cache.
+   *
+   * On Chromium, a route added while a dialog is open, on a page with no route yet, can miss the request the
+   * page's script starts as that dialog returns, such as a `fetch` right after `alert`. Requests that start later
+   * are routed.
    *
    * On Chromium, a route that matches a cross-origin request also sees its CORS preflight, an `OPTIONS`
    * request, which Firefox and WebKit don't show. WebKit pauses only a redirect's first hop.

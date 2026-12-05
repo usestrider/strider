@@ -19,6 +19,7 @@ import * as os from "node:os"
 import * as path from "node:path"
 import { selfSigned, site, tlsSite } from "./adapter/harness.ts"
 import { proxy } from "./adapter/proxy.ts"
+import { ProxyPorts } from "./adapter/proxyPorts.ts"
 import { socks } from "./adapter/socks.ts"
 import { chromium, firefox, webkitgtk } from "./browsers.ts"
 import { chromiumAttachable, firefoxAttachable } from "./slice/attaching.ts"
@@ -84,7 +85,8 @@ for (
   ] as const
 ) {
   describe(`${name} public proxy`, () => {
-    layer(backend.pipe(Layer.provide(services)), { excludeTestServices: true })((it) => {
+    // Every case's proxy keeps its address while this browser lives: Firefox keeps proxy credentials by address.
+    layer(Layer.merge(backend.pipe(Layer.provide(services)), ProxyPorts.layer), { excludeTestServices: true })((it) => {
       it.effect(
         "routes isolated contexts through different proxies, bypasses hosts and cleans up",
         () =>

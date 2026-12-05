@@ -187,6 +187,7 @@ export const capabilities = (
       entry("input.touch", "supported"),
       entry("close.runBeforeUnload", "supported"),
       entry("fileChooser", "supported"),
+      entry("fileChooser.detachedInput", "supported"),
       entry("downloads", "supported"),
       entry("downloads.progress", "supported"),
       entry("downloads.cancel", "supported"),
@@ -248,6 +249,9 @@ export const capabilities = (
       entry("emulation.touch", "supported", ["touch event handlers appear at the next document"]),
       entry("emulation.focus", "supported"),
       entry("bypassCSP", "supported"),
+      entry("screenshot.crossSiteFrames", "partial", [
+        "a frame from another site draws in a renderer process of its own, and a capture shows the frame it last drew, which may not have the capture's masks, style or hidden caret yet"
+      ]),
       entry("screenshot.cssScale", "supported"),
       entry("screenshot.clipScale", "supported"),
       entry("screenshot.omitBackground", "supported"),
@@ -296,6 +300,7 @@ const fold = (state: State.State): ProtocolClient.Fold => ({
     Effect.suspend(() => {
       const target = session.key === undefined ? undefined : state.targets.get(session)
       const event = target === undefined ? State.dispatchContext(state, undefined) : target.event
+      event.received = received
       event.handlers.apply(method, params, event)
       for (const guard of state.captures) {
         const document = state.navigables.get(guard.page)?.document
