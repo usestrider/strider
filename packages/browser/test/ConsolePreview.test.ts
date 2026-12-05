@@ -71,6 +71,25 @@ describe("ConsolePreview.remote", () => {
       "#text"
     )
   })
+  it("preserves a nested Error description abbreviated inside its message", () => {
+    // Chromium's preview for [new Error("x".repeat(89) + "\n  " + "y".repeat(200))].
+    // The abbreviation precedes the stack, so the entire preview is message content.
+    const description = `Error: ${"x".repeat(89)}\n  …`
+    assert.strictEqual(
+      ConsolePreview.remote({
+        type: "object",
+        subtype: "array",
+        description: "Array(1)",
+        preview: {
+          type: "object",
+          subtype: "array",
+          properties: [{ name: "0", type: "object", subtype: "error", value: description }]
+        }
+      }),
+      `[${description}]`
+    )
+  })
+
   it("renders an Error as its name and whole message, without V8's stack, nested ones included", () => {
     const stack = "Error: boom\nsecond line\n    at f (http://x/a.js:1:2)\n    at http://x/a.js:3:4"
     assert.strictEqual(

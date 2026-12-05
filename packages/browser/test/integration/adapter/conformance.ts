@@ -1927,6 +1927,29 @@ export const conformance = (backend: Backend) =>
             assert.strictEqual(texts, "worker {a: 1}")
           }), timeout)
 
+        it.effect("keeps stack-like lines that belong to a console Error message", () =>
+          Effect.gen(function*() {
+            const world = yield* setup(backend)
+            const { page } = yield* newPage(world)
+            yield* gotoLoaded(world, page, `${world.site.origin}/hello`)
+            yield* evaluate(world, page, `() => console.log(new Error("boom\\n    at message text"))`)
+            const fact = yield* world.facts.when("ConsoleMessage")
+            assert.strictEqual(fact.message.text, "Error: boom\n    at message text")
+          }), timeout)
+
+        it.effect("keeps an ellipsis line that belongs to a nested console Error message", () =>
+          Effect.gen(function*() {
+            const world = yield* setup(backend)
+            const { page } = yield* newPage(world)
+            yield* gotoLoaded(world, page, `${world.site.origin}/hello`)
+            yield* evaluate(world, page, `() => console.log([new Error("boom\\n…")])`)
+            const fact = yield* world.facts.when("ConsoleMessage")
+            assert.strictEqual(
+              fact.message.text,
+              world.adapter.info.protocol === "bidi" ? "[Error]" : "[Error: boom\n…]"
+            )
+          }), timeout)
+
         it.effect("captures overridden viewports and full pages beyond the native view", () =>
           Effect.gen(function*() {
             const world = yield* setup(backend)
