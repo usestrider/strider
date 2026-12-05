@@ -65,4 +65,71 @@ export const frameVisibility = <R>(it: ReturnType<typeof SharedContext.guard<R>>
       )
       assert.strictEqual(yield* frame.locator("#count").readText, "0")
     }).pipe(Effect.scoped))
+
+  it.effect("excludes a visible-filtered inner iframe when its outer iframe is hidden", () =>
+    Effect.gen(function*() {
+      const { origin } = yield* site
+      const page = yield* newPage
+      const inner = fixtureUrl(origin, counter("Inner"))
+      const outer = fixtureUrl(origin, `<iframe src="${inner}"></iframe>`)
+      yield* page.goto(fixtureUrl(origin, `<iframe id="outer" style="visibility:hidden" src="${outer}"></iframe>`), {
+        waitUntil: "load"
+      })
+      const frame = page.frame(page.locator("#outer"))
+      const nested = page.frame(frame.locator("iframe").filter({ visible: true }))
+      assert.strictEqual(yield* nested.locator("button").count, 0)
+    }).pipe(Effect.scoped))
+
+  it.effect("refreshes a visible-filtered inner iframe after its outer iframe is shown", () =>
+    Effect.gen(function*() {
+      const { origin } = yield* site
+      const page = yield* newPage
+      const inner = fixtureUrl(origin, counter("Inner"))
+      const outer = fixtureUrl(origin, `<iframe src="${inner}"></iframe>`)
+      yield* page.goto(fixtureUrl(origin, `<iframe id="outer" style="visibility:hidden" src="${outer}"></iframe>`), {
+        waitUntil: "load"
+      })
+      const frame = page.frame(page.locator("#outer"))
+      assert.isFalse(yield* frame.locator("iframe").isVisible)
+      yield* page.evaluateInMainWorld(() => {
+        document.getElementById("outer")!.style.visibility = "visible"
+      })
+      const nested = page.frame(frame.locator("iframe").filter({ visible: true }))
+      assert.strictEqual(yield* nested.locator("button").count, 1)
+    }).pipe(Effect.scoped))
+
+  it.effect("excludes visible-filtered any-frame matches inside a hidden outer iframe", () =>
+    Effect.gen(function*() {
+      const { origin } = yield* site
+      const page = yield* newPage
+      const inner = fixtureUrl(origin, counter("Inner"))
+      const outer = fixtureUrl(origin, `<button>Outer</button><iframe src="${inner}"></iframe>`)
+      yield* page.goto(fixtureUrl(origin, `<iframe id="outer" style="visibility:hidden" src="${outer}"></iframe>`), {
+        waitUntil: "load"
+      })
+      const frame = page.frame(page.locator("#outer"))
+      assert.strictEqual(yield* frame.anyFrame.locator("button").filter({ visible: true }).count, 0)
+    }).pipe(Effect.scoped))
+
+  it.effect("refreshes nested iframe visibility for snapshot refs and waits", () =>
+    Effect.gen(function*() {
+      const { origin } = yield* site
+      const page = yield* newPage
+      const inner = fixtureUrl(origin, counter("Inner"))
+      const outer = fixtureUrl(origin, `<iframe src="${inner}"></iframe>`)
+      yield* page.goto(fixtureUrl(origin, `<iframe id="outer" src="${outer}"></iframe>`), { waitUntil: "load" })
+      const snapshot = yield* page.snapshot()
+      const [ref] = [...snapshot.refs].find(([, node]) => node.role.role === "button")!
+      const button = snapshot.ref(ref)
+      assert.isTrue(yield* button.isVisible)
+      yield* page.evaluateInMainWorld(() => {
+        document.getElementById("outer")!.style.visibility = "hidden"
+      })
+      yield* button.pipe(Expect.toBeHidden, Deadline.within("1 second"))
+      assert.isFalse(yield* page.anyFrame.locator("button").isVisible)
+      yield* page.evaluateInMainWorld(() => {
+        document.getElementById("outer")!.style.visibility = "visible"
+      })
+      yield* button.pipe(Expect.toBeVisible, Deadline.within("1 second"))
+    }).pipe(Effect.scoped))
 }
