@@ -1,4 +1,4 @@
-/** Firefox's sent headers against the headers a server received: answered, failed, routed and fulfilled. */
+/** Firefox's sent headers against the headers a server received: answered, failed, routed, fulfilled and redirected. */
 import * as NodeServices from "@effect/platform-node/NodeServices"
 import * as NodeSocket from "@effect/platform-node/NodeSocket"
 import { assert, describe, layer } from "@effect/vitest"
@@ -80,6 +80,23 @@ describe("Firefox sent headers", () => {
         const stubbedSent = yield* NetworkRequest.headersSent(page, request).pipe(Deadline.within("1 second"))
         assert.isFalse(received.has("/stubbed"))
         assert.deepStrictEqual({ ...stubbedSent }, { ...request.headers })
+      })))
+    it.effect("headersSent includes network additions after a route fulfills a redirect", () =>
+      Effect.scoped(Effect.gen(function*() {
+        const { origin, received } = yield* server
+        const page = yield* Browser.newPage()
+        yield* page.goto(`${origin}/`)
+        yield* page.route(
+          `${origin}/synthetic-redirect`,
+          () =>
+            Route.fulfill(HttpServerResponse.empty({ status: 302, headers: { location: `${origin}/after-fulfilled` } }))
+        )
+        const followed = yield* NetworkRequest.next(page, { url: `${origin}/after-fulfilled` })
+        yield* page.evaluateInMainWorld(async () => (await fetch("/synthetic-redirect")).text())
+        const sent = yield* NetworkRequest.headersSent(page, yield* followed).pipe(Deadline.within("1 second"))
+        assert.isFalse(received.has("/synthetic-redirect"))
+        assert.isTrue(received.has("/after-fulfilled"))
+        assert.deepStrictEqual({ ...sent }, { ...received.get("/after-fulfilled") })
       })))
   })
 })
