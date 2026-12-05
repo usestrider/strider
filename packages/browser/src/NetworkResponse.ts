@@ -408,6 +408,12 @@ export const withBodyLimit: {
  * cause `Deadline.Timeout`; close the scopes owning all response-body collection before navigating if preserving
  * the body is unnecessary. Navigation started by page scripts or input is outside this coordination.
  *
+ * **Gotchas**
+ *
+ * On Firefox, a response served from its cache or a service worker has no body to read, such as a stylesheet a
+ * reload takes from the memory cache: reading it fails with `BodyUnavailable`, `why: "notCollected"`. Chromium and
+ * WebKit return these bodies.
+ *
  * **Example** (Waiting for the cart's response)
  *
  * ```ts import.meta.vitest
@@ -491,6 +497,12 @@ export const next: {
  * Firefox terminal responses with status 301, 302, 303, 307, or 308 without a `Location` header fail body collection
  * immediately with `Unsupported`, capability `"network.responseBody.terminalRedirect"`, because Firefox does not
  * answer the native body command for them. Other statuses remain readable.
+ *
+ * **Gotchas**
+ *
+ * On Firefox, a response served from its cache or a service worker has no body to read, such as a stylesheet a
+ * reload takes from the memory cache: reading it fails with `BodyUnavailable`, `why: "notCollected"`. Chromium and
+ * WebKit return these bodies.
  *
  * **Example** (Logging server errors)
  *
@@ -587,7 +599,8 @@ export const history = (
  *
  * **Details**
  *
- * - `notCollected`: no subscription asked for it.
+ * - `notCollected`: no subscription asked for it, or the browser kept none: Firefox keeps no body for a response
+ *   served from its cache or a service worker.
  * - `evicted`: the browser discarded it, or too many requests were in flight for Strider to keep it, before it
  *   was read.
  * - `redirect`: redirect hops have no body.
