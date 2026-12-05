@@ -79,6 +79,11 @@ export interface Windows {
   readonly pages: Map<string, string | undefined>
   /** The pages whose close is adding their window's blank tab, which a refused close takes away again. */
   readonly added: Set<string>
+  /**
+   * Of those, the pages in a window Strider didn't open, given a blank tab as the browser's last tab: a refused close
+   * forgets them, since their window isn't Strider's.
+   */
+  readonly last: Set<string>
   /** Each blank tab creation not yet answered, done once it is. */
   readonly creating: Set<Deferred.Deferred<void>>
   /** Set as Strider disconnects from a browser it didn't launch: no blank tab is created or reused after. */
@@ -97,6 +102,7 @@ export const of = (state: State): Windows => {
       idle: [],
       pages: new Map(),
       added: new Set(),
+      last: new Set(),
       creating: new Set(),
       ending: false
     }
@@ -154,7 +160,8 @@ export const close = (state: State, blank: string) =>
 /**
  * Closes every blank tab the adapter made, as Strider disconnects from a browser it didn't launch: idle windows close,
  * and a window whose page is open or closing keeps only that page. Blank tab creations in flight are waited for first,
- * so the tabs they make close too, and none is created or reused after.
+ * so the tabs they make close too, and none is created or reused after. A blank tab that is the browser's last, as
+ * one added when its last page closed, stays: Firefox keeps its last tab, answering the close with success.
  */
 export const closeAll = (state: State) =>
   Effect.suspend(() => {
@@ -195,12 +202,14 @@ export const take = (state: State): string | undefined => {
 
 /**
  * The blank tab a page's close added, when a beforeunload prompt refused the close: the page stays, alone in its
- * window again once the tab closes. A reused window's blank tab, there before the close, stays.
+ * window again once the tab closes. A reused window's blank tab, there before the close, stays. A page given the tab
+ * as the browser's last is forgotten, its window not being Strider's.
  */
 export const refused = (state: State, page: string): string | undefined => {
   const windows = of(state)
   if (!windows.added.delete(page)) return undefined
   const blank = windows.pages.get(page)
-  windows.pages.set(page, undefined)
+  if (windows.last.delete(page)) windows.pages.delete(page)
+  else windows.pages.set(page, undefined)
   return blank !== undefined && windows.blanks.has(blank) ? blank : undefined
 }

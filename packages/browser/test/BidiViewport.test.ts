@@ -69,7 +69,14 @@ const make = Effect.fnUntraced(function*() {
         sent.push(entry)
         const result = session.rejects(entry)
           ? Effect.fail(rejected(command.method))
-          : Effect.succeed(command.method === "browser.createUserContext" ? { userContext: `U${++contexts}` } : {})
+          : Effect.succeed(
+            command.method === "browser.createUserContext"
+              ? { userContext: `U${++contexts}` }
+              // The browser has a tab beyond the model's pages, so no page's close is of its last tab
+              : command.method === "browsingContext.getTree"
+              ? { contexts: [...state.navigables.keys(), "T0"].map((context) => ({ context })) }
+              : {}
+          )
         return session.around(entry, result)
       }),
     drainObserved: Effect.void
