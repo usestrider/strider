@@ -19,6 +19,7 @@ import * as FileSystem from "effect/FileSystem"
 import * as Layer from "effect/Layer"
 import * as Stream from "effect/Stream"
 import * as Tracer from "effect/Tracer"
+import * as Adapter from "../../src/internal/adapter.ts"
 import * as BidiAdapter from "../../src/internal/bidiAdapter.ts"
 import * as BidiWire from "../../src/internal/bidiWire.ts"
 import * as BrowserImpl from "../../src/internal/browser.ts"
@@ -148,6 +149,48 @@ describe("Firefox over WebDriver BiDi", () => {
           )
           assert.include(written, `user_pref("app.update.disabledForTesting", true);`)
         }).pipe(Effect.scoped), timeout)
+
+      it.effect(
+        "keeps Firefox's screenshot width refusal distinct from a missing command",
+        () =>
+          Effect.gen(function*() {
+            const { transport } = yield* FirefoxLauncher.launch({ executablePath: executable })
+            const bidi = yield* BidiConnection.make(transport)
+            const on = Protocol.on(bidi.session)
+            yield* Session.new_({ capabilities: {} }).pipe(on)
+            const { context } = yield* BrowsingContext.create({ type: "tab" }).pipe(on)
+            yield* BrowsingContext.navigate({
+              context,
+              url: "data:text/html,<!DOCTYPE html><body style='margin:0'><div style='width:70000px;height:1px'></div>",
+              wait: "complete"
+            }).pipe(on)
+            const error = yield* BrowsingContext.captureScreenshot({
+              context,
+              origin: "document",
+              clip: { type: "box", x: 0, y: 0, width: 70000, height: 1 }
+            }).pipe(on, Effect.flip)
+            assert.include(JSON.stringify(error.reason), "exceeds the maximum allowed screenshot width")
+            assert.notStrictEqual(Adapter.protocolError(error).reason._tag, "Unsupported", JSON.stringify(error.reason))
+          }),
+        timeout
+      )
+
+      it.effect("keeps a rejected screenshot encoding option as a protocol failure", () =>
+        Effect.gen(function*() {
+          const { transport } = yield* FirefoxLauncher.launch({ executablePath: executable })
+          const bidi = yield* BidiConnection.make(transport)
+          const on = Protocol.on(bidi.session)
+          yield* Session.new_({ capabilities: {} }).pipe(on)
+          const { context } = yield* BrowsingContext.create({ type: "tab" }).pipe(on)
+          // A malformed wire option is not evidence that the caller's capture area is too large.
+          const error = yield* BrowsingContext.captureScreenshot({
+            context,
+            origin: "viewport",
+            format: { type: "image/jpeg", quality: 2 }
+          }).pipe(on, Effect.flip)
+          assert.strictEqual(error.reason._tag, "Rejected")
+          assert.strictEqual(Adapter.protocolError(error).reason._tag, "Protocol", error.message)
+        }), timeout)
 
       it.effect("classifies Firefox's error replies with every row of BiDi's table", () =>
         Effect.gen(function*() {
