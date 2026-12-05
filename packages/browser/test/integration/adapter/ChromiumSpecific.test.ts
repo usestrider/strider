@@ -2002,6 +2002,51 @@ describe("Chromium adapter, CDP only", () => {
         timeout
       )
 
+      it.effect(
+        "applies page declarations after connecting with a crashed cross-site frame",
+        () =>
+          Effect.gen(function*() {
+            const served = yield* site
+            const { launched } = yield* ChromiumLauncher.launchWithPort({ executablePath: executable })
+            const { port, browserPath } = yield* DevToolsActivePort.read(launched.userDataDir)
+            const other = yield* CdpConnection.make(yield* Transport.webSocket(`ws://127.0.0.1:${port}${browserPath}`))
+            yield* Target.setDiscoverTargets({ discover: true }).pipe(Protocol.on(other.browser))
+            yield* Effect.gen(function*() {
+              const page = yield* Browser.newPage()
+              const child = `${served.crossSite}/fixture?html=${encodeURIComponent("<p>child</p>")}`
+              const url = `${served.origin}/fixture?html=${encodeURIComponent(`<iframe src="${child}"></iframe>`)}`
+              yield* page.goto(url, { waitUntil: "load" })
+              const before = yield* Target.getTargets({}).pipe(Protocol.on(other.browser))
+              const iframe = before.targetInfos.find((info) => info.type === "iframe")
+              assert.isDefined(iframe)
+              const crashed = yield* other.browser.subscribe(Target.targetCrashed)
+              const { sessionId } = yield* Target.attachToTarget({ targetId: iframe!.targetId, flatten: true }).pipe(
+                Protocol.on(other.browser)
+              )
+              yield* Page.crash().pipe(Protocol.on(yield* other.session(sessionId)), Effect.exit, Effect.forkChild)
+              yield* crashed.pipe(Stream.filter((event) => event.targetId === iframe!.targetId), Stream.runHead)
+              // Chromium retains the iframe target even though its renderer is gone. A new client auto-attaches it.
+              const after = yield* Target.getTargets({}).pipe(Protocol.on(other.browser))
+              assert.isTrue(
+                after.targetInfos.some((info) => info.targetId === iframe!.targetId && info.type === "iframe")
+              )
+              yield* Effect.gen(function*() {
+                const browser = yield* Browser.Browser
+                const pages = yield* browser.pages
+                const urls = yield* Effect.forEach(pages, (page) => page.url)
+                const observed = pages[urls.findIndex((candidate) => candidate === url)]
+                assert.isDefined(observed)
+                const controlled = yield* observed!.control
+                // The parent is live. Its declaration must not wait for the crashed child's renderer.
+                yield* controlled.emulate({ extraHTTPHeaders: { "x-adopted": "yes" } }).pipe(
+                  Deadline.within("5 seconds")
+                )
+              }).pipe(Effect.provide(Chromium.layerConnect(`http://127.0.0.1:${port}`)))
+            }).pipe(Effect.provide(Chromium.layerConnect(`http://127.0.0.1:${port}`)))
+          }),
+        timeout
+      )
+
       it.effect("replays browser console entries when attaching to a loaded page", () =>
         Effect.gen(function*() {
           const { launched, transport } = yield* ChromiumLauncher.launchWithPort({ executablePath: executable })
