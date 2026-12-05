@@ -38,7 +38,8 @@ describe("WebKit navigation of a page attached while it loads", () => {
         documents: new Map(),
         navigations: new Map(),
         errorLoaders: new Map(),
-        errorPageFor: new Map()
+        errorPageFor: new Map(),
+        workers: new Map()
       } as unknown as State.State
       const later = "http://later.example/"
       const earlier = "http://earlier.example/"
@@ -93,7 +94,8 @@ describe("WebKit navigation of a page attached while it loads", () => {
         documents: new Map(),
         navigations: new Map(),
         errorLoaders: new Map(),
-        errorPageFor: new Map()
+        errorPageFor: new Map(),
+        workers: new Map()
       } as unknown as State.State
       const later = "http://later.example/"
       const earlier = later
@@ -158,7 +160,8 @@ describe("WebKit navigation of a page attached while it loads", () => {
         documents: new Map(),
         navigations: new Map(),
         errorLoaders: new Map(),
-        errorPageFor: new Map()
+        errorPageFor: new Map(),
+        workers: new Map()
       } as unknown as State.State
       const expected = Kit.expect(state.ids, frame.expected, "about:blank")
       const handlers = Navigation.register(Kit.handlers<State.Event>())

@@ -47,7 +47,7 @@ import {
   type TargetEntry,
   type WorkerEntry
 } from "./state.ts"
-import { addFrame, commit, contextFor, endNavigation, endPage, originOf, removeRealm } from "./tree.ts"
+import { addFrame, commit, contextFor, endNavigation, endPage, endWorkers, originOf, removeRealm } from "./tree.ts"
 
 // ── Arriving and ending ───────────────────────────────────────────────────────────────────────────────────
 
@@ -210,6 +210,9 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       if (page === undefined || target === undefined || target.targetId !== params.newTargetId) return
       page.provisional = undefined
       page.target = target
+      // The old process's workers end with its document, as WebKit reports no end for them (`endWorkers`); a
+      // provisional target runs no script, so none is the new one's
+      endWorkers(state, page, new L1Target.RealmDestroyed({}))
       // The main frame is the same navigable under the new process's frame id
       const old = page.main.frameId
       if (target.mainFrameId !== undefined) {
@@ -263,7 +266,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       state.control.sync(session, workerGate(state, worker))
     })
     .on(Worker.workerTerminated, () => {
-      // The worker's session ends with it, and its end carries everything
+      // The worker's session ends with it, and its end carries everything. A page's navigation to another document
+      // sends neither, so its workers end with the main document it replaces (`endWorkers`, from `commit`)
     })
 
 // ── The gate ──────────────────────────────────────────────────────────────────────────────────────────────
