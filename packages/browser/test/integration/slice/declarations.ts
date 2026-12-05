@@ -1491,6 +1491,82 @@ export const declarations = (
           })
         }), timeout)
 
+      for (
+        const mode of [
+          "plain 401",
+          "canceled challenge",
+          "unanswered challenge",
+          "routed 401"
+        ] as const
+      ) {
+        it.effect(`reports the ${mode} before its body finishes`, () =>
+          Effect.gen(function*() {
+            // Stock WebKit waits for a 401's body before reporting its response headers.
+            if (name === "WebKit" || (mode === "unanswered challenge" && name !== "Firefox")) {
+              return
+            }
+            const challenge = mode === "canceled challenge" || mode === "unanswered challenge"
+            let pending: http.ServerResponse | undefined
+            const server = yield* Effect.acquireRelease(
+              Effect.promise(() =>
+                new Promise<http.Server>((resolve, reject) => {
+                  const server = http.createServer((_request, response) => {
+                    pending = response
+                    response.writeHead(401, {
+                      "content-type": "text/html",
+                      ...(challenge ? { "www-authenticate": "Basic realm=\"streaming\"" } : {})
+                    })
+                    response.write("<title>unauthorized</title>" + " ".repeat(4096))
+                  })
+                  server.once("error", reject)
+                  server.listen(0, "127.0.0.1", () =>
+                    resolve(server))
+                })
+              ),
+              (server) =>
+                Effect.promise(() =>
+                  new Promise<void>((resolve) => {
+                    server.close(() =>
+                      resolve()
+                    )
+                    server.closeAllConnections()
+                  })
+                )
+            )
+            const url = `http://127.0.0.1:${(server.address() as net.AddressInfo).port}/unauthorized`
+            const page = yield* Browser.newPage({ cancelChallenges: mode !== "unanswered challenge" })
+            const routed = yield* Deferred.make<number>()
+            if (mode === "routed 401") {
+              yield* page.route(url, ({ response }) => {
+                return Deferred.succeed(routed, response.status).pipe(Effect.andThen(Route.continue))
+              }, { phase: "response" })
+            }
+            const next = yield* (mode === "routed 401"
+              ? NetworkResponse.next(page, { url, body: "stream" })
+              : NetworkResponse.next(page, { url })).pipe(Deadline.within("5 seconds"))
+            const navigation = yield* page.goto(url).pipe(Effect.forkScoped)
+            const response = yield* next
+            assert.strictEqual(response.status, 401)
+            if (mode === "routed 401") {
+              assert.strictEqual(yield* Deferred.await(routed).pipe(Deadline.within("5 seconds")), 401)
+            }
+            yield* Effect.sync(() =>
+              pending!.end()
+            )
+            if (mode !== "unanswered challenge") {
+              const committed = yield* Fiber.join(navigation)
+              assert.strictEqual(committed._tag, "Committed")
+              if (committed._tag === "Committed") {
+                assert.strictEqual(
+                  Option.map(committed.response, (response) =>
+                    response.status).pipe(Option.getOrNull),
+                  401
+                )
+              }
+            }
+          }), timeout)
+      }
+
       it.effect("authenticates a dedicated worker request with context HTTP credentials", () =>
         Effect.gen(function*() {
           if (name === "WebKit") {
