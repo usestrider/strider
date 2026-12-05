@@ -8,6 +8,7 @@
  */
 import * as Deferred from "effect/Deferred"
 import type * as Effect from "effect/Effect"
+import type * as FileSystem from "effect/FileSystem"
 import type * as Option from "effect/Option"
 import type * as Scope from "effect/Scope"
 import * as Semaphore from "effect/Semaphore"
@@ -249,6 +250,16 @@ export interface DownloadEntry {
   readonly folder: string | undefined
 }
 
+/** A running screencast: a video recording whose file Firefox finishes only when it is stopped. */
+export interface ScreencastEntry {
+  /** Its page's browsing context. */
+  readonly context: BrowsingContext.BrowsingContext
+  /** Stops it, once: a later call waits for the first one's result. */
+  readonly stop: Effect.Effect<void>
+  /** Fails its file with `error` unless it has settled: the connection ended before it was stopped. */
+  readonly lost: (error: Adapter.AdapterError) => void
+}
+
 export interface HandleEntry {
   readonly handle: Script.Handle
   readonly realm: Script.Realm
@@ -328,6 +339,10 @@ export interface State extends Kit.Ending {
   readonly collectors: Map<Adapter.RegistrationId, Network.Collector>
   /** A request data collector for each intercept with a request phase, so a route can read a body. */
   readonly requestCollectors: Map<Adapter.RegistrationId, Network.Collector>
+  /** The screencasts recording, until each is stopped: closing the browser stops them first. */
+  readonly screencasts: Set<ScreencastEntry>
+  /** What a launched browser's files, such as a recording's, are read through. */
+  readonly fileSystem: FileSystem.FileSystem | undefined
   /** Permissions granted or denied, by context, as `[origin, name]` JSON: BiDi has no reset, so they are set back. */
   readonly granted: Map<UserContext.Id, Set<string>>
   /**
@@ -379,6 +394,7 @@ export const make = (options: {
   readonly buffer: Kit.FactBuffer
   readonly control: ProtocolClient.FoldControl
   readonly root: () => ProtocolClient.Session
+  readonly fileSystem?: FileSystem.FileSystem | undefined
 }): State => {
   const requests = new Map<string, RequestEntry>()
   const hops = new Map<NetworkRequest.HopId, RequestEntry>()
@@ -438,6 +454,8 @@ export const make = (options: {
     carryLock: Semaphore.makeUnsafe(1),
     collectors: new Map(),
     requestCollectors: new Map(),
+    screencasts: new Set(),
+    fileSystem: options.fileSystem,
     granted: new Map(),
     preloads: [],
     unconfirmedPreloads: [],

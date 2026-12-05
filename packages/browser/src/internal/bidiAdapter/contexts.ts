@@ -22,6 +22,7 @@ import * as Kit from "../adapterKit.ts"
 import * as FirefoxLauncher from "../firefoxLauncher.ts"
 import * as Proxy from "../proxy.ts"
 import * as Urls from "../urls.ts"
+import * as Capture from "./capture.ts"
 import * as Cleanup from "./cleanup.ts"
 import { applyCache, applyKind, recoverViewport } from "./declare.ts"
 import {
@@ -78,6 +79,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           }
         }
       }
+      // A recording of the page is stopped, which still finishes its file once the page is gone
+      if (navigable.parent === undefined) Capture.pageEnded(state, params.context)
       removeNavigable(
         state,
         navigable,

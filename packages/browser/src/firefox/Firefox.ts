@@ -10,7 +10,7 @@
  */
 import type * as Config from "effect/Config"
 import * as Effect from "effect/Effect"
-import type * as FileSystem from "effect/FileSystem"
+import * as FileSystem from "effect/FileSystem"
 import type * as Layer from "effect/Layer"
 import type * as ChildProcessSpawner from "effect/process/ChildProcessSpawner"
 import type * as Socket from "effect/socket/Socket"
@@ -184,22 +184,24 @@ export const layer = (
     LaunchOptionsImpl.launchedDefaultContext(options),
     BidiContexts.refuseProxy,
     (sink, proxy) =>
-      Effect.flatMap(
-        FirefoxLauncher.launch({
-          ...LaunchOptionsImpl.settings(options),
-          prefs: options.prefs,
-          allowSystemAccess: options.allowSystemAccess
-        }),
-        ({ launched, transport }) =>
-          BidiAdapter.connect(transport, {
-            sink,
-            ownership: "launched",
-            exited: launched.handle.exitCode,
-            acceptInsecureCerts: options.defaultContext?.acceptInsecureCerts,
-            proxy,
+      Effect.flatMap(FileSystem.FileSystem, (fileSystem) =>
+        Effect.flatMap(
+          FirefoxLauncher.launch({
+            ...LaunchOptionsImpl.settings(options),
+            prefs: options.prefs,
             allowSystemAccess: options.allowSystemAccess
-          })
-      )
+          }),
+          ({ launched, transport }) =>
+            BidiAdapter.connect(transport, {
+              sink,
+              ownership: "launched",
+              exited: launched.handle.exitCode,
+              acceptInsecureCerts: options.defaultContext?.acceptInsecureCerts,
+              proxy,
+              allowSystemAccess: options.allowSystemAccess,
+              fileSystem
+            })
+        ))
   )
 
 /**

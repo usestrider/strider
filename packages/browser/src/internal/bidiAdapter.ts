@@ -19,6 +19,7 @@
  *   whose delayed destruction must not be confused with initial about:blank realm reuse.
  */
 import * as Effect from "effect/Effect"
+import type * as FileSystem from "effect/FileSystem"
 import * as Option from "effect/Option"
 import type * as Scope from "effect/Scope"
 import * as SubscriptionRef from "effect/SubscriptionRef"
@@ -369,6 +370,11 @@ export interface ConnectOptions extends Adapter.ConnectOptions {
    * @default false
    */
   readonly allowSystemAccess?: boolean | undefined
+  /**
+   * What the launched browser's files are read through: a recording's file is checked for a frame before it is
+   * handed back. Without it, a launched browser's connection refuses to record video.
+   */
+  readonly fileSystem?: FileSystem.FileSystem | undefined
 }
 
 // ── The fold ──────────────────────────────────────────────────────────────────────────────────────────────
@@ -411,7 +417,10 @@ const fold = (state: State.State): ProtocolClient.Fold => ({
     }),
   ended: (_session, reason) =>
     Effect.suspend(() => {
-      if (reason.why === "connectionLost") State.releaseProxy(state)
+      if (reason.why === "connectionLost") {
+        State.releaseProxy(state)
+        Capture.screencastsLost(state)
+      }
       if (reason.why === "connectionLost" || reason.why === "modelUnavailable") {
         const why: L1Target.CloseReason = reason.why === "connectionLost"
           ? Kit.closed(state)
@@ -443,7 +452,15 @@ export const connect: (
     const client = yield* ProtocolClient.make(transport, BidiWire.wire, {
       fold: (control) => {
         buffer.connect(control)
-        state = State.make({ cleanupScope, connect: options, ids: Kit.makeIds(), buffer, control, root: () => root })
+        state = State.make({
+          cleanupScope,
+          connect: options,
+          ids: Kit.makeIds(),
+          buffer,
+          control,
+          root: () => root,
+          fileSystem: options.fileSystem
+        })
         return fold(state)
       }
     })
@@ -541,7 +558,13 @@ export const connect: (
     // before `session.end`, and the connection stays open until the process exits
     if (options.ownership === "launched" && options.exited !== undefined) {
       const exited = options.exited
-      yield* Effect.addFinalizer(() => Launch.closeGracefully("Firefox.close", BidiBrowser.close().pipe(on), exited))
+      yield* Effect.addFinalizer(() =>
+        Launch.closeGracefully(
+          "Firefox.close",
+          Effect.andThen(Capture.stopScreencasts(state), BidiBrowser.close().pipe(on)),
+          exited
+        )
+      )
     }
     // A browser Strider didn't launch outlives the connection: the blank tabs that keep its windows, Strider's own,
     // close before the session ends
@@ -560,7 +583,8 @@ export const connect: (
       closeBrowser: () =>
         Kit.closeBrowser(
           state,
-          BidiBrowser.close().pipe(on),
+          // Firefox leaves an empty file of a screencast running as it exits, so each is stopped first
+          Effect.andThen(Capture.stopScreencasts(state), BidiBrowser.close().pipe(on)),
           options.ownership === "launched" && options.exited !== undefined ? options.exited : client.closed
         ),
       // Its `historyUpdated` is also what a `history.pushState` to the same URL sends
