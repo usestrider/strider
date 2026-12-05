@@ -878,6 +878,60 @@ describe("CDP CORS preflight attribution", () => {
         navigable: Option.some(page.id)
       })
     }).pipe(Effect.scoped))
+
+  it.effect("attributes a worker preflight reported on the page session to the worker", () =>
+    Effect.gen(function*() {
+      const { state, target, page, facts } = yield* withPage()
+      const worker: State.TargetEntry = {
+        ...target,
+        page,
+        kind: "worker",
+        ownerFrameId: "T1",
+        session: { ...session, key: "worker" as Protocol.SessionKey }
+      }
+      state.targets.set(worker.session, worker)
+      worker.realm = Tree.addRealm(state, {
+        uniqueId: "worker-realm",
+        contextId: 1,
+        target: worker,
+        frame: undefined,
+        world: { _tag: "Main" },
+        origin
+      })
+      state.registry.add({ _tag: "Page", page: page.id }, {
+        _tag: "Intercept",
+        patterns: ["*"],
+        phases: ["request"]
+      }, state.ids.registration())
+      const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
+      const event = { state, target: worker }
+      handlers.apply("Network.requestWillBeSent", { ...fetch, frameId: undefined }, event)
+      // Chromium reports the fetch on the worker session, but its preflight and pause on the page session.
+      handlers.apply("Network.requestWillBeSent", preflight, { state, target })
+      handlers.apply("Fetch.requestPaused", {
+        requestId: "F1",
+        networkId: "P1",
+        frameId: "T1",
+        resourceType: "Other",
+        request: preflight.request
+      }, { state, target })
+      handlers.apply("Network.responseReceived", answered, { state, target })
+      yield* state.buffer.flush
+      const [request] = preflightSent(facts)
+      assert(request !== undefined, "the preflight is reported")
+      assert.deepStrictEqual(request.initiator, {
+        _tag: "Worker",
+        realm: worker.realm.id,
+        navigable: Option.some(page.id)
+      })
+      const pause = facts.find((fact) => fact._tag === "ObligationOpened")!
+      assert(pause._tag === "ObligationOpened" && pause.subject._tag === "PausedRequest")
+      assert.deepStrictEqual(pause.subject.request.initiator, request.initiator)
+      assert.strictEqual(pause.subject.request.hop, request.hop)
+      const response = facts.find((fact) => fact._tag === "ResponseReceived" && fact.response.hop === request.hop)
+      assert(response !== undefined && response._tag === "ResponseReceived")
+      assert.strictEqual(response.response.status, 204)
+    }).pipe(Effect.scoped))
 })
 
 describe("CdpAdapter redirect headers", () => {
