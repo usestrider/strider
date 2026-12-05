@@ -772,10 +772,12 @@ export const recordings = (name: string, backend: Layer.Layer<Browser.Browser, u
         () =>
           Effect.gen(function*() {
             const served = yield* site
-            const file = path.join(directory(), "replay.har")
+            const file = path.join(directory(), "replay.zip")
             yield* Effect.scoped(Effect.gen(function*() {
-              const page = yield* Browser.newPage()
-              const har = yield* Har.record(page, { content: "embed", url: "**/*echo", inFlightAtStop: "wait" })
+              // The whole context, its bodies as files beside the HAR in the zip
+              const context = yield* Browser.newContext()
+              const page = yield* context.newPage
+              const har = yield* Har.record(context, { content: "attach", url: "**/*echo", inFlightAtStop: "wait" })
               yield* page.goto(`${served.origin}/cookie`, { waitUntil: "load" })
               yield* page.evaluateInMainWorld(async () => {
                 await fetch("/echo", { method: "POST", body: "shoes" })
@@ -786,16 +788,39 @@ export const recordings = (name: string, backend: Layer.Layer<Browser.Browser, u
               yield* har.entries.waitFor((count) => count >= 4)
               yield* har.exportHar(file, { include: ["requestBodies"] })
             }))
-            // The recording's answers, told apart from the site's
-            const log = JSON.parse(fs.readFileSync(file, "utf8"))
-            for (const entry of log.log.entries) {
-              if (entry.response.status === 200) entry.response.content.text = `recorded ${entry.request.postData.text}`
+            // The recording's answers, told apart from the site's: each attached response body is rewritten
+            const files = yield* unzip(file)
+            interface Recorded {
+              readonly request: { readonly postData?: { readonly text?: string; readonly _file?: string } }
+              readonly response: { readonly status: number; readonly content: { readonly _file?: string } }
             }
-            fs.writeFileSync(file, JSON.stringify(log))
+            const entries: ReadonlyArray<Recorded> = JSON.parse(text(files.get("har.har"))).log.entries
+            const bodyOf = (postData: Recorded["request"]["postData"]) =>
+              postData?._file === undefined ? postData?.text : text(files.get(postData._file))
+            assert.deepStrictEqual(
+              entries.map((entry) => `${bodyOf(entry.request.postData)} ${entry.response.status}`),
+              ["shoes 200", "hats 200", "boots 307", "boots 200"]
+            )
+            for (const entry of entries) {
+              if (entry.response.status === 200 && entry.response.content._file !== undefined) {
+                files.set(
+                  entry.response.content._file,
+                  new TextEncoder().encode(`recorded ${bodyOf(entry.request.postData)}`)
+                )
+              }
+            }
+            const zipped = yield* Stream.fromIterable(Array.from(files, ([name, bytes]) => Zip.file(name, bytes))).pipe(
+              Stream.pipeThroughChannel(Zip.encode()),
+              Stream.runCollect
+            )
+            fs.writeFileSync(file, Buffer.concat(Array.from(zipped)))
             yield* Effect.scoped(Effect.gen(function*() {
               const page = yield* Browser.newPage()
               yield* page.goto(`${served.origin}/cookie`)
-              yield* page.route("**/*echo", yield* Route.fromHar(file).pipe(Effect.provide(NodeFileSystem.layer)))
+              yield* page.route(
+                "**/*echo",
+                yield* Route.fromHar(file, { notFound: "abort" }).pipe(Effect.provide(NodeFileSystem.layer))
+              )
               const answers = yield* page.evaluateInMainWorld(async () => {
                 const post = (url: string, body: string) =>
                   fetch(url, { method: "POST", body }).then((response) => response.text(), () => "failed")
@@ -822,64 +847,6 @@ export const recordings = (name: string, backend: Layer.Layer<Browser.Browser, u
                 )
                 assert.strictEqual(redirected, "recorded boots")
               }
-            }))
-          }),
-        timeout
-      )
-
-      it.effect(
-        "replays each recorded body with its own answer in another context, from an attached zip",
-        () =>
-          Effect.gen(function*() {
-            const served = yield* site
-            const file = path.join(directory(), "bodies.zip")
-            const post = (page: Page.Page, body: string) =>
-              page.evaluateInMainWorld(
-                (body) =>
-                  fetch("/echo", { method: "POST", body }).then(
-                    (response) => response.json().then((echoed: { body: string }) => echoed.body),
-                    (error: Error) => `failed: ${error.message}`
-                  ),
-                body
-              )
-            yield* Effect.scoped(Effect.gen(function*() {
-              const context = yield* Browser.newContext()
-              const page = yield* context.newPage
-              // The whole context, every request, as the bodies' own files in the zip
-              const har = yield* Har.record(context, { content: "attach", inFlightAtStop: "wait" })
-              yield* page.goto(`${served.origin}/cookie`, { waitUntil: "load" })
-              for (const body of ["1", "2", "3"]) assert.strictEqual(yield* post(page, body), body)
-              yield* har.exportHar(file, { include: ["requestBodies"] })
-            }))
-            const files = yield* unzip(file)
-            interface Posted {
-              readonly request: {
-                readonly method: string
-                readonly postData?: { readonly text?: string; readonly _file?: string }
-              }
-              readonly response: { readonly status: number }
-            }
-            const entries: ReadonlyArray<Posted> = JSON.parse(text(files.get("har.har"))).log.entries
-            // Each POST the page made, with its body and status, every one answered before the export
-            const recorded = entries.filter((entry) => entry.request.method === "POST").map((entry) => {
-              const postData = entry.request.postData
-              const body = postData?._file === undefined ? postData?.text : text(files.get(postData._file))
-              return `${body} ${entry.response.status}`
-            })
-            assert.deepStrictEqual(recorded, ["1 200", "2 200", "3 200"])
-            yield* Effect.scoped(Effect.gen(function*() {
-              const context = yield* Browser.newContext()
-              const page = yield* context.newPage
-              yield* context.route(
-                "**",
-                yield* Route.fromHar(file, { notFound: "abort" }).pipe(Effect.provide(NodeFileSystem.layer))
-              )
-              yield* page.goto(`${served.origin}/cookie`, { waitUntil: "load" })
-              const answers: Array<string> = []
-              for (const body of ["1", "2", "3", "4"]) answers.push(yield* post(page, body))
-              // A body the recording doesn't hold matches no entry, so its request is aborted
-              assert.deepStrictEqual(answers.slice(0, 3), ["1", "2", "3"])
-              assert.match(answers[3]!, /^failed: /)
             }))
           }),
         timeout
