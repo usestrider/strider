@@ -2025,10 +2025,13 @@ as default values with `pref()`, which Firefox doesn't save, was rejected: Firef
 ## A route's cache setting on Chromium is confirmed except during a navigation
 
 While a request or response route is in force, the CDP adapter turns a target's HTTP cache off with
-`Network.setCacheDisabled`, which the renderer answers. Chromium can hold that reply until a cross-process navigation
+`Network.setCacheDisabled`, which the renderer answers. Chromium can hold that reply until a cross-document navigation
 under way commits, so a route declared while the navigation waits on a server that waits on the caller would never
 return. The declaration waits for the reply unless a navigation is pending in the target; then the command is written
-before the declaration returns and reaches the new document at its commit. A declaration that wants the value a
+before the declaration returns and reaches the new document once the browser has handled its commit, which can be after
+that document's first script has issued requests under the old setting; a route added before navigating avoids it. Continuing
+the requests of that window with `Cache-Control: no-cache` was rejected, since `Route.continue` sends the request
+unchanged. A declaration that wants the value a
 command still unanswered sent waits for that reply by the same rule, rather than returning at once. The reply is awaited apart from the
 declaration, under the connection's own command deadline, and one that fails or never comes leaves the setting
 unknown, so the next change sends it again. Rejected: always awaiting the reply, which deadlocks with a held

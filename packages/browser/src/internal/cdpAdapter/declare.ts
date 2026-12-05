@@ -338,10 +338,13 @@ const navigationPending = (state: State, target: TargetEntry) =>
 /**
  * The cache setting a declaration or its release changes, sent to a live target and confirmed, except while a
  * navigation is under way in it or a dialog is open on it. The renderer answers the command, and Chromium holds the
- * reply while a cross-process navigation is under way, until the new document commits, and while a dialog is open,
- * until it closes: a route declared while the navigation waits on its server, or the dialog on a handler, either of
- * which may wait on the caller, would never return. So the wait for the reply ends once a navigation is pending in
- * the target or a dialog is open on it; the command, written before, takes effect at the commit or the close. The
+ * reply while a cross-document navigation is under way, same-origin or not, until the new document commits, and
+ * while a dialog is open, until it closes: a route declared while the navigation waits on its server, or the dialog
+ * on a handler, either of which may wait on the caller, would never return. So the wait for the reply ends once a
+ * navigation is pending in the target or a dialog is open on it. The command, written before, takes effect at the
+ * close of a dialog, but for a navigation only once the browser has handled the commit: by then the new document's
+ * first script may have issued requests under the old setting, so a route declared mid-navigation may not keep that
+ * document's earliest requests out of the HTTP cache. The
  * reply is awaited apart from the declaration, under the connection's own deadline for a command: one that fails
  * or never comes leaves the setting unknown, so the next change sends it again. A declaration that wants the value
  * a command still unanswered sent waits for that reply, by the same rule, rather than sending it again.
