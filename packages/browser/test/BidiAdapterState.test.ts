@@ -6524,6 +6524,51 @@ it.effect("keeps a reload whose start is folded after its null navigation reply"
   }))
 
 describe("Firefox capture document replacement", () => {
+  for (const errorPage of [false, true]) {
+    it.effect(
+      errorPage
+        ? "records a replacement realm's commit after an error document without committedAt"
+        : "records a replacement realm's commit even when the timestamp matches",
+      () =>
+        Effect.gen(function*() {
+          const { page, state } = yield* withPage()
+          const handlers = Evaluation.register(Navigation.register(Kit.handlers<State.Event>()))
+          const url = errorPage
+            ? "about:neterror?e=connectionFailure&u=http%3A%2F%2Flocalhost%3A1%2F"
+            : "http://loop.example/"
+          const info = { context: page.bidi, navigation: "N1", url, timestamp: 1 }
+          const realm = (id: string) =>
+            handlers.apply("script.realmCreated", {
+              context: page.bidi,
+              realm: id,
+              type: "window",
+              origin: "null"
+            }, { state })
+          realm("first")
+          handlers.apply("browsingContext.navigationCommitted", info, { state })
+          const first = page.document!
+          assert.strictEqual(first.committedAt, errorPage ? undefined : 1)
+          // Replaying the same notification without a replacement realm is still a duplicate.
+          handlers.apply("browsingContext.navigationCommitted", info, { state })
+          assert.strictEqual(page.document, first)
+          handlers.apply("script.realmDestroyed", { realm: "first" }, { state })
+          realm("second")
+          // Firefox stamps commits with Date.now(), not a unique document identifier. A new main realm
+          // proves replacement even if the timestamp collides, or the previous document has no timestamp.
+          handlers.apply("browsingContext.navigationCommitted", {
+            ...info,
+            timestamp: errorPage ? 2 : 1
+          }, { state })
+          yield* state.buffer.flush
+          assert.notStrictEqual(page.document!.id, first.id)
+          assert.strictEqual(
+            yield* Evaluation.realm(state, page.document!.id, { _tag: "Main" }),
+            state.realms.get("second")!.id
+          )
+        })
+    )
+  }
+
   const options: Adapter.ScreenshotOptions = {
     format: "png",
     quality: Option.none(),
