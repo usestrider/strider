@@ -206,7 +206,7 @@ export type HopEnd =
     readonly _tag: "Finished"
     /** The response's bytes as transferred, headers and all, where the backend reports them. */
     readonly transferBytes: Option.Option<number>
-    /** The response body's bytes as transferred, before decoding, where the backend reports them. */
+    /** The response body's own length, content-coded, without transfer framing, where the backend reports it. */
     readonly bodyBytes: Option.Option<number>
     readonly at: MonotonicInstant.MonotonicInstant
     /** The protocol, where the backend says it only now (WebKit). */
@@ -513,6 +513,11 @@ export interface ContextEntry {
   sizes?: Map<NetworkRequest.HopId, NetworkRequest.Sizes> | undefined
   /** Where its downloads go now, set on each setup, a reclaim's included; none where it sets no directory. */
   downloads?: DownloadDirectory | undefined
+  /**
+   * Whether it cancels challenges no route answers, set on each setup, a reclaim's included: its claim carries it, so
+   * a reclaim that doesn't set it keeps it.
+   */
+  cancelsChallenges?: boolean | undefined
   /** The viewport and user agent it was created with, for its life, set on each setup; none where it declares neither. */
   created?: CreatedEmulation | undefined
   readonly id: UserContext.Id

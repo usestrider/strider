@@ -23,7 +23,12 @@ import * as Operation from "./operation.ts"
 
 const identity = { backend: Schema.Literal("chromium"), browser: Schema.String, context: Schema.String }
 const PagePayload = Schema.Struct({ ...identity, kind: Schema.Literal("page"), tab: Schema.String })
-const ContextPayload = Schema.Struct({ ...identity, kind: Schema.Literal("context") })
+const ContextPayload = Schema.Struct({
+  ...identity,
+  kind: Schema.Literal("context"),
+  /** Whether the context cancels challenges no route answers, which a reclaim that doesn't set it keeps. */
+  cancelChallenges: Schema.optional(Schema.Boolean)
+})
 const error = (operation: string, reason: Claim.ClaimError["reason"]) =>
   new Claim.ClaimError({ operation, reason, diagnostics: Operation.diagnosticsNow() })
 const unsupported = (operation: string, backend: string) =>
@@ -108,7 +113,13 @@ export const claimUserContext = Operation.fn("UserContext.claim")(function*(cont
     Effect.mapError(mapAdapter("UserContext.claim", runtime.backend))
   )
   const claim = ContextClaim.Claim.make(
-    JSON.stringify({ backend: "chromium", kind: "context", browser: claims.browser, context: identity })
+    JSON.stringify({
+      backend: "chromium",
+      kind: "context",
+      browser: claims.browser,
+      context: identity,
+      ...(entry.cancelsChallenges === true ? { cancelChallenges: true } : {})
+    })
   )
   return yield* Effect.uninterruptible(Effect.gen(function*() {
     const owner = Handoff.contextOwner(entry)
@@ -230,8 +241,12 @@ export const reclaimContext = Operation.fn("UserContext.reclaim")(
         )
       )
     }
+    // The browser keeps no record of it, so the claim carries whether the context cancels challenges
+    const settings = options?.cancelChallenges === undefined && payload.cancelChallenges !== undefined
+      ? { ...options, cancelChallenges: payload.cancelChallenges }
+      : options
     return yield* hooks.recover(
-      options,
+      settings,
       context,
       !requested && unknown,
       (recovered, scope) =>

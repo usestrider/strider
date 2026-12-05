@@ -288,9 +288,10 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       // Chromium destroys a closing page's realms before its session ends, and they end with the page
       if (realm !== undefined) removeRealm(state, realm, realmEnd(state, realm))
     })
+    // A worker's realm goes too: a service worker started again on its session clears it before its new one
     .on(Runtime.executionContextsCleared, (_params, { state, target }) => {
       for (const realm of Array.from(state.realms.values())) {
-        if (realm.target === target && realm.frame !== undefined) {
+        if (realm.target === target) {
           removeRealm(state, realm, realmEnd(state, realm))
         }
       }

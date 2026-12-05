@@ -18,6 +18,7 @@ import * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import * as BrowserClock from "../browserClock.ts"
 import * as WebKitAutomation from "../webkitAutomation.ts"
+import * as FileChooser from "./fileChooser.ts"
 import { navigateByScript } from "./navigation.ts"
 import { beforeNavigation } from "./network.ts"
 import { promptClosed, promptOpened } from "./obligations.ts"
@@ -454,6 +455,7 @@ export const createUserContextLaunched = Effect.fnUntraced(
     }
     state.contexts.set(entry.id, entry)
     state.contextsByWk.set(process.key, entry)
+    yield* FileChooser.watch(state, process)
     yield* state.buffer.run(() =>
       state.buffer.emit({
         _tag: "UserContextAdded",
