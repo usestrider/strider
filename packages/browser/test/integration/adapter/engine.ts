@@ -2929,6 +2929,28 @@ export const engine = (backend: Backend) =>
             ])
           }), timeout)
 
+        it.effect("keeps native sectioning when role tokens are unknown or empty", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<article role="foo"><header data-t>Article</header></article>
+<aside role=""><footer data-t>Aside</footer></aside>`
+            )
+            assert.deepStrictEqual(rolesOf(yield* send(marked)), ["generic", "generic"])
+          }), timeout)
+
+        it.effect("reads table rows in a shadow root with descendants named rows", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<div id="host"></div>
+<script>document.getElementById("host").attachShadow({ mode: "open" }).innerHTML =
+  '<table><tr id="rows"><th data-t>Alone<input name="rows"></th></tr></table>' +
+  '<table><tr><th data-t>Heading</th></tr><tr><td>Data</td></tr></table>';</script>`
+            )
+            assert.deepStrictEqual(rolesOf(yield* send(marked)), [null, "columnheader"])
+          }), timeout)
+
         it.effect("gives th its header role from scope, or from its row and table", () =>
           Effect.gen(function*() {
             const { send } = yield* open(
