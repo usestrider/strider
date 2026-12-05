@@ -77,7 +77,7 @@ export const start = Effect.fnUntraced(function*(capture: NativeInputCapture) {
       }
       capture.checkpoint(outcome, recorderCheckpoint)
     }).pipe(
-      Effect.andThen(diagnostic(capture, capture.finish(), 10_000)),
+      Effect.andThen(diagnostic(capture, capture.finish(), 45_000)),
       Effect.ensuring(Effect.sync(() => capture.saveMetadata())),
       Effect.catchCause((cause) => Effect.sync(() => capture.error(Cause.pretty(cause))))
     )
