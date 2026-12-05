@@ -151,6 +151,13 @@ const webSocketFrame = (
   })
 }
 
+/** Whether a request is a service worker's script download, which alone sends `Sec-Fetch-Dest: serviceworker`. */
+const serviceWorkerScript = (headers: Network.Headers | undefined) =>
+  headers !== undefined &&
+  Object.entries(headers).some(([name, value]) =>
+    name.toLowerCase() === "sec-fetch-dest" && String(value).toLowerCase() === "serviceworker"
+  )
+
 // ── Events ────────────────────────────────────────────────────────────────────────────────────────────────
 
 export const register = (handlers: Kit.Handlers<Event>) =>
@@ -160,10 +167,10 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       const key = requestKey(session, params.requestId)
       let request = state.requests.get(key)
       if (request !== undefined && params.redirectResponse !== undefined) {
-        request.frame?.page.context.requestTiming?.get(request.hop)?.response(params.redirectResponse.timing)
-        request.frame?.page.context.requestTiming?.get(request.hop)?.finish(params.timestamp)
-        request.frame?.page.context.requestTiming?.delete(request.hop)
-        request.frame?.page.context.requestSizes?.delete(request.hop)
+        request.context?.requestTiming?.get(request.hop)?.response(params.redirectResponse.timing)
+        request.context?.requestTiming?.get(request.hop)?.finish(params.timestamp)
+        request.context?.requestTiming?.delete(request.hop)
+        request.context?.requestSizes?.delete(request.hop)
         emitResponse(state, request, params.redirectResponse)
         state.buffer.emit({ _tag: "RequestFinished", hop: request.hop, ...Sizes.unknown, at: Adapter.now() })
         // The earlier hop's id stays, so a body read for it says it was a redirect (QUIRKS.md, Q39)
@@ -174,7 +181,10 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         request.requestHeaders = params.request.headers
         state.hops.set(request.hop, request)
       } else {
-        const frame = state.frames.get(frameKey(target, params.frameId))
+        const reported = state.frames.get(frameKey(target, params.frameId))
+        // A service worker's script download is reported on the registering page's main frame, but is no request
+        // of the page: it is its context's alone, as a service worker's requests are
+        const frame = serviceWorkerScript(params.request.headers) ? undefined : reported
         const loader = loaderKey(target, params.loaderId)
         let navigation: NavigationEntry | undefined
         if (params.type === "Document" && frame !== undefined) {
@@ -205,6 +215,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           responseHeaders: undefined,
           url: params.request.url,
           frame,
+          context: reported?.page.context,
           navigation: navigation !== undefined && navigation.documentHop === undefined ? navigation : undefined,
           worker,
           finished: Deferred.makeUnsafe(),
@@ -218,19 +229,21 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         state.requests.set(key, request)
         state.hops.set(request.hop, request)
       }
-      if (request.frame?.page.context.requestSizes !== undefined) {
-        Sizes.keep(request.frame.page.context.requestSizes, request.hop, request.frame.id)
+      // Kept by its frame, so a removed frame drops them; a script download's by its context
+      const owner = request.frame?.id ?? request.context?.id ?? ""
+      if (request.context?.requestSizes !== undefined) {
+        Sizes.keep(request.context.requestSizes, request.hop, owner)
       }
-      if (request.frame?.page.context.requestTiming !== undefined) {
+      if (request.context?.requestTiming !== undefined) {
         const hop = request.hop
         Timing.keep(
-          request.frame.page.context.requestTiming,
+          request.context.requestTiming,
           hop,
           Timing.collector(
             Timing.webkit,
             { timestamp: params.timestamp, wallTime: params.walltime },
             (timing) => state.buffer.emit({ _tag: "HopTiming", hop, timing }),
-            request.frame.id
+            owner
           )
         )
       }
@@ -255,7 +268,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
             : { _tag: "Unattributed" },
           cause: request.cause,
           at: Adapter.now()
-        })
+        }),
+        context: request.frame === undefined ? request.context?.id : undefined
       })
     })
     .on(Network.responseReceived, (params, { state, session }) => {
@@ -263,14 +277,14 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       if (request !== undefined) {
         request.network = servedBy(request, params.response) === "network" && params.response.status !== 304
         request.responseHeaders = params.response.headers
-        request.frame?.page.context.requestTiming?.get(request.hop)?.response(params.response.timing)
+        request.context?.requestTiming?.get(request.hop)?.response(params.response.timing)
         emitResponse(state, request, params.response)
       }
     })
     .on(Network.loadingFinished, (params, { state, session }) => {
       const request = state.requests.get(requestKey(session, params.requestId))
       if (request === undefined) return
-      const sizes = request.frame?.page.context.requestSizes?.get(request.hop)
+      const sizes = request.context?.requestSizes?.get(request.hop)
       if (sizes !== undefined && request.network) {
         state.buffer.emit({
           _tag: "HopSizes",
@@ -278,9 +292,9 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           sizes: Sizes.webkit(params.metrics, request.responseHeaders)
         })
       }
-      request.frame?.page.context.requestTiming?.get(request.hop)?.finish(params.timestamp)
-      request.frame?.page.context.requestTiming?.delete(request.hop)
-      request.frame?.page.context.requestSizes?.delete(request.hop)
+      request.context?.requestTiming?.get(request.hop)?.finish(params.timestamp)
+      request.context?.requestTiming?.delete(request.hop)
+      request.context?.requestSizes?.delete(request.hop)
       state.buffer.emit({
         _tag: "RequestFinished",
         hop: request.hop,
@@ -312,8 +326,9 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     .on(Network.requestServedFromMemoryCache, (params, { state, session, target }) => {
       // A request answered from the memory cache without a load: its request, response and end at once
       if (target === undefined || Urls.answeredLocally(params.resource.url)) return
-      const frame = state.frames.get(frameKey(target, params.frameId))
+      const reported = state.frames.get(frameKey(target, params.frameId))
       const resource = params.resource
+      const frame = serviceWorkerScript(resource.response?.requestHeaders) ? undefined : reported
       const id = state.ids.request()
       const request: RequestEntry = {
         id,
@@ -327,6 +342,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         responseHeaders: undefined,
         url: resource.url,
         frame,
+        context: reported?.page.context,
         navigation: undefined,
         worker: undefined,
         finished: Deferred.makeUnsafe(),
@@ -352,7 +368,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
             : { _tag: "Unattributed" },
           cause: request.cause,
           at: Adapter.now()
-        })
+        }),
+        context: frame === undefined ? request.context?.id : undefined
       })
       state.buffer.emit({
         _tag: "HopHeaders",
@@ -383,8 +400,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     .on(Network.loadingFailed, (params, { state, session }) => {
       const request = state.requests.get(requestKey(session, params.requestId))
       if (request === undefined) return
-      request.frame?.page.context.requestTiming?.delete(request.hop)
-      request.frame?.page.context.requestSizes?.delete(request.hop)
+      request.context?.requestTiming?.delete(request.hop)
+      request.context?.requestSizes?.delete(request.hop)
       state.buffer.emit({
         _tag: "RequestFailed",
         hop: request.hop,
