@@ -321,6 +321,42 @@ export const events = (name: string, backend: Layer.Layer<Browser.Browser, unkno
           }))
         }), timeout)
 
+      // A locator's evaluation runs in an isolated world, which the contents slice checks the refusal of
+      it.effect(
+        "fails a pending evaluation in a loading frame with its page's reason when the page closes",
+        () =>
+          Effect.gen(function*() {
+            if (!(yield* supports("isolatedWorlds"))) return
+            const served = yield* site
+            const frameUrl = `${served.origin}/unended?pending-frame`
+            // The frame's document commits but its response doesn't end until the case asks, so it keeps loading
+            yield* Effect.addFinalizer(() =>
+              Effect.promise(() => fetch(`${served.origin}/end?pending-frame`)).pipe(Effect.ignore)
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              yield* page.goto(fixtureUrl(served.origin, `<iframe src="${frameUrl}"></iframe>`), {
+                waitUntil: "domContentLoaded"
+              })
+              yield* served.requested("/unended?pending-frame")
+              const evaluation = yield* page.frame(page.locator("iframe")).locator(":root").evaluate((root) => {
+                root.setAttribute("data-pending", "")
+                return new Promise<void>(() => {})
+              }).pipe(Effect.forkChild)
+              // Closed only once the evaluation runs in the frame
+              yield* page.evaluateInMainWorld(() =>
+                document.querySelector("iframe")!.contentDocument?.documentElement?.hasAttribute("data-pending") ===
+                  true
+              ).pipe(Effect.repeat({ until: (started) => started }))
+              yield* page.close()
+              const error = yield* Fiber.join(evaluation).pipe(Effect.flip, Effect.timeout("10 seconds"))
+              assert(Target.isTargetGone(error), String(error))
+              assert.deepStrictEqual(error.reason, new Target.PageClosed({ by: "command" }))
+            }))
+          }),
+        timeout
+      )
+
       it.effect(
         "fails a pending evaluation with BrowserClosed when the browser's scope closes",
         () =>
