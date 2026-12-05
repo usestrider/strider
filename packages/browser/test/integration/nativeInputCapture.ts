@@ -20,6 +20,7 @@ export { flags } from "./nativeInputProcess.ts"
 import { flags } from "./nativeInputProcess.ts"
 // Temporary probe: the same session as `traceConfig` would set up, as a hand-encoded Perfetto TraceConfig.
 const probeSources: ReadonlyArray<"track_event" | "metadata"> = ["track_event"]
+const probeCategories: ReadonlyArray<string> = ["strider-probe-none"]
 const varint = (n: number): Array<number> => {
   const out: Array<number> = []
   while (n > 0x7f) {
@@ -34,7 +35,7 @@ const field = (n: number, value: number | string | Array<number>): Array<number>
   const bytes = typeof value === "string" ? [...Buffer.from(value)] : value
   return [...varint((n << 3) | 2), ...varint(bytes.length), ...bytes]
 }
-const chromeTraceConfig = JSON.stringify({ record_mode: "record-until-full", included_categories: categories })
+const chromeTraceConfig = JSON.stringify({ record_mode: "record-until-full", included_categories: probeCategories })
 const perfettoConfig = Buffer.from([
   ...field(1, [...field(1, 65536), ...field(4, 2)]),
   ...field(1, [...field(1, 100), ...field(4, 2)]),
@@ -69,7 +70,7 @@ class CaptureError extends Error {
 type Packet = { id?: number; method?: string; params?: any; result?: any; error?: unknown }
 
 export class NativeInputCapture {
-  readonly metadata: Record<string, unknown> = { categories, flags, startParams, probeSources, created: new Date().toISOString() }
+  readonly metadata: Record<string, unknown> = { categories, flags, startParams, probeSources, probeCategories, created: new Date().toISOString() }
   private errors: Array<string> = []
   private nextId = firstId
   private pending = new Map<number, Deferred.Deferred<any, CaptureError>>()
