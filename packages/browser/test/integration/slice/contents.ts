@@ -2183,6 +2183,45 @@ export const contents = (
         timeout
       )
 
+      it.effect(
+        "writes a thrown Error's stack as V8 does for an unnamed function and a call into the page's script",
+        () =>
+          Effect.gen(function*() {
+            // Stock WebKit's error stack has no positions for evaluated code
+            if (name === "WebKit") {
+              return
+            }
+            const { origin } = yield* site
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              const url = fixtureUrl(
+                origin,
+                `<script>\nfunction pageThrows() {\n  throw new Error("page")\n}\n</script>`
+              )
+              yield* page.goto(url, { waitUntil: "load" })
+              const stackOf = (exit: Exit.Exit<unknown, unknown>) => {
+                const reason = (reasonOf(exit) as unknown as Page.PageError).reason
+                return reason._tag === "EvaluationThrown" ? reason.exception.stack : undefined
+              }
+              // Built from fixed text, so its lines and columns are the same whatever compiles this file
+              const arrow = new Function("return () => { throw new Error(\"top\") }")() as () => never
+              const callsPage = new Function("return () => pageThrows()")() as () => never
+              const evaluate = yield* evaluator(page)
+              assert.deepStrictEqual(
+                {
+                  arrow: stackOf(yield* Effect.exit(evaluate(arrow))),
+                  page: stackOf(yield* Effect.exit(page.evaluateInMainWorld(callsPage)))
+                },
+                {
+                  arrow: Option.some("Error: top\n    at <anonymous>:1:16"),
+                  page: Option.some(`Error: page\n    at pageThrows (${url}:3:9)\n    at <anonymous>:1:8`)
+                }
+              )
+            }))
+          }),
+        timeout
+      )
+
       it.effect("evaluates a method shorthand and an async method", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
