@@ -167,8 +167,15 @@ describe("decision Effects", () => {
       const fixture = routed()
       return Effect.scoped(Effect.gen(function*() {
         const page = yield* Browser.newPage()
-        for (const decision of routes) yield* page.route("https://example.com/**", () => decision)
+        let asked = 0
+        for (const decision of routes) {
+          yield* page.route("**", () => {
+            asked++
+            return decision
+          })
+        }
         const calls = yield* fixture.pause(page)
+        assert.strictEqual(asked, routes.length)
         assert.deepStrictEqual(calls, [{ _tag: "Continue", overrides: Option.none() }])
       })).pipe(Effect.provide(fixture.connection))
     })
@@ -178,7 +185,10 @@ describe("decision Effects", () => {
     const fixture = routed()
     return Effect.scoped(Effect.gen(function*() {
       const page = yield* Browser.newPage()
-      yield* page.route("file:///tmp/**", () => Route.fulfill(HttpServerResponse.text("ok")))
+      yield* page.route("file:///tmp/**", ({ request }) => {
+        assert.strictEqual(request.url, "file:///tmp/foo")
+        return Route.fulfill(HttpServerResponse.text("ok"))
+      })
       yield* page.route("https://example.com/**", () => Route.fallthroughWith(toFile))
       const calls = yield* fixture.pause(page)
       assert.deepStrictEqual(calls.map((decision) => decision._tag), ["Fulfill"])
