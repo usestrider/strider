@@ -174,6 +174,17 @@ const openPopup = Effect.fnUntraced(function*(page: Page.Page, origin: string) {
 
 const size = (page: Page.Page) => page.evaluateInMainWorld(() => [innerWidth, innerHeight] as const)
 
+/**
+ * The size a popup measures that its opener gave `window.open` a size for, in a context with a viewport: that size
+ * on Chromium, which reports the call's window features; Firefox's WebDriver BiDi reports none, so the popup keeps
+ * its context's viewport there. No capability names this.
+ */
+const popupSize = (
+  name: "Chromium" | "Firefox" | "WebKit",
+  asked: [number, number],
+  context: [number, number]
+): [number, number] => name === "Chromium" ? asked : context
+
 export const declarations = (
   name: "Chromium" | "Firefox" | "WebKit",
   backend: Layer.Layer<Browser.Browser, unknown>
@@ -263,41 +274,54 @@ export const declarations = (
 
       // ── A context's viewport and a popup's window features ──
 
-      it.effect("gives a popup opened with a width and height the size its opener asked for", () =>
-        Effect.gen(function*() {
-          if (!(yield* supports("emulation.viewport")) || !(yield* supports("popups.opener"))) {
-            return
-          }
-          const { origin } = yield* site
-          const context = yield* Browser.newContext({ emulation: { viewport: { width: 700, height: 700 } } })
-          const page = yield* context.newPage
-          const target = fixtureUrl(origin, "<h1>Popup</h1>")
-          yield* page.goto(fixtureUrl(
-            origin,
-            `<button onclick="window.open('${target}', '_blank', 'width=600,height=300')">Open popup</button>`
-          ))
-          const opened = yield* Popup.next(page)
-          yield* page.getByRole("button", { name: "Open popup" }).click()
-          const popup = yield* opened
-          yield* popup.getByRole("heading").pipe(Expect.toHaveText("Popup"))
-          // The popup's window may lay it out after its document loads: wait up to a second for its size
-          const measured = yield* popup.evaluateInMainWorld(() =>
-            new Promise<readonly [number, number]>((resolve) => {
-              const done = () =>
-                resolve([innerWidth, innerHeight])
-              if (innerWidth === 600 && innerHeight === 300) {
-                return done()
-              }
-              addEventListener("resize", () => {
-                if (innerWidth === 600 && innerHeight === 300) {
-                  done()
-                }
-              })
-              setTimeout(done, 1_000)
-            })
-          )
-          assert.deepStrictEqual(measured, [600, 300])
-        }), timeout)
+      it.effect(
+        "gives a popup opened with a width and height the size its opener asked for, where the backend can",
+        () =>
+          Effect.gen(function*() {
+            if (!(yield* supports("emulation.viewport")) || !(yield* supports("popups.opener"))) {
+              return
+            }
+            const { origin } = yield* site
+            const context = yield* Browser.newContext({ emulation: { viewport: { width: 700, height: 700 } } })
+            const page = yield* context.newPage
+            const target = fixtureUrl(origin, "<h1>Popup</h1>")
+            yield* page.goto(fixtureUrl(
+              origin,
+              `<button onclick="window.open('${target}', '_blank', 'width=600,height=300')">Open popup</button>`
+            ))
+            const expected = popupSize(name, [600, 300], [700, 700])
+            const opened = yield* Popup.next(page)
+            yield* page.getByRole("button", { name: "Open popup" }).click()
+            const popup = yield* opened
+            yield* popup.getByRole("heading").pipe(Expect.toHaveText("Popup"))
+            // The popup's window may lay it out after its document loads: wait up to a second for its size
+            const measured = yield* popup.evaluateInMainWorld(
+              (width, height) =>
+                new Promise<[number, number]>((resolve) => {
+                  const done = () =>
+                    resolve([innerWidth, innerHeight])
+                  if (innerWidth === width && innerHeight === height) {
+                    return done()
+                  }
+                  addEventListener("resize", () => {
+                    if (innerWidth === width && innerHeight === height) {
+                      done()
+                    }
+                  })
+                  setTimeout(done, 1_000)
+                }),
+              expected[0],
+              expected[1]
+            )
+            assert.deepStrictEqual(measured, expected)
+            // A viewport declared on the popup itself sizes it, and gives the popup its size back when released
+            const declared = yield* popup.emulate({ viewport: { width: 500, height: 400 } })
+            assert.deepStrictEqual(yield* size(popup), [500, 400])
+            yield* declared.remove
+            assert.deepStrictEqual(yield* size(popup), expected)
+          }),
+        timeout
+      )
 
       it.effect("gives a popup opened without window features its context's viewport", () =>
         Effect.gen(function*() {
@@ -393,7 +417,7 @@ export const declarations = (
             yield* page.getByRole("button", { name: "Open popup" }).click()
             const popup = yield* opened
             yield* popup.getByRole("heading").pipe(Expect.toHaveText("Popup"))
-            assert.deepStrictEqual(yield* size(popup), [640, 480])
+            assert.deepStrictEqual(yield* size(popup), popupSize(name, [400, 300], [640, 480]))
             const started = Date.now()
             yield* declared.remove
             const elapsed = Date.now() - started
@@ -433,7 +457,7 @@ export const declarations = (
             yield* page.getByRole("button", { name: "Open popup" }).click()
             const popup = yield* opened
             yield* popup.getByRole("heading").pipe(Expect.toHaveText("Popup"))
-            assert.deepStrictEqual(yield* size(popup), [640, 480])
+            assert.deepStrictEqual(yield* size(popup), popupSize(name, [400, 300], [640, 480]))
             const nested = yield* openPopup(popup, origin)
             assert.deepStrictEqual(yield* size(nested), [640, 480])
             const started = Date.now()
