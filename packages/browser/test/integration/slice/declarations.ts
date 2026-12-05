@@ -1183,6 +1183,17 @@ export const declarations = (
           assert.deepStrictEqual(result, [422, "Custom Text", "custom"])
         }), timeout)
 
+      it.effect("fulfills a raw web response with its own status", () =>
+        Effect.gen(function*() {
+          const result = yield* fulfilled(HttpServerResponse.raw(
+            new Response("raw", {
+              status: 422,
+              statusText: "Raw Text"
+            })
+          ))
+          assert.strictEqual((result as ReadonlyArray<unknown>)[0], 422)
+        }), timeout)
+
       it.effect("fulfills a status without a status text with its standard phrase", () =>
         Effect.gen(function*() {
           const result = yield* fulfilled(HttpServerResponse.text("standard", { status: 422 }))
