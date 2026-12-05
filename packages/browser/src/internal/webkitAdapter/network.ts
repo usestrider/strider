@@ -421,7 +421,6 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       state.connections.set(requestKey(session, params.requestId), id)
       // Its handshake's request event names no URL
       state.webSocketUrls.set(requestKey(session, params.requestId), params.url)
-      if (state.webSocketUrls.size > 500) state.webSocketUrls.delete(state.webSocketUrls.keys().next().value!)
       state.buffer.emit({
         _tag: "ConnectionOpened",
         connection: id,
@@ -435,8 +434,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       const url = state.webSocketUrls.get(key)
       if (url === undefined || state.requests.has(key)) return
       state.webSocketUrls.delete(key)
-      // The handshake's events name no frame: a page's socket is its main frame's
-      const frame = worker === undefined ? page?.main : undefined
+      // The handshake's events name no frame, and a page's socket could be any of its frames, so the request names
+      // only its page
       const id = state.ids.request()
       const request: RequestEntry = {
         id,
@@ -448,7 +447,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         hop: state.ids.hop(id, 0),
         responded: undefined,
         url,
-        frame,
+        frame: undefined,
         navigation: undefined,
         worker,
         finished: Deferred.makeUnsafe(),
@@ -469,14 +468,13 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           url: Urls.reported(url),
           headers: Kit.headersOf(params.request.headers),
           resourceType: "webSocket",
-          initiator: frame !== undefined
-            ? { _tag: "Document", navigable: frame.id, navigation: Option.none() }
-            : worker?.realm !== undefined
+          initiator: worker?.realm !== undefined
             ? { _tag: "Worker", realm: worker.realm.id, navigable: Option.none() }
             : { _tag: "Unattributed" },
           cause: request.cause,
           at: Adapter.now()
-        })
+        }),
+        page: worker === undefined ? page?.id : undefined
       })
       state.buffer.emit({
         _tag: "HopHeaders",
@@ -523,6 +521,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     )
     .on(Network.webSocketFrameError, (params, { state, session }) => {
       handshakeFailed(state, session, params.requestId, params.errorMessage)
+      state.webSocketUrls.delete(requestKey(session, params.requestId))
       const id = state.connections.get(requestKey(session, params.requestId))
       if (id !== undefined) state.buffer.emit({ _tag: "ConnectionFailed", connection: id, error: params.errorMessage })
     })

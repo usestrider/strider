@@ -482,7 +482,6 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       state.connections.set(requestKey(target, params.requestId), id)
       // Its handshake's request event names no URL
       state.webSocketUrls.set(requestKey(target, params.requestId), params.url)
-      if (state.webSocketUrls.size > 500) state.webSocketUrls.delete(state.webSocketUrls.keys().next().value!)
       state.buffer.emit({
         _tag: "ConnectionOpened",
         connection: id,
@@ -497,10 +496,9 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       const url = state.webSocketUrls.get(key)
       if (url === undefined || state.requests.has(key)) return
       state.webSocketUrls.delete(key)
-      // The handshake's events name no frame: a page's socket is its main frame's, an out-of-process frame's its own
-      const frame = target.frame ?? (target.kind === "page" && target.page !== undefined
-        ? state.frames.get(target.page.targetId)
-        : undefined)
+      // The handshake's events name no frame: an out-of-process frame's socket is its own, and a page's could be any
+      // frame of the page's process, so its frame is unknown and the request names only its page
+      const frame = target.frame
       const id = state.ids.request()
       const request: RequestEntry = {
         id,
@@ -528,6 +526,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       state.earlyHeaders.delete(key)
       state.requests.set(key, request)
       state.hops.set(request.hop, request)
+      const initiator = requestInitiator(state, target, request, undefined)
       state.buffer.emit({
         _tag: "RequestSent",
         request: new NetworkRequest.NetworkRequest({
@@ -536,10 +535,11 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           url: Urls.reported(url),
           headers: Kit.headersOf(params.request.headers),
           resourceType: "webSocket",
-          initiator: requestInitiator(state, target, request, undefined),
+          initiator,
           cause: Option.none(),
           at: Adapter.now()
-        })
+        }),
+        page: initiator._tag === "Unattributed" ? target.page?.id : undefined
       })
       state.buffer.emit({
         _tag: "HopHeaders",
@@ -584,6 +584,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     .on(Network.webSocketFrameError, (params, { state, target }) => {
       if (target === undefined) return
       handshakeFailed(state, target, params.requestId, params.errorMessage)
+      state.webSocketUrls.delete(requestKey(target, params.requestId))
       const id = state.connections.get(requestKey(target, params.requestId))
       if (id !== undefined) state.buffer.emit({ _tag: "ConnectionFailed", connection: id, error: params.errorMessage })
     })

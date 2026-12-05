@@ -267,7 +267,8 @@ export interface State extends Kit.Ending {
   readonly connections: Map<string, NetworkConnection.Id>
   /**
    * The URLs of WebSockets created whose handshake hasn't been sent, by request key: `webSocketCreated` names it,
-   * the handshake's request event doesn't; a few hundred at most.
+   * the handshake's request event doesn't. Each stays until its handshake is sent, its socket closes or fails, or
+   * its target ends.
    */
   readonly webSocketUrls: Map<string, string>
   /** Requests each target has paused and not resolved: its interception stays on while there are any. */

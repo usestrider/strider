@@ -81,6 +81,7 @@ const fixture = Effect.fnUntraced(function*(collect: boolean, via: "automation" 
     endedPages: new Map(),
     pageHandles: new Map([[page, "handle"]]),
     requests: new Map([[State.requestKey(session, request.requestId), request]]),
+    webSocketUrls: new Map(),
     hops: new Map([[request.hop, request]]),
     registry: Declarations.make(),
     retire: () => {},

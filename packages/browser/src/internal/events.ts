@@ -95,6 +95,8 @@ interface Subscriber<A> {
   readonly bound: number
   /** The first entry it may see: none published before it subscribed, even when revised after. */
   readonly from: number
+  /** Told of each entry in the step that queues it. */
+  readonly queued: ((entry: Entry<A>) => void) | undefined
 }
 
 export interface Channel<A> {
@@ -143,7 +145,10 @@ const offer = <A>(channel: Channel<A>, entry: Entry<A>): void => {
   for (const subscriber of channel.subscribers) {
     if (entry.sequence < subscriber.from || subscriber.offered.has(entry) || !subscriber.accepts(entry)) continue
     subscriber.offered.add(entry)
-    if (Queue.offerUnsafe(subscriber.queue, entry)) continue
+    if (Queue.offerUnsafe(subscriber.queue, entry)) {
+      subscriber.queued?.(entry)
+      continue
+    }
     // A full buffer fails its own subscription, and no other
     channel.subscribers.delete(subscriber)
     subscriber.settled?.(entry.value)
@@ -288,7 +293,7 @@ const subscribe = <A>(
   bound: number,
   onEnd?: ((how: End, pending: number) => boolean) | undefined,
   settled?: ((overflowed?: A) => void) | undefined,
-  logged = false
+  queued?: ((entry: Entry<A>) => void) | undefined
 ): Effect.Effect<Subscriber<A>, never, Scope.Scope> =>
   Effect.gen(function*() {
     const queue = yield* Queue.make<Entry<A>, Failure>({ capacity: bound })
@@ -299,15 +304,8 @@ const subscribe = <A>(
       bound,
       from: channel.published,
       onEnd,
-      settled
-    }
-    // What the log holds goes first, in the same step that subscribes, so no entry falls between them
-    if (logged) {
-      for (const entry of channel.entries) {
-        if (!accepts(entry)) continue
-        subscriber.offered.add(entry)
-        Queue.offerUnsafe(queue, entry)
-      }
+      settled,
+      queued
     }
     if (Option.isSome(channel.end)) {
       close(channel, subscriber, channel.end.value)
@@ -331,16 +329,16 @@ const subscribe = <A>(
 /**
  * Every entry the filter accepts from now on, with no bound, for a recording that keeps them all:
  * its queue ends when the channel's target ends normally or the scope closes, and fails with `TargetGone` on
- * another end. With `logged`, the entries the channel's log still holds come first, for a recording that starts
- * after its source did.
+ * another end. With `queued`, it is told of each entry in the step that queues it, as the source publishes it, so
+ * it can start recording what follows from that entry before any of it is published.
  */
 export const recorded = <A>(
   channel: Channel<A>,
   accepts: (entry: Entry<A>) => boolean,
-  options?: { readonly logged?: boolean | undefined } | undefined
+  options?: { readonly queued?: ((entry: Entry<A>) => void) | undefined } | undefined
 ): Effect.Effect<Queue.Dequeue<Entry<A>, Failure>, never, Scope.Scope> =>
   Effect.map(
-    subscribe(channel, accepts, Number.POSITIVE_INFINITY, undefined, undefined, options?.logged === true),
+    subscribe(channel, accepts, Number.POSITIVE_INFINITY, undefined, undefined, options?.queued),
     (subscriber) => subscriber.queue
   )
 

@@ -3,6 +3,7 @@ import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Queue from "effect/Queue"
+import * as Scope from "effect/Scope"
 import * as Deadline from "../src/Deadline.ts"
 import * as Events from "../src/internal/events.ts"
 
@@ -78,17 +79,21 @@ describe("event history clearing", () => {
     })))
 })
 
-describe("recording retained events", () => {
-  it.effect("queues logged and live events once across revision and log trimming", () =>
+describe("recording what follows an entry", () => {
+  it.effect("starts recording in the step that queues the entry, with no event history", () =>
     Effect.scoped(Effect.gen(function*() {
-      const events = Events.make<string>({ _tag: "Browser" }, () => 1)
-      const logged = Events.publish(events, "logged")
-      const recording = yield* Events.recorded(events, () => true, { logged: true })
-      Events.revise(events, logged)
-      const live = Events.publish(events, "live")
-      Events.revise(events, live)
-      Events.clear(events)
-      Events.publish(events, "after")
-      assert.deepStrictEqual((yield* Queue.clear(recording)).map((entry) => entry.value), ["logged", "live", "after"])
+      const sockets = Events.make<string>({ _tag: "Browser" }, () => 0)
+      const frames = Events.make<string>({ _tag: "Browser" }, () => 0)
+      const scope = yield* Effect.scope
+      const services = yield* Effect.context<never>()
+      const following: Array<Queue.Dequeue<Events.Entry<string>, Events.Failure>> = []
+      const recording = yield* Events.recorded(sockets, () => true, {
+        queued: () =>
+          following.push(Effect.runSyncWith(services)(Events.recorded(frames, () => true).pipe(Scope.provide(scope))))
+      })
+      Events.publish(sockets, "socket")
+      Events.publish(frames, "frame")
+      assert.strictEqual((yield* Queue.take(recording)).value, "socket")
+      assert.deepStrictEqual((yield* Queue.clear(following[0]!)).map((entry) => entry.value), ["frame"])
     })))
 })

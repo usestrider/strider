@@ -488,7 +488,8 @@ export interface State extends Kit.Ending {
   readonly earlyHeaders: Map<string, Array<ExtraInfo>>
   /**
    * The URLs of WebSockets created whose handshake hasn't been sent, by request key: `webSocketCreated` names it,
-   * the handshake's request event doesn't; a few hundred at most.
+   * the handshake's request event doesn't. Each stays until its handshake is sent, its socket closes or fails, or
+   * its target ends.
    */
   readonly webSocketUrls: Map<string, string>
   /** Requests the browser answers itself (`data:`, `blob:`), by request key, until they end: their ExtraInfo is dropped; a few hundred at most. */

@@ -338,7 +338,15 @@ export type Fact =
     readonly document: Target.DocumentId
     readonly navigation: PageNavigation.Id
   }
-  | { readonly _tag: "RequestSent"; readonly request: NetworkRequest.NetworkRequest }
+  | {
+    readonly _tag: "RequestSent"
+    readonly request: NetworkRequest.NetworkRequest
+    /**
+     * The page a request was sent in when its initiator names no frame: a WebSocket handshake's, whose events name
+     * the page's target but not the frame whose document opened the socket.
+     */
+    readonly page?: Target.NavigableId | undefined
+  }
   /**
    * A hop named before its request event, as when a Fetch pause comes before it: the hop's `RequestSent` follows,
    * or its `HopWithdrawn` if the request event never comes.

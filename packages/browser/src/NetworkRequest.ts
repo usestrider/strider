@@ -122,7 +122,9 @@ export type ResourceType = typeof ResourceType.Type
  * - `Document`: a page or frame. `navigation` is set for a navigation request and `None` for a subresource.
  * - `Worker`: a worker's realm. `navigable` is the frame whose document started a dedicated worker, and `None`
  *   for a shared or service worker, or where the browser doesn't say.
- * - `Unattributed`: nothing the browser could name, such as a service worker's fetch with no client.
+ * - `Unattributed`: nothing the browser could name, such as a service worker's fetch with no client, or a frame
+ *   the browser doesn't name, as for a WebSocket's handshake on Chromium and WebKit, whose events name its page but
+ *   not the frame that opened the socket.
  *
  * @stability unstable
  * @category schemas

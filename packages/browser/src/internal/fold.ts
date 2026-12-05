@@ -1048,7 +1048,7 @@ export const make = Effect.fnUntraced(function*(options: {
           if (initiator._tag === "Document" && Option.isSome(initiator.navigation)) {
             navigationHops.add(fact.request.hop)
           }
-          const owner = ownerOfRequest(fact.request)
+          const owner = fact.page !== undefined ? ownerOfPage(pageOf(fact.page)) : ownerOfRequest(fact.request)
           if (Option.isSome(owner.context)) {
             const listener = owner.context.value.storageSources
             if (listener !== undefined) {

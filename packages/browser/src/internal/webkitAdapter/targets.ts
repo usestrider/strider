@@ -145,6 +145,9 @@ export const endedEvent = (
   { state, session, worker, target, page: proxyPage }: Event,
   reason: Protocol.SessionEnded
 ) => {
+  // Its sockets' handshakes can no longer be sent
+  const keys = `${session.key ?? ""}|`
+  for (const key of state.webSocketUrls.keys()) if (key.startsWith(keys)) state.webSocketUrls.delete(key)
   if (worker !== undefined) {
     state.workers.delete(session)
     if (worker.realm !== undefined) {

@@ -191,35 +191,47 @@ export const start = (
     }).pipe(Effect.ignore, Operation.detached, Effect.forkIn(own))
     if (settings.webSocketFrames !== undefined) {
       // One source only, so where both report a socket its frames are recorded once
+      // A connection's frames are recorded from the step that delivers it, before any of them can be published
+      const services = yield* Effect.context<never>()
+      const captured = new Map<
+        Model.ConnectionEntry,
+        Queue.Dequeue<Events.Entry<NetworkConnection.Frame>, Events.Failure>
+      >()
       const connections = yield* Events.recorded(
         target.events.connection,
         (entry) =>
           entry.value.kind === "webSocket" && entry.value.observedBy === settings.webSocketFrames &&
-          (WebSocketObservations.isLost(entry.value) || settings.matches(entry.value.url))
+          (WebSocketObservations.isLost(entry.value) || settings.matches(entry.value.url)),
+        {
+          queued: (entry) =>
+            captured.set(
+              entry.value,
+              Effect.runSyncWith(services)(Events.recorded(entry.value.frames, () => true).pipe(Scope.provide(own)))
+            )
+        }
       ).pipe(Scope.provide(own))
       // Each handshake takes one connection's frames
       const claimed = new Set<Recorded>()
-      // A handshake is the connection's when it has its URL and came from its page, and its frame where that is known
+      // A handshake is the connection's when it has its URL and came from its page, and its frame where both know it:
+      // Chromium's and WebKit's handshakes in a page's own process name no frame
       const unclaimed = (connection: Model.ConnectionEntry, url: string) =>
         entries.find((each) => {
           if (claimed.has(each) || each.request.resourceType !== "webSocket" || socketUrl(each.request.url) !== url) {
             return false
           }
           const frame = NetworkRequest.frame(each.request)
-          if (connection.frame !== undefined && !Option.contains(frame, connection.frame)) return false
+          const sameFrame = connection.frame !== undefined && Option.contains(frame, connection.frame)
+          if (connection.frame !== undefined && Option.isSome(frame) && !sameFrame) return false
           // A handshake whose hop names no page belongs to the page of its frame, the page's own for a main frame
           const page = Option.flatMap(each.hop, (hop) => hop.page).pipe(
             Option.map((page) => page.id),
-            Option.orElse(() => connection.frame === undefined ? frame : Option.some(connection.page.id))
+            Option.orElse(() => sameFrame ? Option.some(connection.page.id) : frame)
           )
           return Option.contains(page, connection.page.id)
         })
       const attach = Effect.fnUntraced(function*(connection: Model.ConnectionEntry) {
-        // Its frames from its first: the fold can report a socket and its frames before this fiber runs, as a page
-        // script's reports come together
-        const frames = yield* Events.recorded(connection.frames, () => true, { logged: true }).pipe(
-          Scope.provide(own)
-        )
+        const frames = captured.get(connection)!
+        captured.delete(connection)
         // A page script reports its socket as it is created, before the browser reports the handshake's request
         const url = socketUrl(connection.url)
         const handshake = unclaimed(connection, url) ?? (yield* SubscriptionRef.changes(count).pipe(
