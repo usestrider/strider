@@ -355,9 +355,9 @@ export type Source = typeof Source.Type
  * `%f` as printf does (`1.250000`). An object reads as a preview of its value, as the browser's developer tools
  * print it: `console.log([1, 2, 3], {a: 1}, window)` reads `[1, 2, 3] {a: 1} Window`. A preview shows an object's
  * first five properties and an array's first hundred items, with `…` for the rest; inside it, a string is quoted
- * and an object reads as its class (`{b: Object}`). An `Error` reads as its browser describes it, which on Chromium
- * includes its stack, and a function, a symbol, a date, or an instance of a class can read differently from one
- * browser to another. `source` says whether the
+ * and an object reads as its class (`{b: Object}`). An `Error` reads as its name and its whole message, without its
+ * stack (`Error: boom`), except inside a preview on Firefox, where it reads as its class (`[Error]`). A function, a
+ * symbol, a date, or an instance of a class can read differently from one browser to another. `source` says whether the
  * page or the browser wrote it, and for the page, which `console` method it called.
  *
  * `stackTrace` is the stack the message was written from, the innermost frame first, and empty where the browser
