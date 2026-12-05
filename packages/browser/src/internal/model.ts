@@ -413,6 +413,11 @@ export interface PageState {
    * `close` that waits on the prompt fails once it grows.
    */
   readonly stayed: number
+  /**
+   * How many navigations the page and its frames have started: a gesture waits for its guard's removal only until
+   * one starts after its input.
+   */
+  readonly started: number
 }
 
 export interface PageEntry {

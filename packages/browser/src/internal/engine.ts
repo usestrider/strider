@@ -165,6 +165,8 @@ export type Action =
     readonly _tag: "Point"
     readonly position: { readonly x: number; readonly y: number } | null
     readonly guard: boolean
+    /** The id the armed guard takes, which only a `disarm` naming it removes. */
+    readonly guardId?: string | undefined
     readonly checked?: boolean | undefined
   }
   | { readonly _tag: "Focus" }
@@ -418,8 +420,11 @@ export type Request =
      */
     readonly alignment?: number
   }
-  /** Removes the guard an action armed, and says whether it stopped the gesture. */
-  | { readonly op: "disarm" }
+  /**
+   * Removes the guard an action armed, and says whether it stopped the gesture: only the guard `guard` names, so a
+   * removal that arrives late never takes down a later action's guard.
+   */
+  | { readonly op: "disarm"; readonly guard: string }
   | {
     readonly op: "fillGuard"
     readonly steps: ReadonlyArray<Step>
@@ -3407,10 +3412,10 @@ export function engine(render: (root: SnapNode) => string) {
     "touchend"
   ]
 
-  let guard: { readonly remove: () => void; blocked: string | null } | null = null
+  let guard: { readonly id: string; readonly remove: () => void; blocked: string | null } | null = null
 
-  const disarm = (): string | null => {
-    if (guard === null) return null
+  const disarm = (id: string): string | null => {
+    if (guard === null || guard.id !== id) return null
     guard.remove()
     const blocked = guard.blocked
     guard = null
@@ -3418,8 +3423,9 @@ export function engine(render: (root: SnapNode) => string) {
   }
 
   /** Arms a guard on `element`, the pointer's recipient: the gesture's first trusted event must land in it, or the gesture is stopped. */
-  const arm = (element: Element) => {
-    disarm()
+  const arm = (element: Element, id: string) => {
+    guard?.remove()
+    guard = null
     let decided = false
     const handler = (event: Event) => {
       if (!event.isTrusted || current === null) return
@@ -3435,7 +3441,8 @@ export function engine(render: (root: SnapNode) => string) {
         event.stopImmediatePropagation()
       }
     }
-    const current: { readonly remove: () => void; blocked: string | null } = {
+    const current: { readonly id: string; readonly remove: () => void; blocked: string | null } = {
+      id,
       remove: () => {
         for (const type of GUARDED) removeEventListener(type, handler, true)
       },
@@ -3914,7 +3921,7 @@ export function engine(render: (root: SnapNode) => string) {
         for (let current: Element | null = element; current !== null; current = composedParent(current)) {
           if (dom.getAttribute(current, "draggable") === "true") draggable = true
         }
-        if (apply && action.guard) arm(pointerRecipient(element))
+        if (apply && action.guard) arm(pointerRecipient(element), action.guardId ?? "")
         return { ...answer, point, draggable }
       }
       case "Checked":
@@ -5626,7 +5633,7 @@ export function engine(render: (root: SnapNode) => string) {
         case "insert":
           return JSON.stringify(insert(request.text, request.beforeInput) satisfies Response)
         case "disarm":
-          return JSON.stringify({ _tag: "Guarded", blocked: disarm() } satisfies Response)
+          return JSON.stringify({ _tag: "Guarded", blocked: disarm(request.guard) } satisfies Response)
         case "read":
           return JSON.stringify(read(request))
         case "normalize":
