@@ -517,11 +517,12 @@ selected element's own checked state first, preserving ARIA checkable labels eve
 a conflicting state. Only when the label has no checked state of its own do the before and after reads use the
 browser's native label association. Pointer targeting, actionability, and
 positions still belong to the selected label, so native activation decides whether the control changes; a prevented
-activation yields `StateUnchanged`. Public `isChecked` and checked expectations keep reading the selected element.
+activation yields `StateUnchanged`. Public `isChecked` and checked expectations read the same way: the selected
+element's own checked state, or else the control a label stands for, as every state read does.
 Rejected: always preferring the associated control, which changes existing ARIA label behavior; refusing labels,
 which prevents normal label activation; redirecting the pointer to the control, which
-changes the requested target and coordinates; and teaching all checked reads to follow labels, which changes the
-meaning of read and expectation APIs beyond these actions.
+changes the requested target and coordinates; and keeping checked reads on the selected element, which made a
+label's checked state readable through check but not through isChecked.
 
 ## Agents
 

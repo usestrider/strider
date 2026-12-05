@@ -3990,10 +3990,11 @@ export function engine(render: (root: SnapNode) => string) {
           // Focus handlers may have changed the tree: read it afresh
           clearTreeCaches()
           let reason: NotReady | null = null
+          // The same predicates as the readiness pass, on the same elements: a focus handler can disable the label
           if (checks.visible && !rendered(element, false)) reason = { _tag: "NotVisible" }
-          else if (checks.enabled && !enabled(field)) reason = { _tag: "Disabled" }
+          else if (checks.enabled && !enabledControl(element)) reason = { _tag: "Disabled" }
           else if (checks.editable && readOnly(field)) reason = { _tag: "ReadOnly" }
-          else if (checks.notInert) reason = inertReason(field)
+          else if (checks.notInert) reason = inertReason(element)
           return reason === null ? undefined : { _tag: "Retry", reason }
         }
         if (settable(field)) {
