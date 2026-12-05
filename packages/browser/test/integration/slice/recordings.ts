@@ -643,6 +643,26 @@ export const recordings = (name: string, backend: Layer.Layer<Browser.Browser, u
       )
 
       it.effect(
+        "keeps a requestless load when recording stops immediately after goto",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const out = path.join(directory(), "data.har")
+            const page = yield* SharedContext.newPage
+            const har = yield* Har.record(page, { content: "embed" })
+            yield* page.goto("data:text/html,<title>Hello</title>")
+            yield* har.remove
+            yield* har.exportHar(out)
+            const log = JSON.parse(fs.readFileSync(out, "utf8")).log
+            const entries: ReadonlyArray<HarEntry> = log.entries
+            const pages: ReadonlyArray<{ readonly id: string }> = log.pages
+            const seen = entries.map((entry) => entry.request.url).join(", ")
+            // One load, one page, whether or not the browser reports a request for the document
+            assert.strictEqual(pages.length, 1, `pages for entries [${seen}]`)
+          })),
+        timeout
+      )
+
+      it.effect(
         "writes the bodies beside a minimal HAR in one zip, for the URLs asked for",
         () =>
           Effect.gen(function*() {
