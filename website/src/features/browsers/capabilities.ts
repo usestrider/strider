@@ -150,6 +150,7 @@ export const groups: ReadonlyArray<{ readonly label: string; readonly names: Rea
     label: "Scripts and captures",
     names: {
       "initScripts.workers": "Init scripts in workers",
+      "initScripts.reusedWindow": "Init scripts in a frame's or popup's first document",
       screenshot: "Screenshots",
       "screenshot.format": "Screenshot formats: PNG and JPEG",
       "screenshot.cssScale": "Screenshots in CSS pixels",

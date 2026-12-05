@@ -70,6 +70,7 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
         "a page the browser opens is found by reading the inspector's list"
       ]),
       entry("initScripts.workers", "supported", ["dedicated workers started after the script was declared"]),
+      entry("initScripts.reusedWindow", "supported"),
       entry("input.native", "unsupported", [noInput]),
       entry("input.keyboardLayout", "unsupported", [noInput]),
       entry("input.mediaKeys", "unsupported", [noInput]),
