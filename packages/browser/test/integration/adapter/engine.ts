@@ -3669,6 +3669,17 @@ document.getElementById("outer").attachShadow({ mode: "open" }).innerHTML =
               steps: [{ _tag: "Css", selector: "#field" }],
               read: { _tag: "Value" }
             })
+            const disabled = yield* send({
+              op: "read",
+              steps: [{ _tag: "Css", selector: "#label" }],
+              read: { _tag: "Attribute", name: "aria-disabled" }
+            })
+            // Stock WebKit leaves the control unfocused in a page without focus, so the handler never runs there
+            if (backend.name.startsWith("WebKit") && disabled._tag === "Read" && disabled.value === null) {
+              assert(response._tag === "Ready", JSON.stringify(response))
+              assert.deepStrictEqual(value, { _tag: "Read", value: "2026-02-02" })
+              return
+            }
             assert.deepStrictEqual(value, { _tag: "Read", value: "2026-01-01" })
             assert(response._tag === "NotReady", JSON.stringify(response))
             assert.deepStrictEqual(response.reason, { _tag: "Disabled" })
