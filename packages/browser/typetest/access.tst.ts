@@ -266,6 +266,12 @@ describe("evaluation results are what arrives", () => {
       readonly code = 42
     }
     expect<JSHandle.Serialized<AppError>>().type.toBe<Refused>()
+    expect<JSHandle.Serialized<EvalError | RangeError | ReferenceError | SyntaxError | URIError | AggregateError>>()
+      .type.toBe<Refused>()
+    expect<JSHandle.Serialized<Error | string>>().type.toBe<Refused | string>()
+    expect<JSHandle.Serialized<Error | { value: number }>>().type.toBe<Refused | { value: number }>()
+    expect<JSHandle.Serialized<ReadonlyMap<Error, Error>>>().type.toBe<Map<Refused, Refused>>()
+    expect<JSHandle.Serialized<ReadonlySet<Error>>>().type.toBe<Set<Refused>>()
   })
 
   it("data with an Error's fields still arrives as data", () => {
@@ -280,5 +286,15 @@ describe("evaluation results are what arrives", () => {
     expect<JSHandle.Serialized<ReturnType<typeof fields>>>().type.toBe<
       { name: string; message: string; stack: string | undefined }
     >()
+  })
+
+  it("plain data with a cause still arrives as data", () => {
+    const record = { name: "status", message: "offline", cause: "maintenance" }
+    expect<JSHandle.Serialized<typeof record>>().type.toBe<typeof record>()
+  })
+
+  it("returning an Error from evaluate is a compile error", () => {
+    expect(page.evaluate(() => new Error("x"))).type.toRaiseError()
+    expect(page.evaluateInMainWorld(() => new Error("x"))).type.toRaiseError()
   })
 })
