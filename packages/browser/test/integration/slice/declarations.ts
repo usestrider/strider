@@ -690,6 +690,24 @@ export const declarations = (
           }))
         }), timeout)
 
+      it.effect("fulfills HEAD with the representation length and no body", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.route(`${origin}/head`, () =>
+              Route.fulfill(HttpServerResponse.raw(new TextEncoder().encode("abc"), { contentType: "text/plain" })))
+            assert.deepStrictEqual(
+              yield* run(
+                page,
+                origin,
+                `return fetch('/head', { method: 'HEAD' }).then(async (r) => [r.headers.get('content-length'), await r.text()])`
+              ),
+              ["3", ""]
+            )
+          }))
+        }), timeout)
+
       it.effect("passes a changed request to the routes below, which continue it as changed", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
