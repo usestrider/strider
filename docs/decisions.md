@@ -511,8 +511,8 @@ needs to find and, for a negative index, would name a different selection.
 to import for plain data.
 
 **A cookie set without `sameSite` leaves SameSite unset.** The browser then applies its own default, as it does
-for a page's `document.cookie`, and `list` reports the cookie with no `sameSite`, so setting back what `list`
-reports, with `sameSite: Option.getOrUndefined(cookie.sameSite)`, gives the same cookie, as an omitted `expires`
+for a page's `document.cookie`, and `list` reports the cookie with no `sameSite` (WebKit, which stores it as Lax,
+reports `"lax"`), so setting back what `list` reports, with `sameSite: Option.getOrUndefined(cookie.sameSite)`, gives the same cookie, as an omitted `expires`
 gives back a session cookie. The browsers' defaults differ, so a caller who needs one SameSite on every browser
 names it. Rejected: keeping Lax as the default and also accepting an `Option` to ask for unset, which gives the
 field a second shape and makes a round trip pass the `Option` rather than the value `list` holds.
