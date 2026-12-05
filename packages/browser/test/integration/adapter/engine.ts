@@ -3070,14 +3070,15 @@ export const engine = (backend: Backend) =>
             assert.deepStrictEqual(namesOf(yield* send(marked)), ["Submit"])
           }), timeout)
 
-        it.effect("submit and reset inputs with an explicit blank value fall back to title", () =>
+        it.effect("button-like inputs with an explicit blank value are named by it, not a default or title", () =>
           Effect.gen(function*() {
             const { send } = yield* open(
               backend,
               `<input data-t type="submit" value=" " title="Send form">
-<input data-t type="reset" value="" title="Clear form">`
+<input data-t type="reset" value="" title="Clear form">
+<input data-t type="image" value="" title="Search">`
             )
-            assert.deepStrictEqual(namesOf(yield* send(marked)), ["Send form", "Clear form"])
+            assert.deepStrictEqual(namesOf(yield* send(marked)), ["", "", ""])
           }), timeout)
 
         it.effect("a summary is named by its content, then its title", () =>
