@@ -340,7 +340,10 @@ export const webSocketObservation = (name: string, backend: Layer.Layer<Browser.
             const script = yield* Har.record(page, { content: "embed", webSocketFrames: { implementation: "script" } })
             const browser = native ? yield* Har.record(page, { content: "embed", webSocketFrames: true }) : undefined
             const child = `${origin}/fixture?html=${encodeURIComponent(opener("/ws", "ping"))}`
-            yield* page.goto(`${origin}/fixture?html=${encodeURIComponent(`<iframe src="${child}"></iframe>`)}`)
+            // The frame's document, not its initial blank one, defines the socket's functions
+            yield* page.goto(`${origin}/fixture?html=${encodeURIComponent(`<iframe src="${child}"></iframe>`)}`, {
+              waitUntil: "load"
+            })
             yield* page.evaluateInMainWorld(() => {
               const child = document.querySelector("iframe")!.contentWindow as any
               ;(window as any).connect = () => child.connect()
