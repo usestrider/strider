@@ -150,6 +150,8 @@ export const fromAdapter = (
       throw new Error("InvalidInput must be mapped by the operation whose input it names")
     case "CaptureInvalidated":
       throw new Error("CaptureInvalidated must be mapped by the capture operation")
+    case "FileUnreadable":
+      throw new Error("FileUnreadable must be mapped by the operation that gave the files")
     case "ViewportMismatch":
       return {
         _tag: "Reason",

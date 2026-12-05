@@ -7,6 +7,7 @@ import * as Option from "effect/Option"
 import * as Redacted from "effect/Redacted"
 import * as Input from "../../bidi-protocol/Input.ts"
 import * as Script from "../../bidi-protocol/Script.ts"
+import type * as Protocol from "../../protocol/Protocol.ts"
 import type * as L1Target from "../../Target.ts"
 import * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
@@ -458,14 +459,29 @@ export const setInputFiles = Effect.fnUntraced(
       context: document.navigable.bidi,
       element: { sharedId: node.binding as Script.SharedId },
       files: [...files]
-    })).pipe(Effect.mapError((error) =>
-      // Firefox builds each file from its path and has no branch for a folder (Firefox 158.0)
-      error.reason._tag === "Unsupported" && error.reason.description?.includes("NS_ERROR_FILE_IS_DIRECTORY")
-        ? Kit.unsupported("upload.folders", "WebDriver BiDi's input.setFiles takes files only")
-        : Kit.protocolError(error)
-    ))
+    })).pipe(Effect.mapError(setFilesError(files)))
   }
 )
+
+/**
+ * `input.setFiles`'s failure for the files it was given. Firefox builds each file from its path, and refuses one it
+ * can't as an unsupported operation naming the path and the platform's error (Firefox 158.0): a folder, which it has
+ * no branch for, and a path with no file.
+ */
+export const setFilesError =
+  (files: ReadonlyArray<string>) => (error: Protocol.ProtocolError): Adapter.AdapterError => {
+    const description = error.reason._tag === "Unsupported" ? error.reason.description ?? "" : ""
+    if (description.includes("NS_ERROR_FILE_IS_DIRECTORY")) {
+      return Kit.unsupported("upload.folders", "WebDriver BiDi's input.setFiles takes files only")
+    }
+    if (description.includes("NS_ERROR_FILE_NOT_FOUND")) {
+      const path = files.find((file) => description.includes(file)) ?? files[0] ?? ""
+      return new Adapter.AdapterError({
+        reason: { _tag: "FileUnreadable", path, hint: "The browser found no file at that path" }
+      })
+    }
+    return Kit.protocolError(error)
+  }
 
 /** An iframe's window proxy names its browsing context, which is the frame. */
 export const contentFrame = Effect.fnUntraced(function*(state: State, node: Adapter.NodeBinding) {

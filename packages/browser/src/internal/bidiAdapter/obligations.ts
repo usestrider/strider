@@ -19,6 +19,7 @@ import * as Kit from "../adapterKit.ts"
 import * as Declarations from "../declarations.ts"
 import * as Urls from "../urls.ts"
 import * as Carry from "./carry.ts"
+import { setFilesError } from "./input.ts"
 import { bidiHeaders, bytesOf, bytesText, headersOf, originOf, resourceType } from "./mapping.ts"
 import {
   type Event,
@@ -457,11 +458,11 @@ export const resolve = Effect.fnUntraced(function*(state: State, id: Adapter.Obl
     case "FileChooser": {
       state.obligations.delete(id)
       if (decision._tag === "SetFiles" && obligation.element !== undefined) {
-        yield* Kit.protocol(state.send(Input.setFiles({
+        yield* state.send(Input.setFiles({
           context: obligation.context,
           element: { sharedId: obligation.element },
           files: [...decision.files]
-        })))
+        })).pipe(Effect.mapError(setFilesError(decision.files)))
       }
       yield* state.buffer.run(() =>
         state.buffer.emit({

@@ -1250,7 +1250,11 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
               : this.error("Locator.setInputFiles", failure.reason, id)
           ))
           yield* owner.runtime.model.adapter.setInputFiles(found.node, given.files).pipe(
-            Effect.mapError((error) => this.adapterFailure("Locator.setInputFiles", error, id))
+            Effect.mapError((error) =>
+              !Deadline.isTimeout(error) && error.reason._tag === "FileUnreadable"
+                ? this.error("Locator.setInputFiles", new Locator.FileUnreadable(error.reason), id)
+                : this.adapterFailure("Locator.setInputFiles", error, id)
+            )
           )
           return "done" as const
         })
