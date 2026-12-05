@@ -459,12 +459,15 @@ export const next = <A, B, PE, PR, DE = never>(
         )
       }
       const late = channel.entries.filter((entry) => entry.sequence < since && accepts(entry)).at(-1)
+      if (late === undefined) return Option.some(waited)
+      const before = `${Math.round((subscribed - late.at) / 1e6)} ms before ${kind.operation} subscribed`
+      // The predicate never saw an event from before the wait, and running it at the deadline could take effects or
+      // time of its own, so the hint claims only what the filter accepted
       return Option.some(
-        late === undefined ?
-          waited :
-          `${waited}; ${kind.noun} came ${
-            Math.round((subscribed - late.at) / 1e6)
-          } ms before ${kind.operation} subscribed; call ${kind.operation} before the action that causes it`
+        where === undefined
+          ? `${waited}; ${kind.noun} came ${before}; call ${kind.operation} before the action that causes it`
+          : `${waited}; ${kind.noun} the filter accepted, which the predicate wasn't checked against, came ${before}; ` +
+            `if it was the one waited for, call ${kind.operation} before the action that causes it`
       )
     }
     const work = take.pipe(
