@@ -5206,9 +5206,10 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
         const reason = Locator.isLocatorError(error) || FileChooser.isFileChooserError(error)
           ? error.reason
           : undefined
-        if (reason?._tag === "InvalidInput") return true
-        return folder && !(yield* supports("upload.folders")) && reason?._tag === "Unsupported" &&
-          reason.capability === "upload.folders"
+        if (folder && !(yield* supports("upload.folders"))) {
+          return reason?._tag === "Unsupported" && reason.capability === "upload.folders"
+        }
+        return reason?._tag === "InvalidInput"
       })
 
       it.effect(
