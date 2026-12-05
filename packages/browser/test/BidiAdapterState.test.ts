@@ -5510,6 +5510,58 @@ it.effect("retires terminal BiDi responses without evicting an active redirect s
     assert.strictEqual(state.requests.size, 1000)
   }))
 
+describe("BiDi site icon lifetime", () => {
+  for (const ending of ["terminal redirect", "context close"] as const) {
+    it.effect(`forgets a hidden icon after ${ending}`, () =>
+      Effect.gen(function*() {
+        const { state, page } = yield* withPage()
+        page.document!.url = "http://site.test/"
+        const handlers = Network.register(Kit.handlers<State.Event>())
+        const params = {
+          context: "C1",
+          userContext: "default",
+          navigation: null,
+          timestamp: 1,
+          redirectCount: 0,
+          isBlocked: false,
+          request: {
+            request: "icon",
+            url: "http://site.test/favicon.ico",
+            method: "GET",
+            headers: [],
+            initiatorType: null,
+            destination: "image",
+            bodySize: 0
+          },
+          response: {
+            url: "http://site.test/favicon.ico",
+            status: 302,
+            statusText: "Found",
+            protocol: "HTTP/1.1",
+            headers: [],
+            fromCache: false,
+            bytesReceived: 0
+          }
+        }
+        handlers.apply("network.beforeRequestSent", params, { state })
+        assert.isTrue(state.siteIcons.has("icon"))
+        if (ending === "terminal redirect") {
+          // A 302 without Location ends here, as in the terminal redirect body cases below.
+          handlers.apply("network.responseStarted", params, { state })
+          handlers.apply("network.responseCompleted", params, { state })
+        } else {
+          Tree.removeNavigable(
+            state,
+            page,
+            new Target.PageClosed({ by: "command" }),
+            "bidi:browsingContext.contextDestroyed"
+          )
+        }
+        assert.isFalse(state.siteIcons.has("icon"))
+      }))
+  }
+})
+
 describe("BiDi terminal redirect body refusal", () => {
   for (
     const sample of [

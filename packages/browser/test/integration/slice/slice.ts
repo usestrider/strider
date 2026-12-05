@@ -379,6 +379,29 @@ export const slice = (
           }))
         }), timeout)
 
+      it.effect("routes a page embed requesting /favicon.ico", () =>
+        Effect.gen(function*() {
+          const served = yield* site
+          const icon = `${served.origin}/favicon.ico`
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            const routed: Array<string> = []
+            yield* page.route(
+              "**/favicon.ico",
+              ({ request }) => Effect.sync(() => routed.push(request.url)).pipe(Effect.andThen(Route.fallthrough))
+            )
+            yield* page.goto(
+              `${served.origin}/fixture?html=${
+                encodeURIComponent("<link rel=\"icon\" href=\"data:,\"><embed src=\"/favicon.ico\" type=\"image/png\">")
+              }`,
+              { waitUntil: "load" }
+            )
+            yield* served.requested("/favicon.ico").pipe(Deadline.within("5 seconds"))
+            // CDP calls this Image/parser in Network, but Other in Fetch.requestPaused.
+            assert.deepStrictEqual(routed, [icon])
+          }))
+        }), timeout)
+
       it.effect("reports no request for the browser's own /favicon.ico, and does for the page's", () =>
         Effect.gen(function*() {
           const served = yield* site
