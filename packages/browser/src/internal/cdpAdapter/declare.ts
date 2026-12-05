@@ -121,6 +121,25 @@ const dimensions = Effect.fnUntraced(function*(target: TargetEntry) {
   return { width: value[0], height: value[1] }
 })
 
+// The screen takes the viewport's size, and a mobile viewport's orientation follows its shape: without them, Chromium
+// keeps the real window's screen, so `screen`, `screen.orientation` and `window.orientation` ignore the viewport and
+// no `orientationchange` fires when it turns. Clearing the override restores the screen with the rest.
+const deviceMetrics = (override: Extract<Adapter.Override, { readonly _tag: "Viewport" }>) => ({
+  width: override.width,
+  height: override.height,
+  deviceScaleFactor: override.deviceScaleFactor,
+  mobile: override.mobile,
+  screenWidth: override.width,
+  screenHeight: override.height,
+  ...(override.mobile
+    ? {
+      screenOrientation: override.width > override.height
+        ? { type: "landscapePrimary" as const, angle: 90 }
+        : { type: "portraitPrimary" as const, angle: 0 }
+    }
+    : {})
+})
+
 const viewport = (
   state: State,
   target: TargetEntry,
@@ -142,12 +161,7 @@ const viewport = (
             Effect.match({ onFailure: () => null, onSuccess: (value) => value })
           )
         }
-        yield* Emulation.setDeviceMetricsOverride({
-          width: override.width,
-          height: override.height,
-          deviceScaleFactor: override.deviceScaleFactor,
-          mobile: override.mobile
-        }).pipe(Protocol.on(target.session))
+        yield* Emulation.setDeviceMetricsOverride(deviceMetrics(override)).pipe(Protocol.on(target.session))
       })
     }
     return Effect.gen(function*() {
@@ -890,9 +904,9 @@ export const configureTarget = Effect.fnUntraced(
             // `innerWidth` and `innerHeight`: the layout viewport's client size leaves out a scrollbar, and at a
             // fractional device scale rounds 1 px away. It reads the main world, where no page script has run before
             // the page resumes. A renderer that answers only after the override applies, as the headless shell does,
-            // shows the override in its size or its screen: a desktop override sets the size, and a mobile one lays
-            // the page out at another size but reports the override as the screen. Either can't be told from a page
-            // of that size or screen, so either, and any reading that isn't four sizes, leaves the dimensions unknown.
+            // shows the override in its size or its screen: the override sets the screen, a desktop one sets the size
+            // too, and a mobile one may lay the page out at another size. Either can't be told from a page of that
+            // size or screen, so either, and any reading that isn't four sizes, leaves the dimensions unknown.
             target.viewport = null
             yield* setup.read(
               Runtime.evaluate({
@@ -910,12 +924,7 @@ export const configureTarget = Effect.fnUntraced(
               }
             )
           }
-          yield* setup.send(Emulation.setDeviceMetricsOverride({
-            width: override.width,
-            height: override.height,
-            deviceScaleFactor: override.deviceScaleFactor,
-            mobile: override.mobile
-          }))
+          yield* setup.send(Emulation.setDeviceMetricsOverride(deviceMetrics(override)))
         })
       ], { concurrency: "unbounded", discard: true })
     }
