@@ -661,6 +661,56 @@ for (
   })
 }
 
+describe("Chromium proxy implicit bypass replacement", () => {
+  layer(services, { excludeTestServices: true })((it) => {
+    for (const mode of ["context", "launch"] as const) {
+      it.effect(
+        `keeps loopback direct and proxies IPv6 link-local through the ${mode} proxy`,
+        () =>
+          Effect.gen(function*() {
+            const local = yield* proxy()
+            const served = yield* site
+            const port = new URL(served.origin).port
+            yield* Effect.gen(function*() {
+              const page = mode === "context"
+                ? yield* Browser.newPage(options(local.address))
+                : yield* (yield* (yield* Browser.Browser).defaultContext.control).newPage
+              const routed: Array<string> = []
+              for (
+                const host of [
+                  "localhost",
+                  "sub.localhost",
+                  "127.0.0.2",
+                  "[::1]",
+                  "localhost.",
+                  "sub.localhost.",
+                  "[::ffff:127.0.0.1]"
+                ]
+              ) {
+                const url = new URL(`http://${host}:${port}/loopback`).href
+                // A direct address without a listening fixture may refuse the connection; it must never reach the proxy.
+                yield* page.goto(url).pipe(Deadline.within("5 seconds"), Effect.exit)
+                if (local.requests.some((request) => request.url === url)) routed.push(host)
+              }
+              for (const host of ["[fe80::1234]", "[febf::1234]"]) {
+                const url = `http://${host}/link-local`
+                yield* page.goto(url).pipe(Deadline.within("5 seconds"), Effect.exit)
+                assert.isTrue(local.requests.some((request) => request.url === url), url)
+              }
+              assert.deepStrictEqual(routed, [], "loopback destinations sent to the proxy")
+            }).pipe(Effect.provide(
+              Chromium.layer({
+                executablePath: chromium.executable,
+                ...(mode === "launch" ? { defaultContext: options(local.address) } : {})
+              }).pipe(Layer.provide(services))
+            ))
+          }),
+        60_000
+      )
+    }
+  })
+})
+
 describe("Chromium trusted TLS proxy", () => {
   layer(services, { excludeTestServices: true })((it) => {
     for (const authenticated of [false, true]) {
