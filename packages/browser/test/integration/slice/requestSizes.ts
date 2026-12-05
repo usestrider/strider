@@ -306,8 +306,11 @@ export const requestSizes = (name: string, backend: Layer.Layer<Browser.Browser,
             const context = yield* Browser.newContext({ requestSizes: true })
             const page = yield* context.newPage
             yield* page.goto(served.origin, { waitUntil: "load" })
+            const directory = fs.mkdtempSync(path.join(os.tmpdir(), "strider-har-failed-sizes-"))
+            yield* Effect.addFinalizer(() => Effect.sync(() => fs.rmSync(directory, { recursive: true, force: true })))
+            const har = yield* Har.record(page, { content: "omit" })
             for (const failed of [false, true]) {
-              const path = failed ? "/broken" : "/redirect"
+              const requestPath = failed ? "/broken" : "/redirect"
               const sent = yield* NetworkRequest.next(page, { url: served.origin + (failed ? "/broken" : "/stream") })
               const first = failed ? undefined : yield* NetworkRequest.next(page, { url: served.origin + "/redirect" })
               const headers = yield* NetworkResponse.next(page, {
@@ -315,7 +318,7 @@ export const requestSizes = (name: string, backend: Layer.Layer<Browser.Browser,
               })
               const fetched = yield* page.evaluateInMainWorld(
                 (path) => fetch(path).then((r) => r.text()).catch(() => "failed"),
-                path
+                requestPath
               ).pipe(Effect.forkScoped)
               const original = yield* sent
               yield* headers
@@ -329,6 +332,22 @@ export const requestSizes = (name: string, backend: Layer.Layer<Browser.Browser,
               if (failed) {
                 assert.deepStrictEqual(after.responseTransferSize, Option.none())
                 assert.deepStrictEqual(after.responseBodyDecodedSize, Option.none())
+                const out = path.join(directory, "failed.har")
+                yield* har.exportHar(out)
+                const entries: ReadonlyArray<{
+                  readonly request: { readonly url: string; readonly headersSize: number }
+                  readonly response: { readonly headersSize: number }
+                }> = JSON.parse(fs.readFileSync(out, "utf8")).log.entries
+                const entry = entries.find((entry) => entry.request.url === served.origin + "/broken")
+                assert(entry !== undefined)
+                assert.deepStrictEqual(
+                  [entry.request.headersSize, entry.response.headersSize],
+                  [
+                    Option.getOrElse(after.requestHeadersSize, () => -1),
+                    Option.getOrElse(after.responseHeadersSize, () => -1)
+                  ],
+                  "failed hop retains native request and response header evidence"
+                )
               } else {
                 assert.isTrue(Option.isSome(after.responseTransferSize))
                 const earlier = yield* NetworkRequest.sizes(page, yield* first!)
