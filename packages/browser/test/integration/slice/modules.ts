@@ -1557,6 +1557,119 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
           }))
         }), timeout)
 
+      it.effect(
+        "reads a dedicated worker's script body after the worker closes",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { origin, url } = yield* fixture(() =>
+              button("Work", "window.worker = new Worker('/worker.js')") +
+              button("Stop", "window.worker.terminate()")
+            )
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url)
+            const started = yield* BrowserWorker.next(page)
+            const script = yield* NetworkResponse.next(page, {
+              url: `${origin}/worker.js`,
+              body: "stream"
+            }).pipe(Deadline.within("5 seconds"))
+            yield* page.getByText("Work").click()
+            const response = yield* script
+            const worker = yield* started
+            const hop = Option.getOrThrow(Handles.page(page).runtime.model.hop(response.hop))
+            yield* Deferred.await(hop.end).pipe(Deadline.within("5 seconds"))
+            yield* page.getByText("Stop").click()
+            yield* worker.closed
+            const bytes = yield* response.body.pipe(Stream.runCollect, Deadline.within("5 seconds"))
+            assert.strictEqual(
+              new TextDecoder().decode(Buffer.concat(Array.from(bytes))),
+              `console.log("from the worker"); postMessage("ready")`
+            )
+          })),
+        timeout
+      )
+
+      it.effect(
+        "reports every hop of a dedicated worker's multi-hop script redirect",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const second = "/redirect-to?to=/worker.js"
+            const first = `/redirect-to?to=${encodeURIComponent(second)}`
+            const { origin, url } = yield* fixture(() => button("Work", `window.worker = new Worker('${first}')`))
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url)
+            const links = yield* NetworkRequest.redirects(page)
+            const initial = yield* NetworkRequest.next(page, { url: `${origin}${first}` })
+            const landed = yield* NetworkResponse.next(page, {
+              url: `${origin}/worker.js`,
+              body: (message) => message.text
+            }).pipe(Deadline.within("5 seconds"))
+            yield* page.getByText("Work").click()
+            assert.strictEqual((yield* landed).status, 200)
+            const firstRequest = yield* initial
+            const secondRequest = Option.getOrThrow(yield* links.to(firstRequest))
+            assert.strictEqual(secondRequest.url, `${origin}${second}`)
+            const lastRequest = Option.getOrThrow(yield* links.to(secondRequest))
+            assert.strictEqual(lastRequest.url, `${origin}/worker.js`)
+            assert.isTrue(Option.isNone(yield* links.to(lastRequest)))
+          })),
+        timeout
+      )
+
+      it.effect(
+        "ends a dedicated worker's redirect hop when its cross-origin script is blocked",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { origin } = yield* fixture(() => "")
+            const foreign = origin.replace("127.0.0.1", "localhost")
+            const first = `/redirect-to?to=${encodeURIComponent(`${foreign}/worker.js`)}`
+            const page = yield* SharedContext.newPage
+            yield* page.goto(
+              fixtureUrl(
+                origin,
+                button(
+                  "Work",
+                  `const worker = new Worker('${first}'); worker.onerror = () => document.title = 'blocked'`
+                )
+              )
+            )
+            const initial = yield* NetworkRequest.next(page, { url: `${origin}${first}` })
+            const redirect = yield* NetworkResponse.next(page, { url: `${origin}${first}` })
+              .pipe(Deadline.within("5 seconds"))
+            yield* page.getByText("Work").click()
+            yield* page.pipe(Expect.toHaveTitle("blocked"))
+            const request = yield* initial
+            const hop = Option.getOrThrow(Handles.page(page).runtime.model.hop(request.hop))
+            yield* Deferred.await(hop.end).pipe(Deadline.within("5 seconds"))
+            assert.strictEqual((yield* redirect).status, 302)
+          })),
+        timeout
+      )
+
+      it.effect(
+        "attributes a dedicated worker's script and fetch in an out-of-process iframe",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { origin } = yield* fixture(() => "")
+            const foreign = origin.replace("127.0.0.1", "localhost")
+            const page = yield* SharedContext.newPage
+            yield* page.goto(fixtureUrl(origin, "<title>parent</title>"))
+            const script = yield* NetworkResponse.next(page, {
+              url: `${foreign}/fetching-worker.js`,
+              body: (message) => message.text
+            }).pipe(Deadline.within("5 seconds"))
+            const fetched = yield* NetworkResponse.next(page, { url: `${foreign}/json?from=worker` })
+              .pipe(Deadline.within("5 seconds"))
+            yield* page.evaluateInMainWorld((url) => {
+              const frame = document.createElement("iframe")
+              frame.src = url
+              document.body.append(frame)
+            }, fixtureUrl(foreign, "<script>new Worker(\"/fetching-worker.js\")</script>"))
+            assert.strictEqual((yield* script).status, 200)
+            assert.strictEqual((yield* fetched).status, 200)
+          })),
+        timeout
+      )
+
       it.effect("says at once that an event stream's body never finishes", () =>
         Effect.gen(function*() {
           const { origin, url } = yield* fixture(() => button("Listen", "window.source = new EventSource('/events')"))
