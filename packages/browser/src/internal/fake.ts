@@ -217,6 +217,7 @@ export const connect = (
             navigable: page.id,
             url: Urls.reported(page.url),
             origin: "null",
+            name: Option.none(),
             createdBy: { _tag: "InitialBlank" },
             replaced: Option.none(),
             evidence: "fake: the page's initial document"
@@ -243,6 +244,7 @@ export const connect = (
             navigable: page.id,
             url: Urls.reported(url),
             origin,
+            name: Option.none(),
             createdBy: { _tag: "Navigation", navigation },
             replaced: Option.some(replaced),
             evidence: "fake: commit"

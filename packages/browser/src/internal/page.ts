@@ -93,10 +93,10 @@ const frameTree = (page: Target.NavigableId, state: Model.PageState): Page.Frame
     state.frames.filter((frame) => frame.parent === parent).map((frame) => ({
       id: frame.id,
       url: frame.url,
-      // No backend reports a frame's name, and `window.name` is its document's to read
-      name: Option.none(),
+      name: frame.name,
       children: children(frame.id)
     }))
+  // No backend reports the page's own name, which is its document's `window.name`
   return { id: page, url: state.status.url, name: Option.none(), children: children(page) }
 }
 

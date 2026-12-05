@@ -279,6 +279,10 @@ export type Fact =
     readonly navigable: Target.NavigableId
     readonly url: Url.Url
     readonly origin: string
+    /**
+     * The frame's name as the backend reports it with the document: `None` when it reports none, or an empty one.
+     */
+    readonly name: Option.Option<string>
     readonly createdBy: DocumentCreatedBy
     /** The document it replaced, which ended with `DocumentReplaced`. */
     readonly replaced: Option.Option<Target.DocumentId>

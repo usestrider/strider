@@ -293,7 +293,8 @@ const installTree = (state: State, target: TargetEntry, tree: Page.FrameResource
         {
           loaderId: loader,
           url: node.frame.url === "" ? "about:blank" : node.frame.url,
-          origin: node.frame.securityOrigin
+          origin: node.frame.securityOrigin,
+          name: node.frame.name
         },
         navigation !== undefined
           ? { _tag: "Navigation", navigation: navigation.id }

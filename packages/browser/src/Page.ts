@@ -158,6 +158,13 @@ export type Status = typeof Status.Type
 export interface FrameTree {
   readonly id: Target.NavigableId
   readonly url: Url.Url
+  /**
+   * The frame's name, as the browser reports it each time the frame navigates: its `<iframe>` element's `name`
+   * attribute, or its `id` where it has no `name`. Chromium reports the frame's `window.name` instead once the frame
+   * has set it and navigated, and gives a cross-site frame no `id` fallback; stock WebKit keeps the element's name.
+   * `None` for a frame the browser reports no name for, for the page itself on every browser, and for every frame on
+   * Firefox, which reports no frame's name.
+   */
   readonly name: Option.Option<string>
   readonly children: ReadonlyArray<FrameTree>
 }

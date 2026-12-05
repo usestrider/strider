@@ -99,7 +99,13 @@ export const endPage = (state: State, page: PageEntry, reason: L1Target.CloseRea
 export const commit = (
   state: State,
   frame: FrameEntry,
-  snapshot: { readonly loaderId: string; readonly url: string; readonly origin: string },
+  snapshot: {
+    readonly loaderId: string
+    readonly url: string
+    readonly origin: string
+    /** The frame's name, as `Page.Frame` reports it: the page's main frame has none, an unnamed frame `""`. */
+    readonly name?: string | undefined
+  },
   createdBy: Adapter.DocumentCreatedBy,
   evidence: string
 ): DocumentEntry => {
@@ -126,6 +132,7 @@ export const commit = (
     navigable: frame.id,
     url: Urls.reported(snapshot.url),
     origin: snapshot.origin === "" ? "null" : snapshot.origin,
+    name: Option.fromUndefinedOr(snapshot.name).pipe(Option.filter((name) => name !== "")),
     createdBy,
     replaced: Option.fromUndefinedOr(old?.id),
     evidence

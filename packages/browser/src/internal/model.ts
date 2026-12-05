@@ -386,6 +386,8 @@ export interface FrameEntry {
   readonly parent: Target.NavigableId
   readonly document: Option.Option<Target.DocumentId>
   readonly url: Url.Url
+  /** Its name, as the backend reported it with its current document. */
+  readonly name: Option.Option<string>
 }
 
 /** Everything about a page that changes: what the browser says of it, and the caller's settings for it. */

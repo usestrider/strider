@@ -196,6 +196,8 @@ export const commit = (
     navigable: navigable.id,
     url: Urls.reported(url),
     origin,
+    // BiDi reports no frame's name
+    name: Option.none(),
     createdBy,
     replaced: Option.fromUndefinedOr(old?.id),
     evidence

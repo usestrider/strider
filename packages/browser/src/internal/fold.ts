@@ -830,7 +830,8 @@ export const make = Effect.fnUntraced(function*(options: {
             id: fact.frame,
             parent: fact.parent,
             document: Option.none(),
-            url: Urls.reported("about:blank")
+            url: Urls.reported("about:blank"),
+            name: Option.none()
           }
           publishLifecycle(page.value, {
             _tag: "FrameAdded",
@@ -888,7 +889,7 @@ export const make = Effect.fnUntraced(function*(options: {
                 ...state,
                 frames: state.frames.map((frame) =>
                   frame.id === fact.navigable
-                    ? { ...frame, document: Option.some(fact.document), url: fact.url }
+                    ? { ...frame, document: Option.some(fact.document), url: fact.url, name: fact.name }
                     : frame
                 )
               }
