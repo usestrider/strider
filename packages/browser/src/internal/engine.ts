@@ -2282,7 +2282,7 @@ export function engine(render: (root: SnapNode) => string) {
     // 2F: name from content. In the target's own content, only a descendant whose role allows it.
     const fromContent = context.embedded === "reference" ||
       (role !== null && NAME_FROM_CONTENT.has(role)) ||
-      // A summary without a role is named by its content too, before its title (HTML-AAM)
+      // A summary without a role is named by its content too, before its title, as Chromium names it
       (role === null && dom.localName(element) === "summary") ||
       (context.embedded === "descendant" && (role === null || NAME_FROM_CONTENT_DESCENDANT.has(role)))
     if (fromContent) {
@@ -2296,22 +2296,21 @@ export function engine(render: (root: SnapNode) => string) {
         return content
       }
     }
-    // 2I: the tooltip, except on a presentational element, then a placeholder, then an image input's default
-    // (HTML-AAM)
+    // 2I: the tooltip, except on a presentational element, then an image input's default, then a placeholder
     const title = role === "none" || role === "presentation" ? "" : dom.getAttribute(element, "title") ?? ""
     if (title.trim() !== "") {
       nameSource(context, element, "title")
       return title
     }
-    const placeholder = dom.getAttribute(element, "placeholder") ?? ""
-    if ((element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement) && placeholder.trim() !== "") {
-      return placeholder
-    }
-    // An image input with nothing else to name it submits, so it's named as a submit input is
+    // An image input with nothing else to name it submits, so it's named as a submit input is, never by a placeholder
     if (element instanceof HTMLInputElement && element.type === "image") {
       nameSource(context, element, "native")
       if (inField(element)) context.contribution.fieldContent = true
       return "Submit"
+    }
+    const placeholder = dom.getAttribute(element, "placeholder") ?? ""
+    if ((element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement) && placeholder.trim() !== "") {
+      return placeholder
     }
     return ""
   }
@@ -2324,31 +2323,30 @@ export function engine(render: (root: SnapNode) => string) {
   })
 
   /**
-   * The host language's name (HTML-AAM): the text of the first native source that gives one, else `null`. A
-   * figure whose figcaption is empty is named `""`, which ends the computation there.
+   * The host language's name, as Chromium computes it: the text of the first native source that gives one, else
+   * `null`. A button-like or image input's value attribute and a table's caption end the computation there when
+   * present, even empty.
    */
   const nativeName = (element: Element, context: NameContext): string | null => {
     const given = (text: string): string | null => text.trim() === "" ? null : text
-    if (buttonLikeInput(element)) {
-      const value = element.value.trim() !== "" ?
-        element.value :
-        element.type === "submit" ?
-        "Submit" :
-        element.type === "reset"
-        ? "Reset"
-        : ""
-      if (value !== "" && inField(element)) context.contribution.fieldContent = true
-      return given(value)
-    }
     const labels = labelsOf(element)
     if (labels.length > 0) {
       const name = labels.map((label) => nameOfElement(label, reference(context, label))).join(" ")
       if (name.trim() !== "") return name
     }
-    if (element instanceof HTMLInputElement && element.type === "image") {
-      // Its title, then the default "Submit", follow in the tooltip step
-      const value = given(dom.getAttribute(element, "alt") ?? "") ?? given(element.value)
-      if (value !== null && inField(element)) context.contribution.fieldContent = true
+    const image = element instanceof HTMLInputElement && element.type === "image"
+    if (image || buttonLikeInput(element)) {
+      const alt = image ? given(dom.getAttribute(element, "alt") ?? "") : null
+      // A value attribute names the input whenever it's present, even blank; the defaults need it absent
+      const value = alt ?? (dom.hasAttribute(element, "value") ?
+        element.value :
+        element.type === "submit" ?
+        "Submit" :
+        element.type === "reset" ?
+        "Reset" :
+        null)
+      if (value !== null && value.trim() !== "" && inField(element)) context.contribution.fieldContent = true
+      // An image input with none of these is named by its title, then "Submit", in the tooltip step
       return value
     }
     if (element instanceof HTMLImageElement || element instanceof HTMLAreaElement) {
@@ -2363,14 +2361,14 @@ export function engine(render: (root: SnapNode) => string) {
     }
     if (element instanceof HTMLTableElement) {
       const caption = first("caption")
-      const name = caption === undefined ? null : given(nameOfElement(caption, reference(context, caption)))
-      // The obsolete summary attribute, after the caption
-      return name ?? given(dom.getAttribute(element, "summary") ?? "")
+      // A caption names its table even when it's empty; the obsolete summary attribute only a table without one
+      return caption === undefined ?
+        given(dom.getAttribute(element, "summary") ?? "") :
+        nameOfElement(caption, reference(context, caption))
     }
     if (dom.localName(element) === "figure") {
       const caption = first("figcaption")
-      // A figcaption names its figure even when it's empty, so the figure's title doesn't
-      return caption === undefined ? null : nameOfElement(caption, reference(context, caption))
+      return caption === undefined ? null : given(nameOfElement(caption, reference(context, caption)))
     }
     if (element instanceof SVGElement) {
       const title = first("title")
