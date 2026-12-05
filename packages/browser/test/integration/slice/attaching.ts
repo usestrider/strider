@@ -65,7 +65,9 @@ export const chromiumAttachable = (
     // Headless Chromium takes one URL on its command line (QUIRKS.md): the second tab is opened through its endpoint
     yield* Launch.spawn(
       chromium.executable,
-      ChromiumLauncher.argsFor({ args: [first] }, dir, "port").filter((arg) => arg !== "about:blank"),
+      ChromiumLauncher.argsFor({ startupWindow: true, args: [first] }, dir, "port").filter((arg) =>
+        arg !== "about:blank"
+      ),
       dir,
       {}
     )

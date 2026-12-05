@@ -428,7 +428,7 @@ export const applyCache = (state: State): Effect.Effect<void, Protocol.ProtocolE
         state.cache.pages.delete(key)
         continue
       }
-      const wanted = (state.cache.reloads.get(key) ?? 0) > 0 || bypass(state, placement(navigable))
+      const wanted = state.cache.reloads.has(key) || bypass(state, placement(navigable))
       if (wanted === (state.cache.pages.get(key) ?? session)) continue
       state.cache.pages.set(key, "unknown")
       yield* state.send(Network.setCacheBehavior({

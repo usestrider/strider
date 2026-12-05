@@ -4815,6 +4815,30 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           }))
         }), timeout)
 
+      it.effect(
+        "sets a local file with the type its name's extension gives",
+        () =>
+          Effect.gen(function*() {
+            const folder = fs.mkdtempSync(path.join(os.tmpdir(), "strider-types-"))
+            yield* Effect.addFinalizer(() => Effect.sync(() => fs.rmSync(folder, { recursive: true, force: true })))
+            const names = ["a.txt", "b.png", "c.json"]
+            for (const name of names) fs.writeFileSync(path.join(folder, name), "x")
+            const { url } = yield* fixture(() => `<input id="f" type="file" multiple>`)
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url)
+              yield* page.locator("#f").setInputFiles(names.map((name) => FileInput.local(path.join(folder, name))))
+              assert.deepStrictEqual(
+                yield* page.evaluateInMainWorld(() =>
+                  [...(document.getElementById("f") as HTMLInputElement).files!].map((file) => [file.name, file.type])
+                ),
+                [["a.txt", "text/plain"], ["b.png", "image/png"], ["c.json", "application/json"]]
+              )
+            }))
+          }).pipe(Effect.scoped),
+        timeout
+      )
+
       /** A folder holding `a.txt` and `sub/b.txt`, removed with the scope. */
       const folderOnDisk = Effect.gen(function*() {
         const folder = fs.mkdtempSync(path.join(os.tmpdir(), "strider-folder-"))
@@ -6877,12 +6901,27 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
              <input id="inert" inert><input id="hidden" hidden>
              <div id="inertEdit" contenteditable inert>edit</div><div id="hiddenEdit" contenteditable hidden>edit</div>
              <select id="select"></select><input id="checkbox" type="checkbox"><div id="role" role="textbox"></div>
+             <input id="readonlyColor" type="color" readonly><input id="readonlyRange" type="range" readonly>
+             <input id="readonlyText" readonly><input id="readonlyDate" type="date" readonly>
              <p class="two">a</p><p class="two">b</p>`
           )
           yield* Effect.scoped(Effect.gen(function*() {
             const page = yield* newPage
             yield* page.goto(url, { waitUntil: "load" })
-            for (const id of ["text", "date", "inherited", "case", "inert", "hidden", "readonlyAncestor"]) {
+            // The readonly attribute applies only to text-like, date and time, and number inputs.
+            for (
+              const id of [
+                "text",
+                "date",
+                "inherited",
+                "case",
+                "inert",
+                "hidden",
+                "readonlyAncestor",
+                "readonlyColor",
+                "readonlyRange"
+              ]
+            ) {
               assert.isTrue(yield* page.locator(`#${id}`).isEditable, id)
             }
             // The engine follows the native property: WebKit can suppress editability here.
@@ -6890,7 +6929,20 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
               const native = yield* page.evaluateInMainWorld((id) => document.getElementById(id)!.isContentEditable, id)
               assert.strictEqual(yield* page.locator(`#${id}`).isEditable, native, id)
             }
-            for (const id of ["readonly", "disabled", "off", "aria", "ariaDisabled", "select", "checkbox", "role"]) {
+            for (
+              const id of [
+                "readonly",
+                "readonlyText",
+                "readonlyDate",
+                "disabled",
+                "off",
+                "aria",
+                "ariaDisabled",
+                "select",
+                "checkbox",
+                "role"
+              ]
+            ) {
               assert.isFalse(yield* page.locator(`#${id}`).isEditable, id)
             }
             for (const [selector, tag] of [["#absent", "NoMatch"], [".two", "StrictViolation"]] as const) {
@@ -6903,6 +6955,37 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             assert.isFalse(yield* page.locator("#text").isEditable)
           }))
         }), timeout)
+
+      it.effect(
+        "fills a readonly color or range input, and refuses a readonly text or date input",
+        () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<input id="color" type="color" value="#000000" readonly>
+             <input id="range" type="range" value="10" readonly>
+             <input id="text" value="old" readonly><input id="date" type="date" value="2020-01-01" readonly>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              yield* page.locator("#color").fill("#ff0000").pipe(Deadline.within("1 second"))
+              assert.strictEqual(yield* page.locator("#color").readValue, "#ff0000")
+              yield* page.locator("#range").fill("42").pipe(Deadline.within("1 second"))
+              assert.strictEqual(yield* page.locator("#range").readValue, "42")
+              yield* page.locator("#color").pipe(Expect.toBeEditable)
+              for (const [id, value, old] of [["text", "new", "old"], ["date", "2021-02-03", "2020-01-01"]] as const) {
+                const error = yield* page.locator(`#${id}`).fill(value).pipe(Deadline.within("1 second"), Effect.flip)
+                assert(Deadline.isTimeout(error), String(error))
+                assert(
+                  error.history.some((entry) => (entry.value as { _tag: string })._tag === "ReadOnly"),
+                  id
+                )
+                assert.strictEqual(yield* page.locator(`#${id}`).readValue, old)
+              }
+            }))
+          }),
+        timeout
+      )
 
       it.effect("reads one match at once: text, value, html, attributes, states", () =>
         Effect.gen(function*() {

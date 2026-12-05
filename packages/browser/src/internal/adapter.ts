@@ -354,7 +354,10 @@ export type Fact =
     readonly hop: NetworkRequest.HopId
     /** The response's bytes as transferred, headers and all; `None` where the backend doesn't report them. */
     readonly transferBytes: Option.Option<number>
-    /** The response body's bytes as transferred, before decoding; `None` where the backend doesn't report them. */
+    /**
+     * The response body's own length, content-coded, without transfer framing; `None` where the backend doesn't
+     * report it.
+     */
     readonly bodyBytes: Option.Option<number>
     /** The response's protocol, where the backend says it only as the response ends (WebKit). */
     readonly httpVersion?: string | undefined
@@ -939,6 +942,11 @@ export interface UserContextOptions {
   /** The loopback port of the context's client certificate proxy, which its HTTPS traffic must go through. */
   readonly certificateProxy?: Option.Option<number> | undefined
   readonly acceptInsecureCerts: boolean
+  /**
+   * A `Downloads` declaration for the context follows its creation, before any page can open in it, so the backend
+   * need not set the context's download behavior as it creates it.
+   */
+  readonly downloadsDeclared?: boolean | undefined
 }
 
 // ── Capabilities ──────────────────────────────────────────────────────────────────────────────────────────
