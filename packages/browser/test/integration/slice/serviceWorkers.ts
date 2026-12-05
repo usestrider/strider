@@ -171,6 +171,37 @@ const probeIn = (page: Page.Page, kind: "dedicated" | "shared" | "service") =>
     return { page: own, worker }
   }, kind) as Effect.Effect<{ readonly page: Probed; readonly worker: Probed }, unknown>
 
+/**
+ * What `probe()` reads in the page and in its one dedicated worker, which the first call starts and later calls
+ * ask again, so a case can read a worker that was running before a declaration.
+ */
+const probeRunning = (page: Page.Page) =>
+  page.evaluateInMainWorld(async () => {
+    const scope = window as unknown as { probe?: () => Promise<unknown>; probed?: Worker }
+    if (scope.probe === undefined) {
+      const script = document.createElement("script")
+      script.src = "/probe.js"
+      await new Promise((resolve) => {
+        script.onload = resolve
+        document.head.append(script)
+      })
+    }
+    const worker = scope.probed ??= new Worker("/dedicated.js")
+    const own = await scope.probe!()
+    const found = await new Promise((resolve) => {
+      worker.onmessage = (event) => resolve(event.data)
+      worker.postMessage("probe")
+    })
+    return { page: own, worker: found }
+  }) as Effect.Effect<{ readonly page: Probed; readonly worker: Probed }, unknown>
+
+/** The browser's own user agent, read in a page of a context that emulates none. */
+const browserUserAgent = Effect.gen(function*() {
+  const context = yield* Browser.newContext()
+  const page = yield* context.newPage
+  return yield* page.evaluateInMainWorld(() => navigator.userAgent)
+})
+
 /** A fresh context with the options given, a page of it, and a server of the case's own. */
 const open = Effect.fnUntraced(function*(options?: UserContext.Options) {
   const origin = yield* serve
@@ -262,16 +293,68 @@ export const serviceWorkers = (name: string, backend: Layer.Layer<Browser.Browse
                 ...(userAgent ? { userAgent: "Strider-Worker/1", userAgentHeader: "Strider-Worker/1" } : {}),
                 ...(timezone ? { timeZone: "Asia/Tokyo" } : {})
               }
-              const pick = (found: Probed) =>
-                Object.fromEntries(Object.keys(expected).map((key) => [key, found[key as keyof Probed]]))
-              assert.deepStrictEqual(pick(probed.page), expected, "the page")
-              assert.deepStrictEqual(pick(probed.worker), expected, `the ${kind} worker`)
+              // Chromium's shared and service workers keep the browser's own `navigator.userAgent`, and Firefox's
+              // dedicated workers send the browser's own user-agent header
+              const ownUserAgent = userAgent && kind !== "dedicated" &&
+                !(yield* fullySupports("emulation.userAgent.sharedWorkers"))
+              const ownHeader = userAgent && kind === "dedicated" &&
+                !(yield* supports("emulation.userAgent.dedicatedWorkerRequests"))
+              const { userAgentHeader: _, ...withoutHeader } = expected as typeof expected & {
+                userAgentHeader?: string
+              }
+              const expectedInWorker = {
+                ...(ownHeader ? withoutHeader : expected),
+                ...(ownUserAgent ? { userAgent: yield* browserUserAgent } : {})
+              }
+              const pick = (found: Probed, keys: object) =>
+                Object.fromEntries(Object.keys(keys).map((key) => [key, found[key as keyof Probed]]))
+              assert.deepStrictEqual(pick(probed.page, expected), expected, "the page")
+              assert.deepStrictEqual(
+                pick(probed.worker, expectedInWorker),
+                expectedInWorker,
+                `the ${kind} worker`
+              )
             }),
           timeout
         )
       emulatesIn("dedicated")
       emulatesIn("shared")
       emulatesIn("service")
+
+      it.effect(
+        "applies a locale and user agent declared and released while a dedicated worker runs",
+        () =>
+          Effect.gen(function*() {
+            const locale = yield* supports("emulation.locale")
+            const userAgent = yield* supports("emulation.userAgent")
+            const { context, origin, page } = yield* open()
+            if (!locale && !userAgent) {
+              const error = yield* Effect.flip(context.emulate({ locale: "ru-RU", userAgent: "Strider-Worker/1" }))
+              assert.strictEqual(error._tag, "DeclarationError", String(error))
+              return
+            }
+            const header = yield* supports("emulation.userAgent.dedicatedWorkerRequests")
+            yield* page.goto(`${origin}/`, { waitUntil: "load" })
+            const before = yield* probeRunning(page)
+            const registration = yield* context.emulate({
+              ...(locale ? { locale: "ru-RU" } : {}),
+              ...(userAgent ? { userAgent: "Strider-Worker/1" } : {})
+            })
+            const during = yield* probeRunning(page)
+            if (locale) {
+              assert.deepStrictEqual(during.worker.languages, ["ru-RU"])
+              assert.strictEqual(during.worker.acceptLanguageHeader, during.page.acceptLanguageHeader)
+            }
+            // A running worker's `navigator.userAgent` is the one it started with; its requests take the new one
+            if (userAgent && header) assert.strictEqual(during.worker.userAgentHeader, "Strider-Worker/1")
+            yield* registration.remove
+            const after = yield* probeRunning(page)
+            assert.deepStrictEqual(after.worker.languages, before.worker.languages)
+            assert.strictEqual(after.worker.acceptLanguageHeader, before.worker.acceptLanguageHeader)
+            assert.strictEqual(after.worker.userAgentHeader, before.worker.userAgentHeader)
+          }),
+        timeout
+      )
 
       it.effect(
         "reports a service worker's script load and its imports in its context's network events",
