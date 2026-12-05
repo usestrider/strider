@@ -6521,3 +6521,87 @@ it.effect("keeps a reload whose start is folded after its null navigation reply"
     assert.strictEqual(ended[0].outcome._tag, "Committed")
     assert.isEmpty(state.cache.reloads)
   }))
+
+describe("BiDi response decisions", () => {
+  for (const mode of ["unrouted", "continued", "refused"] as const) {
+    it.effect(`reports one accepted response before completion when ${mode}`, () =>
+      Effect.gen(function*() {
+        let calls = 0
+        let complete = () => {}
+        const { facts, state } = yield* withPage({
+          "network.continueResponse": Effect.suspend(() => {
+            if (mode === "refused" && ++calls === 1) {
+              return Effect.fail(
+                new Protocol.ProtocolError({
+                  reason: new Protocol.Rejected({
+                    method: "network.continueResponse",
+                    reason: "InvalidArgument",
+                    code: "invalid argument",
+                    description: "Expected \"header\" name to be a valid HTTP token, got \"bad header\""
+                  })
+                })
+              )
+            }
+            // Completion can arrive before the continue command's reply.
+            complete()
+            return Effect.succeed({})
+          })
+        })
+        const handlers = Network.register(Kit.handlers<State.Event>())
+        const params = {
+          context: "C1",
+          userContext: "default",
+          navigation: null,
+          timestamp: 1,
+          redirectCount: 0,
+          isBlocked: false,
+          request: { request: "response", url: "http://site.test/json", method: "GET", headers: [], bodySize: 0 },
+          response: {
+            url: "http://site.test/json",
+            status: 200,
+            statusText: "OK",
+            protocol: "HTTP/1.1",
+            headers: [{ name: "x-test", value: { type: "string", value: "yes" } }],
+            fromCache: false,
+            bytesReceived: 0
+          }
+        }
+        complete = () => handlers.apply("network.responseCompleted", params, { state })
+        if (mode !== "unrouted") {
+          const registration = state.ids.registration()
+          state.intercepts.set(registration, {
+            registration,
+            bidi: "route" as State.InterceptEntry["bidi"],
+            scope: { _tag: "Browser" },
+            globs: [],
+            phases: ["response"]
+          })
+        }
+        handlers.apply("network.beforeRequestSent", params, { state })
+        handlers.apply("network.responseStarted", {
+          ...params,
+          isBlocked: mode !== "unrouted",
+          intercepts: ["route"]
+        }, { state })
+        if (mode === "unrouted") complete()
+        else {
+          const obligation = [...state.obligations.keys()][0]!
+          if (mode === "refused") {
+            const rejected = yield* Effect.exit(Obligations.resolve(state, obligation, {
+              _tag: "ContinueResponse",
+              status: Option.none(),
+              headers: Option.some({ "bad header": "value" })
+            }))
+            assert(Exit.isFailure(rejected))
+          }
+          yield* Obligations.resolve(state, obligation, { _tag: "Continue", overrides: Option.none() })
+        }
+        yield* state.buffer.flush
+        const reported = facts.filter((fact) => fact._tag === "ResponseReceived" || fact._tag === "RequestFinished")
+        assert.deepStrictEqual(reported.map((fact) => fact._tag), ["ResponseReceived", "RequestFinished"])
+        const response = reported[0]!
+        assert(response._tag === "ResponseReceived")
+        assert.deepStrictEqual(response.response.headers, Headers.fromInput({ "x-test": "yes" }))
+      }))
+  }
+})

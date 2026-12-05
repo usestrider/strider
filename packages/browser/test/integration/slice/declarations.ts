@@ -12,6 +12,7 @@ import {
   Declaration,
   Device,
   Expect,
+  NetworkRequestEnd,
   NetworkResponse,
   Page,
   PageClock,
@@ -1131,6 +1132,110 @@ export const declarations = (
               name === "WebKit" ? [200, null, "yes", `{"hello":"world"}`] : [203, "1", "yes", `{"hello":"world"}`]
             )
           }))
+        }), timeout)
+
+      for (const change of ["status", "redirect status", "redirect headers"] as const) {
+        it.effect(`preserves the unchanged part of a response with changed ${change}`, () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            const page = yield* SharedContext.newPage
+            const path = change === "status" ? "/json" : "/redirect"
+            yield* page.route(`${origin}${path}`, ({ response }) =>
+              Route.continueWith(
+                change === "redirect headers"
+                  ? { headers: Headers.set(response.headers, "location", "/json") }
+                  : { status: change === "status" ? 203 : 307 }
+              ), { phase: "response" })
+            const response = yield* NetworkResponse.next(page, { url: `${origin}${path}` })
+            const delivered = yield* run(page, origin, `return fetch('${path}').then(r => [r.status, r.url])`)
+            assert.deepStrictEqual(delivered, [
+              change === "status" && name !== "WebKit" ? 203 : 200,
+              `${origin}${
+                change === "status" || change === "redirect headers" && name !== "WebKit" ? "/json" : "/landed"
+              }`
+            ])
+            const received = yield* response
+            assert.strictEqual(
+              received.status,
+              name === "WebKit"
+                ? change === "status" ? 200 : 302
+                : change === "status"
+                ? 203
+                : change === "redirect status"
+                ? 307
+                : 302
+            )
+            assert.strictEqual(
+              received.headers[change === "status" ? "x-test" : "location"],
+              change === "status" ? "yes" : change === "redirect headers" && name !== "WebKit" ? "/json" : "/landed"
+            )
+          }), timeout)
+      }
+
+      for (const ending of ["route removed", "page closed", "context closed", "aborted"] as const) {
+        it.effect(`settles a held response when ${ending}`, () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            const scope = yield* Scope.make()
+            yield* Effect.addFinalizer(() =>
+              Scope.close(scope, Exit.void)
+            )
+            const page = ending === "context closed"
+              ? yield* Browser.newPage().pipe(Scope.provide(scope))
+              : yield* SharedContext.newPage.pipe(Scope.provide(scope))
+            yield* page.goto(`${origin}/hello`)
+            const entered = yield* Deferred.make<void>()
+            const route = yield* page.route(`${origin}/json`, () =>
+              Deferred.succeed(entered, undefined).pipe(
+                Effect.andThen(ending === "aborted" ? Route.abort() : Effect.never)
+              ), { phase: "response" })
+            const response = yield* NetworkResponse.next(page, { url: `${origin}/json` })
+            const received = yield* response.pipe(Effect.exit, Effect.forkChild)
+            const ended = yield* NetworkRequestEnd.next(page, { url: `${origin}/json` })
+            yield* page.evaluateInMainWorld(() => {
+              void fetch("/json").catch(() =>
+                undefined
+              )
+              return true
+            })
+            yield* Deferred.await(entered)
+            if (ending === "route removed") {
+              yield* route.remove
+              assert.strictEqual((yield* ended)._tag, "Finished")
+              const result = yield* Fiber.join(received)
+              assert(Exit.isSuccess(result))
+              assert.strictEqual(result.value.headers["x-test"], "yes")
+            } else if (ending === "aborted") {
+              // Stock WebKit refuses response-phase abort and continues the response unchanged.
+              assert.strictEqual((yield* ended)._tag, name === "WebKit" ? "Finished" : "Failed")
+              if (name === "WebKit") {
+                assert(Exit.isSuccess(yield* Fiber.join(received)))
+              }
+              yield* page.close()
+              if (name !== "WebKit") {
+                assert(Exit.isFailure(yield* Fiber.join(received)))
+              }
+            } else {
+              if (ending === "page closed") {
+                yield* page.close()
+              } else yield* Scope.close(scope, Exit.void)
+              assert(Exit.isFailure(yield* Fiber.join(received)))
+            }
+          }), timeout)
+      }
+
+      it.effect("reports only the original response when a response header change is refused", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const page = yield* SharedContext.newPage
+          yield* page.route(`${origin}/json*`, ({ response }) =>
+            Route.continueWith({ headers: Headers.set(response.headers, "bad header", "value") }), {
+            phase: "response"
+          })
+          const response = yield* NetworkResponse.next(page, { url: `${origin}/json` })
+          const result = yield* run(page, origin, `return fetch('/json').then(r => r.json())`)
+          assert.deepStrictEqual(result, { hello: "world" })
+          assert.strictEqual((yield* response).headers["bad header"], undefined)
         }), timeout)
 
       it.effect("reports the Set-Cookie a route fulfills a response with in its response event", () =>
