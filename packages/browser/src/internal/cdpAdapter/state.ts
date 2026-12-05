@@ -25,6 +25,7 @@ import * as Declarations from "../declarations.ts"
 import * as Groups from "../objectGroups.ts"
 import type * as ProtocolClient from "../protocolClient.ts"
 import * as Retired from "../retired.ts"
+import * as WorldNames from "../worldNames.ts"
 
 // ── Entries ───────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -449,6 +450,8 @@ export interface State extends Kit.Ending {
   readonly captures: Set<CaptureGuard>
   readonly options: Adapter.ConnectOptions
   readonly ids: Kit.Ids
+  /** The names this connection gives its isolated worlds on the wire. */
+  readonly worlds: WorldNames.WorldNames
   readonly buffer: Kit.FactBuffer
   readonly control: ProtocolClient.FoldControl
   /** The browser's session, once the client is made: the fold never needs it. */
@@ -576,6 +579,7 @@ export const make = (options: {
     captures: new Set(),
     options: options.connect,
     ids: options.ids,
+    worlds: WorldNames.make(),
     buffer: options.buffer,
     control: options.control,
     root: options.root,

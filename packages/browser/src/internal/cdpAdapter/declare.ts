@@ -30,6 +30,7 @@ import * as Declarations from "../declarations.ts"
 import * as Operation from "../operation.ts"
 import * as ProtocolClient from "../protocolClient.ts"
 import * as TimeZone from "../timeZone.ts"
+import * as WorldNames from "../worldNames.ts"
 import * as HostBridge from "./hostBridge.ts"
 import { contextLock, downloadDirectory, forgetRetiredFrames } from "./state.ts"
 import {
@@ -86,11 +87,11 @@ const networkCommands = (
 
 const network = (...args: Parameters<typeof networkCommands>) => Effect.all(networkCommands(...args), { discard: true })
 
-const dimensions = Effect.fnUntraced(function*(target: TargetEntry) {
+const dimensions = Effect.fnUntraced(function*(state: State, target: TargetEntry) {
   const on = Protocol.on(target.session)
   const { executionContextId } = yield* Page.createIsolatedWorld({
     frameId: (target.frame?.frameId ?? target.targetId) as Page.FrameId,
-    worldName: "__strider_viewport"
+    worldName: WorldNames.wire(state.worlds, "__strider_viewport")
   }).pipe(on)
   if (!Number.isFinite(executionContextId)) {
     return yield* Effect.fail(
@@ -138,7 +139,7 @@ const viewport = (
     if (override?._tag === "Viewport") {
       return Effect.gen(function*() {
         if (target.viewport === undefined) {
-          target.viewport = yield* dimensions(target).pipe(
+          target.viewport = yield* dimensions(state, target).pipe(
             Effect.match({ onFailure: () => null, onSuccess: (value) => value })
           )
         }
@@ -167,7 +168,7 @@ const viewport = (
       }
       yield* Stream.concat(Stream.succeed(undefined), resized).pipe(
         Stream.mapEffect(() =>
-          dimensions(target).pipe(Effect.tap((value) =>
+          dimensions(state, target).pipe(Effect.tap((value) =>
             Effect.sync(() => {
               if (Option.isSome(operation)) operation.value.observe(value)
             })
@@ -488,7 +489,7 @@ const writeScripts = Effect.fnUntraced(function*(state: State, target: TargetEnt
     if (previous !== undefined) yield* removeScript(target, previous, key)
     const command = Page.addScriptToEvaluateOnNewDocument({
       source: bundle.source,
-      ...(bundle.world._tag === "Isolated" ? { worldName: bundle.world.name } : {})
+      ...(bundle.world._tag === "Isolated" ? { worldName: WorldNames.wire(state.worlds, bundle.world.name) } : {})
     })
     if (setup === undefined) {
       const { identifier } = yield* command.pipe(Protocol.on(target.session))
