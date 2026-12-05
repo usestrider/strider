@@ -453,9 +453,24 @@ export interface LaunchOptions {
    *
    * **Gotchas**
    *
-   * A switch that names the profile directory fails with `InvalidInput` before the browser starts, since the launch
-   * passes its own: `--user-data-dir` on Chromium, `-profile` or `-P` on Firefox, and `--profile-dir` on WebKit. Use
+   * The launch manages the browser's profile, so an argument that names one fails with `InvalidInput` before the
+   * browser starts: `--user-data-dir` on Chromium, `-profile` or `-P` on Firefox, and `--profile-dir` on WebKit. A
+   * Chromium launch profile's `args` are checked the same way. Name a profile directory of your own with
    * `userDataDir` instead.
+   *
+   * **Example** (Keeping a profile directory with `userDataDir`, not `--user-data-dir`)
+   *
+   * ```ts import.meta.vitest
+   * import { NodeServices } from "@effect/platform-node"
+   * import { Chromium } from "@usestrider/browser/chromium"
+   * import { Layer } from "effect"
+   *
+   * // Not args: ["--user-data-dir=/home/ada/profiles/shop"], which fails
+   * const ChromiumLive = Chromium.layer({
+   *   executablePath: "/usr/bin/chromium",
+   *   userDataDir: "/home/ada/profiles/shop"
+   * }).pipe(Layer.provide(NodeServices.layer))
+   * ```
    *
    * @default none
    */
@@ -505,8 +520,8 @@ export interface LaunchOptions {
    * preferences `ui.primaryPointerCapabilities` and `ui.allPointerCapabilities`, into this directory's `prefs.js`. A
    * later launch in the same directory keeps them, even one that doesn't write them, such as a launch with a window.
    *
-   * This is the only way to name the profile directory: the same switch in `args`, such as Chromium's
-   * `--user-data-dir`, fails with `InvalidInput`.
+   * This is the only way to name the profile directory: the launch manages the profile, so a switch in `args` that
+   * names one, such as Chromium's `--user-data-dir`, fails with `InvalidInput`.
    *
    * @default a temporary profile, deleted after the browser exits
    */

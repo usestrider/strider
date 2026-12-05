@@ -2466,7 +2466,12 @@ describe("Launch profile location and environment", () => {
             ["--cookies-file=/cookies", "--profile-dir=/kept"],
             ["--enable-javascript", "--profile-dir=/kept"]
           ],
-          accepted: [["--private"], ["--profile-directory"], ["-c", "--profile-dir"], ["--user-agent", "--profile-dir"]],
+          accepted: [
+            ["--private"],
+            ["--profile-directory"],
+            ["-c", "--profile-dir"],
+            ["--user-agent", "--profile-dir"]
+          ],
           launch: (args: ReadonlyArray<string>) =>
             Effect.scoped(WebKitAutomation.start({ executablePath: "/nowhere/MiniBrowser", args })).pipe(
               Effect.asVoid,

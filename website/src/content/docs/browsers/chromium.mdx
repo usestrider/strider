@@ -40,6 +40,8 @@ const LikeAUser = Chromium.layer({
 - Headless Chromium has no pointing device, so the `--blink-settings` makes a page match `(hover: hover)` and
   `(pointer: fine)`, as it does with a mouse. A `--blink-settings` in your `args` replaces it.
 - Don't put a URL in `args`: headless Chromium opens one page only.
+- Strider manages the profile, so a `--user-data-dir` in your `args` or a launch profile's fails with
+  [`InvalidInput`](/docs/errors#three-kinds-of-failure) before Chromium starts. Pass `userDataDir` instead.
 - `LaunchProfile.automation`, the default, turns off first-run pages, sync, updates, and background networking,
   and enables `CDPScreenshotNewSurface` to request repaint on a new surface for captures. Capture can drive
   rendering and is not guaranteed to be unobservable to the page. It also hides infobars: Chrome for Testing adds an

@@ -50,6 +50,10 @@ const WebKitLive = WebKit.layerConfig({
 
 `SocketConnector` is provisional; Effect's own will replace it.
 
+Strider manages each process's profile directory, so a `--profile-dir` in `args` fails with
+[`InvalidInput`](/docs/errors#three-kinds-of-failure) before MiniBrowser starts. `userDataDir` names the default
+context's instead.
+
 On a server or in CI, run the program under a virtual display:
 
 ```sh
