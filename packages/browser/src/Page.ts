@@ -2173,6 +2173,11 @@ export const UserGesture: Context.Reference<boolean> = Context.Reference<boolean
  * Makes each `evaluateInMainWorld` inside an effect run with a user gesture, for pages that require one, such as
  * to open a popup or start media.
  *
+ * **Gotchas**
+ *
+ * On Firefox, a gesture the page used up, as by opening a file picker or a popup, isn't granted again by the next
+ * evaluation with a gesture, which then runs without one, unless an evaluation without a gesture runs between them.
+ *
  * **Example** (Starting a video)
  *
  * ```ts import.meta.vitest

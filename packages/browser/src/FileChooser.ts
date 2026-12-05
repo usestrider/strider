@@ -10,6 +10,9 @@
  *
  * - On Firefox and launched stock WebKit the input gets a `cancel` event as the chooser opens, before any
  *   decision; the files a handler chooses still arrive after it, with `input` and `change` (`fileChooser`).
+ * - A launched browser given a local path with no file: Firefox refuses it, so the handler's decision fails with
+ *   `FileUnreadable` naming the path and the chooser is canceled, while Chromium and stock WebKit put the file on
+ *   the input and the page's read of it fails.
  * - On a backend without the `fileChooser` capability, such as attached stock WebKit, no chooser is reported:
  *   `next`, `stream`, `history`, and `handle` fail with `Unsupported`, and the chooser is left to the browser.
  * - On launched stock WebKit, files given by path to an input that isn't in the document are refused
