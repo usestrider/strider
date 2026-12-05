@@ -13,7 +13,9 @@
  *   process's.
  * - **An anchor.** A browser exits when its last window closes (QUIRKS.md, Q213), so each process keeps a window of its own,
  *   minimized and never announced: a context's process keeps its first window; the default context's announces its
- *   first window as the browser's first tab, as every backend does (Q141), and opens one more.
+ *   first window as the browser's first tab, as every backend does (Q141), and opens one more. When the first window
+ *   was given a page among the launch's arguments, the process's first `createBrowsingContext` opens a window
+ *   rather than take it, and that window is the anchor.
  * - **The port.** A browser told a port that's taken keeps running without its server, saying so on stderr; the
  *   launch tries another.
  */
@@ -641,9 +643,14 @@ const startProcess = Effect.fnUntraced(function*(
 
   // The first window: the default context's first tab, or this context's anchor
   const first = yield* waitFor(firstList, "The browser didn't list its first page")
-  // The first window has loaded nothing, and the first `createBrowsingContext` takes it rather than open one
-  // (MiniBrowser's `browser_window_get_or_create_web_view_for_automation`; QUIRKS.md, Q213): it's claimed first
+  const before = yield* run(Automation.getBrowsingContexts().pipe(Protocol.on(client.root)))
+  // The first `createBrowsingContext` takes the first window if it has loaded nothing, rather than open one
+  // (MiniBrowser's `browser_window_get_or_create_web_view_for_automation`; QUIRKS.md, Q213). A window given a page
+  // among the launch's arguments has begun to load it, so the command opens a window more, which is held as the anchor
+  const opened = yield* Deferred.make<bigint>()
+  holdNext = opened
   const claimed = (yield* run(Automation.createBrowsingContext({}).pipe(Protocol.on(client.root)))).handle
+  const tookFirst = before.contexts.some((context) => context.handle === claimed)
   let anchor: Automation.BrowsingContextHandle
   if (index === 0) {
     // The default context's first window is the browser's first tab, and the anchor is a window more
@@ -651,9 +658,9 @@ const startProcess = Effect.fnUntraced(function*(
       initial.delete(page.id)
       yield* announce(page.id).pipe(Effect.catch((error) => Launch.refused(error.message)))
     }
-    const opened = yield* Deferred.make<bigint>()
-    holdNext = opened
-    anchor = (yield* run(Automation.createBrowsingContext({}).pipe(Protocol.on(client.root)))).handle
+    anchor = tookFirst
+      ? (yield* run(Automation.createBrowsingContext({}).pipe(Protocol.on(client.root)))).handle
+      : claimed
     yield* waitFor(opened, "The browser didn't list its anchor")
   } else {
     for (const page of first) {
@@ -661,6 +668,8 @@ const startProcess = Effect.fnUntraced(function*(
       anchors.add(page.id)
     }
     anchor = claimed
+    if (tookFirst) holdNext = undefined
+    else yield* waitFor(opened, "The browser didn't list its anchor")
   }
   yield* run(Automation.hideWindowOfBrowsingContext({ handle: anchor }).pipe(Protocol.on(client.root)))
     .pipe(Effect.ignore)

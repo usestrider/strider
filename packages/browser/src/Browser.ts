@@ -457,11 +457,13 @@ export interface LaunchOptions {
    * that doesn't start with `-`; a switch's value is joined to it with `=`, as in `--window-size=800,600`. Firefox
    * reads its own arguments, so a value it takes apart, as in `-width 800`, is never a page; with none, it opens its
    * startup page, which a launch sets to `about:blank` unless the profile directory's `user.js` or `prefs` sets
-   * `browser.startup.page` otherwise.
+   * `browser.startup.page` otherwise. WebKit's MiniBrowser reads its own arguments too, and opens `about:blank` when
+   * none is a page.
    *
    * **Gotchas**
    *
-   * WebKit's MiniBrowser opens a page it's given as a second tab, beside its first, `about:blank`.
+   * On WebKit, each context runs a browser process of its own, launched with these arguments too, so a page among them
+   * also loads in each context's first window, which the context doesn't list as one of its pages.
    *
    * @default none
    */
@@ -507,8 +509,9 @@ export interface LaunchOptions {
    *
    * **Gotchas**
    *
-   * Firefox saves the preferences a launch writes, from its launch profile and, when headless, the pointer
-   * preferences `ui.primaryPointerCapabilities` and `ui.allPointerCapabilities`, into this directory's `prefs.js`. A
+   * Firefox saves the preferences a launch writes, from its launch profile, the startup page `browser.startup.page`
+   * and `browser.startup.homepage` set to `about:blank`, and, when headless, the pointer preferences
+   * `ui.primaryPointerCapabilities` and `ui.allPointerCapabilities`, into this directory's `prefs.js`. A
    * later launch in the same directory keeps them, even one that doesn't write them, such as a launch with a window.
    *
    * @default a temporary profile, deleted after the browser exits
