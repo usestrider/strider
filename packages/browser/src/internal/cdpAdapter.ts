@@ -230,6 +230,10 @@ export const capabilities = (
       entry("emulation.viewport.mobile", "supported"),
       entry("emulation.viewport.deviceScaleFactor", "supported"),
       entry("emulation.userAgent", "supported"),
+      entry("emulation.userAgent.sharedWorkers", "partial", [
+        "a shared or service worker's navigator.userAgent is the browser's own; its requests send the emulated one"
+      ]),
+      entry("emulation.userAgent.dedicatedWorkerRequests", "supported"),
       entry("emulation.locale", "supported"),
       entry("emulation.timezone", "supported"),
       entry("emulation.geolocation", "supported"),

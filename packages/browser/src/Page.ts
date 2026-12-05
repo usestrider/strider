@@ -1928,6 +1928,11 @@ export interface Page extends ReadonlyPage {
    * A page's overrides take precedence over its context's. One call is one registration: if the backend can't
    * apply a field, the call fails with `Unsupported` before applying any (see `Emulation`).
    *
+   * **Gotchas**
+   *
+   * - On Firefox, a dedicated worker's requests send the browser's own `user-agent` header, though its
+   *   `navigator.userAgent` is emulated (`emulation.userAgent.dedicatedWorkerRequests`).
+   *
    * **Example** (A phone-sized viewport for one step)
    *
    * ```ts import.meta.vitest

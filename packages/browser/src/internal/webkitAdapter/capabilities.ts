@@ -230,6 +230,8 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
         "emulation.viewport.mobile",
         "emulation.viewport.deviceScaleFactor",
         "emulation.userAgent",
+        "emulation.userAgent.sharedWorkers",
+        "emulation.userAgent.dedicatedWorkerRequests",
         "emulation.locale",
         "emulation.timezone",
         "emulation.geolocation",
