@@ -727,6 +727,51 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
         timeout
       )
 
+      for (const crossOrigin of [false, true]) {
+        for (
+          const sample of [
+            { title: "an empty Error", code: "throw new Error()", header: "Error" },
+            {
+              title: "an Error with a non-word name",
+              code: "const error = new Error(\"renamed\"); error.name = \"my-name\"; throw error",
+              header: "my-name: renamed"
+            },
+            { title: "a string containing a colon", code: "throw \"a: b\"", header: undefined }
+          ]
+        ) {
+          it.effect(
+            `reports the uncaught stack for ${sample.title} from ${crossOrigin ? "another" : "the same"} origin`,
+            () =>
+              Effect.gen(function*() {
+                const served = yield* site
+                const script = `${crossOrigin ? served.crossSite : served.origin}/script?js=${
+                  encodeURIComponent(sample.code)
+                }`
+                const url = fixtureUrl(served.origin, `<script src="${script}"></script>`)
+                yield* Effect.scoped(Effect.gen(function*() {
+                  const page = yield* SharedContext.newPage
+                  const thrown = yield* UncaughtException.next(page)
+                  yield* page.goto(url)
+                  const error = yield* thrown
+                  assert.isNotEmpty(error.stackTrace, "the browser reports the throw's frames")
+                  if (sample.header === undefined) {
+                    assert.isTrue(Option.isNone(error.stack), "a thrown string has no stack")
+                  } else {
+                    assert.isTrue(
+                      Option.isSome(error.stack),
+                      "an Error has a stack even without a usual name or message"
+                    )
+                    const stack = Option.getOrThrow(error.stack)
+                    assert.strictEqual(stack.split("\n")[0], sample.header)
+                    assert.include(stack, `    at ${script}:1:`)
+                  }
+                }))
+              }),
+            timeout
+          )
+        }
+      }
+
       it.effect("locates a syntax error at its script's line", () =>
         Effect.gen(function*() {
           const { url } = yield* fixture(() => "<p>broken</p>\n<script>\nlet = ;\n</script>")
