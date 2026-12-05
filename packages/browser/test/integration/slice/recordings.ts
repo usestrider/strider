@@ -39,7 +39,7 @@ import * as os from "node:os"
 import * as path from "node:path"
 import { LocatorImpl } from "../../../src/internal/locator.ts"
 import { site } from "../adapter/harness.ts"
-import { fullySupports, keepsCutOffDocumentBody, supports } from "./capabilities.ts"
+import { fullySupports, keepsCutOffDocumentBody, status, supports } from "./capabilities.ts"
 import { navigationFailure } from "./navigationFailure.ts"
 import * as SharedContext from "./sharedContext.ts"
 
@@ -659,6 +659,11 @@ export const recordings = (name: string, backend: Layer.Layer<Browser.Browser, u
         "reads a textual body's bytes exactly, and embeds them in a HAR as base64 when they aren't UTF-8",
         () =>
           Effect.gen(function*() {
+            // Where the browser hands over a textual body as decoded text, the bytes are gone before Strider sees them.
+            if (!(yield* fullySupports("network.responseBody.textBytes"))) {
+              assert.strictEqual(yield* status("network.responseBody.textBytes"), "unsupported")
+              return
+            }
             const served = yield* site
             const out = path.join(directory(), "binary.har")
             const bytes = [0xff, 0xfe, 0x00, 0x80]
