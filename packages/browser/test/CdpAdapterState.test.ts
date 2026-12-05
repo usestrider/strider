@@ -156,6 +156,38 @@ describe("CDP viewport diagnostics", () => {
 })
 
 describe("CDP click cleanup", () => {
+  it.effect("keeps a captured child session ending as a protocol error while the page lives", () =>
+    Effect.gen(function*() {
+      const { state, page, target } = yield* withPage()
+      const ended = new Protocol.ProtocolError({ reason: new Protocol.SessionEnded({ why: "detached" }) })
+      const child: State.TargetEntry = {
+        ...target,
+        kind: "iframe",
+        targetId: "child-target",
+        session: { ...session, send: () => Effect.fail(ended) } as ProtocolClient.Session
+      }
+      state.targets.set(child.session, child)
+      state.pressedOn.set(page.id, { target: child, x: 0, y: 0 })
+      const error = yield* CdpInput.dispatchInput(
+        state,
+        page.id,
+        [{
+          _tag: "Mouse",
+          type: "up",
+          x: 10,
+          y: 20,
+          button: "left",
+          buttons: 0,
+          clickCount: 1,
+          modifiers: { alt: false, control: false, meta: false, shift: false }
+        }],
+        undefined,
+        []
+      ).pipe(Effect.flip)
+      assert.strictEqual(error.reason._tag, "Protocol")
+      assert.isFalse(page.ended)
+    }).pipe(Effect.scoped))
+
   it.effect("releases a successful press when interruption arrives before release dispatch", () =>
     Effect.gen(function*() {
       const sent: Array<string> = []
