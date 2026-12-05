@@ -89,9 +89,13 @@ describe("FileInput across a connection", () => {
           "folder-without-services",
           "mixed",
           "empty",
-          "no-element"
+          "no-element",
+          "selection-read-failure"
         ] as const
       ) {
+        if (source === "selection-read-failure" && (ownership !== "launched" || operation !== "FileChooser.choose")) {
+          continue
+        }
         if (source === "folder" && (ownership !== "launched" || operation !== "FileChooser.choose")) continue
         if (
           source === "folder-without-services" && (ownership !== "launched" || operation !== "Locator.setInputFiles")
@@ -142,6 +146,14 @@ describe("FileInput across a connection", () => {
                 evaluate: (_realm, call) => {
                   // The check of the selection against the input reads it, and answers nothing here
                   if (call.functionDeclaration.includes("element.webkitdirectory ? 2")) {
+                    if (source === "selection-read-failure") {
+                      return Effect.succeed({
+                        _tag: "Exception",
+                        exception: { type: "string", value: "The input attributes could not be read" },
+                        text: "The input attributes could not be read",
+                        stack: Option.none()
+                      })
+                    }
                     return Effect.succeed({ _tag: "Value", value: { type: "undefined" } })
                   }
                   evaluations.push(call)
@@ -237,7 +249,8 @@ describe("FileInput across a connection", () => {
               // Without a captured FileSystem, a folder can't be told from a file here: the path goes to the adapter,
               // which refuses it at its own boundary
               const failure = ownership === "launched"
-                ? source === "folder" || (source === "unreadable" && operation === "Locator.setInputFiles")
+                ? source === "folder" || source === "selection-read-failure" ||
+                  (source === "unreadable" && operation === "Locator.setInputFiles")
                 : source === "missing-services" || unreadable || source === "mixed" ||
                   source === "changed-cardinality" ||
                   (source === "no-element" && operation === "FileChooser.choose")
@@ -280,6 +293,7 @@ describe("FileInput across a connection", () => {
                   }
                 })
                 yield* Deferred.await(decided)
+                if (source === "selection-read-failure") assert.deepStrictEqual(decisions, [{ _tag: "Cancel" }])
                 assert.isFalse(userScopeClosed, "preparation must not close the user handler's registration scope")
                 assert.strictEqual(
                   yield* handler.handled,
