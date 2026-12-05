@@ -6522,3 +6522,41 @@ it.effect("keeps a reload whose start is folded after its null navigation reply"
     assert.strictEqual(ended[0].outcome._tag, "Committed")
     assert.isEmpty(state.cache.reloads)
   }))
+
+it.effect("keeps each BiDi hop's wall time in request and later pause snapshots", () =>
+  Effect.gen(function*() {
+    const { state, facts } = yield* withPage()
+    const handlers = Network.register(Kit.handlers<State.Event>())
+    const paused: Array<number> = []
+    for (const [redirectCount, timestamp] of [[0, 1_000_500], [1, 1_001_250]] as const) {
+      const params = {
+        context: "C1",
+        navigation: null,
+        timestamp,
+        redirectCount,
+        isBlocked: false,
+        request: {
+          request: "request",
+          url: `https://example.test/${redirectCount}`,
+          method: "GET",
+          headers: [],
+          destination: "",
+          bodySize: 0
+        }
+      }
+      handlers.apply("network.beforeRequestSent", params, { state })
+      const entry = [...state.requests.values()][0]!
+      // Response and auth pauses share this snapshot builder, after their later event arrives.
+      const later = { ...params, timestamp: timestamp + 500 }
+      paused.push(
+        Obligations.requestSnapshot(later as unknown as Parameters<typeof Obligations.requestSnapshot>[0], entry)
+          .wallTime
+      )
+    }
+    yield* state.buffer.flush
+    assert.deepStrictEqual(facts.flatMap((fact) => fact._tag === "RequestSent" ? [fact.request.wallTime] : []), [
+      1_000_500,
+      1_001_250
+    ])
+    assert.deepStrictEqual(paused, [1_000_500, 1_001_250])
+  }).pipe(Effect.scoped))
