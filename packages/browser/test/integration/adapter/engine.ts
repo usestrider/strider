@@ -3647,6 +3647,33 @@ document.getElementById("outer").attachShadow({ mode: "open" }).innerHTML =
             assert.strictEqual(count(yield* send({ op: "count", steps: chain })), 1)
           }), timeout)
 
+        it.effect("rechecks a label's enabled state after focusing its control for fill", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<label id="label" for="field">Date</label>
+<input id="field" type="date" value="2026-01-01"
+  onfocus="document.getElementById('label').setAttribute('aria-disabled', 'true')">`
+            )
+            const response = yield* send({
+              op: "act",
+              steps: [{ _tag: "Css", selector: "#label" }],
+              checks: { ...all, editable: true, inViewport: false, stable: 0, receivesPointer: false },
+              cap: 1000,
+              action: { _tag: "Fill", value: "2026-02-02" },
+              apply: true,
+              sample: true
+            })
+            const value = yield* send({
+              op: "read",
+              steps: [{ _tag: "Css", selector: "#field" }],
+              read: { _tag: "Value" }
+            })
+            assert.deepStrictEqual(value, { _tag: "Read", value: "2026-01-01" })
+            assert(response._tag === "NotReady", JSON.stringify(response))
+            assert.deepStrictEqual(response.reason, { _tag: "Disabled" })
+          }), timeout)
+
         it.effect("reads and acts on the control a label stands for", () =>
           Effect.gen(function*() {
             const { send } = yield* open(
