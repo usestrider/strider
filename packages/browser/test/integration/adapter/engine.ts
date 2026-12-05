@@ -3091,7 +3091,7 @@ export const engine = (backend: Backend) =>
             assert.deepStrictEqual(namesOf(yield* send(marked)), ["Shipping", "Show returns"])
           }), timeout)
 
-        it.effect("a table's caption, even empty, comes before its summary; a figure's empty figcaption is skipped", () =>
+        it.effect("a table's caption, even empty, precedes its summary; an empty figcaption is skipped", () =>
           Effect.gen(function*() {
             const { send } = yield* open(
               backend,
