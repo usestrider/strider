@@ -80,7 +80,12 @@ describe("event wait hints", () => {
         () => true,
         (event) => Effect.succeed(event.frame === "wanted-frame")
       ).pipe(Deadline.within("20 millis"))
-      assert.notInclude((yield* hintOf(wait)) ?? "", "came")
+      const hint = (yield* hintOf(wait)) ?? ""
+      assert.match(
+        hint,
+        /^waited for a navigation, which a predicate also had to accept; a navigation the filter accepted, which the predicate wasn't checked against, came \d+ ms before PageNavigation\.next subscribed; if it was the one waited for, call PageNavigation\.next before the action that causes it$/
+      )
+      assert.notInclude(hint, "matched")
     })))
 
   const filteredWaits: ReadonlyArray<
