@@ -2,9 +2,12 @@
 import { assert, describe, layer } from "@effect/vitest"
 import { type Browser, NetworkResponse, Route } from "@usestrider/browser"
 import * as Effect from "effect/Effect"
+import * as Fiber from "effect/Fiber"
 import * as HttpServerResponse from "effect/http/HttpServerResponse"
 import type * as Layer from "effect/Layer"
+import * as Stream from "effect/Stream"
 import * as http from "node:http"
+import { fullySupports } from "./capabilities.ts"
 import * as SharedContext from "./sharedContext.ts"
 
 const timeout = 60_000
@@ -34,6 +37,67 @@ export const fulfilledBodies = (name: string, backend: Layer.Layer<Browser.Brows
   describe(`${name} fulfilled bodies`, () => {
     layer(SharedContext.layer(backend), { excludeTestServices: true, timeout })((raw) => {
       const it = SharedContext.guard(raw)
+
+      it.effect(
+        "reads the fulfilled final hop after a fulfilled redirect",
+        () =>
+          Effect.gen(function*() {
+            if (!(yield* fullySupports("interception.redirects"))) return
+            const origin = yield* site
+            const page = yield* SharedContext.newPage
+            yield* page.goto(`${origin}/start`, { waitUntil: "load" })
+            yield* page.route(`${origin}/redirect`, () =>
+              Route.fulfill(HttpServerResponse.text("redirect body", {
+                status: 302,
+                headers: { location: `${origin}/final` }
+              })))
+            yield* page.route(`${origin}/final`, () => Route.fulfill(HttpServerResponse.text("final body")))
+            const redirected = yield* NetworkResponse.next(page, {
+              url: `${origin}/redirect`,
+              body: (message) => message.text
+            })
+            const responded = yield* NetworkResponse.next(page, {
+              url: `${origin}/final`,
+              body: (message) => message.text
+            })
+            assert.strictEqual(
+              yield* page.evaluateInMainWorld(() => fetch("/redirect").then((r) => r.text())),
+              "final body"
+            )
+            assert.strictEqual((yield* responded).body, "final body")
+            const error = yield* Effect.flip(redirected)
+            assert.strictEqual(error._tag, "ResponseError")
+            assert.strictEqual(
+              error._tag === "ResponseError" && error.reason._tag === "BodyUnavailable" && error.reason.why,
+              "redirect"
+            )
+          }),
+        timeout
+      )
+
+      it.effect(
+        "streams a response-phase fulfill or the server body when fulfillment is refused",
+        () =>
+          Effect.gen(function*() {
+            const origin = yield* site
+            const page = yield* SharedContext.newPage
+            yield* page.goto(`${origin}/start`, { waitUntil: "load" })
+            yield* page.route(`${origin}/data`, () => Route.fulfill(HttpServerResponse.text("route body")), {
+              phase: "response"
+            })
+            const responded = yield* NetworkResponse.next(page, { url: `${origin}/data`, body: "stream" })
+            const reading = yield* responded.pipe(
+              Effect.flatMap((response) => response.body.pipe(Stream.decodeText(), Stream.mkString)),
+              Effect.forkChild
+            )
+            const expected = (yield* fullySupports("interception.responseFulfill"))
+              ? "route body"
+              : "<title>/data</title>"
+            assert.strictEqual(yield* page.evaluateInMainWorld(() => fetch("/data").then((r) => r.text())), expected)
+            assert.strictEqual(yield* Fiber.join(reading), expected)
+          }),
+        timeout
+      )
 
       for (const status of [200, 404, 500]) {
         it.effect(

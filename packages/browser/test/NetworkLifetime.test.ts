@@ -370,3 +370,22 @@ const unavailableWhy = (error: NetworkRequest.RequestError | Deadline.Timeout) =
   if (error.reason._tag !== "ResponseUnavailable") throw error
   return error.reason.why
 }
+
+describe("Early fulfilled body lifetime", () => {
+  it.effect("withdrawn hops do not evict the body of a still-pending hop", () =>
+    Effect.gen(function*() {
+      const fold = yield* Fold.make({ release: () => Effect.void })
+      const pending = request(0, { _tag: "Unattributed" })
+      const body = new TextEncoder().encode("still pending")
+      yield* fold.sink({ _tag: "HopIssued", hop: pending.hop })
+      fold.fulfilled(pending.hop, Option.some(body))
+      for (let id = 1; id <= Fold.maxHops; id++) {
+        const abandoned = request(id, { _tag: "Unattributed" })
+        yield* fold.sink({ _tag: "HopIssued", hop: abandoned.hop })
+        fold.fulfilled(abandoned.hop, Option.some(new Uint8Array([id % 256])))
+        yield* fold.sink({ _tag: "HopWithdrawn", hop: abandoned.hop, targetClosed: true })
+      }
+      yield* fold.sink({ _tag: "RequestSent", request: pending })
+      assert.deepStrictEqual(Option.getOrThrow(fold.hop(pending.hop)).fulfilled, Option.some(body))
+    }))
+})
