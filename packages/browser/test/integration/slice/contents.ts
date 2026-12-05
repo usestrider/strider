@@ -2110,7 +2110,9 @@ export const contents = (
             const url = yield* refusal(() => ({ url: new URL("https://example.com/") as unknown }))
             assert.strictEqual(url.path, "result.url")
             assert.include(url.hint, "Built-in browser objects")
-            const params = yield* refusal(() => new URLSearchParams("x=1") as unknown)
+            const params = yield* refusal(() =>
+              new URLSearchParams("x=1") as unknown
+            )
             assert.strictEqual(params.path, "result")
             assert.include(params.hint, "Built-in browser objects")
             const measure = yield* refusal(() => {
@@ -2489,9 +2491,7 @@ export const contents = (
             assert.strictEqual(String(text), `JSHandle(${text.realm} "hi")`)
             const array = yield* page.evaluateHandleInMainWorld(() => [1, 2, 3])
             assert.strictEqual(String(array), `JSHandle(${array.realm} array)`)
-            const node = yield* page.evaluateHandleInMainWorld(() =>
-              document.querySelector("p")
-            )
+            const node = yield* page.evaluateHandleInMainWorld(() => document.querySelector("p"))
             assert.strictEqual(String(node), `JSHandle(${node.realm} node <p>)`)
             assert.strictEqual(String(secret), `JSHandle(${secret.realm} object)`)
             if (
