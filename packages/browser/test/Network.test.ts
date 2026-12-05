@@ -548,6 +548,89 @@ describe("Route.fromHar", () => {
       assert.deepStrictEqual(decided(decision), { _tag: "Abort", reason: "failed" })
     }).pipe(Effect.provide(NodeServices.layer)))
 
+  for (
+    const [label, recordedValue, sentValue, expected] of [
+      [
+        "matches an unchanged field containing the recorded boundary",
+        "prefix-Recorded-suffix",
+        "prefix-Recorded-suffix",
+        "Fulfill"
+      ],
+      [
+        "rejects changed fields containing their respective boundaries",
+        "prefix-Recorded-suffix",
+        "prefix-Replayed-suffix",
+        "Abort"
+      ]
+    ] as const
+  ) {
+    it.effect(label, () =>
+      Effect.gen(function*() {
+        const url = "https://shop.example.com/api/upload"
+        const form = (boundary: string, value: string) =>
+          `--${boundary}\r\nContent-Disposition: form-data; name="name"\r\n\r\n${value}\r\n--${boundary}--\r\n`
+        const each = entry("POST", url, { status: 200, text: "done" })
+        const handler = yield* Route.fromHar(write(
+          `multipart-value-${expected}.har`,
+          harOf([{
+            ...each,
+            request: {
+              ...each.request,
+              postData: { mimeType: "multipart/form-data; boundary=Recorded", text: form("Recorded", recordedValue) }
+            }
+          }])
+        ))
+        const decision = yield* handler({
+          phase: "request",
+          request: request("POST", url, { "content-type": "multipart/form-data; boundary=Replayed" }),
+          requestBody: Effect.succeed(Option.some(new TextEncoder().encode(form("Replayed", sentValue))))
+        })
+        assert.strictEqual(decided(decision)._tag, expected)
+      }).pipe(Effect.provide(NodeServices.layer)))
+  }
+
+  it.effect("matches binary multipart files with quoted boundaries and case-varied content types", () =>
+    Effect.gen(function*() {
+      const url = "https://shop.example.com/api/upload"
+      const form = (boundary: string) =>
+        new Uint8Array([
+          ...new TextEncoder().encode(
+            `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="data.bin"\r\n\r\n`
+          ),
+          0,
+          255,
+          254,
+          ...new TextEncoder().encode(`\r\n--${boundary}--\r\n`)
+        ])
+      write("multipart-request.bin", form("Recorded"))
+      const each = entry("POST", url, { status: 200, text: "done" })
+      const handler = yield* Route.fromHar(write(
+        "multipart-file.har",
+        harOf([{
+          ...each,
+          request: {
+            ...each.request,
+            headers: [{ name: "Content-Type", value: "Multipart/Form-Data; BOUNDARY=\"Recorded\"" }],
+            postData: { mimeType: "application/octet-stream", _file: "multipart-request.bin" }
+          }
+        }])
+      ))
+      for (
+        const [type, expected] of [
+          ["MULTIPART/FORM-DATA; Boundary=\"Replayed\"", "Fulfill"],
+          ["application/octet-stream; boundary=\"Replayed\"", "Abort"],
+          ["multipart/form-data", "Abort"]
+        ] as const
+      ) {
+        const decision = yield* handler({
+          phase: "request",
+          request: request("POST", url, { "content-type": type }),
+          requestBody: Effect.succeed(Option.some(form("Replayed")))
+        })
+        assert.strictEqual(decided(decision)._tag, expected)
+      }
+    }).pipe(Effect.provide(NodeServices.layer)))
+
   it.effect("matches a body that isn't multipart only byte for byte", () =>
     Effect.gen(function*() {
       const url = "https://shop.example.com/api/upload"
