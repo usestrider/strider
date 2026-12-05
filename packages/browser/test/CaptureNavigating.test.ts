@@ -1,8 +1,9 @@
 /** When a trace's capture of a document gives up: once a navigation to a new document is under way in its frame. */
 import { assert, describe, it } from "@effect/vitest"
-import type { PageNavigation, Target, Url, UserContext } from "@usestrider/browser"
+import { type PageNavigation, Target, type Url, type UserContext } from "@usestrider/browser"
 import * as Effect from "effect/Effect"
 import * as Option from "effect/Option"
+import * as Stream from "effect/Stream"
 import type * as Adapter from "../src/internal/adapter.ts"
 import * as Capture from "../src/internal/capture.ts"
 import * as Fold from "../src/internal/fold.ts"
@@ -21,11 +22,11 @@ const setup = Effect.fnUntraced(function*() {
     url: "about:blank" as Url.Url
   })
   const entry = Option.getOrThrow(fold.page(page))
-  const start = (navigation: string, initiatedAs: Adapter.InitiatedAs) =>
+  const start = (navigation: string, initiatedAs: Adapter.InitiatedAs, navigable = page) =>
     fold.sink({
       _tag: "NavigationStarted",
       navigation: navigation as PageNavigation.Id,
-      navigable: page,
+      navigable,
       url: "https://example.com/next" as Url.Url,
       initiatedAs
     })
@@ -38,7 +39,7 @@ const setup = Effect.fnUntraced(function*() {
     })
   const navigating = (at: Target.NavigableId) =>
     Effect.map(entry.state.get, (state) => Capture.navigating(state, page, at))
-  return { start, end, navigating }
+  return { start, end, navigating, fold, entry }
 })
 
 describe("a capture's frame being replaced", () => {
@@ -64,5 +65,40 @@ describe("a capture's frame being replaced", () => {
       yield* start("fragment", "fragment")
       yield* start("pushed", "historyApi")
       assert.isFalse(yield* navigating(page))
+    }))
+
+  it.effect("emits the current pending navigation to a new state subscriber", () =>
+    Effect.gen(function*() {
+      const { entry, start } = yield* setup()
+      yield* start("pending", "crossDocument")
+      const state = Option.getOrThrow(yield* Stream.runHead(entry.state.changes))
+      assert.isTrue(Capture.navigating(state, page, page))
+    }))
+
+  it.effect("forgets pending navigations when a frame is detached", () =>
+    Effect.gen(function*() {
+      const { entry, fold, start } = yield* setup()
+      yield* fold.sink({ _tag: "FrameAdded", frame, parent: page, page })
+      yield* start("pending", "crossDocument", frame)
+      yield* fold.sink({
+        _tag: "NavigableRemoved",
+        navigable: frame,
+        reason: new Target.FrameDetached({}),
+        evidence: "test"
+      })
+      assert.deepStrictEqual((yield* entry.state.get).navigating, [])
+    }))
+
+  it.effect("forgets pending navigations when the page closes", () =>
+    Effect.gen(function*() {
+      const { entry, fold, start } = yield* setup()
+      yield* start("pending", "crossDocument")
+      yield* fold.sink({
+        _tag: "NavigableRemoved",
+        navigable: page,
+        reason: new Target.PageClosed({ by: "command" }),
+        evidence: "test"
+      })
+      assert.deepStrictEqual((yield* entry.state.get).navigating, [])
     }))
 })
