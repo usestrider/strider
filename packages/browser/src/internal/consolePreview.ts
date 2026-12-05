@@ -78,6 +78,14 @@ const element = (name: string, id: string | undefined, classes: string | undefin
   name + (id === undefined || id === "" ? "" : `#${id}`) +
   (classes ?? "").split(/\s+/).filter((each) => each !== "").map((each) => `.${each}`).join("")
 
+/**
+ * An error's description without its stack. V8 describes an error as its stack, `Name: message` and then a line for
+ * each frame (`    at …`), and inside a preview abbreviates the description with `…`, which can cut a frame's line
+ * short. WebKit's description has no stack.
+ */
+const withoutStack = (description: string) =>
+  description.replace(/(?:\n {4}at .*)*(?:\n {4}at .*|\n {0,4}(?:at?)?…)$/, "")
+
 const holes = (count: number) => count === 1 ? ["empty"] : count > 1 ? [`empty x ${count}`] : []
 
 /** A value inside a preview: a string quoted, an object as its class. */
@@ -87,6 +95,7 @@ const nested = (property: PreviewProperty): string => {
   if (property.type !== "object") return property.value ?? property.type
   if (property.subtype === "null") return "null"
   const text = property.value ?? property.valuePreview?.description ?? "Object"
+  if (property.subtype === "error") return withoutStack(text)
   if (property.subtype === "array") return sized(text, property.valuePreview?.size)
   return property.subtype === "node" ? nodeName(text) : text
 }
@@ -101,6 +110,8 @@ const entry = (preview: Preview): string =>
     ? sized(preview.description ?? "Array", preview.size)
     : preview.subtype === "null"
     ? "null"
+    : preview.subtype === "error"
+    ? withoutStack(preview.description ?? "Error")
     : preview.description ?? preview.type
 
 const array = (preview: Preview, length: number | undefined): string => {
@@ -142,6 +153,7 @@ export const remote = (value: Remote): string => {
   const description = value.description ?? value.className ?? "Object"
   const preview = value.preview
   if (value.subtype === "node") return nodeName(description)
+  if (value.subtype === "error") return withoutStack(description)
   if (preview === undefined) return description
   if (value.subtype === "array") return array(preview, sizeOf(description, value.size ?? preview.size))
   if (value.subtype === "map" || value.subtype === "set") {

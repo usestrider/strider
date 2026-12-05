@@ -71,6 +71,66 @@ describe("ConsolePreview.remote", () => {
       "#text"
     )
   })
+  it("renders an Error as its name and whole message, without V8's stack, nested ones included", () => {
+    const stack = "Error: boom\nsecond line\n    at f (http://x/a.js:1:2)\n    at http://x/a.js:3:4"
+    assert.strictEqual(
+      ConsolePreview.remote({ type: "object", subtype: "error", className: "Error", description: stack }),
+      "Error: boom\nsecond line"
+    )
+    // WebKit's description has no stack
+    assert.strictEqual(
+      ConsolePreview.remote({ type: "object", subtype: "error", className: "Error", description: "Error: boom" }),
+      "Error: boom"
+    )
+    // V8 abbreviates a nested description with `…`, which can cut a frame's line short
+    const error = (value: string): ConsolePreview.PreviewProperty => ({
+      name: "0",
+      type: "object",
+      subtype: "error",
+      value
+    })
+    assert.strictEqual(
+      ConsolePreview.remote({
+        type: "object",
+        subtype: "array",
+        className: "Array",
+        description: "Array(1)",
+        preview: { type: "object", subtype: "array", overflow: false, properties: [error(stack)] }
+      }),
+      "[Error: boom\nsecond line]"
+    )
+    assert.strictEqual(
+      ConsolePreview.remote({
+        type: "object",
+        className: "Object",
+        description: "Object",
+        preview: {
+          type: "object",
+          overflow: false,
+          properties: [{ ...error("TypeError: a\n  …"), name: "a" }, {
+            ...error("Error: b\n    at http://x…"),
+            name: "b"
+          }]
+        }
+      }),
+      "{a: TypeError: a, b: Error: b}"
+    )
+    assert.strictEqual(
+      ConsolePreview.remote({
+        type: "object",
+        subtype: "set",
+        className: "Set",
+        description: "Set(1)",
+        preview: {
+          type: "object",
+          subtype: "set",
+          overflow: false,
+          entries: [{ value: { type: "object", subtype: "error", description: "RangeError: c\n    at g (x:1:1)" } }]
+        }
+      }),
+      "Set(1) {RangeError: c}"
+    )
+  })
 })
 
 describe("ConsolePreview.serialized", () => {
