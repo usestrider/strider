@@ -449,13 +449,13 @@ export const evaluate = Effect.fnUntraced(function*(state: State, id: L1Target.R
         target: { realm: reply.realm }
       }))))
     }
+    // A thrown value that isn't an Error has no stack, as in the page
+    const frames = details.exception.type === "error" ? ownFrames(call, details.stackTrace.callFrames) : []
     return {
       _tag: "Exception",
       text: details.text,
       exception: toRemote(state, details.exception, realm, false),
-      stack: details.exception.type === "error"
-        ? Option.some(Kit.v8Stack(details.text, Kit.stackFrames(ownFrames(call, details.stackTrace.callFrames), 0)))
-        : Option.none()
+      stack: frames.length === 0 ? Option.none() : Option.some(Kit.v8Stack(details.text, Kit.stackFrames(frames, 0)))
     } satisfies Adapter.RemoteResult
   }
   return { _tag: "Value", value: toRemote(state, reply.result, realm, keep) } satisfies Adapter.RemoteResult

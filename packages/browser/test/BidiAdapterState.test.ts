@@ -4479,7 +4479,10 @@ describe("BidiAdapter state", () => {
                     realm: "R2",
                     exceptionDetails: {
                       text: "Error: boom",
-                      exception: kind === "handleless" ? { type: "error" } : { type: "error", handle: "E1" }
+                      exception: kind === "handleless" ? { type: "error" } : { type: "error", handle: "E1" },
+                      lineNumber: 0,
+                      columnNumber: 0,
+                      stackTrace: { callFrames: [] }
                     }
                   },
                 "script.disown": cleanup
