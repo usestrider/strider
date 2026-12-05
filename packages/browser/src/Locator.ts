@@ -1681,6 +1681,9 @@ export interface Locator extends ReadonlyLocator {
    *   editable element always is. If the page covered it between the checks and the input, the gesture is stopped before the page's handlers see
    *   it, and the action checks again. With `receivesPointer` disabled the gesture isn't guarded, and lands on
    *   whatever covers the element.
+   * - After the input, the click waits for the page to say whether the guard stopped the gesture, or for a navigation
+   *   to start in the page or one of its frames, whichever comes first. It doesn't wait for a navigation to finish, so
+   *   a click on a link whose server is slow to answer returns once the navigation starts.
    * - `modifiers` are pressed before the gesture and released after it. On a backend without
    *   `input.pointerModifiers`, an action with modifiers fails with `Unsupported` before anything is sent.
    *
