@@ -523,10 +523,10 @@ keeps the existing default. An optional HTTP(S) origin compares normalized schem
 Only website challenges receive this pair: CDP supplies the challenge source, and BiDi combines status, authentication headers, challenge metadata, and this request's proxy-attempt evidence. Conflicting or inconclusive evidence receives neither automatic pair; a stale
 407 is accepted as website evidence only after this request's proxy attempt, with a website header, no proxy
 header, and an explicitly empty challenge list. Passwords remain redacted until answering the
-protocol obligation. Automatic decisions are bounded to one credential submission across a native request and its whole redirect chain, even across origins; attempt
+protocol obligation. Automatic decisions, like a user auth route's credentials, are bounded to one credential submission across a native request and its whole redirect chain, even across origins; attempt
 state is kept by the native request's id from its first interception, since Chromium can challenge a request before
-it reports the request's network events, and ends with that request, the worker or frame that made it, or its page. Unconfigured requests gain no
-attempt state or interception. Stock WebKit refuses the option through its auth interception capability.
+it reports the request's network events, and ends with that request, the worker or frame that made it, or its page. Requests with neither the pair nor an auth
+route gain no attempt state or interception. Stock WebKit refuses the option through its auth interception capability.
 
 Automatic proxy authentication participates in native interception without replacing route declarations. CDP
 requires a Proxy source and matching endpoint origin; BiDi requires a 407 with a matching proxy challenge, a Proxy-Authenticate header, and no conflicting

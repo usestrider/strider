@@ -652,6 +652,9 @@ export const fromHar: (
  *
  * - An `auth` route fails with `Unsupported` on WebKit, which answers challenges only from credentials set in
  *   advance (`interception.auth`).
+ * - The credentials are submitted once across a request and its redirect chain: a later challenge on that chain,
+ *   as when the server rejects them, gets the server's response, such as its `401` page, without asking the route
+ *   again.
  * - Without an `auth` route, a challenge in a context Strider created gets the server's response, such as its `401`
  *   page, on Firefox. On Chromium a navigation fails with `net::ERR_INVALID_AUTH_CREDENTIALS` instead, unless the
  *   context was created with `cancelChallenges: true`; then a document's challenge gets the server's response,

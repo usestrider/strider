@@ -1844,9 +1844,11 @@ late successor. Stock WebKit pauses only a redirect's first hop, so there the ch
 
 Context HTTP credentials supply one default pair with an optional origin restriction; auth routes select different
 pairs for different origins. Keeping origin-specific selection in routes avoids a second routing table and keeps
-page and context route precedence explicit. User auth routes run before the configured pair, and automatic
-submission is bounded to one attempt across a native request and its whole redirect chain, including changes of origin,
-so rejection cannot create an unbounded challenge loop.
+page and context route precedence explicit. User auth routes run before the configured pair, and submission, of the
+configured pair or of an auth route's credentials, is bounded to one attempt across a native request and its whole
+redirect chain, including changes of origin, so rejection cannot create an unbounded challenge loop: a later challenge
+on the chain gets the server's response. An attempt number on the challenge, leaving the bound to each route, was
+rejected: a route that didn't check it would loop.
 The alternative of an ordered credential array is left to auth routes, which already express that selection.
 Optional interception follows [Pay for what you use](#pay-for-what-you-use).
 

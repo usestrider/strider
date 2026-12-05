@@ -276,7 +276,9 @@ const signInToStaging = Effect.fn("signInToStaging")(function*(page: Page.Page) 
 ```
 
 A challenge the route lets continue, with `Route.continue` or a handler that fails, gets the server's own response
-too; the browser's prompt never opens. On WebKit an `auth` route fails with `Unsupported`, since WebKit answers
+too; the browser's prompt never opens. A route's credentials are submitted once across a request and its redirect
+chain, as the configured pair is: if the server rejects them, or a redirect's target challenges again, the page gets
+the server's response without the route being asked again. On WebKit an `auth` route fails with `Unsupported`, since WebKit answers
 challenges only from credentials set in advance.
 
 - On Chromium, a challenge to a `fetch`, an image, or a script with no route still waits on Chromium's own prompt,

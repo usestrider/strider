@@ -1109,7 +1109,7 @@ interface ResponseChange {
 }
 declare const fulfill: (response: HttpServerResponse) => Effect<Decision<"request" | "response">>   // HttpServerResponse.json, .text, .uint8Array, .stream, .file
 declare const abort: (reason?: AbortReason | undefined) => Effect<Decision<"request" | "response">>   // default "failed"; another reason is CDP's
-declare const provideCredentials: (credentials: { username: string; password: Redacted<string> }) => Effect<Decision<"auth">>
+declare const provideCredentials: (credentials: { username: string; password: Redacted<string> }) => Effect<Decision<"auth">>   // once across a request and its redirect chain; a later challenge gets the server's response
 declare const fromHar: (path: FilePath.Local | string, options?: { readonly notFound?: "abort" | "fallthrough" | undefined } | undefined) =>
   Effect<Handler<never, never, "request">, Har.HarError, FileSystem>   // reads the HAR now; default notFound "abort"
 // HAR recording: Recordings, below
