@@ -97,15 +97,24 @@ export const argsFor = (options: Settings, userDataDir: string, debugging: "pipe
 ]
 
 /**
- * The switches that name the profile directory, which a launch passes of its own. Chromium reads a switch with one
- * dash as with two, and only the last copy of one.
+ * Chromium's command line: it trims ASCII whitespace from each argument, reads a switch with one dash as with two,
+ * takes a switch's value only after `=`, reads only the last copy of a switch, and stops at `--`. A launch manages
+ * the profile directory.
  */
-export const ownedSwitches: ReadonlyArray<Launch.OwnedSwitches> = [{
-  switches: ["--user-data-dir", "-user-data-dir"],
+export const commandLine: Launch.CommandLine = {
   ignoreCase: false,
-  sets: "the profile directory",
-  option: "userDataDir"
-}]
+  trims: true,
+  terminator: true,
+  valued: [],
+  owned: [{ switches: ["--user-data-dir", "-user-data-dir"], sets: "the profile directory", option: "userDataDir" }]
+}
+
+/** Checks the caller's arguments, the launch profile's and then `args`, in the order the launch passes them. */
+const checkArgs = (options: Settings) =>
+  Launch.checkArgs([
+    { input: "profile", args: options.profileArgs },
+    { input: "args", args: options.args }
+  ], commandLine)
 
 /** Launches over the pipe. */
 export const launch: (
@@ -115,7 +124,7 @@ export const launch: (
   Browser.BrowserError,
   Scope.Scope | FileSystem.FileSystem | ChildProcessSpawner.ChildProcessSpawner
 > = Effect.fnUntraced(function*(options: Options) {
-  yield* Launch.checkArgs(options.args, ownedSwitches)
+  yield* checkArgs(options)
   const path = yield* Launch.executable(options.executablePath)
   const userDataDir = yield* Launch.profileDirectory(options, "strider-chromium-")
   const args = argsFor(options, userDataDir, "pipe")
@@ -136,7 +145,7 @@ export const launch: (
 export const launchWithPort = Effect.fnUntraced(function*(
   options: Options & { readonly timeout?: Duration.Input | undefined }
 ) {
-  yield* Launch.checkArgs(options.args, ownedSwitches)
+  yield* checkArgs(options)
   const path = yield* Launch.executable(options.executablePath)
   const userDataDir = yield* Launch.profileDirectory(options, "strider-chromium-")
   const previous = yield* DevToolsActivePort.snapshot(userDataDir).pipe(

@@ -58,15 +58,72 @@ export const automationArguments = (executablePath: string): Option.Option<Reado
   executablePath.split(/[\\/]/).at(-1) === "MiniBrowser" ? Option.some(["--automation"]) : Option.none()
 
 /**
- * The switch that names the profile directory, which a launch sets of its own, through the process's XDG
- * directories.
+ * MiniBrowser's command line, which GLib parses: it stops at `--`, and an option that takes a value and isn't given
+ * one with `=` takes the next argument, whatever it is. WebKitGTK 2.54.1's options that do, every one its
+ * `--help-all` lists that the argument after it fills. A launch manages the profile directory, through the
+ * process's XDG directories, which `--profile-dir` would replace.
  */
-export const ownedSwitches: ReadonlyArray<Launch.OwnedSwitches> = [{
-  switches: ["--profile-dir"],
+export const commandLine: Launch.CommandLine = {
   ignoreCase: false,
-  sets: "the profile directory",
-  option: "userDataDir"
-}]
+  trims: false,
+  terminator: true,
+  valued: [
+    "--gst-debug-level",
+    "--gst-debug",
+    "--gst-debug-color-mode",
+    "--gst-plugin-path",
+    "--gst-plugin-load",
+    "--auto-load-images",
+    "--load-icons-ignoring-image-load-setting",
+    "--javascript-can-open-windows-automatically",
+    "--default-font-family",
+    "--monospace-font-family",
+    "--serif-font-family",
+    "--sans-serif-font-family",
+    "--cursive-font-family",
+    "--fantasy-font-family",
+    "--pictograph-font-family",
+    "--math-font-family",
+    "--default-charset",
+    "--print-backgrounds",
+    "--allow-modal-dialogs",
+    "--zoom-text-only",
+    "--javascript-can-access-clipboard",
+    "--media-playback-requires-user-gesture",
+    "--media-playback-allows-inline",
+    "--draw-compositing-indicators",
+    "--user-agent",
+    "--allow-file-access-from-file-urls",
+    "--allow-universal-access-from-file-urls",
+    "--allow-top-navigation-to-data-urls",
+    "--hardware-acceleration-policy",
+    "--media-content-types-requiring-hardware-support",
+    "--disable-web-security",
+    "--webrtc-udp-ports-range",
+    "-F",
+    "--features",
+    "--autoplay-policy",
+    "--bg-color",
+    "-s",
+    "--session-file",
+    "-g",
+    "--geometry",
+    "--profile-dir",
+    "-c",
+    "--cookies-file",
+    "--cookies-policy",
+    "--proxy",
+    "--ignore-host",
+    "--content-filter",
+    "--user-script-at-start",
+    "--user-script-at-end",
+    "-t",
+    "--time-zone",
+    "-C",
+    "--config"
+  ],
+  owned: [{ switches: ["--profile-dir"], sets: "the profile directory", option: "userDataDir" }]
+}
 
 /** A proxy stock WebKit's process can't take, as a context created with it can't have it either. */
 export const refuseProxy = (proxy: Adapter.ProxyOptions): Reason.Unsupported | undefined =>
@@ -706,7 +763,7 @@ export const start: (
       hint: "Its window opens where DISPLAY or WAYLAND_DISPLAY says; give it one, such as Xvfb's"
     }, "check the options")
   }
-  yield* Launch.checkArgs(settings.args, ownedSwitches)
+  yield* Launch.checkArgs([{ input: "args", args: settings.args }], commandLine)
   const scope = yield* Effect.scope
   const context = yield* Effect.context<
     FileSystem.FileSystem | ChildProcessSpawner.ChildProcessSpawner | SocketConnector.SocketConnector

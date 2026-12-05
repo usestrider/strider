@@ -121,36 +121,66 @@ export const executable = Effect.fnUntraced(function*(executablePath: string | u
 })
 
 /**
- * Switches a launch passes of its own, which the caller's `args` can't also name: the browser would read only one
+ * Switches a launch manages itself, which the caller's arguments can't also name: the browser would read only one
  * copy, so the caller's would be dropped or the launch's own replaced without a word.
  */
 export interface OwnedSwitches {
   /** Each switch as the browser reads it, with its dashes, such as `--user-data-dir`. */
   readonly switches: ReadonlyArray<string>
-  /** Whether the browser reads a switch in any case, as Firefox does. */
-  readonly ignoreCase: boolean
   /** What the switches set, such as "the profile directory". */
   readonly sets: string
   /** The launch option that sets it instead. */
   readonly option: string
 }
 
+/** How a browser reads its command line, as far as finding a switch in it needs. */
+export interface CommandLine {
+  /** Whether the browser reads a switch in any case, as Firefox does. */
+  readonly ignoreCase: boolean
+  /** Whether the browser trims ASCII whitespace from an argument before reading it, as Chromium does. */
+  readonly trims: boolean
+  /** Whether `--` ends the switches, so every argument after it is an operand. */
+  readonly terminator: boolean
+  /** The switches whose value is the next argument when not given with `=`, which is then never a switch itself. */
+  readonly valued: ReadonlyArray<string>
+  readonly owned: ReadonlyArray<OwnedSwitches>
+}
+
+/** Arguments a launch passes, under the launch option they came from. */
+export interface Arguments {
+  readonly input: string
+  readonly args: ReadonlyArray<string> | undefined
+}
+
+const asciiWhitespace = /^[\t\n\v\f\r ]+|[\t\n\v\f\r ]+$/g
+
 /**
- * Checks the caller's `args` before anything starts, refusing one that names a switch the launch passes of its own,
- * whether alone, with its value as the next argument, or as `switch=value`.
+ * Checks the arguments a launch takes from its caller before anything starts, read in order as the browser reads
+ * them, refusing a switch the launch manages itself, whether alone, with its value as the next argument, or as
+ * `switch=value`. A switch's value, and every argument after a terminator, is an operand and not checked.
  */
-export const checkArgs = (args: ReadonlyArray<string> | undefined, owned: ReadonlyArray<OwnedSwitches>) => {
-  for (const arg of args ?? []) {
-    const name = arg.split("=", 1)[0]!
-    for (const { ignoreCase, option, sets, switches } of owned) {
-      const named = switches.find((owned) => ignoreCase ? owned.toLowerCase() === name.toLowerCase() : owned === name)
-      if (named !== undefined) {
-        return invalidInput({
-          input: "args",
-          expected: `no ${switches.join(" or ")} switch: the launch sets ${sets} itself`,
-          hint: `${JSON.stringify(arg)} names ${sets}, which the launch sets itself; use the ${option} option instead`
-        }, "check the arguments")
+export const checkArgs = (inputs: ReadonlyArray<Arguments>, commandLine: CommandLine) => {
+  const same = (a: string, b: string) => commandLine.ignoreCase ? a.toLowerCase() === b.toLowerCase() : a === b
+  let value = false
+  for (const { args, input } of inputs) {
+    for (const raw of args ?? []) {
+      if (value) {
+        value = false
+        continue
       }
+      const arg = commandLine.trims ? raw.replace(asciiWhitespace, "") : raw
+      if (commandLine.terminator && arg === "--") return Effect.void
+      const [name, ...rest] = arg.split("=")
+      for (const { option, sets, switches } of commandLine.owned) {
+        if (switches.some((owned) => same(owned, name!))) {
+          return invalidInput({
+            input,
+            expected: `no ${switches.join(" or ")} switch: the launch manages ${sets}`,
+            hint: `${JSON.stringify(raw)} names ${sets}, which the launch manages; use the ${option} option instead`
+          }, "check the arguments")
+        }
+      }
+      value = rest.length === 0 && commandLine.valued.some((valued) => same(valued, name!))
     }
   }
   return Effect.void

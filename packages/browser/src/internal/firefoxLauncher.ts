@@ -157,19 +157,20 @@ export const profileUserJs = (existing: string, prefs: Prefs, defaults: Prefs = 
 }
 
 /**
- * The switches that name the profile, which a launch passes of its own: `-profile`, its directory, and `-P`, one by
- * name. Firefox reads a switch with one dash or two, in any case, and only the first copy of `-profile`.
+ * Firefox's command line: it reads a switch with one dash or two, in any case. A launch manages the profile, which
+ * `-profile` names by its directory and `-P` by its name; Firefox reads only the first copy of `-profile`.
  */
-export const ownedSwitches: ReadonlyArray<Launch.OwnedSwitches> = [{
-  switches: ["-profile", "--profile", "-P", "--P"],
+export const commandLine: Launch.CommandLine = {
   ignoreCase: true,
-  sets: "the profile",
-  option: "userDataDir"
-}]
+  trims: false,
+  terminator: false,
+  valued: [],
+  owned: [{ switches: ["-profile", "--profile", "-P", "--P"], sets: "the profile", option: "userDataDir" }]
+}
 
 /** Launches Firefox and connects to its WebDriver BiDi endpoint. */
 export const launch = Effect.fnUntraced(function*(options: Options) {
-  yield* Launch.checkArgs(options.args, ownedSwitches)
+  yield* Launch.checkArgs([{ input: "args", args: options.args }], commandLine)
   const fs = yield* FileSystem.FileSystem
   const path = yield* Launch.executable(options.executablePath)
   const profile = yield* Launch.profileDirectory(options, "strider-firefox-")

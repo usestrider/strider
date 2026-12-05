@@ -2390,7 +2390,8 @@ describe("Launch profile location and environment", () => {
               executablePath: "/nowhere/chrome",
               profileArgs: ["--user-data-dir=/kept"]
             })).pipe(Effect.flip, Effect.provide(NodeSocket.layerWebSocketConstructor))
-            assert.strictEqual(error.reason._tag, "InvalidInput")
+            assert(error.reason._tag === "InvalidInput")
+            assert.strictEqual(error.reason.input, "profile")
           }))
       }
 
@@ -2431,7 +2432,8 @@ describe("Launch profile location and environment", () => {
             ["--user-data-dir=/kept"],
             ["--user-data-dir", "/kept"],
             ["-user-data-dir=/kept"],
-            ["--lang=de", "-user-data-dir", "/kept"]
+            ["--lang=de", "-user-data-dir", "/kept"],
+            ["\t--user-data-dir=/kept\n"]
           ],
           accepted: [["--profile-directory=Default"], ["--user-data-dir-like"]],
           launch: (args: ReadonlyArray<string>) =>
@@ -2457,8 +2459,14 @@ describe("Launch profile location and environment", () => {
         },
         {
           backend: "WebKit",
-          refused: [["--profile-dir=/kept"], ["--profile-dir", "/kept"]],
-          accepted: [["--private"], ["--profile-directory"]],
+          refused: [
+            ["--profile-dir=/kept"],
+            ["--profile-dir", "/kept"],
+            // A value given with = leaves the next argument a switch, and a boolean setting takes its value only so
+            ["--cookies-file=/cookies", "--profile-dir=/kept"],
+            ["--enable-javascript", "--profile-dir=/kept"]
+          ],
+          accepted: [["--private"], ["--profile-directory"], ["-c", "--profile-dir"], ["--user-agent", "--profile-dir"]],
           launch: (args: ReadonlyArray<string>) =>
             Effect.scoped(WebKitAutomation.start({ executablePath: "/nowhere/MiniBrowser", args })).pipe(
               Effect.asVoid,
