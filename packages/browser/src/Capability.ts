@@ -230,7 +230,9 @@ export interface VideoOptions {
  */
 export interface VideoRecording {
   /**
-   * The finished file when recording ends. A writer failure fails this effect with `BackendFailure`.
+   * The finished file when recording ends: when the recording's scope closes, or before then when its page closes
+   * or the browser is closed. A writer failure, a recording that ended before its first frame, or a browser that
+   * ended before the recording stopped, fails this effect with `BackendFailure`.
    */
   readonly file: Effect.Effect<FilePath.Local, CapabilityError | Target.TargetGone | Deadline.Timeout>
 }
@@ -283,7 +285,11 @@ export const Screencast: Capability<ScreencastControl> = make("Screencast")
  * until the next frame or recording end. Closing its scope or ending its page/session closes input and waits
  * for a started writer to finish, for up to `Deadline.DefaultBudget` (30 seconds unless set) on the browser
  * clock, as read when the capability is acquired: wrap the acquisition in `Deadline.withDefaultBudget` to give a
- * slow encoder longer. A recording that receives no image fails promptly with `BackendFailure`.
+ * slow encoder longer. A recording that receives no image fails promptly with `BackendFailure`. Firefox finishes
+ * its file itself when the recording stops: when its scope closes, its page closes, or Strider closes the browser,
+ * whichever comes first. A Firefox recording that stopped before its first frame fails with
+ * `BackendFailure` and its file is removed; one whose browser ended before it stopped, as in a crash, fails the
+ * same way.
  *
  * **Gotchas**
  *

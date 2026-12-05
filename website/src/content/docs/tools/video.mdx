@@ -9,7 +9,8 @@ A video records a page into a WebM file while a scope lives, with the same call 
 ## Recording
 
 Take [`Capability.Video`](/docs/api/browser/Capability#Video) for the scope you want on film. The recording runs
-until that scope closes, and `file` completes with the file's path once the browser or writer has finished it:
+until that scope closes, or until its page or browser closes first, and `file` completes with the file's path once
+the browser or writer has finished it:
 
 ```ts
 import { Browser, Capability } from "@usestrider/browser"

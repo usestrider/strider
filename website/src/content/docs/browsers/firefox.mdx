@@ -246,7 +246,7 @@ const recordCheckout = Effect.fn("recordCheckout")(function*(page: Page.Page) {
     yield* page.getByRole("button", { name: "Pay" }).click()
     return recording
   }))
-  return yield* video.file // written once the recording's scope closes
+  return yield* video.file // written once the recording's scope, its page, or the browser closes
 })
 ```
 

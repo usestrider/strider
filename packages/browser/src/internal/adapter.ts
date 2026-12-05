@@ -1308,8 +1308,11 @@ export interface AdapterConnection {
   ) => Effect.Effect<Stream.Stream<ScreencastFrame, AdapterError>, AdapterError, Scope.Scope>
   /**
    * Records a page to a video file while the scope lives, in the options' directory or else where its context's
-   * downloads go (on WebKit, its video directory): what it returns
-   * completes with the file's path once the scope has closed and the browser has written it (`capability.video`).
+   * downloads go (on WebKit, its video directory): what it returns completes with the file's path once the
+   * recording has stopped and the file is written, or fails with `BackendFailure` when no file with a frame could
+   * be written (`capability.video`). A recording stops when the scope closes, or before then when its page ends;
+   * on Firefox, also when the connection closes the browser, which would otherwise exit leaving the file empty. A
+   * connection that ends before the recording stops fails it.
    */
   readonly video: (
     page: Target.NavigableId,
