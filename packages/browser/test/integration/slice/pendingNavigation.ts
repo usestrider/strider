@@ -8,11 +8,12 @@ import { Browser, Trace } from "@usestrider/browser"
 import * as Effect from "effect/Effect"
 import type * as Layer from "effect/Layer"
 import * as http from "node:http"
+import { supports } from "./capabilities.ts"
 
 const timeout = 60_000
 
-/** `/c` answers after two seconds; every request's start and every answer is logged in order. */
-const site = Effect.gen(function*() {
+/** `/c` answers after two seconds, after any initial visits skipped; requests and answers are logged in order. */
+const site = Effect.fnUntraced(function*(skipPending = 0) {
   const log: Array<string> = []
   let arrived: () => void = () => {}
   const pending = new Promise<void>((resolve) => arrived = resolve)
@@ -25,7 +26,7 @@ const site = Effect.gen(function*() {
       response.writeHead(200, { "content-type": "text/html", "cache-control": "no-store" })
       response.end(`<title>${path}</title>`)
     }
-    if (path === "/c") {
+    if (path === "/c" && skipPending-- <= 0) {
       arrived()
       const timer = setTimeout(() => {
         timers.delete(timer)
@@ -51,10 +52,34 @@ export const pendingNavigation = (name: string, backend: Layer.Layer<Browser.Bro
   describe(`${name} goto during a pending navigation`, () => {
     layer(backend, { excludeTestServices: true, timeout })((it) => {
       it.effect(
+        "requests the goto's URL while a cross-document history traversal is pending and a trace records",
+        () =>
+          Effect.gen(function*() {
+            if (!(yield* supports("navigation.traverse"))) return
+            const served = yield* site(1)
+            const context = yield* Browser.newContext()
+            yield* Trace.record(context, { domSnapshots: true, network: true })
+            const page = yield* context.newPage
+            yield* page.goto(`${served.origin}/c`, { waitUntil: "load" })
+            yield* page.goto(`${served.origin}/a`, { waitUntil: "load" })
+            served.log.length = 0
+            yield* page.evaluateInMainWorld(() => {
+              setTimeout(() => history.back())
+            })
+            yield* Effect.promise(() => served.pending)
+            yield* page.goto(`${served.origin}/b`)
+            assert.deepStrictEqual(served.log.filter((entry) => !entry.endsWith("/favicon.ico")).slice(0, 2), [
+              "started /c",
+              "started /b"
+            ])
+          }).pipe(Effect.scoped),
+        timeout
+      )
+      it.effect(
         "requests the goto's URL without waiting for the pending navigation's response, while a trace records",
         () =>
           Effect.gen(function*() {
-            const served = yield* site
+            const served = yield* site()
             const context = yield* Browser.newContext()
             yield* Trace.record(context, { domSnapshots: true, network: true })
             const page = yield* context.newPage
