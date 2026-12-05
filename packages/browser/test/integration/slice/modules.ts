@@ -231,7 +231,7 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
           Effect.gen(function*() {
             if (yield* refused("downloads", (page) => Download.next(page))) return
             const { url } = yield* fixture((origin) =>
-              `<a href="/download" target="_blank">Export</a>${
+              `<a href="/download" target="_blank">Export</a><a href="/download" target="_blank" rel="noopener">Export without opener</a>${
                 button("Export by script", "window.open('/download')")
               }` +
               `<a href="${fixtureUrl(origin, `<a href="/download">Export here</a>`)}" target="_blank">Open</a>`
@@ -239,7 +239,7 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
             yield* Effect.scoped(Effect.gen(function*() {
               const page = yield* Browser.newPage()
               yield* page.goto(url)
-              for (const name of ["Export", "Export by script"]) {
+              for (const name of ["Export", "Export by script", "Export without opener"]) {
                 const download = yield* Download.next(page)
                 yield* page.getByText(name, { exact: true }).click()
                 const file = yield* download
@@ -260,6 +260,26 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
           }),
         timeout
       )
+
+      it.effect("keeps a later download on an already open blank popup", () =>
+        Effect.gen(function*() {
+          if (yield* refused("downloads", (page) => Download.next(page))) return
+          const { url } = yield* fixture(() => button("Open blank", "window.open()"))
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* Browser.newPage()
+            yield* page.goto(url)
+            const opened = yield* Popup.next(page)
+            yield* page.getByText("Open blank").click()
+            const popup = yield* (yield* opened).control
+            assert.strictEqual(yield* popup.url, "about:blank")
+            const download = yield* Download.next(page.context)
+            const navigation = yield* popup.goto(new URL("/download", url).href, { accept: ["download"] })
+            assert.strictEqual(navigation._tag, "BecameDownload")
+            const file = yield* download
+            yield* file.finished
+            assert.isTrue(file.page === popup, "an already open blank popup keeps its download")
+          }))
+        }), timeout)
 
       it.effect("deletes a download's file, and refuses to read it after", () =>
         Effect.gen(function*() {
