@@ -248,6 +248,19 @@ describe("evaluation results are what arrives", () => {
     expect<JSHandle.Serialized<Point>>().type.toBe<{ readonly x: number }>()
   })
 
+  it("a user class matching EventTarget still arrives as its data", () => {
+    class UserEvents {
+      readonly count = 1
+      addEventListener() {}
+      removeEventListener() {}
+      dispatchEvent() {
+        return true
+      }
+    }
+    expect<UserEvents>().type.toBeAssignableTo<EventTarget>()
+    expect<JSHandle.Serialized<UserEvents>>().type.toBe<{ readonly count: 1 }>()
+  })
+
   it("DOM nodes don't cross by value", () => {
     expect<JSHandle.Serialized<HTMLElement>>().type.toBe<
       JSHandle.NotSerializable<"DOM nodes don't cross by value; use evaluateHandle">
@@ -261,5 +274,6 @@ describe("evaluation results are what arrives", () => {
     expect<JSHandle.Serialized<{ readonly url: URL }>>().type.toBe<{ readonly url: Refused }>()
     expect<JSHandle.Serialized<Array<PerformanceMeasure>>>().type.toBe<Array<Refused>>()
     expect<JSHandle.Serialized<Performance>>().type.toBe<Refused>()
+    expect<JSHandle.Serialized<URLSearchParams>>().type.toBe<Refused>()
   })
 })

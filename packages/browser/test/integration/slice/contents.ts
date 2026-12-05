@@ -2110,6 +2110,9 @@ export const contents = (
             const url = yield* refusal(() => ({ url: new URL("https://example.com/") as unknown }))
             assert.strictEqual(url.path, "result.url")
             assert.include(url.hint, "Built-in browser objects")
+            const params = yield* refusal(() => new URLSearchParams("x=1") as unknown)
+            assert.strictEqual(params.path, "result")
+            assert.include(params.hint, "Built-in browser objects")
             const measure = yield* refusal(() => {
               performance.mark("start")
               performance.measure("measure", "start")
@@ -2125,6 +2128,25 @@ export const contents = (
               return value
             })
             assert.include(deep.hint, "nested deeper")
+          }))
+        }), timeout)
+
+      it.effect("serializes a user event class as its data", () =>
+        Effect.gen(function*() {
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            const plain = yield* page.evaluateInMainWorld(() => {
+              class UserEvents {
+                readonly count = 1
+                addEventListener() {}
+                removeEventListener() {}
+                dispatchEvent() {
+                  return true
+                }
+              }
+              return new UserEvents() as unknown
+            })
+            assert.deepStrictEqual(plain, { count: 1 })
           }))
         }), timeout)
 
@@ -2472,7 +2494,13 @@ export const contents = (
             )
             assert.strictEqual(String(node), `JSHandle(${node.realm} node <p>)`)
             assert.strictEqual(String(secret), `JSHandle(${secret.realm} object)`)
-            if (yield* isolatedRefused(page.locator("#x").evaluateHandle((element) => element))) return
+            if (
+              yield* isolatedRefused(
+                page.locator("#x").evaluateHandle((element) => element)
+              )
+            ) {
+              return
+            }
             const handle = yield* page.locator("#x").evaluateHandle(
               (element, suffix: string) => ({ id: element.id + suffix, element }),
               "!"
