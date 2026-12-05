@@ -20,6 +20,7 @@ import {
   NetworkResponse,
   Operation,
   Page,
+  PageNavigation,
   Route,
   Trace
 } from "@usestrider/browser"
@@ -234,6 +235,25 @@ export const recordings = (name: string, backend: Layer.Layer<Browser.Browser, u
           yield* page.goto(`${origin}/csp`)
           yield* blockedScript(name, page, `http://localhost:${new URL(origin).port}/script?js=1`, "csp")
         })))
+
+      if (name === "Chromium") {
+        it.effect("reports a CSP-blocked frame navigation with its reason", () =>
+          Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            const { origin } = yield* site
+            yield* page.goto(`${origin}/strict-csp`)
+            const url = `${origin}/child?blocked-navigation`
+            const navigation = yield* PageNavigation.next(page, { url, frames: "all" })
+            yield* page.evaluateInMainWorld((src) => {
+              const frame = document.createElement("iframe")
+              frame.src = src
+              document.body.append(frame)
+            }, url)
+            const error = yield* navigation.pipe(Effect.flip)
+            assert(Page.isPageError(error), String(error))
+            assert.deepInclude(error.reason, { _tag: "NavigationFailed", netError: "net::ERR_BLOCKED_BY_CSP" })
+          })))
+      }
 
       it.effect("reports an HTTPS page's script over plain HTTP as failed, with its reason", () =>
         Effect.scoped(Effect.gen(function*() {
