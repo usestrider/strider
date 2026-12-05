@@ -236,10 +236,13 @@ const toAdapter = (
       case "Abort":
         return { _tag: "Fail", error: data.reason }
       case "ProvideCredentials":
+        // Submitted once across a request and its redirect chain, as the configured pair is: a later challenge on
+        // the chain gets the server's response, so a rejected pair can't loop
         return {
           _tag: "ProvideCredentials",
           username: data.username,
-          password: Redacted.value(data.password)
+          password: Redacted.value(data.password),
+          once: true
         }
     }
   })
