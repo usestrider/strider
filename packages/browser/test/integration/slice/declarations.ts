@@ -2382,6 +2382,44 @@ export const declarations = (
           }))
         }), timeout)
 
+      it.effect("lets an every-origin loopback denial override a local network grant for one origin", () =>
+        Effect.gen(function*() {
+          if (!(yield* supports("permissions.localNetwork")) || !(yield* supports("permissions.anyOrigin"))) {
+            return
+          }
+          const { origin } = yield* site
+          const query = "return navigator.permissions.query({ name: 'loopback-network' }).then((p) => p.state)"
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.context.grant(["local-network-access"], { origin })
+            assert.strictEqual(yield* run(page, origin, query), "granted")
+            const denied = yield* page.context.deny(["loopback-network"])
+            assert.strictEqual(yield* run(page, origin, query), "denied")
+            yield* denied.remove
+            assert.strictEqual(yield* run(page, origin, query), "granted")
+          }))
+        }), timeout)
+
+      it.effect("preserves the latest every-origin local network grant when permissions are replayed", () =>
+        Effect.gen(function*() {
+          if (!(yield* supports("permissions.localNetwork")) || !(yield* supports("permissions.anyOrigin"))) {
+            return
+          }
+          const { origin } = yield* site
+          const query = "return navigator.permissions.query({ name: 'loopback-network' }).then((p) => p.state)"
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.context.grant(["local-network-access"], { origin })
+            yield* page.context.deny(["loopback-network"], { origin })
+            yield* page.context.grant(["local-network-access"])
+            assert.strictEqual(yield* run(page, origin, query), "granted")
+            // Removing an empty declaration must leave every permission as it was.
+            const empty = yield* page.context.grant([])
+            yield* empty.remove
+            assert.strictEqual(yield* run(page, origin, query), "granted")
+          }))
+        }), timeout)
+
       // ── Content Security Policy ──
 
       it.effect(
