@@ -4361,6 +4361,44 @@ describe("CDP carried header lifetime", () => {
     }))
 })
 
+describe("CDP document handover authentication lifetime", () => {
+  it.effect("releases the parent's proxy record when the handed-over request finishes", () =>
+    Effect.gen(function*() {
+      const { state, page, target } = yield* withPage()
+      const frame = Tree.newFrame({
+        frameId: "F1",
+        id: state.ids.navigable(),
+        page,
+        parent: state.frames.get("T1")!,
+        owner: target
+      })
+      state.frames.set("F1", frame)
+      state.navigables.set(frame.id, frame)
+      const handlers = Network.register(Kit.handlers<State.Event>())
+      handlers.apply("Network.requestWillBeSent", {
+        ...sent("http://localhost/child"),
+        type: "Document",
+        frameId: "F1"
+      }, { state, target })
+      target.proxyAuth = new Map([["fetch-id", { networkId: "R1", attempted: true }]])
+      const child: State.TargetEntry = {
+        ...target,
+        kind: "iframe",
+        targetId: "F1",
+        frame,
+        page,
+        session: { ...session, key: "child" } as ProtocolClient.Session,
+        proxyAuth: undefined
+      }
+      Network.handOver(state, child)
+      handlers.apply("Network.loadingFinished", { requestId: "R1", timestamp: 1, encodedDataLength: 10 }, {
+        state,
+        target: child
+      })
+      assert.strictEqual(target.proxyAuth.size, 0)
+    }))
+})
+
 describe("CDP response body chunks", () => {
   for (const durable of [false, true]) {
     it.effect(`orders chunks racing the command reply and releases the listener (durable: ${durable})`, () =>

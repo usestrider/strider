@@ -1,6 +1,6 @@
 /** Response bodies read as a stream of chunks through the public API. */
 import { assert, describe, layer } from "@effect/vitest"
-import { type Browser, NetworkResponse, type Page } from "@usestrider/browser"
+import { type Browser, Expect, NetworkResponse, type Page } from "@usestrider/browser"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
@@ -14,11 +14,22 @@ import { supports } from "./capabilities.ts"
 import * as SharedContext from "./sharedContext.ts"
 
 const timeout = 60_000
+const documentPrefix = `<!doctype html><!--${" ".repeat(4096)}--><p>first</p>`
 const site = Effect.gen(function*() {
   const releases = new Map<string, () => void>()
   const writes = new Map<string, (text: string) => void>()
   const server = http.createServer((request, response) => {
-    if (request.url === "/held" || request.url === "/broken") {
+    if (request.url?.startsWith("/redirect?")) {
+      response.writeHead(302, { location: new URL(request.url, "http://localhost").searchParams.get("to")! })
+      response.end()
+    } else if (request.url === "/document-held" || request.url === "/document-broken") {
+      response.writeHead(200, { "content-type": "text/html", "cache-control": "no-store" })
+      response.write(documentPrefix)
+      releases.set(
+        request.url,
+        request.url === "/document-broken" ? () => response.destroy() : () => response.end("last")
+      )
+    } else if (request.url === "/held" || request.url === "/broken") {
       response.writeHead(200, { "content-type": "text/plain", "cache-control": "no-store" })
       response.write("first")
       writes.set(request.url, (text) => {
@@ -39,7 +50,7 @@ const site = Effect.gen(function*() {
       server.close()
     })
   )
-  yield* Effect.promise(() => new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve)))
+  yield* Effect.promise(() => new Promise<void>((resolve) => server.listen(0, "0.0.0.0", resolve)))
   const address = server.address()
   assert(address !== null && typeof address !== "string")
   return {
@@ -288,6 +299,76 @@ export const responseStreams = (name: string, backend: Layer.Layer<Browser.Brows
           }),
         timeout
       )
+
+      if (name === "Chromium") {
+        for (const destination of ["other site", "parent", "redirect to parent"] as const) {
+          it.effect(`decodes an iframe document after handover to ${destination}`, () =>
+            Effect.gen(function*() {
+              const { page, served } = yield* open()
+              const child = served.origin.replace("127.0.0.1", "localhost")
+              const initial = yield* NetworkResponse.next(page, { url: `${child}/initial`, body: (m) => m.text })
+              yield* page.evaluateInMainWorld((url) => {
+                const frame = document.createElement("iframe")
+                frame.src = url
+                document.body.append(frame)
+              }, `${child}/initial`)
+              yield* initial
+              const final = destination === "other site"
+                ? `${served.origin.replace("127.0.0.1", "127.0.0.2")}/final`
+                : `${served.origin}/final`
+              const next = yield* NetworkResponse.next(page, { url: final, body: (m) => m.text })
+              yield* page.evaluateInMainWorld((url) => {
+                document.querySelector("iframe")!.src = url
+              }, destination === "redirect to parent" ? `${child}/redirect?to=${encodeURIComponent(final)}` : final)
+              assert.include((yield* next).body, "<title>/final</title>")
+            }), timeout)
+        }
+
+        it.effect("streams an iframe document immediately on its response", () =>
+          Effect.gen(function*() {
+            const { page, served } = yield* open()
+            const url = served.origin.replace("127.0.0.1", "localhost") + "/document-held"
+            const next = yield* NetworkResponse.next(page, { url, body: "stream" })
+            yield* page.evaluateInMainWorld((url) => {
+              const frame = document.createElement("iframe")
+              frame.src = url
+              document.body.append(frame)
+            }, url)
+            const response = yield* next
+            yield* Effect.addFinalizer(() => Effect.sync(() => served.release("/document-held")))
+            const first = yield* Deferred.make<void>()
+            const reading = yield* response.body.pipe(
+              Stream.tap(() => Deferred.succeed(first, undefined)),
+              Stream.runCollect,
+              Effect.forkScoped
+            )
+            yield* Deferred.await(first).pipe(
+              Effect.raceFirst(Fiber.join(reading).pipe(Effect.asVoid)),
+              Effect.timeout("5 seconds")
+            )
+            served.release("/document-held")
+            assert.strictEqual(decode(yield* Fiber.join(reading)), documentPrefix + "last")
+          }), timeout)
+
+        it.effect("reports a failed iframe document body after handover", () =>
+          Effect.gen(function*() {
+            const { page, served } = yield* open()
+            const url = served.origin.replace("127.0.0.1", "localhost") + "/document-broken"
+            const next = yield* NetworkResponse.next(page, { url, body: (m) => m.text })
+            yield* page.evaluateInMainWorld((url) => {
+              const frame = document.createElement("iframe")
+              frame.src = url
+              document.body.append(frame)
+            }, url)
+            yield* Effect.addFinalizer(() => Effect.sync(() => served.release("/document-broken")))
+            // Reading the child document proves that it committed in its own process before the connection fails.
+            yield* page.frame(page.locator("iframe")).locator("p").pipe(Expect.toHaveText("first"))
+            served.release("/document-broken")
+            const error = yield* next.pipe(Effect.flip)
+            assert(NetworkResponse.isResponseError(error))
+            assert.deepInclude(error.reason, { _tag: "BodyUnavailable", why: "failed" })
+          }), timeout)
+      }
 
       it.effect(
         "decodes the body of a cross-site iframe's document",
