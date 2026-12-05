@@ -4,6 +4,15 @@ import * as HeaderFields from "../src/internal/headerFields.ts"
 const field = (name: string, value: string) => ({ name, value })
 
 describe("HeaderFields", () => {
+  it("keeps header names that also name Object prototype properties", () => {
+    const headers = HeaderFields.headersOf([
+      field("constructor", "first"),
+      field("Constructor", "second"),
+      field("__proto__", "ordinary value")
+    ])
+    assert.deepStrictEqual(Object.entries(headers), [["constructor", "first, second"], ["__proto__", "ordinary value"]])
+  })
+
   it("joins a name's repeats, in any case, in order: Set-Cookie with a newline, others with commas", () => {
     const headers = HeaderFields.headersOf([
       field("X-Dup", "v1"),

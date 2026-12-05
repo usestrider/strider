@@ -5,6 +5,7 @@ import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Headers from "effect/http/Headers"
+import * as Inspectable from "effect/Inspectable"
 import * as Option from "effect/Option"
 import * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
@@ -12,6 +13,7 @@ import * as Access from "../src/internal/access.ts"
 import type * as Adapter from "../src/internal/adapter.ts"
 import * as Events from "../src/internal/events.ts"
 import * as Handles from "../src/internal/handles.ts"
+import * as HeaderFields from "../src/internal/headerFields.ts"
 import type * as Model from "../src/internal/model.ts"
 import type * as Runtime from "../src/internal/runtime.ts"
 
@@ -34,7 +36,8 @@ const setup = (
   body: Effect.Effect<unknown, never>,
   grant: Option.Option<Access.Grant>,
   channel = Events.make<Model.ResponseEvent>({ _tag: "Browser" }, () => 10),
-  responseBodyChunks?: Adapter.AdapterConnection["responseBodyChunks"]
+  responseBodyChunks?: Adapter.AdapterConnection["responseBodyChunks"],
+  observedResponse = response
 ) => {
   const declarations: Array<Adapter.Declaration> = []
   let released = 0
@@ -63,12 +66,34 @@ const setup = (
       end,
       { _tag: "Finished", transferBytes: Option.some(1), bodyBytes: Option.some(1) } as Model.HopEnd
     )
-    Events.publish(channel, { response, hop: { request: { method: "GET" }, end } as unknown as Model.HopEntry })
+    Events.publish(channel, {
+      response: observedResponse,
+      hop: { request: { method: "GET" }, end } as unknown as Model.HopEntry
+    })
   })
   return { page, publish, declarations, released: () => released }
 }
 
 const bytes = Effect.succeed(new TextEncoder().encode("owned"))
+
+for (const mode of ["captured", "stream"] as const) {
+  it.live(`redacts repeated sensitive header fields on a ${mode} response`, () =>
+    Effect.scoped(Effect.gen(function*() {
+      const observed = new NetworkResponse.NetworkResponse({
+        ...response,
+        ...HeaderFields.of(HeaderFields.fieldsOf({ "Set-Cookie": "a=secret-one\nb=secret-two" }))
+      })
+      const world = setup(bytes, Option.none(), undefined, undefined, observed)
+      const wait = yield* (mode === "stream"
+        ? NetworkResponse.next(world.page, { url: "**/data", body: "stream" })
+        : NetworkResponse.next(world.page, { url: "**/data", body: (message) => message.text }))
+      yield* world.publish
+      const received = yield* wait
+      const rendered = JSON.stringify(Inspectable.toJson(received))
+      assert.notInclude(rendered, "secret-one")
+      assert.notInclude(rendered, "secret-two")
+    })))
+}
 
 describe("NetworkResponse body subscriptions and borrowed access", () => {
   it.live("releases body collection with borrowed inspect access and refuses an expired grant", () =>
