@@ -616,8 +616,8 @@ const viewport = Effect.fn("viewport")(function*(page: Page.Page) {
 - The function must be self-contained; pass values as arguments:
   `page.evaluate((id) => document.getElementById(id)?.textContent, "total")`.
 - The result comes back by value, typed as what arrives.
-- A DOM node can't come back by value: [`evaluateHandle`](/docs/api/browser/Page#Page.evaluateHandle) gives a
-  handle, released with its scope.
+- A DOM node or an Error can't come back by value: [`evaluateHandle`](/docs/api/browser/Page#Page.evaluateHandle)
+  gives a handle, released with its scope. For an Error, you can also return `{ name, message, stack }` yourself.
 
 A handle is a reference to a value that stays in the page, in one realm. `page.evaluateHandle` and
 `locator.evaluateHandle` make one in the isolated world, `evaluateHandleInMainWorld` makes one among the page's
