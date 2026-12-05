@@ -3240,6 +3240,23 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
         timeout
       )
 
+      it.effect("press and pressSequentially preserve an unfocused number input's value", () =>
+        Effect.gen(function*() {
+          const { url } = yield* fixture(() =>
+            `<input id="single" type="number" value="2"><input id="sequence" type="number" value="2">`
+          )
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            yield* page.locator("#single").press("1")
+            yield* page.locator("#sequence").pressSequentially("13")
+            assert.deepStrictEqual({
+              single: yield* page.locator("#single").readValue,
+              sequence: yield* page.locator("#sequence").readValue
+            }, { single: "12", sequence: "132" })
+          }))
+        }), timeout)
+
       // JavaScript callers bypass the string type, including inside Redacted.
       for (
         const [label, value] of [
