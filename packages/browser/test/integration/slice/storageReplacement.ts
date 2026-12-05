@@ -3,7 +3,7 @@
  * name, each in a context of its own.
  */
 import { assert, describe, layer } from "@effect/vitest"
-import { Browser, Capability, Expect, Route, StorageState, Url, type UserContext } from "@usestrider/browser"
+import { Browser, Capability, CookieJar, Expect, Route, StorageState, Url, type UserContext } from "@usestrider/browser"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
@@ -323,6 +323,39 @@ export const storageReplacement = (name: string, backend: Layer.Layer<Browser.Br
             )
             assert.include(["sameSite", "secure"], error.value.reason.input)
             assert.lengthOf(yield* context.cookies.list, 0)
+          })),
+        60000
+      )
+      it.effect(
+        "refuses a state with a SameSite=None cookie that isn't Secure before changing the context",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { origin } = yield* site
+            const context = yield* tracked()
+            yield* context.cookies.set({ name: "kept", value: "1", scope: { url: origin } })
+            const state = new StorageState.StorageState({
+              cookies: [
+                new CookieJar.Cookie({
+                  name: CookieJar.Name.make("cross"),
+                  value: Redacted.make("1"),
+                  domain: CookieJar.Domain.make(new URL(origin).hostname),
+                  path: "/",
+                  expires: Option.none(),
+                  httpOnly: false,
+                  secure: false,
+                  sameSite: Option.some("none"),
+                  partitionKey: { _tag: "Unpartitioned" },
+                  priority: Option.none()
+                })
+              ],
+              origins: []
+            })
+            const error = yield* Effect.flip(replace(context, state))
+            assert(error._tag === "UserContextError" && error.reason._tag === "InvalidInput", String(error))
+            // WebKit lists only the cookies its open pages were sent
+            const page = yield* context.newPage
+            yield* page.goto(origin, { waitUntil: "load" })
+            assert.deepStrictEqual((yield* context.cookies.list).map((cookie) => cookie.name), ["kept"])
           })),
         60000
       )

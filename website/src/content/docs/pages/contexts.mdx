@@ -507,7 +507,8 @@ const lastVisit = Effect.fn("lastVisit")(function*(page: Page.Page) {
   [`set`](/docs/api/browser/CookieJar#CookieJar) fails there with `Unsupported`, and so do `newContext` and
   `setStorageState` for a saved state that holds one, before they change anything.
 - A cookie with `sameSite: "none"` must be `secure: true`. Browsers refuse one that isn't, so `set` fails with
-  `InvalidInput` for it.
+  `InvalidInput` for it, and so do `newContext` and `setStorageState` for a saved state that holds one, before they
+  change anything.
 
 ## Replacing storage in a live context
 
