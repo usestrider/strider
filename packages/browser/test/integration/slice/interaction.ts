@@ -2618,6 +2618,68 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
       }
 
       it.effect(
+        "does not move the mouse after a completed click removes its iframe",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<iframe srcdoc='<div id="go" style="height:40px">Go</div><script>go.onclick=()=>{parent.document.body.dataset.moves="0";frameElement.remove()}</script>'></iframe><script>document.addEventListener("mousemove",()=>{if(document.body.dataset.moves!==undefined)document.body.dataset.moves=String(Number(document.body.dataset.moves)+1)})</script>`
+            )
+            const page = yield* newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            yield* page.frame(page.locator("iframe")).locator("#go").click().pipe(Deadline.within("1 second"))
+            assert.strictEqual(yield* page.evaluateInMainWorld(() => document.body.dataset.moves), "0")
+          })),
+        timeout
+      )
+
+      it.effect("clicks a target whose ancestor iframe is removed", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const inner =
+            `<div id="go" style="height:40px">Go</div><script>go.onmousedown=()=>parent.frameElement.remove()</script>`
+          const outer = `<iframe srcdoc="${inner.replaceAll("\"", "&quot;")}"></iframe>`
+          const { url } = yield* fixture(() =>
+            `<iframe srcdoc="${outer.replaceAll("&", "&amp;").replaceAll("\"", "&quot;")}"></iframe>`
+          )
+          const page = yield* newPage
+          yield* page.goto(url, { waitUntil: "load" })
+          const outerFrame = page.frame(page.locator("iframe"))
+          yield* outerFrame.frame(outerFrame.locator("iframe")).locator("#go").click().pipe(
+            Deadline.within("1 second")
+          )
+          assert.strictEqual(yield* page.locator("iframe").count, 0)
+        })), timeout)
+
+      it.effect(
+        "keeps an earlier held key after a click removes its iframe",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<iframe srcdoc='<div id="go" style="height:40px">Go</div><script>go.onclick=()=>frameElement.remove()</script>'></iframe><input id="text">`
+            )
+            const page = yield* newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            yield* page.keyboard.hold("Shift")
+            yield* page.frame(page.locator("iframe")).locator("#go").click().pipe(Deadline.within("1 second"))
+            yield* page.locator("#text").focus()
+            yield* page.keyboard.press("a")
+            assert.strictEqual(yield* page.locator("#text").readValue, "A")
+          })),
+        timeout
+      )
+
+      it.effect("taps a target whose touchstart removes its iframe", () =>
+        Effect.scoped(Effect.gen(function*() {
+          if (!(yield* supports("input.touch"))) return
+          const { url } = yield* fixture(() =>
+            `<iframe srcdoc='<div id="go" style="height:40px">Go</div><script>go.addEventListener("touchstart",()=>frameElement.remove())</script>'></iframe>`
+          )
+          const page = yield* newPage
+          yield* page.goto(url, { waitUntil: "load" })
+          yield* page.frame(page.locator("iframe")).locator("#go").tap().pipe(Deadline.within("1 second"))
+          assert.strictEqual(yield* page.locator("iframe").count, 0)
+        })), timeout)
+
+      it.effect(
         "clicks normally after a click whose mousedown removes its iframe",
         () =>
           Effect.scoped(Effect.gen(function*() {
