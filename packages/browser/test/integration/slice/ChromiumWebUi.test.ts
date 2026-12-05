@@ -1,59 +1,61 @@
 /**
- * Chromium's WebUI pages in a context the browser created over the protocol. Chromium redirects some of them, which a
- * context made that way doesn't allow, to the browser's own profile, and the browser exits. Each URL runs in a
- * browser of its own, so one that takes the browser down doesn't hide another.
+ * Chromium's WebUI pages that a context the browser created over the protocol can't open. Chromium sends them to
+ * the browser's own profile, and the browser exits, so `goto` refuses them there before anything is sent, and the
+ * default context still opens them.
  */
 import * as NodeServices from "@effect/platform-node/NodeServices"
 import { assert, describe, layer } from "@effect/vitest"
-import { Browser } from "@usestrider/browser"
+import { Browser, type Page } from "@usestrider/browser"
+import { Chromium } from "@usestrider/browser/chromium"
 import * as Effect from "effect/Effect"
-import * as Exit from "effect/Exit"
-import * as BrowserImpl from "../../../src/internal/browser.ts"
-import * as CdpAdapter from "../../../src/internal/cdpAdapter.ts"
-import * as ChromiumLauncher from "../../../src/internal/chromiumLauncher.ts"
-import type * as Launch from "../../../src/internal/launch.ts"
-import { chromium } from "../browsers.ts"
+import * as Layer from "effect/Layer"
+import { assertPinned, chromium } from "../browsers.ts"
 
-const urls = [
-  "chrome://settings",
-  "chrome://extensions",
-  "chrome://history",
-  "chrome://apps",
-  "chrome://password-manager",
-  "chrome://help",
-  "chrome:settings",
-  "view-source:chrome://settings"
-]
+const backend = Chromium.layer({ executablePath: chromium.executable }).pipe(Layer.provide(NodeServices.layer))
 
-describe("Chromium WebUI pages in a new context", () => {
-  layer(NodeServices.layer, { excludeTestServices: true })((it) => {
-    it.effect("leave the browser running and the page usable", () =>
+/** What stopped `goto` within 1 s: a `PageError`'s reason, or another error's tag; `undefined` if it returned. */
+const refusal = (page: Page.Page, url: string) =>
+  page.goto(url).pipe(
+    Effect.timeout("1 second"),
+    Effect.match({
+      onFailure: (error) => error._tag === "PageError" ? error.reason._tag : error._tag,
+      onSuccess: () => undefined
+    })
+  )
+
+describe("Chromium WebUI pages", () => {
+  layer(backend, { excludeTestServices: true, timeout: 60_000 })((it) => {
+    it.effect(
+      "are refused in a new context, leaving the browser running and the page usable",
+      () =>
+        Effect.gen(function*() {
+          const browser = yield* Browser.Browser
+          assertPinned("Chromium", browser.info.version, chromium.version)
+          const page = yield* (yield* Browser.newContext()).newPage
+          for (
+            const url of [
+              "chrome://settings",
+              "CHROME://HISTORY",
+              "chrome:password-manager",
+              "view-source:chrome://help"
+            ]
+          ) {
+            assert.strictEqual(yield* refusal(page, url), "Unsupported", url)
+          }
+          assert.isTrue(yield* browser.isConnected)
+          assert.strictEqual(yield* page.evaluateInMainWorld(() => 1 + 1), 2)
+        }),
+      30_000
+    )
+
+    it.effect("open in the default context", () =>
       Effect.gen(function*() {
-        const lost: Array<string> = []
-        for (const url of urls) {
-          let launched: Launch.Launched | undefined
-          const outcome = yield* Effect.scoped(Effect.gen(function*() {
-            const browser = yield* Browser.Browser
-            const page = yield* (yield* Browser.newContext()).newPage
-            yield* Effect.exit(page.goto(url).pipe(Effect.timeout("5 seconds")))
-            const evaluated = yield* Effect.exit(
-              page.evaluateInMainWorld(() => 1 + 1).pipe(Effect.timeout("5 seconds"))
-            )
-            if ((yield* browser.isConnected) && Exit.isSuccess(evaluated) && evaluated.value === 2) return undefined
-            const exited = launched === undefined
-              ? "unknown"
-              : yield* Effect.exit(launched.handle.exitCode.pipe(Effect.timeout("5 seconds")))
-            return typeof exited === "string" ? exited : Exit.isSuccess(exited)
-              ? `exit code ${exited.value}`
-              : String(exited.cause).match(/signal: '(\w+)'/)?.[1] ?? String(exited.cause)
-          })).pipe(Effect.provide(BrowserImpl.layer(Effect.fnUntraced(function*(sink) {
-            const started = yield* ChromiumLauncher.launch({ executablePath: chromium.executable })
-            launched = started.launched
-            return yield* CdpAdapter.connect(started.transport, { sink, ownership: "launched" })
-          }))))
-          if (outcome !== undefined) lost.push(`${url} (${outcome})`)
-        }
-        assert.deepStrictEqual(lost, [], "the browser must survive each WebUI page and the page still evaluate")
-      }), { timeout: 240_000 })
+        const browser = yield* Browser.Browser
+        const page = yield* (yield* browser.defaultContext.control).newPage
+        // A `chrome://` navigation may not settle within the second, which is no refusal
+        assert.notStrictEqual(yield* refusal(page, "chrome://settings"), "Unsupported")
+        assert.isTrue(yield* browser.isConnected)
+        assert.strictEqual(yield* page.evaluateInMainWorld(() => 1 + 1), 2)
+      }), 30_000)
   })
 })
