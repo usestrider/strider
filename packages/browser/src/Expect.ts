@@ -347,9 +347,9 @@ export type CheckedOptions =
  *
  * **Details**
  *
- * An element has focus when it is the active element of its own document or shadow root, as CSS `:focus` decides:
- * the focused element itself, and each shadow host whose shadow tree holds it. A failure reports the innermost
- * focused element.
+ * An element has focus when it is the active element of its own document or shadow root: the focused element
+ * itself, and each shadow host above it, whether its shadow root is open or closed. The window doesn't need system
+ * focus. A failure reports the deepest active element reachable through open shadow roots.
  *
  * **Example** (Checking that a dialog focuses its first field)
  *

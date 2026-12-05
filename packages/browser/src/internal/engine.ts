@@ -4224,8 +4224,9 @@ export function engine(render: (root: SnapNode) => string) {
         }
       }
       case "Focused": {
-        // Focused as `:focus` is: the active element of its own document or shadow root, which the browser retargets
-        // to each host whose tree holds focus; the observation names the innermost focused element
+        // Focused when it is the active element of its own document or shadow root, which the browser retargets to
+        // each host whose tree holds focus, open or closed, whether or not the window has system focus; the
+        // observation names the deepest active element reachable through open shadow roots
         const root = dom.getRootNode(element)
         const own = root instanceof ShadowRoot
           ? root.activeElement
