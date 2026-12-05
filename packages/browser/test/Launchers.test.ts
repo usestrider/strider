@@ -1712,7 +1712,30 @@ describe("WebKit launcher", () => {
           const handshake = behavior(ports.indexOf(port)).closeHandshake
           if (handshake !== undefined) {
             const sent = yield* Deferred.make<void>()
-            const commands = [yield* Deferred.make<number>(), yield* Deferred.make<number>()]
+            const commands = [
+              yield* Deferred.make<number>(),
+              yield* Deferred.make<number>(),
+              yield* Deferred.make<number>()
+            ]
+            // The session's contexts before the first window is claimed, then the two windows the launch takes
+            const methods = [
+              "Automation.getBrowsingContexts",
+              "Automation.createBrowsingContext",
+              "Automation.createBrowsingContext"
+            ]
+            const results = [
+              {
+                contexts: [{
+                  handle: "window-2",
+                  active: false,
+                  url: "",
+                  windowSize: { width: 1024, height: 768 },
+                  windowOrigin: { x: 0, y: 0 }
+                }]
+              },
+              { handle: "window-2", presentation: "Window" },
+              { handle: "window-3", presentation: "Window" }
+            ]
             let command = 0
             let read = 0
             const frame = (label: string, type: string, values: GVariant.Value) => {
@@ -1737,13 +1760,13 @@ describe("WebKit launcher", () => {
                     [[1n, "Automation", "", "", false], [2n, "WebPage", "", "", false]]
                   ]))
                 }
-                if (step === 2 || step === 3) {
+                if (step >= 2 && step <= 4) {
                   return Deferred.await(commands[step - 2]!).pipe(
                     Effect.map((id) =>
                       frame("SendMessageToFrontend", "(tts)", [
                         1n,
                         1n,
-                        JSON.stringify({ id, result: { handle: `window-${step}`, presentation: "Window" } })
+                        JSON.stringify({ id, result: results[step - 2] })
                       ])
                     )
                   )
@@ -1767,7 +1790,7 @@ describe("WebKit launcher", () => {
                     GVariant.Value
                   >
                   const message = JSON.parse(values[2] as string)
-                  assert.strictEqual(message.method, "Automation.createBrowsingContext")
+                  assert.strictEqual(message.method, methods[command])
                   Deferred.doneUnsafe(commands[command++]!, Effect.succeed(message.id))
                 }
               })
@@ -1813,7 +1836,7 @@ describe("WebKit launcher", () => {
             "10 seconds"
           ).pipe(Effect.timeout("1 second"))
           assert.strictEqual(result.ports.length, 1)
-          assert.strictEqual(result.written.length, stage === "before anchor announcement" ? 5 : 1)
+          assert.strictEqual(result.written.length, stage === "before anchor announcement" ? 6 : 1)
           assert.deepStrictEqual(result.closed, result.ports)
           assert.deepStrictEqual(result.stopped, [0])
           assert(result.exit._tag === "Failure")
