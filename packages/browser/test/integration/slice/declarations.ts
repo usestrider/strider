@@ -1282,76 +1282,12 @@ export const declarations = (
           }))
         }), timeout)
 
+      // A route declared while the document's response is held sees every request of that document, and declaring it
+      // doesn't wait for the document. Chromium applies the cache setting only after the new document's first script
+      // may have issued its requests, so whether those reach the server isn't asserted: a URL an earlier document of
+      // the page cached can be answered from the cache
       it.effect(
-        "sends each fetch of a cacheable URL to the server from a document whose navigation was held as its route was declared",
-        () =>
-          Effect.gen(function*() {
-            const page = yield* SharedContext.newPage
-            let arrived!: () => void
-            const arrival = new Promise<void>((resolve) => {
-              arrived = resolve
-            })
-            let release!: () => void
-            let served = 0
-            const server = yield* Effect.acquireRelease(
-              Effect.promise(() =>
-                new Promise<http.Server>((resolve, reject) => {
-                  const server = http.createServer((request, response) => {
-                    if (request.url === "/cached.js") {
-                      served++
-                      response.writeHead(200, { "content-type": "text/javascript", "cache-control": "max-age=3600" })
-                      response.end("// cached")
-                      return
-                    }
-                    release = () => {
-                      response.writeHead(200, { "content-type": "text/html", "cache-control": "no-store" })
-                      response.end(
-                        `<pre id="out">pending</pre><script>(async () => { const read = () => fetch('/cached.js').then((r) => r.status); return [await read(), await read()] })().then((value) => { document.getElementById('out').textContent = JSON.stringify(value) })</script>`
-                      )
-                    }
-                    arrived()
-                  })
-                  server.once("error", reject)
-                  server.listen(0, "127.0.0.1", () =>
-                    resolve(server))
-                })
-              ),
-              (server) =>
-                Effect.promise(() =>
-                  new Promise<void>((resolve) => {
-                    server.close(() =>
-                      resolve()
-                    )
-                    server.closeAllConnections()
-                  })
-                )
-            )
-            const origin = `http://127.0.0.1:${(server.address() as net.AddressInfo).port}`
-            const navigation = yield* page.goto(`${origin}/held`).pipe(Effect.forkChild)
-            yield* Effect.promise(() =>
-              arrival
-            ).pipe(Effect.timeout("10 seconds"))
-            const route = yield* page.route(`${origin}/cached.js`, () =>
-              Route.continue)
-            release()
-            yield* Fiber.join(navigation)
-            const out = page.locator("#out")
-            yield* Expect.that(
-              out.readText,
-              Condition.make("finished", (text: string) =>
-                text !== "pending")
-            )
-            assert.deepStrictEqual(JSON.parse(yield* out.readText), [200, 200])
-            assert.deepStrictEqual({ routed: yield* route.hits, served }, { routed: 2, served: 2 })
-          }),
-        timeout
-      )
-
-      // A route declared while the document's response is held disables the cache for that document: the fetch its
-      // first script makes as it commits goes to the server, though an earlier document of the page left the URL in
-      // the cache
-      it.effect(
-        "sends a cached URL's fetch from the first script of a document whose navigation was held as its route was declared",
+        "routes each fetch of a cached URL from a document whose navigation was held as its route was declared",
         () =>
           Effect.gen(function*() {
             const page = yield* SharedContext.newPage
@@ -1372,7 +1308,7 @@ export const declarations = (
                       return
                     }
                     const html =
-                      `<script>window.probe = fetch('/cached.js').then((r) => r.status)</script><pre id="out">pending</pre><script>probe.then((value) => { document.getElementById('out').textContent = JSON.stringify(value) })</script>`
+                      `<script>window.probe = (async () => { const read = () => fetch('/cached.js').then((r) => r.status); return [await read(), await read()] })()</script><pre id="out">pending</pre><script>probe.then((value) => { document.getElementById('out').textContent = JSON.stringify(value) })</script>`
                     if (request.url === "/warm") {
                       response.writeHead(200, { "content-type": "text/html", "cache-control": "no-store" })
                       response.end(html)
@@ -1415,13 +1351,14 @@ export const declarations = (
             yield* Effect.promise(() =>
               arrival
             ).pipe(Effect.timeout("10 seconds"))
+            // The server holds the document until the route is declared, so this returns while the navigation waits
             const route = yield* page.route(`${origin}/cached.js`, () =>
               Route.continue)
             release()
             yield* Fiber.join(navigation)
             yield* Expect.that(out.readText, finished)
-            assert.deepStrictEqual(JSON.parse(yield* out.readText), 200)
-            assert.deepStrictEqual({ routed: yield* route.hits, served }, { routed: 1, served: 2 })
+            assert.deepStrictEqual(JSON.parse(yield* out.readText), [200, 200])
+            assert.strictEqual(yield* route.hits, 2)
           }),
         timeout
       )
