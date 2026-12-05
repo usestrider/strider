@@ -4608,6 +4608,18 @@ describe("BidiAdapter state", () => {
     }))
 })
 
+it.effect("does not reuse a blank tab missing with its page from a rebuilt tree", () =>
+  Effect.gen(function*() {
+    const { page, state } = yield* withPage()
+    const windows = Windows.of(state)
+    // A reused window was closed while events were lost. The fresh tree has neither tab.
+    windows.pages.set(page.bidi, "blank")
+    windows.blanks.add("blank")
+    Tree.reconcile(state, { contexts: [] })
+    assert.isTrue(page.removed)
+    assert.isUndefined(Windows.take(state), "the next page must not reference a blank tab absent from the tree")
+  }))
+
 it.effect("forgets a page's window when its context's removal answers before the page's contextDestroyed", () =>
   Effect.gen(function*() {
     let state!: State.State
