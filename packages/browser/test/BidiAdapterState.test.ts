@@ -51,6 +51,7 @@ const control: ProtocolClient.FoldControl = {
   sync: () => {},
   session: () => undefined,
   received: () => undefined,
+  end: () => {},
   run: (effect) => effect
 }
 

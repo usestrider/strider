@@ -126,7 +126,7 @@ export const make = (
             const gone = reason._tag === "Gone" || (reason._tag === "Protocol" && (
               (reason.error.reason._tag === "Rejected" && reason.error.reason.reason === "NoSuchTarget") ||
               (reason.error.reason._tag === "SessionEnded" &&
-                ["detached", "targetDestroyed", "swapped"].includes(reason.error.reason.why))
+                ["detached", "targetDestroyed", "swapped", "crashed"].includes(reason.error.reason.why))
             ))
             return gone ? Effect.never : Effect.fail(error)
           })

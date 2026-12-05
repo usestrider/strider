@@ -33,6 +33,7 @@ const control = (before: () => void = () => {}): ProtocolClient.FoldControl => (
   sync: () => {},
   session: () => undefined,
   received: () => undefined,
+  end: () => {},
   run: (effect) =>
     Effect.suspend(() => {
       before()

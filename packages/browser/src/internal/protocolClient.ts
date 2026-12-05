@@ -210,6 +210,12 @@ export interface FoldControl {
    * first, the effect doesn't run.
    */
   readonly run: (effect: Effect.Effect<void>) => Effect.Effect<void>
+  /**
+   * Ends a session the browser keeps attached but will never answer, as a crashed target's: the commands waiting
+   * on it and its child sessions fail with `SessionEnded`, and so does any sent after. Its end is folded after
+   * every event received so far.
+   */
+  readonly end: (session: Session, why: Protocol.SessionEnded["why"]) => void
 }
 
 /**

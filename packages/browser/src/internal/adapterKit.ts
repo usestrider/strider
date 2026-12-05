@@ -167,13 +167,16 @@ export const realmGone = (
 /**
  * A command in a realm that failed: `Gone` where the realm ended or its session did, as when its page closed
  * while the command was in flight, or where the browser no longer holds the object the command named (its
- * context was discarded before the event that retires the realm arrived); the protocol's error otherwise.
+ * context was discarded before the event that retires the realm arrived); the protocol's error otherwise. A
+ * session that ended because its target crashed is `PageCrashed` until the realm's own end says otherwise.
  */
 export const realmFailure =
   (realm: RealmNode, closing?: () => Target.CloseReason | undefined) =>
   (error: Protocol.ProtocolError): Adapter.AdapterError =>
-    realm.ended || error.reason._tag === "SessionEnded" ||
-      (error.reason._tag === "Rejected" && error.reason.reason === "NoSuchObject")
+    error.reason._tag === "SessionEnded" && error.reason.why === "crashed"
+      ? realmGone(realm, () => closing?.() ?? new Target.PageCrashed({}))
+      : realm.ended || error.reason._tag === "SessionEnded" ||
+          (error.reason._tag === "Rejected" && error.reason.reason === "NoSuchObject")
       ? realmGone(realm, closing)
       : protocolError(error)
 

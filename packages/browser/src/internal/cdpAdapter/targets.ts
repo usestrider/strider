@@ -240,6 +240,8 @@ export const ended = (state: State, session: ProtocolClient.Session, reason: Pro
     ? Kit.closed(state)
     : reason.why === "modelUnavailable"
     ? new L1Target.ModelUnavailable({})
+    : reason.why === "crashed"
+    ? new L1Target.PageCrashed({})
     : closingReason(state, page) ?? new L1Target.PageClosed({ by: "script" })
   // A page's realms end with it, for its reason; a worker's or a frame's are destroyed
   for (const realm of Array.from(state.realms.values())) {
@@ -588,6 +590,18 @@ export const installHostBridgeGates = Effect.fnUntraced(
   }
 )
 
+/**
+ * A page's renderer crashed. Chromium keeps the page's session attached but answers nothing sent on it, so the page
+ * ends as crashed, and then, once that end is delivered, so does its session, with the sessions under it (its
+ * workers and out-of-process frames): the commands waiting on them fail at once, and so does any sent after,
+ * rather than each waiting out its deadline.
+ */
+const crashed = (state: State, target: TargetEntry, page: PageEntry, evidence: string) => {
+  endPage(state, page, new L1Target.PageCrashed({}), evidence)
+  const session = target.session
+  state.buffer.later(Effect.sync(() => state.control.end(session, "crashed")))
+}
+
 // ── Events ────────────────────────────────────────────────────────────────────────────────────────────────
 
 export const register = (handlers: Kit.Handlers<Event>) =>
@@ -617,11 +631,13 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       if (target !== undefined) release(target)
     })
     .on(Target.targetCrashed, (params, { state }) => {
-      const page = state.targetsById.get(params.targetId)?.page
-      if (page !== undefined) endPage(state, page, new L1Target.PageCrashed({}), "cdp:Target.targetCrashed")
+      const target = state.targetsById.get(params.targetId)
+      if (target?.kind === "page" && target.page !== undefined) {
+        crashed(state, target, target.page, "cdp:Target.targetCrashed")
+      }
     })
     .on(Inspector.targetCrashed, (_params, { state, target }) => {
       if (target?.kind === "page" && target.page !== undefined) {
-        endPage(state, target.page, new L1Target.PageCrashed({}), "cdp:Inspector.targetCrashed")
+        crashed(state, target, target.page, "cdp:Inspector.targetCrashed")
       }
     })
