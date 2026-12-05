@@ -494,9 +494,16 @@ export interface State extends Kit.Ending {
   /**
    * Requests the model doesn't report, by request key, until they end: those the browser answers itself (`data:`,
    * `blob:`) and its own asks for a site's icon (`Urls.siteIcon`). Their ExtraInfo, redirects and pauses are dropped
-   * too; a few hundred at most.
+   * too. Each has the keys of the Fetch pauses continued for it, by `Fetch` id, which an authentication challenge for
+   * it names; a few hundred at most.
    */
-  readonly unreported: Set<string>
+  readonly unreported: Map<string, Set<string>>
+  /**
+   * Pauses that came before their request's `Network` event, for a URL the browser may be asking for on its own
+   * (`Urls.iconPath`), by the request key that event will have. A pause doesn't say whose request it is, so each waits
+   * for that event (`resumeUndecided`), and goes on as it says.
+   */
+  readonly undecidedPauses: Map<string, { readonly target: TargetEntry; readonly resume: () => void }>
   /** Requests a route failed, by their `Network` key: an abort a route made has nothing after it to end it. */
   readonly routeFailed: Set<string>
   /**
@@ -606,7 +613,8 @@ export const make = (options: {
     bodyStreams: new Set(),
     credentialsAttempted: new Map(),
     earlyHeaders: new Map(),
-    unreported: new Set(),
+    unreported: new Map(),
+    undecidedPauses: new Map(),
     routeFailed: new Set(),
     carried: new Map(),
     obligations: new Map(),
@@ -727,6 +735,23 @@ export const requestPausedAs = (state: State, target: TargetEntry, fetchId: stri
     if (request.attribution.fetchId === fetchId && request.attribution.pausedOn === target) return request
   }
   return undefined
+}
+
+/**
+ * Resumes a pause that waited for the `Network` event of the request `target` sends with `Network` id `networkId`,
+ * now that the event, or the request's end, has come: under its own key, or, for a dedicated worker, under the key of
+ * the target it was attached through, as `pendingAttributionOf` finds it.
+ */
+export const resumeUndecided = (state: State, target: TargetEntry, networkId: string) => {
+  const pausedOn = target.kind === "worker" ? target.attachedBy ?? target.page?.target : undefined
+  for (
+    const key of [requestKey(target, networkId), ...(pausedOn === undefined ? [] : [requestKey(pausedOn, networkId)])]
+  ) {
+    const undecided = state.undecidedPauses.get(key)
+    if (undecided === undefined) continue
+    state.undecidedPauses.delete(key)
+    undecided.resume()
+  }
 }
 
 /**

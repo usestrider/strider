@@ -65,7 +65,13 @@ export const answeredLocally = (url: string): boolean => /^(?:data|blob):/i.test
  */
 export const siteIcon = (url: string, documentUrl: string | undefined): boolean => {
   const requested = URL.parse(url)
-  if (requested === null || requested.pathname !== "/favicon.ico" || requested.search !== "") return false
+  if (requested === null || !iconPath(requested)) return false
   const document = documentUrl === undefined ? null : URL.parse(documentUrl)
   return document !== null && document.origin !== "null" && document.origin === requested.origin
+}
+
+/** Whether a URL has the path a browser asks for a site's icon at, `/favicon.ico`, at any origin (`siteIcon`). */
+export const iconPath = (url: string | URL): boolean => {
+  const parsed = typeof url === "string" ? URL.parse(url) : url
+  return parsed !== null && parsed.pathname === "/favicon.ico" && parsed.search === ""
 }

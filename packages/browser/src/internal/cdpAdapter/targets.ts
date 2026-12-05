@@ -221,6 +221,9 @@ export const ended = (state: State, session: ProtocolClient.Session, reason: Pro
   for (const [key, pending] of state.pendingAttribution) {
     if (pending.target === target) dropPending(state, key, true)
   }
+  for (const [key, undecided] of state.undecidedPauses) {
+    if (undecided.target === target) state.undecidedPauses.delete(key)
+  }
   if (target.page === undefined) state.credentialsAttempted.delete(credentialsScope(target))
   else {
     // A worker or frame target ending inside a live page can no longer finish its requests, so their chains'

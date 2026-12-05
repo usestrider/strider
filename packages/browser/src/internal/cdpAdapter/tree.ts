@@ -140,6 +140,9 @@ export const endPage = (state: State, page: PageEntry, reason: L1Target.CloseRea
   for (const [key, pending] of state.pendingAttribution) {
     if (pending.target.page === page || pending.target === page.target) dropPending(state, key, true)
   }
+  for (const [key, undecided] of state.undecidedPauses) {
+    if (undecided.target.page === page || undecided.target === page.target) state.undecidedPauses.delete(key)
+  }
   // A chain on a page that's gone carries nothing, whether or not its request reported an end
   for (const [key, carried] of state.carried) {
     if (carried.target.page === page || carried.target === page.target) state.carried.delete(key)

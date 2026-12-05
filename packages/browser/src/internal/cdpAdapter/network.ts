@@ -34,6 +34,7 @@ import {
   type RequestEntry,
   requestInitiator,
   requestKey,
+  resumeUndecided,
   type State,
   streamOwner,
   type TargetEntry,
@@ -186,6 +187,8 @@ const dropCarried = (state: State, networkId: string) => {
 
 /** Ends a request as failed, as the browser's `Network.loadingFailed` reports it; a request already ended stays so. */
 const fail = (state: State, target: TargetEntry, requestId: string, errorText: string, canceled: boolean) => {
+  // A pause still waiting for this request's event won't get it
+  resumeUndecided(state, target, requestId)
   dropCarried(state, requestId)
   dropPending(state, requestKey(target, requestId))
   state.credentialsAttempted.get(credentialsScope(target))?.delete(requestId)
@@ -256,126 +259,133 @@ export const endLeftDocument = (state: State, frame: FrameEntry, loaderId: strin
   }
 }
 
+/** A request's first hop or a redirect's next, from `Network.requestWillBeSent`. */
+const requestWillBeSent = (params: Network.RequestWillBeSentParams, { state, target }: Event) => {
+  if (target === undefined) return
+  const key = requestKey(target, params.requestId)
+  let request = state.requests.get(key)
+  // A pause of this hop that came first, on this session or, for a dedicated worker, on its page's
+  const pending = pendingAttributionOf(state, target, params.requestId)
+  if (
+    request === undefined &&
+    (state.unreported.has(key) || Urls.answeredLocally(params.request.url) ||
+      (params.type === "Other" && params.initiator.type === "other" &&
+        Urls.siteIcon(params.request.url, params.documentURL)))
+  ) {
+    // The browser answers it itself, or asks for the site's icon on its own, or redirects either: no request, so
+    // the events that follow for its id find none
+    dropPending(state, pending?.key ?? key)
+    state.earlyHeaders.delete(key)
+    if (!state.unreported.has(key)) state.unreported.set(key, new Set())
+    if (state.unreported.size > 500) state.unreported.delete(state.unreported.keys().next().value!)
+    return
+  }
+  if (request !== undefined && params.redirectResponse !== undefined) {
+    // The redirect says whether `ExtraInfo` comes for the hop it ends
+    if (params.redirectHasExtraInfo === true) expectExtraInfo(state, request, ["request", "response"])
+    else noExtraInfo(state, request)
+    request.frame?.page.context.requestTiming?.get(request.hop)?.response(params.redirectResponse.timing)
+    request.frame?.page.context.requestTiming?.get(request.hop)?.finish(params.timestamp)
+    request.frame?.page.context.requestTiming?.delete(request.hop)
+    request.frame?.page.context.requestSizes?.delete(request.hop)
+    emitResponse(state, request, params.redirectResponse)
+    state.buffer.emit({ _tag: "RequestFinished", hop: request.hop, ...Sizes.unknown, at: Adapter.now() })
+    // The earlier hop's id stays, so a body read for it says it was a redirect (QUIRKS.md, Q39)
+    request.attribution = pending?.attribution ?? { target, fulfilled: false }
+    // A pause that came first named a first hop, which a redirect's hop isn't
+    withdrawHop(state, request.attribution)
+    request.servedFromCache = false
+    request.received = undefined
+    request.requestHeaders = params.request.headers
+    request.sentReported = false
+    request.redirects++
+    request.hop = state.ids.hop(request.id, request.redirects)
+    if (request.navigation !== undefined && request.requestId === request.navigation.loaderId) {
+      request.navigation.responded = false
+    }
+    request.url = params.request.url
+    request.sentBodies[request.redirects] = sentBody(state, target, params.request)
+    state.hops.set(request.hop, request)
+  } else {
+    const frame = frameOf(state, params.frameId)
+    const navigation = params.type === "Document" ? state.navigations.get(params.loaderId) : undefined
+    const id = pending?.attribution.request ?? state.ids.request()
+    request = {
+      id,
+      target,
+      requestId: params.requestId,
+      redirects: 0,
+      hop: state.ids.hop(id, 0),
+      url: params.request.url,
+      frame,
+      navigation,
+      finished: Deferred.makeUnsafe(),
+      servedFromCache: false,
+      network: false,
+      attribution: pending?.attribution ?? { target, fulfilled: false },
+      resourceType: resourceTypes[params.type ?? "Other"] ?? "other",
+      received: undefined,
+      held: undefined,
+      requestHeaders: params.request.headers,
+      sentReported: false,
+      ahead: [],
+      owed: [],
+      sentBodies: [sentBody(state, target, params.request)]
+    }
+    state.requests.set(key, request)
+    state.hops.set(request.hop, request)
+  }
+  if (
+    request.frame?.page.context.requestSizes !== undefined &&
+    !(target.page ?? target.frame?.page ?? request.frame.page).context.disposed
+  ) {
+    Sizes.keep(request.frame.page.context.requestSizes, request.hop, request.frame.id)
+  }
+  if (request.frame?.page.context.requestTiming !== undefined) {
+    const hop = request.hop
+    Timing.keep(
+      request.frame.page.context.requestTiming,
+      hop,
+      Timing.collector(
+        Timing.cdp,
+        { timestamp: params.timestamp, wallTime: params.wallTime },
+        (timing) => state.buffer.emit({ _tag: "HopTiming", hop, timing }),
+        request.frame.id
+      )
+    )
+  }
+  state.pendingAttribution.delete(key)
+  if (pending !== undefined) state.pendingAttribution.delete(pending.key)
+  if (request.navigation !== undefined && (params.requestId as string) === (params.loaderId as string)) {
+    request.navigation.documentHop = request.hop
+  }
+  request.cause = Kit.requestCause(params.initiator, params.initiator.stack?.callFrames, 0)
+  state.buffer.emit({
+    _tag: "RequestSent",
+    request: new NetworkRequest.NetworkRequest({
+      hop: request.hop,
+      method: Kit.methodOf(params.request.method),
+      url: Urls.reported(params.request.url),
+      headers: Kit.headersOf(params.request.headers),
+      resourceType: resourceTypes[params.type ?? "Other"] ?? "other",
+      initiator: requestInitiator(state, target, request, undefined),
+      cause: request.cause,
+      at: Adapter.now()
+    })
+  })
+  const early = state.earlyHeaders.get(key)
+  if (early !== undefined) {
+    state.earlyHeaders.delete(key)
+    for (const extra of early) assign(state, request, extra)
+  }
+}
+
 export const register = (handlers: Kit.Handlers<Event>) =>
   handlers
-    .on(Network.requestWillBeSent, (params, { state, target }) => {
-      if (target === undefined) return
-      const key = requestKey(target, params.requestId)
-      let request = state.requests.get(key)
-      // A pause of this hop that came first, on this session or, for a dedicated worker, on its page's
-      const pending = pendingAttributionOf(state, target, params.requestId)
-      if (
-        request === undefined &&
-        (state.unreported.has(key) || Urls.answeredLocally(params.request.url) ||
-          (params.type === "Other" && params.initiator.type === "other" &&
-            Urls.siteIcon(params.request.url, params.documentURL)))
-      ) {
-        // The browser answers it itself, or asks for the site's icon on its own, or redirects either: no request, so
-        // the events that follow for its id find none
-        dropPending(state, pending?.key ?? key)
-        state.earlyHeaders.delete(key)
-        state.unreported.add(key)
-        if (state.unreported.size > 500) state.unreported.delete(state.unreported.values().next().value!)
-        return
-      }
-      if (request !== undefined && params.redirectResponse !== undefined) {
-        // The redirect says whether `ExtraInfo` comes for the hop it ends
-        if (params.redirectHasExtraInfo === true) expectExtraInfo(state, request, ["request", "response"])
-        else noExtraInfo(state, request)
-        request.frame?.page.context.requestTiming?.get(request.hop)?.response(params.redirectResponse.timing)
-        request.frame?.page.context.requestTiming?.get(request.hop)?.finish(params.timestamp)
-        request.frame?.page.context.requestTiming?.delete(request.hop)
-        request.frame?.page.context.requestSizes?.delete(request.hop)
-        emitResponse(state, request, params.redirectResponse)
-        state.buffer.emit({ _tag: "RequestFinished", hop: request.hop, ...Sizes.unknown, at: Adapter.now() })
-        // The earlier hop's id stays, so a body read for it says it was a redirect (QUIRKS.md, Q39)
-        request.attribution = pending?.attribution ?? { target, fulfilled: false }
-        // A pause that came first named a first hop, which a redirect's hop isn't
-        withdrawHop(state, request.attribution)
-        request.servedFromCache = false
-        request.received = undefined
-        request.requestHeaders = params.request.headers
-        request.sentReported = false
-        request.redirects++
-        request.hop = state.ids.hop(request.id, request.redirects)
-        if (request.navigation !== undefined && request.requestId === request.navigation.loaderId) {
-          request.navigation.responded = false
-        }
-        request.url = params.request.url
-        request.sentBodies[request.redirects] = sentBody(state, target, params.request)
-        state.hops.set(request.hop, request)
-      } else {
-        const frame = frameOf(state, params.frameId)
-        const navigation = params.type === "Document" ? state.navigations.get(params.loaderId) : undefined
-        const id = pending?.attribution.request ?? state.ids.request()
-        request = {
-          id,
-          target,
-          requestId: params.requestId,
-          redirects: 0,
-          hop: state.ids.hop(id, 0),
-          url: params.request.url,
-          frame,
-          navigation,
-          finished: Deferred.makeUnsafe(),
-          servedFromCache: false,
-          network: false,
-          attribution: pending?.attribution ?? { target, fulfilled: false },
-          resourceType: resourceTypes[params.type ?? "Other"] ?? "other",
-          received: undefined,
-          held: undefined,
-          requestHeaders: params.request.headers,
-          sentReported: false,
-          ahead: [],
-          owed: [],
-          sentBodies: [sentBody(state, target, params.request)]
-        }
-        state.requests.set(key, request)
-        state.hops.set(request.hop, request)
-      }
-      if (
-        request.frame?.page.context.requestSizes !== undefined &&
-        !(target.page ?? target.frame?.page ?? request.frame.page).context.disposed
-      ) {
-        Sizes.keep(request.frame.page.context.requestSizes, request.hop, request.frame.id)
-      }
-      if (request.frame?.page.context.requestTiming !== undefined) {
-        const hop = request.hop
-        Timing.keep(
-          request.frame.page.context.requestTiming,
-          hop,
-          Timing.collector(
-            Timing.cdp,
-            { timestamp: params.timestamp, wallTime: params.wallTime },
-            (timing) => state.buffer.emit({ _tag: "HopTiming", hop, timing }),
-            request.frame.id
-          )
-        )
-      }
-      state.pendingAttribution.delete(key)
-      if (pending !== undefined) state.pendingAttribution.delete(pending.key)
-      if (request.navigation !== undefined && (params.requestId as string) === (params.loaderId as string)) {
-        request.navigation.documentHop = request.hop
-      }
-      request.cause = Kit.requestCause(params.initiator, params.initiator.stack?.callFrames, 0)
-      state.buffer.emit({
-        _tag: "RequestSent",
-        request: new NetworkRequest.NetworkRequest({
-          hop: request.hop,
-          method: Kit.methodOf(params.request.method),
-          url: Urls.reported(params.request.url),
-          headers: Kit.headersOf(params.request.headers),
-          resourceType: resourceTypes[params.type ?? "Other"] ?? "other",
-          initiator: requestInitiator(state, target, request, undefined),
-          cause: request.cause,
-          at: Adapter.now()
-        })
-      })
-      const early = state.earlyHeaders.get(key)
-      if (early !== undefined) {
-        state.earlyHeaders.delete(key)
-        for (const extra of early) assign(state, request, extra)
-      }
+    .on(Network.requestWillBeSent, (params, event) => {
+      requestWillBeSent(params, event)
+      // A pause that waited for this event goes on as it says
+      if (event.target !== undefined) resumeUndecided(event.state, event.target, params.requestId)
     })
     .on(Network.requestWillBeSentExtraInfo, (params, { state, target }) => {
       if (target === undefined) return
@@ -439,6 +449,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     })
     .on(Network.loadingFinished, (params, { state, target }) => {
       if (target === undefined) return
+      resumeUndecided(state, target, params.requestId)
       dropCarried(state, params.requestId)
       dropPending(state, requestKey(target, params.requestId))
       state.credentialsAttempted.get(credentialsScope(target))?.delete(params.requestId)
