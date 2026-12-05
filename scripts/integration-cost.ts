@@ -5,7 +5,7 @@
  * - `plan [--base <ref>] [--out <file>]`: the cases the branch adds, changes or removes against the merge base with its
  *   pull request's base (or `--base`), listed per Linux job with `vitest list` at both commits.
  * - `measure --plan <file> --job <job> [--runs <n>] [--out <dir>]`: runs one job's new files whole, and its new and
- *   changed cases by name, `n` times, keeping the timing reporter's snapshot of each run.
+ *   changed cases by exact full name a file at a time, `n` times, keeping the timing reporter's snapshot of each run.
  * - `report --plan <file> [--measurements <dir>]`: the medians and ranges, the totals against the nightly's goals from
  *   the last scheduled run, and the removed cases' nightly time; written to the job summary and to one comment on the
  *   pull request, which later runs edit.
@@ -20,6 +20,7 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
+  statSync,
   writeFileSync
 } from "node:fs"
 import { tmpdir } from "node:os"
@@ -52,19 +53,27 @@ export interface Plan {
   targets: Array<Target>
   removed: Array<Listed>
   notes: Array<string>
+  /** Whether every job was listed at both commits: an empty plan that isn't complete is no evidence of no changes. */
+  complete: boolean
 }
 
 // ---------------------------------------------------------------------------------------------------------------
 // Selecting cases
 
-/** The lines each file's hunks touch on the new side of a `git diff -U0`; a deletion touches the line before it. */
+/**
+ * The lines each file's hunks touch on the new side of a `git diff -U0`; a deletion touches the line before it. A
+ * deleted file is kept with no lines, so its removal still gets the cases listed.
+ */
 export function changedLines(diff: string): Map<string, Array<[number, number]>> {
   const result = new Map<string, Array<[number, number]>>()
+  let old: string | undefined
   let file: string | undefined
   for (const line of diff.split("\n")) {
+    if (line.startsWith("--- ")) old = line === "--- /dev/null" ? undefined : line.slice(6)
     if (line.startsWith("+++ ")) {
       file = line === "+++ /dev/null" ? undefined : line.slice(6)
-      if (file !== undefined) result.set(file, [])
+      const name = file ?? old
+      if (name !== undefined && !result.has(name)) result.set(name, [])
     }
     const hunk = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/.exec(line)
     if (hunk && file !== undefined) {
@@ -76,7 +85,11 @@ export function changedLines(diff: string): Map<string, Array<[number, number]>>
   return result
 }
 
-/** The source with strings, templates and comments blanked, newlines kept, so brackets can be matched in it. */
+// After these, a `/` starts a regular expression rather than dividing
+const beforeRegex =
+  /(?:^|[(,=:[!&|?{};+\-*%<>~^]|\b(?:return|typeof|case|do|else|in|of|new|delete|void|throw|yield|await))\s*$/
+
+/** The source with strings, templates, regular expressions and comments blanked, newlines kept, for matching brackets. */
 const blank = (source: string): string => {
   const out = source.split("")
   const braces: Array<number> = [] // brace depth at each open template substitution
@@ -112,6 +125,18 @@ const blank = (source: string): string => {
       const end = source.indexOf("*/", i + 2)
       clear(i, end === -1 ? source.length : end + 2)
       i = end === -1 ? source.length : end + 2
+    } else if (c === "/" && beforeRegex.test(out.slice(Math.max(0, i - 40), i).join(""))) {
+      const start = i++
+      let inClass = false
+      while (i < source.length && source[i] !== "\n" && (inClass || source[i] !== "/")) {
+        if (source[i] === "\\") i++
+        else if (source[i] === "[") inClass = true
+        else if (source[i] === "]") inClass = false
+        i++
+      }
+      i++
+      while (/\w/.test(source[i] ?? "")) i++
+      clear(start, i)
     } else if (c === "\"" || c === "'") {
       const start = i++
       while (i < source.length && source[i] !== c && source[i] !== "\n") i += source[i] === "\\" ? 2 : 1
@@ -134,8 +159,11 @@ const blank = (source: string): string => {
 
 const escape = (text: string) => text.replaceAll(/[.*+?^${}()|[\]\\]/g, "\\$&")
 
-/** A test call's title as a pattern of the case's full name: its literal text, with `.+` for substitutions. */
-const title = (source: string, at: number): RegExp | undefined => {
+/**
+ * A registration's title as a pattern source: its literal text, with `.+` for template substitutions and the
+ * placeholders `each` fills (`%s`, `$name`).
+ */
+const title = (source: string, at: number): string | undefined => {
   const quote = source[at]
   let i = at + 1
   let text = ""
@@ -151,35 +179,53 @@ const title = (source: string, at: number): RegExp | undefined => {
       }
       text += ".+"
       i++
+    } else if (/^(?:%[sdifjoOp#]|\$\w+)/.test(source.slice(i))) {
+      const placeholder = /^(?:%[sdifjoOp#]|\$\w+)/.exec(source.slice(i))![0]
+      text += ".+"
+      i += placeholder.length
     } else text += escape(source[i++]!)
   }
-  return i < source.length ? new RegExp(`(?:^| > )${text}$`) : undefined
+  return i < source.length ? text : undefined
 }
 
-/** A test call (`it`, `test`, `it.effect`, …) in a file: its lines, and its title when it's a literal. */
+/** A test or suite registration in a file: its lines, and its title as a pattern source when it's a literal. */
 export interface TestCall {
+  kind: "test" | "suite"
   start: number
   end: number
-  title: RegExp | undefined
+  title: string | undefined
 }
 
-/** The test calls in a source file, found by their callee and matched to their closing parenthesis. */
+/**
+ * The registrations in a source file (`it`, `test`, `it.effect`, `describe`, `it.layer(…)`, and curried ones such as
+ * `it.skipIf(…)(…)` or `it.each(…)(…)`), found by their callee and matched to their last closing parenthesis.
+ */
 export function testCalls(source: string): Array<TestCall> {
   const code = blank(source)
   const lineAt = (offset: number) => source.slice(0, offset).split("\n").length
-  const calls: Array<TestCall> = []
-  for (const match of code.matchAll(/(?<![\w.$])(?:it|test)(?:\.\w+)*\s*\(/g)) {
-    const open = match.index + match[0].length - 1
+  const close = (open: number) => {
     let depth = 0
-    let close = open
-    for (; close < code.length; close++) {
-      if (code[close] === "(") depth++
-      else if (code[close] === ")" && --depth === 0) break
+    for (let k = open; k < code.length; k++) {
+      if (code[k] === "(") depth++
+      else if (code[k] === ")" && --depth === 0) return k
+    }
+    return code.length
+  }
+  const calls: Array<TestCall> = []
+  for (const match of code.matchAll(/(?<![\w.$])(it|test|describe|suite|layer)((?:\.\w+)*)\s*\(/g)) {
+    // The arguments are the last call's of a curried chain: `it.skipIf(c)("title", …)`
+    let open = match.index + match[0].length - 1
+    let end = close(open)
+    for (let next = /^\s*\(/.exec(code.slice(end + 1)); next; next = /^\s*\(/.exec(code.slice(end + 1))) {
+      open = end + next[0].length
+      end = close(open)
     }
     const first = /^\s*/.exec(source.slice(open + 1))![0].length + open + 1
+    const suite = ["describe", "suite", "layer"].includes(match[1]!) || /\.(?:describe|layer)\b/.test(match[2]!)
     calls.push({
+      kind: suite ? "suite" : "test",
       start: lineAt(match.index),
-      end: lineAt(close),
+      end: lineAt(end),
       title: "\"'`".includes(source[first] ?? "") ? title(source, first) : undefined
     })
   }
@@ -195,7 +241,11 @@ export function imports(file: string, source: string): Array<string> {
   )
 }
 
-/** Which test calls a diff touches in each changed file; `untitled` are the touched calls without a literal title. */
+/**
+ * Which test calls a diff touches in each changed file, as patterns of the cases' full names: the call's title after
+ * the titles of the suites around it in the file, with room for suites outside it or without a literal title.
+ * `untitled` are the touched calls whose own title isn't a literal.
+ */
 export function touchedCalls(
   diff: Map<string, Array<[number, number]>>,
   read: (file: string) => string | undefined
@@ -205,14 +255,23 @@ export function touchedCalls(
   for (const [file, ranges] of diff) {
     const source = read(file)
     if (source === undefined || !/\.[cm]?[jt]s$/.test(file)) continue
-    const touched = testCalls(source).filter((call) => ranges.some(([a, b]) => a <= call.end && b >= call.start))
-    // A change inside a nested call belongs to the innermost one: a describe's case, not the whole describe
-    const innermost = touched.filter((call) =>
-      !touched.some((other) => other !== call && other.start >= call.start && other.end <= call.end)
+    const calls = testCalls(source)
+    const within = (inner: TestCall, outer: TestCall) =>
+      outer !== inner && outer.start <= inner.start && outer.end >= inner.end
+    const touched = calls.filter((call) =>
+      call.kind === "test" && ranges.some(([a, b]) => a <= call.end && b >= call.start)
     )
-    for (const call of innermost) {
-      if (call.title === undefined) untitled.push(`${file}:${call.start}`)
-      else titles.set(file, [...(titles.get(file) ?? []), call.title])
+    // A change inside a nested call belongs to the innermost one
+    for (const call of touched.filter((call) => !touched.some((other) => within(other, call)))) {
+      if (call.title === undefined) {
+        untitled.push(`${file}:${call.start}`)
+        continue
+      }
+      // A suite without a literal title (`layer(…)((it) => …)`, `describe(name, …)`) is left to the gap the pattern
+      // allows between the titles it knows
+      const chain = [...calls.filter((outer) => within(call, outer) && outer.title !== undefined), call]
+      const pattern = new RegExp(`(?:^| > )${chain.map((c) => c.title).join(" > (?:.+ > )?")}$`)
+      titles.set(file, [...(titles.get(file) ?? []), pattern])
     }
   }
   return { titles, untitled }
@@ -220,7 +279,8 @@ export function touchedCalls(
 
 /**
  * The plan's targets and removed cases: a file the base doesn't list is measured whole, a case it doesn't list is new,
- * and a case whose title matches a touched test call in its own file, or in a module its file imports, is changed.
+ * and a case whose full name matches a touched test call in its own file, or in any module the file imports, directly
+ * or through others, is changed.
  */
 export function select(
   head: Array<Listed>,
@@ -237,7 +297,9 @@ export function select(
   const patterns = new Map<string, Array<RegExp>>()
   const patternsOf = (file: string) => {
     if (!patterns.has(file)) {
-      patterns.set(file, [file, ...importsOf(file)].flatMap((module) => touched.get(module) ?? []))
+      const seen = new Set([file])
+      for (const module of seen) for (const next of importsOf(module)) seen.add(next)
+      patterns.set(file, Array.from(seen).flatMap((module) => touched.get(module) ?? []))
     }
     return patterns.get(file)!
   }
@@ -251,9 +313,8 @@ export function select(
   return { targets, removed: base.filter((c) => !headCases.has(key(c))) }
 }
 
-/** The `-t` pattern for cases: each one's own title, escaped, so it matches however Vitest joins the names. */
-export const namePattern = (names: Array<string>): string =>
-  Array.from(new Set(names.map((name) => escape(name.split(" > ").at(-1)!)))).join("|")
+/** The `-t` pattern for cases: their full names exactly, as Vitest joins them (`suite > case`). */
+export const namePattern = (names: Array<string>): string => `^(?:${Array.from(new Set(names.map(escape))).join("|")})$`
 
 // ---------------------------------------------------------------------------------------------------------------
 // Statistics and the report
@@ -328,8 +389,13 @@ export interface Nightly {
 
 const s = (n: number) => n.toFixed(2)
 const range = (r: Spread) => r.min === r.max ? s(r.min) : `${s(r.min)}–${s(r.max)}`
-const verdict = (low: number, high: number, goal: number) =>
-  high <= goal ? "under goal" : low > goal ? "over goal" : "straddles goal"
+// A goal is compared only with complete evidence: a partial sum, or a nightly job that failed, gives no conclusion
+const verdict = (low: number | undefined, high: number, goal: string, limit: number, withheld: string | undefined) =>
+  low === undefined
+    ? "—"
+    : withheld !== undefined
+    ? `no conclusion (${withheld})`
+    : `${high <= limit ? "under goal" : low > limit ? "over goal" : "straddles goal"} (${goal})`
 const short = (file: string) => file.replace(/^packages\/browser\/test\//, "")
 
 /** The added time a target stands for: its measured time, less a changed case's time in the nightly. */
@@ -441,7 +507,15 @@ export function renderReport({ plan, runs, measured, nightly, notes }: ReportInp
           s(t.removed)
         } | ${before === undefined ? "unavailable" : s(before)} | ${
           low === undefined ? "—" : range({ min: low, median: low, max: high! })
-        } | ${low === undefined ? "—" : `${verdict(low, high!, goals.job)} (${goals.job} s elapsed)`} |`
+        } | ${
+          verdict(
+            low,
+            high!,
+            `${goals.job} s elapsed`,
+            goals.job,
+            t.partial ? "partial sum" : nightly?.issues[job] ? "nightly job incomplete" : undefined
+          )
+        } |`
       )
     }
     const before = nightly?.aggregate ?? undefined
@@ -452,9 +526,21 @@ export function renderReport({ plan, runs, measured, nightly, notes }: ReportInp
         s(sum.added.median)
       } / ${s(sum.added.max)} | ${s(sum.removed)} | ${before === undefined ? "unavailable" : s(before)} | ${
         low === undefined ? "—" : range({ min: low, median: low, max: high! })
-      } | ${low === undefined ? "—" : `${verdict(low, high!, goals.aggregate)} (${goals.aggregate} s)`} |`,
+      } | ${
+        verdict(
+          low,
+          high!,
+          `${goals.aggregate} s`,
+          goals.aggregate,
+          sum.partial
+            ? "partial sum"
+            : Object.keys(nightly?.issues ?? {}).length > 0
+            ? "nightly incomplete"
+            : undefined
+        )
+      } |`,
       "",
-      "A job's nightly time is its GitHub elapsed time, setup included; the aggregate is file execution summed over the four jobs. A changed case adds its measured time less its nightly time. A job marked partial has a case that wasn't measured, or whose nightly time is unknown, left out of its sum.",
+      "A job's nightly time is its GitHub elapsed time, setup included; the aggregate is file execution summed over the four jobs. A changed case adds its measured time less its nightly time. A sum marked partial leaves out a case that wasn't measured, or whose nightly time is unknown, so it isn't compared with the goal; nor is a job whose nightly evidence is incomplete.",
       ""
     )
   }
@@ -467,6 +553,14 @@ export const noChanges = (head: string) =>
   `${marker}\nIntegration cost: no integration cases added, changed or removed at \`${head.slice(0, 12)}\`.\n`
 
 /** Creates the marked comment, or edits it; with `body` undefined, only edits an existing one to the one line. */
+/** The report when the plan couldn't be made or read, with the reasons. */
+export const unavailable = (head: string, notes: Array<string>) =>
+  `${marker}\n## Integration cost\n\nUnavailable at \`${
+    head.slice(0, 12)
+  }\`: nothing was measured, and this is no evidence that the change adds no integration time.\n\n${
+    notes.map((note) => `- ${note}`).join("\n")
+  }\n`
+
 export function upsertComment(
   gh: (args: Array<string>) => string,
   repo: string,
@@ -555,7 +649,16 @@ const branch = () => process.env.GITHUB_HEAD_REF || process.env.GITHUB_REF_NAME 
 
 export function planCommand(args: Array<string>): Plan {
   const head = git("rev-parse", "HEAD")
-  const plan: Plan = { head, base: null, mergeBase: null, pr: null, targets: [], removed: [], notes: [] }
+  const plan: Plan = {
+    head,
+    base: null,
+    mergeBase: null,
+    pr: null,
+    targets: [],
+    removed: [],
+    notes: [],
+    complete: false
+  }
   try {
     const open = JSON.parse(
       gh(["pr", "list", "--head", branch(), "--state", "open", "--json", "number,baseRefName"])
@@ -575,27 +678,38 @@ export function planCommand(args: Array<string>): Plan {
     plan.base = git("rev-parse", base)
     plan.mergeBase = git("merge-base", plan.base, head)
     const diff = changedLines(git("diff", "-U0", "--no-renames", plan.mergeBase, head, "--", "packages/browser/test"))
-    if (diff.size === 0) return plan
+    if (diff.size === 0) {
+      plan.complete = true
+      return plan
+    }
     const worktree = mkdtempSync(join(tmpdir(), "integration-cost-base-"))
     git("worktree", "add", "--detach", worktree, plan.mergeBase)
     try {
       run("pnpm", ["install", "--frozen-lockfile", "--prefer-offline"], { cwd: worktree })
       const atHead: Array<Listed> = []
       const atBase: Array<Listed> = []
+      let listed = 0
       for (const job of jobs) {
         try {
-          atHead.push(...list(job, root))
-          atBase.push(...list(job, worktree))
+          // Kept only when both listings succeed, so a failed base listing can't make the job's cases all look new
+          const both = [list(job, root), list(job, worktree)] as const
+          atHead.push(...both[0])
+          atBase.push(...both[1])
+          listed++
         } catch (error) {
           plan.notes.push(
             `Listing the ${job} job's cases failed, so it isn't measured: ${String(error).split("\n")[0]}`
           )
         }
       }
-      const read = (file: string) => existsSync(join(root, file)) ? readFileSync(join(root, file), "utf8") : undefined
+      const read = (file: string) =>
+        existsSync(join(root, file)) && statSync(join(root, file)).isFile()
+          ? readFileSync(join(root, file), "utf8")
+          : undefined
       const { titles, untitled } = touchedCalls(diff, read)
       for (const at of untitled) plan.notes.push(`A changed case at \`${at}\` has no literal title to select it by.`)
       Object.assign(plan, select(atHead, atBase, titles, (file) => imports(file, read(file) ?? "")))
+      plan.complete = listed === jobs.length
     } finally {
       git("worktree", "remove", "--force", worktree)
     }
@@ -614,19 +728,20 @@ export function measureCommand(plan: Plan, job: Job, runs: number, out: string) 
   const base = ["--run", "--config", "vitest.integration.full.config.ts", "--no-file-parallelism"]
   const kinds: Array<["files" | "cases", Array<string>]> = []
   if (files.length > 0) kinds.push(["files", [...base, ...files]])
-  if (cases.length > 0) {
-    const caseFiles = Array.from(new Set(cases.map((t) => t.file)))
-    kinds.push(["cases", [...base, ...caseFiles, "-t", namePattern(cases.map((t) => t.name!))]])
+  // A file at a time, so a name selected in one file doesn't also run a same-named case in another
+  for (const file of new Set(cases.map((t) => t.file))) {
+    const names = cases.filter((t) => t.file === file).map((t) => t.name!)
+    kinds.push(["cases", [...base, file, "-t", namePattern(names)]])
   }
   for (let i = 1; i <= runs; i++) {
-    for (const [kind, args] of kinds) {
+    for (const [index, [kind, args]] of kinds.entries()) {
       rmSync(timings, { force: true })
       try {
         integration(job, args)
       } catch {
         // A failing case is recorded by its outcome in the snapshot, not timed
       }
-      if (existsSync(timings)) copyFileSync(timings, join(out, job, `${kind}-${i}.json`))
+      if (existsSync(timings)) copyFileSync(timings, join(out, job, `${kind}-${index}-${i}.json`))
     }
   }
 }
@@ -654,13 +769,28 @@ const lastNightly = (repo: string): Nightly | undefined => {
   return nightly
 }
 
+const repository = () =>
+  process.env.GITHUB_REPOSITORY ?? git("remote", "get-url", "origin").replace(/^.*github\.com[:/]|\.git$/g, "")
+
+/** Without a plan, the pull request's earlier report is replaced by one that says why there's none. */
+export function reportUnavailable(reason: string) {
+  const head = git("rev-parse", "HEAD")
+  const body = unavailable(head, [reason])
+  summary(body)
+  const open = JSON.parse(gh(["pr", "list", "--head", branch(), "--state", "open", "--json", "number"])) as Array<
+    { number: number }
+  >
+  if (open[0]) upsertComment(gh, repository(), open[0].number, body, head)
+}
+
 export function reportCommand(plan: Plan, measurements: string, runs: number) {
-  const repo = process.env.GITHUB_REPOSITORY ??
-    git("remote", "get-url", "origin").replace(/^.*github\.com[:/]|\.git$/g, "")
+  const repo = repository()
   const changes = plan.targets.length > 0 || plan.removed.length > 0
   if (!changes) {
-    summary(noChanges(plan.head) + plan.notes.map((note) => `\n- ${note}`).join(""))
-    if (plan.pr !== null) upsertComment(gh, repo, plan.pr, undefined, plan.head)
+    // An incomplete plan found nothing because it couldn't look, which isn't "no changes"
+    const body = plan.complete ? noChanges(plan.head) : unavailable(plan.head, plan.notes)
+    summary(body + (plan.complete ? plan.notes.map((note) => `\n- ${note}`).join("") : ""))
+    if (plan.pr !== null) upsertComment(gh, repo, plan.pr, plan.complete ? undefined : body, plan.head)
     return
   }
   const notes: Array<string> = []
@@ -704,7 +834,14 @@ export function main(argv: Array<string>) {
   } else if (command === "measure") {
     measureCommand(readPlan(), flag(args, "job") as Job, runs, flag(args, "out") ?? ".data/integration-cost")
   } else if (command === "report") {
-    reportCommand(readPlan(), flag(args, "measurements") ?? ".data/integration-cost", runs)
+    let plan: Plan
+    try {
+      plan = readPlan()
+    } catch (error) {
+      reportUnavailable(`The plan couldn't be read: ${String(error).split("\n")[0]}`)
+      return
+    }
+    reportCommand(plan, flag(args, "measurements") ?? ".data/integration-cost", runs)
   } else throw new Error(`Unknown command ${command}: use plan, measure or report`)
 }
 

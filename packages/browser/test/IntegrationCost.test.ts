@@ -14,6 +14,7 @@ import {
   spread,
   testCalls,
   touchedCalls,
+  unavailable,
   upsertComment
 } from "../../../scripts/integration-cost.ts"
 
@@ -46,19 +47,22 @@ describe("integration cost", () => {
         "@@ -10,0 +11,2 @@",
         "@@ -20,2 +21,0 @@",
         "diff --git a/gone.ts b/gone.ts",
+        "--- a/gone.ts",
         "+++ /dev/null",
         "@@ -1,3 +0,0 @@"
       ].join("\n")
-      assert.deepStrictEqual(Array.from(changedLines(diff)), [["x.ts", [[3, 3], [11, 12], [21, 21]]]])
+      assert.deepStrictEqual(Array.from(changedLines(diff)), [["x.ts", [[3, 3], [11, 12], [21, 21]]], ["gone.ts", []]])
     })
 
     it("finds test calls by their closing parenthesis, past strings and comments, with their titles", () => {
       const calls = testCalls(shared)
-      assert.deepStrictEqual(calls.map((c) => [c.start, c.end]), [[4, 8], [9, 9], [10, 10]])
-      assert.isTrue(calls[0]!.title!.test("Firefox slice > clicks a button"))
-      assert.isFalse(calls[0]!.title!.test("Firefox slice > clicks a button twice"))
-      assert.isTrue(calls[1]!.title!.test("Firefox slice > reads a title"))
-      assert.isUndefined(calls[2]!.title)
+      assert.deepStrictEqual(calls.map((c) => [c.kind, c.start, c.end]), [
+        ["suite", 3, 11],
+        ["test", 4, 8],
+        ["test", 9, 9],
+        ["test", 10, 10]
+      ])
+      assert.deepStrictEqual(calls.map((c) => c.title), [".+ slice", "clicks a button", "reads .+ title", undefined])
     })
 
     it("takes the innermost touched call, and reports a touched one without a literal title", () => {
@@ -166,8 +170,34 @@ describe("integration cost", () => {
       assert.isFalse(pattern.test("first > clicks twice"))
     })
 
-    it("selects cases by their own titles, escaped", () => {
-      assert.strictEqual(namePattern(["a > b (c)", "d > b (c)", "e > f.g"]), "b \\(c\\)|f\\.g")
+    it("selects cases by their full names, escaped and anchored", () => {
+      assert.strictEqual(namePattern(["a > b (c)", "a > b (c)", "e > f.g"]), "^(?:a > b \\(c\\)|e > f\\.g)$")
+    })
+
+    it("keeps a deleted file in the diff, so a deletion-only change is still listed", () => {
+      const diff = [
+        "diff --git a/Gone.test.ts b/Gone.test.ts",
+        "--- a/Gone.test.ts",
+        "+++ /dev/null",
+        "@@ -1,3 +0,0 @@"
+      ]
+      assert.deepStrictEqual(Array.from(changedLines(diff.join("\n"))), [["Gone.test.ts", []]])
+    })
+
+    it("reads a division as a division, not a regular expression", () => {
+      const source = [
+        "it(\"halves\", () => {",
+        "  const half = (a + b) / 2 / (c)",
+        "  expect(changed).toBe(true)",
+        "})"
+      ]
+      assert.deepStrictEqual(testCalls(source.join("\n")).map((c) => [c.start, c.end]), [[1, 4]])
+    })
+
+    it("selects an each registration's cases by its placeholders", () => {
+      const source = ["it.each([1, 2])(\"counts %s\", (n) => {", "  expect(n).toBe(n)", "})"].join("\n")
+      const { titles } = touchedCalls(new Map([["case.ts", [[2, 2]]]]), () => source)
+      assert.isTrue(titles.get("case.ts")![0]!.test("suite > counts 2"))
     })
   })
 
@@ -190,7 +220,8 @@ describe("integration cost", () => {
           { job: "firefox", file: "a.ts", name: "a > two", kind: "changed" }
         ],
         removed: [],
-        notes: []
+        notes: [],
+        complete: true
       }
       const caseRun = (one: string, ms: number) =>
         snapshot([{
@@ -246,7 +277,8 @@ describe("integration cost", () => {
         { job: "webkit", file: "packages/browser/test/integration/WebKitNew.test.ts", kind: "new" }
       ],
       removed: [{ job: "firefox", file: "packages/browser/test/integration/a.ts", name: "a > old" }],
-      notes: ["A changed case at `x.ts:3` has no literal title to select it by."]
+      notes: ["A changed case at `x.ts:3` has no literal title to select it by."],
+      complete: true
     }
     const nightly = {
       run: 99,
@@ -288,11 +320,11 @@ describe("integration cost", () => {
       )
       assert.include(
         report,
-        "| webkit (partial) | 0.00 / 0.00 / 0.00 | 0.00 | 1199.00 | 1199.00 | under goal (1200 s elapsed) |"
+        "| webkit (partial) | 0.00 / 0.00 / 0.00 | 0.00 | 1199.00 | 1199.00 | no conclusion (partial sum) |"
       )
       assert.include(
         report,
-        "| **Aggregate file execution** (partial) | 2.00 / 3.00 / 4.00 | 0.50 | 3290.00 | 3291.50–3293.50 | under goal (3300 s) |"
+        "| **Aggregate file execution** (partial) | 2.00 / 3.00 / 4.00 | 0.50 | 3290.00 | 3291.50–3293.50 | no conclusion (partial sum) |"
       )
       assert.include(report, "[Nightly](https://github.com/o/r/actions/runs/99)")
       assert.include(report, "has no literal title")
@@ -383,6 +415,14 @@ describe("integration cost", () => {
         `body=${marker}\nnew`
       ])
       assert.strictEqual(calls.length, 2)
+    })
+
+    it("reports a plan that failed as unavailable, never as no changes", () => {
+      const body = unavailable("0123456789abcdef", ["Listing the webkit job's cases failed"])
+      assert.isTrue(body.startsWith(marker))
+      assert.include(body, "Unavailable at `0123456789ab`")
+      assert.include(body, "- Listing the webkit job's cases failed")
+      assert.notInclude(body, "no integration cases added")
     })
 
     it("without integration changes, adds nothing, and turns an earlier report into one line", () => {
