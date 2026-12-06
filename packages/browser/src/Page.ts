@@ -2247,6 +2247,20 @@ export class CloseCanceled extends Schema.Error<CloseCanceled>("@usestrider/brow
  * with the expected pixels and viewport dimensions in a controlled Chromium 155.0.8059.79 overlap.
  * Stock WebKit retains its existing behavior.
  *
+ * **Example** (Skipping a screenshot the page navigated away from)
+ *
+ * ```ts import.meta.vitest
+ * import { Page } from "@usestrider/browser"
+ * import { Effect, Option } from "effect"
+ *
+ * const snapshot = Effect.fn("snapshot")(function*(page: Page.Page) {
+ *   return yield* page.screenshot().pipe(
+ *     Effect.map(Option.some),
+ *     Effect.catchReason("PageError", "CaptureInvalidated", () => Effect.succeedNone)
+ *   )
+ * })
+ * ```
+ *
  * @stability unstable
  * @category errors
  * @since 0.1.0
