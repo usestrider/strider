@@ -723,6 +723,12 @@ export class Failure extends Schema.Class<Failure>("@usestrider/browser/NetworkR
  * `request` is the request as it was delivered, so `failure`, `timing`, `sizes`, and `response` accept it. Each
  * redirect hop finishes on its own.
  *
+ * **Gotchas**
+ *
+ * On Chromium, a page's document request whose response has an error status and an empty body, such as a bare 404,
+ * doesn't finish: it fails with `net::ERR_HTTP_RESPONSE_CODE_FAILURE`, though the navigation commits with that
+ * response.
+ *
  * **Example** (Reading where a finished request went)
  *
  * ```ts import.meta.vitest
@@ -1211,7 +1217,9 @@ export const end = (
  * **Details**
  *
  * Returns `None` for a live request still in flight or one that finished successfully, including HTTP 404/503
- * responses and redirect hops. A failed transfer can have received response headers before failing.
+ * responses and redirect hops. On Chromium, a page's document request whose response has an error status and an
+ * empty body fails with `net::ERR_HTTP_RESPONSE_CODE_FAILURE`, though the navigation commits with that response. A
+ * failed transfer can have received response headers before failing.
  * `Some` preserves the failure text and cancellation evidence; it does not classify HTTP status codes.
  *
  * Pass the original request observation and its page or context. The bounded index keeps at most 1000 hops
