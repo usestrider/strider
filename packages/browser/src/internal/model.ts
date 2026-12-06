@@ -621,6 +621,10 @@ export interface Model {
   readonly navigation: (id: PageNavigation.Id) => Effect.Effect<NavigationEntry>
   /** Forgets a navigation once its caller has its outcome. */
   readonly forget: (id: PageNavigation.Id) => Effect.Effect<void>
+  /** Where a pointer guard's verdict arrives, by the token the action armed it with (`Adapter.guardVerdicts`). */
+  readonly guardVerdict: (token: string) => Effect.Effect<Deferred.Deferred<string | null>>
+  /** Forgets a guard's verdict once its action no longer waits for it. */
+  readonly forgetGuard: (token: string) => Effect.Effect<void>
   /** Adds a `Dialog.handle` registration to a page for the scope: the latest decides. */
   readonly handlePrompts: (page: PageEntry, handler: Handler<PromptEvent>) => Effect.Effect<void, never, Scope.Scope>
   /** Adds a `FileChooser.handle` registration to a page for the scope: the latest decides. */
@@ -756,6 +760,8 @@ export const make = Effect.fnUntraced(function*() {
         observeStorageSources: fold.observeStorageSources,
         navigation: fold.navigation,
         forget: fold.forget,
+        guardVerdict: fold.guardVerdict,
+        forgetGuard: fold.forgetGuard,
         handlePrompts: (page, handler) => fold.register(page, "promptHandlers", handler),
         handleChoosers: (page, handler) => fold.register(page, "chooserHandlers", handler),
         route: fold.route,

@@ -357,6 +357,10 @@ const snapshot = Effect.fnUntraced(function*(
       ...(paused ? {} : { runImmediately: true })
     }))
     : Option.none()
+  // The guard's verdict binding, in every engine world the target's documents get (`Input.guardBinding`)
+  const verdicts = page !== undefined && (target.kind === "page" || target.kind === "iframe")
+    ? Option.some(Runtime.addBinding({ name: Input.guardBinding, executionContextName: Input.utilityWorld.name }))
+    : Option.none()
   const read = Effect.sync(() => {
     if (page !== undefined && target.kind === "page") Deferred.doneUnsafe(page.treeRead, Effect.void)
   })
@@ -399,6 +403,9 @@ const snapshot = Effect.fnUntraced(function*(
       // What the browser writes to the console itself comes only through the Log domain
       yield* enable(Log.enable())
       if (Option.isSome(watch)) replies.push((yield* target.session.start(watch.value, scope)).pipe(Effect.ignore))
+      if (Option.isSome(verdicts)) {
+        replies.push((yield* target.session.start(verdicts.value, scope)).pipe(Effect.ignore))
+      }
       // Browser-owned workers must not wait on a second session here.
       replies.push((yield* target.session.start(autoAttach, scope)).pipe(Effect.asVoid))
       const written = page === undefined ? Effect.void : configureTarget(state, target, page, setup)
@@ -422,7 +429,8 @@ const snapshot = Effect.fnUntraced(function*(
         page?.context.ignoreCertificateErrors
           ? Security.setIgnoreCertificateErrors({ ignore: true }).pipe(on)
           : Effect.void,
-        Option.isSome(watch) ? watch.value.pipe(on, Effect.ignore) : Effect.void
+        Option.isSome(watch) ? watch.value.pipe(on, Effect.ignore) : Effect.void,
+        Option.isSome(verdicts) ? verdicts.value.pipe(on, Effect.ignore) : Effect.void
       ], { concurrency: "unbounded", discard: true })
       const tree = yield* target.session.sendSequenced(Page.getFrameTree())
       yield* read

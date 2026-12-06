@@ -15,6 +15,7 @@
  * link in the flat tree, or else the element, which a form field or editable element always is), the page never sees it, and the action checks again. With the check off,
  * nothing is armed, and the input lands on whatever is at the point.
  */
+import * as Deferred from "effect/Deferred"
 import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
 import * as Equal from "effect/Equal"
@@ -62,7 +63,11 @@ import * as Tags from "./tags.ts"
 
 // ── Locators ──────────────────────────────────────────────────────────────────────────────────────────────
 
+// Each armed guard's token, unique in the process, which its verdict names
+let guardTokens = 0
+
 /** The frames `stable` waits for unless the call says otherwise. */
+
 const defaultFrames = 2
 
 type CheckSet = Omit<Engine.Checks, "stable"> & { readonly stable: boolean }
@@ -2042,9 +2047,17 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
     )
   }
 
-  /** Removes the guard an action armed in a document: the element that stopped the gesture, if one did. */
-  private disarm(document: Target.DocumentId, id: Diagnostics.OperationId) {
-    return Runtime.sendToDocument(this.owner.runtime, this.owner.page, document, { op: "disarm" }, id).pipe(
+  /**
+   * Removes the guard an action armed in a document: the element that stopped the gesture, if one did. Where the
+   * backend sends the guard's verdict as it decides (`Adapter.guardVerdicts`), that verdict answers as well, as the
+   * reply into a frame that is loading another document may come only once that navigation ends.
+   */
+  private disarm(
+    document: Target.DocumentId,
+    id: Diagnostics.OperationId,
+    decided: Deferred.Deferred<string | null> | undefined
+  ) {
+    const reply = Runtime.sendToDocument(this.owner.runtime, this.owner.page, document, { op: "disarm" }, id).pipe(
       Effect.option,
       // A document that went with the gesture took its guard with it: nothing stopped it
       Effect.map((response) =>
@@ -2053,6 +2066,24 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           ? Option.some(response.value.value.blocked)
           : Option.none<string>()
       )
+    )
+    return decided === undefined
+      ? reply
+      : Effect.raceFirst(reply, Effect.map(Deferred.await(decided), Option.fromNullishOr))
+  }
+
+  /**
+   * Where the verdict of the guard a round arms arrives, for a pointer action that sends input and guards it on a
+   * backend that sends verdicts; `None` otherwise. The action forgets it once its attempt is over.
+   */
+  private verdict(action: Engine.Action, apply: boolean) {
+    const model = this.owner.runtime.model
+    const binding = model.adapter.guardVerdicts
+    if (!apply || binding === undefined || action._tag !== "Point" || !action.guard) return Effect.succeedNone
+    const token = `${this.owner.page.id}:${++guardTokens}`
+    return Effect.map(
+      model.guardVerdict(token),
+      (decided) => Option.some({ request: { binding, token }, decided, forget: model.forgetGuard(token) })
     )
   }
 
@@ -2172,7 +2203,14 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       const inRound = Engine.appliesInRound(action)
       // Where the cycle of scroll alignments for a covered target stands, carried from round to round
       let alignment = 0
-      const round = (cap: number, apply: boolean, stability?: string, final = false, sample = false) =>
+      const round = (
+        cap: number,
+        apply: boolean,
+        stability?: string,
+        final = false,
+        sample = false,
+        verdict?: { readonly binding: string; readonly token: string }
+      ) =>
         Effect.suspend(() => {
           return owner.page.execution.action(
             owner.runtime,
@@ -2182,7 +2220,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
               steps: this.steps,
               checks,
               cap,
-              action,
+              action: verdict === undefined || action._tag !== "Point" ? action : { ...action, verdict },
               apply,
               ...(sample ? { sample: true } : {}),
               ...(stability === undefined ? {} : { stability }),
@@ -2407,15 +2445,28 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
               )
             })
           }
+          // Where the verdict of the guard this attempt arms arrives, on a backend that sends it
+          const verdict = yield* this.verdict(action, options?.trial !== true)
           // Input to a page is serialized; acquiring the permit takes from the deadline, and the checks run again
           const underPermit = Effect.fnUntraced(function*(this: LocatorImpl, stability?: string) {
             const apply = options?.trial !== true
-            const answer = yield* round(Runtime.roundCap(record.left()), apply, stability, true)
+            const answer = yield* round(
+              Runtime.roundCap(record.left()),
+              apply,
+              stability,
+              true,
+              false,
+              Option.isSome(verdict) ? verdict.value.request : undefined
+            )
             if ("_tag" in answer) {
               record.markNotSent()
               return "again" as const
             }
-            const disarm = this.disarm(answer.routed.document, id)
+            const disarm = this.disarm(
+              answer.routed.document,
+              id,
+              Option.isSome(verdict) ? verdict.value.decided : undefined
+            )
             const again = yield* settle(answer).pipe(
               // A guard the round armed comes off when the point outside its frame wasn't ready
               Effect.tap((ready) =>
@@ -2454,7 +2505,9 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
             // Queued input always takes new stability samples, even if the page hasn't rendered while waiting.
             return yield* owner.page.input.withPermit(underPermit())
           })
-          const outcome = yield* record.bound(permitted, () => hint())
+          const outcome = yield* record.bound(permitted, () => hint()).pipe(
+            Effect.ensuring(Option.isSome(verdict) ? verdict.value.forget : Effect.void)
+          )
           if (outcome !== "again") return extra.result === undefined ? undefined as A : extra.result(outcome.done)
         }
       })

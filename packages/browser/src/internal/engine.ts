@@ -165,6 +165,11 @@ export type Action =
     readonly _tag: "Point"
     readonly position: { readonly x: number; readonly y: number } | null
     readonly guard: boolean
+    /**
+     * Where the guard sends its verdict as it decides: the function in this world the adapter named, and the token
+     * that tells the action it belongs to.
+     */
+    readonly verdict?: { readonly binding: string; readonly token: string } | undefined
     readonly checked?: boolean | undefined
   }
   | { readonly _tag: "Focus" }
@@ -3417,9 +3422,14 @@ export function engine(render: (root: SnapNode) => string) {
     return blocked
   }
 
-  /** Arms a guard on `element`, the pointer's recipient: the gesture's first trusted event must land in it, or the gesture is stopped. */
-  const arm = (element: Element) => {
+  /**
+   * Arms a guard on `element`, the pointer's recipient: the gesture's first trusted event must land in it, or the
+   * gesture is stopped. With `verdict`, the guard also sends its verdict as it decides, through the function the
+   * adapter installed in this world, which reaches the host while a reply into the frame is held.
+   */
+  const arm = (element: Element, verdict?: { readonly binding: string; readonly token: string }) => {
     disarm()
+    const send = verdict === undefined ? undefined : (globalThis as any)[verdict.binding]
     let decided = false
     const handler = (event: Event) => {
       if (!event.isTrusted || current === null) return
@@ -3428,6 +3438,13 @@ export function engine(render: (root: SnapNode) => string) {
         const target = event.composedPath()[0]
         if (!(target instanceof Element) || !flatContains(element, target)) {
           current.blocked = target instanceof Element ? describe(target) : "nothing at that point"
+        }
+        if (typeof send === "function") {
+          try {
+            send(JSON.stringify({ token: verdict!.token, blocked: current.blocked }))
+          } catch {
+            // The reply that removes the guard still carries the verdict
+          }
         }
       }
       if (current.blocked !== null) {
@@ -3914,7 +3931,7 @@ export function engine(render: (root: SnapNode) => string) {
         for (let current: Element | null = element; current !== null; current = composedParent(current)) {
           if (dom.getAttribute(current, "draggable") === "true") draggable = true
         }
-        if (apply && action.guard) arm(pointerRecipient(element))
+        if (apply && action.guard) arm(pointerRecipient(element), action.verdict)
         return { ...answer, point, draggable }
       }
       case "Checked":

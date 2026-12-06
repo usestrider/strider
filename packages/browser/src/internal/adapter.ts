@@ -332,6 +332,11 @@ export type Fact =
     readonly outcome: NavigationOutcome
     readonly evidence: string
   }
+  /**
+   * A pointer guard's verdict, sent by the page as the gesture's first trusted event decides it: the element that
+   * stopped the gesture, or `null` when nothing did (`Adapter.guardVerdicts`).
+   */
+  | { readonly _tag: "GuardDecided"; readonly token: string; readonly blocked: string | null }
   /** Associates an already observed error document with an already ended navigation; never commits it again. */
   | {
     readonly _tag: "ErrorDocumentAttributed"
@@ -1243,6 +1248,13 @@ export interface AdapterConnection {
    * doesn't insert natively is never sent `InsertText`.
    */
   readonly textInsertion: "native" | "editingCommand" | "beforeInputAndEditingCommand"
+  /**
+   * The name of the function in the engine's world that a pointer guard calls with its verdict as it decides,
+   * which the adapter reports as a `GuardDecided` fact; absent where the guard's verdict comes only as the reply
+   * that removes it. Chromium answers no call into a frame that is loading another document until that navigation
+   * ends, so its verdict on a gesture that starts one comes this way.
+   */
+  readonly guardVerdicts?: string | undefined
   /**
    * Sends input to a page, in its viewport's coordinates. Input aimed inside a frame names it, with the viewport
    * origin, in the page's coordinates, of it and each frame it is inside: a backend that can't deliver page

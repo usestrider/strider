@@ -112,6 +112,8 @@ export interface Fold {
   ) => Effect.Effect<void, never, Scope.Scope>
   readonly navigation: (id: PageNavigation.Id) => Effect.Effect<Model.NavigationEntry>
   readonly forget: (id: PageNavigation.Id) => Effect.Effect<void>
+  readonly guardVerdict: (token: string) => Effect.Effect<Deferred.Deferred<string | null>>
+  readonly forgetGuard: (token: string) => Effect.Effect<void>
   readonly register: <K extends "promptHandlers" | "chooserHandlers">(
     page: Model.PageEntry,
     key: K,
@@ -338,6 +340,9 @@ export const make = Effect.fnUntraced(function*(options: {
       navigations.set(id, entry)
       return entry
     })
+
+  // The pointer guards whose verdict an action waits for, by token, until it has it
+  const guards = new Map<string, Deferred.Deferred<string | null>>()
 
   // ── Ending things ──
 
@@ -1014,6 +1019,15 @@ export const make = Effect.fnUntraced(function*(options: {
           else realmOwners.delete(fact.realm)
           return
         }
+        case "GuardDecided": {
+          // A verdict nothing waits for, such as one that came after its action had the reply, is dropped
+          const verdict = guards.get(fact.token)
+          if (verdict !== undefined) {
+            guards.delete(fact.token)
+            yield* Deferred.succeed(verdict, fact.blocked)
+          }
+          return
+        }
         case "ErrorDocumentAttributed": {
           // Provenance only: the original observation already changed the document tree. In particular,
           // late attribution of an ended document must not revive it or reset the current page's readiness.
@@ -1421,6 +1435,13 @@ export const make = Effect.fnUntraced(function*(options: {
     configure: (context, settings) => apply(update(context.state, (state) => ({ ...state, settings }))),
     navigation: (id) => apply(Effect.sync(() => navigation(id))),
     forget: (id) => apply(Effect.sync(() => void navigations.delete(id))),
+    guardVerdict: (token) =>
+      apply(Effect.sync(() => {
+        const verdict = Deferred.makeUnsafe<string | null>()
+        guards.set(token, verdict)
+        return verdict
+      })),
+    forgetGuard: (token) => apply(Effect.sync(() => void guards.delete(token))),
     register: (page, key, handler) =>
       scoped(
         update(page.state, (state) => ({ ...state, [key]: [...state[key], handler] })),

@@ -43,7 +43,25 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       const stale = (state.heldButtons.get(target.page.id) ?? 0) === 0
       state.drags.set(target.page.id, { data: params.data, entered: false, at: undefined, stale })
     }
+  }).on(Runtime.bindingCalled, (params, { state }) => {
+    if (params.name !== guardBinding) return
+    const verdict = decodeVerdict(params.payload)
+    if (verdict !== undefined) state.buffer.emit({ _tag: "GuardDecided", ...verdict })
   })
+
+/** A guard's verdict as the engine sends it; anything else, which only a broken engine sends, is dropped. */
+const decodeVerdict = (payload: string): { readonly token: string; readonly blocked: string | null } | undefined => {
+  try {
+    const value: unknown = JSON.parse(payload)
+    if (typeof value !== "object" || value === null) return undefined
+    const { blocked, token } = value as { readonly token?: unknown; readonly blocked?: unknown }
+    return typeof token === "string" && (blocked === null || typeof blocked === "string")
+      ? { token, blocked }
+      : undefined
+  } catch {
+    return undefined
+  }
+}
 
 const mouseCommand = (
   event: Extract<Adapter.InputEvent, { _tag: "Mouse" }>,
@@ -120,6 +138,13 @@ const dragDocuments = (
 
 /** The isolated world of Strider's page-side helpers: the drag and folder watches. */
 export const utilityWorld = { _tag: "Isolated", name: "__strider_utility__" } as const
+
+/**
+ * The binding a pointer guard sends its verdict through (`Adapter.guardVerdicts`), in {@link utilityWorld} alone, so
+ * the page's own scripts never see it. Chromium holds the reply to any call into a frame that is loading another
+ * document until that navigation ends, but delivers a binding's call at once.
+ */
+export const guardBinding = "__striderGuardVerdict"
 
 /**
  * The document generation each realm of Strider's own world watches `dragstart` in: `document.open()` keeps the
