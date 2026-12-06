@@ -45,6 +45,16 @@ export const beforeUnloadMessage: Readonly<Record<string, string>> = {
   Firefox: "This page is asking you to confirm that you want to leave — information you’ve entered may not be saved."
 }
 
+/**
+ * Whether an evaluation's thrown Error has lines and columns in its stack for the evaluated code: stock WebKit's
+ * names only its functions, and gives a position only to a frame of a script with a URL.
+ */
+export const evaluationStackPositions: Readonly<Record<"Chromium" | "Firefox" | "WebKit", boolean>> = {
+  Chromium: true,
+  Firefox: true,
+  WebKit: false
+}
+
 /** Native upload metadata supplied by the pinned browsers, independently of transferred File construction. */
 export const nativeFileModificationTime: Readonly<Record<string, "disk" | "creation">> = {
   Chromium: "disk",

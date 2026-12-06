@@ -45,7 +45,7 @@ import * as Protocol from "../../../src/protocol/Protocol.ts"
 import { pngRegion } from "../../pngRegion.ts"
 import { site } from "../adapter/harness.ts"
 import { animations } from "./animations.ts"
-import { consoleMethodReads, fullySupports, status, supports } from "./capabilities.ts"
+import { consoleMethodReads, evaluationStackPositions, fullySupports, status, supports } from "./capabilities.ts"
 import { consoleCalls } from "./consoleCalls.ts"
 import { garbage } from "./garbage.ts"
 import { overlays } from "./overlays.ts"
@@ -2158,12 +2158,15 @@ export const contents = (
                   "  function inner() { throw new Error(\"boom\") }\n" +
                   "}"
               )() as () => never
-              const stack = [
-                "Error: boom",
-                "    at inner (<anonymous>:4:28)",
-                "    at middle (<anonymous>:3:30)",
-                "    at outer (<anonymous>:2:10)"
-              ].join("\n")
+              // Stock WebKit names the evaluated code's functions, with no lines or columns
+              const stack = (evaluationStackPositions[name]
+                ? [
+                  "Error: boom",
+                  "    at inner (<anonymous>:4:28)",
+                  "    at middle (<anonymous>:3:30)",
+                  "    at outer (<anonymous>:2:10)"
+                ]
+                : ["Error: boom", "    at inner", "    at middle", "    at outer"]).join("\n")
               const text = exceptionOf(
                 yield* Effect.exit(evaluate(() => {
                   throw "boom"
@@ -2187,10 +2190,6 @@ export const contents = (
         "writes a thrown Error's stack as V8 does for an unnamed function and a call into the page's script",
         () =>
           Effect.gen(function*() {
-            // Stock WebKit's error stack has no positions for evaluated code
-            if (name === "WebKit") {
-              return
-            }
             const { origin } = yield* site
             yield* Effect.scoped(Effect.gen(function*() {
               const page = yield* SharedContext.newPage
@@ -2212,10 +2211,17 @@ export const contents = (
                   arrow: stackOf(yield* Effect.exit(evaluate(arrow))),
                   page: stackOf(yield* Effect.exit(page.evaluateInMainWorld(callsPage)))
                 },
-                {
-                  arrow: Option.some("Error: top\n    at <anonymous>:1:16"),
-                  page: Option.some(`Error: page\n    at pageThrows (${url}:3:9)\n    at <anonymous>:1:8`)
-                }
+                // Stock WebKit gives the page's script its own column and its URL without the query, and the
+                // evaluated code no position
+                evaluationStackPositions[name]
+                  ? {
+                    arrow: Option.some("Error: top\n    at <anonymous>:1:16"),
+                    page: Option.some(`Error: page\n    at pageThrows (${url}:3:9)\n    at <anonymous>:1:8`)
+                  }
+                  : {
+                    arrow: Option.some("Error: top\n    at <anonymous>"),
+                    page: Option.some(`Error: page\n    at pageThrows (${origin}/fixture:3:18)\n    at <anonymous>`)
+                  }
               )
             }))
           }),
