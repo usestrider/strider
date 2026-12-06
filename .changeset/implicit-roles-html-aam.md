@@ -1,5 +1,5 @@
 ---
-"@usestrider/browser": patch
+"@usestrider/browser": minor
 ---
 
 Implicit roles follow HTML-AAM more closely, for `getByRole`, `toHaveRole`, and snapshots alike:
@@ -16,3 +16,14 @@ Implicit roles follow HTML-AAM more closely, for `getByRole`, `toHaveRole`, and 
   included, as well as when it has a `title`.
 - A `form` or `section` is a `form` or `region` landmark only when `aria-label` or `aria-labelledby` names it, no
   longer from `title` alone.
+
+Some role queries, role expectations, and snapshots now match fewer elements, or report other roles. To migrate:
+
+- A `form` or `section` meant as a landmark that has only a `title`: name it with `aria-label` or `aria-labelledby`,
+  or query it another way.
+- `getByRole("combobox")` on an input whose `list` names no `datalist`: fix the `list` reference, or query
+  `textbox` or `searchbox`.
+- `getByRole("banner")` or `getByRole("contentinfo")` on a `header` or `footer` inside an explicit `main`,
+  `navigation`, `region`, `article`, or `complementary` role: query `generic`, or the landmark around it.
+- `getByRole("columnheader")` on a `th` without `scope` beside a data cell, or alone in a one-row table: query
+  `rowheader`, or set `scope="col"`; update snapshot expectations to the new roles.

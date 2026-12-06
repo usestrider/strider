@@ -300,7 +300,9 @@ export interface Queries<L> {
    * **Details**
    *
    * An element's role is the first token of its `role` attribute that Strider knows, or else its implicit
-   * role under HTML-AAM, and its name is computed under accname 1.2. Elements outside the accessibility tree
+   * role under HTML-AAM, and its name is computed under accname 1.2. Beyond HTML-AAM, an `svg` is an `img`, a
+   * `file` input is a `button`, and `date`, `time`, `datetime-local`, `month`, and `week` inputs are a `textbox`.
+   * Elements outside the accessibility tree
    * (`aria-hidden`, `display: none`, `visibility: hidden`, the `hidden` attribute, and inert elements) aren't
    * matched unless `includeHidden` is set, which also counts hidden descendants in their names. An element is inert
    * when it or an ancestor has the `inert` attribute, or, while a modal dialog opened with `showModal()` is open,

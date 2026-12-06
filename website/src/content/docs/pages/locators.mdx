@@ -46,7 +46,8 @@ that replaces the built-ins it uses can change what queries find.
 Prefer `getByRole`: roles and names are what assistive technology sees, and they survive changes to markup and
 classes. An accessible name is what a screen reader announces for an element: a button's text, a field's label, or
 its `aria-label`. They're computed by [HTML-AAM](https://www.w3.org/TR/html-aam-1.0/) and
-[accname 1.2](https://www.w3.org/TR/accname-1.2/).
+[accname 1.2](https://www.w3.org/TR/accname-1.2/), with roles for a few elements HTML-AAM leaves without one: an `svg`
+is an `img`, a `file` input is a `button`, and date and time inputs are a `textbox`.
 
 A malformed CSS selector fails with [`InvalidInput`](/docs/errors#three-kinds-of-failure) when used, without
 waiting.
