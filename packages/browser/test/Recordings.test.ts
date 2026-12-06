@@ -1,7 +1,9 @@
 import * as NodeFileSystem from "@effect/platform-node/NodeFileSystem"
 import { assert, describe, it } from "@effect/vitest"
+import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
+import * as Fiber from "effect/Fiber"
 import * as FileSystem from "effect/FileSystem"
 import * as Option from "effect/Option"
 import * as Stream from "effect/Stream"
@@ -45,6 +47,66 @@ describe("Recordings.writeStream", () => {
       assert.strictEqual(pending, 1)
     }))
 
+  it.effect("removes the file when interrupted during acquisition", () =>
+    Effect.gen(function*() {
+      const fs = yield* FileSystem.FileSystem
+      const directory = yield* fs.makeTempDirectoryScoped()
+      const path = `${directory}/recording.har` as FilePath.Local
+      const opened = yield* Deferred.make<void>()
+      const finishOpen = yield* Deferred.make<void>()
+      const delayed = {
+        ...fs,
+        open: (...args: Parameters<typeof fs.open>) =>
+          fs.open(...args).pipe(
+            Effect.tap(() => Deferred.succeed(opened, undefined)),
+            Effect.tap(() => Deferred.await(finishOpen)),
+            Effect.uninterruptible
+          )
+      }
+      const fiber = yield* Recordings.writeStream(runtime(delayed), path, Stream.make(new Uint8Array([120]))).pipe(
+        Effect.forkScoped
+      )
+      yield* Deferred.await(opened)
+      fiber.interruptUnsafe()
+      yield* Deferred.succeed(finishOpen, undefined)
+      yield* Fiber.await(fiber)
+      assert.isFalse(yield* fs.exists(path))
+    }).pipe(Effect.scoped, Effect.provide(NodeFileSystem.layer)))
+
+  it.effect("removes the partial file when interrupted while pulling", () =>
+    Effect.gen(function*() {
+      const fs = yield* FileSystem.FileSystem
+      const directory = yield* fs.makeTempDirectoryScoped()
+      const path = `${directory}/recording.har` as FilePath.Local
+      const waiting = yield* Deferred.make<void>()
+      const pieces = Stream.concat(
+        Stream.make(new Uint8Array([120])),
+        Stream.fromEffect(Deferred.succeed(waiting, undefined).pipe(Effect.andThen(Effect.never)))
+      )
+      const fiber = yield* Recordings.writeStream(runtime(fs), path, pieces).pipe(Effect.forkScoped)
+      yield* Deferred.await(waiting)
+      assert.strictEqual(yield* fs.readFileString(path), "x")
+      yield* Fiber.interrupt(fiber)
+      assert.isFalse(yield* fs.exists(path))
+    }).pipe(Effect.scoped, Effect.provide(NodeFileSystem.layer)))
+
+  it.effect("fills an empty failure path and preserves an explicit source path and cause", () =>
+    Effect.gen(function*() {
+      const path = "/recording.har" as FilePath.Local
+      const fs = FileSystem.makeNoop({
+        makeDirectory: () => Effect.void,
+        open: () => Effect.succeed({ writeAll: () => Effect.void } as unknown as FileSystem.File),
+        remove: () => Effect.void
+      })
+      const cause = new Error("source failed")
+      for (const sourcePath of ["", "/source.body"]) {
+        const failure = { path: sourcePath, hint: "encoding failed", cause }
+        const result = yield* Effect.flip(Recordings.writeStream(runtime(fs), path, Stream.fail(failure)))
+        assert.deepStrictEqual(result, { ...failure, path: sourcePath || path })
+        assert.strictEqual(result.cause, cause)
+      }
+    }))
+
   it.effect("truncates an existing longer file", () =>
     Effect.gen(function*() {
       const fs = yield* FileSystem.FileSystem
@@ -78,8 +140,10 @@ describe("Recordings.writeStream", () => {
       const path = `${directory}/recording.har` as FilePath.Local
       yield* fs.writeFileString(path, "old recording")
       yield* fs.chmod(path, 0o444)
-      const result = yield* Effect.exit(Recordings.writeStream(runtime(fs), path, Stream.make(new Uint8Array([120]))))
-      assert.isTrue(Exit.isFailure(result))
+      const result = yield* Effect.flip(Recordings.writeStream(runtime(fs), path, Stream.make(new Uint8Array([120]))))
+      assert.strictEqual(result.path, path)
+      assert.isString(result.hint)
+      assert.isDefined(result.cause)
       assert.strictEqual(yield* fs.readFileString(path), "old recording")
     }).pipe(Effect.scoped, Effect.provide(NodeFileSystem.layer)))
 })

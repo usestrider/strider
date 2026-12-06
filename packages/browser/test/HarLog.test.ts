@@ -2,9 +2,14 @@ import { assert, describe, it } from "@effect/vitest"
 import * as Cause from "effect/Cause"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
+import * as FileSystem from "effect/FileSystem"
+import * as Option from "effect/Option"
 import * as Schema from "effect/Schema"
 import * as Stream from "effect/Stream"
+import type * as FilePath from "../src/FilePath.ts"
 import * as HarLog from "../src/internal/harLog.ts"
+import * as Recordings from "../src/internal/recordings.ts"
+import type * as Runtime from "../src/internal/runtime.ts"
 
 const entry = (url: string, text: string): HarLog.Entry => ({
   startedDateTime: "2026-01-01T00:00:00.000Z",
@@ -73,6 +78,41 @@ describe("HarLog.text", () => {
       const sizes = yield* Stream.runCollect(Stream.map(Stream.chunks(HarLog.text(value)), (chunk) => chunk.length))
       assert.isAbove(sizes.length, 30)
       assert.isTrue(sizes.every((size) => size === 1))
+    }))
+
+  it.effect("writes the encoded HAR before pulling another text piece", () =>
+    Effect.gen(function*() {
+      let produced = 0
+      let written = 0
+      let pending = 0
+      const fs = FileSystem.makeNoop({
+        makeDirectory: () => Effect.void,
+        open: () =>
+          Effect.succeed({
+            writeAll: () =>
+              Effect.sync(() => {
+                written++
+              })
+          } as unknown as FileSystem.File)
+      })
+      const value = log(Array.from({ length: 30 }, (_, index) => entry(`https://a.test/${index}`, "é😀")))
+      const text = HarLog.text(value).pipe(
+        Stream.map((piece) => {
+          produced++
+          pending = Math.max(pending, produced - written)
+          return piece
+        }),
+        Stream.encodeText,
+        Stream.mapError((error): Recordings.WriteFailure => ({ path: "", hint: error.message }))
+      )
+      yield* Recordings.writeStream(
+        { fileSystem: Option.some(fs) } as Runtime.Runtime,
+        "/recording.har" as FilePath.Local,
+        text
+      )
+      assert.isAbove(written, 30)
+      assert.strictEqual(produced, written)
+      assert.strictEqual(pending, 1)
     }))
 
   it.effect("preserves optional log fields and empty arrays", () =>
