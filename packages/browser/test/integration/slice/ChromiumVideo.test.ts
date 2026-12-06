@@ -285,7 +285,10 @@ describe("Chromium video writer", () => {
           )
         }
         const observed = BrowserImpl.layer(Effect.fnUntraced(function*(sink) {
-          const { transport } = yield* ChromiumLauncher.launch({ executablePath: chromium.executable })
+          const { transport } = yield* ChromiumLauncher.launch({
+            startupWindow: true,
+            executablePath: chromium.executable
+          })
           return yield* CdpAdapter.connect({
             ...transport,
             send: Effect.fnUntraced(function*(message: string) {

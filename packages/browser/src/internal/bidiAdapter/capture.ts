@@ -11,6 +11,7 @@ import * as Script from "../../bidi-protocol/Script.ts"
 import type * as L1Target from "../../Target.ts"
 import type * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
+import * as WorldNames from "../worldNames.ts"
 import { navigableById, type State } from "./state.ts"
 
 export const screenshot = Effect.fnUntraced(
@@ -34,7 +35,7 @@ export const screenshot = Effect.fnUntraced(
         // The root's scroll size is for a document capture alone, so a page without a root still reads the rest
         expression: "JSON.stringify([scrollX, scrollY, innerWidth, innerHeight, devicePixelRatio, " +
           "document.documentElement?.scrollWidth ?? null, document.documentElement?.scrollHeight ?? null])",
-        target: { context: navigable.bidi, sandbox: "__strider_utility__" },
+        target: { context: navigable.bidi, sandbox: WorldNames.wire(state.worlds, "__strider_utility__") },
         awaitPromise: false
       }))).pipe(
         Effect.map((result) =>
@@ -145,7 +146,7 @@ export const pdf = Effect.fnUntraced(function*(state: State, id: L1Target.Naviga
     // without the wait, as `waitForFonts` documents
     yield* Kit.protocol(state.send(Script.evaluate({
       expression: Kit.fontsSettled,
-      target: { context: navigable.bidi, sandbox: "__strider_utility__" },
+      target: { context: navigable.bidi, sandbox: WorldNames.wire(state.worlds, "__strider_utility__") },
       awaitPromise: true
     })))
   }

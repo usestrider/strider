@@ -1119,6 +1119,30 @@ export const recordings = (name: string, backend: Layer.Layer<Browser.Browser, u
       )
 
       it.effect(
+        "exports an action that has started as a step in flight, in every recording of its page",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(yield* fixture("<button>Click</button>"))
+            // Two recordings with snapshots cover the page, as a test runner's own trace and a test's do
+            yield* Trace.record(page, { domSnapshots: true, network: true })
+            const trace = yield* Trace.record(page, { domSnapshots: true, network: true })
+            // Its element never appears, so the click is still waiting when the trace is exported
+            const click = yield* page.getByText("Missing", { exact: true }).click().pipe(
+              Effect.ignore,
+              Effect.forkChild({ startImmediately: true })
+            )
+            const out = path.join(directory(), "in-flight.zip")
+            yield* trace.exportTrace(out)
+            yield* Fiber.interrupt(click)
+            const titles = lines((yield* unzip(out)).get("trace.trace"))
+              .filter((event) => event.type === "before").map((event) => event.title)
+            assert.include(titles, "Locator.click")
+          })),
+        timeout
+      )
+
+      it.effect(
         "captures completed locator expectations, including their final state after failure",
         () =>
           Effect.scoped(Effect.gen(function*() {

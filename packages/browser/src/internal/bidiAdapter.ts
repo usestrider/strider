@@ -203,6 +203,11 @@ export const capabilities = (
             "an attached session leaves file choosers to the browser, since a session's prompt settings are the whole browser's and dismissing would cancel the user's own"
           ]
       ),
+      ownership === "launched"
+        ? entry("fileChooser.detachedInput", "supported")
+        : entry("fileChooser.detachedInput", "unsupported", [
+          "an attached session leaves file choosers to the browser"
+        ]),
       entry("downloads", "supported"),
       entry("downloads.progress", "unsupported", ["WebDriver BiDi reports a download's start and end only"]),
       access.downloads._tag === "Present"
