@@ -137,8 +137,10 @@ export const toBeVisible: Matcher<Locator.ReadonlyLocator> = (locator) => Expect
  *
  * **Details**
  *
- * Uses the browser's intersection ratio, including clipping by ancestors. A positive ratio is required even
- * when `ratio` is zero. Opacity and overlapping elements do not affect the ratio. With `inViewport: false`,
+ * Uses the browser's intersection ratio, including clipping by ancestors. An element with `display: contents` has
+ * no box, so its ratio is that of what the browser shows of what it renders: each child with a box by its own
+ * intersection, and its text by the intersection of the element that holds it, within that element's own overflow
+ * and `clip-path`. A positive ratio is required even when `ratio` is zero. Opacity and overlapping elements do not affect the ratio. With `inViewport: false`,
  * waits for the condition's inverse, and also passes when nothing matches. Multiple matches never pass.
  * Observation belongs to this expectation and is released when it ends; it does not scroll the element.
  *
