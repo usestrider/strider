@@ -28,6 +28,7 @@ import * as L1Target from "../../Target.ts"
 import * as Kit from "../adapterKit.ts"
 import type * as ProtocolClient from "../protocolClient.ts"
 import * as Urls from "../urls.ts"
+import * as WorldNames from "../worldNames.ts"
 import { configureTarget, configureWorker, type Setup, workerCache } from "./declare.ts"
 import * as HostBridge from "./hostBridge.ts"
 import * as Input from "./input.ts"
@@ -360,7 +361,7 @@ const snapshot = Effect.fnUntraced(function*(
   const watch = configure && page !== undefined && (target.kind === "page" || target.kind === "iframe")
     ? Option.some(Page.addScriptToEvaluateOnNewDocument({
       source: Input.folderWatchScript,
-      worldName: Input.utilityWorld.name,
+      worldName: WorldNames.wire(state.worlds, Input.utilityWorld.name),
       ...(paused ? {} : { runImmediately: true })
     }))
     : Option.none()

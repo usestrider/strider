@@ -2078,15 +2078,18 @@ export const contents = (
               ))
             )
             assert.strictEqual((rejected as unknown as Page.PageError).reason._tag, "EvaluationThrown")
+            // A function inside an object argument is refused, not left out
             const argument = reasonOf(
-              yield* Effect.exit(evaluate((value: unknown) =>
-                value, {
-                fn: () =>
-                  1,
-                nested: [Symbol("s")]
+              yield* Effect.exit(evaluate((value: { readonly cb: () => number }) =>
+                value.cb(), {
+                cb: () =>
+                  1
               }))
             )
-            assert.deepInclude((argument as unknown as Page.PageError).reason, { _tag: "NotSerializable" })
+            assert.deepInclude((argument as unknown as Page.PageError).reason, {
+              _tag: "NotSerializable",
+              path: "args[0].cb"
+            })
             const node = reasonOf(
               yield* Effect.exit(evaluate(() =>
                 document.body as unknown

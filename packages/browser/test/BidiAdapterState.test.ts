@@ -39,6 +39,7 @@ import * as BidiWire from "../src/internal/bidiWire.ts"
 import * as BrowserClock from "../src/internal/browserClock.ts"
 import * as Fold from "../src/internal/fold.ts"
 import * as ProtocolClient from "../src/internal/protocolClient.ts"
+import * as WorldNames from "../src/internal/worldNames.ts"
 import type * as MonotonicInstant from "../src/MonotonicInstant.ts"
 import * as Request from "../src/NetworkRequest.ts"
 import type * as PageNavigation from "../src/PageNavigation.ts"
@@ -293,7 +294,11 @@ describe("BidiAdapter state", () => {
       })
       const { commands, state } = world
       Windows.of(state).pages.set("C1", undefined)
-      yield* Contexts.closePage(state, world.page.id, { runBeforeUnload: false })
+      // The close waits for the blank tab's creation, and then for its own reply
+      const page = yield* Effect.forkChild(
+        Contexts.closePage(state, world.page.id, { runBeforeUnload: false }),
+        { startImmediately: true }
+      )
       yield* Deferred.await(requested)
       const closing = yield* Effect.forkChild(Windows.closeAll(state))
       yield* Effect.yieldNow
@@ -305,7 +310,26 @@ describe("BidiAdapter state", () => {
       assert.notInclude(closed(), "blank")
       yield* Deferred.succeed(answer, undefined)
       yield* Fiber.join(closing)
+      yield* Fiber.join(page)
       assert.include(closed(), "blank", "the blank tab created during the disconnect must close")
+    }))
+
+  it.effect("returns from a close without the beforeunload prompt once the browser answers it", () =>
+    Effect.gen(function*() {
+      const requested = yield* Deferred.make<void>()
+      const answer = yield* Deferred.make<void>()
+      const world = yield* withPage({
+        "browsingContext.close": Deferred.succeed(requested, undefined).pipe(Effect.andThen(Deferred.await(answer)))
+      })
+      const closing = yield* Effect.forkChild(
+        Contexts.closePage(world.state, world.page.id, { runBeforeUnload: false }),
+        { startImmediately: true }
+      )
+      yield* Deferred.await(requested)
+      yield* Effect.yieldNow
+      assert.isUndefined(closing.pollUnsafe(), "the close returned before the browser answered it")
+      yield* Deferred.succeed(answer, undefined)
+      yield* Fiber.join(closing)
     }))
 
   it.effect("keeps the active document usable after prospective realms are destroyed without commit", () =>
@@ -5852,7 +5876,7 @@ describe("BiDi frame removal without contextDestroyed", () => {
         sandbox
       }, { state: setup.state })
     created("FR")
-    created("FS", "__strider_utility__")
+    created("FS", WorldNames.wire(setup.state.worlds, "__strider_utility__"))
     yield* setup.state.buffer.flush
     const destroyRealms = Effect.fnUntraced(function*() {
       handlers.apply("script.realmDestroyed", { realm: "FR" }, { state: setup.state })
@@ -5877,7 +5901,7 @@ describe("BiDi frame removal without contextDestroyed", () => {
       ])
       assert.deepStrictEqual(commands[0]!.params, {
         expression: "0",
-        target: { context: "C1", sandbox: "__strider_utility__" },
+        target: { context: "C1", sandbox: WorldNames.wire(state.worlds, "__strider_utility__") },
         awaitPromise: false,
         resultOwnership: "none"
       })

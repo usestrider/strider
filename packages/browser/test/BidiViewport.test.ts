@@ -336,17 +336,19 @@ describe("BidiAdapter viewports", () => {
       const target = page("P1")
       const lifetime = yield* Scope.make()
       yield* declare(state, { _tag: "Page", page: target.id }, 640, lifetime)
-      let command = Effect.void as Effect.Effect<unknown, unknown>
-      Object.assign(state.buffer, {
-        start: (effect: Effect.Effect<unknown, unknown>) => {
-          command = effect
-        }
-      })
+      const sending = yield* Deferred.make<void>()
+      const reply = yield* Deferred.make<void>()
       session.rejects = (entry) => entry.method === "browsingContext.close"
-      yield* Contexts.closePage(state, target.id, { runBeforeUnload: false })
+      session.around = (entry, next) =>
+        entry.method === "browsingContext.close"
+          ? Deferred.succeed(sending, undefined).pipe(Effect.andThen(Deferred.await(reply)), Effect.andThen(next))
+          : next
+      const closing = yield* Contexts.closePage(state, target.id, { runBeforeUnload: false }).pipe(Effect.forkChild)
+      yield* Deferred.await(sending)
       yield* Scope.close(lifetime, Exit.void)
       sent.length = 0
-      const result = yield* Effect.exit(command)
+      yield* Deferred.succeed(reply, undefined)
+      const result = yield* Fiber.await(closing)
       assert.isTrue(Exit.isFailure(result))
       assert.strictEqual(target.closing, undefined)
       assert.deepStrictEqual(widthsFor(sent, (params) => params.context === "P1"), [null])

@@ -814,6 +814,28 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
         timeout
       )
 
+      it.effect("counts a shadow host whose tree holds focus as focused", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const { url } = yield* fixture(() =>
+            `<div id="host"></div><input id="outside"><script>
+            document.querySelector('#host').attachShadow({ mode: 'open' }).innerHTML = '<input id="inner">';
+          </script>`
+          )
+          const page = yield* newPage
+          yield* page.goto(url, { waitUntil: "load" })
+          yield* page.locator("#inner").focus()
+          // The document's active element is retargeted to the host; :focus follows it where the window has focus.
+          assert.strictEqual(yield* page.evaluateInMainWorld(() => document.activeElement?.id), "host")
+          yield* page.locator("#inner").pipe(Expect.toBeFocused)
+          yield* page.locator("#host").pipe(Expect.toBeFocused)
+          const error = yield* page.locator("#outside").pipe(
+            Expect.toBeFocused,
+            Deadline.within("1 second"),
+            Effect.flip
+          )
+          assert(Expect.isExpectationFailed(error), String(error))
+        })), timeout)
+
       it.effect(
         "keeps blur in its owning context and uses the backend's engine world",
         () =>
@@ -4771,11 +4793,19 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             assert.strictEqual(yield* page.locator("#out").readText, "nothing yet")
             assert.deepStrictEqual(yield* page.locator("#s").selectOption({ label: "Bee" }), ["b"])
             yield* page.getByText("chose b").pipe(Expect.toBeVisible)
-            // A select without multiple keeps the matching option that comes last in the document
-            assert.deepStrictEqual(yield* page.locator("#s").selectOption([{ value: "b" }, { index: 0 }]), ["b"])
+            // A select without multiple keeps the matching option that comes first in the document
+            assert.deepStrictEqual(yield* page.locator("#s").selectOption([{ value: "b" }, { index: 0 }]), ["a"])
+            assert.strictEqual(yield* page.locator("#s").readValue, "a")
             // An option that arrives later is waited for
             assert.deepStrictEqual(yield* page.locator("#s").selectOption({ value: "l" }), ["l"])
             assert.strictEqual(yield* page.locator("#s").readValue, "l")
+            // No choices leave a select without multiple with nothing selected, not its first option
+            assert.deepStrictEqual(yield* page.locator("#s").selectOption([]), [])
+            assert.strictEqual(
+              yield* page.evaluateInMainWorld(() => (document.getElementById("s") as HTMLSelectElement).selectedIndex),
+              -1
+            )
+            assert.strictEqual(yield* page.locator("#s").readValue, "")
             // A multiple select gives every value chosen, in document order, and no choices deselect all
             assert.deepStrictEqual(
               yield* page.locator("#m").selectOption([{ value: "z" }, { label: "Ex" }]),
@@ -6244,6 +6274,42 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           }))
         }), timeout)
 
+      it.effect(
+        "taps with one identifier for a first touch, 0 where the backend names it",
+        () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<button id="t">Touch</button>${out}<script>const seen = []; const record = (event) => { const touch = event.type === 'touchstart' ? event.touches[0] : event.changedTouches[0]; seen.push({ type: event.type, identifier: touch.identifier }); ${
+                say("JSON.stringify(seen)")
+              } }; document.getElementById('t').addEventListener('touchstart', record); document.getElementById('t').addEventListener('touchend', record)</script>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url, { waitUntil: "load" })
+              const tapped = page.locator("#t").tap()
+              if (!(yield* supports("input.touch"))) {
+                const error = yield* Effect.flip(tapped)
+                assert(Locator.isLocatorError(error) && error.reason._tag === "Unsupported", String(error))
+                assert.strictEqual(error.reason.capability, "input.touch")
+                return
+              }
+              yield* tapped
+              yield* page.locator("#out").pipe(Expect.toContainText("touchend"))
+              const seen: ReadonlyArray<{ type: string; identifier: number }> = JSON
+                .parse(yield* page.locator("#out").readText)
+              // Over CDP the tap names its point's id, which Chromium reports as the identifier, so it names 0, as a
+              // first touch is numbered; WebDriver BiDi's pointer actions name no id, so Firefox numbers the touch itself
+              // and only the start and end agreeing is Strider's to keep.
+              const identifier = name === "Chromium" ? 0 : seen[0]?.identifier
+              assert.deepStrictEqual(seen.map(({ identifier, type }) => ({ type, identifier })), [
+                { type: "touchstart", identifier },
+                { type: "touchend", identifier }
+              ])
+            }))
+          }),
+        timeout
+      )
+
       it.effect("selects a paragraph with a triple click", () =>
         Effect.gen(function*() {
           const { url } = yield* fixture(() =>
@@ -6307,6 +6373,36 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             ])
           }))
         }), timeout)
+
+      // A mouse has no pressure sensor, so its pointer events report 0.5 while a button is held and 0 otherwise
+      it.effect(
+        "reports a mouse's pointer pressure: 0.5 while a button is held, 0 otherwise",
+        () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<script>window.events = [];for (const type of ['pointerdown', 'pointermove', 'pointerup']) addEventListener(type, (event) => events.push(type + ' ' + event.buttons + ' ' + event.pressure))</script>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url)
+              yield* page.mouse.move({ x: 10, y: 10 })
+              yield* Effect.scoped(Effect.gen(function*() {
+                yield* page.mouse.hold("left")
+                yield* page.mouse.move({ x: 20, y: 20 })
+              }))
+              const events = yield* page.evaluateInMainWorld(() =>
+                (globalThis as unknown as { events: Array<string> }).events
+              )
+              assert.deepStrictEqual(events, [
+                "pointermove 0 0",
+                "pointerdown 1 0.5",
+                "pointermove 1 0.5",
+                "pointerup 0 0"
+              ])
+            }))
+          }),
+        timeout
+      )
 
       it.effect("drags with pointer events, and with HTML drag where the backend can", () =>
         Effect.gen(function*() {
