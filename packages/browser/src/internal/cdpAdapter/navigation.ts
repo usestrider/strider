@@ -18,7 +18,7 @@ import * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import * as Urls from "../urls.ts"
 import { frameUrl, initiatedAs, isSameDocument } from "./mapping.ts"
-import { endLeftDocument, httpStatusFailure } from "./network.ts"
+import { emptyErrorStatus, endLeftDocument } from "./network.ts"
 import { type Event, frameById, frameOf, pageOf, placement, type State } from "./state.ts"
 import { addFrame, commit, endNavigation, removeFrame, startNavigation } from "./tree.ts"
 
@@ -115,7 +115,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       // Chromium shows an error status with no body as an error page, where Firefox and WebKit commit the empty
       // body: it is the response's document. It keeps the error page's URL, whose opaque origin is the one the
       // document has, so nothing reads the response's origin's storage in it
-      const emptyStatus = errorPage && navigation.failed === httpStatusFailure && navigation.responded
+      const emptyStatus = errorPage && emptyErrorStatus(navigation)
       const document = commit(
         state,
         frame,
