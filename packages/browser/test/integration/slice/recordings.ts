@@ -151,29 +151,41 @@ interface HarEntry {
 /**
  * Adds a script from `url` to the page, which the browser blocks before sending its request, and checks how the request
  * ends: where the backend reports blocked requests, as failed, with `reason` on Chromium and some error text elsewhere;
- * where it doesn't, the script's `error` event comes with no request reported for it.
+ * where it doesn't, the requests the page reported up to an unblocked `sentinel` it fetches after the script's `error`
+ * event don't include it.
  */
-const blockedScript = Effect.fnUntraced(function*(name: string, page: Page.Page, url: string, reason: string) {
-  const ended = yield* NetworkRequestEnd.next(page, { url })
-  const sent = yield* NetworkRequest.next(page, { url }).pipe(Effect.flatten, Effect.forkScoped)
-  const outcome = yield* page.evaluateInMainWorld((src) =>
-    new Promise<string>((resolve) => {
-      const script = document.createElement("script")
-      script.src = src
-      script.onerror = () => resolve("error")
-      script.onload = () => resolve("load")
-      document.head.append(script)
-    }), url)
-  assert.strictEqual(outcome, "error")
-  if (!reportsBlockedRequests[name as keyof typeof reportsBlockedRequests]) {
-    assert.isUndefined(sent.pollUnsafe(), `${url} isn't reported`)
-    return
+const blockedScript = Effect.fnUntraced(
+  function*(name: string, page: Page.Page, url: string, sentinel: string, reason: string) {
+    const ended = yield* NetworkRequestEnd.next(page, { url })
+    const requests = yield* NetworkRequest.stream(page)
+    const reported = yield* requests.pipe(
+      Stream.map((request) => request.url),
+      Stream.takeUntil((reported) => reported === sentinel),
+      Stream.runCollect,
+      Effect.forkChild
+    )
+    const outcome = yield* page.evaluateInMainWorld((src) =>
+      new Promise<string>((resolve) => {
+        const script = document.createElement("script")
+        script.src = src
+        script.onerror = () => resolve("error")
+        script.onload = () => resolve("load")
+        document.head.append(script)
+      }), url)
+    assert.strictEqual(outcome, "error")
+    yield* page.evaluateInMainWorld((sentinel) => void fetch(sentinel).catch(() => {}), sentinel)
+    const urls = Array.from(yield* Fiber.join(reported))
+    if (!reportsBlockedRequests[name as keyof typeof reportsBlockedRequests]) {
+      assert.notInclude(urls, url, `${url} isn't reported`)
+      return
+    }
+    assert.include(urls, url)
+    const end = yield* ended
+    assert(end._tag === "Failed", end._tag)
+    assert.isAbove(end.failure.errorText.length, 0)
+    if (name === "Chromium") assert.strictEqual(end.failure.errorText, reason)
   }
-  const end = yield* ended
-  assert(end._tag === "Failed", end._tag)
-  assert.isAbove(end.failure.errorText.length, 0)
-  if (name === "Chromium") assert.strictEqual(end.failure.errorText, reason)
-})
+)
 
 export const recordings = (name: string, backend: Layer.Layer<Browser.Browser, unknown>) =>
   describe(`${name} recordings`, () => {
@@ -233,7 +245,13 @@ export const recordings = (name: string, backend: Layer.Layer<Browser.Browser, u
           const page = yield* SharedContext.newPage
           const { origin } = yield* site
           yield* page.goto(`${origin}/csp`)
-          yield* blockedScript(name, page, `http://localhost:${new URL(origin).port}/script?js=1`, "csp")
+          yield* blockedScript(
+            name,
+            page,
+            `http://localhost:${new URL(origin).port}/script?js=1`,
+            `${origin}/json?after=blocked`,
+            "csp"
+          )
         })))
 
       if (name === "Chromium") {
@@ -262,7 +280,13 @@ export const recordings = (name: string, backend: Layer.Layer<Browser.Browser, u
           const page = yield* context.newPage
           yield* page.goto(`${served.origin}/`)
           // Not loopback, which browsers count as secure; the block comes before the name would resolve
-          yield* blockedScript(name, page, "http://mixed-content.invalid/script.js", "mixed-content")
+          yield* blockedScript(
+            name,
+            page,
+            "http://mixed-content.invalid/script.js",
+            `${served.origin}/?after=blocked`,
+            "mixed-content"
+          )
         })))
 
       it.effect("reports request ends to a context subscription from a page opened after it", () =>
