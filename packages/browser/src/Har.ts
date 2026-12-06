@@ -216,7 +216,8 @@ export interface Recording extends Declaration.Registration {
  * - The body each request sent is recorded whatever `content` says, and written as `postData` only when
  *   `include` names `"requestBodies"`. A text body that is valid UTF-8 is written as `text`, with a form's
  *   `params`; any other is base64 (marked with `_encoding`) or a file beside the HAR when bodies are attached. A
- *   request that sent no body has a `bodySize` of 0, except with `detail: "minimal"`.
+ *   request's `bodySize` is its body's bytes, 0 for one that sent none, and -1 for every request with
+ *   `detail: "minimal"`.
  * - A response's `bodySize` is its body's bytes as transferred, `_transferSize` the whole response's, headers
  *   included, and `content.compression` the bytes decoding saved, each counted as `NetworkRequest.sizes` counts
  *   them. Each is -1, or left out, where the browser doesn't report it, as Chromium reports no body count, and for
