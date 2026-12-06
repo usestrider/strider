@@ -223,15 +223,16 @@ const toAdapter = (
       }
       case "Fulfill": {
         const context = yield* Effect.context<never>()
-        const { status, statusText } = data.response
-        // A web Response refuses a status below 200, which a browser fulfills, so the headers and body are read
-        // from one with a status it takes, and the status and its text from the route's own response
+        // A web Response can't hold a status below 200, which a browser fulfills: such a response is converted
+        // as a 200 for its headers and body, and keeps its own status and text. Any other takes the converted
+        // one's, which a raw web Response sets
+        const informational = data.response.status < 200
         const web = HttpServerResponse.toWeb(
-          status < 200 ? HttpServerResponse.setStatus(data.response, 200) : data.response,
-          {
-            context
-          }
+          informational ? HttpServerResponse.setStatus(data.response, 200) : data.response,
+          { context }
         )
+        const status = informational ? data.response.status : web.status
+        const statusText = informational ? data.response.statusText : web.statusText
         const headers: Record<string, string> = {}
         web.headers.forEach((value, name) => {
           if (name !== "set-cookie") headers[name] = value

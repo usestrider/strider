@@ -491,9 +491,21 @@ const decide = (
       // Chromium takes a status and headers together or not at all, and refuses a status it has no phrase for
       const paused = obligation.response
       const status = Option.getOrUndefined(decision.status)
+      const changed = status !== undefined || Option.isSome(decision.headers)
+      // A pause for a network error has no response to change, nor its status or headers to send beside a change
+      if (changed && paused === undefined) {
+        return Effect.fail(
+          new Protocol.ProtocolError({
+            reason: new Protocol.Unsupported({
+              method: "Fetch.continueResponse",
+              description: "The response failed with a network error, so it has no status or headers to change"
+            })
+          })
+        )
+      }
       return Fetch.continueResponse({
         requestId,
-        ...(paused === undefined || (status === undefined && Option.isNone(decision.headers))
+        ...(paused === undefined || !changed
           ? {}
           : {
             responseCode: status ?? paused.status,
