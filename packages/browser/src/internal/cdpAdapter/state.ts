@@ -105,6 +105,16 @@ export interface TargetEntry {
    */
   readonly attachedBy?: TargetEntry | undefined
   /**
+   * For a page or frame target: done once the browser reports its renderer gone, as by a crash. Made on first use.
+   * A sync waiting on the renderer's replies stops then (`snapshot` in targets.ts).
+   */
+  gone?: Deferred.Deferred<void> | undefined
+  /**
+   * For a frame target: done once the browser has said whether its renderer is live, and a crash it reported has
+   * ended the target, or the target has ended. Made on first use. A declaration writes to the frame only after it.
+   */
+  rendererChecked?: Deferred.Deferred<void> | undefined
+  /**
    * For a dedicated worker attached waiting for the debugger: done once its script has loaded, or it has ended.
    * Evaluations in its realm wait on it (`Evaluation.evaluate`).
    */

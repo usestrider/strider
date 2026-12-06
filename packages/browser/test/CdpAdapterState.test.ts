@@ -1349,7 +1349,10 @@ describe("CDP viewport on child targets", () => {
       const top = mockFor("page")
       const child = mockFor("iframe")
       state.targets.set(top, { ...target, session: top, page })
-      state.targets.set(child, { ...target, targetId: "T2", kind: "iframe", session: child, page })
+      // Its gate would have had the browser's answer that its renderer is live
+      const rendererChecked = Deferred.makeUnsafe<void>()
+      Deferred.doneUnsafe(rendererChecked, Effect.void)
+      state.targets.set(child, { ...target, targetId: "T2", kind: "iframe", session: child, page, rendererChecked })
       yield* Effect.scoped(Declare.declare(state, { _tag: "Page", page: page.id }, {
         _tag: "Override",
         override: { _tag: "Viewport", width: 640, height: 480, deviceScaleFactor: 1, mobile: false }

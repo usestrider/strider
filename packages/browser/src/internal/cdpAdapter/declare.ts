@@ -956,7 +956,9 @@ const applyToWorker = (state: State, declaration: Adapter.Declaration, target: T
 // the renderer. A release doesn't wait at all, since what it sends causes no events the model needs.
 const applyDeclaration = (state: State, declaration: Adapter.Declaration, scope: Adapter.DeclarationScope) =>
   Effect.forEach(targetsInScope(state, scope), (target) => {
-    const read = target.page?.treeRead
+    // A frame target whose renderer is gone answers nothing: it's written to once the browser has said its renderer
+    // is live, and its crash ends it before then (`snapshot` in targets.ts)
+    const read = target.kind === "iframe" ? (target.rendererChecked ??= Deferred.makeUnsafe()) : target.page?.treeRead
     return read === undefined || Deferred.isDoneUnsafe(read)
       ? applyToTarget(state, declaration, target)
       : Deferred.await(read).pipe(

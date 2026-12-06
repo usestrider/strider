@@ -166,7 +166,7 @@ const attached = (state: State, parent: TargetEntry | undefined, params: Target.
       state.targets.set(session, target)
       state.targetsById.set(info.targetId, target)
       if (frame !== undefined) frame.owner = target
-      state.control.sync(session, gate(state, target, target.page, params.waitingForDebugger, false))
+      state.control.sync(session, gate(state, target, target.page, params.waitingForDebugger, false), crash)
       return
     }
     case "worker":
@@ -216,11 +216,28 @@ const interceptsWritten = (target: TargetEntry): void => {
   if (target.interceptsWritten !== undefined) Deferred.doneUnsafe(target.interceptsWritten, Effect.void)
 }
 
+/**
+ * A target's renderer is gone. A page ends as crashed. An out-of-process frame's target ends alone, as if its
+ * session had: its parent page is live, and nothing more is sent to it.
+ */
+const crashed = (state: State, target: TargetEntry, evidence: string) => {
+  if (target.kind !== "page" && target.kind !== "iframe") return
+  Deferred.doneUnsafe(target.gone ??= Deferred.makeUnsafe(), Effect.void)
+  if (target.kind === "iframe") endTarget(state, target, new Protocol.SessionEnded({ why: "targetDestroyed" }))
+  else if (target.page !== undefined) endPage(state, target.page, new L1Target.PageCrashed({}), evidence)
+}
+
 /** A session ended: its target's realms end, and a page's session takes the page with it. */
 export const ended = (state: State, session: ProtocolClient.Session, reason: Protocol.SessionEnded) => {
   const target = state.targets.get(session)
-  if (target === undefined || target.ended) return
+  if (target !== undefined) endTarget(state, target, reason)
+}
+
+const endTarget = (state: State, target: TargetEntry, reason: Protocol.SessionEnded) => {
+  const session = target.session
+  if (target.ended) return
   target.ended = true
+  if (target.rendererChecked !== undefined) Deferred.doneUnsafe(target.rendererChecked, Effect.void)
   release(target)
   interceptsWritten(target)
   target.proxyAuth?.clear()
@@ -286,7 +303,7 @@ export const lost = (state: State, session: ProtocolClient.Session) => {
   }
   const target = state.targets.get(session)
   if (target?.kind === "page" && target.page !== undefined) {
-    state.control.sync(session, snapshot(state, target, target.page, false, false).pipe(Effect.scoped))
+    state.control.sync(session, snapshot(state, target, target.page, false, false).pipe(Effect.scoped), crash)
   } else {
     state.control.sync(session, Effect.succeed({ through: 0, apply: Effect.void }))
   }
@@ -367,18 +384,21 @@ const snapshot = Effect.fnUntraced(function*(
   const read = Effect.sync(() => {
     if (page !== undefined && target.kind === "page") Deferred.doneUnsafe(page.treeRead, Effect.void)
   })
-  // A page whose renderer is gone, as one that crashed before this connection attached, answers none of the
-  // commands below until it has a renderer again. The browser answers `Inspector.enable` itself, and for such a page
-  // reports `Inspector.targetCrashed` before the reply (recorded on Chromium 155). So it goes first, the crash ends
-  // the page as it's received (`crash`, folded during the sync), and the snapshot then stops waiting, with no tree.
-  const crashable = page !== undefined && target.kind === "page" ? page : undefined
+  // A page or frame target whose renderer is gone, as one that crashed before this connection attached, answers
+  // none of the commands below until it has a renderer again. The browser answers `Inspector.enable` itself, and for
+  // such a target reports `Inspector.targetCrashed` before the reply (recorded on Chromium 155, for a page and for
+  // an out-of-process frame). So it goes first, the crash ends the target as it's received (`crash`, folded during
+  // the sync), and the snapshot then stops waiting, with no tree. A resync runs the same way.
+  const crashable = target.kind === "page" || target.kind === "iframe"
+  const gone = crashable ? (target.gone ??= Deferred.makeUnsafe<void>()) : undefined
   const inspect = Effect.fnUntraced(function*(scope: Scope.Scope) {
-    if (crashable === undefined) return undefined
+    if (!crashable) return undefined
     const reply = yield* target.session.start(Inspector.enable(), scope)
-    // Once what came before the reply is folded, the page's crash, if any, has ended it
-    const checked = reply.pipe(
+    // Once what came before the reply is folded, the target's crash, if any, has ended it
+    const done = target.kind === "page" ? page?.rendererChecked : (target.rendererChecked ??= Deferred.makeUnsafe())
+    const checked = done === undefined ? Effect.void : reply.pipe(
       Effect.exit,
-      Effect.andThen(state.control.run(Effect.sync(() => Deferred.doneUnsafe(crashable.rendererChecked, Effect.void))))
+      Effect.andThen(state.control.run(Effect.sync(() => Deferred.doneUnsafe(done, Effect.void))))
     )
     return { reply, checked }
   })
@@ -386,12 +406,11 @@ const snapshot = Effect.fnUntraced(function*(
     inspector: Effect.Success<ReturnType<typeof inspect>>,
     waiting: Effect.Effect<InitialSnapshot, Protocol.ProtocolError, Scope.Scope>
   ): Effect.Effect<InitialSnapshot, Protocol.ProtocolError, Scope.Scope> =>
-    crashable === undefined || inspector === undefined ? waiting : Effect.raceFirst(
+    gone === undefined || inspector === undefined ? waiting : Effect.raceFirst(
       Effect.all([inspector.checked, waiting], { concurrency: "unbounded" }).pipe(
         Effect.map(([, snapshot]) => snapshot)
       ),
-      Deferred.await(crashable.ready).pipe(
-        Effect.exit,
+      Deferred.await(gone).pipe(
         Effect.andThen(inspector.reply),
         Effect.map(({ received }): InitialSnapshot => ({ result: undefined, received, failure: Option.none() }))
       )
@@ -478,8 +497,8 @@ const snapshot = Effect.fnUntraced(function*(
   return {
     through: received,
     apply: Effect.suspend(() => {
-      // A page that ended during the sync, as by its crash, has nothing to install, and its end settled it
-      if (result === undefined || crashable?.ended) return state.buffer.flush
+      // A target whose renderer went during the sync has nothing to install, and its crash ended it
+      if (result === undefined || (target.kind === "page" && page?.ended)) return state.buffer.flush
       installTree(state, target, result.frameTree, adopted)
       if (page !== undefined && target.kind === "page") {
         if (failure._tag === "Some") {
@@ -661,11 +680,9 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       if (target !== undefined) release(target)
     })
     .on(Target.targetCrashed, (params, { state }) => {
-      const page = state.targetsById.get(params.targetId)?.page
-      if (page !== undefined) endPage(state, page, new L1Target.PageCrashed({}), "cdp:Target.targetCrashed")
+      const target = state.targetsById.get(params.targetId)
+      if (target !== undefined) crashed(state, target, "cdp:Target.targetCrashed")
     })
     .on(Inspector.targetCrashed, (_params, { state, target }) => {
-      if (target?.kind === "page" && target.page !== undefined) {
-        endPage(state, target.page, new L1Target.PageCrashed({}), "cdp:Inspector.targetCrashed")
-      }
+      if (target !== undefined) crashed(state, target, "cdp:Inspector.targetCrashed")
     })

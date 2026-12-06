@@ -2025,6 +2025,8 @@ describe("Chromium adapter, CDP only", () => {
               )
               yield* Page.crash().pipe(Protocol.on(yield* other.session(sessionId)), Effect.exit, Effect.forkChild)
               yield* crashed.pipe(Stream.filter((event) => event.targetId === iframe!.targetId), Stream.runHead)
+              // The frame's crash leaves its page live
+              assert.strictEqual(yield* page.title, "")
               // Chromium retains the iframe target even though its renderer is gone. A new client auto-attaches it.
               const after = yield* Target.getTargets({}).pipe(Protocol.on(other.browser))
               assert.isTrue(
