@@ -28,6 +28,7 @@ import * as Groups from "../objectGroups.ts"
 import * as Operation from "../operation.ts"
 import * as ProtocolClient from "../protocolClient.ts"
 import * as Urls from "../urls.ts"
+import * as WorldNames from "../worldNames.ts"
 import * as HostBridge from "./hostBridge.ts"
 import {
   closingOf,
@@ -230,10 +231,13 @@ export const contextCreated = (params: Runtime.ExecutionContextCreatedParams, { 
   const frame = frameOf(state, auxData.frameId)
   const document = frame?.document
   if (frame === undefined || document === undefined) return
+  // Another connection's world is its own, not this one's
+  const name = auxData.isDefault === true ? undefined : WorldNames.logical(state.worlds, context.name)
+  if (auxData.isDefault !== true && name === undefined) return
   const realm = addRealm(state, {
     ...base,
     frame,
-    world: auxData.isDefault === true ? { _tag: "Main" } : { _tag: "Isolated", name: context.name }
+    world: name === undefined ? { _tag: "Main" } : { _tag: "Isolated", name }
   })
   // During a traversal, Chromium creates a restored document's realm before its commit
   if (realm.world._tag === "Main" && [...frame.navigations.values()].some((pending) => pending.traversal)) {
@@ -450,7 +454,10 @@ export const realm = Effect.fnUntraced(function*(state: State, id: L1Target.Docu
   if (existing !== undefined) return existing.id
   const frame = document.frame
   const { executionContextId } = yield* Kit.protocol(
-    Page.createIsolatedWorld({ frameId: frame.frameId as Page.FrameId, worldName: world.name }).pipe(
+    Page.createIsolatedWorld({
+      frameId: frame.frameId as Page.FrameId,
+      worldName: WorldNames.wire(state.worlds, world.name)
+    }).pipe(
       Protocol.on(frame.owner.session)
     )
   )

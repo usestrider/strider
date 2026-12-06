@@ -552,6 +552,34 @@ export const attaching = (
             }), timeout)
         }
 
+        if (name === "Chromium") {
+          it.effect("keeps one connection's page.evaluate globals from another connected beside it", () =>
+            Effect.gen(function*() {
+              const { origin } = yield* site
+              const { layer: attached } = yield* start(tabUrl(origin, "First"), tabUrl(origin, "Second"))
+              yield* Effect.scoped(Effect.gen(function*() {
+                const tab = yield* (yield* byHeading(yield* Browser.Browser, "First")).control
+                yield* tab.evaluate(() => {
+                  ;(globalThis as { foo?: number }).foo = 42
+                })
+                assert.strictEqual(
+                  yield* tab.evaluate(() =>
+                    (globalThis as { foo?: number }).foo
+                  ),
+                  42
+                )
+                // A second connection of its own, beside the first, on the same page
+                const seen = yield* Effect.scoped(Effect.gen(function*() {
+                  const reader = yield* (yield* byHeading(yield* Browser.Browser, "First")).inspect
+                  return yield* reader.evaluate(() =>
+                    (globalThis as { foo?: number }).foo
+                  )
+                })).pipe(Effect.provide(Layer.fresh(attached)))
+                assert.strictEqual(seen, undefined)
+              })).pipe(Effect.provide(attached))
+            }), timeout)
+        }
+
         if (name === "Firefox") {
           it.effect("refuses a second client while one holds Firefox's one session", () =>
             Effect.gen(function*() {
