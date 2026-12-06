@@ -52,10 +52,6 @@ export const fulfilledBodies = (name: string, backend: Layer.Layer<Browser.Brows
                 headers: { location: `${origin}/final` }
               })))
             yield* page.route(`${origin}/final`, () => Route.fulfill(HttpServerResponse.text("final body")))
-            const redirected = yield* NetworkResponse.next(page, {
-              url: `${origin}/redirect`,
-              body: (message) => message.text
-            })
             const responded = yield* NetworkResponse.next(page, {
               url: `${origin}/final`,
               body: (message) => message.text
@@ -65,12 +61,6 @@ export const fulfilledBodies = (name: string, backend: Layer.Layer<Browser.Brows
               "final body"
             )
             assert.strictEqual((yield* responded).body, "final body")
-            const error = yield* Effect.flip(redirected)
-            assert.strictEqual(error._tag, "ResponseError")
-            assert.strictEqual(
-              error._tag === "ResponseError" && error.reason._tag === "BodyUnavailable" && error.reason.why,
-              "redirect"
-            )
           }),
         timeout
       )

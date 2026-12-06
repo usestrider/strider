@@ -1097,6 +1097,8 @@ export const make = Effect.fnUntraced(function*(options: {
           return
         }
         case "HopWithdrawn": {
+          // Its request event won't come, so neither will a read of the body a route fulfilled it with
+          fulfilledEarly.delete(fact.hop)
           settleIssued(fact.hop, { _tag: "Withdrawn", targetClosed: fact.targetClosed })
           return
         }
@@ -1357,6 +1359,7 @@ export const make = Effect.fnUntraced(function*(options: {
   const loseConnection = Effect.fnUntraced(function*(reason: Target.CloseReason) {
     if (Deferred.isDoneUnsafe(lost)) return
     for (const hop of Array.from(issued.keys())) settleIssued(hop, { _tag: "Withdrawn", targetClosed: true })
+    fulfilledEarly.clear()
     for (const page of Array.from(pages.values())) yield* endPage(page, reason)
     for (const document of Array.from(documents.keys())) yield* endDocument(document, reason)
     for (const worker of Array.from(workers.values())) yield* endWorker(worker, reason)
@@ -1436,7 +1439,7 @@ export const make = Effect.fnUntraced(function*(options: {
         hop.value.fulfilled = body
         return
       }
-      if (Option.isNone(body)) {
+      if (Option.isNone(body) || Deferred.isDoneUnsafe(lost)) {
         fulfilledEarly.delete(id)
         return
       }
