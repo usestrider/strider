@@ -177,9 +177,9 @@ export interface NavigationEntry extends Kit.NavigationNode {
 export interface RequestEntry {
   credentialsAttempted?: boolean | undefined
   /**
-   * The current hop's 401 or 407 and its sizes and timing, held until Firefox shows whether the challenge was
-   * answered: a retry under the same id and redirect count drops them, and the hop's completion or failure reports
-   * them as its response.
+   * The current hop's 401 or 407 with a challenge, and its sizes and timing, held while credentials may still answer
+   * it: until the challenge is answered otherwise, or the hop ends, they are reported; a retry under the same id and
+   * redirect count, which credentials bring, drops them.
    */
   challenge?: ReadonlyArray<Adapter.Fact> | undefined
   terminalRedirect: boolean
@@ -204,6 +204,13 @@ export interface RequestEntry {
 }
 
 export type Phase = "request" | "response" | "auth"
+
+/** Reports a hop's held challenge as its response: nothing will send the request again with credentials. */
+export const settleChallenge = (state: State, request: RequestEntry | undefined) => {
+  if (request?.challenge === undefined) return
+  for (const fact of request.challenge) state.buffer.emit(fact)
+  request.challenge = undefined
+}
 
 export type ObligationEntry =
   | {

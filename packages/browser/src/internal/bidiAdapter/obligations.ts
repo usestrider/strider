@@ -27,6 +27,7 @@ import {
   type Phase,
   placement,
   type RequestEntry,
+  settleChallenge,
   type State
 } from "./state.ts"
 import * as Windows from "./windows.ts"
@@ -93,6 +94,8 @@ export const pause = (
   // gives this hop
   const carried = phase === "request" ? state.carried.get(params.request.request)?.change : undefined
   if (!wanted) {
+    // Going on unanswered gives no credentials, so a challenge's response is the hop's
+    if (phase === "auth") settleChallenge(state, state.requests.get(params.request.request))
     state.buffer.later(
       carried === undefined
         ? continued(state, phase, params.request.request, authSource)
@@ -154,7 +157,9 @@ export const register = (handlers: Kit.Handlers<Event>) =>
   handlers
     .on(Network.authRequired, (params, { state }) => {
       const request = state.requests.get(params.request.request)
-      if (request === undefined || !params.isBlocked) return
+      if (request === undefined) return
+      // The browser answers a challenge nothing blocks, with no credentials of Strider's
+      if (!params.isBlocked) return settleChallenge(state, request)
       const context = state.contextsByBidi.get(params.userContext ?? "") ?? navigableOf(state, params.context)?.context
       const proxyHeader = params.response.headers.find((header) => header.name.toLowerCase() === "proxy-authenticate")
       const website = params.response.headers.find((header) => header.name.toLowerCase() === "www-authenticate")
@@ -179,6 +184,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         const attempted = context.proxyAttempts?.has(params.request.request) === true
         context.proxyAttempts ??= new Set()
         context.proxyAttempts.add(params.request.request)
+        if (attempted) settleChallenge(state, request)
         state.buffer.later(state.send(Network.continueWithAuth({
           request: params.request.request,
           ...(attempted
@@ -207,7 +213,9 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     })
     .on(BrowsingContext.userPromptOpened, (params, { state }) => {
       const navigable = navigableOf(state, params.context)
-      if (navigable === undefined) return
+      if (navigable === undefined) {
+        return
+      }
       const prompt = state.ids.prompt()
       const obligation = state.ids.obligation()
       state.obligations.set(obligation, {
@@ -238,15 +246,21 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     })
     .on(BrowsingContext.userPromptClosed, (params, { state }) => {
       for (const [id, obligation] of state.obligations) {
-        if (obligation._tag !== "Prompt" || obligation.context !== params.context) continue
+        if (obligation._tag !== "Prompt" || obligation.context !== params.context) {
+          continue
+        }
         state.obligations.delete(id)
         // A refused beforeunload prompt keeps the page open, so a later end isn't the close's
         if (obligation.beforeUnload && !params.accepted) {
           const navigable = navigableOf(state, params.context)
-          if (navigable !== undefined) navigable.page.closeRequested = undefined
+          if (navigable !== undefined) {
+            navigable.page.closeRequested = undefined
+          }
           // The blank tab the close added to keep its window goes again, leaving the page alone there
           const blank = Windows.refused(state, params.context)
-          if (blank !== undefined) state.buffer.later(Windows.close(state, blank))
+          if (blank !== undefined) {
+            state.buffer.later(Windows.close(state, blank))
+          }
         }
         state.buffer.emit({
           _tag: "PromptClosed",
@@ -266,7 +280,9 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     })
     .on(Input.fileDialogOpened, (params, { state }) => {
       const navigable = navigableOf(state, params.context)
-      if (navigable === undefined) return
+      if (navigable === undefined) {
+        return
+      }
       const obligation = state.ids.obligation()
       const element = params.element?.sharedId
       state.obligations.set(obligation, { _tag: "FileChooser", id: obligation, context: params.context, element })
@@ -428,6 +444,11 @@ export const resolve = Effect.fnUntraced(function*(state: State, id: Adapter.Obl
         : undefined
       const limit = url === undefined ? undefined : continueUrlRefusal(obligation, url)
       if (limit !== undefined) return yield* Effect.fail(Kit.unsupported("interception.continueUrl", limit))
+      const entry = state.requests.get(obligation.request)
+      // Only credentials sent make Firefox send the request again; any other answer leaves the challenge the response
+      const credentials = decision._tag === "ProvideCredentials" &&
+        (decision.once !== true || entry?.credentialsAttempted !== true)
+      if (obligation.phase === "auth" && !credentials) yield* state.buffer.run(() => settleChallenge(state, entry))
       yield* Kit.protocol(decide(state, obligation, decision))
       state.obligations.delete(id)
       // A request's collected body is kept until it is given up

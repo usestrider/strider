@@ -229,6 +229,8 @@ export const removeNavigable = (
     for (const realm of Array.from(state.realms.values())) {
       if (realm.navigable === navigable) removeRealm(state, realm, reason)
     }
+    // A held challenge goes with its page: no response of the page is reported after its end
+    for (const request of state.requests.values()) if (request.navigable === navigable) request.challenge = undefined
     if (navigable.parent !== undefined) return
     releaseReserved(state, navigable.id)
     state.endedPages.set(navigable.id, reason)

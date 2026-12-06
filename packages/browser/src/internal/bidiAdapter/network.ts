@@ -16,16 +16,10 @@ import * as Urls from "../urls.ts"
 import * as Carry from "./carry.ts"
 import { bytesOf, headersOf, resourceType } from "./mapping.ts"
 import { continued, pause, requestSnapshot } from "./obligations.ts"
-import { type Event, navigableOf, placement, type RequestEntry, type State } from "./state.ts"
+import { type Event, navigableOf, placement, type RequestEntry, settleChallenge, type State } from "./state.ts"
 import { endNavigation, startNavigation } from "./tree.ts"
 
 // ── Events ────────────────────────────────────────────────────────────────────────────────────────────────
-
-/** A challenge held at its response that the hop ended on: it was the hop's response after all. */
-const settleChallenge = (state: State, request: RequestEntry) => {
-  for (const fact of request.challenge ?? []) state.buffer.emit(fact)
-  request.challenge = undefined
-}
 
 export const register = (handlers: Kit.Handlers<Event>) =>
   handlers
@@ -165,13 +159,15 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         at: Adapter.now()
       })
       facts.push({ _tag: "ResponseReceived", response })
-      // A challenge is the hop's response only if nothing answers it: Firefox then completes the hop with it, where
-      // credentials make it send the hop again (beforeRequestSent above). A route still sees it paused here
-      if (params.response.status === 401 || params.response.status === 407) request.challenge = facts
-      else {
-        request.challenge = undefined
-        for (const fact of facts) state.buffer.emit(fact)
-      }
+      // A challenge is the hop's response unless credentials answer it, which make Firefox send the hop again
+      // (beforeRequestSent above): it waits for the answer to its authRequired. A route still sees it paused here
+      request.challenge = undefined
+      const challenged = (params.response.status === 401 || params.response.status === 407) &&
+        params.response.headers.some((header) =>
+          ["www-authenticate", "proxy-authenticate"].includes(header.name.toLowerCase())
+        )
+      if (challenged) request.challenge = facts
+      else for (const fact of facts) state.buffer.emit(fact)
       if (params.isBlocked) {
         pause(state, params, "response", requestSnapshot(params, request), Option.some(response))
       }
