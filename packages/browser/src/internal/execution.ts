@@ -11,7 +11,6 @@ import type * as Target from "../Target.ts"
 import type * as Engine from "./engine.ts"
 import * as ExpectImpl from "./expect.ts"
 import type * as Model from "./model.ts"
-import type * as Operation from "./operation.ts"
 import * as Runtime from "./runtime.ts"
 
 export type Failure = Runtime.SendFailure | Deadline.Timeout | Target.TargetGone | {
@@ -46,23 +45,19 @@ export interface Dispatch {
   ) => Effect.Effect<Engine.Response, Failure>
   /**
    * The page's locator handlers, run as a check made outside the engine needs them before it checks: whichever
-   * trigger is visible has its handler run, unless handlers are suppressed here. Whether one ran.
+   * trigger is visible has its handler run, unless handlers are suppressed here. Whether one ran. `check` numbers
+   * the expectation's check it runs before, or while the check waits: a `noWaitAfter` handler runs once a check.
    */
-  readonly handle: Effect.Effect<boolean, Failure>
+  readonly handle: (check: number) => Effect.Effect<boolean, Failure>
   /** Whether the page has locator handlers registered, which `handle` would run. */
   readonly handlers: boolean
-  /**
-   * The trigger a locator handler run for the operation is waiting to be hidden, or was waiting for when the
-   * operation's deadline passed.
-   */
-  readonly hiding: (record: Operation.Record) => string | undefined
   /**
    * Draws an input action's annotation and waits before its input, on a page that shows its actions: absent on
    * every other page, so an action there makes no added call.
    */
   readonly annotate?: Annotate | undefined
-  /** Services the page's locator handlers once, before a check that doesn't go through the engine. */
-  readonly beforeCheck: Effect.Effect<void, Failure>
+  /** Services the page's locator handlers once, before the expectation's check numbered `check`, outside the engine. */
+  readonly beforeCheck: (check: number) => Effect.Effect<void, Failure>
 }
 
 /** An input action about to be checked a last time and sent: what it is, and its point in the top-level page. */
@@ -104,9 +99,8 @@ export const annotateWith = (page: Model.PageEntry, annotate: Annotate | undefin
 export const ordinary: Dispatch = {
   action: (runtime, page, request, id, at) => Runtime.sendRouted(runtime, page, request, id, at),
   expect: Runtime.send,
-  handle: Effect.succeed(false),
+  handle: () => Effect.succeed(false),
   handlers: false,
-  hiding: () => undefined,
-  beforeCheck: Effect.void,
+  beforeCheck: () => Effect.void,
   url: (page, expected, options) => ExpectImpl.watchURL(page, expected, options)
 }

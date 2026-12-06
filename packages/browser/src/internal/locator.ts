@@ -1265,7 +1265,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       options,
       (state, point, targetPoint) => Input.drag(state, point, targetPoint!, steps, options?.modifiers ?? []),
       {
-        target: Effect.suspend(() => to.pointOf(options?.targetPosition, options?.checks?.rendered)),
+        target: (attempt) => to.pointOf(options?.targetPosition, options?.checks?.rendered, attempt),
         draggable: (record, io) =>
           html === "native"
             // An HTML drag is a capability: Firefox never drops one, and stock WebKit's
@@ -1714,8 +1714,11 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
     return other
   }
 
-  /** A drag target's point, with visibility/viewport checks and without pointer coverage or stability checks. */
-  pointOf(position: Mouse.Point | undefined, rendered?: boolean | undefined) {
+  /**
+   * A drag target's point, with visibility/viewport checks and without pointer coverage or stability checks, as a
+   * check of the drag's `attempt`.
+   */
+  pointOf(position: Mouse.Point | undefined, rendered: boolean | undefined, attempt: object) {
     return Effect.gen({ self: this }, function*() {
       yield* Access.check(this.owner.grant)
       // A drag's target, found inside the drag: its record, and its deadline
@@ -1738,7 +1741,8 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         },
         id,
         record.budget.at,
-        true
+        true,
+        attempt
       ).pipe(Effect.mapError((failure) => this.sendFailure("Locator.dragTo", failure, record)))
       if ("_tag" in answer) return Option.none()
       const response = answer.response
@@ -1846,7 +1850,8 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
     extra: {
       readonly guard?: boolean
       readonly checked?: boolean
-      readonly target?: Effect.Effect<
+      /** The drag's destination point, checked in the action's attempt. */
+      readonly target?: (attempt: object) => Effect.Effect<
         Option.Option<{ readonly x: number; readonly y: number; readonly frame?: Target.NavigableId }>,
         unknown
       >
@@ -1889,7 +1894,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           }
           let target: { readonly x: number; readonly y: number; readonly frame?: Target.NavigableId } | undefined
           if (extra.target !== undefined) {
-            const point = yield* extra.target.pipe(Effect.catch((failure) =>
+            const point = yield* extra.target(io.attempt).pipe(Effect.catch((failure) =>
               Deadline.isTimeout(failure) || Target.isTargetGone(failure) ||
                 Locator.isLocatorError(failure) && failure.reason._tag === "LocatorHandlerFailed" ?
                 Effect.fail(failure) :
@@ -2135,6 +2140,8 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         ) => Effect.Effect<void, Locator.LocatorError | Target.TargetGone | Deadline.Timeout>
         /** Removes the guard the round armed: what stopped the gesture, if anything did. */
         readonly disarm: Effect.Effect<Option.Option<string>>
+        /** The attempt this input belongs to, which any further check of the action's shares. */
+        readonly attempt: object
         /**
          * Says what the input `perform` sends from here may have done, the hint of the action's timeout while it may
          * have reached the page, and returns that timeout, for `perform`'s own waits at the deadline to fail with.
@@ -2435,6 +2442,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
             const done = yield* perform(again.value.response, {
               send: send(again.value),
               disarm,
+              attempt,
               unconfirmed: (said) => {
                 unconfirmed = said
                 return () =>

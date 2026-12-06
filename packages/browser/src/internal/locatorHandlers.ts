@@ -2,6 +2,7 @@
 import * as Context from "effect/Context"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
+import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import * as Option from "effect/Option"
 import * as References from "effect/References"
@@ -43,15 +44,38 @@ interface Entry {
 interface State {
   readonly entries: Set<Entry>
   readonly serial: Semaphore.Semaphore
-  /**
-   * The `noWaitAfter` entries run for each attempt: an action's attempt when it names one, else the operation's
-   * record, which an expectation's checks share.
-   */
-  readonly serviced: WeakMap<object, Set<Entry>>
-  /** The trigger each operation's handler run waits, or waited when its deadline passed, to be hidden. */
-  readonly hiding: WeakMap<Operation.Record, string>
+  /** The `noWaitAfter` entries run in each action attempt, or in an expectation's current check. */
+  readonly serviced: WeakMap<object, Serviced>
   running: number
   busy: boolean
+}
+/**
+ * The `noWaitAfter` entries run since a boundary: an expectation's check, numbered where the expectation counts
+ * them, or, in the engine's rounds, the end of the check after the one a handler ran before.
+ */
+interface Serviced {
+  readonly entries: Set<Entry>
+  check: number | undefined
+  /** Whether the last call let a check run, so the next call comes after one that completed. */
+  passed: boolean
+}
+/**
+ * Where `check` is: an action's attempt, whose checks run a `noWaitAfter` entry once; an expectation's check by
+ * number; or, without either, an expectation's checks in the engine, each servicing call after the first.
+ */
+type Boundary = { readonly attempt: object } | { readonly check: number } | undefined
+const servicedFor = (state: State, record: Operation.Record, boundary: Boundary): Serviced => {
+  const key = boundary !== undefined && "attempt" in boundary ? boundary.attempt : record
+  const check = boundary !== undefined && "check" in boundary ? boundary.check : undefined
+  let serviced = state.serviced.get(key)
+  if (serviced === undefined) {
+    state.serviced.set(key, serviced = { entries: new Set(), check, passed: false })
+    return serviced
+  }
+  if (key === record && (check === undefined ? serviced.passed : serviced.check !== check)) serviced.entries.clear()
+  serviced.check = check
+  serviced.passed = false
+  return serviced
 }
 const states = new WeakMap<Model.PageEntry, State>()
 const restore = (page: Model.PageEntry, state: State) => {
@@ -127,25 +151,24 @@ const bounded = <A>(
   )
 
 /**
- * Runs the handler of each visible trigger before a check. A `noWaitAfter` entry runs once an attempt: the checks
- * after it in the same attempt, its last among them, neither probe its trigger nor run it again, so a trigger that
- * stays visible doesn't hold the action back. An action's next attempt, after a last check that wasn't ready,
- * runs it again.
+ * Runs the handler of each visible trigger before a check. A `noWaitAfter` entry runs at most once an action
+ * attempt, and once an expectation's check: the checks after it in the same attempt, its last among them, neither
+ * probe its trigger nor run it again, so a trigger that stays visible doesn't hold the action back, and the
+ * expectation's check after it completes before its trigger is probed again.
  */
 const check = (
   state: State,
   final: boolean,
   expiry: Expiry,
-  attempt?: object
+  boundary: Boundary
 ): Effect.Effect<"continue" | "invalidate" | "restart", Execution.Failure> =>
   Effect.gen(function*() {
     if (final && state.busy) return "restart" as const
     const record = yield* Operation.record
     const work = Effect.gen(function*() {
       let invoked = false
-      const key = attempt ?? record
-      let serviced = state.serviced.get(key)
-      if (serviced === undefined) state.serviced.set(key, serviced = new Set())
+      const current = servicedFor(state, record, boundary)
+      const serviced = current.entries
       for (const entry of state.entries) {
         if (entry.remaining <= 0 || entry.callback === undefined) continue
         if (entry.noWaitAfter && serviced.has(entry)) continue
@@ -181,37 +204,52 @@ const check = (
           }))
           if (entry.stopped) return yield* Effect.interrupt
           if (!entry.noWaitAfter) {
-            state.hiding.set(record, entry.locator.displayName)
-            while (true) {
-              yield* Access.check(entry.pageGrant)
-              yield* Access.check(entry.locator.owner.grant)
-              const response = yield* Runtime.send(
-                entry.locator.owner.runtime,
-                entry.locator.owner.page,
-                {
-                  op: "expect",
-                  steps: entry.locator.steps,
-                  expectation: { _tag: "Hidden" },
-                  cap: Runtime.roundCap(record.left())
-                },
-                record.id,
-                record.budget.at
-              )
-              if (response._tag === "Expected" && response.passed) break
-              if (record.left() <= 0) {
-                return yield* Effect.fail(
-                  expiry(record.timeout(Option.some("Waiting for the locator handler trigger to disappear")))
+            const trigger = entry.locator.displayName
+            const hidden = Effect.gen(function*() {
+              while (true) {
+                yield* Access.check(entry.pageGrant)
+                yield* Access.check(entry.locator.owner.grant)
+                const response = yield* Runtime.send(
+                  entry.locator.owner.runtime,
+                  entry.locator.owner.page,
+                  {
+                    op: "expect",
+                    steps: entry.locator.steps,
+                    expectation: { _tag: "Hidden" },
+                    cap: Runtime.roundCap(record.left())
+                  },
+                  record.id,
+                  record.budget.at
                 )
+                if (response._tag === "Expected" && response.passed) return
+                if (record.left() <= 0) {
+                  return yield* Effect.fail(
+                    expiry(record.timeout(Option.some("Waiting for the locator handler trigger to disappear")))
+                  )
+                }
               }
-            }
+            })
+            // The deadline ends this wait as its own failure, or as an interruption at it when the operation's
+            // deadline timer fires first; a registration closed, which interrupts it too, is no deadline's doing
+            yield* hidden.pipe(Effect.onExit((exit) =>
+              Effect.sync(() => {
+                const byDeadline = Exit.isFailure(exit) && (
+                  Exit.hasInterrupts(exit)
+                    ? !entry.stopped && record.left() <= 0
+                    : Option.exists(
+                      Exit.findErrorOption(exit),
+                      (error) => error._tag === "Timeout" || error._tag === "Deadline"
+                    )
+                )
+                if (byDeadline) record.handlerWait = trigger
+              })
+            ))
           }
         }).pipe(
           Effect.provideService(Suppressed, true),
           Effect.raceFirst(Deferred.await(entry.closed).pipe(Effect.andThen(Effect.interrupt))),
           Effect.ensuring(Effect.sync(() => {
             state.busy = false
-            // Kept when the deadline ended the wait, for the operation's failure to name
-            if (record.left() > 0) state.hiding.delete(record)
           }))
         )
         yield* bounded(
@@ -230,7 +268,9 @@ const check = (
         )
         if (entry.stopped) return yield* Effect.interrupt
       }
-      return invoked ? "invalidate" as const : "continue" as const
+      if (invoked) return "invalidate" as const
+      current.passed = true
+      return "continue" as const
     })
     // Never queue behind a callback while holding the input permit: that callback may need input itself.
     if (final) {
@@ -274,7 +314,7 @@ const activate = (page: Model.PageEntry, state: State) => {
             request,
             record.id,
             record.budget.at,
-            (_route, last) => check(state, last, asDeadline)
+            (_route, last) => check(state, last, asDeadline, undefined)
           ).pipe(
             Effect.flatMap((answer) =>
               "_tag" in answer ? Effect.die("URL assertion unexpectedly restarted") : Effect.succeed(answer.response)
@@ -285,26 +325,27 @@ const activate = (page: Model.PageEntry, state: State) => {
     action: (runtime, target, request, id, at, final, attempt) =>
       dispatch(
         Runtime.sendCooperative<Execution.Failure, never>(runtime, target, request, id, at, (_route, last) =>
-          check(state, last, asTimeout, attempt), { final: final === true }),
+          check(state, last, asTimeout, attempt === undefined ? undefined : { attempt }), { final: final === true }),
         Runtime.sendRouted(runtime, target, request, id, at)
       ),
     expect: (runtime, target, request, id, at) =>
       dispatch(
         Runtime.sendCooperative<Execution.Failure, never>(runtime, target, request, id, at, (_route, last) =>
-          check(state, last, asDeadline)).pipe(
+          check(state, last, asDeadline, undefined)).pipe(
             Effect.flatMap((answer) =>
               "_tag" in answer ? Effect.die("Assertion unexpectedly restarted") : Effect.succeed(answer.response)
             )
           ),
         Runtime.send(runtime, target, request, id, at)
       ),
-    handle: dispatch(
-      Effect.map(check(state, false, asDeadline), (outcome) => outcome === "invalidate"),
-      Effect.succeed(false)
-    ),
+    handle: (number) =>
+      dispatch(
+        Effect.map(check(state, false, asDeadline, { check: number }), (outcome) => outcome === "invalidate"),
+        Effect.succeed(false)
+      ),
     handlers: true,
-    hiding: (record) => state.hiding.get(record),
-    beforeCheck: dispatch(check(state, false, asDeadline).pipe(Effect.asVoid), Effect.void)
+    beforeCheck: (number) =>
+      dispatch(check(state, false, asDeadline, { check: number }).pipe(Effect.asVoid), Effect.void)
   })
 }
 
@@ -385,8 +426,7 @@ export const add = Effect.fnUntraced(function*<E, R>(
       serial: yield* Semaphore.make(1),
       running: 0,
       busy: false,
-      serviced: new WeakMap(),
-      hiding: new WeakMap()
+      serviced: new WeakMap()
     }
   }
   const registry = state

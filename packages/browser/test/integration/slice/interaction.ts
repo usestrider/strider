@@ -1368,7 +1368,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                 )
               } else if (mode === "drag target") {
                 assert(target instanceof LocatorImpl)
-                const point = yield* target.pointOf(undefined).pipe(Operation.named("test.dragTarget"))
+                const point = yield* target.pointOf(undefined, undefined, {}).pipe(Operation.named("test.dragTarget"))
                 assert(Option.isSome(point))
                 const expected = yield* page.evaluateInMainWorld(() => {
                   const rect = document.querySelector("iframe")!.contentDocument!.querySelector("#go")!

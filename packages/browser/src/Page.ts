@@ -1787,9 +1787,11 @@ export interface Page extends ReadonlyPage {
       /** Maximum invocations, a positive safe integer. @default unlimited */
       readonly times?: number | undefined
       /**
-       * Skip waiting for the trigger to become hidden after the callback. Such a handler runs once per action
-       * attempt, or once per assertion: later checks in it don't run it again while its trigger stays visible, and
-       * an action runs it again only when its last check before input found the target not ready.
+       * Skip waiting for the trigger to become hidden after the callback. Such a handler runs at most once per
+       * action attempt, and once per assertion check. An action's later checks don't run it again while its trigger
+       * stays visible; the action runs it again when it tries again, after its last check before input found the
+       * target not ready or its input guard stopped the gesture before the page saw it. An assertion's check after
+       * the callback runs without it, and a later check runs it again if its trigger is visible.
        * @default false
        */
       readonly noWaitAfter?: boolean | undefined
