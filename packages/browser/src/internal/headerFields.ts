@@ -16,7 +16,8 @@ export interface Field {
  * order, `Set-Cookie`'s with a newline, as its values can hold commas, and every other name's with `, `.
  */
 export const headersOf = (fields: ReadonlyArray<Field>): Headers.Headers => {
-  const record: Record<string, string> = {}
+  // No prototype, so a name such as `constructor` or `__proto__` is a field like any other
+  const record: Record<string, string> = Object.create(null)
   for (const { name, value } of fields) {
     const key = name.toLowerCase()
     const joined = record[key]

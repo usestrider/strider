@@ -152,7 +152,7 @@ class Captured<B> extends Inspectable.Class
   }
 
   [Redactable.symbolRedactable](context: Context.Context<never>): unknown {
-    return Redaction.withUrl("NetworkResponse", this, context)
+    return Redaction.withHeaderFields("NetworkResponse", this, context)
   }
 
   override toString(): string {
@@ -199,7 +199,7 @@ class Streamed extends Inspectable.Class implements NetworkResponse.StreamedResp
   }
 
   [Redactable.symbolRedactable](context: Context.Context<never>): unknown {
-    return Redaction.withUrl("NetworkResponse", this, context)
+    return Redaction.withHeaderFields("NetworkResponse", this, context)
   }
 
   override toString(): string {

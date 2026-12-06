@@ -230,10 +230,7 @@ export class NetworkResponse extends Schema.Class<NetworkResponse>("@usestrider/
   at: MonotonicInstant.MonotonicInstant
 }) {
   [Redactable.symbolRedactable](context: Context.Context<never>): unknown {
-    return {
-      ...Redaction.withUrl("NetworkResponse", this, context),
-      headerFields: Redaction.headerFields(this.headerFields, context)
-    }
+    return Redaction.withHeaderFields("NetworkResponse", this, context)
   }
 }
 
