@@ -222,37 +222,54 @@ const committed = (state: State, navigable: NavigableEntry, params: BrowsingCont
   if (isError || navigable.pendingTerminals.length === 0) navigable.failedNavigation = undefined
 }
 
-const failed = (state: State, navigable: NavigableEntry, params: BrowsingContext.NavigationInfo, aborted: boolean) => {
+/** The navigate commands waiting for their navigation to start, in the order they were sent. */
+const waitingCommands = (navigable: NavigableEntry): ReadonlyArray<PageNavigation.Id> => {
+  const waiting = new Set([
+    ...navigable.expected.list.map((expected) => expected.id),
+    ...Array.from(navigable.commandNavigations.values(), (expected) => expected.id)
+  ])
+  return [...navigable.navigationCommands].filter((id) => waiting.has(id))
+}
+
+const failed = (
+  state: State,
+  navigable: NavigableEntry,
+  params: BrowsingContext.NavigationInfo,
+  aborted: boolean,
+  /** The navigate commands waiting to start as the failure was received (`waitingCommands`). */
+  waiting: ReadonlyArray<PageNavigation.Id>
+) => {
   const navigation = params.navigation === null ? undefined : state.navigations.get(params.navigation) ??
     (navigable.commandNavigations.has(params.navigation)
       ? startNavigation(state, navigable, params.navigation, intended(params.url ?? ""), "crossDocument", false, null)
       : undefined)
   if (navigation === undefined) return
-  // Firefox fails the old navigation before it starts the one replacing it, a command's still waiting to start,
-  // unless its document request had failed on its own
-  const replacement = navigation.fetchFailed === undefined && !navigation.sameDocument
-    ? Kit.replacement([...navigable.commandNavigations.values(), ...navigable.expected.list])
-    : undefined
-  if (replacement !== undefined) {
+  const evidence = `bidi:browsingContext.${aborted ? "navigationAborted" : "navigationFailed"}`
+  if (!aborted && (navigation.status === 204 || navigation.status === 205)) {
     endNavigation(
       state,
       navigation,
-      { _tag: "Superseded", by: replacement.id },
-      `bidi:browsingContext.${aborted ? "navigationAborted" : "navigationFailed"}`
+      { _tag: "NoContent", status: navigation.status, response: Option.fromUndefinedOr(navigation.documentHop) },
+      evidence
     )
     return
   }
+  // Firefox fails the old navigation before it starts the one replacing it, unless its document request had failed
+  // on its own
+  const replacement = navigation.fetchFailed === undefined && !navigation.sameDocument
+    ? Kit.replacement(waiting, navigation.id)
+    : undefined
   endNavigation(
     state,
     navigation,
-    !aborted && (navigation.status === 204 || navigation.status === 205)
-      ? { _tag: "NoContent", status: navigation.status, response: Option.fromUndefinedOr(navigation.documentHop) }
+    replacement !== undefined
+      ? { _tag: "Superseded", by: replacement }
       : {
         _tag: "Failed",
         error: aborted ? "navigation aborted" : navigation.fetchFailed ?? "navigation failed",
         errorDocument: Option.none()
       },
-    `bidi:browsingContext.${aborted ? "navigationAborted" : "navigationFailed"}`
+    evidence
   )
 }
 
@@ -320,7 +337,7 @@ const resolveTerminals = (state: State, navigable: NavigableEntry) => {
     }
     navigable.pendingTerminals.splice(index, 1)
     if (event.kind !== "commit") {
-      failed(state, navigable, event.params, event.kind === "abort")
+      failed(state, navigable, event.params, event.kind === "abort", event.waiting ?? [])
       continue
     }
     const navigation = known ?? (bound
@@ -353,13 +370,15 @@ export const register = (handlers: Kit.Handlers<Event>) => {
   const terminal = (state: State, params: BrowsingContext.NavigationInfo, kind: "failure" | "abort") => {
     const navigable = navigableOf(state, params.context)
     if (navigable === undefined) return
+    // Only a command waiting as it was received can have replaced it, however late its identity resolves
+    const waiting = waitingCommands(navigable)
     if (
       params.navigation !== null &&
       (state.navigations.has(params.navigation) || navigable.commandNavigations.has(params.navigation))
     ) {
-      failed(state, navigable, params, kind === "abort")
+      failed(state, navigable, params, kind === "abort", waiting)
     } else if (navigable.navigationCommands.size > 0) {
-      navigable.pendingTerminals.push({ kind, params })
+      navigable.pendingTerminals.push({ kind, params, waiting })
     }
     resolveTerminals(state, navigable)
   }

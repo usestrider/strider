@@ -484,14 +484,22 @@ export const take = (expectations: Expectations, url: string): Expected | undefi
 }
 
 /**
- * The command's navigation that replaced one the browser cancelled before it announced the replacement's start: the
- * oldest of the navigable's expected navigations. Firefox and stock WebKit report the old load's cancel before the new
- * navigation starts, so a navigate command still waiting for its navigation to start is what cancelled it; with none,
- * the cancel is the navigation's own failure. The replacement's later start takes the expectation, as any command's
- * does, and so reports under the same id. The cancelled navigation's own expectation is no longer waiting: its start
- * took it.
+ * The navigation that replaced one the browser cancelled before announcing the replacement's start: the earliest
+ * sent of the navigable's navigate commands still waiting for their navigation to start when the cancel was
+ * received (`waiting`, in the order they were sent), other than the cancelled navigation's own. Navigating a frame
+ * aborts the navigation in progress there, and Firefox and stock WebKit report that abort before the new navigation
+ * starts. A command sent after the cancel was received can't have caused it, so the caller takes `waiting` then. The
+ * replacement's later start takes the command's expectation, so it reports under the same id.
  */
-export const replacement = (candidates: ReadonlyArray<Expected>): Expected | undefined => candidates[0]
+export const replacement = (
+  waiting: Iterable<PageNavigation.Id>,
+  navigation: PageNavigation.Id
+): PageNavigation.Id | undefined => {
+  for (const id of waiting) {
+    if (id !== navigation) return id
+  }
+  return undefined
+}
 
 /**
  * A command that never started its navigation: once the events before its reply are folded (`drained`), its

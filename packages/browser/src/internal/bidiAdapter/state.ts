@@ -94,6 +94,8 @@ export interface NavigableEntry extends Kit.NavigableNode<NavigableEntry> {
     readonly kind: "commit" | "failure" | "abort"
     readonly params: BrowsingContext.NavigationInfo
     readonly document?: L1Target.DocumentId | undefined
+    /** A failure's or abort's: the navigate commands waiting to start as it was received (`waitingCommands`). */
+    readonly waiting?: ReadonlyArray<PageNavigation.Id> | undefined
     readonly rejected?:
       | (Kit.Expected & { readonly bidi?: string | undefined; readonly aliases?: ReadonlySet<string> | undefined })
       | undefined

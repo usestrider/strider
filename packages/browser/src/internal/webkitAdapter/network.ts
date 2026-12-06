@@ -408,16 +408,16 @@ export const register = (handlers: Kit.Handlers<Event>) =>
             "webkit:Network.loadingFailed"
           )
         } else {
-          // WebKit cancels the old load before the request that starts its replacement, a command's still waiting to
-          // start
+          // WebKit cancels the old load before the request that starts its replacement: a navigate command waiting
+          // to start, whose expectations are in the order they were sent
           const replacement = params.canceled
-            ? Kit.replacement(navigation.frame.expected.list)
+            ? Kit.replacement(navigation.frame.expected.list.map((expected) => expected.id), navigation.id)
             : undefined
           if (replacement !== undefined) {
             endNavigation(
               state,
               navigation,
-              { _tag: "Superseded", by: replacement.id },
+              { _tag: "Superseded", by: replacement },
               "webkit:Network.loadingFailed"
             )
           } else {
