@@ -1,15 +1,17 @@
 /**
  * Responses, reported with the headers the network received: a response that says `ExtraInfo` will follow is held
- * until it does, with the facts after it (QUIRKS.md, Q158), and goes with the headers it has when its request or
- * its navigation ends first.
+ * until it does, with the facts after it (QUIRKS.md, Q158), and goes with the headers it has when its request, its
+ * frame or its session ends first. A document's response comes before its navigation's commit and end, which wait
+ * for it with every fact after them.
  */
+import * as Deferred from "effect/Deferred"
 import * as Option from "effect/Option"
 import type * as Network from "../../cdp/Network.ts"
 import * as NetworkResponse from "../../NetworkResponse.ts"
 import * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import * as Urls from "../urls.ts"
-import type { NavigationEntry, RequestEntry, State } from "./state.ts"
+import type { FrameEntry, NavigationEntry, RequestEntry, State } from "./state.ts"
 
 /** What answered, from the response's flags and what came before it. */
 export const servedBy = (request: RequestEntry, response: Network.Response): NetworkResponse.ServedBy =>
@@ -69,16 +71,42 @@ export const release = (state: State, request: RequestEntry) => {
   const held = request.held
   if (held === undefined) return
   request.held = undefined
-  emitResponse(state, request, held.response)
-  for (const report of held.after) report()
+  state.held.delete(request)
+  const report = () => {
+    emitResponse(state, request, held.response)
+    for (const report of held.after) report()
+  }
+  if (held.place !== undefined) held.place.fill(report)
+  else report()
 }
 
 /**
- * A navigation's response comes before its end and its document's commit, as the model expects: a response
- * still waiting for its headers then goes with the ones it has (QUIRKS.md, Q158).
+ * Reports, with the headers they have, the held responses whose wait `ends` says is over: their frame or session
+ * has ended, so neither their `ExtraInfo` nor their request's end will come, and a document's would otherwise hold
+ * every later fact.
  */
-export const releaseDocument = (state: State, navigation: NavigationEntry | undefined) => {
-  const hop = navigation?.documentHop
-  const request = hop === undefined ? undefined : state.hops.get(hop)
-  if (request !== undefined) release(state, request)
+export const releaseHeld = (state: State, ends: (request: RequestEntry, frame: FrameEntry | undefined) => boolean) => {
+  for (const request of state.held) {
+    if (ends(request, request.held?.place?.frame)) release(state, request)
+  }
+}
+
+/**
+ * A navigation's response comes before its end and its document's commit, as the model expects: a response still
+ * waiting for its headers takes its place here, and the facts after it, the commit's first, wait until it is
+ * reported, by its `ExtraInfo`, its request's failure or its load finishing, or the end of its frame, its session or
+ * its page (`releaseHeld`) (QUIRKS.md, Q158). A request that already finished goes now with the headers it has, as
+ * its load finishing would have sent it, and so does one whose navigation became a download (`now`), which the
+ * frame no longer loads. A document that commits in a session other than its request's, as a frame moving out of
+ * process does, has its `ExtraInfo` and its end reported in that session, which doesn't hold the request: nothing
+ * would report the response, so it goes now too.
+ */
+export const holdForDocument = (state: State, navigation: NavigationEntry | undefined, now = false) => {
+  if (navigation?.documentHop === undefined) return
+  const request = state.hops.get(navigation.documentHop)
+  const held = request?.held
+  if (request === undefined || held === undefined || held.place !== undefined) return
+  if (now || Deferred.isDoneUnsafe(request.finished) || request.target !== navigation.frame.owner) {
+    release(state, request)
+  } else held.place = { frame: navigation.frame, fill: state.buffer.hold() }
 }

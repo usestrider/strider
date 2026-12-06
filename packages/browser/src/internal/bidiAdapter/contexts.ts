@@ -22,6 +22,7 @@ import * as Kit from "../adapterKit.ts"
 import * as FirefoxLauncher from "../firefoxLauncher.ts"
 import * as Proxy from "../proxy.ts"
 import * as Urls from "../urls.ts"
+import * as WorldNames from "../worldNames.ts"
 import * as Cleanup from "./cleanup.ts"
 import { applyCache, applyKind, recoverViewport } from "./declare.ts"
 import {
@@ -159,7 +160,7 @@ export const confirmFrameRemoval = (state: State, navigable: NavigableEntry) => 
     // A failure, such as a parent frame that is gone and whose end covers this one, keeps the frame
     yield* state.send(Script.evaluate({
       expression: "0",
-      target: { context: parent.bidi, sandbox: "__strider_utility__" },
+      target: { context: parent.bidi, sandbox: WorldNames.wire(state.worlds, "__strider_utility__") },
       awaitPromise: false,
       resultOwnership: "none"
     }))
