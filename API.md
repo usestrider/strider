@@ -520,12 +520,12 @@ declare const UserGesture: Context.Reference<boolean>
 // JSHandle
 type Serialized<A> =                                   // what actually arrives: defined once, next to our serializer, the same on every backend
   A extends string | number | boolean | bigint | null | undefined | Date | RegExp ? A
+  : A extends Window | Performance | URL | URLSearchParams | PerformanceEntry | Blob | ImageBitmap | Headers | Request | Response | FormData | DOMRectReadOnly
+    ? NotSerializable<"Built-in browser objects such as URL don't cross by value; return the fields you need, or use evaluateHandle">   // the common built-in browser objects, before the map branch URLSearchParams would match; any other compiles, and fails as NotSerializable when read
   : A extends ReadonlyMap<infer K, infer V> ? Map<Serialized<K>, Serialized<V>>
   : A extends ReadonlySet<infer T> ? Set<Serialized<T>>
   : A extends ReadonlyArray<infer T> ? Array<Serialized<T>>
   : A extends Node ? NotSerializable<"DOM nodes don't cross by value; use evaluateHandle">
-  : A extends EventTarget | URL | URLSearchParams | PerformanceEntry | Blob | ImageBitmap | Headers | Request | Response | FormData | DOMRectReadOnly
-    ? NotSerializable<"Built-in browser objects such as URL don't cross by value; return the fields you need, or use evaluateHandle">   // the common built-in browser objects; any other compiles, and fails as NotSerializable when read
   : A extends Function | symbol ? never
   : { [K in keyof A as A[K] extends Function | symbol ? never : K]: Serialized<A[K]> }   // class instances arrive as their data
 

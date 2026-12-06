@@ -51,29 +51,47 @@ export interface NotSerializable<Message extends string> {
  * - Class instances arrive as plain objects with their data fields.
  * - DOM nodes are a compile error; use `evaluateHandle`.
  * - Built-in browser objects, such as a `URL` or a `PerformanceEntry`, keep their fields in getters the browser
- *   doesn't serialize, so they don't cross either. `EventTarget` (which includes `Window` and `Performance`), `URL`,
- *   `URLSearchParams`, `PerformanceEntry`, `Blob`, `ImageBitmap`, `Headers`, `Request`, `Response`, `FormData`, and
- *   `DOMRectReadOnly` are a compile error. Any other built-in browser object compiles, typed by its fields, but
- *   reading it fails with `NotSerializable` at run time. Return the fields you need, or use `evaluateHandle`.
+ *   doesn't serialize, so they don't cross either. `Window`, `Performance`, `URL`, `URLSearchParams`,
+ *   `PerformanceEntry`, `Blob`, `ImageBitmap`, `Headers`, `Request`, `Response`, `FormData`, and `DOMRectReadOnly`
+ *   are a compile error. Any other built-in browser object compiles, typed by its fields, but reading it fails with
+ *   `NotSerializable` at run time. Return the fields you need, or use `evaluateHandle`.
+ *
+ * **Example** (Returning a URL's fields)
+ *
+ * ```ts import.meta.vitest
+ * import { Browser } from "@usestrider/browser"
+ * import { Effect } from "effect"
+ *
+ * const program = Effect.fn("program")(function*() {
+ *   const page = yield* Browser.newPage()
+ *   // A URL doesn't cross by value; its fields do
+ *   const { href, host } = yield* page.evaluate(() => {
+ *     const url = new URL(location.href)
+ *     return { href: url.href, host: url.host }
+ *   })
+ *   return `${host}: ${href}`
+ * })
+ * ```
  *
  * @stability unstable
  * @category utility types
  * @since 0.1.0
  */
 export type Serialized<A> = A extends string | number | boolean | bigint | null | undefined | Date | RegExp ? A
+  : A extends PlatformObject ? NotSerializable<
+      "Built-in browser objects such as URL don't cross by value; return the fields you need, or use evaluateHandle"
+    >
   : A extends ReadonlyMap<infer K, infer V> ? Map<Serialized<K>, Serialized<V>>
   : A extends ReadonlySet<infer T> ? Set<Serialized<T>>
   : A extends ReadonlyArray<infer T> ? Array<Serialized<T>>
   : A extends Node ? NotSerializable<"DOM nodes don't cross by value; use evaluateHandle">
-  : A extends PlatformObject ? NotSerializable<
-      "Built-in browser objects such as URL don't cross by value; return the fields you need, or use evaluateHandle"
-    >
   : A extends Function | symbol ? never
   : { [K in keyof A as A[K] extends Function | symbol ? never : K]: Serialized<A[K]> }
 
 /** The built-in browser objects `Serialized` refuses by type; the browser refuses every one at run time. */
 type PlatformObject =
-  | EventTarget
+  | Window
+  | Performance
   | URL
   | URLSearchParams
   | PerformanceEntry

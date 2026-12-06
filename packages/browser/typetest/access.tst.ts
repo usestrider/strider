@@ -276,4 +276,23 @@ describe("evaluation results are what arrives", () => {
     expect<JSHandle.Serialized<Performance>>().type.toBe<Refused>()
     expect<JSHandle.Serialized<URLSearchParams>>().type.toBe<Refused>()
   })
+
+  it("collections, and data shaped like a built-in's fields, still arrive", () => {
+    expect<JSHandle.Serialized<ReadonlyMap<string, number>>>().type.toBe<Map<string, number>>()
+    expect<JSHandle.Serialized<ReadonlySet<string>>>().type.toBe<Set<string>>()
+    expect<JSHandle.Serialized<ReadonlyArray<number>>>().type.toBe<Array<number>>()
+    type Rect = {
+      x: number
+      y: number
+      width: number
+      height: number
+      top: number
+      right: number
+      bottom: number
+      left: number
+    }
+    expect<JSHandle.Serialized<Rect>>().type.toBe<Rect>()
+    type Entry = { name: string; entryType: string; startTime: number; duration: number }
+    expect<JSHandle.Serialized<Entry>>().type.toBe<Entry>()
+  })
 })
