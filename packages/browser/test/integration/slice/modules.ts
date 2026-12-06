@@ -1648,7 +1648,10 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
             yield* page.goto(url)
             const current = yield* replaced
             assert.deepStrictEqual(yield* page.workers, [current])
-            yield* page.goto(`${url}#same-document`)
+            yield* page.evaluateInMainWorld(() => {
+              history.pushState(null, "", "#pushed")
+              location.hash = "same-document"
+            })
             assert.deepStrictEqual(yield* page.workers, [current])
             if (yield* supports("workers.evaluate")) {
               assert.strictEqual(yield* current.evaluate(() => 42), 42)
