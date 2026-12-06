@@ -312,6 +312,11 @@ export interface RequestEntry {
   url: string
   readonly frame: FrameEntry | undefined
   readonly navigation: NavigationEntry | undefined
+  /**
+   * The dedicated worker that sent it, when its events come on its page's session instead: Chromium reports a
+   * worker's CORS preflight there.
+   */
+  readonly worker?: TargetEntry | undefined
   /** How its latest hop started, from its `Network.requestWillBeSent`, which a paused hop's snapshot reads. */
   cause?: Option.Option<NetworkRequest.Cause> | undefined
   /** Completes when the last hop finishes loading, or fails with the browser's error text. */
@@ -669,6 +674,7 @@ export const requestInitiator = (
   request:
     | {
       readonly target?: TargetEntry | undefined
+      readonly worker?: TargetEntry | undefined
       readonly frame: FrameEntry | undefined
       readonly navigation: NavigationEntry | undefined
     }
@@ -678,7 +684,7 @@ export const requestInitiator = (
   if (request?.frame !== undefined) {
     return { _tag: "Document", navigable: request.frame.id, navigation: Option.fromUndefinedOr(request.navigation?.id) }
   }
-  const sentOn = request?.target ?? target
+  const sentOn = request?.worker ?? request?.target ?? target
   if (sentOn.realm !== undefined) {
     return {
       _tag: "Worker",
@@ -694,8 +700,9 @@ export const requestInitiator = (
 /**
  * The request a pause on `target` names by its `Network` id: the target's own; or, for a pause on a page's or
  * frame's session, one of its page's dedicated workers'. Chromium pauses a dedicated worker's request on its
- * page's session, under the worker's `Network` id. A pause on a worker resolves only on that worker. The first
- * worker found to have the id answers.
+ * page's session, under the worker's `Network` id, and reports a worker's CORS preflight there too, naming the
+ * worker's request it precedes. A pause on a worker resolves only on that worker. The first worker found to have
+ * the id answers.
  */
 export const requestOfPause = (state: State, target: TargetEntry, networkId: string): RequestEntry | undefined => {
   const own = state.requests.get(requestKey(target, networkId))

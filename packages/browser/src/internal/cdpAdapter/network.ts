@@ -34,6 +34,7 @@ import {
   type RequestEntry,
   requestInitiator,
   requestKey,
+  requestOfPause,
   type State,
   streamOwner,
   type TargetEntry,
@@ -299,12 +300,16 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         request.sentBodies[request.redirects] = sentBody(state, target, params.request)
         state.hops.set(request.hop, request)
       } else {
-        // A CORS preflight names no frame, only the request it precedes on this target, whose frame it takes
-        const frame = params.frameId !== undefined
-          ? frameOf(state, params.frameId)
-          : params.initiator.requestId !== undefined
-          ? state.requests.get(requestKey(target, params.initiator.requestId))?.frame
+        // A CORS preflight names no frame, only the request it precedes, whose frame or worker it takes: on this
+        // target, or, for a preflight on a page's session, one of its dedicated workers
+        const precedes = params.frameId === undefined && params.initiator.requestId !== undefined
+          ? requestOfPause(state, target, params.initiator.requestId)
           : undefined
+        const frame = params.frameId !== undefined ? frameOf(state, params.frameId) : precedes?.frame
+        const worker = precedes === undefined
+          ? undefined
+          : precedes.worker ??
+            (precedes.target !== target && precedes.target.kind === "worker" ? precedes.target : undefined)
         const navigation = params.type === "Document" ? state.navigations.get(params.loaderId) : undefined
         const id = pending?.attribution.request ?? state.ids.request()
         request = {
@@ -316,6 +321,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           url: params.request.url,
           frame,
           navigation,
+          worker,
           finished: Deferred.makeUnsafe(),
           servedFromCache: false,
           network: false,
