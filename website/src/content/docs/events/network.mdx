@@ -11,7 +11,8 @@ causes to check what the server said, and decode its body with a Schema to get t
 
 `NetworkRequest` and `NetworkResponse` are event modules, with `next`, `stream`, and `history`.
 
-- Each redirect hop has its own request and response.
+- Each redirect hop has its own request and response. On Chromium, a dedicated worker's script reports its redirect
+  hops' responses together with the response it lands on, or as it fails, since Chromium doesn't announce them sooner.
 - Both are Schemas, with Effect's `Headers` and `HttpMethod`.
 - [`NetworkRequest.failure`](/docs/events/request-failures) reads why a request's transfer failed.
 - [`NetworkRequestEnd`](/docs/events/request-ends) reports when a request finishes or fails, and waits for one
@@ -140,6 +141,8 @@ const feedText = Effect.fn("feedText")(function*(page: Page.Page) {
   `Browser.capabilities` says which (`network.bodyChunks`).
 - A streamed body isn't kept past a navigation on Chromium or WebKit: read after the page navigates away, it fails
   with `why: "evicted"`. Firefox still has it.
+- On Chromium, a dedicated worker's script body goes with the worker: read after the worker ends, it fails with
+  `why: "evicted"`. Firefox and WebKit still have it.
 
 ## Streams and history
 

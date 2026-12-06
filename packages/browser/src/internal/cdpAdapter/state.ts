@@ -310,7 +310,7 @@ export interface RequestEntry {
   readonly target: TargetEntry
   /**
    * The target whose session its response came on, which keeps its body, where that isn't `target`: a dedicated
-   * worker's, for its script (`requestKeyOf`).
+   * worker's, for its script (`requestKey`).
    */
   responder?: TargetEntry | undefined
   readonly requestId: string
@@ -341,6 +341,11 @@ export interface RequestEntry {
   attribution: Attribution
   /** What the `Network` domain calls it: `Fetch` calls a `fetch()` an `XHR`. */
   readonly resourceType: NetworkRequest.ResourceType
+  /**
+   * The script a dedicated worker runs, whose redirects Chromium doesn't announce: each shows only in the `ExtraInfo`
+   * of the hop it ends (`unannouncedRedirects`).
+   */
+  readonly workerScript: boolean
   /** The current hop's headers as received, from `responseReceivedExtraInfo` (QUIRKS.md, Q158). */
   received: Network.Headers | undefined
   /** The current hop's headers as the request event gave them, and whether the headers sent were reported. */
@@ -651,22 +656,27 @@ export const dispatchContext = (state: State, target: TargetEntry | undefined): 
 
 export const contextKey = (target: TargetEntry, contextId: number) => `${target.session.key ?? ""}|${contextId}`
 
-export const requestKey = (target: TargetEntry, requestId: string) => `${target.session.key ?? ""}|${requestId}`
-
 /**
- * The key of the request a `Network` event on `target` names by `networkId`: the target's own; or, for a dedicated
- * worker, the request the target it was attached through, its page's or an out-of-process frame's, sent under that
- * id. Chromium sends a dedicated worker's script request, and its `ExtraInfo`, on that target's session, and the
- * script's response, data and end on the worker's own, under the same id (recorded, Chromium 155).
+ * The target whose session a request `target` sends is keyed by: the target itself; or, for a dedicated worker, the
+ * target it was attached through, its page's or an out-of-process frame's (its page's when that is unknown), in
+ * turn. A page or frame and its dedicated workers share one space of `Network` ids, and Chromium splits a request's
+ * events between their sessions: a dedicated worker's script is sent, with its `ExtraInfo`, on the session it was
+ * attached through, and its response, data and end come on the worker's; a request the worker sends itself has its
+ * `ExtraInfo` on that other session; and Chromium pauses the worker's requests there too (recorded, Chromium 155).
  */
-export const requestKeyOf = (state: State, target: TargetEntry, networkId: string) => {
-  const key = requestKey(target, networkId)
-  if (target.kind !== "worker" || state.requests.has(key)) return key
-  const opener = target.attachedBy ?? target.page?.target
-  if (opener === undefined) return key
-  const opened = requestKey(opener, networkId)
-  return state.requests.has(opened) ? opened : key
+const requestScope = (target: TargetEntry): TargetEntry => {
+  let scope = target
+  while (scope.kind === "worker") {
+    const opener = scope.attachedBy ?? scope.page?.target
+    if (opener === undefined || opener === scope) break
+    scope = opener
+  }
+  return scope
 }
+
+/** A request's key: its `Network` id, in the space of ids its target shares (`requestScope`). */
+export const requestKey = (target: TargetEntry, requestId: string) =>
+  `${requestScope(target).session.key ?? ""}|${requestId}`
 
 /**
  * What a request's `Network` id is unique within for credentials: its page, whose own and whose dedicated
@@ -715,19 +725,13 @@ export const requestInitiator = (
 
 /**
  * The request a pause on `target` names by its `Network` id: the target's own; or, for a pause on a page's or
- * frame's session, one of its page's dedicated workers'. Chromium pauses a dedicated worker's request on its
- * page's session, under the worker's `Network` id. A pause on a worker resolves only on that worker. The first
- * worker found to have the id answers.
+ * frame's session, one of its dedicated workers' too, as Chromium pauses a worker's request on the session it was
+ * attached through, under the worker's `Network` id, which `requestKey` keys alike. A pause on a worker resolves only
+ * on that worker, never on a sibling's request.
  */
 export const requestOfPause = (state: State, target: TargetEntry, networkId: string): RequestEntry | undefined => {
-  const own = state.requests.get(requestKey(target, networkId))
-  if (own !== undefined || target.kind === "worker" || target.page === undefined) return own
-  for (const worker of state.targets.values()) {
-    if (worker.kind !== "worker" || worker.page !== target.page) continue
-    const request = state.requests.get(requestKey(worker, networkId))
-    if (request !== undefined) return request
-  }
-  return undefined
+  const request = state.requests.get(requestKey(target, networkId))
+  return target.kind === "worker" && request?.target !== target ? undefined : request
 }
 
 /** The request whose current hop a pause with `Fetch` id `fetchId` on `target` was of. */
@@ -739,9 +743,8 @@ export const requestPausedAs = (state: State, target: TargetEntry, fetchId: stri
 }
 
 /**
- * The pause attribution waiting for a request `target` sends with `Network` id `networkId`: under its own key, or,
- * for a dedicated worker, under the key of the target it was attached through, its page's or an out-of-process
- * frame's, where Chromium pauses its requests before the worker's Network event; its page's when that is unknown.
+ * The pause attribution waiting for a request `target` sends with `Network` id `networkId`, which for a dedicated
+ * worker's request may have paused on the session it was attached through, under the same key (`requestKey`).
  */
 export const pendingAttributionOf = (
   state: State,
@@ -749,13 +752,8 @@ export const pendingAttributionOf = (
   networkId: string
 ): { readonly key: string; readonly attribution: Attribution } | undefined => {
   const key = requestKey(target, networkId)
-  const own = state.pendingAttribution.get(key)
-  if (own !== undefined) return { key, attribution: own }
-  const pausedOn = target.kind === "worker" ? target.attachedBy ?? target.page?.target : undefined
-  if (pausedOn === undefined) return undefined
-  const pausedKey = requestKey(pausedOn, networkId)
-  const paused = state.pendingAttribution.get(pausedKey)
-  return paused === undefined ? undefined : { key: pausedKey, attribution: paused }
+  const attribution = state.pendingAttribution.get(key)
+  return attribution === undefined ? undefined : { key, attribution }
 }
 
 /** Where a page sits, for the declarations registry. */

@@ -34,7 +34,6 @@ import {
   type RequestEntry,
   requestInitiator,
   requestKey,
-  requestKeyOf,
   type State,
   streamOwner,
   type TargetEntry,
@@ -187,7 +186,7 @@ const dropCarried = (state: State, networkId: string) => {
 
 /** Ends a request as failed, as the browser's `Network.loadingFailed` reports it; a request already ended stays so. */
 const fail = (state: State, target: TargetEntry, requestId: string, errorText: string, canceled: boolean) => {
-  const key = requestKeyOf(state, target, requestId)
+  const key = requestKey(target, requestId)
   dropCarried(state, requestId)
   dropPending(state, key)
   state.credentialsAttempted.get(credentialsScope(target))?.delete(requestId)
@@ -198,6 +197,7 @@ const fail = (state: State, target: TargetEntry, requestId: string, errorText: s
   const routed = state.routeFailed.delete(key)
   const request = state.requests.get(key)
   if (request === undefined || Deferred.isDoneUnsafe(request.finished)) return
+  if (request.workerScript) unannouncedRedirects(state, request, undefined)
   request.frame?.page.context.requestTiming?.delete(request.hop)
   request.frame?.page.context.requestSizes?.delete(request.hop)
   // Keep the failed hop eligible for late sent headers. Earlier redirect obligations
@@ -355,14 +355,16 @@ const sent = (
 
 /**
  * Ends the hops a dedicated worker's script request was redirected through, before its response on the worker's
- * session. Chromium announces none of them: no `Network.requestWillBeSent` with a `redirectResponse` comes on either
- * session. The session that sent the request gets each hop's `ExtraInfo` pair, the redirect's a 3xx naming its
- * `location`, and the worker's session gets the response of the URL it landed on, under the request's first id
- * (recorded, Chromium 155). So while the response isn't for the current hop's URL, the 3xx `ExtraInfo` waiting for
- * it ends that hop as its redirect, with the headers and status it carries.
+ * session, or before it fails. Chromium announces none of them: no `Network.requestWillBeSent` with a
+ * `redirectResponse` comes on either session. The session that sent the request gets each hop's `ExtraInfo` pair,
+ * the redirect's a 3xx naming its `location`; then the worker's session gets the response of the URL it landed on,
+ * under the request's first id, or the request fails there, as when its redirect leaves the page's origin (recorded,
+ * Chromium 155). So while the response, if any, isn't for the current hop's URL, the 3xx `ExtraInfo` waiting for it
+ * ends that hop as its redirect, with the headers and status it carries, and the next hop is the one that lands or
+ * fails.
  */
-const unannouncedRedirects = (state: State, request: RequestEntry, landed: Network.Response) => {
-  while (landed.url !== request.url) {
+const unannouncedRedirects = (state: State, request: RequestEntry, landed: Network.Response | undefined) => {
+  while (landed?.url !== request.url) {
     const extra = request.ahead.find((each) => each.phase === "response")
     if (extra?.statusCode === undefined || extra.statusCode < 300 || extra.statusCode > 399) return
     const location = Object.entries(extra.headers).find(([name]) => name.toLowerCase() === "location")?.[1]
@@ -379,7 +381,7 @@ const unannouncedRedirects = (state: State, request: RequestEntry, landed: Netwo
         connectionReused: false,
         connectionId: 0,
         encodedDataLength: 0,
-        securityState: landed.securityState
+        securityState: landed?.securityState ?? "unknown"
       },
       hasExtraInfo: true,
       timestamp: undefined
@@ -439,6 +441,9 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           network: false,
           attribution: pending?.attribution ?? { target, fulfilled: false },
           resourceType: resourceTypes[params.type ?? "Other"] ?? "other",
+          // A dedicated worker's script is its own document, and no loader's
+          workerScript: params.type === "Script" && params.loaderId === "" &&
+            params.documentURL === params.request.url,
           received: undefined,
           held: undefined,
           requestHeaders: params.request.headers,
@@ -470,11 +475,11 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     })
     .on(Network.requestWillBeSentExtraInfo, (params, { state, target }) => {
       if (target === undefined) return
-      rawHeaders(state, requestKeyOf(state, target, params.requestId), { phase: "request", headers: params.headers })
+      rawHeaders(state, requestKey(target, params.requestId), { phase: "request", headers: params.headers })
     })
     .on(Network.responseReceivedExtraInfo, (params, { state, target }) => {
       if (target === undefined) return
-      rawHeaders(state, requestKeyOf(state, target, params.requestId), {
+      rawHeaders(state, requestKey(target, params.requestId), {
         phase: "response",
         headers: params.headers,
         statusCode: params.statusCode,
@@ -483,18 +488,16 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     })
     .on(Network.requestServedFromCache, (params, { state, target }) => {
       if (target === undefined) return
-      const request = state.requests.get(requestKeyOf(state, target, params.requestId))
+      const request = state.requests.get(requestKey(target, params.requestId))
       // Its response comes next, and doesn't say it came from the cache (recorded)
       if (request !== undefined) request.servedFromCache = true
     })
     .on(Network.responseReceived, (params, { state, target }) => {
       if (target === undefined) return
-      const request = state.requests.get(requestKeyOf(state, target, params.requestId))
+      const request = state.requests.get(requestKey(target, params.requestId))
       if (request === undefined) return
-      if (request.target !== target) {
-        request.responder = target
-        unannouncedRedirects(state, request, params.response)
-      }
+      if (request.target !== target) request.responder = target
+      if (request.workerScript) unannouncedRedirects(state, request, params.response)
       request.network = servedBy(request, params.response) === "network" && params.response.status !== 304
       if (request.navigation !== undefined && request.requestId === request.navigation.loaderId) {
         request.navigation.responded = true
@@ -515,7 +518,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     })
     .on(Network.dataReceived, (params, { state, target }) => {
       if (target === undefined) return
-      const request = state.requests.get(requestKeyOf(state, target, params.requestId))
+      const request = state.requests.get(requestKey(target, params.requestId))
       if (request !== undefined && params.data !== undefined) {
         for (const listener of request.chunks ?? []) listener(params.data)
       } else if (request !== undefined && bodyStreamed(state, request)) {
@@ -532,7 +535,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     })
     .on(Network.loadingFinished, (params, { state, target }) => {
       if (target === undefined) return
-      const key = requestKeyOf(state, target, params.requestId)
+      const key = requestKey(target, params.requestId)
       dropCarried(state, params.requestId)
       dropPending(state, key)
       state.credentialsAttempted.get(credentialsScope(target))?.delete(params.requestId)
@@ -613,7 +616,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           _tag: "ConnectionOpened",
           connection: id,
           kind: "eventSource",
-          url: Urls.reported(state.requests.get(requestKeyOf(state, target, params.requestId))?.url ?? ""),
+          url: Urls.reported(state.requests.get(requestKey(target, params.requestId))?.url ?? ""),
           navigable: Option.fromUndefinedOr(target.page?.id)
         })
       }

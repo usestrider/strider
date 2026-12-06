@@ -259,7 +259,9 @@ export interface CapturedResponse<B> extends NetworkResponse, HttpIncomingMessag
  *
  * **Gotchas**
  *
- * The body is readable while the subscription's scope is open; it isn't kept once that scope closes.
+ * The body is readable while the subscription's scope is open; it isn't kept once that scope closes. On Chromium,
+ * a dedicated worker's script body goes with the worker: once the worker ends, reading it fails with
+ * `BodyUnavailable`, `why: "evicted"`, so read it while the worker runs.
  *
  * **Example** (Counting a feed's bytes as they arrive)
  *
