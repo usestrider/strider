@@ -1191,7 +1191,7 @@ export const declarations = (
               statusText: "Raw Text"
             })
           ))
-          assert.strictEqual((result as ReadonlyArray<unknown>)[0], 422)
+          assert.deepStrictEqual(result, [422, "Raw Text", "raw"])
         }), timeout)
 
       it.effect("fulfills a status without a status text with its standard phrase", () =>
