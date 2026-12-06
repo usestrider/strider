@@ -33,6 +33,23 @@ describe("crashingWebUiHost", () => {
     }
   })
 
+  for (
+    const [name, url] of [
+      ["fullwidth host letters", "chrome://ｓｅｔｔｉｎｇｓ"],
+      ["an ignored soft hyphen", "chrome://set\u00adtings"],
+      ["percent-encoded fullwidth letters", "chrome://%EF%BD%93ettings"],
+      ["whitespace after view-source", "view-source: chrome://settings"]
+    ] as const
+  ) {
+    it(`recognizes ${name}`, () => {
+      assert.strictEqual(crashingWebUiHost(url), "settings", url)
+    })
+  }
+
+  it("does not unwrap nested view-source URLs that Chromium opens as about:blank", () => {
+    assert.strictEqual(crashingWebUiHost("view-source:view-source:chrome://settings"), undefined)
+  })
+
   it("passes other pages and lookalikes", () => {
     for (
       const url of [
