@@ -8,3 +8,5 @@ read as a plain object and failed with `NotSerializable` at a path into Strider'
 the rules of a top-level one, at its own path: one from another realm fails with `NotSerializable` naming that path
 (`args[0].foo`), and one that holds a value with no by-value form is refused the same way. This applies to
 `evaluate` and `evaluateHandle` on pages, frames, handles, locators, and workers.
+The same holds for `Locator.dispatchEvent`'s `init`: a handle from the realm the event is constructed in, such as
+`{ detail: handle }`, arrives as the object it refers to.
