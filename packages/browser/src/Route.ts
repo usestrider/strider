@@ -611,8 +611,9 @@ export interface FromHarOptions {
  *   one that can't be read with `ReadFailed`, naming the file. They are checked as they are then, not guarded
  *   against a change to the directory while they are read.
  * - An entry matches a request by method and URL, and by body where both have one. Bodies match byte for byte,
- *   except that two `multipart/form-data` bodies are compared with each one's own boundary removed, as a browser
- *   picks a new boundary each time it submits a form. The recorded boundary is read from the entry's
+ *   except that two `multipart/form-data` bodies are compared with each one's own boundary delimiters removed,
+ *   as a browser picks a new boundary each time it submits a form. Every byte of their fields and files still
+ *   matches exactly. The recorded boundary is read from the entry's
  *   `Content-Type` request header, or else its body's MIME type. Among the entries that match, the one whose
  *   recorded request headers the request sent most of wins, names compared in any case and values exactly, and
  *   of those the latest.

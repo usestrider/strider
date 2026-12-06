@@ -8,9 +8,10 @@
  *   its `_file` names: in the zip, or for a plain HAR beside it, relative to its directory. A plain HAR's files
  *   are all read as the handler is made, and one outside its directory, or one that can't be read, fails it then.
  * - **Matching.** An entry matches a request by method and URL, and by body where both have one: byte for byte,
- *   or, where both are `multipart/form-data`, with each one's own boundary removed, as a browser picks a fresh
- *   boundary for each submission. Among those, the one whose recorded request headers the request sent most of wins (names in any case, values exact), and of
- *   those the latest, as a later recording of the same request is the newer answer.
+ *   or, where both are `multipart/form-data`, with each one's own boundary delimiters removed, as a browser
+ *   picks a fresh boundary for each submission. Among those, the one whose recorded request headers the request
+ *   sent most of wins (names in any case, values exact), and of those the latest, as a later recording of the
+ *   same request is the newer answer.
  * - **Answering.** A matched entry's response is fulfilled as recorded: a redirect as a redirect, which the
  *   browser follows to the next request. A response's body is replayed decoded, so the headers that describe
  *   an encoding or a length go, and a `Set-Cookie` whose value an export redacted goes with them. An entry that
@@ -126,23 +127,34 @@ const multipartBoundary = (contentType: string | undefined): Uint8Array | undefi
   return undefined
 }
 
-/** `bytes` with every occurrence of `part` removed. */
-const without = (bytes: Uint8Array, part: Uint8Array): Uint8Array => {
-  const first = part[0]
-  if (first === undefined) return bytes
+/**
+ * A multipart body with its boundary's delimiters removed: `--` and the boundary where they start the body or
+ * follow a CRLF. A part's content can't hold that sequence, so every byte of its fields and files is kept, the
+ * boundary's text inside a value included.
+ */
+const withoutDelimiters = (bytes: Uint8Array, boundary: Uint8Array): Uint8Array => {
+  const delimiter = new Uint8Array(boundary.length + 2)
+  delimiter.set([0x2d, 0x2d])
+  delimiter.set(boundary, 2)
   const kept = new Uint8Array(bytes.length)
   let length = 0
   let from = 0
-  let at = bytes.indexOf(first)
-  while (at !== -1 && at + part.length <= bytes.length) {
-    let offset = 1
-    while (offset < part.length && bytes[at + offset] === part[offset]) offset++
-    if (offset === part.length) {
+  let at = 0
+  while (at + delimiter.length <= bytes.length) {
+    const starts = at === 0 || (bytes[at - 2] === 0x0d && bytes[at - 1] === 0x0a)
+    let offset = 0
+    while (starts && offset < delimiter.length && bytes[at + offset] === delimiter[offset]) offset++
+    if (starts && offset === delimiter.length) {
       kept.set(bytes.subarray(from, at), length)
       length += at - from
-      from = at + part.length
-      at = bytes.indexOf(first, from)
-    } else at = bytes.indexOf(first, at + 1)
+      from = at + delimiter.length
+      at = from
+    } else {
+      // The next place a delimiter can start: just after the next CRLF
+      const lineFeed = bytes.indexOf(0x0a, at)
+      if (lineFeed === -1) break
+      at = lineFeed + 1
+    }
   }
   kept.set(bytes.subarray(from), length)
   return kept.subarray(0, length + bytes.length - from)
@@ -150,7 +162,8 @@ const without = (bytes: Uint8Array, part: Uint8Array): Uint8Array => {
 
 /**
  * Whether a recorded body and a sent one are the same: byte for byte, or, where both are `multipart/form-data`
- * with a boundary, with each one's own boundary removed, since a browser picks a fresh one for each submission.
+ * with a boundary, with each one's own boundary delimiters removed, since a browser picks a fresh boundary for each
+ * submission.
  */
 const sameBody = (
   recorded: Uint8Array,
@@ -162,7 +175,7 @@ const sameBody = (
   const recordedBoundary = multipartBoundary(recordedType)
   const sentBoundary = multipartBoundary(sentType)
   if (recordedBoundary === undefined || sentBoundary === undefined) return false
-  return Bytes.Equivalence(without(recorded, recordedBoundary), without(sent, sentBoundary))
+  return Bytes.Equivalence(withoutDelimiters(recorded, recordedBoundary), withoutDelimiters(sent, sentBoundary))
 }
 
 /** An entry's recorded request content type: its header, or else its body's MIME type. */
