@@ -648,6 +648,13 @@ export const headersOf = (headers: unknown): Headers.Headers => {
 
 const methods = new Set(NetworkRequest.Method.literals as ReadonlyArray<string>)
 
+/**
+ * A request's start, from the browser's wall time in milliseconds since the epoch, or the host's wall clock where
+ * that isn't a time a `Date` can hold: a finite number within ±8.64e15, which `NetworkRequest`'s schema requires.
+ */
+export const wallTime = (millis: number): number =>
+  Number.isFinite(millis) && Math.abs(millis) <= 8.64e15 ? millis : Date.now()
+
 /** A request's method, as the model knows them; another is `GET`. */
 export const methodOf = (method: string): NetworkRequest.NetworkRequest["method"] =>
   (methods.has(method) ? method : "GET") as NetworkRequest.NetworkRequest["method"]

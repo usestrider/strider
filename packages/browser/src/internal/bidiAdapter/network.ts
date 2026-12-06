@@ -38,7 +38,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         request.terminalRedirect = false
         request.redirects = params.redirectCount
         request.hop = state.ids.hop(request.id, request.redirects)
-        request.wallTime = params.timestamp
+        request.wallTime = Kit.wallTime(params.timestamp)
         request.bodySizes[request.redirects] = data.bodySize
         state.hops.set(request.hop, request)
         Deferred.doneUnsafe(previous, Effect.void)
@@ -69,7 +69,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           bidi: data.request,
           redirects: params.redirectCount,
           hop: state.ids.hop(id, params.redirectCount),
-          wallTime: params.timestamp,
+          wallTime: Kit.wallTime(params.timestamp),
           navigable: navigableOf(state, params.context),
           navigation: navigation !== undefined && resourceType(data) === "document" ? navigation : undefined,
           cause: Option.none(),

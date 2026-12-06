@@ -169,7 +169,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         // The earlier hop's id stays, so a body read for it says it was a redirect (QUIRKS.md, Q39)
         request.redirects++
         request.hop = state.ids.hop(request.id, request.redirects)
-        request.wallTime = params.walltime * 1000
+        request.wallTime = Kit.wallTime(params.walltime * 1000)
         request.url = params.request.url
         request.postData[request.redirects] = params.request.postData
         request.requestHeaders = params.request.headers
@@ -202,7 +202,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           redirects: 0,
           network: false,
           hop: state.ids.hop(id, 0),
-          wallTime: params.walltime * 1000,
+          wallTime: Kit.wallTime(params.walltime * 1000),
           responded: undefined,
           responseHeaders: undefined,
           url: params.request.url,

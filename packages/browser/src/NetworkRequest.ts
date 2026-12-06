@@ -243,9 +243,25 @@ export const Method = Schema.Literals(
  *
  * **Gotchas**
  *
- * Where the browser gives no wall time, `wallTime` is the host's wall clock as Strider handled the event: a hop a
- * route paused before the browser reported its request, a response stock WebKit served from its memory cache, and
- * requests in `Browser.layerTest`.
+ * `wallTime` is always a time a `Date` can hold: a finite number within ±8.64e15. Constructing or decoding a
+ * request with another value fails. Where the browser gives no wall time, or one outside that range,
+ * `wallTime` is the host's wall clock as Strider handled the event: a hop a route paused before the browser reported
+ * its request, a response stock WebKit served from its memory cache, and requests in `Browser.layerTest`.
+ *
+ * **Example** (When the browser started a page's document request)
+ *
+ * ```ts import.meta.vitest
+ * import { Browser, NetworkRequest } from "@usestrider/browser"
+ * import { Effect } from "effect"
+ *
+ * const startedAt = Effect.fn("startedAt")(function*() {
+ *   const page = yield* Browser.newPage()
+ *   const sent = yield* NetworkRequest.next(page, { url: "https://example.com/" })
+ *   yield* page.goto("https://example.com")
+ *   const request = yield* sent
+ *   return new Date(request.wallTime).toISOString()
+ * })
+ * ```
  *
  * @stability unstable
  * @category models
@@ -259,7 +275,7 @@ export class NetworkRequest extends Schema.Class<NetworkRequest>("@usestrider/br
   resourceType: ResourceType,
   initiator: Initiator,
   cause: Schema.Option(Cause),
-  wallTime: Schema.Number,
+  wallTime: Schema.Finite.check(Schema.isBetween({ minimum: -8.64e15, maximum: 8.64e15 })),
   at: MonotonicInstant.MonotonicInstant
 }) {
   [Redactable.symbolRedactable](context: Context.Context<never>): unknown {
