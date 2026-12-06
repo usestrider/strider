@@ -2286,3 +2286,12 @@ Chromium and stock WebKit report the error just before the close, so the error i
 reason on the handle can't be missed by a caller who waits after it happened. Rejected: a separate stream of socket
 errors, as Playwright's `socketerror` event, which would report the end twice and lose an error that arrived before
 its subscription.
+
+## A response's default status text is the registry's phrase
+
+A fulfilled or changed response without a status text is sent with its status's reason phrase from the IANA HTTP
+Status Code Registry, so 422 is `Unprocessable Content`, and with `Unknown` for a status the registry doesn't assign.
+Every backend sends it, so the page reads the same text on each: Firefox and WebKit would report an empty one, and
+Chromium refuses a status it has no phrase for. Rejected: Playwright's older table, whose `Unprocessable Entity` for
+422 the current standard replaced and Chromium no longer uses; and leaving the text to each browser, which differs
+between them and makes some statuses unfulfillable on Chromium.

@@ -56,6 +56,9 @@ const asTestAccount = Effect.fn("asTestAccount")(function*(page: Page.Page) {
 - A pattern is a glob, a URL, or a `URLPattern` string, or a `RegExp` or `URLPattern` object ([patterns](#patterns)).
 - A `data:` or `blob:` URL can't be routed: the browser answers it without the network, so no route sees it.
 - A handler runs in the request phase, before the request is sent, unless given a `phase`.
+- A fulfilled response can have any status from 100 to 599, an informational one such as 100 included. The page
+  reads its `statusText`, or without one the status's standard phrase (`Unprocessable Content` for 422), or
+  `Unknown` for a status with none, such as 430.
 - On Chromium, a request already underway without response interception may miss a later response route, even
   before its headers arrive. Existing response pauses select the current routes by precedence.
 - On Chromium, a route also sees a cross-origin request's CORS preflight, an `OPTIONS` request, which Firefox and

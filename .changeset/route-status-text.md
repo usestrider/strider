@@ -7,4 +7,6 @@ gets its status's standard reason phrase, or `Unknown` for an unassigned status:
 an empty status text, and Chromium no longer refuses a status it has no phrase for, such as 430, which made the
 server's response reach the page instead. An informational status such as 100 can now be fulfilled; before, the
 route fell back to the server's response. On Chromium, `Route.continueWith` at the `response` phase can now change
-only a response's status, which Chromium refused without its headers, and a changed status gets its standard phrase.
+only a response's status, which Chromium refused without its headers. A changed status now gets its standard phrase
+on Chromium and Firefox, where Firefox reported an empty status text. On Chromium, a status or header change to a
+response that failed with a network error is refused instead of being dropped.

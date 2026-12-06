@@ -1107,7 +1107,7 @@ interface ResponseChange {
   readonly status?: number | undefined                   // with its standard phrase; default the server's
   readonly headers?: Headers.Input | undefined           // replace the server's whole; default the server's
 }
-declare const fulfill: (response: HttpServerResponse) => Effect<Decision<"request" | "response">>   // HttpServerResponse.json, .text, .uint8Array, .stream, .file
+declare const fulfill: (response: HttpServerResponse) => Effect<Decision<"request" | "response">>   // HttpServerResponse.json, .text, .uint8Array, .stream, .file; any status from 100 to 599, with its statusText, default the standard phrase or "Unknown"
 declare const abort: (reason?: AbortReason | undefined) => Effect<Decision<"request" | "response">>   // default "failed"; another reason is CDP's
 declare const provideCredentials: (credentials: { username: string; password: Redacted<string> }) => Effect<Decision<"auth">>
 declare const fromHar: (path: FilePath.Local | string, options?: { readonly notFound?: "abort" | "fallthrough" | undefined } | undefined) =>
