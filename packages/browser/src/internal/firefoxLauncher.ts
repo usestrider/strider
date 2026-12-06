@@ -62,16 +62,16 @@ export interface Options extends Settings {
 }
 
 /**
- * The debugging port arguments set, if any: `--remote-debugging-port` or `-remote-debugging-port`, with `=N`, a
- * separate `N`, or no value, which Firefox takes as 9222.
+ * The debugging port Firefox uses for arguments that set one, if any. Firefox reads the first
+ * `--remote-debugging-port` or `-remote-debugging-port`: an `=N` or a separate `N` is that port, an empty `=` is `0`,
+ * a port Firefox picks, and no value or one that isn't a number is 9222.
  */
 export const debuggingPort = (args: ReadonlyArray<string>): string | undefined => {
   const index = args.findIndex((arg) => /^--?remote-debugging-port(=|$)/.test(arg))
   if (index === -1) return undefined
-  const [, value] = args[index]!.split(/=(.*)/s)
-  if (value !== undefined) return value
-  const next = args[index + 1]
-  return next !== undefined && /^\d+$/.test(next) ? next : "9222"
+  const [, equals] = args[index]!.split(/=(.*)/s)
+  const value = equals ?? args[index + 1]
+  return equals === "" ? "0" : value !== undefined && /^\d+$/.test(value) ? String(Number(value)) : "9222"
 }
 
 /**
@@ -214,9 +214,9 @@ export const launch = Effect.fnUntraced(function*(options: Options) {
     return yield* Launch.notReady(
       launched,
       `It didn't report a WebDriver BiDi endpoint within ${Duration.format(Duration.fromInputUnsafe(timeout))}${
-        port === undefined
+        port === undefined || port === "0"
           ? ""
-          : `; Firefox exits when it can't listen on port ${port}, which args set, as when another process listens there`
+          : `; Firefox exits when it can't listen on port ${port}, the one its args select, as when another process listens there`
       }`,
       deadline
     )

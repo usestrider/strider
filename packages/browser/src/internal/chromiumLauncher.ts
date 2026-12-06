@@ -88,9 +88,12 @@ export const proxyArgs = (proxy: Adapter.ProxyOptions | undefined): ReadonlyArra
     ...(proxy.bypass.length === 0 ? [] : [`--proxy-bypass-list=${proxy.bypass.join(";")}`])
   ]
 
-/** The debugging port arguments set, if any: `--remote-debugging-port=N` or `-remote-debugging-port=N`. */
+/**
+ * The debugging port arguments set, if any: the last `--remote-debugging-port=N` or `-remote-debugging-port=N`, the
+ * one Chromium reads.
+ */
 export const debuggingPort = (args: ReadonlyArray<string>): string | undefined =>
-  args.map((arg) => /^--?remote-debugging-port=(.*)$/s.exec(arg)?.[1]).find((port) => port !== undefined)
+  args.map((arg) => /^--?remote-debugging-port=(.*)$/s.exec(arg)?.[1]).findLast((port) => port !== undefined)
 
 /**
  * The arguments a launch passes, in order: the profile's, headless with its pointer, the proxy's, the caller's, then
