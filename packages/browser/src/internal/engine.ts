@@ -1663,13 +1663,12 @@ export function engine(render: (root: SnapNode) => string) {
 
   const SECTIONING_TAGS = new Set(["article", "aside", "main", "nav", "section"])
   const SECTIONING_ROLES = new Set(["article", "complementary", "main", "navigation", "region"])
-  // An ancestor scopes a header or footer when it is a sectioning element its author left without a role, or has a
-  // sectioning role of its own.
+  // An ancestor scopes a header or footer when its explicit role is a sectioning role, or when it is a sectioning
+  // element with no role token the engine knows: unknown and empty tokens are ignored, as they are for its own role.
   const sectioningAncestor = (element: Element): boolean => {
     for (let current = composedParent(element); current !== null; current = composedParent(current)) {
-      if (dom.hasAttribute(current, "role")) {
-        if (SECTIONING_ROLES.has(explicitRole(current) ?? "")) return true
-      } else if (SECTIONING_TAGS.has(dom.localName(current))) return true
+      const explicit = explicitRole(current)
+      if (explicit === null ? SECTIONING_TAGS.has(dom.localName(current)) : SECTIONING_ROLES.has(explicit)) return true
     }
     return false
   }
