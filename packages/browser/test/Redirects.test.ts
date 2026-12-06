@@ -61,7 +61,15 @@ describe("Scoped redirect evidence", () => {
       assert.strictEqual(Option.getOrThrow(yield* links.from(last)), second)
       assert.strictEqual(Option.getOrThrow(yield* links.from(second)), first)
       assert.strictEqual(Option.getOrThrow(yield* links.to(second)), last)
-      yield* fold.sink({ _tag: "RequestFailed", hop: last.hop, error: "canceled", canceled: true, at: last.at })
+      yield* fold.sink({
+        _tag: "RequestFailed",
+        requestHeadersBytes: Option.none(),
+        responseHeadersBytes: Option.none(),
+        hop: last.hop,
+        error: "canceled",
+        canceled: true,
+        at: last.at
+      })
       assert.isTrue(Option.isNone(yield* links.to(last)))
       const clone = new NetworkRequest.NetworkRequest({ ...first })
       const redirectError2 = yield* Effect.flip(links.from(clone))

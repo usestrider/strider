@@ -26,6 +26,7 @@ import type * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import * as Declarations from "../declarations.ts"
 import type * as ProtocolClient from "../protocolClient.ts"
+import type * as RequestSizes from "../requestSizes.ts"
 import * as Retired from "../retired.ts"
 import * as Carry from "./carry.ts"
 import * as SystemAccess from "./systemAccess.ts"
@@ -190,6 +191,8 @@ export interface RequestEntry {
   finished: Deferred.Deferred<void, string>
   /** A route fulfilled it, which Firefox reports as an ordinary response. */
   fulfilled: boolean
+  /** The current hop's header blocks, as its response's start counted them, for a hop that then fails. */
+  headerBytes: RequestSizes.HeaderBytes
   /**
    * Each hop's request body size, `null` where Firefox doesn't say: a request's data is its first body, which a
    * hop that sent none still answers with (QUIRKS.md, Q183).

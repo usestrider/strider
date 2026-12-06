@@ -57,6 +57,8 @@ const setup = Effect.fnUntraced(function*(protocol: "cdp" | "bidi" | "webkit" = 
   const fail = (canceled = false, error = "net::ERR_FAILED") =>
     fold.sink({
       _tag: "RequestFailed",
+      requestHeadersBytes: Option.none(),
+      responseHeadersBytes: Option.none(),
       hop: request.hop,
       error,
       canceled,
@@ -196,7 +198,15 @@ describe("NetworkRequest.failure", () => {
           }
         )
         yield* fold.sink({ _tag: "RequestSent", request })
-        yield* fold.sink({ _tag: "RequestFailed", hop: request.hop, error: "failed", canceled: false, at: request.at })
+        yield* fold.sink({
+          _tag: "RequestFailed",
+          requestHeadersBytes: Option.none(),
+          responseHeadersBytes: Option.none(),
+          hop: request.hop,
+          error: "failed",
+          canceled: false,
+          at: request.at
+        })
         const target = terminal === "worker" ? context : page
         assert.isTrue(Option.isSome(yield* NetworkRequest.failure(target, request)))
         if (terminal === "frame" || terminal === "page") {

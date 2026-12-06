@@ -717,6 +717,27 @@ describe("A HAR an export writes", () => {
     assert.isUndefined(unknown.content.compression)
   })
 
+  it("writes the header blocks a failed hop counted before it failed, and no body or transfer total", () => {
+    const get = sent("GET", "https://shop.example.com/", "text/plain", "Q1.0")
+    const hop = answered(get, { status: 200, headers: { "content-type": "text/plain" } }, {
+      request: bytes(""),
+      response: bytes("")
+    })
+    const written = entryOf({
+      ...hop,
+      end: Option.some({
+        _tag: "Failed",
+        error: "NS_ERROR_NET_RESET",
+        requestHeadersBytes: Option.some(366),
+        responseHeadersBytes: Option.some(182),
+        canceled: false,
+        at: at(3)
+      })
+    })
+    assert.strictEqual(written.request.headersSize, 366)
+    assert.deepInclude(written.response, { headersSize: 182, bodySize: -1, _transferSize: -1 })
+  })
+
   it("keeps a MIME type's parameters, in a response's content and a request's postData", () => {
     const upload = sent("POST", "https://shop.example.com/upload", "multipart/form-data; boundary=x", "Q1.0")
     const written = entryOf(

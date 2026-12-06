@@ -223,6 +223,10 @@ export type HopEnd =
   | {
     readonly _tag: "Failed"
     readonly error: string
+    /** The request's header block as sent, in bytes, where the backend reported it before the hop failed. */
+    readonly requestHeadersBytes: Option.Option<number>
+    /** The response's header block as received, in bytes, where the backend reported it before the hop failed. */
+    readonly responseHeadersBytes: Option.Option<number>
     /** Set only by connection teardown, never inferred from protocol error text. */
     readonly connectionLost?: true
     /** Canceled by a navigation or the page, which isn't a failure of the network (CLI.md, the digest). */

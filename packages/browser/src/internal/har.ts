@@ -494,6 +494,11 @@ export const entryOf = (
     onSome: (response) => Option.getOrElse(received, () => response.headers) as Readonly<Record<string, string>>
   })
   const finished = Option.flatMap(end, (end) => end._tag === "Finished" ? Option.some(end) : Option.none())
+  // A failed hop keeps the header blocks counted before it failed, but no body or transfer total
+  const headerBytes = Option.flatMap(
+    end,
+    (end) => end._tag === "Finished" || end._tag === "Failed" ? Option.some(end) : Option.none()
+  )
   const bodyBytes = Option.flatMap(finished, (end) => end.bodyBytes)
   const endedAt = Option.flatMap(end, (end) => end._tag === "Forgotten" ? Option.none() : Option.some(end.at))
   const wait = Option.match(response, {
@@ -592,7 +597,7 @@ export const entryOf = (
       headers: minimal ? [] : headersOf(requestHeaders, writing),
       queryString: queryOf(request.url),
       ...(Option.isSome(sentBody) ? { postData: sentBody.value.postData } : {}),
-      headersSize: Option.getOrElse(Option.flatMap(finished, (end) => end.requestHeadersBytes), () => -1),
+      headersSize: Option.getOrElse(Option.flatMap(headerBytes, (end) => end.requestHeadersBytes), () => -1),
       // 0 for a request that sent no body, and -1 where its body wasn't read
       bodySize: Option.match(recorded.requestBody, {
         onNone: () => -1,
@@ -611,7 +616,7 @@ export const entryOf = (
       headers: minimal ? [] : headersOf(responseHeaders, writing),
       content,
       redirectURL: status >= 300 && status < 400 ? (responseHeaders.location ?? "") : "",
-      headersSize: Option.getOrElse(Option.flatMap(finished, (end) => end.responseHeadersBytes), () => -1),
+      headersSize: Option.getOrElse(Option.flatMap(headerBytes, (end) => end.responseHeadersBytes), () => -1),
       bodySize: Option.getOrElse(bodyBytes, () => -1),
       _transferSize: Option.getOrElse(
         Option.flatMap(finished, (end) => end.transferBytes),

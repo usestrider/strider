@@ -198,7 +198,15 @@ describe("Request response lifetime", () => {
       const fiber = yield* wait.pipe(Effect.forkScoped)
       yield* Effect.yieldNow
       assert.isUndefined(fiber.pollUnsafe())
-      yield* fold.sink({ _tag: "RequestFailed", hop: sent.hop, error: "offline", canceled: false, at: sent.at })
+      yield* fold.sink({
+        _tag: "RequestFailed",
+        requestHeadersBytes: Option.none(),
+        responseHeadersBytes: Option.none(),
+        hop: sent.hop,
+        error: "offline",
+        canceled: false,
+        at: sent.at
+      })
       assert.deepStrictEqual(yield* Fiber.join(fiber), Option.none())
     })))
 
@@ -234,7 +242,15 @@ describe("Request response lifetime", () => {
     Effect.scoped(Effect.gen(function*() {
       const { fold, target, sent } = yield* responseFixture
       const wait = yield* NetworkRequest.response(target, sent)
-      yield* fold.sink({ _tag: "RequestFailed", hop: sent.hop, error: "offline", canceled: false, at: sent.at })
+      yield* fold.sink({
+        _tag: "RequestFailed",
+        requestHeadersBytes: Option.none(),
+        responseHeadersBytes: Option.none(),
+        hop: sent.hop,
+        error: "offline",
+        canceled: false,
+        at: sent.at
+      })
       assert.deepStrictEqual(yield* wait, Option.none())
       yield* fold.sink({ _tag: "UserContextRemoved", context })
       assert.deepStrictEqual(yield* wait, Option.none())
@@ -244,7 +260,15 @@ describe("Request response lifetime", () => {
     Effect.scoped(Effect.gen(function*() {
       const { fold, target, sent } = yield* responseFixture
       const wait = yield* NetworkRequest.response(target, sent)
-      yield* fold.sink({ _tag: "RequestFailed", hop: sent.hop, error: "connection lost", canceled: false, at: sent.at })
+      yield* fold.sink({
+        _tag: "RequestFailed",
+        requestHeadersBytes: Option.none(),
+        responseHeadersBytes: Option.none(),
+        hop: sent.hop,
+        error: "connection lost",
+        canceled: false,
+        at: sent.at
+      })
       yield* fold.sink({ _tag: "UserContextRemoved", context })
       assert.deepStrictEqual(yield* wait, Option.none())
       assert.deepStrictEqual(yield* wait, Option.none())

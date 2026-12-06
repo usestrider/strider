@@ -385,6 +385,10 @@ export type Fact =
     readonly _tag: "RequestFailed"
     readonly hop: NetworkRequest.HopId
     readonly error: string
+    /** The request's header block as sent, in bytes, where the backend reported it before the hop failed. */
+    readonly requestHeadersBytes: Option.Option<number>
+    /** The response's header block as received, in bytes, where the backend reported it before the hop failed. */
+    readonly responseHeadersBytes: Option.Option<number>
     readonly canceled: boolean
     readonly at: MonotonicInstant.MonotonicInstant
   }

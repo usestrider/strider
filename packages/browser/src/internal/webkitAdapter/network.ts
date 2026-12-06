@@ -389,6 +389,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         _tag: "RequestFailed",
         hop: request.hop,
         error: params.errorText,
+        // WebKit's counts come only with a finished load
+        ...Sizes.noHeaders,
         canceled: params.canceled ?? false,
         at: Adapter.now()
       })

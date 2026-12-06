@@ -91,28 +91,33 @@ export const bidi = (native: Response, requestHeaders: number | null | undefined
   })
 }
 /**
- * What a hop's end says of its bytes, by the same rules as its `Sizes`: `transferBytes`, the response as
- * transferred, headers and framing and all; `bodyBytes`, its body's own length, content-coded, without transfer
- * framing; and `requestHeadersBytes` and `responseHeadersBytes`, the header blocks as sent and received; `None`
- * where the backend doesn't report them.
+ * What any hop's end says of its header blocks, by the same rules as its `Sizes`: `requestHeadersBytes` as sent
+ * and `responseHeadersBytes` as received, whether the hop finished or failed; `None` where the backend doesn't
+ * report them.
  */
-export interface Transferred {
-  readonly transferBytes: Option.Option<number>
-  readonly bodyBytes: Option.Option<number>
+export interface HeaderBytes {
   readonly requestHeadersBytes: Option.Option<number>
   readonly responseHeadersBytes: Option.Option<number>
 }
-export const unknown: Transferred = {
-  transferBytes: Option.none(),
-  bodyBytes: Option.none(),
-  requestHeadersBytes: Option.none(),
-  responseHeadersBytes: Option.none()
-}
-export const transferred = (sizes: Sizes): Transferred => ({
-  transferBytes: sizes.responseTransferSize,
-  bodyBytes: sizes.responseBodySize,
+export const noHeaders: HeaderBytes = { requestHeadersBytes: Option.none(), responseHeadersBytes: Option.none() }
+export const headerBytes = (sizes: Sizes): HeaderBytes => ({
   requestHeadersBytes: sizes.requestHeadersSize,
   responseHeadersBytes: sizes.responseHeadersSize
+})
+/**
+ * What a finished hop's end says of its bytes, by the same rules as its `Sizes`: its header blocks;
+ * `transferBytes`, the response as transferred, headers and framing and all; and `bodyBytes`, its body's own
+ * length, content-coded, without transfer framing; `None` where the backend doesn't report them.
+ */
+export interface Transferred extends HeaderBytes {
+  readonly transferBytes: Option.Option<number>
+  readonly bodyBytes: Option.Option<number>
+}
+export const unknown: Transferred = { ...noHeaders, transferBytes: Option.none(), bodyBytes: Option.none() }
+export const transferred = (sizes: Sizes): Transferred => ({
+  ...headerBytes(sizes),
+  transferBytes: sizes.responseTransferSize,
+  bodyBytes: sizes.responseBodySize
 })
 export const cdp = (total: number, decoded: number | undefined): Sizes =>
   new Sizes({
