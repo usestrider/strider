@@ -140,7 +140,7 @@ describe("CDP adopted out-of-process frames", () => {
             attached: true,
             parentFrameId: "T1"
           }
-        }, { state, target: fixture.target })
+        }, { state, target: fixture.target, received: 0 })
       attach()
       const frame = state.frames.get("child")!
       const adopted = state.targets.get(child)!
