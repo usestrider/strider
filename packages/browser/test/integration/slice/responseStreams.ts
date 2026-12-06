@@ -127,6 +127,7 @@ export const responseStreams = (name: string, backend: Layer.Layer<Browser.Brows
               assert(Result.isFailure(response), "the body of a cached response is refused")
               assert.instanceOf(response.failure, NetworkResponse.ResponseError)
               assert.deepInclude(response.failure.reason, { _tag: "BodyUnavailable", why: "notCollected" })
+              assert.notInclude(response.failure.message, "service worker", "service-worker bodies can be collected")
             }
           }),
         timeout
