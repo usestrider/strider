@@ -6308,6 +6308,36 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           }))
         }), timeout)
 
+      // A mouse has no pressure sensor, so its pointer events report 0.5 while a button is held and 0 otherwise
+      it.effect(
+        "reports a mouse's pointer pressure: 0.5 while a button is held, 0 otherwise",
+        () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<script>window.events = [];for (const type of ['pointerdown', 'pointermove', 'pointerup']) addEventListener(type, (event) => events.push(type + ' ' + event.buttons + ' ' + event.pressure))</script>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url)
+              yield* page.mouse.move({ x: 10, y: 10 })
+              yield* Effect.scoped(Effect.gen(function*() {
+                yield* page.mouse.hold("left")
+                yield* page.mouse.move({ x: 20, y: 20 })
+              }))
+              const events = yield* page.evaluateInMainWorld(() =>
+                (globalThis as unknown as { events: Array<string> }).events
+              )
+              assert.deepStrictEqual(events, [
+                "pointermove 0 0",
+                "pointerdown 1 0.5",
+                "pointermove 1 0.5",
+                "pointerup 0 0"
+              ])
+            }))
+          }),
+        timeout
+      )
+
       it.effect("drags with pointer events, and with HTML drag where the backend can", () =>
         Effect.gen(function*() {
           const { url } = yield* fixture(() =>
