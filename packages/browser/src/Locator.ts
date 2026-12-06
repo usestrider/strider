@@ -301,8 +301,8 @@ export interface Queries<L> {
    * accname 1.2. A reference such as `aria-labelledby` or `aria-describedby` names the elements its ids name, or,
    * when it names no ids, those set through its element property, such as `ariaLabelledByElements`. Elements outside
    * the accessibility tree (`aria-hidden`, `display: none`, `visibility: hidden`, the `hidden` attribute, and inert
-   * elements) aren't matched unless `includeHidden` is set. The options and option groups of a closed `<select>`
-   * are in the tree while their select is, unless their own styles hide them. `includeHidden` also counts hidden descendants in names. An element is inert
+   * elements) aren't matched unless `includeHidden` is set. What a closed `<select>` holds, its options and their
+   * content, is in the tree while the select is, unless its own styles hide it. `includeHidden` also counts hidden descendants in names. An element is inert
    * when it or an ancestor has the `inert` attribute, or, while a modal dialog opened with `showModal()` is open,
    * when it is outside the topmost one. The topmost modal dialog isn't inert because of its ancestors, so it and its
    * content stay matched inside an inert subtree. The topmost is the open modal dialog that comes last in document
