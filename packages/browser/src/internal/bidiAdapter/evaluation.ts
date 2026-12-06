@@ -388,17 +388,13 @@ export const realm = Effect.fnUntraced(function*(state: State, id: L1Target.Docu
 })
 
 /**
- * A function that calls `declaration` with its arguments and waits for what it returns, a thenable included: BiDi's
- * `awaitPromise` waits only for a native promise, so the result is awaited in an async function, whose await takes
- * the realm's own `Promise`, not the page's `window.Promise`, and calls a thenable's `then`. The call itself is
- * synchronous, so a throw leaves it as before. The wrapper is an arrow function, so the function's `this` and an
- * arrow's `arguments` are what BiDi gives a call of it alone, and its parameters have names a page won't use, since
- * the function sees them.
+ * Settles what an awaited call returned as `await` would: a thenable is awaited, anything else is returned as it is,
+ * at once. Firefox's `awaitPromise` waits only for a native promise, so a call whose result might be a thenable is
+ * followed by this one, given that result. It reads `then` to decide, and `await` reads it again to call it: reading
+ * it once would take `Function.prototype.call` or `Reflect.apply`, which the page can replace. A result that isn't a
+ * thenable queues no job, so a page whose scripts are off still answers.
  */
-const awaiting = (declaration: string, count: number) => {
-  const params = Array.from({ length: count }, (_, i) => `__strider_argument_${i}`).join(", ")
-  return `(${params}) => (async (__strider_result) => await __strider_result)((${declaration})(${params}))`
-}
+const settle = "(value) => typeof value.then === \"function\" ? (async () => await value)() : value"
 
 export const evaluate = Effect.fnUntraced(function*(state: State, id: L1Target.RealmId, call: Adapter.EvaluationCall) {
   const realm = yield* realmOf(state, id)
@@ -415,54 +411,79 @@ export const evaluate = Effect.fnUntraced(function*(state: State, id: L1Target.R
       // A shared id names a node in every realm of its document
       node: (node) => ({ sharedId: node.binding as Script.SharedId })
     }))
+  const disown = (handle: Script.Handle, target: Script.Realm) =>
+    state.buffer.start(Operation.detached(state.send(Script.disown({ handles: [handle], target: { realm: target } }))))
   // Firefox may never answer an awaited promise in a destroyed realm. End the call
   // through the model lifecycle; interrupting send preserves protocol late-reply cleanup.
-  const reply = yield* state.send(Script.callFunction({
-    functionDeclaration: call.awaitPromise
-      ? awaiting(call.functionDeclaration, args.length)
-      : call.functionDeclaration,
-    awaitPromise: call.awaitPromise,
-    target: { realm: realm.bidi },
-    arguments: args,
-    resultOwnership: keep ? "root" : "none",
-    serializationOptions: { maxObjectDepth: keep ? 0 : 64, maxDomDepth: 0 },
-    userActivation: call.userActivation
-  })).pipe(
-    Effect.catch((error) => {
-      // callFunction targets this exact realm. Firefox can reject it before sending realmDestroyed, and the realm
-      // ends then, with its page's or the browser's reason while either closes
-      const missing = error.reason._tag === "Rejected" && error.reason.reason === "NoSuchFrame"
-      return (missing
-        ? state.buffer.run(() =>
-          removeRealm(state, realm, closingOf(state, realm)() ?? new L1Target.RealmDestroyed({}))
+  const send = (
+    functionDeclaration: string,
+    args: ReadonlyArray<Script.LocalValue>,
+    owned: boolean,
+    serialized: boolean
+  ) =>
+    state.send(Script.callFunction({
+      functionDeclaration,
+      awaitPromise: call.awaitPromise,
+      target: { realm: realm.bidi },
+      arguments: [...args],
+      resultOwnership: owned ? "root" : "none",
+      serializationOptions: { maxObjectDepth: serialized ? 64 : 0, maxDomDepth: 0 },
+      userActivation: call.userActivation
+    })).pipe(
+      Effect.catch((error) => {
+        // callFunction targets this exact realm. Firefox can reject it before sending realmDestroyed, and the realm
+        // ends then, with its page's or the browser's reason while either closes
+        const missing = error.reason._tag === "Rejected" && error.reason.reason === "NoSuchFrame"
+        return (missing
+          ? state.buffer.run(() =>
+            removeRealm(state, realm, closingOf(state, realm)() ?? new L1Target.RealmDestroyed({}))
+          )
+          : Effect.void).pipe(
+            Effect.andThen(Effect.suspend(() => Effect.fail(Kit.realmFailure(realm, closingOf(state, realm))(error))))
+          )
+      }),
+      Effect.raceFirst(
+        state.buffer.waitFor(() => realm.ended ? true : undefined).pipe(
+          Effect.flatMap(() => Effect.fail(Kit.realmGone(realm, closingOf(state, realm))))
         )
-        : Effect.void).pipe(
-          Effect.andThen(Effect.suspend(() => Effect.fail(Kit.realmFailure(realm, closingOf(state, realm))(error))))
-        )
-    }),
-    Effect.raceFirst(
-      state.buffer.waitFor(() => realm.ended ? true : undefined).pipe(
-        Effect.flatMap(() => Effect.fail(Kit.realmGone(realm, closingOf(state, realm))))
       )
     )
-  )
-  if (reply.type === "exception") {
-    const details = reply.exceptionDetails
-    if (keep && "handle" in details.exception && details.exception.handle !== undefined) {
-      // The exception is returned by value: its root handle has no caller to release it.
-      state.buffer.start(Operation.detached(state.send(Script.disown({
-        handles: [details.exception.handle],
-        target: { realm: reply.realm }
-      }))))
+  const resultOf = (reply: Script.EvaluateResult, owned: boolean): Adapter.RemoteResult => {
+    if (reply.type === "exception") {
+      const details = reply.exceptionDetails
+      if (owned && "handle" in details.exception && details.exception.handle !== undefined) {
+        // The exception is returned by value: its root handle has no caller to release it.
+        disown(details.exception.handle, reply.realm)
+      }
+      return {
+        _tag: "Exception",
+        text: details.text,
+        exception: toRemote(state, details.exception, realm, false),
+        stack: Option.none()
+      }
     }
-    return {
-      _tag: "Exception",
-      text: details.text,
-      exception: toRemote(state, details.exception, realm, false),
-      stack: Option.none()
-    } satisfies Adapter.RemoteResult
+    if (owned && !keep && "handle" in reply.result && reply.result.handle !== undefined) {
+      disown(reply.result.handle, reply.realm)
+    }
+    return { _tag: "Value", value: toRemote(state, reply.result, realm, keep) }
   }
-  return { _tag: "Value", value: toRemote(state, reply.result, realm, keep) } satisfies Adapter.RemoteResult
+  if (!call.awaitPromise) {
+    return resultOf(yield* send(call.functionDeclaration, args, keep, !keep), keep)
+  }
+  // Firefox has awaited a native promise. What it returned may still be a thenable, which only an object or a
+  // function can be: that is read through a handle, and settled by a second call.
+  const reply = yield* send(call.functionDeclaration, args, true, false)
+  const first = reply.type === "success" ? reply.result : undefined
+  if (
+    first === undefined || first.type === "symbol" || !("handle" in first) || first.handle === undefined
+  ) {
+    return resultOf(reply, true)
+  }
+  const handle = first.handle
+  return yield* send(settle, [{ handle }], keep, !keep).pipe(
+    Effect.map((settled) => resultOf(settled, keep)),
+    Effect.ensuring(Effect.sync(() => disown(handle, reply.realm)))
+  )
 })
 
 /** A realm's handles go in one command (QUIRKS.md, Q132). */
