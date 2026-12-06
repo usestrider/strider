@@ -23,6 +23,7 @@ import * as Operation from "../operation.ts"
 import * as ProtocolClient from "../protocolClient.ts"
 import * as TimeZone from "../timeZone.ts"
 import * as Shim from "../webSocketShim.ts"
+import * as WorldNames from "../worldNames.ts"
 import * as Cleanup from "./cleanup.ts"
 import * as HostBridge from "./hostBridge.ts"
 import { bidiHeaders, coveringPattern } from "./mapping.ts"
@@ -171,7 +172,9 @@ const reconcileScripts = Effect.fnUntraced(function*(state: State) {
         : `if (${JSON.stringify(entry.declaration.after)}.every((id) => ${ran}.has(id))) { ${body} }`
       const { script } = yield* state.send(Script.addPreloadScript({
         functionDeclaration: `() => { ${gated} }`,
-        ...(entry.declaration.world._tag === "Isolated" ? { sandbox: entry.declaration.world.name } : {}),
+        ...(entry.declaration.world._tag === "Isolated"
+          ? { sandbox: WorldNames.wire(state.worlds, entry.declaration.world.name) }
+          : {}),
         ...scopeParams(state, entry.scope)
       }))
       next.push({ script, declaration: entry.id })
@@ -428,7 +431,7 @@ export const applyCache = (state: State): Effect.Effect<void, Protocol.ProtocolE
         state.cache.pages.delete(key)
         continue
       }
-      const wanted = (state.cache.reloads.get(key) ?? 0) > 0 || bypass(state, placement(navigable))
+      const wanted = state.cache.reloads.has(key) || bypass(state, placement(navigable))
       if (wanted === (state.cache.pages.get(key) ?? session)) continue
       state.cache.pages.set(key, "unknown")
       yield* state.send(Network.setCacheBehavior({
