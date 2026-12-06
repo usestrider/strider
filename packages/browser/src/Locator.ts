@@ -464,9 +464,10 @@ export interface Queries<L> {
    * A string is always CSS, which searches open shadow roots too, and whose combinators cross into them: a shadow
    * root's top-level elements are its host's children, so `my-host > .child` and `section .child` find `.child`
    * in the shadow tree of a `my-host` inside a `section`. `+` and `~` stay among the siblings of one tree, and a
-   * combinator inside `:is()`, `:not()`, `:has()`, or `:where()` matches within one tree. An XPath expression is
-   * evaluated from the document, from a page or after `frame`, or from each element matched so far when chained.
-   * Chained, a `/`
+   * combinator inside `:is()`, `:not()`, `:has()`, or `:where()` matches within one tree. A selector in the list
+   * that names `:scope` matches only within each tree, as the browser's `querySelectorAll` does. An XPath
+   * expression is evaluated from the document, from a page or after `frame`, or from each element matched so far
+   * when chained. Chained, a `/`
    * that begins the expression's first step, after optional whitespace, is read from the element, so `//li` reads
    * as `.//li` and searches inside it; a bare `/`, alone or before `|`, is left as written. Only that very start
    * is rewritten: in `//a | //b` the second branch searches the whole document (`.//a | .//b` keeps both inside),

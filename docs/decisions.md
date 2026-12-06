@@ -501,7 +501,8 @@ along with negative indexing, which removes a useful selection.
 **A CSS locator's combinators cross open shadow boundaries.** `>` and the descendant combinator step from a shadow
 root's top-level element to its host, so `my-host > .child` and `section .child` find content in a host's shadow
 tree, as Playwright's CSS engine does; `+` and `~` stay among the siblings of one tree, and a pseudo-class's argument
-keeps the browser's own meaning within one tree. The engine matches a selector's last compound in each root and tests
+keeps the browser's own meaning within one tree. A list member that names `:scope` keeps the browser's matching in
+each tree, since `:scope` means the element a query runs from, which a compound tested on its own can't say. The engine matches a selector's last compound in each root and tests
 the ones to its left with the browser's `matches`, so each compound keeps the browser's grammar. Rejected: running
 the whole selector natively in each root, which can't relate a host to its shadow content, so a selector written
 across the boundary matches nothing; and a CSS parser of Strider's own, which would trail the browsers' grammar.

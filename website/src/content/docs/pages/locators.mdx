@@ -51,7 +51,8 @@ its `aria-label`. They're computed by [HTML-AAM](https://www.w3.org/TR/html-aam-
 CSS searches open shadow roots, and its combinators cross into them: a shadow root's top-level elements are its
 host's children, so `my-host > .child` and `section .child` find `.child` in the shadow tree of a `my-host` inside a
 `section`. `+` and `~` stay among the siblings of one tree, and a combinator inside `:is()`, `:not()`, `:has()`, or
-`:where()` matches within one tree.
+`:where()` matches within one tree. A selector in the list that names `:scope` matches only within each tree, as the
+browser's `querySelectorAll` does.
 
 A malformed CSS selector fails with [`InvalidInput`](/docs/errors#three-kinds-of-failure) when used, without
 waiting.
