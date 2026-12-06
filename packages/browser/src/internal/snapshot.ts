@@ -3,9 +3,10 @@
  * the one `getByRole` matches, with each frame's tree stitched in under its iframe.
  *
  * - **Refs.** The engine gives every element node a ref, which names that node for as long as its document lives.
- *   A frame's refs are prefixed with its document's number in the page (`f1e3`), given the first time a snapshot
- *   reaches the document and never given again, so a frame keeps its refs while its document lives and a navigated
- *   frame's old refs name nothing. `ref(id)` is a locator pinned to
+ *   A frame's refs are prefixed with a number the page gives its document and the engine's table (`f1e3`), the first
+ *   time a snapshot reaches them, and never gives again, so a frame keeps its refs while its document and table live,
+ *   and a navigated frame's old refs, or a rebuilt table's, name nothing. A snapshot of a locator inside a frame
+ *   prefixes its refs the same way. `ref(id)` is a locator pinned to
  *   the node, through the iframes on its way; it never rebinds, and fails with `StaleRef` once the node, its
  *   document or the engine's table is gone.
  * - **The tree** is narrowed by `depth` in the engine, and by `interactiveOnly` here, once the frames are in.
@@ -169,7 +170,12 @@ export const take = (
         (child) => stitch(child, document.value, generation, [...iframe, { _tag: "Frame" }], name, level + 1)
       )
     })
-    const stitched = yield* stitch(response.root, answer.routed.document, response.generation, prefix, "", 0)
+    // A locator inside a frame is snapshotted in the frame's document, whose refs carry its prefix as in the page's
+    const top = yield* owner.runtime.model.documentOf(owner.page.id)
+    const rootName = Option.isSome(top) && top.value !== answer.routed.document
+      ? frameName(answer.routed.document, response.generation)
+      : ""
+    const stitched = yield* stitch(response.root, answer.routed.document, response.generation, prefix, rootName, 0)
     const root = options?.interactiveOnly === true ? prune(stitched) ?? { ...stitched, children: [] } : stitched
     return {
       _tag: "Taken",
