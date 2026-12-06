@@ -140,7 +140,8 @@ export const dom = function(
   ): Q => [{ x: r.left, y: r.top }, { x: r.right, y: r.top }, { x: r.right, y: r.bottom }, { x: r.left, y: r.bottom }]
   if (kind === "bounds" && getComputedStyle(element).display === "contents") {
     // An element with `display: contents` has no box: its bounds are those of what it renders in the flat tree, its
-    // children's boxes and its text's line boxes, through the `display: contents` elements and slots among them
+    // children's boxes and its text's line boxes, through the `display: contents` elements and slots among them. A
+    // rect counts only with a positive area, as the engine's `pieceRects` counts what such an element renders
     const rects: Array<DOMRect> = []
     const visit = (node: Node) => {
       const shadow = node instanceof Element ? node.shadowRoot ?? roots.find((root) => root.host === node) : undefined

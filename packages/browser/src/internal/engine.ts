@@ -3195,8 +3195,22 @@ export function engine(render: (root: SnapNode) => string) {
     return Array.from(range.getClientRects()).filter((rect) => rect.width > 0 && rect.height > 0)
   }
 
+  /**
+   * A piece's rects that take up space. A piece counts only with a positive area, so an empty child is never what
+   * an element renders; the bounds read in `geometry.ts` follows the same rule.
+   */
   const pieceRects = (piece: Element | Text): Array<DOMRect> =>
-    piece instanceof Text ? textRects(piece) : Array.from(dom.getClientRects(piece))
+    piece instanceof Text
+      ? textRects(piece)
+      : Array.from(dom.getClientRects(piece)).filter((rect) => rect.width > 0 && rect.height > 0)
+
+  /** The nearest flat-tree ancestor with a box: the element whose box holds a `display: contents` element's text. */
+  const holderOf = (element: Element): Element | null => {
+    for (let ancestor = flatParent(element); ancestor !== null; ancestor = flatParent(ancestor)) {
+      if (!boxless(ancestor)) return ancestor
+    }
+    return null
+  }
 
   /**
    * The rects an element renders, in viewport coordinates. An element with `display: contents` has no box, so its
@@ -3230,28 +3244,6 @@ export function engine(render: (root: SnapNode) => string) {
       (/^(auto|scroll|hidden)$/.test(style.overflowY) && dom.scrollHeight(ancestor) > dom.clientHeight(ancestor))
   }
 
-  /**
-   * An ancestor's scrollport in viewport coordinates, with the scale from its own coordinates to the viewport's,
-   * which a transform such as `scale(2)` changes. Rotation and skew are not accounted for.
-   */
-  const scrollport = (ancestor: Element): Clip & { readonly scaleX: number; readonly scaleY: number } => {
-    const box = dom.getBoundingClientRect(ancestor)
-    const width = ancestor instanceof HTMLElement ? dom.offsetWidth(ancestor) : 0
-    const height = ancestor instanceof HTMLElement ? dom.offsetHeight(ancestor) : 0
-    const scaleX = width > 0 ? box.width / width : 1
-    const scaleY = height > 0 ? box.height / height : 1
-    const left = box.left + dom.clientLeft(ancestor) * scaleX
-    const top = box.top + dom.clientTop(ancestor) * scaleY
-    return {
-      left,
-      top,
-      right: left + dom.clientWidth(ancestor) * scaleX,
-      bottom: top + dom.clientHeight(ancestor) * scaleY,
-      scaleX,
-      scaleY
-    }
-  }
-
   const intersect = (rect: Clip, bounds: Clip): Clip | null => {
     const left = Math.max(bounds.left, rect.left)
     const top = Math.max(bounds.top, rect.top)
@@ -3261,20 +3253,94 @@ export function engine(render: (root: SnapNode) => string) {
   }
 
   /**
-   * The parts of an element's rects left inside `bounds` and the scrollports of its flat-tree ancestors, those that
-   * scroll, or with `everyClip` every one whose `overflow` clips. The document's own scroller is the viewport, which
-   * `bounds` stands for.
+   * How an element clips its own content: its padding box, on each axis whose `overflow` isn't `visible`, from its
+   * bounding rect and the scale its transforms give it. This is the one clip of a `display: contents` element's text
+   * that no intersection observer measures: an observer clips its target by its ancestors, never by itself.
    */
-  const clippedRects = (element: Element, bounds: Clip, everyClip: boolean): Array<Clip> => {
-    let parts = clientRects(element).flatMap((rect) => intersect(rect, bounds) ?? [])
-    for (let ancestor = flatParent(element); ancestor !== null && parts.length > 0; ancestor = flatParent(ancestor)) {
-      if (ancestor === document.scrollingElement) continue
-      const style = getComputedStyle(ancestor)
-      if (everyClip ? style.overflowX === "visible" && style.overflowY === "visible" : !scrolls(ancestor)) continue
-      const port = scrollport(ancestor)
-      parts = parts.flatMap((part) => intersect(part, port) ?? [])
+  const ownClip = (holder: Element): Clip | null => {
+    const style = getComputedStyle(holder)
+    const clipsX = style.overflowX !== "visible", clipsY = style.overflowY !== "visible"
+    if (!clipsX && !clipsY) return null
+    const box = dom.getBoundingClientRect(holder)
+    const width = holder instanceof HTMLElement ? dom.offsetWidth(holder) : 0
+    const height = holder instanceof HTMLElement ? dom.offsetHeight(holder) : 0
+    const scaleX = width > 0 ? box.width / width : 1
+    const scaleY = height > 0 ? box.height / height : 1
+    const left = box.left + dom.clientLeft(holder) * scaleX
+    const top = box.top + dom.clientTop(holder) * scaleY
+    return {
+      left: clipsX ? left : -Infinity,
+      top: clipsY ? top : -Infinity,
+      right: clipsX ? left + dom.clientWidth(holder) * scaleX : Infinity,
+      bottom: clipsY ? top + dom.clientHeight(holder) * scaleY : Infinity
     }
-    return parts
+  }
+
+  /**
+   * Observes what a `display: contents` element renders, which an intersection observer can't observe as one: each
+   * child with a box is observed itself, and its text through the element that holds it, which is also observed.
+   * Once every target has an entry, `report` gets the parts the browser shows and all the rects. A child's part is
+   * its intersection. Text inside its holder's box keeps what the holder's intersection keeps of it, within the
+   * holder's own clip (left out with `expandOwn` when the holder scrolls); text past that box, which its holder
+   * doesn't clip, is kept within the viewport, and only while the holder intersects. Under a `clip-path` on the
+   * holder, a part counts only where the hit test finds the holder at its centre, which a `pointer-events: none`
+   * holder fails.
+   */
+  const observeContents = (
+    element: Element,
+    init: IntersectionObserverInit,
+    expandOwn: boolean,
+    report: (shown: Array<Clip>, whole: Array<Clip>) => void
+  ): IntersectionObserver => {
+    const pieces = contentsOf(element).filter((piece) => pieceRects(piece).length > 0)
+    const holder = holderOf(element)
+    const targets = new Set<Element>()
+    for (const piece of pieces) {
+      if (piece instanceof Element) targets.add(piece)
+      else if (holder !== null) targets.add(holder)
+    }
+    const entries = new Map<Element, IntersectionObserverEntry>()
+    const measure = () => {
+      const shown: Array<Clip> = []
+      const whole: Array<Clip> = []
+      for (const piece of pieces) {
+        const rects = pieceRects(piece)
+        whole.push(...rects)
+        const entry = entries.get(piece instanceof Element ? piece : holder!)
+        if (entry === undefined || !entry.isIntersecting) continue
+        if (piece instanceof Element) {
+          const part = entry.intersectionRect
+          if (part.width > 0 && part.height > 0) shown.push(part)
+          continue
+        }
+        const clip = expandOwn && scrolls(holder!) ? null : ownClip(holder!)
+        // Firefox's and WebKit's observers don't clip a target by its own `clip-path`, which clips its content too;
+        // the browser's hit test does, so a part counts only where it finds the holder
+        const clipPath = getComputedStyle(holder!).clipPath !== "none"
+        const root = dom.getRootNode(holder!) as Document | ShadowRoot
+        const box = entry.boundingClientRect
+        for (const rect of rects) {
+          const part = clip === null ? rect : intersect(rect, clip)
+          if (part === null) continue
+          const inside = part.left >= box.left - 0.5 && part.right <= box.right + 0.5 &&
+            part.top >= box.top - 0.5 && part.bottom <= box.bottom + 0.5
+          const kept = intersect(part, inside ? entry.intersectionRect : viewportBounds())
+          if (
+            kept !== null &&
+            (!clipPath || root.elementsFromPoint((kept.left + kept.right) / 2, (kept.top + kept.bottom) / 2)
+              .some((hit) => flatContains(holder!, hit)))
+          ) shown.push(kept)
+        }
+      }
+      report(shown, whole)
+    }
+    const observer = new IntersectionObserver((list) => {
+      for (const entry of list) entries.set(entry.target, entry)
+      if (entries.size === targets.size) measure()
+    }, init)
+    for (const target of targets) observer.observe(target)
+    if (targets.size === 0) queueMicrotask(measure)
+    return observer
   }
 
   type Alignment = "start" | "center" | "end"
@@ -3284,29 +3350,87 @@ export function engine(render: (root: SnapNode) => string) {
     alignment === "start" ? min - from : alignment === "end" ? max - to : (min + max) / 2 - (from + to) / 2
 
   /**
+   * Scrolls text into view: each scrolling ancestor, innermost first, then the window. A transform can rotate, skew,
+   * scale or mirror how an ancestor's content moves, so each ancestor is scrolled a step on each axis it can scroll,
+   * and how far the text moved gives the ancestor's axes in viewport pixels; the text's place in its scrollport, and
+   * the scroll that aligns it, are solved from them. With one axis to scroll, the other is taken as perpendicular.
+   */
+  const scrollTextIntoView = (element: Element, text: Text, block: Alignment, inline: Alignment): void => {
+    const bounds = () => union(textRects(text))
+    for (let ancestor = flatParent(element); ancestor !== null; ancestor = flatParent(ancestor)) {
+      if (ancestor === document.scrollingElement || !scrolls(ancestor)) continue
+      const scrolled = (horizontal: boolean) => horizontal ? ancestor.scrollLeft : ancestor.scrollTop
+      // The viewport pixels the content moves per pixel of its own coordinates along one axis, measured by a step
+      const axis = (horizontal: boolean): readonly [number, number] | null => {
+        const range = horizontal
+          ? dom.scrollWidth(ancestor) - dom.clientWidth(ancestor)
+          : dom.scrollHeight(ancestor) - dom.clientHeight(ancestor)
+        const at = scrolled(horizontal)
+        const step = at < range / 2 ? Math.min(100, range - at) : -Math.min(100, at)
+        const before = bounds()
+        if (Math.abs(step) < 1 || before === null) return null
+        dom.scrollBy(ancestor, horizontal ? { left: step, behavior: "instant" } : { top: step, behavior: "instant" })
+        const moved = scrolled(horizontal) - at
+        const after = bounds()
+        if (moved === 0 || after === null) return null
+        // Scrolling moves the content back along its axis
+        return [(before.left - after.left) / moved, (before.top - after.top) / moved]
+      }
+      const x = axis(true), y = axis(false)
+      if (x === null && y === null) continue
+      const width = dom.clientWidth(ancestor), height = dom.clientHeight(ancestor)
+      // An affine transform keeps the box's centre at its bounding rect's; the scrollport's is off it by the borders
+      // and scrollbars
+      const box = dom.getBoundingClientRect(ancestor)
+      const outerWidth = ancestor instanceof HTMLElement ? dom.offsetWidth(ancestor) : width
+      const outerHeight = ancestor instanceof HTMLElement ? dom.offsetHeight(ancestor) : height
+      const dx = dom.clientLeft(ancestor) + width / 2 - outerWidth / 2
+      const dy = dom.clientTop(ancestor) + height / 2 - outerHeight / 2
+      const centre = [
+        box.left + box.width / 2 + (x?.[0] ?? 0) * dx + (y?.[0] ?? 0) * dy,
+        box.top + box.height / 2 + (x?.[1] ?? 0) * dx + (y?.[1] ?? 0) * dy
+      ] as const
+      const determinant = x !== null && y !== null ? x[0] * y[1] - x[1] * y[0] : 0
+      // A viewport point's place in the scrollport's own coordinates, from its centre
+      const local = (px: number, py: number): readonly [number, number] => {
+        const vx = px - centre[0], vy = py - centre[1]
+        if (x !== null && y !== null && Math.abs(determinant) > 1e-9) {
+          return [(vx * y[1] - vy * y[0]) / determinant, (x[0] * vy - x[1] * vx) / determinant]
+        }
+        const along = (v: readonly [number, number]) => (vx * v[0] + vy * v[1]) / (v[0] * v[0] + v[1] * v[1])
+        return [x === null ? 0 : along(x), y === null ? 0 : along(y)]
+      }
+      const corners = textRects(text).flatMap((rect) => [
+        local(rect.left, rect.top),
+        local(rect.right, rect.top),
+        local(rect.right, rect.bottom),
+        local(rect.left, rect.bottom)
+      ])
+      if (corners.length === 0) return
+      const xs = corners.map(([cx]) => cx), ys = corners.map(([, cy]) => cy)
+      const left = x === null ? 0 : alignBy(Math.min(...xs), Math.max(...xs), -width / 2, width / 2, inline)
+      const top = y === null ? 0 : alignBy(Math.min(...ys), Math.max(...ys), -height / 2, height / 2, block)
+      if (left !== 0 || top !== 0) dom.scrollBy(ancestor, { left, top, behavior: "instant" })
+    }
+    const rect = bounds()
+    if (rect === null) return
+    const viewport = viewportBounds()
+    const left = alignBy(rect.left, rect.right, viewport.left, viewport.right, inline)
+    const top = alignBy(rect.top, rect.bottom, viewport.top, viewport.bottom, block)
+    if (left !== 0 || top !== 0) scrollBy({ left, top, behavior: "instant" })
+  }
+
+  /**
    * `scrollIntoView` for any element. One with `display: contents` has no box, so `scrollIntoView` does nothing for
    * it: it scrolls the first thing it renders instead, a child with a box by that child's `scrollIntoView`, and text
-   * by scrolling each scrolling ancestor, innermost first, then the window, measuring the text again before each.
-   * Each ancestor scrolls in its own coordinates, which a transform scales from the viewport's.
+   * by `scrollTextIntoView`.
    */
   const scrollIntoView = (element: Element, block: Alignment, inline: Alignment): void => {
     if (!boxless(element)) return dom.scrollIntoView(element, { block, inline, behavior: "instant" })
     const piece = contentsOf(element).find((piece) => pieceRects(piece).length > 0)
     if (piece === undefined) return
     if (piece instanceof Element) return dom.scrollIntoView(piece, { block, inline, behavior: "instant" })
-    const scroll = (bounds: Clip, scaleX: number, scaleY: number, by: (left: number, top: number) => void) => {
-      const rect = union(textRects(piece))
-      if (rect === null) return
-      const left = alignBy(rect.left, rect.right, bounds.left, bounds.right, inline) / scaleX
-      const top = alignBy(rect.top, rect.bottom, bounds.top, bounds.bottom, block) / scaleY
-      if (left !== 0 || top !== 0) by(left, top)
-    }
-    for (let ancestor = flatParent(element); ancestor !== null; ancestor = flatParent(ancestor)) {
-      if (ancestor === document.scrollingElement || !scrolls(ancestor)) continue
-      const port = scrollport(ancestor)
-      scroll(port, port.scaleX, port.scaleY, (left, top) => dom.scrollBy(ancestor, { left, top, behavior: "instant" }))
-    }
-    scroll(viewportBounds(), 1, 1, (left, top) => scrollBy({ left, top, behavior: "instant" }))
+    scrollTextIntoView(element, piece, block, inline)
   }
 
   const fragments = (element: Element, inherited?: Clip): Array<Clip> => {
@@ -3364,13 +3488,6 @@ export function engine(render: (root: SnapNode) => string) {
       }
     }
     if (margin === 0 || exposedFragment(element, clip)) return null
-    // An intersection observer observes only a box, which a `display: contents` element doesn't have, and text
-    // can't be observed: its rects are clipped by its scrolling ancestors' scrollports instead.
-    if (boxless(element)) {
-      return clippedRects(element, viewportBounds(clip), false).length === 0
-        ? Promise.resolve(true)
-        : null
-    }
     return new Promise((resume) => {
       const observers: Array<IntersectionObserver> = []
       const values: Array<boolean | undefined> = []
@@ -3382,13 +3499,20 @@ export function engine(render: (root: SnapNode) => string) {
       const timer = setTimer(() => finish(null), Math.max(0, timeout))
       onCancel?.(() => finish(null))
       for (const expanded of [false, true]) {
-        const observer = new IntersectionObserver(([entry]) => {
-          if (entry === undefined) return
-          const present = entry.intersectionRect.width > 0 && entry.intersectionRect.height > 0
+        const decide = (present: boolean) => {
           values[expanded ? 1 : 0] = present
           if (values[0] === true || values[1] === false) finish(false)
           else if (values[0] === false && values[1] === true) finish(true)
-        }, { scrollMargin: expanded ? `${margin}px` : "0px" })
+        }
+        const init = { scrollMargin: expanded ? `${margin}px` : "0px" }
+        if (boxless(element)) {
+          observers.push(observeContents(element, init, expanded, (shown) => decide(shown.length > 0)))
+          continue
+        }
+        const observer = new IntersectionObserver(([entry]) => {
+          if (entry === undefined) return
+          decide(entry.intersectionRect.width > 0 && entry.intersectionRect.height > 0)
+        }, init)
         observers.push(observer)
         observer.observe(element)
       }
@@ -4474,21 +4598,8 @@ export function engine(render: (root: SnapNode) => string) {
       } else {
         publish({ passed: false, observed: { matches: 1 } }, true)
         const element = found[0]!
-        if (boxless(element)) {
-          // An intersection observer observes only a box, which a `display: contents` element doesn't have: its
-          // ratio is the part of what it renders that the viewport and its clipping ancestors leave, as the
-          // observer measures it, between the bounds of each
-          const whole = union(clientRects(element))
-          const shown = union(clippedRects(element, viewportBounds(), true))
-          const area = (rect: Clip | null) => rect === null ? 0 : (rect.right - rect.left) * (rect.bottom - rect.top)
-          const ratio = area(whole) > 0 ? area(shown) / area(whole) : 0
-          const intersects = ratio > 0 && ratio > expectation.ratio - 1e-9
-          publish({ passed: intersects === expectation.inViewport, observed: { matches: 1, ratio } })
-          finish()
-          return cancel
-        }
-        const rendered = requireUnchangedRendering ? dom.getClientRects(element).length > 0 : undefined
-        observer = new IntersectionObserver((entries) => {
+        const rendered = requireUnchangedRendering ? clientRects(element).length > 0 : undefined
+        const answer = (ratio: () => number) => {
           if (!active) return
           clearTreeCaches()
           try {
@@ -4496,18 +4607,30 @@ export function engine(render: (root: SnapNode) => string) {
             // A new box needs a host check; moving an existing box needs no stability gate.
             if (
               current.length === 1 && current[0] === element &&
-              (rendered === undefined || rendered === (dom.getClientRects(element).length > 0))
+              (rendered === undefined || rendered === (clientRects(element).length > 0))
             ) {
-              const ratio = entries[0]!.intersectionRatio
-              const intersects = ratio > 0 && ratio > expectation.ratio - 1e-9
-              publish({ passed: intersects === expectation.inViewport, observed: { matches: 1, ratio } })
+              const observed = ratio()
+              const intersects = observed > 0 && observed > expectation.ratio - 1e-9
+              publish({ passed: intersects === expectation.inViewport, observed: { matches: 1, ratio: observed } })
             }
             finish()
           } catch (error) {
             finish(error)
           }
-        })
-        observer.observe(element)
+        }
+        if (boxless(element)) {
+          // Its ratio is that of the bounds of what the browser shows of what it renders to the bounds of all of it,
+          // as an observer takes a box's
+          const area = (rect: Clip | null) => rect === null ? 0 : (rect.right - rect.left) * (rect.bottom - rect.top)
+          observer = observeContents(element, {}, false, (shown, whole) =>
+            answer(() => {
+              const all = area(union(whole))
+              return all > 0 ? area(union(shown)) / all : 0
+            }))
+        } else {
+          observer = new IntersectionObserver((entries) => answer(() => entries[0]!.intersectionRatio))
+          observer.observe(element)
+        }
         // Firefox needs a rendering opportunity to deliver intersection observations.
         frame = onFrame(() => {})
       }
