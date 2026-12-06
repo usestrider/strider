@@ -2,7 +2,7 @@
 import * as NodeServices from "@effect/platform-node/NodeServices"
 import * as NodeSocket from "@effect/platform-node/NodeSocket"
 import { assert, describe, layer } from "@effect/vitest"
-import { Browser, Deadline, NetworkRequest, Route } from "@usestrider/browser"
+import { Browser, Deadline, NetworkRequest, NetworkResponse, Route } from "@usestrider/browser"
 import { Firefox } from "@usestrider/browser/firefox"
 import * as Effect from "effect/Effect"
 import * as HttpClientRequest from "effect/http/HttpClientRequest"
@@ -92,7 +92,9 @@ describe("Firefox sent headers", () => {
             Route.fulfill(HttpServerResponse.empty({ status: 302, headers: { location: `${origin}/after-fulfilled` } }))
         )
         const followed = yield* NetworkRequest.next(page, { url: `${origin}/after-fulfilled` })
+        const response = yield* NetworkResponse.next(page, { url: `${origin}/after-fulfilled` })
         yield* page.evaluateInMainWorld(async () => (await fetch("/synthetic-redirect")).text())
+        assert.strictEqual((yield* response).servedBy, "network")
         const sent = yield* NetworkRequest.headersSent(page, yield* followed).pipe(Deadline.within("1 second"))
         assert.isFalse(received.has("/synthetic-redirect"))
         assert.isTrue(received.has("/after-fulfilled"))
