@@ -842,6 +842,9 @@ export function engine(render: (root: SnapNode) => string) {
     clientTop: getter(Element.prototype, "clientTop"),
     // The options overload, which `method` can't pick from the two, so the scroll is instant whatever CSS says
     scrollBy: method(Element.prototype, "scrollBy") as unknown as (receiver: Element, options: ScrollToOptions) => void,
+    scrollTo: method(Element.prototype, "scrollTo") as unknown as (receiver: Element, options: ScrollToOptions) => void,
+    scrollLeft: getter(Element.prototype, "scrollLeft"),
+    scrollTop: getter(Element.prototype, "scrollTop"),
     shadowRoot: getter(Element.prototype, "shadowRoot"),
     attachShadow: method(Element.prototype, "attachShadow"),
     getHTML: method(Element.prototype, "getHTML"),
@@ -868,6 +871,8 @@ export function engine(render: (root: SnapNode) => string) {
     addEventListener: method(EventTarget.prototype, "addEventListener"),
     removeEventListener: method(EventTarget.prototype, "removeEventListener"),
     isContentEditable: getter(HTMLElement.prototype, "isContentEditable"),
+    offsetWidth: getter(HTMLElement.prototype, "offsetWidth"),
+    offsetHeight: getter(HTMLElement.prototype, "offsetHeight"),
     tabIndex: getter(HTMLElement.prototype, "tabIndex"),
     innerText: getter(HTMLElement.prototype, "innerText"),
     activeElement: getter(Document.prototype, "activeElement"),
@@ -3303,11 +3308,13 @@ export function engine(render: (root: SnapNode) => string) {
   }
 
   /**
-   * Scrolls an explicit position's point into view: in each scrolling ancestor, innermost first, then in the
-   * viewport, as far as the inherited clip leaves it. Aligning the element can't reach a point far inside an element
-   * larger than the scrollport. Without an alignment, only a scroller the point lies outside is scrolled, to put it
-   * at the centre; with one, every scroller puts it at that edge or the centre. Answers whether the point lay outside
-   * any of them.
+   * Scrolls an explicit position's point into view: in each ancestor with scrollable overflow, innermost first, then
+   * in the viewport. Aligning the element can't reach a point far inside an element larger than the scrollport.
+   * Which ancestors scroll the point, and by how much, is measured, not read from their styles: an ancestor counts
+   * only when its scroll offset moves the point, and the move gives its scale. The point is placed in the part of
+   * each scroller the viewport and the parent frames leave in view, or in all of it when none is. Without an
+   * alignment, only a scroller the point lies outside is scrolled, to put it at the centre; with one, every scroller
+   * puts it at that edge or the centre. Answers whether a scroller that moves the point had it outside.
    */
   const scrollToPoint = (
     element: Element,
@@ -3316,36 +3323,70 @@ export function engine(render: (root: SnapNode) => string) {
     alignment?: typeof coverAlignments[number]
   ): boolean => {
     let outside = false
+    const bounds = viewportBounds(inherited)
     const offset = (point: number, low: number, high: number): number => {
-      const inside = point >= low && point < high
-      if (!inside) outside = true
-      if (inside && alignment === undefined) return 0
+      if (point >= low && point < high && alignment === undefined) return 0
       return point - (alignment === "start" ? low : alignment === "end" ? high - 1 : (low + high) / 2)
+    }
+    // Moves the point by `dx`, `dy` in viewport pixels with one scroller, whose scale is first estimated from its box.
+    // A scroller whose offset doesn't move the point, as for a fixed target or a box that doesn't scroll, is put back.
+    const shift = (scroller: Element, region: Clip, scaleX: number, scaleY: number) => {
+      const before = positionPoint(element, position)
+      const dx = offset(before.x, region.left, region.right)
+      const dy = offset(before.y, region.top, region.bottom)
+      if (dx === 0 && dy === 0) return
+      const left = dom.scrollLeft(scroller)
+      const top = dom.scrollTop(scroller)
+      dom.scrollBy(scroller, { left: dx / scaleX, top: dy / scaleY, behavior: "instant" })
+      const after = positionPoint(element, position)
+      const movedX = before.x - after.x
+      const movedY = before.y - after.y
+      if (movedX === 0 && movedY === 0) {
+        dom.scrollTo(scroller, { left, top, behavior: "instant" })
+        return
+      }
+      if (before.x < region.left || before.x >= region.right || before.y < region.top || before.y >= region.bottom) {
+        outside = true
+      }
+      // The measured scale corrects what the estimate left
+      const scrolledX = dom.scrollLeft(scroller) - left
+      const scrolledY = dom.scrollTop(scroller) - top
+      const restX = movedX !== 0 && scrolledX !== 0 ? (dx - movedX) * scrolledX / movedX : 0
+      const restY = movedY !== 0 && scrolledY !== 0 ? (dy - movedY) * scrolledY / movedY : 0
+      if (Math.abs(restX) >= 1 || Math.abs(restY) >= 1) {
+        dom.scrollBy(scroller, { left: restX, top: restY, behavior: "instant" })
+      }
     }
     const viewport = dom.scrollingElement(document)
     for (let ancestor = flatParent(element); ancestor !== null; ancestor = flatParent(ancestor)) {
-      // An inline or boxless ancestor has no scrollport, and reports an empty one, whatever its `overflow` says
-      if (ancestor === viewport || dom.clientWidth(ancestor) === 0 || dom.clientHeight(ancestor) === 0) continue
-      const style = getComputedStyle(ancestor)
-      const x = /^(auto|scroll|hidden)$/.test(style.overflowX) && dom.scrollWidth(ancestor) > dom.clientWidth(ancestor)
-      const y = /^(auto|scroll|hidden)$/.test(style.overflowY) &&
-        dom.scrollHeight(ancestor) > dom.clientHeight(ancestor)
-      if (!x && !y) continue
-      const point = positionPoint(element, position)
+      if (
+        ancestor === viewport ||
+        (dom.scrollWidth(ancestor) <= dom.clientWidth(ancestor) &&
+          dom.scrollHeight(ancestor) <= dom.clientHeight(ancestor))
+      ) continue
+      // The client box in viewport pixels, scaled as the browser draws the border box
       const rect = dom.getBoundingClientRect(ancestor)
-      const left = rect.left + dom.clientLeft(ancestor)
-      const top = rect.top + dom.clientTop(ancestor)
-      const dx = x ? offset(point.x, left, left + dom.clientWidth(ancestor)) : 0
-      const dy = y ? offset(point.y, top, top + dom.clientHeight(ancestor)) : 0
-      if (dx !== 0 || dy !== 0) dom.scrollBy(ancestor, { left: dx, top: dy, behavior: "instant" })
+      const width = ancestor instanceof HTMLElement ? dom.offsetWidth(ancestor) : 0
+      const height = ancestor instanceof HTMLElement ? dom.offsetHeight(ancestor) : 0
+      const scaleX = width > 0 && rect.width > 0 ? rect.width / width : 1
+      const scaleY = height > 0 && rect.height > 0 ? rect.height / height : 1
+      const left = rect.left + dom.clientLeft(ancestor) * scaleX
+      const top = rect.top + dom.clientTop(ancestor) * scaleY
+      const box = {
+        left,
+        top,
+        right: left + dom.clientWidth(ancestor) * scaleX,
+        bottom: top + dom.clientHeight(ancestor) * scaleY
+      }
+      const shown = {
+        left: Math.max(box.left, bounds.left),
+        top: Math.max(box.top, bounds.top),
+        right: Math.min(box.right, bounds.right),
+        bottom: Math.min(box.bottom, bounds.bottom)
+      }
+      shift(ancestor, shown.right > shown.left && shown.bottom > shown.top ? shown : box, scaleX, scaleY)
     }
-    if (viewport !== null) {
-      const point = positionPoint(element, position)
-      const bounds = viewportBounds(inherited)
-      const dx = offset(point.x, bounds.left, bounds.right)
-      const dy = offset(point.y, bounds.top, bounds.bottom)
-      if (dx !== 0 || dy !== 0) dom.scrollBy(viewport, { left: dx, top: dy, behavior: "instant" })
-    }
+    if (viewport !== null) shift(viewport, bounds, 1, 1)
     return outside
   }
 
