@@ -509,7 +509,8 @@ export const neverStarted = (
         navigation: options.navigation,
         navigable: options.navigable,
         url: Urls.reported(options.url),
-        initiatedAs: "crossDocument"
+        initiatedAs: "crossDocument",
+        sameDocument: false
       })
       buffer.emit({
         _tag: "NavigationEnded",

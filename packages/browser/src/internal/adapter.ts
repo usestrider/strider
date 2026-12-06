@@ -325,6 +325,11 @@ export type Fact =
     readonly navigable: Target.NavigableId
     readonly url: Url.Url
     readonly initiatedAs: InitiatedAs
+    /**
+     * Whether it keeps the navigable's document, as a fragment, history API, or same-document traversal does; a
+     * traversal or any other navigation that loads a new document is `false`.
+     */
+    readonly sameDocument: boolean
   }
   | {
     readonly _tag: "NavigationEnded"

@@ -237,7 +237,14 @@ export const connect = (
         page.document = ids.document()
         page.url = url
         yield* emit(
-          { _tag: "NavigationStarted", navigation, navigable: page.id, url: Urls.reported(url), initiatedAs },
+          {
+            _tag: "NavigationStarted",
+            navigation,
+            navigable: page.id,
+            url: Urls.reported(url),
+            initiatedAs,
+            sameDocument: false
+          },
           {
             _tag: "DocumentCommitted",
             document: page.document,

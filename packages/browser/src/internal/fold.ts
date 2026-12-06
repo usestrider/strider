@@ -234,8 +234,19 @@ export const make = Effect.fnUntraced(function*(options: {
   // A page's navigations and its frames', from their start to their end: where they went, for the event
   const started = NetworkIndex.bounded<
     PageNavigation.Id,
-    { readonly page: Model.PageEntry; readonly frame: Target.NavigableId; readonly url: Url.Url }
+    {
+      readonly navigation: PageNavigation.Id
+      readonly page: Model.PageEntry
+      readonly frame: Target.NavigableId
+      readonly url: Url.Url
+    }
   >(maxNavigations)
+  // A removed frame's navigations, and a closed page's, end with it, with no NavigationEnded of their own
+  const forgetNavigations = (page: Model.PageEntry, gone: (frame: Target.NavigableId) => boolean) => {
+    for (const each of started.values()) {
+      if (each.page === page && gone(each.frame)) started.delete(each.navigation)
+    }
+  }
   const navigationHops = new Set<NetworkRequest.HopId>()
   const responses = NetworkIndex.bounded<NetworkRequest.HopId, NetworkResponse.NetworkResponse>(maxResponses)
   const hops = NetworkIndex.hops<Model.HopEntry, Model.HopEnd>(maxHops, { _tag: "Forgotten" }, (hop) => {
@@ -377,7 +388,12 @@ export const make = Effect.fnUntraced(function*(options: {
     for (const frame of list) {
       if (gone.has(frame.id)) publishLifecycle(page, { _tag: "FrameRemoved", page: page.id, frame: frame.id })
     }
-    yield* update(page.state, (state) => ({ ...state, frames: state.frames.filter((frame) => !gone.has(frame.id)) }))
+    forgetNavigations(page, (frame) => gone.has(frame))
+    yield* update(page.state, (state) => ({
+      ...state,
+      frames: state.frames.filter((frame) => !gone.has(frame.id)),
+      navigating: state.navigating.filter((each) => !gone.has(each.frame))
+    }))
     for (const document of Array.from(documents.values())) {
       if (gone.has(document.navigable)) yield* endDocument(document.id, new Target.FrameDetached({}))
     }
@@ -574,12 +590,14 @@ export const make = Effect.fnUntraced(function*(options: {
     // Its close is an event before its channels end, so a page's stream and its context's both see it
     publishLifecycle(page, { _tag: "Closed", page: page.id, frame: page.id, reason })
     heldPages.delete(page.id)
+    forgetNavigations(page, () => true)
     const how = endOf(reason)
     for (const channel of Object.values(page.events)) Events.end(channel as Events.Channel<unknown>, how)
     yield* update(page.state, (state): Model.PageState => ({
       ...state,
       status: state.status._tag === "Closed" ? state.status : { _tag: "Closed", reason, url: state.status.url },
-      frames: []
+      frames: [],
+      navigating: []
     }))
     // Out of its context's pages before its end is told, so whoever waits for the end, as `Page.close` does, finds
     // it gone from the context too
@@ -858,8 +876,13 @@ export const make = Effect.fnUntraced(function*(options: {
           // A page's navigations are its events, and its frames' too, each naming its navigable
           const page = pageOf(fact.navigable)
           if (Option.isSome(page)) {
-            started.set(fact.navigation, { page: page.value, frame: fact.navigable, url: fact.url })
-            if (fact.initiatedAs === "crossDocument" || fact.initiatedAs === "reload") {
+            started.set(fact.navigation, {
+              navigation: fact.navigation,
+              page: page.value,
+              frame: fact.navigable,
+              url: fact.url
+            })
+            if (!fact.sameDocument) {
               yield* update(page.value.state, (state) => ({
                 ...state,
                 navigating: [...state.navigating, { navigation: fact.navigation, frame: fact.navigable }]

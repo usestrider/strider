@@ -258,7 +258,8 @@ export const startNavigationAs = (
     navigation: navigation.id,
     navigable: frame.id,
     url: Urls.reported(url),
-    initiatedAs: type
+    initiatedAs: type,
+    sameDocument
   })
   return navigation
 }

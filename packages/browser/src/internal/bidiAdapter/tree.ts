@@ -361,7 +361,8 @@ export const startNavigation = (
     navigation: navigation.id,
     navigable: navigable.id,
     url: Urls.reported(url),
-    initiatedAs
+    initiatedAs,
+    sameDocument
   })
   return navigation
 }

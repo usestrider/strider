@@ -208,7 +208,8 @@ describe("Scoped redirect evidence", () => {
           navigation: endedNavigation,
           navigable: "page" as Target.NavigableId,
           url: "https://example.com/repeated" as Url.Url,
-          initiatedAs: "crossDocument"
+          initiatedAs: "crossDocument",
+          sameDocument: false
         })
         const first = yield* send("navigation.0", Option.some(navigation))
         yield* fold.sink({
@@ -268,7 +269,8 @@ describe("Scoped redirect evidence", () => {
         navigation,
         navigable: "page" as Target.NavigableId,
         url: "https://example.com/repeated" as Url.Url,
-        initiatedAs: "crossDocument"
+        initiatedAs: "crossDocument",
+        sameDocument: false
       })
       const request = yield* send("retained.0", Option.some(navigation))
       yield* fold.sink({
@@ -307,7 +309,8 @@ describe("Scoped redirect evidence", () => {
           navigation: next,
           navigable: "page" as Target.NavigableId,
           url: "https://example.com/later" as Url.Url,
-          initiatedAs: "crossDocument"
+          initiatedAs: "crossDocument",
+          sameDocument: false
         })
         yield* fold.sink({
           _tag: "NavigationEnded",

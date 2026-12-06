@@ -22,13 +22,14 @@ const setup = Effect.fnUntraced(function*() {
     url: "about:blank" as Url.Url
   })
   const entry = Option.getOrThrow(fold.page(page))
-  const start = (navigation: string, initiatedAs: Adapter.InitiatedAs, navigable = page) =>
+  const start = (navigation: string, initiatedAs: Adapter.InitiatedAs, navigable = page, sameDocument = false) =>
     fold.sink({
       _tag: "NavigationStarted",
       navigation: navigation as PageNavigation.Id,
       navigable,
       url: "https://example.com/next" as Url.Url,
-      initiatedAs
+      initiatedAs,
+      sameDocument
     })
   const end = (navigation: string) =>
     fold.sink({
@@ -57,13 +58,18 @@ describe("a capture's frame being replaced", () => {
       assert.isTrue(yield* navigating(page))
       yield* end("reloaded")
       assert.isFalse(yield* navigating(page))
+      yield* start("back", "traversal")
+      assert.isTrue(yield* navigating(page))
+      yield* end("back")
+      assert.isFalse(yield* navigating(page))
     }))
 
   it.effect("doesn't hold for a navigation within the document", () =>
     Effect.gen(function*() {
       const { navigating, start } = yield* setup()
-      yield* start("fragment", "fragment")
-      yield* start("pushed", "historyApi")
+      yield* start("fragment", "fragment", page, true)
+      yield* start("pushed", "historyApi", page, true)
+      yield* start("back", "traversal", page, true)
       assert.isFalse(yield* navigating(page))
     }))
 
