@@ -859,14 +859,6 @@ export const make = Effect.fnUntraced(function*(options: {
           if (Option.isSome(page)) {
             started.set(fact.navigation, { page: page.value, frame: fact.navigable, url: fact.url })
           }
-          // A navigation that loads another document starts the current one's departure
-          if (
-            fact.initiatedAs !== "fragment" && fact.initiatedAs !== "historyApi" && fact.initiatedAs !== "javascriptUrl"
-          ) {
-            for (const document of documents.values()) {
-              if (document.navigable === fact.navigable) yield* update(document.departures, (count) => count + 1)
-            }
-          }
           return
         }
         case "NavigableRemoved": {
@@ -885,7 +877,6 @@ export const make = Effect.fnUntraced(function*(options: {
             id: fact.document,
             navigable: fact.navigable,
             state: yield* cell<Model.DocumentState>({ url: fact.url, readiness: "loading", generation: 0 }),
-            departures: yield* cell(0),
             ended: yield* Deferred.make<Target.CloseReason>()
           })
           if (page === undefined) {
