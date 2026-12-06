@@ -305,10 +305,13 @@ export const declarations = (
           const { origin } = yield* site
           const page = yield* SharedContext.newPage
           yield* page.emulate({ viewport: { width: 300, height: 400, mobile: true } })
-          yield* page.goto(fixtureUrl(
-            origin,
-            `<pre id="out">none</pre><script>addEventListener('orientationchange', () => { document.getElementById('out').textContent = String(window.orientation) })</script>`
-          ))
+          yield* page.goto(
+            fixtureUrl(
+              origin,
+              `<pre id="out">none</pre><script>addEventListener('orientationchange', () => { document.getElementById('out').textContent = String(window.orientation) })</script>`
+            ),
+            { waitUntil: "load" }
+          )
           yield* page.emulate({ viewport: { width: 400, height: 300, mobile: true } })
           yield* page.locator("#out").pipe(Expect.toHaveText("90"))
         })), timeout)
