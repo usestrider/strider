@@ -368,7 +368,7 @@ A selection cannot combine native paths and transferred contents; it fails befor
 Only Chromium, launched, takes a folder, for an input with `webkitdirectory`: it selects the files under it.
 Firefox and stock WebKit take files only, so a folder there, local or remote, through an input or a file chooser,
 is refused as `Unsupported` naming the capability `upload.folders`, before the input changes. An attached browser
-reads a local folder as a file, which fails with `FileUnreadable`.
+is sent files only, so a local folder there fails with `InvalidInput` before anything is read.
 
 An upload through a file chooser, not an input, is answered with
 [`FileChooser.handle`](/docs/events/kinds#dialogs-and-file-choosers).

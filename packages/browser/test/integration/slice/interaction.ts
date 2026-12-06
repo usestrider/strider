@@ -5270,7 +5270,9 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
               yield* Effect.scoped(Effect.gen(function*() {
                 const page = yield* newPage
                 yield* page.goto(url)
-                const decided = yield* Deferred.make<Exit.Exit<FileChooser.Decision, FileChooser.FileChooserError>>()
+                const decided = yield* Deferred.make<
+                  Exit.Exit<FileChooser.Decision, Effect.Error<ReturnType<ReturnType<typeof FileChooser.choose>>>>
+                >()
                 yield* FileChooser.handle(page, (chooser) =>
                   FileChooser.choose(FileInput.local(given))(chooser).pipe(
                     Effect.exit,

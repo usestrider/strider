@@ -2148,8 +2148,10 @@ export interface Locator extends ReadonlyLocator {
    * is `FileUnreadable`; an element other than a file input is `WrongElement`. Launched local paths can combine
    * with remote paths; attached local files can combine with bytes. Mixing native paths and transferred files
    * fails with `InvalidInput` before changing selection. Multiple files for an input without `multiple` also
-   * fail with `InvalidInput` before selection or events change, and so does a selection of the wrong kind: a
-   * local folder for an input without `webkitdirectory`, or a file, or more than one folder, for one with it. An empty list clears the input. Stock WebKit currently appends native paths on
+   * fail with `InvalidInput`, and so does a selection of the wrong kind: a local folder for an input without
+   * `webkitdirectory`, or a local file, bytes, or more than one local folder, for one with it; a `remote` path's
+   * kind is left to the browser. On any of these refusals the selection isn't changed and no `input` or `change`
+   * event fires. An empty list clears the input. Stock WebKit currently appends native paths on
    * multiple inputs rather than replacing an existing selection. A launched browser's local folder selects the
    * files under it, with their paths from the folder, where the capability `upload.folders` says so (Chromium);
    * Firefox and stock WebKit fail it, or a `remote` folder, with `Unsupported` before the input changes. It returns

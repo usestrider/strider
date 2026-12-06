@@ -89,8 +89,8 @@ export interface FileInput {
  * or a file chooser, with `Unsupported` before the input changes. An attached browser is sent files only, so a folder
  * there is `InvalidInput` before anything is read.
  *
- * A selection has to fit the input it is for, and one that doesn't fails with `InvalidInput` before the input
- * changes: an input with `webkitdirectory` takes one folder and no files, and an input without it takes files and
+ * A selection has to fit the input it is for, and one that doesn't fails with `InvalidInput`, with the
+ * selection unchanged and no `input` or `change` event: an input with `webkitdirectory` takes one folder and no files, and an input without it takes files and
  * no folder. A `local` path is checked on this machine, through the captured `FileSystem`; a `remote` path is left
  * to the browser.
  *

@@ -53,7 +53,7 @@ export interface LocalMade {
 export type TransferFile = Made | LocalMade
 
 /** Refuses a folder, before anything is sent, where the browser takes files only (`upload.folders`). */
-const refuseFolders = Effect.fnUntraced(function*(runtime: Runtime.Runtime, selected: ReadonlyArray<Kind>) {
+export const refuseFolders = Effect.fnUntraced(function*(runtime: Runtime.Runtime, selected: ReadonlyArray<Kind>) {
   if (!selected.includes("Folder")) return
   const capabilities = yield* SubscriptionRef.get(runtime.model.adapter.capabilities)
   const entry = capabilities.entries.find((each) => each.name === "upload.folders")
