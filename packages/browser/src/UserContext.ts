@@ -322,10 +322,17 @@ export interface UserContext extends ObservedUserContext {
    *
    * **Gotchas**
    *
+   * On Chromium, a route added while a dialog is open, on a page with no route yet, can miss the request the
+   * page's script starts as that dialog returns, such as a `fetch` right after `alert`. Requests that start later
+   * are routed.
+   *
    * On Chromium, the cache setting is confirmed before this returns, except on a page a navigation is under way
-   * in: there it is sent before this returns, and the new document has it from its commit. On Firefox, a
-   * dedicated worker's requests still use the cache, and a popup another context opens while this route is in
-   * force may send its first requests past the cache too, before it gets its own context's setting.
+   * in or a dialog is open on: there it is sent before this returns, and the page has it from the dialog's close,
+   * or shortly after the new document commits. A route added while a page is navigating may not keep that new
+   * document's earliest requests out of the HTTP cache, so one its first script sends can still be answered from
+   * the cache; add the route before navigating to be sure. On Firefox, a dedicated worker's requests still use the
+   * cache, and a popup another context opens while this route is in force may send its first requests past the
+   * cache too, before it gets its own context's setting.
    *
    * On Chromium the route also sees the requests of the context's service and shared workers, except a new
    * service worker's script load, which the browser makes before the worker starts. Firefox and stock WebKit
@@ -885,6 +892,37 @@ export interface Options {
    * @default false
    */
   readonly bypassCSP?: boolean | undefined
+  /**
+   * Cancels an HTTP authentication challenge that no route answers, so the page gets the server's response, its
+   * `401` page included, instead of the browser's own handling. `Unsupported` on WebKit, which can't pause a
+   * challenge (`network.challenges`).
+   *
+   * **Details**
+   *
+   * Headless, the browser's own handling answers nothing: on Chromium a navigation fails with
+   * `net::ERR_INVALID_AUTH_CREDENTIALS` and a `fetch` never settles; Firefox waits on a prompt. On Chromium,
+   * canceling means pausing every document the context loads, which keeps request interception on and makes
+   * every request a little slower, so it is off unless you ask for it. On Chromium a `fetch`'s or a subresource's
+   * challenge still waits.
+   *
+   * A reclaimed context keeps the setting it was claimed with, unless the reclaim sets it.
+   *
+   * **Example** (Getting the server's 401 page on Chromium)
+   *
+   * ```ts import.meta.vitest
+   * import { Browser } from "@usestrider/browser"
+   * import { Effect } from "effect"
+   *
+   * const program = Effect.fn("program")(function*() {
+   *   const page = yield* Browser.newPage({ cancelChallenges: true })
+   *   const response = yield* page.goto("https://example.com/private")
+   *   return response
+   * })
+   * ```
+   *
+   * @default true on Firefox, false on Chromium
+   */
+  readonly cancelChallenges?: boolean | undefined
   /**
    * The keyboard layout that key presses and typing use on the context's pages: `press`, `pressSequentially`, and
    * `page.keyboard`. On Firefox a key event's `key` follows the layout, but its `code` is the one Firefox gives that

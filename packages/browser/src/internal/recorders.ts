@@ -110,14 +110,22 @@ export interface Started {
   readonly subject: Option.Option<Subject>
 }
 
+/** What a recording does around an operation it has begun to record. */
+export interface Began {
+  /** Runs before the operation, once every covering recording has begun it. */
+  readonly before: Effect.Effect<void>
+  /** Runs as the operation ends, before the caller sees its result. */
+  readonly end: (exit: Exit.Exit<unknown, unknown>) => Effect.Effect<void>
+}
+
 /** A live recording. */
 export interface Recorder {
   readonly covers: (attributes: Readonly<Record<string, unknown>>) => boolean
   /**
-   * The operation is about to begin, which waits for what this does first; what it returns runs as the operation
-   * ends, before the caller sees its result.
+   * The operation is about to begin. This runs synchronously, for every covering recording, before any of them does
+   * work that waits, so each recording holds the operation from the same moment.
    */
-  readonly begin: (started: Started) => Effect.Effect<(exit: Exit.Exit<unknown, unknown>) => Effect.Effect<void>>
+  readonly begin: (started: Started) => Began
 }
 
 const recorders = new Set<Recorder>()
@@ -144,12 +152,12 @@ export const observe = <A, E, R>(
       const span = yield* Effect.option(Effect.currentParentSpan)
       const subject = yield* CurrentSubject
       const locationsOf = locations(yield* References.CurrentStackFrame, name)
-      const ends = yield* Effect.forEach(
-        covering,
-        (recorder) => recorder.begin({ name, attributes, span, own, subject, ...locationsOf })
-      )
+      const started: Started = { name, attributes, span, own, subject, ...locationsOf }
+      // Every recording holds the operation before any of them waits on the browser for its own work
+      const began = covering.map((recorder) => recorder.begin(started))
+      for (const { before } of began) yield* before
       const exit = yield* Effect.exit(self)
-      for (const end of ends) yield* end(exit)
+      for (const { end } of began) yield* end(exit)
       return yield* exit
     })
   })
