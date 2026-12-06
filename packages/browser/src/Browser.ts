@@ -490,15 +490,29 @@ export interface LaunchOptions {
   /**
    * A profile directory you own, never deleted. A directory that isn't there is created, with its parents, before
    * the browser starts, and a relative path is taken from the working directory. Chromium and Firefox lock it while
-   * they run, so two browsers can't share one. On WebKit, it's the default context's only. Closing `Chromium.layer` or `Firefox.layer` closes the
-   * browser it launched cleanly to preserve recent writes to this profile, stopping it if it does not exit within
-   * five seconds.
+   * they run, so two browsers can't share one. On WebKit, it's the default context's only. Closing `Chromium.layer`
+   * or `Firefox.layer` closes the browser it launched cleanly to preserve recent writes to this profile, stopping it
+   * if it does not exit within five seconds.
    *
    * **Gotchas**
    *
    * Firefox saves the preferences a launch writes, from its launch profile and, when headless, the pointer
    * preferences `ui.primaryPointerCapabilities` and `ui.allPointerCapabilities`, into this directory's `prefs.js`. A
    * later launch in the same directory keeps them, even one that doesn't write them, such as a launch with a window.
+   *
+   * **Example** (Keeping a profile in a directory beside the program)
+   *
+   * ```ts import.meta.vitest
+   * import { NodeServices } from "@effect/platform-node"
+   * import { Chromium } from "@usestrider/browser/chromium"
+   * import { Layer } from "effect"
+   *
+   * // Made at the first launch, with profiles/, if it isn't there
+   * const ChromiumLive = Chromium.layer({
+   *   executablePath: "/usr/bin/chromium",
+   *   userDataDir: "./profiles/ada"
+   * }).pipe(Layer.provide(NodeServices.layer))
+   * ```
    *
    * @default a temporary profile, deleted after the browser exits
    */
