@@ -178,6 +178,8 @@ const attached = (state: State, parent: TargetEntry | undefined, params: Target.
       if (kind === "shared_worker") target.interceptsWritten = Deferred.makeUnsafe<void>()
       state.targets.set(session, target)
       state.targetsById.set(info.targetId, target)
+      // A worker is listed once its sync is done, so the connect waits for those of the workers it finds
+      if (state.attachedAtConnect && kind !== "worker") state.connectWorkers.push(session)
       const context = target.page?.context ?? (info.browserContextId === undefined
         ? undefined
         : state.contextsByCdp.get(info.browserContextId))
