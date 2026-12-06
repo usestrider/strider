@@ -2202,9 +2202,11 @@ export interface Locator extends ReadonlyLocator {
    *
    * **Gotchas**
    *
-   * - On Chromium, a native HTML drag between a page and a cross-site iframe doesn't reach the document it moves
-   *   into, which fires no `dragenter`, `dragover`, or `drop`, and the document it leaves fires no `dragleave`.
-   *   Pointer events, and HTML drags within one document, are unaffected.
+   * - On Chromium, a native HTML drag between a page and a cross-site iframe is incomplete. The document it leaves
+   *   fires no `dragleave` or `dragend`. From the page into the iframe, the drag doesn't start with one move (the
+   *   default `steps`), and with more the iframe fires no `dragenter`, `dragover`, or `drop`. From the iframe onto
+   *   the page, one move drops, but with more the page fires none of the three. Pointer events, and HTML drags
+   *   within one document, are unaffected.
    * - In a synthetic drag, only Firefox lets `dragend` see the `dropEffect` the target set: Chromium and WebKit
    *   ignore a `dropEffect` set on a `DataTransfer` that a script made, so `dragend` sees `"none"` there.
    * - A `target` from another page is a mistake in the program, so it throws at once instead of failing as an
