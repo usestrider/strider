@@ -13,6 +13,7 @@
  * entry (`Runtime`), so `newPage`, a context's `pages` and `Popup` hand out the same `Page`, and every event
  * module the same `Download`, `BrowserWorker` or `NetworkConnection`.
  */
+import type * as Context from "effect/Context"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Equal from "effect/Equal"
@@ -1227,6 +1228,8 @@ export const layerLaunched = <E, R>(
       const unsupported = refuseProxy(proxy)
       if (unsupported !== undefined) return yield* refuse(unsupported)
     }
+    // What the layer runs in, before the launch's operation and span, for the model, which outlives the launch
+    const outside = yield* Effect.context<never>()
     // The whole launch is one operation, under the deadline in force: the process's start, its readiness, the
     // connection, and the default context's configuration. A launch that fails closes the browser it started
     return yield* Effect.gen(function*() {
@@ -1234,7 +1237,7 @@ export const layerLaunched = <E, R>(
       return yield* Launch.bound(
         record,
         Effect.gen(function*() {
-          const { browser, scope } = yield* build((sink) => connect(sink, proxy))
+          const { browser, scope } = yield* build((sink) => connect(sink, proxy), outside)
           if (defaultContext !== undefined) {
             yield* Launch.waiting("the default context's configuration")
             // In the browser's scope, which closes as the layer's does
@@ -1250,16 +1253,18 @@ export const layerLaunched = <E, R>(
   }))
 
 const build = Effect.fnUntraced(function*<E, R>(
-  connect: (sink: Adapter.Sink) => Effect.Effect<Adapter.AdapterConnection, E, R>
+  connect: (sink: Adapter.Sink) => Effect.Effect<Adapter.AdapterConnection, E, R>,
+  outside?: Context.Context<never>
 ) {
   // The browser lives in a scope of its own, and the closing mark is the outer scope's last finalizer, so it runs
   // before anything the browser's scope gained, such as a context's process or a page, closes
   const outer = yield* Effect.scope
   const inner = yield* Scope.fork(outer)
   return yield* Effect.gen(function*() {
-    // The model outlives the launch: its fold keeps the context it's made in, for every step it applies and the
-    // handlers those run, so it's made with no operation or deadline of the launch's
-    const { sink, attach, closing } = yield* Model.make().pipe(Scope.provide(inner), Operation.detached)
+    // The model outlives a launch: its fold keeps the context it's made in for every step it applies and the handlers
+    // those run, so it's made in the layer's, with none of the launch's operation, deadline or span
+    const made = Model.make().pipe(Scope.provide(inner))
+    const { sink, attach, closing } = yield* (outside === undefined ? made : Effect.provideContext(made, outside))
     yield* Effect.addFinalizer(() => closing)
     const adapter = yield* connect(sink).pipe(Scope.provide(inner))
     const model = yield* attach(adapter).pipe(Scope.provide(inner))
