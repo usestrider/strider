@@ -1625,11 +1625,37 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
                 yield* Effect.sleep("1 second")
                 const later = { listed: (yield* page.workers).length, closed: yield* Deferred.isDone(ended) }
                 assert.deepStrictEqual(now, { listed: 0, closed: true }, `a second later: ${JSON.stringify(later)}`)
+                if (yield* supports("workers.evaluate")) {
+                  const gone = yield* Effect.flip(worker.evaluate(() => 42))
+                  assert.strictEqual(gone._tag, "TargetGone", String(gone))
+                }
               }))
             }),
           timeout
         )
       }
+
+      it.effect("keeps the new document's worker through same-document navigation", () =>
+        Effect.gen(function*() {
+          const served = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            const url = fixtureUrl(served.origin, "<script>window.worker = new Worker('/worker.js')</script>")
+            const started = yield* BrowserWorker.next(page)
+            yield* page.goto(url)
+            const old = yield* started
+            const replaced = yield* BrowserWorker.next(page)
+            yield* page.goto(url)
+            const current = yield* replaced
+            assert.deepStrictEqual(yield* page.workers, [current])
+            yield* page.goto(`${url}#same-document`)
+            assert.deepStrictEqual(yield* page.workers, [current])
+            if (yield* supports("workers.evaluate")) {
+              assert.strictEqual(yield* current.evaluate(() => 42), 42)
+              assert.strictEqual((yield* Effect.flip(old.evaluate(() => 42)))._tag, "TargetGone")
+            }
+          }))
+        }), timeout)
 
       it.effect("finds a context's service worker where the backend says whose it is", () =>
         Effect.gen(function*() {
