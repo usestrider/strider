@@ -216,6 +216,11 @@ const routes: Record<string, Route> = {
     response.writeHead(200, { "content-type": "application/json" })
     response.end(JSON.stringify(request.headers))
   },
+  // Bytes that aren't UTF-8, typed as a script: a body a browser could decode as text
+  "/binary.js": (_request, response) => {
+    response.writeHead(200, { "content-type": "application/javascript" })
+    response.end(Buffer.from([0xff, 0xfe, 0x00, 0x80]))
+  },
   "/json": (_request, response) => {
     response.writeHead(200, { "content-type": "application/json", "x-test": "yes" })
     response.end(`{"hello":"world"}`)
