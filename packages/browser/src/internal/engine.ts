@@ -169,7 +169,11 @@ export type Action =
   }
   | {
     readonly _tag: "Focus"
-    /** Whether to put the caret at the start of an `<input>` that wasn't focused, for the keys typed next. */
+    /**
+     * Whether to put the caret at the start of an `<input>` that wasn't focused, for the keys typed next.
+     *
+     * @default false
+     */
     readonly forTyping?: boolean | undefined
   }
   | { readonly _tag: "SelectText" }
@@ -872,6 +876,7 @@ export function engine(render: (root: SnapNode) => string) {
     innerText: getter(HTMLElement.prototype, "innerText"),
     activeElement: getter(Document.prototype, "activeElement"),
     setSelectionRange: method(HTMLInputElement.prototype, "setSelectionRange"),
+    modifySelection: method(Selection.prototype, "modify"),
     documentElement: getter(Document.prototype, "documentElement"),
     doctype: getter(Document.prototype, "doctype"),
     title: getter(Document.prototype, "title"),
@@ -3959,7 +3964,8 @@ export function engine(render: (root: SnapNode) => string) {
       case "Focus": {
         if (!(element instanceof HTMLElement || element instanceof SVGElement)) return answer
         // Whether the page's focus is already on it, read without `document.hasFocus()`, which is false in a window
-        // without the system's focus, as stock WebKit's always is: the caret would go back to the start on every key
+        // without the system's focus, as stock WebKit's is in a context without focus emulation: the caret would go
+        // back to the start on every key
         const wasFocused = deepActiveElement() === element
         focus(element)
         // Keys typed into an input that wasn't focused go at the start of its value, not over a selection it kept
@@ -3968,7 +3974,14 @@ export function engine(render: (root: SnapNode) => string) {
           try {
             dom.setSelectionRange(element, 0, 0)
           } catch {
-            // Types without a text selection, such as checkbox or number, throw
+            // Types without the selection API, such as number and email, throw. Stock WebKit still selects their
+            // whole value on focus, and moving the page's selection to the start of the editable value collapses it
+            // there without key, input, or select events. Firefox keeps an input's selection apart from the page's,
+            // so there it doesn't reach the input.
+            const selection = getSelection()
+            if (selection !== null && deepActiveElement() === element) {
+              dom.modifySelection(selection, "move", "backward", "documentboundary")
+            }
           }
         }
         return answer
