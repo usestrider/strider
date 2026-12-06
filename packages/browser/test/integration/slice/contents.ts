@@ -4192,6 +4192,31 @@ export const contents = (
           }), timeout)
       }
 
+      it.effect("refuses an element whose box has no width or height, at a fractional or whole-pixel position", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(
+              fixtureUrl(
+                origin,
+                `<!DOCTYPE html><body style="margin:0">` +
+                  `<div id="fractional" style="position:absolute;left:300.25px;top:30.25px;width:0;height:0"></div>` +
+                  `<div id="whole" style="position:absolute;left:300px;top:60px;width:0;height:0"></div>` +
+                  `<div id="flat" style="position:absolute;left:300.5px;top:90.5px;width:40px;height:0"></div>` +
+                  `</body>`
+              ),
+              { waitUntil: "load" }
+            )
+            for (const selector of ["#fractional", "#whole", "#flat"]) {
+              const refused = reasonOf(
+                yield* Effect.exit(page.screenshot({ area: { element: page.locator(selector) } }))
+              ) as unknown as Page.PageError
+              assert.deepInclude(refused.reason, { _tag: "InvalidInput", input: "area" }, selector)
+            }
+          }))
+        }), timeout)
+
       it.effect("captures the whole-pixel rectangle enclosing an element's fractional box", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
@@ -4829,7 +4854,9 @@ export const contents = (
             )
             yield* Fiber.interrupt(second)
             assert.strictEqual(
-              yield* page.evaluateInMainWorld(() => getComputedStyle(document.querySelector("input")!).caretColor),
+              yield* page.evaluateInMainWorld(() =>
+                getComputedStyle(document.querySelector("input")!).caretColor
+              ),
               "rgb(255, 0, 0)"
             )
             assert.strictEqual(during, "rgba(0, 0, 0, 0)")
@@ -4856,7 +4883,11 @@ export const contents = (
             const hook = vi.spyOn(adapter, "screenshot").mockImplementation(() =>
               Deferred.succeed(ready, undefined).pipe(Effect.andThen(Effect.never))
             )
-            yield* Effect.addFinalizer(() => Effect.sync(() => hook.mockRestore()))
+            yield* Effect.addFinalizer(() =>
+              Effect.sync(() =>
+                hook.mockRestore()
+              )
+            )
             const pending = yield* page.screenshot().pipe(Effect.forkChild)
             yield* Deferred.await(ready)
             yield* page.locator("#second").focus()
@@ -4937,11 +4968,7 @@ export const contents = (
             const hook = vi.spyOn(adapter, "screenshot").mockImplementation(() =>
               Deferred.succeed(ready, undefined).pipe(Effect.andThen(Effect.never))
             )
-            yield* Effect.addFinalizer(() =>
-              Effect.sync(() =>
-                hook.mockRestore()
-              )
-            )
+            yield* Effect.addFinalizer(() => Effect.sync(() => hook.mockRestore()))
             const pending = yield* page.screenshot().pipe(Effect.forkChild)
             yield* Deferred.await(ready)
             yield* page.locator("#second").focus()
@@ -5012,7 +5039,9 @@ export const contents = (
               { waitUntil: "load" }
             )
             yield* page.locator("#field").focus()
-            const ratio = yield* page.evaluateInMainWorld(() => devicePixelRatio)
+            const ratio = yield* page.evaluateInMainWorld(() =>
+              devicePixelRatio
+            )
             // Each capture of the field's box, a blink apart, so a caret that shows in any of them is seen
             for (let i = 0; i < 6; i++) {
               const png = yield* page.screenshot()
