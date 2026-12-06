@@ -39,6 +39,7 @@ import * as BidiWire from "../src/internal/bidiWire.ts"
 import * as BrowserClock from "../src/internal/browserClock.ts"
 import * as Fold from "../src/internal/fold.ts"
 import * as ProtocolClient from "../src/internal/protocolClient.ts"
+import * as WorldNames from "../src/internal/worldNames.ts"
 import type * as MonotonicInstant from "../src/MonotonicInstant.ts"
 import * as Request from "../src/NetworkRequest.ts"
 import type * as PageNavigation from "../src/PageNavigation.ts"
@@ -5874,7 +5875,7 @@ describe("BiDi frame removal without contextDestroyed", () => {
         sandbox
       }, { state: setup.state })
     created("FR")
-    created("FS", "__strider_utility__")
+    created("FS", WorldNames.wire(setup.state.worlds, "__strider_utility__"))
     yield* setup.state.buffer.flush
     const destroyRealms = Effect.fnUntraced(function*() {
       handlers.apply("script.realmDestroyed", { realm: "FR" }, { state: setup.state })
@@ -5899,7 +5900,7 @@ describe("BiDi frame removal without contextDestroyed", () => {
       ])
       assert.deepStrictEqual(commands[0]!.params, {
         expression: "0",
-        target: { context: "C1", sandbox: "__strider_utility__" },
+        target: { context: "C1", sandbox: WorldNames.wire(state.worlds, "__strider_utility__") },
         awaitPromise: false,
         resultOwnership: "none"
       })

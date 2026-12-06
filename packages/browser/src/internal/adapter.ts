@@ -942,6 +942,11 @@ export interface UserContextOptions {
   /** The loopback port of the context's client certificate proxy, which its HTTPS traffic must go through. */
   readonly certificateProxy?: Option.Option<number> | undefined
   readonly acceptInsecureCerts: boolean
+  /**
+   * A `Downloads` declaration for the context follows its creation, before any page can open in it, so the backend
+   * need not set the context's download behavior as it creates it.
+   */
+  readonly downloadsDeclared?: boolean | undefined
 }
 
 // ── Capabilities ──────────────────────────────────────────────────────────────────────────────────────────

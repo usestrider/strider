@@ -33,7 +33,7 @@ Each matcher takes a locator, except `toHaveURL` and `toHaveTitle`, which take t
 | `toBeVisible`, `toBeHidden`                    | exactly one element matches and is visible; or no match is visible, however many match |
 | `toBeEnabled`, `toBeDisabled`                  | the element is enabled, or disabled                              |
 | `toBeChecked(options?)` | it's checked, or unchecked or indeterminate as `options` asks |
-| `toBeFocused`, `toBeEditable` | it has focus, through open shadow roots; it's editable |
+| `toBeFocused`, `toBeEditable` | it has focus, or is a shadow host whose tree holds focus; it's editable |
 | `toBeInViewport(options?)` | one element intersects the viewport at the requested ratio |
 | `toHaveText(expected, options?)`               | its text is `expected`, or for a list, each match's in order      |
 | `toHaveClass(expected)` | its full class string matches, or for a list, each element’s in order |
@@ -525,8 +525,9 @@ const paymentFrame = Effect.fn("paymentFrame")(function*(page: Page.Page) {
 `isEditable` reads the same state as `toBeEditable`: a text or settable input, textarea, or
 contenteditable element must be enabled and not read-only. Hidden or inert elements can still read true.
 Other kinds, including selects and ARIA-only textboxes, read false; Playwright accepts more kinds and
-throws for unsupported elements. Native read-only state and the element's `aria-readonly="true"` prevent
-editing; ARIA tokens are case-sensitive. Contenteditable follows the browser’s `isContentEditable`
+throws for unsupported elements. The `readonly` attribute on a textarea, or on a text, number, date, or time
+input, and the element's `aria-readonly="true"` prevent editing; as in HTML, `readonly` doesn't apply to a
+`color` or `range` input, which stays editable; ARIA tokens are case-sensitive. Contenteditable follows the browser’s `isContentEditable`
 property; WebKit can report false for hidden or inert contenteditable elements.
 
 ```ts

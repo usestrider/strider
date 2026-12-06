@@ -46,6 +46,11 @@ export interface Settings {
   readonly coreDumps?: boolean | undefined
   /** The whole browser's proxy, which the default context uses. */
   readonly proxy?: Adapter.ProxyOptions | undefined
+  /**
+   * Open Chromium's startup window, with its first tab at `about:blank`; without it, `--no-startup-window`. Every
+   * launch states it: `Chromium.layer` passes its own default, `false`.
+   */
+  readonly startupWindow: boolean
 }
 
 /** A launch: the executable it names, as an absolute path, and its settings. */
@@ -84,7 +89,8 @@ export const proxyArgs = (proxy: Adapter.ProxyOptions | undefined): ReadonlyArra
 
 /**
  * The arguments a launch passes, in order: the profile's, headless with its pointer, the proxy's, the caller's, then
- * ours. A caller's own `--blink-settings` comes later, so it wins.
+ * ours: the first tab's `about:blank` with the startup window, `--no-startup-window` without it. A caller's own
+ * `--blink-settings` comes later, so it wins.
  */
 export const argsFor = (options: Settings, userDataDir: string, debugging: "pipe" | "port"): ReadonlyArray<string> => [
   ...(options.profileArgs ?? profileArgs[options.profile ?? "automation"]),
@@ -93,8 +99,21 @@ export const argsFor = (options: Settings, userDataDir: string, debugging: "pipe
   ...(options.args ?? []),
   debugging === "pipe" ? "--remote-debugging-pipe" : "--remote-debugging-port=0",
   `--user-data-dir=${userDataDir}`,
-  "about:blank"
+  options.startupWindow ? "about:blank" : "--no-startup-window"
 ]
+
+/**
+ * A launch that asks for the startup window and passes the switch that removes it, refused before the browser
+ * starts: Chromium would open no window, and the launch would claim one.
+ */
+const refuseConflict = (options: Settings) =>
+  options.startupWindow && options.args?.includes("--no-startup-window") === true
+    ? Launch.invalidInput({
+      input: "args",
+      expected: "no --no-startup-window when startupWindow is true",
+      hint: "--no-startup-window removes the startup window that startupWindow: true asks for; set one of them"
+    }, "check the options")
+    : Effect.void
 
 /** Launches over the pipe. */
 export const launch: (
@@ -104,6 +123,7 @@ export const launch: (
   Browser.BrowserError,
   Scope.Scope | FileSystem.FileSystem | ChildProcessSpawner.ChildProcessSpawner
 > = Effect.fnUntraced(function*(options: Options) {
+  yield* refuseConflict(options)
   const path = yield* Launch.executable(options.executablePath)
   const userDataDir = yield* Launch.profileDirectory(options, "strider-chromium-")
   const args = argsFor(options, userDataDir, "pipe")
@@ -124,6 +144,7 @@ export const launch: (
 export const launchWithPort = Effect.fnUntraced(function*(
   options: Options & { readonly timeout?: Duration.Input | undefined }
 ) {
+  yield* refuseConflict(options)
   const path = yield* Launch.executable(options.executablePath)
   const userDataDir = yield* Launch.profileDirectory(options, "strider-chromium-")
   const previous = yield* DevToolsActivePort.snapshot(userDataDir).pipe(
