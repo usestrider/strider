@@ -1,0 +1,184 @@
+/** Service-worker script downloads have a context owner even though WebKit reports a page frame. */
+import { assert, describe, it } from "@effect/vitest"
+import * as Deferred from "effect/Deferred"
+import * as Effect from "effect/Effect"
+import * as Option from "effect/Option"
+import * as Kit from "../src/internal/adapterKit.ts"
+import * as Fold from "../src/internal/fold.ts"
+import * as Automation from "../src/internal/webkitAdapter/automation.ts"
+import * as Network from "../src/internal/webkitAdapter/network.ts"
+import * as State from "../src/internal/webkitAdapter/state.ts"
+import * as Targets from "../src/internal/webkitAdapter/targets.ts"
+import type * as Url from "../src/Url.ts"
+
+const fixture = Effect.fnUntraced(function*() {
+  const ids = Kit.makeIds()
+  const fold = yield* Fold.make({ release: () => Effect.void })
+  const removed = yield* Deferred.make<void>()
+  const buffer = yield* Kit.makeFactBuffer((fact) =>
+    fold.sink(fact).pipe(
+      Effect.andThen(fact._tag === "UserContextRemoved" ? Deferred.succeed(removed, undefined) : Effect.void)
+    )
+  )
+  buffer.connect({ run: (effect: Effect.Effect<void>) => effect } as never)
+  const context: State.ContextEntry = {
+    id: ids.userContext(),
+    browserContextId: "context",
+    isDefault: false,
+    removing: false,
+    requestTiming: new Map(),
+    requestSizes: new Map()
+  }
+  const session = { key: "target", ended: Effect.void } as State.TargetEntry["session"]
+  const proxy = { key: "proxy", ended: Effect.void } as State.PageEntry["session"]
+  const page = {
+    id: ids.navigable(),
+    context,
+    session: proxy,
+    pageProxyId: "proxy",
+    ready: Deferred.makeUnsafe(),
+    ended: false
+  } as State.PageEntry
+  const frame = {
+    id: page.id,
+    frameId: "target|frame",
+    page,
+    children: new Set(),
+    navigations: new Map(),
+    removed: false
+  } as unknown as State.FrameEntry
+  const target = { page, session, ended: false } as State.TargetEntry
+  Object.assign(page, { main: frame, target })
+  const state = {
+    ids,
+    buffer,
+    contexts: new Map([[context.id, context]]),
+    contextsByWk: new Map(),
+    pages: new Map([[page.id, page]]),
+    endedPages: new Map(),
+    pagesByProxy: new Map([["proxy", page]]),
+    frames: new Map([[State.frameKey(target, "frame"), frame]]),
+    navigables: new Map([[frame.id, frame]]),
+    requests: new Map(),
+    hops: new Map(),
+    workers: new Map(),
+    targets: new Map([[session, target]]),
+    pausedRequests: new Map(),
+    realms: new Map(),
+    obligations: new Map(),
+    retire: () => {}
+  } as unknown as State.State
+  const event = State.eventContext(state, session, page, target, undefined)
+  target.event = event
+  page.event = State.eventContext(state, proxy, page, undefined, undefined)
+  Object.assign(state, {
+    automation: {
+      process: () => ({
+        close: buffer.run(() => {
+          Targets.endedEvent(event, { why: "targetClosed" } as never)
+          Targets.endedEvent(page.event, { why: "targetClosed" } as never)
+        })
+      })
+    }
+  })
+  yield* fold.sink({
+    _tag: "UserContextAdded",
+    context: context.id,
+    isDefault: false,
+    requestTiming: true,
+    requestSizes: true
+  })
+  yield* fold.sink({
+    _tag: "PageAdded",
+    page: page.id,
+    context: context.id,
+    kind: "tab",
+    origin: { _tag: "Created" },
+    url: "http://localhost/" as Url.Url
+  })
+  const handlers = Network.register(Kit.handlers<State.Event>())
+  const send = (method: string, params: unknown) => buffer.run(() => handlers.apply(method, params, event))
+  const headers = { "Sec-Fetch-Dest": "serviceworker", "Service-Worker": "script" }
+  const response = {
+    url: "http://localhost/sw.js",
+    status: 200,
+    statusText: "OK",
+    headers: {},
+    requestHeaders: headers,
+    source: "network"
+  }
+  const start = (extra = {}) =>
+    send("Network.requestWillBeSent", {
+      requestId: "1",
+      frameId: "frame",
+      loaderId: "loader",
+      type: "XHR",
+      timestamp: 1,
+      walltime: 100,
+      initiator: { type: "other" },
+      request: { url: response.url, method: "GET", headers },
+      ...extra
+    })
+  const request = () => state.requests.get(State.requestKey(session, "1"))!
+  const owner = () => Option.getOrThrow(fold.hop(request().hop))
+  return { state, context, fold, send, start, request, owner, response, removed }
+})
+
+describe("WebKit service-worker script ownership", () => {
+  it.effect("keeps a failed script hop in the context and releases its collectors", () =>
+    Effect.gen(function*() {
+      const f = yield* fixture()
+      yield* f.start()
+      assert.isTrue(Option.isNone(f.owner().page))
+      assert.strictEqual(Option.getOrThrow(f.owner().context).id, f.context.id)
+      yield* f.send("Network.loadingFailed", { requestId: "1", errorText: "Canceled", canceled: true })
+      assert.strictEqual((yield* Deferred.await(f.owner().end))._tag, "Failed")
+      assert.strictEqual(f.context.requestTiming!.size, 0)
+      assert.strictEqual(f.context.requestSizes!.size, 0)
+    }).pipe(Effect.scoped))
+
+  it.effect("keeps redirect hops in the same context", () =>
+    Effect.gen(function*() {
+      const f = yield* fixture()
+      yield* f.start()
+      const first = f.owner()
+      yield* f.start({ redirectResponse: { ...f.response, status: 302 }, timestamp: 2 })
+      assert.strictEqual((yield* Deferred.await(first.end))._tag, "Finished")
+      assert.strictEqual(Option.getOrThrow(f.owner().context), Option.getOrThrow(first.context))
+      assert.isTrue(Option.isNone(f.owner().page))
+      yield* f.send("Network.responseReceived", { requestId: "1", response: f.response })
+      yield* f.send("Network.loadingFinished", { requestId: "1", timestamp: 3, metrics: {} })
+      assert.strictEqual((yield* Deferred.await(f.owner().end))._tag, "Finished")
+      assert.isTrue(Option.getOrThrow(f.owner().context).timings!.has(f.request().hop))
+      assert.isTrue(Option.getOrThrow(f.owner().context).sizes!.has(f.request().hop))
+    }).pipe(Effect.scoped))
+
+  it.effect("attributes a memory-cache script download to its context", () =>
+    Effect.gen(function*() {
+      const f = yield* fixture()
+      yield* f.send("Network.requestServedFromMemoryCache", {
+        requestId: "1",
+        frameId: "frame",
+        initiator: { type: "other" },
+        resource: { url: f.response.url, type: "XHR", bodySize: 0, response: f.response }
+      })
+      assert.isTrue(Option.isNone(f.owner().page))
+      assert.strictEqual(Option.getOrThrow(f.owner().context).id, f.context.id)
+      assert.strictEqual((yield* Deferred.await(f.owner().end))._tag, "Finished")
+    }).pipe(Effect.scoped))
+
+  it.effect("releases unfinished script collectors when the context closes first", () =>
+    Effect.gen(function*() {
+      const f = yield* fixture()
+      yield* f.start()
+      assert.strictEqual(f.context.requestTiming!.size, 1)
+      assert.strictEqual(f.context.requestSizes!.size, 1)
+      yield* Automation.removeUserContextLaunched(f.state, f.context.id)
+      yield* Deferred.await(f.removed)
+      assert.isFalse(f.state.contexts.has(f.context.id))
+      assert.deepStrictEqual(
+        { timing: f.context.requestTiming!.size, sizes: f.context.requestSizes!.size },
+        { timing: 0, sizes: 0 }
+      )
+    }).pipe(Effect.scoped))
+})
