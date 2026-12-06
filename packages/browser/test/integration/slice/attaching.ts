@@ -325,6 +325,32 @@ export const attaching = (
             })).pipe(Effect.provide(attached))
           }), timeout)
 
+        it.effect("keeps new pages visible after closing the attached browser's last tabs concurrently", () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            const { layer: attached } = yield* start(tabUrl(origin, "First"), tabUrl(origin, "Second"))
+            yield* Effect.scoped(Effect.gen(function*() {
+              const browser = yield* Browser.Browser
+              yield* byHeading(browser, "First")
+              yield* byHeading(browser, "Second")
+              const tabs = yield* Effect.forEach(yield* browser.pages, (page) =>
+                page.control)
+              yield* Effect.forEach(tabs, (tab) =>
+                tab.close(), { concurrency: "unbounded" })
+              assert.deepStrictEqual(yield* browser.pages, [])
+              const first = yield* Browser.newPage()
+              const second = yield* Browser.newPage()
+              // Each new page has its own window, so opening the second must not hide the first.
+              assert.strictEqual(
+                yield* first.evaluateInMainWorld(() =>
+                  document.visibilityState
+                ),
+                "visible"
+              )
+              assert.strictEqual(yield* second.evaluateInMainWorld(() => document.visibilityState), "visible")
+            })).pipe(Effect.provide(attached))
+          }), timeout)
+
         it.effect("closes every tab of an attached browser, its last included, and opens and drives a new page", () =>
           Effect.gen(function*() {
             const { origin } = yield* site
