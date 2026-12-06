@@ -157,8 +157,17 @@ const attached = (state: State, parent: TargetEntry | undefined, params: Target.
       return
     }
     case "iframe": {
-      const frame = state.frames.get(info.targetId)
-      const target = newTarget(state, kind, info, session, frame?.page ?? parentPage, frame)
+      const known = state.frames.get(info.targetId)
+      // Chromium leaves an out-of-process frame out of its parent's frame tree, so a client that attached after
+      // the frame was added has seen no event for it: the frame is added under the parent its target names
+      const parentFrame = known === undefined && info.parentFrameId !== undefined
+        ? state.frames.get(info.parentFrameId)
+        : undefined
+      const created = newTarget(state, kind, info, session, known?.page ?? parentFrame?.page ?? parentPage, known)
+      const frame = known ??
+        (parentFrame === undefined ? undefined : addFrame(state, info.targetId, parentFrame, created))
+      const target = frame === known ? created : { ...created, frame }
+      target.event.target = target
       state.targets.set(session, target)
       state.targetsById.set(info.targetId, target)
       if (frame !== undefined) frame.owner = target
