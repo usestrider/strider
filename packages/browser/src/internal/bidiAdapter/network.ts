@@ -36,6 +36,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         const previous = request.finished
         request.finished = Deferred.makeUnsafe()
         request.terminalRedirect = false
+        request.fulfilled = false
         request.redirects = params.redirectCount
         request.hop = state.ids.hop(request.id, request.redirects)
         request.bodySizes[request.redirects] = data.bodySize

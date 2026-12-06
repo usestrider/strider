@@ -188,7 +188,10 @@ export interface RequestEntry {
   cause: Option.Option<NetworkRequest.Cause>
   /** The current hop's completion; a successor gets a fresh latch. */
   finished: Deferred.Deferred<void, string>
-  /** A route fulfilled it, which Firefox reports as an ordinary response. */
+  /**
+   * A route fulfilled the current hop, which Firefox reports as an ordinary response. A redirect it fulfilled is
+   * followed by a hop that goes to the network, so a successor starts unfulfilled.
+   */
   fulfilled: boolean
   /**
    * Each hop's request body size, `null` where Firefox doesn't say: a request's data is its first body, which a
