@@ -111,9 +111,10 @@ export interface Download extends Pipeable.Pipeable, Inspectable.Inspectable {
   readonly suggestedFilename: FileInput.FileName
   /**
    * The page the download came from. It is the `Page` itself where the program controls that page, and an
-   * observed handle otherwise. A download that starts in a new page still showing its first blank document, as
-   * when a `target="_blank"` link or `window.open` opens a page to load an attachment, came from the page that
-   * opened it, since the browser closes the new page once the download starts.
+   * observed handle otherwise. When a `target="_blank"` link or `window.open` opens a new page to load an
+   * attachment, and that first load becomes the download, the download came from the page that opened it, since
+   * the browser closes the new page once the download starts. If that page isn't known yet or has closed, the
+   * download stays on the new page. A blank page opened earlier, which then starts a download, keeps it.
    *
    * **Example** (The address of the page an export came from)
    *
