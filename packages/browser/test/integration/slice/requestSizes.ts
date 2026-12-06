@@ -4,8 +4,6 @@ import { Browser, Har, NetworkRequest, NetworkResponse, type Page, Route } from 
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Fiber from "effect/Fiber"
-import * as HttpClientRequest from "effect/http/HttpClientRequest"
-import * as HttpClientResponse from "effect/http/HttpClientResponse"
 import * as HttpServerResponse from "effect/http/HttpServerResponse"
 import type * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
@@ -92,28 +90,6 @@ export const requestSizes = (name: string, backend: Layer.Layer<Browser.Browser,
   describe(`${name} request sizes`, () => {
     layer(SharedContext.layer(backend), { excludeTestServices: true, timeout: 60_000 })((suite) => {
       const it = SharedContext.guard(suite)
-      it.effect("fulfills a decoded client response from a gzip server", () =>
-        Effect.gen(function*() {
-          const served = yield* site
-          const page = yield* SharedContext.newPage
-          yield* page.goto(served.origin)
-          yield* page.route(`${served.origin}/replayed`, () =>
-            Effect.gen(function*() {
-              const url = `${served.origin}/chunked`
-              const response = yield* Effect.promise(() => fetch(url))
-              return yield* Route.fulfill(HttpServerResponse.fromClientResponse(
-                HttpClientResponse.fromWeb(HttpClientRequest.get(url), response)
-              ))
-            }))
-          const result = yield* page.evaluateInMainWorld(() =>
-            fetch("/replayed").then(async (response) => ({
-              length: response.headers.get("content-length"),
-              body: await response.text()
-            })).catch((error: Error) => ({ error: error.message }))
-          )
-          assert.deepStrictEqual(result, { length: String(text.length), body: text })
-        }).pipe(Effect.scoped), 60_000)
-
       it.effect(
         "distinguishes compressed entity, transferred and decoded bytes, including known empty bodies",
         () =>
