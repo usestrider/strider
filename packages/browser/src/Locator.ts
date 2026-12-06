@@ -982,8 +982,9 @@ export interface ReadonlyLocator
    * Text inputs, settable inputs (date, datetime-local, month, week, time, color, and range),
    * textareas, and inherited contenteditable elements qualify when enabled and not read-only.
    * Native disabled state, including disabled fieldsets, and aria-disabled="true" on the element
-   * or an ancestor disable editing, aria-disabled only where the element's role supports it: an input or
-   * textarea, or editable content with a role such as `textbox`. Native readOnly or aria-readonly="true" on the element
+   * or an ancestor disable editing, aria-disabled only where the element's role supports it, as a text input's
+   * or a textarea's `textbox` role does. Editable controls with no such role, such as a password input or a
+   * contenteditable element without a role like `textbox`, stay editable under aria-disabled. Native readOnly or aria-readonly="true" on the element
    * prevent editing. ARIA tokens are case-sensitive. Visibility and inertness are not checked.
    * Other kinds, including selects, checkboxes, and ARIA-only textboxes, return false.
    *
