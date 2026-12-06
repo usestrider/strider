@@ -33,7 +33,7 @@ Each matcher takes a locator, except `toHaveURL` and `toHaveTitle`, which take t
 | `toBeVisible`, `toBeHidden`                    | exactly one element matches and is visible; or no match is visible, however many match |
 | `toBeEnabled`, `toBeDisabled`                  | the element is enabled, or disabled                              |
 | `toBeChecked(options?)` | it's checked, or unchecked or indeterminate as `options` asks |
-| `toBeFocused`, `toBeEditable` | it has focus, through open shadow roots; it's editable |
+| `toBeFocused`, `toBeEditable` | it has focus, or is a shadow host whose tree holds focus; it's editable |
 | `toBeInViewport(options?)` | one element intersects the viewport at the requested ratio |
 | `toHaveText(expected, options?)`               | its text is `expected`, or for a list, each match's in order      |
 | `toHaveClass(expected)` | its full class string matches, or for a list, each element’s in order |

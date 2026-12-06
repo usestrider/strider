@@ -814,6 +814,28 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
         timeout
       )
 
+      it.effect("counts a shadow host whose tree holds focus as focused", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const { url } = yield* fixture(() =>
+            `<div id="host"></div><input id="outside"><script>
+            document.querySelector('#host').attachShadow({ mode: 'open' }).innerHTML = '<input id="inner">';
+          </script>`
+          )
+          const page = yield* newPage
+          yield* page.goto(url, { waitUntil: "load" })
+          yield* page.locator("#inner").focus()
+          // The document's active element is retargeted to the host; :focus follows it where the window has focus.
+          assert.strictEqual(yield* page.evaluateInMainWorld(() => document.activeElement?.id), "host")
+          yield* page.locator("#inner").pipe(Expect.toBeFocused)
+          yield* page.locator("#host").pipe(Expect.toBeFocused)
+          const error = yield* page.locator("#outside").pipe(
+            Expect.toBeFocused,
+            Deadline.within("1 second"),
+            Effect.flip
+          )
+          assert(Expect.isExpectationFailed(error), String(error))
+        })), timeout)
+
       it.effect(
         "keeps blur in its owning context and uses the backend's engine world",
         () =>
