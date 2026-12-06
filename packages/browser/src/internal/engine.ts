@@ -1847,24 +1847,23 @@ export function engine(render: (root: SnapNode) => string) {
   }
 
   /**
-   * The `<select>` an `<option>` or `<optgroup>` belongs to, or `null` for any other element. A closed dropdown's
-   * options and groups have no box, so they are judged by their styles and their select instead.
+   * The nearest `<select>` among an element's flat-tree ancestors, or `null` outside one. Nothing inside a closed
+   * select has a box, not its options nor their content nor a container around them, so what it holds is judged by
+   * its styles and its select instead.
    */
   const selectOf = (element: Element): Element | null => {
-    const name = dom.localName(element)
-    return name === "option" || name === "optgroup" ? dom.closest(element, "select") : null
+    for (let current = flatParent(element); current !== null; current = flatParent(current)) {
+      if (dom.localName(current) === "select") return current
+    }
+    return null
   }
 
   /**
-   * Whether an option or group of a select shows as far as its own styles go: neither it nor an element between it and
-   * its select is `display: none`, and its own computed `visibility` is `visible`.
+   * Whether an element inside a select shows as far as styles go: neither it nor an element between it and its
+   * select is `display: none`, and its own computed `visibility` is `visible`.
    */
-  const optionDisplayed = (element: Element, select: Element): boolean => {
-    for (
-      let current: Element | null = element;
-      current !== null && current !== select;
-      current = dom.parentElement(current)
-    ) {
+  const displayedInSelect = (element: Element, select: Element): boolean => {
+    for (let current: Element | null = element; current !== null && current !== select; current = flatParent(current)) {
       if (getComputedStyle(current).display === "none") return false
     }
     return getComputedStyle(element).visibility === "visible"
@@ -1873,8 +1872,8 @@ export function engine(render: (root: SnapNode) => string) {
   /**
    * Excluded from the accessibility tree: `aria-hidden` on it or a flat-tree ancestor, inert, `display: none` on it or an
    * ancestor, its own `visibility: hidden`, or content an ancestor skips. A `display: contents` element keeps its
-   * semantics, so what it holds doesn't decide it. An option or group of a select, which has no box while the select
-   * is closed, is judged by its own styles and then by its select.
+   * semantics, so what it holds doesn't decide it. An element inside a select, which has no box while the select is
+   * closed, is judged by its styles and then by its select.
    */
   const hiddenFromAccessibility = (element: Element): boolean => {
     for (let current: Element | null = element; current !== null; current = flatParent(current)) {
@@ -1882,7 +1881,7 @@ export function engine(render: (root: SnapNode) => string) {
     }
     if (inert(element)) return true
     const select = selectOf(element)
-    if (select !== null) return !optionDisplayed(element, select) || hiddenFromAccessibility(select)
+    if (select !== null) return !displayedInSelect(element, select) || hiddenFromAccessibility(select)
     if (getComputedStyle(element).display === "contents") return !contentsShown(element)
     return !dom.checkVisibility(element, { visibilityProperty: true })
   }
@@ -2456,8 +2455,8 @@ export function engine(render: (root: SnapNode) => string) {
 
   /**
    * The text of an ID reference list's elements, each computed as a reference traversal, so a hidden element
-   * named there counts with its hidden content, joined by a space; `null` when no ID names an element, so the
-   * relation counts as absent.
+   * named there counts with its hidden content, joined by a space; `null` when it resolves to no element, by its ids
+   * or its element property, so the relation counts as absent.
    */
   const referencedText = (
     element: Element,
@@ -4895,11 +4894,12 @@ export function engine(render: (root: SnapNode) => string) {
       }
       const display = getComputedStyle(node).display
       if (display === "none") return
-      // The walk reached a select's option or group only through the shown select, so its own styles decide it
+      // Nothing inside a closed select has a box, so there the styles up to the select decide it, as they do in
+      // hiddenFromAccessibility; the walk came through the select, which it passed only if shown
       const select = selectOf(node)
       if (select === null && display !== "contents" && !dom.checkVisibility(node)) return
       const shown = select !== null
-        ? optionDisplayed(node, select)
+        ? displayedInSelect(node, select)
         : display === "contents"
         ? contentsShown(node)
         : dom.checkVisibility(node, { visibilityProperty: true })
