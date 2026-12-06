@@ -192,6 +192,11 @@ export interface RequestEntry {
   /** A route fulfilled it, which Firefox reports as an ordinary response. */
   fulfilled: boolean
   /**
+   * The response a route's continue reports, from when the command is sent until the browser accepts it or its
+   * request goes on, whichever Strider learns first: completion can come before the command's reply.
+   */
+  answering?: NetworkResponse.NetworkResponse | undefined
+  /**
    * Each hop's request body size, `null` where Firefox doesn't say: a request's data is its first body, which a
    * hop that sent none still answers with (QUIRKS.md, Q183).
    */

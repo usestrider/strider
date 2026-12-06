@@ -135,29 +135,45 @@ export const pause = (
   return true
 }
 
+/** Reports the response a route's continue was sent with, once the browser has taken it. */
+export const answered = (state: State, entry: RequestEntry) => {
+  const response = entry.answering
+  if (response === undefined) return
+  entry.answering = undefined
+  state.buffer.emit({ _tag: "ResponseReceived", response })
+}
+
 /**
- * Reports a paused response as the page gets it, with the status and headers the route continued it with, before
- * the command that sends it on, so it comes before its request's end, as Chromium's does.
+ * Continues a paused response, reported as the page gets it, with the status and headers the route continued it
+ * with. It is reported when the browser accepts the command, or its request goes on before the reply says so; a
+ * refused one reports nothing, and the response stays paused for the default.
  */
-const responded = (
+const responded = <A, E>(
   state: State,
   obligation: Extract<ObligationEntry, { _tag: "PausedRequest" }>,
   status: number | undefined,
-  headers: Readonly<Record<string, string>> | undefined
-) => {
-  const response = obligation.response
-  if (response === undefined) return Effect.void
-  return state.buffer.run(() =>
-    state.buffer.emit({
-      _tag: "ResponseReceived",
-      response: new NetworkResponse.NetworkResponse({
-        ...response,
-        ...(status === undefined ? {} : { status: status as NetworkResponse.StatusCode }),
-        ...(headers === undefined ? {} : { headers: Headers.fromInput(headers) })
-      })
+  headers: Readonly<Record<string, string>> | undefined,
+  send: Effect.Effect<A, E>
+): Effect.Effect<A, E> =>
+  Effect.suspend(() => {
+    const original = obligation.response
+    const entry = state.requests.get(obligation.request)
+    if (original === undefined || entry === undefined) return send
+    const response = new NetworkResponse.NetworkResponse({
+      ...original,
+      ...(status === undefined ? {} : { status: status as NetworkResponse.StatusCode }),
+      ...(headers === undefined ? {} : { headers: Headers.fromInput(headers) })
     })
-  )
-}
+    entry.answering = response
+    return send.pipe(
+      Effect.onError(() =>
+        Effect.sync(() => {
+          if (entry.answering === response) entry.answering = undefined
+        })
+      ),
+      Effect.tap(() => state.buffer.run(() => answered(state, entry)))
+    )
+  })
 
 /** The first challenge's scheme and realm, as BiDi normally reports them. */
 export const websiteChallenge = (header: string): Network.AuthChallenge | undefined => {
@@ -351,11 +367,15 @@ const decide = (
     case "Continue": {
       const overrides = Option.getOrUndefined(decision.overrides)
       if (obligation.phase === "response") {
-        return responded(state, obligation, undefined, overrides?.headers).pipe(
-          Effect.andThen(state.send(Network.continueResponse({
+        return responded(
+          state,
+          obligation,
+          undefined,
+          overrides?.headers,
+          state.send(Network.continueResponse({
             request,
             ...(overrides?.headers === undefined ? {} : { headers: bidiHeaders(overrides.headers) })
-          })))
+          }))
         )
       }
       // The route saw the hop with the change it carries, so new headers include it; without them, it still goes
@@ -403,12 +423,13 @@ const decide = (
         state,
         obligation,
         Option.getOrUndefined(decision.status),
-        Option.getOrUndefined(decision.headers)
-      ).pipe(Effect.andThen(state.send(Network.continueResponse({
-        request,
-        ...(Option.isSome(decision.status) ? { statusCode: decision.status.value } : {}),
-        ...(Option.isSome(decision.headers) ? { headers: bidiHeaders(decision.headers.value) } : {})
-      }))))
+        Option.getOrUndefined(decision.headers),
+        state.send(Network.continueResponse({
+          request,
+          ...(Option.isSome(decision.status) ? { statusCode: decision.status.value } : {}),
+          ...(Option.isSome(decision.headers) ? { headers: bidiHeaders(decision.headers.value) } : {})
+        }))
+      )
     case "Fulfill": {
       // Firefox has no fulfill at the response phase, and leaves a refused one paused
       if (obligation.phase === "response") return refused("interception.responseFulfill")

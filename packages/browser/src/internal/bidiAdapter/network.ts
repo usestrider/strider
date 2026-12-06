@@ -15,7 +15,7 @@ import * as Timing from "../requestTiming.ts"
 import * as Urls from "../urls.ts"
 import * as Carry from "./carry.ts"
 import { bytesOf, headersOf, resourceType } from "./mapping.ts"
-import { continued, pause, requestSnapshot } from "./obligations.ts"
+import { answered, continued, pause, requestSnapshot } from "./obligations.ts"
 import { type Event, navigableOf, placement, type RequestEntry, type State } from "./state.ts"
 import { endNavigation, startNavigation } from "./tree.ts"
 
@@ -32,6 +32,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         return
       }
       if (request !== undefined && params.redirectCount > request.redirects) {
+        // A redirect a route continued went on, so the browser took the route's answer
+        answered(state, request)
         // The earlier hop's id stays, so a body read for it says it was a redirect (QUIRKS.md, Q39)
         const previous = request.finished
         request.finished = Deferred.makeUnsafe()
@@ -161,6 +163,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         ?.proxyAttempts?.delete(params.request.request)
       const request = state.requests.get(params.request.request)
       if (request === undefined) return
+      // Completion can come before the reply to a route's continue: the browser took it, and its response comes first
+      answered(state, request)
       if (request.navigable?.context.requestSizes && !request.fulfilled) {
         state.buffer.emit({
           _tag: "HopSizes",
@@ -192,6 +196,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         ?.proxyAttempts?.delete(params.request.request)
       const request = state.requests.get(params.request.request)
       if (request === undefined) return
+      answered(state, request)
       state.buffer.emit({
         _tag: "RequestFailed",
         hop: request.hop,
