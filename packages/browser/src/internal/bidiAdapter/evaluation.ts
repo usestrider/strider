@@ -330,7 +330,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         const colon = primitive ? -1 : text.indexOf(": ")
         const name = colon > 0 ? text.slice(0, colon) : "Error"
         const message = primitive ? text.slice(uncaughtValue.length) : colon > 0 ? text.slice(colon + 2) : text
-        const frames = params.stackTrace?.callFrames ?? []
+        const frames = (params.stackTrace?.callFrames ?? []).map(ownUrl)
         const fact: Adapter.Fact = {
           _tag: "UncaughtException",
           realm: Option.fromUndefinedOr(realm?.id),
@@ -343,9 +343,9 @@ export const register = (handlers: Kit.Handlers<Event>) =>
               [
                 `${name}: ${message}`,
                 ...frames.map((frame) =>
-                  `    at ${frame.functionName === "" ? "<anonymous>" : frame.functionName} (${frame.url}:${
-                    frame.lineNumber + 1
-                  }:${frame.columnNumber + 1})`
+                  `    at ${frame.functionName === "" ? "<anonymous>" : frame.functionName} (${
+                    frame.url === "" ? "<anonymous>" : frame.url
+                  }:${frame.lineNumber + 1}:${frame.columnNumber + 1})`
                 )
               ].join("\n")
             ),
@@ -463,16 +463,16 @@ export const evaluate = Effect.fnUntraced(function*(state: State, id: L1Target.R
 
 /**
  * The frames of a thrown error, without the last one when it is Firefox's own call of the declaration: unnamed, in
- * the evaluation's code, on the line after the declaration's last, where the `sourceURL` comment is.
+ * the evaluation's code, on the `sourceURL` comment's line, the one after the declaration's last.
  */
 const ownFrames = (
   call: Adapter.EvaluationCall,
   frames: ReadonlyArray<Script.StackFrame>
 ): ReadonlyArray<Script.StackFrame> => {
   const last = frames.at(-1)
-  const lastLine = call.functionDeclaration.split("\n").length - 1
+  const commentLine = call.functionDeclaration.split("\n").length
   const own = last !== undefined && last.functionName === "" && last.url === evaluationUrl &&
-    last.lineNumber >= lastLine
+    last.lineNumber === commentLine
   return (own ? frames.slice(0, -1) : frames).map(ownUrl)
 }
 
