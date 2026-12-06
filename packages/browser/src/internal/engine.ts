@@ -1852,11 +1852,27 @@ export function engine(render: (root: SnapNode) => string) {
    * its styles and its select instead.
    */
   const selectOf = (element: Element): Element | null => {
-    for (let current = flatParent(element); current !== null; current = flatParent(current)) {
-      if (dom.localName(current) === "select") return current
+    // Every element on the way below the select shares the answer, so each ancestor is walked once per call
+    const path: Array<Element> = []
+    let found: Element | null = null
+    for (let current: Element | null = element; current !== null;) {
+      const known = selectsAbove.get(current)
+      if (known !== undefined) {
+        found = known
+        break
+      }
+      path.push(current)
+      const parent: Element | null = flatParent(current)
+      if (parent !== null && dom.localName(parent) === "select") {
+        found = parent
+        break
+      }
+      current = parent
     }
-    return null
+    for (const each of path) selectsAbove.set(each, found)
+    return found
   }
+  const selectsAbove = new Map<Element, Element | null>()
 
   /**
    * Whether an element inside a select shows as far as styles go: neither it nor an element between it and its
@@ -4796,6 +4812,7 @@ export function engine(render: (root: SnapNode) => string) {
     hiddenDescriptionCache.clear()
     inertness = undefined
     inertAncestors.clear()
+    selectsAbove.clear()
     insideModal.clear()
     escaped = undefined
     namesFromContent.clear()
@@ -5610,6 +5627,7 @@ export function engine(render: (root: SnapNode) => string) {
       hiddenDescriptionCache.clear()
       inertness = undefined
       inertAncestors.clear()
+      selectsAbove.clear()
       insideModal.clear()
       escaped = undefined
       const name = full ? accessibleName(element, hiddenFromAccessibility(element)) : ""
