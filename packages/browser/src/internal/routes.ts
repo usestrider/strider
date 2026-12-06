@@ -128,8 +128,8 @@ const unchanged = (paused: Model.PausedRequestEvent): HttpClientRequest.HttpClie
  * A paused request, changed by `change` on top of the changes before it: what the routes below see, and what
  * continuing it sends, which is only what differs from the request the browser paused, so a header added doesn't
  * resend the body. A body a change set, an empty one included, is read once, and reused while later changes keep it.
- * A new URL of another scheme can't be continued to, as a browser would load it without the network or not at all,
- * so the request continues unchanged; the routes below still see it, and one of them may fulfill it.
+ * A new URL with another scheme than the paused request's is never continued to, so the request continues unchanged;
+ * the routes below still see it, and one of them may fulfill it.
  */
 const changedTo = (
   paused: Model.PausedRequestEvent,
