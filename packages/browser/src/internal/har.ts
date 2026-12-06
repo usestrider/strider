@@ -8,6 +8,8 @@
  * - **Pages.** One for each navigable a top-level document committed in while the recording lived, whether or
  *   not the browser reported a request for it (a `data:` document has none), whatever the URL filter, which
  *   chooses entries; and one for each frame an entry names. A page starts at its first load or request.
+ * - **Stopping and exports** take what the subscriptions still hold before they read, so an event published before
+ *   either, such as a navigation's before `goto` returns, is in the HAR.
  * - **Timings** come from the library's clock, so they mean the same on every backend: `send` is 0, `wait`
  *   runs from the request to its response, and `receive` from the response to the hop's end. The phases no
  *   backend reports alike (`blocked`, `dns`, `connect`, `ssl`) are -1.
@@ -186,38 +188,51 @@ export const start = (
       target.events.request,
       (entry) => settings.matches(entry.value.url)
     ).pipe(Scope.provide(own))
-    yield* Effect.gen(function*() {
-      while (true) {
-        const entry = yield* Queue.take(queue)
-        if (stopped) continue
-        const recorded: Recorded = {
-          request: entry.value,
-          hop: runtime.model.hop(entry.value.hop),
-          end: Option.none(),
-          body: Option.none(),
-          requestBody: Option.none(),
-          frames: [],
-          observedBy: Option.none(),
-          done: Deferred.makeUnsafe<void>()
-        }
-        entries.push(recorded)
-        // Followed before it is counted, so a wait woken by the count finds it in flight
-        yield* FiberSet.run(hops, follow(recorded))
-        yield* SubscriptionRef.set(count, entries.length)
+    const recordRequest = Effect.fnUntraced(function*(entry: Events.Entry<NetworkRequest.NetworkRequest>) {
+      if (stopped) return
+      const recorded: Recorded = {
+        request: entry.value,
+        hop: runtime.model.hop(entry.value.hop),
+        end: Option.none(),
+        body: Option.none(),
+        requestBody: Option.none(),
+        frames: [],
+        observedBy: Option.none(),
+        done: Deferred.makeUnsafe<void>()
       }
-    }).pipe(Effect.ignore, Operation.detached, Effect.forkIn(own))
+      entries.push(recorded)
+      // Followed before it is counted, so a wait woken by the count finds it in flight
+      yield* FiberSet.run(hops, follow(recorded))
+      yield* SubscriptionRef.set(count, entries.length)
+    })
     // A load has a page whatever its URL, as the filter chooses entries, not pages; a frame's load has none
     const navigations = yield* Events.recorded(
       target.events.navigation,
       (entry) => entry.value.frame === entry.value.page && entry.value.outcome._tag === "Committed"
     ).pipe(Scope.provide(own))
-    yield* Effect.gen(function*() {
-      while (true) {
-        const entry = yield* Queue.take(navigations)
-        if (stopped || entry.value.outcome._tag !== "Committed") continue
+    const recordLoad = (entry: Events.Entry<Model.NavigationEvent>) =>
+      Effect.sync(() => {
+        if (stopped || entry.value.outcome._tag !== "Committed") return
         loads.push({ navigable: entry.value.page, document: entry.value.outcome.document, at: entry.at })
-      }
-    }).pipe(Effect.ignore, Operation.detached, Effect.forkIn(own))
+      })
+    // An event taken off its queue is recorded whole, so neither stopping nor an export finds it half-recorded
+    const consume = <A>(
+      events: Queue.Dequeue<Events.Entry<A>, Events.Failure>,
+      record: (entry: Events.Entry<A>) => Effect.Effect<void>
+    ) =>
+      Effect.forever(
+        Effect.uninterruptibleMask((restore) => Effect.flatMap(restore(Queue.take(events)), record))
+      ).pipe(Effect.ignore, Operation.detached, Effect.forkIn(own))
+    yield* consume(queue, recordRequest)
+    yield* consume(navigations, recordLoad)
+    // What the subscriptions accepted but the loops haven't taken yet: an event is published as the browser reports
+    // it, before the operation it ends returns, so stopping and exporting take it from the queue themselves
+    const drain = Effect.gen(function*() {
+      const requests = yield* Queue.clear(queue).pipe(Effect.orElseSucceed(() => []))
+      for (const entry of requests) yield* recordRequest(entry)
+      const committed = yield* Queue.clear(navigations).pipe(Effect.orElseSucceed(() => []))
+      for (const entry of committed) yield* recordLoad(entry)
+    }).pipe(Effect.uninterruptible)
     if (settings.webSocketFrames !== undefined) {
       // One source only, so where both report a socket its frames are recorded once
       const connections = yield* Events.recorded(
@@ -266,11 +281,13 @@ export const start = (
       }).pipe(Effect.ignore, Operation.detached, Effect.forkIn(own))
     }
     const settle = Effect.gen(function*() {
+      yield* drain
       const { at } = yield* Operation.budget
       yield* FiberSet.awaitEmpty(hops).pipe(BrowserClock.until(at), Effect.asVoid)
     })
     // A hop that ended has its body read at once; an export waits for that, never for a hop in flight
     const flush = Effect.gen(function*() {
+      yield* drain
       const { at } = yield* Operation.budget
       const ended = entries.filter((recorded) => Option.exists(recorded.hop, (hop) => Deferred.isDoneUnsafe(hop.end)))
       yield* Effect.forEach(ended, (recorded) => Deferred.await(recorded.done), { discard: true }).pipe(
@@ -278,13 +295,17 @@ export const start = (
         Effect.asVoid
       )
     })
-    // Stopping waits for the hops in flight only when asked, and records nothing new meanwhile
+    // Stopping records what was published before it, waits for the hops in flight only when asked, and records
+    // nothing new meanwhile
     yield* Scope.addFinalizer(
       own,
-      Effect.suspend(() => {
-        stopped = true
-        return settings.inFlightAtStop === "wait" ? settle : Effect.void
-      })
+      Effect.andThen(
+        drain,
+        Effect.suspend(() => {
+          stopped = true
+          return settings.inFlightAtStop === "wait" ? settle : Effect.void
+        })
+      )
     )
     return {
       recorder: { clock: Recordings.anchor(), entries, loads, count, settle, flush },
