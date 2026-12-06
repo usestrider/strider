@@ -194,6 +194,13 @@ export class BackendFailure extends Schema.Error<BackendFailure>("@usestrider/br
  * `exception` is the thrown error's name, message and stack. A thrown value that isn't an object, such as
  * `throw "missing"` or `Promise.reject(7)`, reads as an `Error` whose message is the value, with no stack.
  *
+ * An Error's `stack` is written as Chromium writes `error.stack` on every browser: `Error: boom`, then one line a
+ * frame, innermost first, such as `    at inner (<anonymous>:4:28)`, where `<anonymous>` is the evaluated function
+ * and a script of the page's has its URL. On Chromium it is the browser's own text, and on Firefox it is built from
+ * the same frames, with the same lines and columns. Stock WebKit gives the evaluated function's frames no position,
+ * so they read as names alone (`    at inner`, or `    at <anonymous>` for an unnamed function); a frame of the page's
+ * own script has WebKit's line and column, and its URL without the query.
+ *
  * **Gotchas**
  *
  * Functions are serialized and run in the page, so they must be self-contained. A `ReferenceError` for a
