@@ -47,10 +47,10 @@ interface ProtocolSession {
 type ProtocolError =
   | { _tag: "Rejected"; method: string; reason: RejectReason; code: number | string; message: string; target?: string }   // code and message sanitized, kept as evidence; target is the CDP target's kind (page, iframe, worker, service_worker, shared_worker, other), absent on the browser's session
   | { _tag: "Decode"; method: string; issue: string }
-  | { _tag: "SessionEnded"; reason: SessionEndReason; description?: string }   // description: the ConnectionLost's, when reason is connectionLost
+  | { _tag: "SessionEnded"; why: SessionEndReason; description?: string }   // description: the ConnectionLost's, when why is connectionLost
   | { _tag: "Unsupported"; method: string }
 type RejectReason = "NoSuchTarget" | "NoSuchFrame" | "NoSuchNode" | "NoSuchObject" | "InvalidArgument" | "Unrecognized"
-type SessionEndReason = "detached" | "targetDestroyed" | "connectionLost" | "swapped"
+type SessionEndReason = "detached" | "targetDestroyed" | "connectionLost" | "swapped" | "modelUnavailable"
 
 // ── Error matchers: one table per backend, data ───────────
 interface ErrorMatcher {
