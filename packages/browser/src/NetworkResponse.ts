@@ -337,7 +337,7 @@ export interface Filter {
  * It's read when a subscription with a `body` starts, and declared to the browser with it; `Har.record` and
  * `Trace.record` with `network` read it too. A larger body fails with `BodyUnavailable`, `why: "overLimit"`: the
  * body as transferred, without its headers, where the browser counts it (Firefox and WebKit), and as read
- * otherwise (Chromium).
+ * otherwise (Chromium). The body of a response a route fulfilled is measured as the bytes the route sent.
  * Effect's `HttpIncomingMessage.MaxBodySize` bounds what this program reads, and is a separate setting.
  *
  * @stability unstable
@@ -399,7 +399,8 @@ export const withBodyLimit: {
  * On Firefox, a terminal response with status 301, 302, 303, 307, or 308 without a `Location` header fails body
  * collection immediately with `Unsupported`, capability `"network.responseBody.terminalRedirect"`: Firefox does
  * not answer the native body command for it. Other statuses remain readable, and Chromium and WebKit can collect
- * these terminal responses' bodies.
+ * these terminal responses' bodies. A response a route fulfilled is read from the bytes the route sent, on every
+ * browser, so it isn't refused.
  *
  * On WebKit, response-body collection makes navigation and reload wait for the responded, committed main
  * document to finish loading and for document body reads already started on the page to settle. Unresponded or
@@ -490,7 +491,8 @@ export const next: {
  * Collection also ends when borrowed inspect access is released; an expired grant fails with `TargetGone`.
  * Firefox terminal responses with status 301, 302, 303, 307, or 308 without a `Location` header fail body collection
  * immediately with `Unsupported`, capability `"network.responseBody.terminalRedirect"`, because Firefox does not
- * answer the native body command for them. Other statuses remain readable.
+ * answer the native body command for them. Other statuses remain readable, and a response a route fulfilled is read
+ * from the bytes the route sent, so it isn't refused.
  *
  * **Example** (Logging server errors)
  *
