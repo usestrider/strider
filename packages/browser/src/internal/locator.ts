@@ -448,7 +448,14 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       for (let index = found.routed.hops.length - 1; index >= 0; index--) {
         const hop = found.routed.hops[index]!
         const parent = yield* Effect.acquireRelease(
-          Runtime.elementIn(runtime, hop.document, hop.steps, { scroll: false }, record.id).pipe(
+          Runtime.elementIn(
+            runtime,
+            hop.document,
+            hop.steps,
+            { scroll: false },
+            record.id,
+            found.routed.hops.slice(0, index)
+          ).pipe(
             Effect.mapError(sendFailure)
           ),
           (parent) => Option.isSome(parent) && parent.value._tag === "Found" ? release(parent.value.node) : Effect.void

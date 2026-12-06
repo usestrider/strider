@@ -390,6 +390,22 @@ interface Embedded {
   readonly frameShown?: FrameShown
 }
 
+/** What the engine's `element` is asked: the one match of `steps`, or all of them. */
+interface ElementRequest extends Embedded {
+  readonly steps: ReadonlyArray<Step>
+  /** The complete query, before frame routing splits it. */
+  readonly validationSteps?: ReadonlyArray<Step>
+  readonly all?: boolean
+  readonly frame?: boolean
+  /** For an iframe on an action's way: scrolled into view, so its frame renders (QUIRKS.md, Q110). */
+  readonly scroll?: boolean
+  /**
+   * For an iframe: answer it with its identity, which later requests check, and how it shows its document here,
+   * `[element, identity, shown]`.
+   */
+  readonly identify?: boolean
+}
+
 /** What a `change` wait counts as a change: every signal, only animation frames, or only DOM mutations. */
 export type ChangeSignals = "all" | "frames" | "mutations"
 
@@ -1989,19 +2005,35 @@ export function engine(render: (root: SnapNode) => string) {
   }
 
   /**
-   * How the iframes that embed this document show it, as the last request routed through them read it: a document's
-   * iframes are the same for every request that reaches it, so the latest reading holds for all. Until one says, it
-   * is shown, as a page's own document always is.
+   * How the iframes that embed this document show it, as the request being handled read them on its way here:
+   * each request carries its own reading, so a check never sees another request's. `undefined` outside a request.
    */
-  let embedding: FrameShown = "visible"
+  let embedding: FrameShown | undefined
+  /** Whether this is a page's own document, which no iframe embeds. */
+  const topLevel = window.top === window
+
+  /** Runs `f` with the embedding `shown` a request carries. */
+  const within = <A>(shown: FrameShown | undefined, f: () => A): A => {
+    const outer = embedding
+    embedding = shown
+    try {
+      return f()
+    } finally {
+      embedding = outer
+    }
+  }
 
   /**
    * An element is rendered when its own document renders it and the iframes that embed the document are rendered
-   * too: content inherits nothing from the iframe's styles, so its own checks alone count it as shown.
+   * too: content inherits nothing from the iframe's styles, so its own checks alone count it as shown. A frame's
+   * document judged without its iframes' reading is a request routed without them, which fails rather than guess.
    */
-  const rendered = (element: Element, opacityProperty: boolean): boolean =>
-    (embedding === "visible" || (embedding === "rendered" && !opacityProperty)) &&
-    renderedHere(element, opacityProperty)
+  const rendered = (element: Element, opacityProperty: boolean): boolean => {
+    const shown = embedding ?? (topLevel ? "visible" : undefined)
+    if (shown === undefined) throw new Error("A frame's visibility was judged without its iframes' visibility")
+    return (shown === "visible" || (shown === "rendered" && !opacityProperty)) &&
+      renderedHere(element, opacityProperty)
+  }
 
   const visible = (element: Element): boolean => rendered(element, true)
 
@@ -3699,7 +3731,7 @@ export function engine(render: (root: SnapNode) => string) {
   ): Response | undefined | Promise<Response | undefined> => {
     treeScope = {}
     try {
-      return checkActionIn(request, state)
+      return within((request as Embedded).frameShown, () => checkActionIn(request, state))
     } finally {
       treeScope = null
     }
@@ -4142,7 +4174,13 @@ export function engine(render: (root: SnapNode) => string) {
     useInnerText && element instanceof HTMLElement ? collapse(dom.innerText(element)) : textOf(element)
 
   /** Checks an expectation once: whether it holds, and what was seen. */
-  const evaluate = (steps: ReadonlyArray<Step>, expectation: Expectation): { passed: boolean; observed: unknown } => {
+  const evaluate = (
+    steps: ReadonlyArray<Step>,
+    expectation: Expectation,
+    shown: FrameShown | undefined
+  ): { passed: boolean; observed: unknown } => within(shown, () => evaluateIn(steps, expectation))
+
+  const evaluateIn = (steps: ReadonlyArray<Step>, expectation: Expectation): { passed: boolean; observed: unknown } => {
     clearTreeCaches()
     if (expectation._tag === "Title") {
       const title = collapse(dom.title(document))
@@ -4457,7 +4495,7 @@ export function engine(render: (root: SnapNode) => string) {
       resolve(request.steps)
       return expectViewport(request)
     }
-    const first = evaluate(request.steps, request.expectation)
+    const first = evaluate(request.steps, request.expectation, (request as Embedded).frameShown)
     if (first.passed || request.cap <= 0) {
       return Promise.resolve({ _tag: "Expected", passed: first.passed, observed: first.observed, changed: false })
     }
@@ -4477,7 +4515,7 @@ export function engine(render: (root: SnapNode) => string) {
       const recheck = () => {
         if (done) return
         try {
-          last = evaluate(request.steps, request.expectation)
+          last = evaluate(request.steps, request.expectation, (request as Embedded).frameShown)
         } catch {
           return
         }
@@ -5338,23 +5376,13 @@ export function engine(render: (root: SnapNode) => string) {
    * `setInputFiles`, `Locator.evaluate` and a frame's iframe need. Otherwise a `Response` as JSON text: no match,
    * several, an invalid selector, or, for an iframe, an element that isn't one.
    */
-  const element = (
-    text: string
+  const element = (text: string): Element | Array<Element> | readonly [Element, string | null, FrameShown] | string => {
+    const request = JSON.parse(text) as ElementRequest
+    return within(request.frameShown, () => elementOf(request))
+  }
+  const elementOf = (
+    request: ElementRequest
   ): Element | Array<Element> | readonly [Element, string | null, FrameShown] | string => {
-    const request = JSON.parse(text) as {
-      readonly steps: ReadonlyArray<Step>
-      /** The complete query, before frame routing splits it. */
-      readonly validationSteps?: ReadonlyArray<Step>
-      readonly all?: boolean
-      readonly frame?: boolean
-      /** For an iframe on an action's way: scrolled into view, so its frame renders (QUIRKS.md, Q110). */
-      readonly scroll?: boolean
-      /**
-       * For an iframe: answer it with its identity, which later requests check, and how it shows its document here,
-       * `[element, identity, shown]`.
-       */
-      readonly identify?: boolean
-    }
     clearTreeCaches()
     let found: Array<Element>
     try {
@@ -5622,15 +5650,13 @@ export function engine(render: (root: SnapNode) => string) {
     })
   }
 
-  /** Takes the embedding a request routed into a frame carries. */
-  const embedded = (request: Embedded) => {
-    if (request.frameShown !== undefined) embedding = request.frameShown
-  }
-
   const run = async (text: string): Promise<string> => {
     const request = JSON.parse(text) as Request
-    embedded(request as Embedded)
     clearTreeCaches()
+    return within((request as Embedded).frameShown, () => dispatch(request))
+  }
+  /** Answers a request; an async one's later checks take its embedding again where they resume. */
+  const dispatch = async (request: Request): Promise<string> => {
     try {
       switch (request.op) {
         case "validationStart":
@@ -5739,7 +5765,6 @@ export function engine(render: (root: SnapNode) => string) {
   }
 
   const cooperativeHelpers = () => ({
-    embedded,
     createAction,
     checkAction,
     stopAction,
@@ -6023,7 +6048,6 @@ function cooperativeEngine(helpers: ReturnType<ReturnType<typeof engine>["cooper
       if (!Number.isFinite(command.budget) || command.budget <= 0 || !Number.isFinite(command.request.cap)) {
         return disposed
       }
-      helpers.embedded(command.request as Embedded)
       const session: Session = {
         document: command.document,
         operation: command.operation,
@@ -6191,7 +6215,7 @@ function cooperativeEngine(helpers: ReturnType<ReturnType<typeof engine>["cooper
                 observed: { url, readiness }
               }
             })()
-          : helpers.evaluate(session.request.steps, expectation)
+          : helpers.evaluate(session.request.steps, expectation, (session.request as Embedded).frameShown)
         session.observed = result.observed
         if (result.passed || singleSample(session.request)) {
           return finished(session, {

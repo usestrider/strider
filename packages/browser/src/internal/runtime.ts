@@ -260,8 +260,8 @@ export interface Hop {
  * How the iframes on the way show the document they lead to: hidden when one isn't rendered, rendered when one is
  * transparent, and nothing to say for a page's own document.
  */
-const frameShown = (hops: ReadonlyArray<Hop>): { readonly frameShown?: Engine.FrameShown } =>
-  hops.length === 0 ? {} : {
+const frameShown = (hops: ReadonlyArray<Hop> | undefined): { readonly frameShown?: Engine.FrameShown } =>
+  hops === undefined || hops.length === 0 ? {} : {
     frameShown: hops.some((hop) => hop.shown === "hidden")
       ? "hidden"
       : hops.some((hop) => hop.shown === "rendered")
@@ -464,7 +464,9 @@ export const elementIn = (
     /** Answer the iframe with its identity, as a frame hop keeps it. */
     readonly identify?: boolean
   } | null,
-  id: Diagnostics.OperationId
+  id: Diagnostics.OperationId,
+  /** The iframes entered on the way to `document`, whose visibility its lookup judges by. */
+  hops: ReadonlyArray<Hop> | undefined
 ): Effect.Effect<Option.Option<Element>, SendFailure> =>
   callInDocument(
     runtime,
@@ -475,7 +477,8 @@ export const elementIn = (
       frame: frame !== null,
       scroll: frame?.scroll ?? false,
       ...(frame?.validationSteps === undefined ? {} : { validationSteps: frame.validationSteps }),
-      ...(frame?.identify === true ? { identify: true } : {})
+      ...(frame?.identify === true ? { identify: true } : {}),
+      ...frameShown(hops)
     }),
     id,
     frame?.identify === true ? true : undefined
@@ -541,12 +544,12 @@ const descendants = (
   hops: ReadonlyArray<Hop> = []
 ): Effect.Effect<Array<{ readonly document: Target.DocumentId; readonly hops: ReadonlyArray<Hop> }>, SendFailure> =>
   Effect.gen(function*() {
-    const counted = yield* askIn(runtime, document, { op: "count", steps: frameElements }, id)
+    const counted = yield* askIn(runtime, document, { op: "count", steps: frameElements, ...frameShown(hops) }, id)
     if (Option.isNone(counted) || counted.value._tag !== "Count") return []
     const found: Array<{ readonly document: Target.DocumentId; readonly hops: ReadonlyArray<Hop> }> = []
     for (let index = 0; index < counted.value.count; index++) {
       const steps: ReadonlyArray<Engine.Step> = [...frameElements, { _tag: "Nth", index }]
-      const element = yield* elementIn(runtime, document, steps, { scroll: false, identify: true }, id)
+      const element = yield* elementIn(runtime, document, steps, { scroll: false, identify: true }, id, hops)
       if (Option.isNone(element) || element.value._tag !== "Found") continue
       const identity = element.value.identity
       const shown = element.value.shown
@@ -572,17 +575,19 @@ type Search =
   | { readonly _tag: "Answer"; readonly response: Engine.Response }
 
 /**
- * Tests `steps` in `document` and in the document of each frame under it: they go on in the one with matches, and
+ * Tests `steps` in `document`, entered through `hops`, and in the document of each frame under it: they go on in the
+ * one with matches, and
  * more than one is a strictness failure, whichever loaded first. A frame with no document yet is skipped. Steps that begin with a snapshot's ref go to the ref's own document, when it is one of these.
  */
 const search = (
   runtime: Runtime,
   document: Target.DocumentId,
   steps: ReadonlyArray<Engine.Step>,
-  id: Diagnostics.OperationId
+  id: Diagnostics.OperationId,
+  hops: ReadonlyArray<Hop>
 ): Effect.Effect<Search, SendFailure> =>
   Effect.gen(function*() {
-    const documents = [{ document, hops: [] as ReadonlyArray<Hop> }, ...yield* descendants(runtime, document, id)]
+    const documents = [{ document, hops }, ...yield* descendants(runtime, document, id, hops)]
     const enter = (each: (typeof documents)[number]): Search => ({ _tag: "One", ...each })
     const first = steps[0]
     if (first !== undefined && first._tag === "Ref") {
@@ -639,14 +644,15 @@ const route = (
       let steps = part
       if (part[0]?._tag === "AnyFrame") {
         steps = part.slice(1)
-        const found = yield* search(runtime, document, steps, id)
+        const found = yield* search(runtime, document, steps, id, [...hops])
         if (found._tag !== "One") {
           const routed = { document, hops }
           return Option.some<Route>(
             found._tag === "None" ? { _tag: "Missing", routed } : { _tag: "Answer", routed, response: found.response }
           )
         }
-        hops.push(...found.hops)
+        // The search's hops begin with those entered already
+        hops.splice(0, hops.length, ...found.hops)
         document = found.document
       }
       if (index === frames.length) break
@@ -654,11 +660,18 @@ const route = (
       if (Option.isSome(stale)) {
         return Option.some<Route>({ _tag: "Answer", routed: { document, hops }, response: stale.value })
       }
-      const found = yield* elementIn(runtime, document, steps, {
-        scroll,
-        identify: true,
-        ...(hops.length === 0 ? { validationSteps } : {})
-      }, id)
+      const found = yield* elementIn(
+        runtime,
+        document,
+        steps,
+        {
+          scroll,
+          identify: true,
+          ...(hops.length === 0 ? { validationSteps } : {})
+        },
+        id,
+        hops
+      )
       if (Option.isNone(found)) {
         return Option.none()
       }
@@ -1226,7 +1239,9 @@ export const insertText = (
           { _tag: "Nth", index: answer.value.index }
         ],
         null,
-        id
+        id,
+        // The focus leads here, not a route: the lookup is by position, which judges no visibility
+        undefined
       )
       if (Option.isNone(found) || found.value._tag !== "Found") return
       const frame = yield* runtime.model.adapter.contentFrame(found.value.node).pipe(
@@ -1317,7 +1332,7 @@ export const element = (
       if (Option.isSome(stale)) {
         return Effect.succeedSome({ _tag: "Response", response: stale.value, routed: route.routed })
       }
-      return elementIn(runtime, route.routed.document, last, null, id).pipe(
+      return elementIn(runtime, route.routed.document, last, null, id, route.routed.hops).pipe(
         Effect.flatMap(Option.match({
           onNone: () => Effect.succeedNone,
           onSome: (found) =>
@@ -1380,7 +1395,7 @@ export const elements = (
             runtime,
             routed.document,
             Engine.element,
-            JSON.stringify({ steps: last, all: true }),
+            JSON.stringify({ steps: last, all: true, ...frameShown(routed.hops) }),
             id,
             true
           )
