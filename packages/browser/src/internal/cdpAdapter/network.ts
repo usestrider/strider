@@ -28,6 +28,7 @@ import {
   type Event,
   type ExtraInfo,
   type FrameEntry,
+  type NavigationEntry,
   frameOf,
   pendingAttributionOf,
   placementOf,
@@ -195,7 +196,14 @@ const fail = (state: State, target: TargetEntry, requestId: string, errorText: s
   }
   const routed = state.routeFailed.delete(requestKey(target, requestId))
   const request = state.requests.get(requestKey(target, requestId))
-  if (request === undefined || Deferred.isDoneUnsafe(request.finished)) return
+  if (request === undefined) {
+    // Chromium sends no `Network.requestWillBeSent` for a navigation it blocks before sending its request, as one the
+    // page's content security policy refuses; its `Network.loadingFailed` carries the navigation's loader id
+    const navigation = state.navigations.get(requestId)
+    if (navigation !== undefined) failNavigation(state, navigation, errorText, routed)
+    return
+  }
+  if (Deferred.isDoneUnsafe(request.finished)) return
   request.frame?.page.context.requestTiming?.delete(request.hop)
   request.frame?.page.context.requestSizes?.delete(request.hop)
   // Keep the failed hop eligible for late sent headers. Earlier redirect obligations
@@ -219,7 +227,13 @@ const fail = (state: State, target: TargetEntry, requestId: string, errorText: s
   Deferred.doneUnsafe(request.finished, Effect.fail(errorText))
   state.retire(requestKey(target, requestId))
   const navigation = request.navigation
-  if (navigation === undefined || navigation.ended || request.requestId !== navigation.loaderId) return
+  if (navigation === undefined || request.requestId !== navigation.loaderId) return
+  failNavigation(state, navigation, errorText, routed)
+}
+
+/** Ends a navigation whose document request failed, unless it has already ended. */
+const failNavigation = (state: State, navigation: NavigationEntry, errorText: string, routed: boolean) => {
+  if (navigation.ended) return
   navigation.failed = errorText
   if (navigation.status === 204 || navigation.status === 205) {
     endNavigation(state, navigation, {
