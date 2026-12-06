@@ -165,6 +165,13 @@ const launchesWebKit = (browser: Browser) => browser._tag === "Launch" && browse
 
 const isRef = Schema.is(Tools.Ref)
 
+/** The frame prefix of a ref (`f2` of `f2e3`), empty for the page's own document. */
+const prefixOf = (ref: string): string => ref.slice(0, ref.indexOf("e"))
+
+/** The frames' ref prefixes, in the order a snapshot's refs first name them, which is the order it walks them. */
+const framePrefixes = (refs: Iterable<string>): ReadonlyArray<string> =>
+  [...new Set([...refs].map(prefixOf))].filter((prefix) => prefix !== "")
+
 /**
  * A target as a query on its page, such as `getByRole("button")`; a ref as its snapshot named it. The test puts the
  * page's variable before it, which a page renamed later changes. A framed unnamed or named password query waits for a matching
@@ -190,17 +197,26 @@ export const queryOf = (
     }
     if (node.role.evidence.includes("password")) {
       if (name === undefined && isRef(target)) return "locator(\"input[type=password]\")"
+      // A frame's ref prefix is the recording page's, which a replay page doesn't give again: the frame is found by
+      // its place among the snapshot's frames, in the order the snapshot walks them
+      const frame = snapshot === undefined ? -1 : framePrefixes(snapshot.refs.keys()).indexOf(prefixOf(target))
       // Match computed names, or unnamed framed controls, without choosing a first match.
       return `pipe((page) => Effect.gen(function*() {
           let matches = page.locator(":not(*)")
           yield* Expect.that(page.snapshot().pipe(Effect.flatMap((snapshot) => Effect.gen(function*() {
             let found = false
-            let documentPrefix
+            let documentPrefix${
+        name === undefined
+          ? `
+            const framePrefix = [...new Set([...snapshot.refs.keys()].map((ref) => ref.slice(0, ref.indexOf("e"))))]
+              .filter((prefix) => prefix !== "")[${frame}]`
+          : ""
+      }
             for (const [ref, node] of snapshot.refs) {
               if (node.role._tag === "Inferred" && node.role.evidence.includes("password") &&
                 ${
         name === undefined
-          ? `node.name._tag === "None" && ref.startsWith(${quote(target.slice(0, target.indexOf("e")) + "e")})`
+          ? `node.name._tag === "None" && framePrefix !== undefined && ref.startsWith(framePrefix + "e")`
           : `node.name._tag !== "None" && node.name.value === ${quote(name)}`
       }) {
                 const prefix = ref.slice(0, ref.indexOf("e"))
@@ -217,7 +233,7 @@ export const queryOf = (
           }))), Condition.make(${
         quote(
           name === undefined
-            ? `an unnamed password control in recorded snapshot frame ${target.slice(0, target.indexOf("e"))}`
+            ? `an unnamed password control in the recorded snapshot's frame ${frame + 1}`
             : "a password control with the recorded accessible name"
         )
       }, (found) => found))
