@@ -481,9 +481,11 @@ export const addNavigable = (state: State, info: {
 }
 
 /**
- * Asks a context's first document how far it has loaded. Firefox sends no navigation or load events for the
- * initial about:blank of a popup, a new tab or a frame, and an adopted document loaded before we came, so no event
- * will say it is parsed or complete. The answer applies only while that document is still current, opened no
+ * Asks a context's first document how far it has loaded. Firefox sends no navigation or load events for a
+ * top-level context's initial about:blank, as a popup's or a new tab's, and an adopted document that had loaded
+ * before we came sent its events then, so for those no event will say it is parsed or complete. A frame's initial
+ * about:blank, and an adopted document still loading, are asked too, and their own events may also report it. The
+ * answer applies only while that document is still current, opened no
  * second time, and no cross-document navigation has started since it was asked: one that started may have
  * replaced the document the answer read, and the next document's own events report its readiness. It is read in
  * Strider's sandbox, which runs with the page's scripts off; a failure, such as a context that closed, reports
