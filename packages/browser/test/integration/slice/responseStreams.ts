@@ -9,7 +9,7 @@ import type * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
 import * as Stream from "effect/Stream"
 import * as http from "node:http"
-import { supports } from "./capabilities.ts"
+import { fullySupports, status, supports } from "./capabilities.ts"
 import * as SharedContext from "./sharedContext.ts"
 
 const timeout = 60_000
@@ -111,6 +111,11 @@ export const responseStreams = (name: string, backend: Layer.Layer<Browser.Brows
           `reads a text body as the bytes served: ${path}`,
           () =>
             Effect.gen(function*() {
+              // Where the browser hands over a textual body as decoded text, the bytes are gone before Strider sees them.
+              if (!(yield* fullySupports("network.responseBody.textBytes"))) {
+                assert.strictEqual(yield* status("network.responseBody.textBytes"), "unsupported")
+                return
+              }
               const { page } = yield* open()
               const whole = yield* NetworkResponse.next(page, {
                 url: `**${path}`,
