@@ -236,7 +236,9 @@ const toAdapter = (
         if (body.length > 0 && headers["content-length"] === undefined) {
           headers["content-length"] = String(body.length)
         }
-        return { _tag: "Fulfill", status: web.status, headers, body }
+        // A HEAD response keeps the length of the body it stands for, but never sends it
+        const head = paused.request.method === "HEAD"
+        return { _tag: "Fulfill", status: web.status, headers, body: head ? new Uint8Array() : body }
       }
       case "Abort":
         return { _tag: "Fail", error: data.reason }
