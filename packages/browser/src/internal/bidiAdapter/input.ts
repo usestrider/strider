@@ -310,8 +310,6 @@ export const dispatchInput = Effect.fnUntraced(
     const dy = () => sent.y
     // Consecutive events of one kind to one context go in one source of actions, in order
     const sources: Array<Building> = []
-    // Where each pointer source's last event was, in the page's coordinates
-    const lastPoint = new Map<Building, { readonly x: number; readonly y: number }>()
     const pointer = (id: "strider-mouse" | "strider-touch", to: NavigableEntry = sent.navigable) => {
       const last = sources.at(-1)
       if (last?.type === "pointer" && last.id === id && last.navigable === to) return last.actions
@@ -394,7 +392,6 @@ export const dispatchInput = Effect.fnUntraced(
           }
           yield* crossFrames(event.x, event.y)
           const actions = pointer("strider-mouse")
-          lastPoint.set(sources.at(-1)!, { x: event.x, y: event.y })
           const button = buttons[event.button] ?? 0
           if (inside(event.x, event.y)) actions.push({ type: "pointerMove", x: event.x - dx(), y: event.y - dy() })
           if (event.type !== "move") actions.push({ type: event.type === "down" ? "pointerDown" : "pointerUp", button })
@@ -433,8 +430,6 @@ export const dispatchInput = Effect.fnUntraced(
             else state.touchCapture.set(navigable.page.id, sent)
           }
           const actions = pointer("strider-touch")
-          const last = event.points.at(-1)
-          if (last !== undefined) lastPoint.set(sources.at(-1)!, { x: last.x, y: last.y })
           for (const point of event.points) {
             if ((event.type === "move" || event.type === "start") && inside(point.x, point.y)) {
               actions.push({ type: "pointerMove", x: point.x - dx(), y: point.y - dy() })
@@ -457,14 +452,14 @@ export const dispatchInput = Effect.fnUntraced(
       const { navigable: to, ...action } = source
       if (action.actions.length === 0) continue
       if (to.removed && !removedBefore.has(to)) {
-        yield* ranUntilRemoved(state, source, lastPoint)
+        yield* ranUntilRemoved(state, source)
         continue
       }
       yield* state.send(Input.performActions({ context: to.bidi, actions: [action] })).pipe(
         Effect.catch((error) =>
           error.reason._tag === "Rejected" && error.reason.reason === "NoSuchFrame" && to.removed &&
             to.parent !== undefined && !removedBefore.has(to)
-            ? ranUntilRemoved(state, source, lastPoint)
+            ? ranUntilRemoved(state, source)
             : Effect.fail(Kit.protocolError(error))
         )
       )
@@ -475,15 +470,13 @@ export const dispatchInput = Effect.fnUntraced(
 /**
  * Settles a source whose frame was removed while its input ran, as input delivered until then. A page that is
  * closing, or gone, ends it with the page's reason. Otherwise the buttons and keys the source releases are released
- * on the page. WebDriver BiDi keeps one input state for a page and all its frames, so a button the frame's press
- * left down would stay down for the page's next click; Firefox 158.0 leaves none down, and there the release
- * changes nothing. A pointer first moves to where the source's last event was, in the page's coordinates, so its
- * release lands on what is now under it. A release of what isn't pressed does nothing.
+ * on the page, where the pointer is. WebDriver BiDi keeps one input state for a page and all its frames, so a button
+ * the frame's press left down would stay down for the page's next click. A release of what isn't pressed dispatches
+ * nothing: Firefox 158.0 leaves no button down after it discards the frame, so there the release sends no event.
  */
 const ranUntilRemoved = Effect.fnUntraced(function*(
   state: State,
-  source: Building,
-  lastPoint: ReadonlyMap<Building, { readonly x: number; readonly y: number }>
+  source: Building
 ) {
   const page = source.navigable.page
   const closing = closingReason(state, page)
@@ -504,14 +497,7 @@ const ranUntilRemoved = Effect.fnUntraced(function*(
       type: "pointer" as const,
       id: source.id,
       parameters: source.parameters,
-      actions: [
-        ...Option.toArray(Option.fromUndefinedOr(lastPoint.get(source))).map((point) => ({
-          type: "pointerMove" as const,
-          x: point.x,
-          y: point.y
-        })),
-        ...Array.from((releases as Set<number>).values(), (button) => ({ type: "pointerUp" as const, button }))
-      ]
+      actions: Array.from((releases as Set<number>).values(), (button) => ({ type: "pointerUp" as const, button }))
     }
     : {
       type: "key" as const,
