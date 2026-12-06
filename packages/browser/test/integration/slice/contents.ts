@@ -5256,6 +5256,7 @@ export const contents = (
             const page = yield* SharedContext.newPage
             yield* page.goto(fixtureUrl(origin, `<div>hello</div>`), { waitUntil: "load" })
             const expected = yield* page.readHtml()
+            const expectedShadow = yield* page.readHtml({ includeShadow: true })
             yield* page.evaluateInMainWorld((patch) => {
               const target = patch === "Node" ? globalThis : NodeList.prototype
               const key = patch === "Node" ? "Node" : Symbol.iterator
@@ -5272,7 +5273,10 @@ export const contents = (
                 value: patch === "Node" ? { ELEMENT_NODE: -1 } : function*() {}
               })
             }, patch)
-            const result = yield* page.readHtml().pipe(
+            const [result, resultShadow] = yield* Effect.all([
+              page.readHtml(),
+              page.readHtml({ includeShadow: true })
+            ]).pipe(
               Effect.ensuring(
                 page.evaluateInMainWorld(() => {
                   ;(globalThis as unknown as { restoreHtmlTraversal: () => void }).restoreHtmlTraversal()
@@ -5280,6 +5284,7 @@ export const contents = (
               )
             )
             assert.strictEqual(result, expected)
+            assert.strictEqual(resultShadow, expectedShadow)
           }), timeout)
       }
 
