@@ -525,8 +525,9 @@ const paymentFrame = Effect.fn("paymentFrame")(function*(page: Page.Page) {
 `isEditable` reads the same state as `toBeEditable`: a text or settable input, textarea, or
 contenteditable element must be enabled and not read-only. Hidden or inert elements can still read true.
 Other kinds, including selects and ARIA-only textboxes, read false; Playwright accepts more kinds and
-throws for unsupported elements. Native read-only state and the element's `aria-readonly="true"` prevent
-editing; ARIA tokens are case-sensitive. Contenteditable follows the browser’s `isContentEditable`
+throws for unsupported elements. The `readonly` attribute on a textarea, or on a text, number, date, or time
+input, and the element's `aria-readonly="true"` prevent editing; as in HTML, `readonly` doesn't apply to a
+`color` or `range` input, which stays editable; ARIA tokens are case-sensitive. Contenteditable follows the browser’s `isContentEditable`
 property; WebKit can report false for hidden or inert contenteditable elements.
 
 ```ts

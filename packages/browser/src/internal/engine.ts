@@ -2882,6 +2882,9 @@ export function engine(render: (root: SnapNode) => string) {
 
   const SET = new Set(["date", "datetime-local", "month", "week", "time", "color", "range"])
 
+  /** Input types the readonly attribute applies to; it doesn't stop a color or range input changing. */
+  const READONLY_APPLIES = new Set([...TYPED, "date", "datetime-local", "month", "week", "time"])
+
   const settable = (element: Element): element is HTMLInputElement =>
     element instanceof HTMLInputElement && SET.has(element.type)
 
@@ -2913,7 +2916,8 @@ export function engine(render: (root: SnapNode) => string) {
 
   /** The Editable predicate: enabled, not read-only, and an editable kind (CONCEPTS.md §8). */
   const readOnly = (element: Element): boolean =>
-    ((element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement) && element.readOnly) ||
+    (element instanceof HTMLTextAreaElement && element.readOnly) ||
+    (element instanceof HTMLInputElement && READONLY_APPLIES.has(element.type) && element.readOnly) ||
     dom.getAttribute(element, "aria-readonly") === "true"
 
   const CHECKABLE_ROLES = new Set([

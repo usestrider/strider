@@ -158,7 +158,8 @@ authentication route leaves the cache alone.
 
 - On Chromium, the setting is confirmed before the route's declaration returns, unless a navigation is under way in
   the page or a dialog is open on it. Then it is sent before the declaration returns, and the page has it from the
-  new document's commit or the dialog's close.
+  dialog's close, or shortly after the new document commits. A route added while the page is navigating may not keep
+  that new document's earliest requests out of the cache; add the route before navigating to be sure.
 - On Firefox, a dedicated worker's requests still use the cache.
 - On Firefox, while a context's route is in force, a popup that another context opens may send its first requests
   past the cache, before it gets its own context's setting.
