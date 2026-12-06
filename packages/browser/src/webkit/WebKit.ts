@@ -115,7 +115,7 @@ export interface ConnectOptions extends Browser.ConnectOptions {
  * exit event within the remaining launch deadline. If no exit is observed, refusal retains the access error.
  * A child exit observed during startup fails with `ProcessExited`, with an exit code when available and stderr
  * collected within that same deadline. Explicit ownership and access refusals use `ConnectionFailed`'s `refused`
- * stage. Both errors explain the applicable launch requirements
+ * stage. `ProcessExited` and `ConnectionFailed` explain the applicable launch requirements
  * and the attach alternative. Use `layerAttach` with an externally managed inspector HTTP endpoint when launch
  * ownership cannot be verified.
  *

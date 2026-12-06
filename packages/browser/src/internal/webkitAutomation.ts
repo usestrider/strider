@@ -17,6 +17,7 @@
  * - **The port.** A browser told a port that's taken keeps running without its server, saying so on stderr; the
  *   launch tries another.
  */
+import * as Context from "effect/Context"
 import * as Data from "effect/Data"
 import * as Deferred from "effect/Deferred"
 import * as Duration from "effect/Duration"
@@ -25,7 +26,7 @@ import * as Exit from "effect/Exit"
 import * as FileSystem from "effect/FileSystem"
 import * as Option from "effect/Option"
 import type * as PlatformError from "effect/PlatformError"
-import type * as ChildProcessSpawner from "effect/process/ChildProcessSpawner"
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner"
 import * as Random from "effect/Random"
 import * as Schedule from "effect/Schedule"
 import * as Scope from "effect/Scope"
@@ -693,9 +694,17 @@ export const start: (
     }, "check the options")
   }
   const scope = yield* Effect.scope
-  const context = yield* Effect.context<
-    FileSystem.FileSystem | ChildProcessSpawner.ChildProcessSpawner | SocketConnector.SocketConnector
-  >()
+  // Only the platform's services, for every process started later: a process starts under the operation that starts
+  // it, such as `newContext`, never the launch's, whose deadline has passed by then
+  const context = Context.pick(
+    FileSystem.FileSystem,
+    ChildProcessSpawner.ChildProcessSpawner,
+    SocketConnector.SocketConnector
+  )(
+    yield* Effect.context<
+      FileSystem.FileSystem | ChildProcessSpawner.ChildProcessSpawner | SocketConnector.SocketConnector
+    >()
+  )
   // The pages open are announced as `Envelope.enable` asks: each process announces its own as it starts
   const pages = yield* Envelope.makeEndpoint(Effect.void)
   const processes = new Map<string, Process>()

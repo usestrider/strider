@@ -185,6 +185,7 @@ export const launch = Effect.fnUntraced(function*(options: Options) {
     environment: options.env
   })
   const deadline = yield* Launch.deadlineOf(options.timeout)
+  yield* Launch.waiting("Firefox to report its WebDriver BiDi endpoint")
   const listening = yield* launched.stderrLine(/WebDriver BiDi listening on (ws:\/\/\S+)/).pipe(
     BrowserClock.timeoutOn(BrowserClock.live, BrowserClock.millisLeft(BrowserClock.live, deadline)),
     Effect.map(Option.flatten),
@@ -203,5 +204,6 @@ export const launch = Effect.fnUntraced(function*(options: Options) {
       Launch.fail(new Browser.ConnectionFailed({ stage: "refused", hint: error.message }), "connect")
     )
   )
+  yield* Launch.waiting("Firefox to start its WebDriver BiDi session")
   return { launched, transport }
 }, (effect, options) => Launch.span("Firefox.launch", options)(effect))

@@ -186,7 +186,9 @@ layer(NodeServices.layer, { excludeTestServices: true, timeout })((it) => {
               yield* adapter.removeUserContext(created.value)
             }
             assert.isTrue(Exit.isFailure(created), "an inherited fractional scale must be refused")
-            const error = Option.getOrUndefined(Exit.findErrorOption(created))
+            const error = Option.getOrUndefined(
+              Exit.findErrorOption(created).pipe(Option.filter((error) => error instanceof Adapter.AdapterError))
+            )
             assert.strictEqual(error?.reason._tag, "Unsupported")
             if (error?.reason._tag === "Unsupported") {
               assert.strictEqual(error.reason.capability, "emulation.viewport.deviceScaleFactor")
@@ -244,7 +246,9 @@ layer(NodeServices.layer, { excludeTestServices: true, timeout })((it) => {
             }))
             if (Exit.isFailure(created)) {
               assert.strictEqual(launches, 0, "refused before launching a context process")
-              const error = Option.getOrUndefined(Exit.findErrorOption(created))
+              const error = Option.getOrUndefined(
+                Exit.findErrorOption(created).pipe(Option.filter((error) => error instanceof Adapter.AdapterError))
+              )
               assert.strictEqual(error?.reason._tag, "Unsupported")
               if (error?.reason._tag === "Unsupported") {
                 assert.strictEqual(error.reason.capability, "emulation.viewport.deviceScaleFactor")

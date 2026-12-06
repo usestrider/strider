@@ -4642,7 +4642,7 @@ describe("CDP context publication", () => {
       const resumeRelease = yield* Deferred.make<void>()
       const disposalWriting = yield* Deferred.make<void>()
       const resumeDisposalWrite = yield* Deferred.make<void>()
-      let initializationFailure: Adapter.AdapterError | undefined
+      let initializationFailure: Adapter.AdapterError | Deadline.Timeout | undefined
       const sent: Array<string> = []
       let createdId: Adapter.Fact & { readonly _tag: "UserContextAdded" } | undefined
       yield* Effect.gen(function*() {

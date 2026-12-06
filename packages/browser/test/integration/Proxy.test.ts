@@ -293,7 +293,7 @@ describe("stock WebKit proxy feasibility", () => {
                 }),
                 acceptInsecureCerts: false
               }).pipe(Effect.flip)
-              assert(refused.reason._tag === "Unsupported")
+              assert("reason" in refused && refused.reason._tag === "Unsupported", String(refused))
               assert.strictEqual(refused.reason.capability, "userContexts.proxy.credentials")
               const context = mode === "environment"
                 ? yield* adapter.createUserContext({ proxy: Option.none(), acceptInsecureCerts: true })

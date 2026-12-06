@@ -61,6 +61,7 @@ import * as Guarded from "./guarded.ts"
 import * as Handles from "./handles.ts"
 import * as Handoff from "./handoff.ts"
 import * as InitScripts from "./initScripts.ts"
+import * as Launch from "./launch.ts"
 import * as Model from "./model.ts"
 import * as Navigation from "./navigation.ts"
 import * as Operation from "./operation.ts"
@@ -1210,7 +1211,7 @@ export const layerLaunched = <E, R>(
   refuseDefault?: (options: UserContext.Options) => Reason.Unsupported | undefined
 ): Layer.Layer<
   Browser.Browser,
-  E | UserContext.UserContextError | Deadline.Timeout,
+  E | Browser.BrowserError | UserContext.UserContextError | Deadline.Timeout,
   Exclude<R, Scope.Scope>
 > =>
   Layer.effect(BrowserService.Browser)(Effect.gen(function*() {
@@ -1230,17 +1231,21 @@ export const layerLaunched = <E, R>(
     // connection, and the default context's configuration. A launch that fails closes the browser it started
     return yield* Effect.gen(function*() {
       const record = yield* Operation.record
-      return yield* record.bound(Effect.gen(function*() {
-        const { browser, scope } = yield* build((sink) => connect(sink, proxy))
-        if (defaultContext !== undefined) {
-          // In the browser's scope, which closes as the layer's does
-          yield* configureDefault.get(browser)!(rest).pipe(
-            Scope.provide(scope),
-            Effect.onError((cause) => Scope.close(scope, Exit.failCause(cause)))
-          )
-        }
-        return browser
-      }))
+      return yield* Launch.bound(
+        record,
+        Effect.gen(function*() {
+          const { browser, scope } = yield* build((sink) => connect(sink, proxy))
+          if (defaultContext !== undefined) {
+            yield* Launch.waiting("the default context's configuration")
+            // In the browser's scope, which closes as the layer's does
+            yield* configureDefault.get(browser)!(rest).pipe(
+              Scope.provide(scope),
+              Effect.onError((cause) => Scope.close(scope, Exit.failCause(cause)))
+            )
+          }
+          return browser
+        })
+      )
     }).pipe(Operation.named("Browser.launch"))
   }))
 
@@ -1252,7 +1257,9 @@ const build = Effect.fnUntraced(function*<E, R>(
   const outer = yield* Effect.scope
   const inner = yield* Scope.fork(outer)
   return yield* Effect.gen(function*() {
-    const { sink, attach, closing } = yield* Model.make().pipe(Scope.provide(inner))
+    // The model outlives the launch: its fold keeps the context it's made in, for every step it applies and the
+    // handlers those run, so it's made with no operation or deadline of the launch's
+    const { sink, attach, closing } = yield* Model.make().pipe(Scope.provide(inner), Operation.detached)
     yield* Effect.addFinalizer(() => closing)
     const adapter = yield* connect(sink).pipe(Scope.provide(inner))
     const model = yield* attach(adapter).pipe(Scope.provide(inner))

@@ -24,6 +24,7 @@ import type * as Stream from "effect/Stream"
 import type * as SubscriptionRef from "effect/SubscriptionRef"
 import type * as Browser from "../Browser.ts"
 import type * as ConsoleMessage from "../ConsoleMessage.ts"
+import type * as Deadline from "../Deadline.ts"
 import type * as Dialog from "../Dialog.ts"
 import type * as Download from "../Download.ts"
 import type * as MonotonicInstant from "../MonotonicInstant.ts"
@@ -1173,9 +1174,13 @@ export interface AdapterConnection {
   readonly closeBrowser: () => Effect.Effect<void, AdapterError>
 
   // Contexts and pages
+  /**
+   * Creates a context. A backend that starts a browser process for it, as stock WebKit's launch does, fails with
+   * the calling operation's `Timeout` when that process is still starting at its deadline.
+   */
   readonly createUserContext: (
     options: UserContextOptions
-  ) => Effect.Effect<UserContext.Id, AdapterError>
+  ) => Effect.Effect<UserContext.Id, AdapterError | Deadline.Timeout>
   /**
    * Removes a context, returning once the browser has answered; its end, after its pages', is `UserContextRemoved`,
    * which L1 waits for (`Model.remove`). A second call while the removal is under way does nothing.

@@ -46,7 +46,7 @@ describe("launch deadline", () => {
         const [services, at] = yield* Effect.gen(function*() {
           const at = Option.getOrThrow(yield* Deadline.CurrentDeadline)
           return [yield* Layer.build(backends[2]![1]), at] as const
-        }).pipe(Deadline.within("5 seconds"))
+        }).pipe(Deadline.within("3 seconds"))
         // Wait for the launch budget to end before beginning an independent operation.
         yield* BrowserClock.sleep(BrowserClock.millisLeft(BrowserClock.live, at))
         yield* Browser.newContext().pipe(Effect.provide(services), Deadline.within("5 seconds"))

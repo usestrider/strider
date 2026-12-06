@@ -114,6 +114,7 @@ export const launch: (
     environment: options.env
   })
   const transport = yield* Transport.pipe(launched.handle)
+  yield* Launch.waiting("the browser to answer over its pipe")
   return { launched, transport }
 }, (effect, options) => Launch.span("Chromium.launch", options)(effect))
 
@@ -137,6 +138,7 @@ export const launchWithPort = Effect.fnUntraced(function*(
     environment: options.env
   })
   const deadline = yield* Launch.deadlineOf(options.timeout)
+  yield* Launch.waiting("the browser to write DevToolsActivePort")
   const active = yield* DevToolsActivePort.read(userDataDir, {
     previous,
     timeout: BrowserClock.millisLeft(BrowserClock.live, deadline),
@@ -155,5 +157,6 @@ export const launchWithPort = Effect.fnUntraced(function*(
       Launch.fail(new Browser.ConnectionFailed({ stage: "refused", hint: error.message }), "connect")
     )
   )
+  yield* Launch.waiting("the browser to answer over its WebSocket")
   return { launched, transport }
 }, (effect, options) => Launch.span("Chromium.launch", options)(effect))

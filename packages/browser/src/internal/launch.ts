@@ -388,6 +388,40 @@ export const spawn = Effect.fnUntraced(function*(
   } satisfies Launched
 })
 
+/** A launch's known outcome, by its operation: the failure its deadline gives way to, such as a browser's exit. */
+const decided = new WeakMap<Operation.Record, Effect.Effect<LaunchError>>()
+
+/** What each launch operation waits for now. */
+const waits = new WeakMap<Operation.Record, string>()
+
+/** Notes on the launch operation, if any, what the launch waits for now, so its `Timeout` says where it stopped. */
+export const waiting = (what: string): Effect.Effect<void> =>
+  Effect.map(Operation.current, (record) => {
+    if (Option.isNone(record)) return
+    waits.set(record.value, what)
+    record.value.observe(`Waiting for ${what}`)
+  })
+
+/**
+ * Runs `self`, a launch, as the operation `record` until its deadline. A launch whose browser exited before then,
+ * still collecting its stderr when the deadline passes, fails with that exit, its stderr as collected by then; any
+ * other fails with the operation's `Timeout`, its hint naming the wait it stopped in.
+ */
+export const bound = <A, E, R>(
+  record: Operation.Record,
+  self: Effect.Effect<A, E, R>
+): Effect.Effect<A, E | LaunchError | Deadline.Timeout, R> =>
+  record.bound(
+    self,
+    () => Option.map(Option.fromUndefinedOr(waits.get(record)), (what) => `The launch was waiting for ${what}`)
+  ).pipe(
+    Effect.catchIf(
+      (error): error is Deadline.Timeout =>
+        Deadline.isTimeout(error) && error.diagnostics.operationId === record.id && decided.has(record),
+      () => Effect.flatMap(decided.get(record)!, Effect.fail)
+    )
+  )
+
 /** A live deadline `timeout` from now, which a test gives a launch's readiness waits in place of the operation's. */
 export const readinessDeadline = (timeout: Duration.Input): MonotonicInstant.MonotonicInstant =>
   (BrowserClock.live.now() +
@@ -432,18 +466,22 @@ export const notReady = Effect.fnUntraced(function*(
   const running = yield* launched.handle.isRunning.pipe(Effect.orElseSucceed(() => false))
   if (running) return yield* unanswered(description)
   const code = yield* launched.handle.exitCode.pipe(Effect.option)
+  const exited = Effect.map(launched.stderrTail, (stderrTail) =>
+    new Browser.BrowserError({
+      reason: new Browser.ProcessExited({
+        code: Option.map(code, (code) => code as number),
+        stderrTail,
+        hint: `The browser exited before it was ready; its stderr is in stderrTail. ${description}`
+      }),
+      diagnostics: diagnostics("connect")
+    }))
+  // The exit is known: if the operation's deadline passes while stderr drains, the launch fails with it
+  const record = yield* Operation.current
+  if (Option.isSome(record)) decided.set(record.value, exited)
   // Exit can precede pipe EOF, but descendants can keep stderr open indefinitely. Drain only within the
   // readiness budget that remains; an expired budget takes the collected tail immediately, with no grace delay.
   // Timing out or interrupting this wait leaves collection owned by the launch scope.
   const remaining = BrowserClock.millisLeft(BrowserClock.live, deadline)
   if (remaining > 0) yield* launched.stderrDone.pipe(BrowserClock.timeoutOn(BrowserClock.live, remaining))
-  const stderrTail = yield* launched.stderrTail
-  return yield* fail(
-    new Browser.ProcessExited({
-      code: Option.map(code, (code) => code as number),
-      stderrTail,
-      hint: `The browser exited before it was ready; its stderr is in stderrTail. ${description}`
-    }),
-    "connect"
-  )
+  return yield* Effect.flatMap(exited, Effect.fail)
 })

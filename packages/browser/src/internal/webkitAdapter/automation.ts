@@ -9,6 +9,7 @@ import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Option from "effect/Option"
 import * as Schedule from "effect/Schedule"
+import * as Deadline from "../../Deadline.ts"
 import * as Protocol from "../../protocol/Protocol.ts"
 import * as L1Target from "../../Target.ts"
 import type * as UserContext from "../../UserContext.ts"
@@ -441,7 +442,12 @@ export const createUserContextLaunched = Effect.fnUntraced(
       deviceScaleFactor: scale
     }).pipe(
       Effect.mapError((error) =>
-        new Adapter.AdapterError({ reason: { _tag: "Unsupported", capability: "userContexts", hint: error.message } })
+        // A process still starting at the deadline of the operation that starts it is that operation's Timeout
+        Deadline.isTimeout(error)
+          ? error
+          : new Adapter.AdapterError({
+            reason: { _tag: "Unsupported", capability: "userContexts", hint: error.message }
+          })
       )
     )
     const entry: ContextEntry = {
