@@ -38,8 +38,10 @@ operation resolves its target again afterward.
 
 By default, a handler can run any number of times, and its triggering check waits for the overlay to disappear
 afterward. Use a positive integer invocation limit, or skip disappearance waiting for a trigger that stays visible.
-A handler that skips it runs once per action attempt, or once per assertion, rather than before every check: an
-action runs it again only when its last check before input found the target not ready:
+A handler that skips it runs at most once per action attempt and once per assertion check, rather than before every
+check. An action runs it again when it tries again: its last check before input found the target not ready, or its
+input guard stopped the gesture before the page saw it. An assertion's check after the callback runs without it, and a
+later check runs it again if its trigger is visible:
 
 ```ts
 import { Page } from "@usestrider/browser"
