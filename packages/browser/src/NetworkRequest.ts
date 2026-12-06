@@ -234,8 +234,25 @@ export const Method = Schema.Literals(
  *
  * **Details**
  *
- * A request's or response's `headerFields` lists one for each field, in the order sent, a name sent more than once
- * once for each time.
+ * A request's or response's `headerFields` lists them in the order and grouping the browser reports, a value it
+ * joined with a newline split into a field per line. A browser can report a field sent more than once as one
+ * value already joined with `, `, which is then one `HeaderField`.
+ *
+ * **Example** (Listing the cookies a response set)
+ *
+ * ```ts import.meta.vitest
+ * import { NetworkResponse, Page } from "@usestrider/browser"
+ * import { Effect } from "effect"
+ *
+ * const cookiesSet = Effect.fn("cookiesSet")(function*(page: Page.Page) {
+ *   const document = yield* NetworkResponse.next(page, { url: "https://example.com/" })
+ *   yield* page.goto("https://example.com/")
+ *   const { headerFields } = yield* document
+ *   return headerFields.filter(({ name }) => name.toLowerCase() === "set-cookie").map((
+ *     { value }
+ *   ) => value)
+ * })
+ * ```
  *
  * @stability unstable
  * @category models
@@ -251,10 +268,11 @@ export class HeaderField extends Schema.Class<HeaderField>("@usestrider/browser/
  *
  * **Details**
  *
- * `headerFields` lists the header fields in order, a name sent more than once once for each time, in the case
- * the browser reports. `headers` is the same fields as one value per lower-cased name: a name's values joined in
- * order, with a newline for `Set-Cookie`, whose values can hold commas, and with `, ` otherwise. WebKit reports a
- * repeated request field as one value, joined with `, `, which stays one field.
+ * `headerFields` lists the header fields in the order and grouping the browser reports, names in the case
+ * reported, a value the browser joined with a newline split into a field per line. Firefox and WebKit can report
+ * a field sent more than once as one value already joined with `, `, which stays one field. `headers` is the same
+ * fields as one value per lower-cased name: a name's values joined in order, with a newline for `Set-Cookie`,
+ * whose values can hold commas, and with `, ` otherwise.
  *
  * `initiator` is what made the request, and `cause` how it started, `None` where the browser reported nothing: a
  * request a route paused on Chromium before Chromium reported it has none.

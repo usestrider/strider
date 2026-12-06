@@ -11,7 +11,7 @@
       "url": "/docs/api/browser/NetworkResponse#NetworkResponse"
     }
   ],
-  "notes": "`headerFields` lists each field as the browser reports it, in order, a repeated name once per time; WebKit reports repeats joined, and only its Set-Cookie is split back into a field per cookie.",
+  "notes": "`headerFields` lists the fields in the order and grouping the browser reports: Chromium's order as received only from HTTP/1 header text; Firefox and WebKit can report a repeated field already joined, and only WebKit's Set-Cookie is split back into a field per cookie.",
   "capabilities": [],
   "audit": {
     "sources": [

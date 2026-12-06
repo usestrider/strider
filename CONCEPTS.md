@@ -232,7 +232,7 @@ interface RequestSnapshot {
     | { _tag: "Script"; stackTrace: Array<StackFrame> }  // innermost first, 1-based
     | { _tag: "Preflight" } | { _tag: "Other" }>
   readonly method: HttpMethod; readonly url: Url; readonly headers: Headers   // classified values are Redacted
-  readonly headerFields: ReadonlyArray<{ name: string; value: string }>   // in order, a repeated name once per time; headers joins them
+  readonly headerFields: ReadonlyArray<{ name: string; value: string }>   // in the order and grouping the browser reports; headers joins them
   readonly resourceType: ResourceType
 }
 interface ResponseSnapshot {
