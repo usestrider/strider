@@ -190,6 +190,12 @@ export const commit = (
   }
   state.documents.set(document.id, document)
   state.documentsByLoader.set(snapshot.loaderId, document)
+  // A body stream of its request waits for it (`settled`)
+  const committed = state.commits.get(snapshot.loaderId)
+  if (committed !== undefined) {
+    state.commits.delete(snapshot.loaderId)
+    Deferred.doneUnsafe(committed, Effect.void)
+  }
   frame.document = document
   state.buffer.emit({
     _tag: "DocumentCommitted",

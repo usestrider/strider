@@ -160,9 +160,10 @@ const attached = (state: State, parent: TargetEntry | undefined, params: Target.
       const target = newTarget(state, kind, info, session, frame?.page ?? parentPage, frame)
       state.targets.set(session, target)
       state.targetsById.set(info.targetId, target)
-      if (frame !== undefined) frame.owner = target
-      // Its document's request, started on its parent's session, finishes on its own
-      handOver(state, target)
+      if (frame !== undefined) {
+        frame.owner = target
+        handOver(state, frame)
+      }
       state.control.sync(session, gate(state, target, target.page, params.waitingForDebugger, false))
       return
     }
@@ -221,6 +222,12 @@ export const ended = (state: State, session: ProtocolClient.Session, reason: Pro
   release(target)
   interceptsWritten(target)
   target.proxyAuth?.clear()
+  // An out-of-process frame that ended moved back into its parent's process, which now owns it and its document
+  const frame = target.kind === "iframe" ? target.frame : undefined
+  if (frame !== undefined && !frame.removed && frame.parent !== undefined) {
+    frame.owner = frame.parent.owner
+    handOver(state, frame)
+  }
   for (const [key, pending] of state.pendingAttribution) {
     if (pending.target === target) dropPending(state, key, true)
   }
@@ -260,12 +267,6 @@ export const ended = (state: State, session: ProtocolClient.Session, reason: Pro
       if (page !== undefined && why !== undefined) {
         endPage(state, page, why, `cdp: the page's session ended (${reason.why})`)
       }
-      return
-    }
-    case "iframe": {
-      // The frame moved back into its parent's process, which now owns it
-      const frame = target.frame
-      if (frame !== undefined && !frame.removed && frame.parent !== undefined) frame.owner = frame.parent.owner
       return
     }
     default:

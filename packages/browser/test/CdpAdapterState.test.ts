@@ -4390,7 +4390,8 @@ describe("CDP document handover authentication lifetime", () => {
         session: { ...session, key: "child" } as ProtocolClient.Session,
         proxyAuth: undefined
       }
-      Network.handOver(state, child)
+      frame.owner = child
+      Network.handOver(state, frame)
       handlers.apply("Network.loadingFinished", { requestId: "R1", timestamp: 1, encodedDataLength: 10 }, {
         state,
         target: child

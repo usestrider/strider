@@ -2,4 +2,4 @@
 "@usestrider/browser": patch
 ---
 
-On Chromium, a response body read for a cross-site iframe's document now completes. Chromium starts that request on the parent page's session and finishes it on the iframe's own, which alone can return the body; Strider kept it on the parent's, so `NetworkResponse.next` with a body decoder, and reading or streaming the body, waited until it timed out.
+On Chromium, a cross-site iframe's document body can be read, decoded, and streamed. Chromium moves a frame's document request between sessions as the frame changes process: it starts the request on the parent page's session and finishes it on the iframe's own once that iframe's target attaches, or the reverse when the iframe navigates back to its parent's site. Strider kept the request on the session it started on, so a body read waited until its deadline. The request now follows the frame to the session that ends it, and a body stream of a frame's document starts once the document has committed, when the session that has the body can answer for it.

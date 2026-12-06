@@ -184,17 +184,27 @@ const dropCarried = (state: State, networkId: string) => {
   state.buffer.later(carryIntercepts(state, carried.target).pipe(Effect.ignore))
 }
 
+/**
+ * A request's proxy-authentication records end with it: those of the target it ends on, and of the targets its
+ * current hop was sent and paused on, which a handover to another session leaves behind.
+ */
+const dropProxyAuth = (target: TargetEntry, request: RequestEntry | undefined, requestId: string) => {
+  for (const holder of new Set([target, request?.attribution.target, request?.attribution.pausedOn])) {
+    for (const [id, auth] of holder?.proxyAuth ?? []) {
+      if (auth.networkId === requestId) holder!.proxyAuth!.delete(id)
+    }
+  }
+}
+
 /** Ends a request as failed, as the browser's `Network.loadingFailed` reports it; a request already ended stays so. */
 const fail = (state: State, target: TargetEntry, requestId: string, errorText: string, canceled: boolean) => {
   dropCarried(state, requestId)
   dropPending(state, requestKey(target, requestId))
   state.credentialsAttempted.get(credentialsScope(target))?.delete(requestId)
   state.answeredLocally.delete(requestKey(target, requestId))
-  for (const [id, auth] of target.proxyAuth ?? []) {
-    if (auth.networkId === requestId) target.proxyAuth!.delete(id)
-  }
   const routed = state.routeFailed.delete(requestKey(target, requestId))
   const request = state.requests.get(requestKey(target, requestId))
+  dropProxyAuth(target, request, requestId)
   if (request === undefined || Deferred.isDoneUnsafe(request.finished)) return
   request.frame?.page.context.requestTiming?.delete(request.hop)
   request.frame?.page.context.requestSizes?.delete(request.hop)
@@ -434,10 +444,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       dropPending(state, requestKey(target, params.requestId))
       state.credentialsAttempted.get(credentialsScope(target))?.delete(params.requestId)
       state.answeredLocally.delete(requestKey(target, params.requestId))
-      for (const [id, auth] of target.proxyAuth ?? []) {
-        if (auth.networkId === params.requestId) target.proxyAuth!.delete(id)
-      }
       const request = state.requests.get(requestKey(target, params.requestId))
+      dropProxyAuth(target, request, params.requestId)
       // A request the next commit already ended stays failed
       if (request === undefined || Deferred.isDoneUnsafe(request.finished)) return
       const sizes = request.frame?.page.context.requestSizes?.get(request.hop)
@@ -556,38 +564,52 @@ const bodyStreamed = (state: State, request: RequestEntry) => {
   return owner !== undefined && state.bodyStreams.has(owner)
 }
 
-const countStreamers = (state: State, session: ProtocolClient.Session, by: number) => {
-  const count = (state.streaming.get(session) ?? 0) + by
-  if (count <= 0) state.streaming.delete(session)
-  else state.streaming.set(session, count)
-}
-
 /**
- * Moves an out-of-process frame's document request to the frame's own session as Chromium attaches it. Chromium
- * starts the request, and reports its response, on the session of the frame's parent; once the frame's target
- * attaches, the rest of its events (`Network.dataReceived`, `Network.loadingFinished`, `Network.loadingFailed`)
- * come on the frame's session, and only that session has its body. The document's other requests stay where they
- * are: they are its parent's, or an earlier document's.
+ * Moves a frame's unfinished document request to the session that owns the frame now, as the frame moves between
+ * processes. Chromium starts an out-of-process frame's document request, and reports its response, on its parent's
+ * session; once the frame's target attaches, the rest of its events (`Network.dataReceived`,
+ * `Network.loadingFinished`, `Network.loadingFailed`) come on the frame's session, which alone has its body. A frame
+ * that rejoins its parent's process does the reverse: its target detaches, and the parent's session ends the
+ * request. The frame's other requests stay where they are: they are its parent's, or an earlier document's.
  */
-export const handOver = (state: State, to: TargetEntry) => {
-  const frame = to.frame
-  if (frame === undefined) return
+export const handOver = (state: State, frame: FrameEntry) => {
+  const to = frame.owner
   for (const [key, request] of Array.from(state.requests)) {
     if (
       request.frame !== frame || request.target === to || request.resourceType !== "document" ||
       Deferred.isDoneUnsafe(request.finished)
     ) continue
-    const from = request.target
     state.requests.delete(key)
     state.requests.set(requestKey(to, request.requestId), request)
     request.target = to
-    const streamers = request.streamers ?? 0
-    if (streamers > 0) {
-      countStreamers(state, from.session, -streamers)
-      countStreamers(state, to.session, streamers)
-    }
   }
 }
+
+/**
+ * Waits until a frame's document request can't move to another session (`handOver`): once its document commits,
+ * on the session that owns the frame then, or once it ends. Until then, the session it is on stops answering for
+ * it as Chromium hands it over, and the one it goes to answers only once it has committed the document. A page's
+ * own document doesn't move.
+ */
+const settled = (state: State, request: RequestEntry) =>
+  Effect.suspend(() => {
+    if (
+      request.resourceType !== "document" || request.frame?.parent === undefined ||
+      state.documentsByLoader.has(request.requestId) || Deferred.isDoneUnsafe(request.finished)
+    ) return Effect.void
+    let committed = state.commits.get(request.requestId)
+    if (committed === undefined) {
+      committed = Deferred.makeUnsafe<void>()
+      state.commits.set(request.requestId, committed)
+    }
+    return Deferred.await(committed).pipe(
+      Effect.raceFirst(Effect.exit(Deferred.await(request.finished))),
+      Effect.asVoid,
+      Effect.ensuring(Effect.sync(() => {
+        if (Deferred.isDoneUnsafe(request.finished)) state.commits.delete(request.requestId)
+      }))
+    )
+  })
 
 /**
  * A hop's body as Chromium receives it: what it has buffered, then each `Network.dataReceived` chunk, until the
@@ -604,7 +626,9 @@ export const responseBodyChunks = (
         Kit.unsupported("body.redirect", "A redirect's body isn't kept; only the last hop's is")
       )
     }
+    yield* settled(state, request)
     if (Deferred.isDoneUnsafe(request.finished)) return Stream.fromEffect(responseBody(state, hop))
+    const session = request.target.session
     const queue = yield* Queue.unbounded<Uint8Array, Adapter.AdapterError | Cause.Done>()
     // Chunks that come before the command's reply follow what it buffered
     const early: Array<string> = []
@@ -620,20 +644,17 @@ export const responseBodyChunks = (
       listeners.delete(listen)
       if (listeners.size === 0 && request.chunks === listeners) request.chunks = undefined
     }
-    countStreamers(state, request.target.session, 1)
-    request.streamers = (request.streamers ?? 0) + 1
+    state.streaming.set(session, (state.streaming.get(session) ?? 0) + 1)
     yield* Effect.addFinalizer(() =>
       Effect.sync(() => {
         unlisten()
-        // Counted under the session the request is on now, which a handover can have changed
-        countStreamers(state, request.target.session, -1)
-        request.streamers = request.streamers! - 1
+        const count = (state.streaming.get(session) ?? 1) - 1
+        if (count === 0) state.streaming.delete(session)
+        else state.streaming.set(session, count)
       })
     )
     const { bufferedData } = yield* Kit.protocol(
-      Network.streamResourceContent({ requestId: request.requestId as Network.RequestId }).pipe(
-        Protocol.on(request.target.session)
-      )
+      Network.streamResourceContent({ requestId: request.requestId as Network.RequestId }).pipe(Protocol.on(session))
     )
     const buffered = decode(bufferedData)
     // Chromium buffers what came before only where it keeps bodies in the renderer: where they're also kept to

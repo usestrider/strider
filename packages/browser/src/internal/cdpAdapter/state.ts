@@ -325,8 +325,6 @@ export interface RequestEntry {
    * listener per reader, each removed when its reader ends.
    */
   chunks?: Set<(data: string) => void> | undefined
-  /** How many readers stream its body, each counted in `State.streaming` under its target's session. */
-  streamers?: number | undefined
   /** Bytes `Network.dataReceived` reported without them, on a page whose bodies are streamed. */
   receivedBytes?: number | undefined
   /** `Network.requestServedFromCache` came for the current hop: `responseReceived` doesn't say so. */
@@ -480,6 +478,8 @@ export interface State extends Kit.Ending {
   readonly pendingAttribution: Map<string, Attribution>
   /** How many bodies each session is streaming, whose `Network.dataReceived` events are kept for them. */
   readonly streaming: Map<ProtocolClient.Session, number>
+  /** Commits a frame's document body stream waits for, by loader id, until the document commits or its request ends. */
+  readonly commits: Map<string, Deferred.Deferred<void>>
   /**
    * The pages whose response bodies a collection streams, and the contexts whose service and shared workers' it
    * does, whose `Network.dataReceived` events are counted (`streamOwner`).
@@ -600,6 +600,7 @@ export const make = (options: {
     }),
     pendingAttribution: new Map(),
     streaming: new Map(),
+    commits: new Map(),
     bodyStreams: new Set(),
     credentialsAttempted: new Map(),
     earlyHeaders: new Map(),
