@@ -29,6 +29,30 @@ The failure's `canceled` is also an `Option`. Chromium and WebKit return their r
 establish cancellation. Error text varies by browser and is not a portable error code. The capability table
 reports this limitation under `network.failure`.
 
+## Blocked requests
+
+A request the browser refuses before sending it, as a script the page's content security policy doesn't allow or a
+plain HTTP script on an HTTPS page, ends differently on each browser. Chromium reports the request and fails it
+with the reason it gives for the block, `csp` or `mixed-content`:
+
+```ts
+import { NetworkRequestEnd, Page } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const blockedScript = Effect.fn("blockedScript")(function*(page: Page.Page) {
+  const url = "http://cdn.example.com/widget.js"
+  const ended = yield* NetworkRequestEnd.next(page, { url, end: "failed" })
+  yield* page.goto("https://app.example.com/")
+  const end = yield* ended
+  return end._tag === "Failed" ? end.failure.errorText : undefined
+})
+```
+
+Firefox and WebKit report no request for such a script at all, so a subscription to it never sees one. A frame's
+navigation the content security policy refuses fails on Chromium with the browser's error, `net::ERR_BLOCKED_BY_CSP`.
+
+## Chromium's aborted documents
+
 One failure on Chromium is Strider's, not the browser's. Chromium reports no end for a document's request when the
 next navigation commits before that document finished loading, so Strider fails the request as that navigation
 commits, with `net::ERR_ABORTED` and `canceled` `Some(true)`.

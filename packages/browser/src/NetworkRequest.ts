@@ -702,13 +702,30 @@ export class MalformedBody extends Schema.Error<MalformedBody>("@usestrider/brow
  * On BiDi it is `None`: that protocol reports error text without a cancellation flag. Error text is not a
  * portable error code and is never used to infer cancellation here.
  *
- * On Chromium, a request the browser blocks itself fails with the reason it gives for the block, such as `csp` for
- * one the page's content security policy blocks or `mixed-content` for one over plain HTTP from an HTTPS page.
- * Firefox and WebKit report no request for these blocks.
+ * On Chromium, a script the browser blocks before sending its request fails with the reason it gives for the
+ * block: `csp` for one the page's content security policy refuses, and `mixed-content` for one over plain HTTP from
+ * an HTTPS page. Firefox and WebKit report no request for such a script at all. A frame's navigation the page's
+ * content security policy refuses fails on Chromium with the browser's error, `net::ERR_BLOCKED_BY_CSP`.
  *
  * One failure is Strider's own: Chromium reports no end for a document's request that the next navigation cut off
  * by committing before that document finished loading, so the request fails as that navigation commits, with
  * `net::ERR_ABORTED` and `canceled` `Some(true)`.
+ *
+ * **Example** (Reading why a script failed to load)
+ *
+ * ```ts import.meta.vitest
+ * import { NetworkRequestEnd, Page } from "@usestrider/browser"
+ * import { Effect } from "effect"
+ *
+ * const scriptFailure = Effect.fn("scriptFailure")(
+ *   function*(page: Page.Page, url: string) {
+ *     const ended = yield* NetworkRequestEnd.next(page, { url, end: "failed" })
+ *     yield* page.goto("https://app.example.com/")
+ *     const end = yield* ended
+ *     return end._tag === "Failed" ? end.failure.errorText : undefined
+ *   }
+ * )
+ * ```
  *
  * @stability unstable
  * @category models

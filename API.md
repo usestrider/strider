@@ -1069,8 +1069,9 @@ Each module has the most specific accurate name, with a prefix only where a bare
 reads an original request observation immediately from the existing bounded hop index. `None` means pending or
 successfully finished, including HTTP error statuses and redirect hops. `Some` preserves `errorText` and
 `canceled: Option<boolean>`: Chromium and WebKit report a cancellation flag; BiDi leaves it unknown. Text alone
-does not establish cancellation. On Chromium, a request the browser blocks itself fails with its reason for the
-block, such as `csp` or `mixed-content`; Firefox and WebKit report no request for these blocks. One failure isn't the browser's: Chromium reports no end for a document's request
+does not establish cancellation. On Chromium, a script the browser blocks before sending its request fails with
+its reason for the block, `csp` or `mixed-content`, and a frame navigation the content security policy refuses
+with `net::ERR_BLOCKED_BY_CSP`; Firefox and WebKit report no request for such a script. One failure isn't the browser's: Chromium reports no end for a document's request
 that the next navigation cut off before it finished loading, so Strider fails it as that navigation commits, with
 `net::ERR_ABORTED` and `canceled` `Some(true)`. Unknown, copied/decoded, evicted, or foreign requests are `RequestUnavailable`.
 Owner or connection loss takes precedence even over a completed failure; save a returned value for later use.
