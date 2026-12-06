@@ -348,7 +348,7 @@ export interface ResponseChange {
  * forbidden request headers of the Fetch standard, any `Sec-` or `Proxy-` header, and a method override naming
  * `CONNECT`, `TRACE` or `TRACK`. The request keeps the browser's value, and the routes below see that value too. A
  * continued request's `Cookie` is the context's cookies as they are when it goes, so a cookie the route set through
- * `page.context.cookies` is sent; to send other cookies, set them there.
+ * `page.context.cookies` is sent (on Firefox, see Gotchas); to send other cookies, set them there.
  *
  * A request header the change sets or removes carries to each later hop of the request's redirects, applied to the
  * headers the browser sends that hop. The headers the change leaves alone follow the browser's redirect rules: a
@@ -364,6 +364,9 @@ export interface ResponseChange {
  * (`interception.redirects`). On Firefox, a 301, 302, 303, 307 or 308 with a `Location` that a `redirect: "manual"`
  * fetch doesn't follow looks like one it follows, so after a header change on such a request the page keeps pausing
  * every request until it closes or the request history lets the request go.
+ *
+ * On Firefox, a request whose headers the change alters sends the cookies it had when it paused: a cookie set through
+ * `page.context.cookies` while the route ran isn't sent with it.
  *
  * **Example** (Adding a header to API calls)
  *

@@ -11,13 +11,11 @@ import * as Redacted from "effect/Redacted"
 import * as BrowsingContext from "../../bidi-protocol/BrowsingContext.ts"
 import * as Input from "../../bidi-protocol/Input.ts"
 import * as Network from "../../bidi-protocol/Network.ts"
-import * as Storage from "../../bidi-protocol/Storage.ts"
 import * as NetworkRequest from "../../NetworkRequest.ts"
 import type * as NetworkResponse from "../../NetworkResponse.ts"
 import * as Protocol from "../../protocol/Protocol.ts"
 import * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
-import * as CookieUrls from "../cookieUrls.ts"
 import * as Declarations from "../declarations.ts"
 import * as Urls from "../urls.ts"
 import * as Carry from "./carry.ts"
@@ -31,7 +29,6 @@ import {
   type RequestEntry,
   type State
 } from "./state.ts"
-import { maySiteOf } from "./storage.ts"
 import * as Windows from "./windows.ts"
 
 // ── Paused requests ───────────────────────────────────────────────────────────────────────────────────────
@@ -314,57 +311,6 @@ const continueUrlRefusal = (
     : "Firefox crashes the page when it sends a navigation on to another scheme or host"
 }
 
-/**
- * `headers` with the `Cookie` header the request's context would send to `url` now. Firefox sends only the headers a
- * continue gives, and none of its cookie store's with them, so a continue that gives headers reads the store: the
- * cookies of the page's top-level site's partition that match the URL by domain, path and `Secure`, are unexpired,
- * and, for a request to another site, have `SameSite=None`. The request's own `Cookie`, from when it paused, goes.
- */
-const withCurrentCookies = (
-  state: State,
-  obligation: Extract<ObligationEntry, { _tag: "PausedRequest" }>,
-  url: string,
-  headers: ReadonlyArray<Network.Header>
-): Effect.Effect<ReadonlyArray<Network.Header>, Protocol.ProtocolError> => {
-  const others = headers.filter((header) => header.name.toLowerCase() !== "cookie")
-  const navigable = state.requests.get(obligation.request)?.navigable
-  const target = URL.parse(url)
-  if (navigable === undefined || target === null) return Effect.succeed(others)
-  // A navigation of the page is its new top-level site's
-  const topLevel = URL.parse(
-    obligation.navigation && navigable === navigable.page ? url : navigable.page.document?.url ?? ""
-  )
-  const site = topLevel === null || topLevel.origin === "null" ? undefined : topLevel
-  return Effect.map(
-    state.send(Storage.getCookies({
-      partition: {
-        type: "storageKey",
-        userContext: navigable.context.bidi,
-        ...(site === undefined ? {} : { sourceOrigin: site.origin })
-      }
-    })),
-    ({ cookies }) => {
-      const now = Date.now() / 1000
-      const crossSite = site !== undefined &&
-        (site.protocol !== target.protocol || !maySiteOf(site.hostname, target.hostname))
-      const sent = cookies.filter((cookie) =>
-        CookieUrls.matches(target, cookie) && (cookie.expiry === undefined || cookie.expiry > now) &&
-        (!crossSite || cookie.sameSite === "none")
-      )
-      return sent.length === 0 ? others : [
-        ...others,
-        {
-          name: "cookie",
-          value: {
-            type: "string",
-            value: sent.map((cookie) => `${cookie.name}=${bytesText(Redacted.value(cookie.value))}`).join("; ")
-          }
-        } as const
-      ]
-    }
-  )
-}
-
 const refused = (method: string) =>
   Effect.fail(new Protocol.ProtocolError({ reason: new Protocol.Unsupported({ method }) }))
 
@@ -404,23 +350,19 @@ const decide = (
           ) => header.name.toLowerCase() !== "content-length"),
           { name: "content-length", value: { type: "string", value: String(overrides.body.length) } } as const
         ]
-      const sent: Effect.Effect<ReadonlyArray<Network.Header> | undefined, Protocol.ProtocolError> =
-        headers === undefined
-          ? Effect.succeed(undefined)
-          : withCurrentCookies(state, obligation, overrides?.url ?? obligation.url, headers)
-      const send = sent.pipe(
-        Effect.flatMap((headers) =>
-          state.send(Network.continueRequest({
-            request,
-            ...(overrides?.url === undefined ? {} : { url: overrides.url }),
-            ...(overrides?.method === undefined ? {} : { method: overrides.method }),
-            ...(headers === undefined ? {} : { headers }),
-            ...(overrides?.body === undefined ?
-              {} :
-              { body: { type: "base64", value: Kit.encodeBase64(overrides.body) } })
-          }))
-        )
-      )
+      // Firefox attaches none of its store's cookies to the headers a continue gives, so the request keeps the
+      // Cookie Firefox chose for it when it paused, by its credentials mode, SameSite, and partition
+      const withCookie = headers === undefined ? undefined : [
+        ...headers.filter((header) => header.name.toLowerCase() !== "cookie"),
+        ...obligation.headers.filter((header) => header.name.toLowerCase() === "cookie")
+      ]
+      const send = state.send(Network.continueRequest({
+        request,
+        ...(overrides?.url === undefined ? {} : { url: overrides.url }),
+        ...(overrides?.method === undefined ? {} : { method: overrides.method }),
+        ...(withCookie === undefined ? {} : { headers: withCookie }),
+        ...(overrides?.body === undefined ? {} : { body: { type: "base64", value: Kit.encodeBase64(overrides.body) } })
+      }))
       // A route's change is measured against the headers it saw, the carried change already applied
       const seen = obligation.carried === undefined
         ? headersOf(obligation.headers)

@@ -6177,10 +6177,7 @@ describe("BiDi adopted popup openers", () => {
 describe("BiDi carried header lifetime", () => {
   it.effect("releases a carried manual redirect when its page closes", () =>
     Effect.gen(function*() {
-      const { state, page, sent } = yield* withPage({
-        "network.addIntercept": { intercept: "carry" },
-        "storage.getCookies": { cookies: [], partitionKey: {} }
-      })
+      const { state, page, sent } = yield* withPage({ "network.addIntercept": { intercept: "carry" } })
       const registration = state.ids.registration()
       state.intercepts.set(registration, {
         registration,

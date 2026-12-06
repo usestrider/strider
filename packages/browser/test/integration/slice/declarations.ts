@@ -43,6 +43,7 @@ import * as path from "node:path"
 import { site, tlsSite } from "../adapter/harness.ts"
 import {
   cachesFetches,
+  continueSendsCurrentCookies,
   fullySupports,
   responseRouteInFlight,
   status,
@@ -764,7 +765,8 @@ export const declarations = (
               origin,
               `return fetch('/echo').then((r) => r.json()).then((r) => [r.headers.cookie ?? null, r.headers['x-other'] ?? null])`
             )
-            assert.deepStrictEqual(result, ["foo=v2", "1"])
+            // Without it, the request sends the cookie it had when it paused
+            assert.deepStrictEqual(result, [continueSendsCurrentCookies[name] ? "foo=v2" : "foo=v1", "1"])
           }))
         }), timeout)
 
