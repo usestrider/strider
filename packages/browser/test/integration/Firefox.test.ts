@@ -216,10 +216,17 @@ describe("Firefox over WebDriver BiDi", () => {
           yield* call("session.new", { capabilities: {} })
           const tree = yield* call("browsingContext.getTree", {})
           const context = tree["result"].contexts[0].context
+          // A page taller than Firefox can capture whole
+          yield* call("browsingContext.navigate", {
+            context,
+            url: "data:text/html,<!DOCTYPE html><body style='margin:0'><div style='height:70000px'></div>",
+            wait: "complete"
+          })
           const cases: ReadonlyArray<readonly [string, object]> = [
             ["Nope.nothing", {}],
             ["browsingContext.reload", { context, ignoreCache: true }],
             ["browsingContext.navigate", { context, url: "nosuchscheme:x" }],
+            ["browsingContext.captureScreenshot", { context, origin: "document" }],
             ["browsingContext.navigate", { context }],
             ["browsingContext.navigate", { context: "nope", url: "about:blank" }],
             ["script.callFunction", {

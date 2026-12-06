@@ -1046,10 +1046,8 @@ export const unsent = (error: AdapterError): AdapterError => new AdapterError({ 
 
 /**
  * An adapter error for a protocol failure. A command the browser doesn't implement is `Unsupported`, named by
- * its method, as every missing capability is, with the browser's own description where it gave one; a time zone
- * the browser refuses is `InvalidInput` naming `timezone`, and a capture it refuses, such as one taller than
- * Firefox can take, `InvalidInput` naming `area`, each with the browser's description; anything else is
- * `Protocol`.
+ * its method, as every missing capability is, with the browser's own description as its hint where it gave one;
+ * a time zone the browser refuses is `InvalidInput` naming `timezone`; anything else is `Protocol`.
  */
 export const protocolError = (error: Protocol.ProtocolError): AdapterError =>
   new AdapterError({
@@ -1059,30 +1057,26 @@ export const protocolError = (error: Protocol.ProtocolError): AdapterError =>
         capability: error.reason.method,
         hint: error.reason.description === undefined || error.reason.description === ""
           ? "This browser doesn't implement it"
-          : `This browser doesn't implement it: ${error.reason.description}`
+          : error.reason.description
       }
-      : refusedInput(error.reason) ?? { _tag: "Protocol", error }
+      : refusedTimeZone(error.reason)
+      ? new Reason.InvalidInput({
+        input: "timezone",
+        expected: "a time zone this browser knows",
+        hint: `the browser refused it: ${error.reason.description}`
+      })
+      : { _tag: "Protocol", error }
   })
 
 /**
- * The input a browser refused as invalid, where Strider checked it first, so what is left is a limit of the
- * browser's own: a time zone override's zone (Chromium's "Invalid timezone id" and Firefox's `invalid argument`),
- * one the browser's time zone data doesn't have, such as a name newer than it; and a capture's area, such as one
- * taller than Firefox can take (65535 rows). Any other failure of these commands stays a protocol failure.
+ * Whether the browser refused a time zone override's zone as invalid: Chromium's "Invalid timezone id" and
+ * Firefox's `invalid argument`. Strider checks a zone against its own table first, so this is one the browser's
+ * time zone data doesn't have, such as a name newer than it. Any other failure of the command stays a protocol
+ * failure.
  */
-const refusedInput = (reason: Protocol.ProtocolError["reason"]): Reason.InvalidInput | undefined => {
-  if (reason._tag !== "Rejected" || reason.reason !== "InvalidArgument") return undefined
-  const hint = `the browser refused it: ${reason.description}`
-  switch (reason.method) {
-    case "Emulation.setTimezoneOverride":
-    case "emulation.setTimezoneOverride":
-      return new Reason.InvalidInput({ input: "timezone", expected: "a time zone this browser knows", hint })
-    case "browsingContext.captureScreenshot":
-      return new Reason.InvalidInput({ input: "area", expected: "an area this browser can capture", hint })
-    default:
-      return undefined
-  }
-}
+const refusedTimeZone = (reason: Protocol.ProtocolError["reason"]): reason is Protocol.Rejected =>
+  reason._tag === "Rejected" && reason.reason === "InvalidArgument" &&
+  (reason.method === "Emulation.setTimezoneOverride" || reason.method === "emulation.setTimezoneOverride")
 
 // ── The contract ──────────────────────────────────────────────────────────────────────────────────────────
 

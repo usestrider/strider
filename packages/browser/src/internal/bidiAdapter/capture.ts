@@ -8,9 +8,12 @@ import * as Option from "effect/Option"
 import * as Stream from "effect/Stream"
 import * as BrowsingContext from "../../bidi-protocol/BrowsingContext.ts"
 import * as Script from "../../bidi-protocol/Script.ts"
+import type * as Protocol from "../../protocol/Protocol.ts"
+import * as Reason from "../../Reason.ts"
 import type * as L1Target from "../../Target.ts"
-import type * as Adapter from "../adapter.ts"
+import * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
+import * as BidiWire from "../bidiWire.ts"
 import { navigableById, type State } from "./state.ts"
 
 export const screenshot = Effect.fnUntraced(
@@ -70,7 +73,7 @@ export const screenshot = Effect.fnUntraced(
       box = area.box
       imageSize = area.imageSize
     }
-    const { data } = yield* Kit.protocol(state.send(BrowsingContext.captureScreenshot({
+    const { data } = yield* state.send(BrowsingContext.captureScreenshot({
       context: navigable.bidi,
       origin,
       format: {
@@ -79,10 +82,25 @@ export const screenshot = Effect.fnUntraced(
       },
       ...(box === undefined ? {} : { clip: { type: "box", ...box } }),
       ...(imageSize === undefined ? {} : { imageSize })
-    })))
+    })).pipe(Effect.mapError(captureError))
     return yield* Kit.decodeBase64(data, "browsingContext.captureScreenshot")
   }
 )
+
+/**
+ * A capture's failure: Firefox's refusal of an image wider or taller than it can take (65535 pixels) is the
+ * caller's area, with Firefox's message; any other is the protocol's.
+ */
+const captureError = (error: Protocol.ProtocolError): Adapter.AdapterError =>
+  error.reason._tag === "Rejected" && error.reason.description.includes(BidiWire.screenshotSizeRefusal)
+    ? new Adapter.AdapterError({
+      reason: new Reason.InvalidInput({
+        input: "area",
+        expected: "an area this browser can capture",
+        hint: `the browser refused it: ${error.reason.description}`
+      })
+    })
+    : Kit.protocolError(error)
 
 /** Why Firefox refuses a CSS-pixel capture at a device pixel ratio below 1. */
 export const cssBelowOne = "Firefox only scales a capture down, so not up to CSS pixels below a device pixel ratio of 1"
