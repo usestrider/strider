@@ -48,18 +48,43 @@ export const resourceTypes: Readonly<Record<string, NetworkRequest.ResourceType>
 
 // ── Responses ─────────────────────────────────────────────────────────────────────────────────────────────
 
-const emitResponse = (state: State, request: RequestEntry, response: Network.Response) => {
-  if (request.responded === request.hop) return
-  request.responded = request.hop
-  // The headers sent, cookies included, come with the response: the request event's leave cookies out, and a
-  // redirect's response has none (QUIRKS.md, Q181), nor has one a route continued, whose headers the route sent
-  const sent = response.requestHeaders
+/** Whether WebKit reported headers as sent: an empty map is none. */
+const reported = (headers: Network.Headers | undefined): headers is Network.Headers =>
+  headers !== undefined && Object.keys(headers).length > 0
+
+/**
+ * Reports a hop's headers as sent from `headers`, WebKit's report, if it made one; else, for a hop a route paused,
+ * the headers WebKit accepted the route's continue with, and otherwise the request event's.
+ */
+const emitSent = (state: State, request: RequestEntry, headers: Network.Headers | undefined) => {
+  request.sentPending = false
+  const routed = request.pausedHop === request.hop ? request.routedHeaders : undefined
   state.buffer.emit({
     _tag: "HopHeaders",
     hop: request.hop,
     phase: "request",
-    headers: Kit.headersOf(sent !== undefined && Object.keys(sent).length > 0 ? sent : request.requestHeaders)
+    headers: Kit.headersOf(reported(headers) ? headers : routed ?? request.requestHeaders)
   })
+}
+
+/** Reports the headers as sent of a hop a route paused that failed, which WebKit reports none for. */
+const settleSent = (state: State, request: RequestEntry) => {
+  if (request.sentPending || (request.pausedHop === request.hop && request.responded !== request.hop)) {
+    emitSent(state, request, undefined)
+  }
+}
+
+const emitResponse = (state: State, request: RequestEntry, response: Network.Response, redirect = false) => {
+  if (request.responded === request.hop) return
+  request.responded = request.hop
+  // The headers sent, cookies included, come with the response: the request event's leave cookies out. A
+  // redirect's response has none (QUIRKS.md, Q181), nor has one a route paused: its headers as sent, which a
+  // route can have changed, come as its body finishes loading, in `Network.loadingFinished`'s metrics
+  if (reported(response.requestHeaders) || redirect || request.pausedHop !== request.hop) {
+    emitSent(state, request, response.requestHeaders)
+  } else {
+    request.sentPending = true
+  }
   if (request.navigation !== undefined && request.navigation.documentHop === request.hop) {
     request.navigation.status = response.status
     request.navigation.attachment = Object.entries(response.headers).some(([name, value]) =>
@@ -164,7 +189,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         request.frame?.page.context.requestTiming?.get(request.hop)?.finish(params.timestamp)
         request.frame?.page.context.requestTiming?.delete(request.hop)
         request.frame?.page.context.requestSizes?.delete(request.hop)
-        emitResponse(state, request, params.redirectResponse)
+        emitResponse(state, request, params.redirectResponse, true)
         state.buffer.emit({ _tag: "RequestFinished", hop: request.hop, ...Sizes.unknown, at: Adapter.now() })
         // The earlier hop's id stays, so a body read for it says it was a redirect (QUIRKS.md, Q39)
         request.redirects++
@@ -278,6 +303,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           sizes: Sizes.webkit(params.metrics, request.responseHeaders)
         })
       }
+      if (request.sentPending) emitSent(state, request, params.metrics?.requestHeaders)
       request.frame?.page.context.requestTiming?.get(request.hop)?.finish(params.timestamp)
       request.frame?.page.context.requestTiming?.delete(request.hop)
       request.frame?.page.context.requestSizes?.delete(request.hop)
@@ -383,6 +409,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     .on(Network.loadingFailed, (params, { state, session }) => {
       const request = state.requests.get(requestKey(session, params.requestId))
       if (request === undefined) return
+      settleSent(state, request)
       request.frame?.page.context.requestTiming?.delete(request.hop)
       request.frame?.page.context.requestSizes?.delete(request.hop)
       state.buffer.emit({
