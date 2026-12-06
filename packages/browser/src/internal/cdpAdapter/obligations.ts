@@ -22,6 +22,7 @@ import { carryIntercepts } from "./declare.ts"
 import * as Input from "./input.ts"
 import { failReasons, fetchHeaders, postData, resourceTypes } from "./mapping.ts"
 import {
+  type Attribution,
   credentialsScope,
   dropPending,
   type Event,
@@ -434,6 +435,28 @@ const pausedOf = (state: State, id: Adapter.ObligationId) =>
         : Effect.fail(Kit.foreign(id))
   )
 
+/**
+ * Sends a route's answer, recording the headers it gave, and whether it made the response, for the response event.
+ * They are recorded before the command, since Chromium can report the response before its reply, and taken back
+ * if the browser refuses it: the response is then still paused, and goes as the default sends it.
+ */
+const answering = <A, E>(
+  attribution: Attribution | undefined,
+  headers: Readonly<Record<string, string>> | undefined,
+  fulfilled: boolean,
+  send: Effect.Effect<A, E>
+): Effect.Effect<A, E> => {
+  if (attribution === undefined || (headers === undefined && !fulfilled)) return send
+  const before = { answered: attribution.answered, fulfilled: attribution.fulfilled }
+  if (headers !== undefined) attribution.answered = headers
+  if (fulfilled) attribution.fulfilled = true
+  return Effect.onError(send, () =>
+    Effect.sync(() => {
+      attribution.answered = before.answered
+      attribution.fulfilled = before.fulfilled
+    }))
+}
+
 const decide = (
   state: State,
   obligation: Extract<ObligationEntry, { _tag: "PausedRequest" }>,
@@ -489,27 +512,30 @@ const decide = (
       const headers = Option.isSome(decision.headers)
         ? fetchHeaders(decision.headers.value)
         : obligation.response?.headers
-      if (Option.isSome(decision.headers) && obligation.attribution !== undefined) {
-        obligation.attribution.answered = decision.headers.value
-      }
-      return Fetch.continueResponse({
-        requestId,
-        ...(status === undefined ? {} : { responseCode: status }),
-        ...(headers === undefined ? {} : { responseHeaders: [...headers] })
-      }).pipe(on)
+      return answering(
+        obligation.attribution,
+        Option.getOrUndefined(decision.headers),
+        false,
+        Fetch.continueResponse({
+          requestId,
+          ...(status === undefined ? {} : { responseCode: status }),
+          ...(headers === undefined ? {} : { responseHeaders: [...headers] })
+        }).pipe(on)
+      )
     }
     case "Fulfill":
       // The browser reports what a route made as an ordinary response, with the headers the route gave
-      if (obligation.attribution !== undefined) {
-        obligation.attribution.fulfilled = true
-        obligation.attribution.answered = decision.headers
-      }
-      return Fetch.fulfillRequest({
-        requestId,
-        responseCode: decision.status,
-        responseHeaders: fetchHeaders(decision.headers),
-        body: Kit.encodeBase64(decision.body)
-      }).pipe(on)
+      return answering(
+        obligation.attribution,
+        decision.headers,
+        true,
+        Fetch.fulfillRequest({
+          requestId,
+          responseCode: decision.status,
+          responseHeaders: fetchHeaders(decision.headers),
+          body: Kit.encodeBase64(decision.body)
+        }).pipe(on)
+      )
     case "Fail":
       // An abort is ended by what follows it, which a route's abort lacks
       if (obligation.networkId !== undefined) {
