@@ -484,6 +484,7 @@ export const connect: (
       setCookies: (context, list) => Storage.setCookies(state, context, list),
       deleteCookies: (context, list) => Storage.setCookies(state, context, Adapter.expired(list)),
       clearCookies: (context) => Storage.clearCookies(state, context),
+      permissionNames: Storage.permissionNames,
       grantPermissions: (context, origin, permissions, setting) =>
         Storage.grantPermissions(state, context, origin, permissions, setting),
       resetPermissions: (context) => Storage.resetPermissions(state, context),

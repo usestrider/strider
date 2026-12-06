@@ -1338,7 +1338,14 @@ export interface AdapterConnection {
     context: UserContext.Id,
     options?: { readonly page: Target.NavigableId }
   ) => Effect.Effect<void, AdapterError>
-  /** Sets each permission to `setting`, for one origin or, with none, every origin. */
+  /**
+   * The permissions the browser sets for a name the Permissions API writes, each set on its own by
+   * `grantPermissions`: the name alone, unless the browser checks what it covers against several, as Chromium does
+   * `local-network-access`. Two names whose permissions meet set the same thing, so L1 decides which declaration
+   * wins by these.
+   */
+  readonly permissionNames: (name: string) => ReadonlyArray<string>
+  /** Sets each permission, as `permissionNames` writes them, to `setting`, for one origin or, with none, every origin. */
   readonly grantPermissions: (
     context: UserContext.Id,
     origin: Option.Option<string>,

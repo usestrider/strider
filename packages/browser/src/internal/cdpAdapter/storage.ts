@@ -77,12 +77,14 @@ export const clearCookies = Effect.fnUntraced(function*(state: State, id: UserCo
 
 /**
  * The names Chromium checks in place of a name the Permissions API writes as one. `local-network-access` is three
- * permissions there: it grants the name itself, `local-network` for private addresses and `loopback-network` for
- * loopback ones, which a request from a public page to `127.0.0.1` is checked against.
+ * permissions there: the name itself, `local-network` for private addresses and `loopback-network` for loopback
+ * ones, which a request from a public page to `127.0.0.1` is checked against.
  */
 const chromiumNames: Readonly<Record<string, ReadonlyArray<string>>> = {
   "local-network-access": ["local-network-access", "local-network", "loopback-network"]
 }
+
+export const permissionNames = (name: string): ReadonlyArray<string> => chromiumNames[name] ?? [name]
 
 export const grantPermissions = Effect.fnUntraced(function*(
   state: State,
@@ -92,9 +94,8 @@ export const grantPermissions = Effect.fnUntraced(function*(
   setting: "granted" | "denied"
 ) {
   const context = yield* contextOf(state, id)
-  // Web permission names, as the Permissions API writes them
-  const names = [...new Set(permissions.flatMap((name) => chromiumNames[name] ?? [name]))]
-  yield* Kit.protocol(Effect.forEach(names, (name) =>
+  // Chromium's permission names, as `permissionNames` writes them
+  yield* Kit.protocol(Effect.forEach(permissions, (name) =>
     BrowserCdp.setPermission({
       ...contextParam(context),
       permission: { name },

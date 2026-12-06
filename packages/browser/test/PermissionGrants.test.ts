@@ -11,6 +11,7 @@ import * as Scope from "effect/Scope"
 import * as TestClock from "effect/testing/TestClock"
 import * as BrowserImpl from "../src/internal/browser.ts"
 import * as BrowserClock from "../src/internal/browserClock.ts"
+import * as CdpStorage from "../src/internal/cdpAdapter/storage.ts"
 import * as Fake from "../src/internal/fake.ts"
 import * as Grants from "../src/internal/grants.ts"
 import type * as Model from "../src/internal/model.ts"
@@ -23,7 +24,18 @@ const at = (origin: string | undefined, permissions: ReadonlyArray<string>, sett
   }) satisfies Model.GrantEntry
 
 const settled = (grants: ReadonlyArray<Model.GrantEntry>) =>
-  Grants.resolve(grants).map((each) => [Option.getOrUndefined(each.origin), each.permissions[0], each.setting])
+  Grants.resolve(grants, (name) => [name]).map((
+    each
+  ) => [Option.getOrUndefined(each.origin), each.permissions[0], each.setting])
+
+/** What Chromium is left with, by origin (`*` for every origin) and the permission as it names it. */
+const onChromium = (grants: ReadonlyArray<Model.GrantEntry>) =>
+  Object.fromEntries(
+    Grants.resolve(grants, CdpStorage.permissionNames).map((each) => [
+      `${Option.getOrElse(each.origin, () => "*")} ${each.permissions[0]}`,
+      each.setting
+    ])
+  )
 
 describe("permission declarations in force", () => {
   it("lets a later declaration for every origin override an origin's own", () => {
@@ -32,10 +44,10 @@ describe("permission declarations in force", () => {
         at("https://a.test", ["notifications", "geolocation"], "granted"),
         at(undefined, ["notifications"], "denied")
       ]),
-      [[undefined, "notifications", "denied"], ["https://a.test", "notifications", "denied"], [
+      [[undefined, "notifications", "denied"], ["https://a.test", "geolocation", "granted"], [
         "https://a.test",
-        "geolocation",
-        "granted"
+        "notifications",
+        "denied"
       ]]
     )
   })
@@ -47,14 +59,85 @@ describe("permission declarations in force", () => {
     )
   })
 
-  it("sends what's in force in the order its latest declarations came", () => {
+  it("lists what's in force in the order of the declarations that left it", () => {
     assert.deepStrictEqual(
       settled([
-        at("https://a.test", ["loopback-network"], "denied"),
-        at("https://a.test", ["local-network-access"], "granted"),
-        at("https://a.test", ["loopback-network"], "denied")
+        at("https://a.test", ["geolocation"], "denied"),
+        at("https://a.test", ["notifications"], "granted"),
+        at(undefined, ["geolocation"], "granted")
       ]),
-      [["https://a.test", "local-network-access", "granted"], ["https://a.test", "loopback-network", "denied"]]
+      [[undefined, "geolocation", "granted"], ["https://a.test", "notifications", "granted"], [
+        "https://a.test",
+        "geolocation",
+        "granted"
+      ]]
+    )
+  })
+})
+
+describe("overlapping permissions on Chromium", () => {
+  const a = "https://a.test"
+
+  it("lets a later declaration of a permission override it within an earlier local-network-access", () => {
+    assert.deepStrictEqual(
+      onChromium([at(a, ["local-network-access"], "granted"), at(a, ["loopback-network"], "denied")]),
+      {
+        [`${a} local-network-access`]: "granted",
+        [`${a} local-network`]: "granted",
+        [`${a} loopback-network`]: "denied"
+      }
+    )
+    assert.deepStrictEqual(
+      onChromium([at(a, ["local-network-access"], "denied"), at(a, ["local-network"], "granted")]),
+      {
+        [`${a} local-network-access`]: "denied",
+        [`${a} local-network`]: "granted",
+        [`${a} loopback-network`]: "denied"
+      }
+    )
+  })
+
+  it("lets a later local-network-access override an earlier declaration of a permission it covers", () => {
+    assert.deepStrictEqual(
+      onChromium([at(a, ["loopback-network"], "denied"), at(a, ["local-network-access"], "granted")])[
+        `${a} loopback-network`
+      ],
+      "granted"
+    )
+    assert.deepStrictEqual(
+      onChromium([at(a, ["local-network"], "granted"), at(a, ["local-network-access"], "denied")])[
+        `${a} local-network`
+      ],
+      "denied"
+    )
+  })
+
+  it("lets a later declaration for every origin override an origin's own, whichever name set it", () => {
+    assert.deepStrictEqual(
+      onChromium([at(a, ["local-network-access"], "granted"), at(undefined, ["loopback-network"], "denied")]),
+      {
+        [`* loopback-network`]: "denied",
+        [`${a} local-network-access`]: "granted",
+        [`${a} local-network`]: "granted",
+        [`${a} loopback-network`]: "denied"
+      }
+    )
+    assert.deepStrictEqual(
+      onChromium([at(a, ["local-network"], "denied"), at(undefined, ["local-network-access"], "granted")])[
+        `${a} local-network`
+      ],
+      "granted"
+    )
+  })
+
+  it("keeps the latest declaration for every origin over an origin's later own once replayed", () => {
+    assert.deepStrictEqual(
+      onChromium([
+        at(a, ["local-network-access"], "granted"),
+        at(a, ["loopback-network"], "denied"),
+        at(undefined, ["local-network-access"], "granted")
+      ])[`${a} loopback-network`],
+      "granted"
     )
   })
 })

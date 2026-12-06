@@ -229,6 +229,7 @@ export const connect: (
       setCookies: (context, list) => Storage.setCookiesAttached(state, context, list),
       deleteCookies: (context, list) => Storage.setCookiesAttached(state, context, Adapter.expired(list)),
       clearCookies: (context) => Storage.clearCookiesAttached(state, context),
+      permissionNames: (name) => [name],
       grantPermissions: refuse("permissions", "stock WebKit's inspector has no Emulation domain"),
       resetPermissions: refuse("permissions", "stock WebKit's inspector has no Emulation domain"),
       responseBody: (hop) => Network.responseBody(state, hop),

@@ -168,6 +168,17 @@ export interface ObservedUserContext extends Pipeable.Pipeable, Equal.Equal, Ins
  * sets all three; `local-network` and `loopback-network` can also be set alone. Firefox has none of the three and
  * refuses them with `InvalidInput` (`permissions.localNetwork`).
  *
+ * **Example** (A public page that reaches a local server)
+ *
+ * ```ts import.meta.vitest
+ * import { Page } from "@usestrider/browser"
+ * import { Effect } from "effect"
+ *
+ * const reachLocalServer = Effect.fn("reachLocalServer")(function*(page: Page.Page) {
+ *   yield* page.context.grant(["local-network-access"], { origin: "https://app.example.com" })
+ * })
+ * ```
+ *
  * @stability unstable
  * @category models
  * @since 0.1.0

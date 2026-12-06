@@ -119,9 +119,10 @@ const closes = {
 /** The adapter as L1 calls it: every method but a release can fail with the operation's `Timeout` too. */
 export type Bounded = {
   readonly [K in keyof Connection]: K extends "claims" ? BoundedClaims | undefined : K extends Release ? Connection[K]
-  : Connection[K] extends (...args: infer P) => infer Call ? (
-      ...args: P
-    ) => Effect.Effect<Effect.Success<Call>, Effect.Error<Call> | Deadline.Timeout, Effect.Services<Call>>
+  : K extends Method ? Connection[K] extends (...args: infer P) => infer Call ? (
+        ...args: P
+      ) => Effect.Effect<Effect.Success<Call>, Effect.Error<Call> | Deadline.Timeout, Effect.Services<Call>>
+    : never
   : Connection[K]
 }
 

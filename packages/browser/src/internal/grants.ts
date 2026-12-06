@@ -4,8 +4,10 @@
  * then sets what remains. For each origin and name, the latest declaration in force that covers it wins, whether it
  * names that origin or every origin. Chromium keeps a setting for one origin ahead of one for every origin, whichever
  * came later, so L1 sends what that rule resolves to (`resolve`), not each declaration in turn: a setting for every
- * origin also goes to each origin that has one of its own. Each name is set on its own, so a name a backend rejects
- * (Firefox's list is shorter) fails naming it. Each change holds its context's one permit (`locks`) from reading
+ * origin also goes to each origin that has one of its own. Declarations are compared by the permissions the browser
+ * sets for their names (`permissionNames`), so a declaration of `loopback-network` overrides the part of an earlier
+ * `local-network-access` that Chromium checks against it. Each name is set on its own, so a name a backend rejects
+ * (Firefox's list is shorter) fails naming it, as the caller wrote it. Each change holds its context's one permit (`locks`) from reading
  * what's in force to recording it, and a removal from taking its declaration out to setting the rest again, so the
  * browser's settings and the declarations a later reset sets again never disagree. A removal is arranged before its
  * call takes the permit and takes the permit itself, so a scope closed during a call waits for the call to end, and a
@@ -53,31 +55,38 @@ const removed: Removal = { _tag: "Removed" }
 
 const key = (origin: string, name: string) => JSON.stringify([origin, name])
 
+/** Sets a map's entry and moves it last, where the latest declaration puts it. */
+const latest = <V>(map: Map<string, V>, at: string, value: V) => {
+  map.delete(at)
+  map.set(at, value)
+}
+
 /**
- * What declarations, oldest first, leave in force, one name per entry: for each name, the latest declaration for every
- * origin that names it; for each origin a declaration names, and each name, the latest declaration covering both.
+ * What declarations, oldest first, leave in force, one permission per entry, as the browser names it
+ * (`permissionNames`): for each permission, the latest declaration for every origin that covers it; for each origin a
+ * declaration names, and each permission, the latest declaration covering both. Each entry is a setting of its own on
+ * the browser, so none undoes another, whatever their order; they come in the order of the declarations that left
+ * them.
  */
-export const resolve = (grants: ReadonlyArray<Model.GrantEntry>): ReadonlyArray<Model.GrantEntry> => {
+export const resolve = (
+  grants: ReadonlyArray<Model.GrantEntry>,
+  permissionNames: (name: string) => ReadonlyArray<string>
+): ReadonlyArray<Model.GrantEntry> => {
   const everywhere = new Map<string, Adapter.PermissionSetting>()
   const each = new Map<string, Model.GrantEntry>()
   for (const declaration of grants) {
-    for (const name of declaration.permissions) {
+    for (const name of new Set(declaration.permissions.flatMap((name) => permissionNames(name)))) {
       if (Option.isSome(declaration.origin)) {
-        // Entries are sent in the order their latest declarations came, so a name that stands for others on a
-        // backend, such as `local-network-access` on Chromium, doesn't undo a later declaration of one of them
-        const at = key(declaration.origin.value, name)
-        each.delete(at)
-        each.set(at, {
+        latest(each, key(declaration.origin.value, name), {
           origin: declaration.origin,
           permissions: [name],
           setting: declaration.setting
         })
         continue
       }
-      everywhere.delete(name)
-      everywhere.set(name, declaration.setting)
-      for (const [at, setting] of each) {
-        if (setting.permissions[0] === name) each.set(at, { ...setting, setting: declaration.setting })
+      latest(everywhere, name, declaration.setting)
+      for (const [at, setting] of [...each]) {
+        if (setting.permissions[0] === name) latest(each, at, { ...setting, setting: declaration.setting })
       }
     }
   }
@@ -134,7 +143,7 @@ export const grant = (
     const inForce = Effect.map(entry.state.get, (state) => state.grants)
     const apply = (grants: ReadonlyArray<Model.GrantEntry>) =>
       Effect.forEach(
-        resolve(grants),
+        resolve(grants, adapter.permissionNames),
         (each) => adapter.grantPermissions(context, each.origin, each.permissions, each.setting),
         { discard: true }
       )
@@ -159,19 +168,21 @@ export const grant = (
     const sent = yield* lock.withPermits(1)(Effect.gen(function*() {
       // A scope that closed before this call took the permit has removed the declaration already
       if ((yield* Ref.get(state))._tag === "Removed") return false
-      // A declaration for every origin overrides the settings of origins of their own for its names too
+      // A declaration for every origin overrides the settings of origins of their own for the permissions it covers
+      // too, as the browser names them, whichever name set them there
+      const covered = new Set(permissions.flatMap((name) => adapter.permissionNames(name)))
       const overridden = Option.isSome(where) ?
         [] :
-        resolve(yield* inForce).filter((each) =>
-          Option.isSome(each.origin) && permissions.includes(each.permissions[0]!)
+        resolve(yield* inForce, adapter.permissionNames).filter((each) =>
+          Option.isSome(each.origin) && covered.has(each.permissions[0]!)
         )
       const sends = [
-        ...permissions.map((name) => ({ origin: where, name, reported: true })),
-        ...overridden.map((each) => ({ origin: each.origin, name: each.permissions[0]!, reported: false }))
+        ...permissions.map((name) => ({ origin: where, names: adapter.permissionNames(name), reported: name })),
+        ...overridden.map((each) => ({ origin: each.origin, names: each.permissions, reported: undefined }))
       ]
       for (const send of sends) {
-        yield* adapter.grantPermissions(context, send.origin, [send.name], setting).pipe(
-          Effect.mapError((error) => mapped(error, send.reported ? send.name : undefined)),
+        yield* adapter.grantPermissions(context, send.origin, send.names, setting).pipe(
+          Effect.mapError((error) => mapped(error, send.reported)),
           // What this call set goes again, with the declarations before it, under the permit this call holds:
           // cleanup, which the deadline doesn't end
           Effect.onError(() => Operation.detached(replay))
