@@ -2310,3 +2310,13 @@ keeps it. Rejected: keeping the interceptor installed from each target's start w
 made a new route in force at once, the dialog case included, but gives up the saving on every Chromium page load; it
 stays only for worker targets, whose loaders no command is known to follow. Rejected too: refusing a route declared
 while a dialog is open, which would refuse a call that works today to close the same rare gap.
+
+## A cookie set for an https URL is Secure unless it says
+
+When `CookieJar.set` is given no `secure`, a `Url` scope makes the cookie `Secure` if the URL is `https:`, and a
+domain and path scope leaves it not `Secure`; an explicit `secure`, `false` included, always wins. A caller who names
+an https URL means the cookie for that site, and every browser refuses `SameSite=None` without `Secure`, so with a
+`false` default such a cookie was dropped by Chromium and stock WebKit and refused by Firefox, with nothing to say
+why. A domain and path name no scheme, so they keep the plain default. Rejected: keeping `false`, which leaves an
+https URL's cookie open to http requests and loses `SameSite=None` cookies differently on each browser; and refusing
+`SameSite=None` without `Secure` as `InvalidInput`, which would make the caller restate what the URL already says.

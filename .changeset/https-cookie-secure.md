@@ -1,5 +1,5 @@
 ---
-"@usestrider/browser": patch
+"@usestrider/browser": minor
 ---
 
 `CookieJar.set` now makes a cookie scoped by an `https:` URL `Secure` when `secure` is left out, so a `SameSite=None`
