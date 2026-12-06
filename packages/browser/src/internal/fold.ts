@@ -248,16 +248,18 @@ export const make = Effect.fnUntraced(function*(options: {
     if (Option.isSome(hop.context)) hop.context.value.sizes?.delete(hop.request.hop)
     Deferred.doneUnsafe(hop.sentKnown, Effect.void)
   })
+  // The requests routes changed before their request event came, which the event's hop takes, bounded as the hops are
+  const continuedEarly = new Map<NetworkRequest.HopId, Model.ContinuedRequest>()
   // Hops the adapter named before their request event, until the event comes or the adapter withdraws them
   const issued = new Map<NetworkRequest.HopId, Deferred.Deferred<Model.IssuedHop>>()
   const settleIssued = (hop: NetworkRequest.HopId, settled: Model.IssuedHop) => {
+    // Its request event has made its hop, which took any early record, or won't come
+    continuedEarly.delete(hop)
     const waiting = issued.get(hop)
     if (waiting === undefined) return
     issued.delete(hop)
     Deferred.doneUnsafe(waiting, Effect.succeed(settled))
   }
-  // The requests routes changed before their request event came, which the event's hop takes, bounded as the hops are
-  const continuedEarly = new Map<NetworkRequest.HopId, Model.ContinuedRequest>()
   const realmDocuments = new Map<Target.RealmId, Target.DocumentId>()
   /** Each window realm's frame, which a page script's connection reports came from. */
   const realmFrames = new Map<Target.RealmId, Target.NavigableId>()
@@ -1092,7 +1094,6 @@ export const make = Effect.fnUntraced(function*(options: {
           return
         }
         case "HopWithdrawn": {
-          continuedEarly.delete(fact.hop)
           settleIssued(fact.hop, { _tag: "Withdrawn", targetClosed: fact.targetClosed })
           return
         }

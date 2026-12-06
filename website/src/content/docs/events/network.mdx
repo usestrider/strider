@@ -221,7 +221,8 @@ const certificateExpiry = Effect.fn("certificateExpiry")(function*(page: Page.Pa
 
 A request event's headers are what the browser reported on sending. Chromium and WebKit leave out some the network
 stack adds, such as `Cookie`. `NetworkRequest.headersSent` waits for the headers as sent (WebKit's still lack
-`Cookie`). Where [`listFor`](/docs/pages/contexts#cookies-and-storage) gives the cookies a request to a URL would
+`Cookie`); where a route changed the request, they are the headers the route sent, with those the browser added, or
+the route's alone if the browser reported none. Where [`listFor`](/docs/pages/contexts#cookies-and-storage) gives the cookies a request to a URL would
 send, `headersSent` gives what this request did send, every header and not only cookies:
 
 ```ts
