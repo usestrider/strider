@@ -416,10 +416,12 @@ export const continueWith: {
  *
  * **Details**
  *
- * The response is read whole, with its cookies as `Set-Cookie` headers. A body that isn't empty is sent with a
- * `Content-Length` of its byte length when the response has none; a `Content-Length` the response gives is sent
- * as it is, and an empty body gets none. A fulfilled cross-origin response needs CORS headers, as the server's
- * would.
+ * The response is read whole, with its cookies as `Set-Cookie` headers. When it has no `Content-Length` and its
+ * body isn't empty, it is sent with one of the body's byte length. A `Content-Length` the response gives, `0`
+ * included, is kept, and an empty body gets none added; Effect's own rules still apply, so a 204 or 205
+ * response has no body and no `Content-Length`. The response to a `HEAD` request keeps the `Content-Length` of
+ * its body, given or measured, and is sent without the body. A fulfilled cross-origin response needs CORS
+ * headers, as the server's would.
  *
  * **Gotchas**
  *

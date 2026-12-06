@@ -2,7 +2,9 @@
 "@usestrider/browser": patch
 ---
 
-`Route.fulfill`, and a HAR replayed with `Route.fromHar`, now send a body that isn't empty with a `Content-Length`
-of its byte length when the response gives none. A response built with `HttpServerResponse.raw` or `stream` used to
-reach the page with no `Content-Length` on every browser. A `Content-Length` the response gives is kept, and an
-empty body still gets none.
+`Route.fulfill` now sends a response that has no `Content-Length` and a body that isn't empty with one of the
+body's byte length. A response built with `HttpServerResponse.raw` or `stream` used to reach the page with no
+`Content-Length` on every browser. A `Content-Length` the response gives, `0` included, is kept, an empty body
+gets none added, and a 204 or 205 response still has neither body nor `Content-Length`.
+The response to a `HEAD` request now keeps the `Content-Length` of its body, given or measured, and is sent
+without the body, which Chromium and WebKit used to pass on to the page.
