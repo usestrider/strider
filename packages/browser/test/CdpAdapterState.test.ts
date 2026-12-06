@@ -5092,7 +5092,8 @@ describe("WebSocket handshake lifetime", () => {
       for (let i = 0; i < 501; i++) {
         handlers.apply("Network.webSocketCreated", { requestId: `socket-${i}`, url: `ws://localhost/${i}` }, {
           state,
-          target
+          target,
+          received: 0
         })
       }
       handlers.apply("Network.webSocketWillSendHandshakeRequest", {
@@ -5100,7 +5101,7 @@ describe("WebSocket handshake lifetime", () => {
         timestamp: 1,
         wallTime: 1,
         request: { headers: {} }
-      }, { state, target })
+      }, { state, target, received: 0 })
       yield* state.buffer.flush
       const sent = facts.flatMap((fact) => fact._tag === "RequestSent" ? [fact.request.url] : [])
       assert.deepStrictEqual(sent, ["ws://localhost/0"])
@@ -5111,7 +5112,7 @@ describe("WebSocket handshake lifetime", () => {
       Effect.gen(function*() {
         const { state, target, facts } = yield* withPage()
         const handlers = Network.register(Kit.handlers<State.Event>())
-        const event = { state, target }
+        const event = { state, target, received: 0 }
         handlers.apply("Network.webSocketCreated", { requestId: "socket", url: "ws://localhost/ws" }, event)
         handlers.apply("Network.webSocketWillSendHandshakeRequest", {
           requestId: "socket",

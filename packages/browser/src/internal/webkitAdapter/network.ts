@@ -463,6 +463,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         cause: Option.none(),
         postData: [undefined],
         requestHeaders: params.request.headers,
+        responseHeaders: undefined,
         kept: undefined
       }
       state.requests.set(key, request)
