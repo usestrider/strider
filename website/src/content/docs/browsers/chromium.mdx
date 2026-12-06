@@ -35,8 +35,10 @@ const LikeAUser = Chromium.layer({
 
 - Arguments, in order: the launch profile's switches, `--headless` and a `--blink-settings` for a fine pointer with
   hover (unless [`headless: false`](/docs/installation#backends)), your `args`,
-  `--remote-debugging-pipe`, `--user-data-dir` with a temporary profile, `about:blank`. Strider talks over the pipe,
-  with no message size limit and no debugging port, which [the raw protocol](#the-raw-protocol) needs.
+  `--remote-debugging-pipe`, `--user-data-dir` with a temporary profile, and last `--no-startup-window`, so the
+  browser starts with no page. With [`startupWindow: true`](/docs/browsers/performance#chromiums-startup-window), the
+  last is `about:blank` instead, the startup window's first tab. Strider talks over the pipe, with no message size
+  limit and no debugging port, which [the raw protocol](#the-raw-protocol) needs.
 - Headless Chromium has no pointing device, so the `--blink-settings` makes a page match `(hover: hover)` and
   `(pointer: fine)`, as it does with a mouse. A `--blink-settings` in your `args` replaces it.
 - Don't put a URL in `args`: headless Chromium opens one page only.

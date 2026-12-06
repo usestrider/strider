@@ -327,10 +327,12 @@ export interface UserContext extends ObservedUserContext {
    * are routed.
    *
    * On Chromium, the cache setting is confirmed before this returns, except on a page a navigation is under way
-   * in or a dialog is open on: there it is sent before this returns, and the page has it from the new document's
-   * commit or the dialog's close. On Firefox, a
-   * dedicated worker's requests still use the cache, and a popup another context opens while this route is in
-   * force may send its first requests past the cache too, before it gets its own context's setting.
+   * in or a dialog is open on: there it is sent before this returns, and the page has it from the dialog's close,
+   * or shortly after the new document commits. A route added while a page is navigating may not keep that new
+   * document's earliest requests out of the HTTP cache, so one its first script sends can still be answered from
+   * the cache; add the route before navigating to be sure. On Firefox, a dedicated worker's requests still use the
+   * cache, and a popup another context opens while this route is in force may send its first requests past the
+   * cache too, before it gets its own context's setting.
    *
    * On Chromium the route also sees the requests of the context's service and shared workers, except a new
    * service worker's script load, which the browser makes before the worker starts. Firefox and stock WebKit

@@ -9,6 +9,12 @@ import * as Adapter from "../adapter.ts"
 // ── Capabilities ──────────────────────────────────────────────────────────────────────────────────────────
 
 /**
+ * Why stock WebKit refuses permission grants and resets.
+ */
+export const noPermissions =
+  "neither stock WebKit's inspector nor its Automation protocol grants permissions, apart from a camera and microphone switch for the whole context"
+
+/**
  * Stock WebKit's, attached: what its remote inspector serves. It has no `Input`, `Dialog`,
  * `Emulation` or `Screencast` domain, no navigate command, no worlds of its own and no `DOM.describeNode`, and no
  * events for a frame's attachment, a same-document navigation, a file chooser or a download.
@@ -225,8 +231,8 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
       entry("storageState.partitioned", "supported", [
         "stock WebKit keys a frame's storage by its top-level origin, port included: a state saved without one is restored at its site's default port"
       ]),
-      entry("permissions", "unsupported", [noEmulation]),
-      entry("permissions.anyOrigin", "unsupported", [noEmulation]),
+      entry("permissions", "unsupported", [noPermissions]),
+      entry("permissions.anyOrigin", "unsupported", [noPermissions]),
       ...[
         "emulation.viewport",
         "emulation.viewport.mobile",

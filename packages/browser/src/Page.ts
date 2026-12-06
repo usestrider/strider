@@ -1629,8 +1629,11 @@ export interface Page extends ReadonlyPage {
    * route, even before its headers arrive. A response that does pause selects the current routes by precedence.
    *
    * On Chromium, the cache setting is confirmed before this returns, except while a navigation is under way in
-   * the page or a dialog is open on it: then it is sent before this returns, and the page has it from the new
-   * document's commit or the dialog's close. On Firefox, a dedicated worker's requests still use the cache.
+   * the page or a dialog is open on it: then it is sent before this returns, and the page has it from the dialog's
+   * close, or shortly after the new document commits. A route added while the page is navigating may not keep that
+   * new document's earliest requests out of the HTTP cache, so one its first script sends can still be answered
+   * from the cache; add the route before navigating to be sure. On Firefox, a dedicated worker's requests still use
+   * the cache.
    *
    * On Chromium, a route added while a dialog is open, on a page with no route yet, can miss the request the
    * page's script starts as that dialog returns, such as a `fetch` right after `alert`. Requests that start later
