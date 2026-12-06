@@ -453,13 +453,27 @@ export interface LaunchOptions {
    *
    * **Details**
    *
-   * On Chromium and Firefox, a `--remote-debugging-port=N` here sets the port the browser listens on for debugging
-   * clients, in place of the free one it would otherwise pick, so another client can connect to it at a known port.
+   * On Chromium and Firefox, a `--remote-debugging-port=N` here opens a debugging port at a known number, so
+   * another client can connect to the browser there. Firefox listens on it in place of the port it would otherwise
+   * pick for Strider; Chromium, which Strider drives over a pipe, opens it beside the pipe.
    *
    * **Gotchas**
    *
    * Firefox serves one WebDriver BiDi session at a time, and Strider holds it, so another client can connect to that
    * port but can't start a session of its own while the browser is open.
+   *
+   * **Example** (Opening a debugging port at a known number)
+   *
+   * ```ts import.meta.vitest
+   * import { NodeServices } from "@effect/platform-node"
+   * import { Chromium } from "@usestrider/browser/chromium"
+   * import { Layer } from "effect"
+   *
+   * const ChromiumLive = Chromium.layer({
+   *   executablePath: "/usr/bin/chromium",
+   *   args: ["--remote-debugging-port=9222"]
+   * }).pipe(Layer.provide(NodeServices.layer))
+   * ```
    *
    * @default none
    */
