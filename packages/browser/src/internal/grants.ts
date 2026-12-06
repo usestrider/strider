@@ -85,7 +85,7 @@ export const resolve = (
         continue
       }
       latest(everywhere, name, declaration.setting)
-      for (const [at, setting] of [...each]) {
+      for (const [at, setting] of Array.from(each)) {
         if (setting.permissions[0] === name) latest(each, at, { ...setting, setting: declaration.setting })
       }
     }

@@ -175,7 +175,9 @@ export interface ObservedUserContext extends Pipeable.Pipeable, Equal.Equal, Ins
  * import { Effect } from "effect"
  *
  * const reachLocalServer = Effect.fn("reachLocalServer")(function*(page: Page.Page) {
- *   yield* page.context.grant(["local-network-access"], { origin: "https://app.example.com" })
+ *   yield* page.context.grant(["local-network-access"], {
+ *     origin: "https://app.example.com"
+ *   })
  * })
  * ```
  *
