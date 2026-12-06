@@ -16,6 +16,9 @@
  *   handler couldn't wait for (`later`). An operation that learns something from a reply reports it with `run`,
  *   in order with the events. A realm reported ahead of its document is held (`Pending`): what it logs
  *   meanwhile is held with it, and reported after it is announced; one that ends unannounced is never reported.
+ *   A fact a realm caused that needs a command's reply first (`emitFromRead`) takes its place in the realm's
+ *   order, and holds what the realm emits after it until the reply comes, or the realm ends, when it takes the
+ *   fallback the handler gave, so it is still reported before the realm's end.
  * - **Fire and forget** (`later`, `start`). Commands the fold can't wait for, and work an operation leaves running,
  *   run in fibers of a `FiberSet` in the connection's scope, so they end with the connection rather than outliving
  *   it. Never `Effect.forkDetach`.
@@ -258,8 +261,17 @@ export const lookup = <K extends string, V>(
 export interface Pending {
   /** Not reported yet: what it emits is held. */
   pending: boolean
-  /** What it emitted while pending, in order. */
-  readonly held: Array<Adapter.Fact>
+  /** What it emitted while pending or behind a fact still waiting for a reply, in order. */
+  readonly held: Array<Adapter.Fact | Awaited>
+}
+
+/** A fact waiting for a command's reply, in its realm's order: `fact` once it is known. */
+class Awaited {
+  fact: Adapter.Fact | undefined = undefined
+  readonly fallback: Adapter.Fact
+  constructor(fallback: Adapter.Fact) {
+    this.fallback = fallback
+  }
 }
 
 /** A fold's facts, delivered in order, and what waits on them. */
@@ -268,8 +280,20 @@ export interface FactBuffer {
   readonly emit: (fact: Adapter.Fact) => void
   /** Adds a fact a realm caused: held while the realm is pending, so it is reported after the realm. */
   readonly emitFrom: (realm: Pending, fact: Adapter.Fact) => void
+  /**
+   * Adds a fact a realm caused that `read` makes, in the realm's order, holding what the realm emits after it until
+   * `read` ends: `read` starts after the flush that follows, and where it fails, or the realm ends first, the fact is
+   * `fallback`.
+   */
+  readonly emitFromRead: (
+    realm: Pending,
+    read: Effect.Effect<Adapter.Fact, unknown>,
+    fallback: Adapter.Fact
+  ) => void
   /** Reports a pending realm with its `RealmAdded`, then what it held. */
   readonly announce: (realm: Pending, added: Adapter.Fact) => void
+  /** Settles what an ending realm still waits for with each fallback, and reports what it held. */
+  readonly settle: (realm: Pending) => void
   /**
    * A command the fold can't wait for, started after the flush that follows, in the connection's scope: its
    * failure is ignored, and it ends with the connection.
@@ -301,6 +325,16 @@ export const makeFactBuffer = (sink: Adapter.Sink): Effect.Effect<FactBuffer, ne
     const waiters = new Set<() => void>()
     let control: ProtocolClient.FoldControl | undefined
     const emit = (fact: Adapter.Fact): void => void out.push(fact)
+    // Reports what a realm held, up to a fact that still waits for its reply
+    const release = (realm: Pending): void => {
+      if (realm.pending) return
+      while (realm.held.length > 0) {
+        const head = realm.held[0]!
+        if (head instanceof Awaited && head.fact === undefined) return
+        realm.held.shift()
+        emit(head instanceof Awaited ? head.fact! : head)
+      }
+    }
     const flush = Effect.suspend(() => {
       const facts = out
       out = []
@@ -313,16 +347,41 @@ export const makeFactBuffer = (sink: Adapter.Sink): Effect.Effect<FactBuffer, ne
         }))
       )
     })
+    const run = (facts: () => void): Effect.Effect<void> =>
+      Effect.suspend(() => {
+        if (control === undefined) return Effect.die(new Error("The fact buffer has no client yet"))
+        return control.run(Effect.suspend(() => {
+          facts()
+          return flush
+        }))
+      })
     return {
       emit,
       emitFrom: (realm, fact) => {
-        if (realm.pending) realm.held.push(fact)
+        if (realm.pending || realm.held.length > 0) realm.held.push(fact)
         else emit(fact)
+      },
+      emitFromRead: (realm, read, fallback) => {
+        const awaited = new Awaited(fallback)
+        realm.held.push(awaited)
+        const fill = (fact: Adapter.Fact) =>
+          run(() => {
+            if (awaited.fact !== undefined) return
+            awaited.fact = fact
+            release(realm)
+          })
+        queued.push(Effect.matchEffect(read, { onFailure: () => fill(fallback), onSuccess: fill }))
       },
       announce: (realm, added) => {
         realm.pending = false
         emit(added)
-        for (const fact of realm.held.splice(0)) emit(fact)
+        release(realm)
+      },
+      settle: (realm) => {
+        for (const each of realm.held) {
+          if (each instanceof Awaited && each.fact === undefined) each.fact = each.fallback
+        }
+        release(realm)
       },
       later: (effect) => void queued.push(effect),
       start: (effect) => void fork(Effect.ignore(effect)),
@@ -340,14 +399,7 @@ export const makeFactBuffer = (sink: Adapter.Sink): Effect.Effect<FactBuffer, ne
           return Effect.sync(() => void waiters.delete(waiter))
         }),
       flush,
-      run: (facts) =>
-        Effect.suspend(() => {
-          if (control === undefined) return Effect.die(new Error("The fact buffer has no client yet"))
-          return control.run(Effect.suspend(() => {
-            facts()
-            return flush
-          }))
-        }),
+      run,
       connect: (given) => {
         control = given
       }
@@ -397,6 +449,8 @@ export const removeRealm = <R extends RealmNode>(
     realm.held.length = 0
     return
   }
+  // What it caused is reported before its end, a fact still waiting for a reply as its fallback
+  buffer.settle(realm)
   buffer.emit({ _tag: "RealmRemoved", realm: realm.id, reason })
 }
 

@@ -390,6 +390,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       // `Uncaught TypeError: …`, or with no exception object, as for a timer an evaluation set, `Uncaught a string`
       const text = details.text.replace(/^Uncaught (\(in promise\) )?/, "")
       const thrown = exceptionParts(exception, text)
+      const at = Adapter.now()
       const stackTrace = Kit.stackFrames(details.stackTrace?.callFrames, 0)
       // A script that doesn't parse has no frames, and the details name its script and where it failed, 0-based
       const location = stackTrace.length > 0
@@ -400,13 +401,13 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           column: details.columnNumber + 1,
           scriptId: details.scriptId === undefined ? Option.none() : Option.some(details.scriptId as string)
         }))
-      const fact: Adapter.Fact = {
+      const fact = (name: string, message: string): Adapter.Fact => ({
         _tag: "UncaughtException",
         realm: Option.fromUndefinedOr(realm?.id),
         exception: new UncaughtException.UncaughtException({
           kind: details.text.startsWith("Uncaught (in promise)") ? "unhandledRejection" : "thrown",
-          name: thrown.name,
-          message: thrown.message,
+          name,
+          message,
           stack: thrown.stack,
           stackTrace,
           location,
@@ -415,20 +416,60 @@ export const register = (handlers: Kit.Handlers<Event>) =>
             : realm !== undefined
             ? { _tag: "Worker", realm: realm.id }
             : { _tag: "Page", page: target.page?.id ?? ("" as L1Target.NavigableId) },
-          at: Adapter.now()
+          at
         })
+      })
+      const fallback = fact(thrown.name, thrown.message)
+      const objectId = exception?.objectId
+      const on = Protocol.on(target.session)
+      if (realm === undefined || objectId === undefined) {
+        if (objectId !== undefined) state.buffer.later(Runtime.releaseObject({ objectId }).pipe(on, Effect.ignore))
+        if (realm === undefined) state.buffer.emit(fallback)
+        else state.buffer.emitFrom(realm, fallback)
+        return
       }
-      if (realm === undefined) state.buffer.emit(fact)
-      else state.buffer.emitFrom(realm, fact)
+      // The thrown object's own `name` and `message`, read in the page, hold the realm's later facts until they come
+      const error = exception!.subtype === "error"
+      state.buffer.emitFromRead(
+        realm,
+        Runtime.callFunctionOn({
+          objectId,
+          functionDeclaration: error ? readError : readValue,
+          returnByValue: true,
+          // A getter of the page's own that writes anything fails the read, which then takes the description
+          throwOnSideEffect: true
+        }).pipe(
+          on,
+          Effect.map(({ exceptionDetails, result }) => {
+            const value: unknown = result.value
+            if (exceptionDetails !== undefined) return fallback
+            if (!error) return typeof value === "string" ? fact("Error", value) : fallback
+            return Array.isArray(value) && typeof value[0] === "string" && typeof value[1] === "string"
+              ? fact(value[0], value[1])
+              : fallback
+          }),
+          Effect.ensuring(Runtime.releaseObject({ objectId }).pipe(on, Effect.ignore))
+        ),
+        fallback
+      )
     })
 
+/** Reads a thrown Error's `name` and `message` as the page does, each `null` where reading it throws. */
+const readError = `function() {
+  const read = (key) => { try { return String(this[key]) } catch { return null } }
+  return [read("name"), read("message")]
+}`
+
+/** Reads a thrown object that isn't an Error as text, as the page would print it, or `null` where that throws. */
+const readValue = `function() { try { return String(this) } catch { return null } }`
+
 /**
- * The name, message and stack of an uncaught exception, as `error.name` and `error.message` read in the page. An
- * Error's own `name` is in its preview, and one it inherits, as a plain `new Error` or a subclass that sets none does,
- * heads the preview's `stack`, which V8 formats from `error.name` as `name: message`. The description is the stack
- * with its first part replaced by the constructor's name where they differ, so the message is what follows that
- * part. Only the exception's text is sent for one thrown by evaluated code, and it reads as `name: message` too. A
- * thrown value that isn't an Error, such as a string or `undefined`, reads as an Error whose message is the value.
+ * The name, message and stack of an uncaught exception as its text reads: where it is an Error, the description's
+ * `name: message`, up to its first frame line, or with no exception object, as for one thrown by evaluated code, the
+ * event's text read the same way. The description can be the page's own `stack` text, and V8 puts the constructor's
+ * name in it for an Error whose name is inherited or empty, so this is the fallback for an Error whose `name` and
+ * `message` can't be read in the page. A thrown value that isn't an Error, such as a string, `undefined` or a plain
+ * object, reads as an Error whose message is the value.
  */
 const exceptionParts = (exception: Runtime.RemoteObject | undefined, text: string): {
   readonly name: string
@@ -444,30 +485,18 @@ const exceptionParts = (exception: Runtime.RemoteObject | undefined, text: strin
     }
   }
   if (exception?.subtype === "null") return { name: "Error", message: "null", stack: Option.none() }
+  if (exception !== undefined && exception.subtype !== "error") {
+    return { name: "Error", message: exception.description ?? "", stack: Option.none() }
+  }
   const description = exception?.description ?? text
-  // The frames start at the first `    at ` line, so a message keeps every line of its own
+  // The frames start at the first `    at ` line
   const frames = description.indexOf("\n    at ")
   const head = frames < 0 ? description : description.slice(0, frames)
   const colon = head.indexOf(": ")
-  const property = (key: string) => exception?.preview?.properties.find((each) => each.name === key)?.value
-  const own = property("name")
-  const stackHead = property("stack")?.split("\n")[0]
-  const inherited = stackHead === undefined
-    ? undefined
-    : stackHead.includes(": ")
-    ? stackHead.slice(0, stackHead.indexOf(": "))
-    : stackHead
   // An Error with no message renders as its bare name; text with no `name: ` is a thrown value's own
-  const name = own ?? inherited ?? (colon >= 0 ? head.slice(0, colon) : exception !== undefined ? head : "Error")
   return {
-    name,
-    message: own !== undefined && head.startsWith(`${own}: `)
-      ? head.slice(own.length + 2)
-      : colon >= 0
-      ? head.slice(colon + 2)
-      : exception !== undefined
-      ? ""
-      : head,
+    name: colon >= 0 ? head.slice(0, colon) : exception !== undefined ? head : "Error",
+    message: colon >= 0 ? head.slice(colon + 2) : exception !== undefined ? "" : head,
     stack: frames >= 0 ? Option.some(description) : Option.none()
   }
 }

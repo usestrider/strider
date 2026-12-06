@@ -32,10 +32,12 @@ import type * as UserContext from "./UserContext.ts"
  *
  * - `kind` is `"thrown"` or `"unhandledRejection"`, or `"unknown"` where the browser reports both the same way, as
  *   Firefox does (`exceptions.kind`).
- * - `name` and `message` are what the error's own `name` and `message` read in the page, so a subclass that sets
- *   no `name` of its own reads as its parent's, such as `Error`.
- * - A thrown value that isn't an `Error`, such as a string, reads as an `Error` whose `message` is the value, and a
- *   thrown `undefined` as one whose `message` is `"undefined"`.
+ * - `name` and `message` are what the error's `name` and `message` read in the page, so a subclass that sets no
+ *   `name` of its own reads as its parent's, such as `Error`. On Chromium they are read from the thrown error
+ *   itself once the browser reports it, and the page's console messages after it wait for that read; Firefox and
+ *   stock WebKit send only the error's text, which they are read from (see Gotchas).
+ * - A thrown value that isn't an `Error`, such as a string, `undefined`, `null` or a plain object, reads as an
+ *   `Error` whose `message` is the value as text, such as `"undefined"`.
  * - `stack` is the browser's, where it gives one.
  * - `stackTrace` is the stack it was thrown from, the innermost frame first, and empty where the browser sent none.
  * - `location` is where it was thrown: the top frame's, or where there are no frames, as for a script that doesn't
@@ -49,8 +51,11 @@ import type * as UserContext from "./UserContext.ts"
  *   same as a thrown string `"undefined"`. Stock WebKit renders a thrown string as itself and an error whose name is
  *   empty as its bare message, so there a name with whitespace in it is not read as one, an empty name reads as an
  *   `Error` whose `message` is the text, and a thrown string such as `"code: text"` reads as an error named `code`.
- *   Chromium sends only that text, too, for an error thrown by code that `evaluateInMainWorld` or `evaluate` ran, as
- *   from a timer it set.
+ * - Chromium reads `name` and `message` from its own description of the error where it can't read them from the
+ *   error: for an error thrown by code that `evaluateInMainWorld` or `evaluate` ran, as from a timer it set, which
+ *   it sends only as text; for one whose `name` or `message` is a getter of the page's own that changes anything;
+ *   and for one whose page closed first. That description names the error's class, not its `name`, where the name
+ *   is inherited or empty, and can be the page's own `stack` text.
  *
  * **Example** (Where a page's script failed to parse)
  *
