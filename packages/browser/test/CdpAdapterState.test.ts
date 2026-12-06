@@ -882,6 +882,8 @@ describe("CDP CORS preflight attribution", () => {
   it.effect("attributes a worker preflight reported on the page session to the worker", () =>
     Effect.gen(function*() {
       const { state, target, page, facts } = yield* withPage()
+      // The page's session, whose target names its page, as an attached page's does
+      const parent: State.TargetEntry = { ...target, page }
       const worker: State.TargetEntry = {
         ...target,
         page,
@@ -907,15 +909,23 @@ describe("CDP CORS preflight attribution", () => {
       const event = { state, target: worker }
       handlers.apply("Network.requestWillBeSent", { ...fetch, frameId: undefined }, event)
       // Chromium reports the fetch on the worker session, but its preflight and pause on the page session.
-      handlers.apply("Network.requestWillBeSent", preflight, { state, target })
+      handlers.apply("Network.requestWillBeSent", preflight, { state, target: parent })
       handlers.apply("Fetch.requestPaused", {
         requestId: "F1",
         networkId: "P1",
         frameId: "T1",
         resourceType: "Other",
         request: preflight.request
-      }, { state, target })
-      handlers.apply("Network.responseReceived", answered, { state, target })
+      }, { state, target: parent })
+      handlers.apply("Network.requestWillBeSentExtraInfo", { ...sentAs({}), requestId: "P1" }, {
+        state,
+        target: parent
+      })
+      handlers.apply("Network.responseReceivedExtraInfo", { ...received(204, {}), requestId: "P1" }, {
+        state,
+        target: parent
+      })
+      handlers.apply("Network.responseReceived", answered, { state, target: parent })
       yield* state.buffer.flush
       const [request] = preflightSent(facts)
       assert(request !== undefined, "the preflight is reported")
