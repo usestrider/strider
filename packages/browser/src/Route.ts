@@ -604,8 +604,9 @@ export interface FromHarOptions {
  *
  * **Details**
  *
- * - `path` names a HAR, or the zip `Har.record` writes with `content: "attach"`, told apart by its contents, not
- *   its extension.
+ * - `path` names a HAR, or a zip such as `Har.record` writes with `content: "attach"`, told apart by its contents,
+ *   not its extension. A zip's HAR is its one entry whose name ends in `.har`, in any case, such as `har.har` or
+ *   `Recording.HAR`; a zip with no such entry, or more than one, fails with `InvalidInput`, naming what it holds.
  * - A plain HAR's bodies in files, which its entries name by `_file`, are read relative to its directory as the
  *   handler is made. One outside that directory, by its name or a symbolic link, fails with `InvalidInput`, and
  *   one that can't be read with `ReadFailed`, naming the file. They are checked as they are then, not guarded

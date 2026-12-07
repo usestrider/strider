@@ -4,7 +4,8 @@
  * A change acts once: a scope doesn't undo it.
  *
  * - **A cookie's `sameSite`** is `None` where the cookie didn't say, since the browsers' defaults differ; WebKit
- *   reports `Lax` for it. `priority` is Chromium's alone, and only CDP reports a partition.
+ *   reports `Lax` for it. `set` without one leaves it unset too, so a listed cookie sets back unchanged.
+ *   `priority` is Chromium's alone, and only CDP reports a partition.
  * - **`remove`** reads the jar, filters it by the match, and has the adapter delete each cookie that matches, in its
  *   own partition: a browser by setting it again with an expiry in the past, the test backend by dropping it.
  * - **`listFor`** filters the context's cookies as a top-level request to the URL would send them: by domain, path,
@@ -148,7 +149,7 @@ const fromInput = (input: CookieJar.Input): Adapter.Cookie | Reason.InvalidInput
     expires,
     httpOnly: input.httpOnly ?? false,
     secure,
-    sameSite: Option.some(capitalized(input.sameSite ?? "lax")),
+    sameSite: Option.map(Option.fromUndefinedOr(input.sameSite), capitalized),
     partitionKey: partition === undefined || partition._tag === "Unpartitioned"
       ? Option.none()
       : Option.some({ topLevelSite: partition.topLevelSite, crossSiteAncestor: partition.crossSiteAncestor }),
