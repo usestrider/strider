@@ -3165,6 +3165,86 @@ export const engine = (backend: Backend) =>
             assert.deepStrictEqual(snapshot.root.name, { _tag: "Inferred", value: "Summary", from: "nearbyLabel" })
           }), timeout)
 
+        it.effect("snapshot inferred text separates rendered block children", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(backend, `<div tabindex="0"><div>One</div><div>Two</div></div>`)
+            const snapshot = yield* send({
+              op: "snapshot",
+              steps: [{ _tag: "Css", selector: "[tabindex]" }],
+              interactivity: true,
+              depth: 0
+            })
+            assert(snapshot._tag === "Snapshot")
+            assert.deepStrictEqual(snapshot.root.name, { _tag: "Inferred", value: "One Two", from: "text" })
+          }), timeout)
+
+        it.effect("snapshot inferred text excludes unrendered descendant elements", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(backend, `<div tabindex="0">Shown<span hidden>Hidden</span></div>`)
+            const snapshot = yield* send({
+              op: "snapshot",
+              steps: [{ _tag: "Css", selector: "[tabindex]" }],
+              interactivity: true,
+              depth: 0
+            })
+            assert(snapshot._tag === "Snapshot")
+            assert.deepStrictEqual(snapshot.root.name, { _tag: "Inferred", value: "Shown", from: "text" })
+          }), timeout)
+
+        it.effect("snapshot rendered text caches stay separate from raw filters and refresh with details state", () =>
+          Effect.gen(function*() {
+            const { send, call } = yield* open(
+              backend,
+              `<div tabindex="0"><details><summary>Summary</summary><span contenteditable>Private</span></details></div>`
+            )
+            const capture = () =>
+              send({
+                op: "snapshot",
+                steps: [{ _tag: "Css", selector: "[tabindex]" }, {
+                  _tag: "Filter",
+                  hasText: text("Private"),
+                  hasNotText: null,
+                  has: null,
+                  hasNot: null,
+                  visible: null
+                }],
+                interactivity: true,
+                depth: 0,
+                provenance: true
+              })
+            const closed = yield* capture()
+            assert(closed._tag === "Snapshot")
+            assert.deepStrictEqual(closed.root.name, { _tag: "Inferred", value: "Summary", from: "text" })
+            yield* call(`() => { document.querySelector('details').open = true }`, [])
+            const opened = yield* capture()
+            assert(opened._tag === "Snapshot")
+            assert(opened.root.name._tag === "Inferred")
+            assert.include(opened.root.name.value, "Private")
+            assert.strictEqual(opened.root.name.fieldContent, true)
+            yield* call(
+              `() => { document.querySelector('details').open = false; document.querySelector('summary').textContent = 'Changed' }`,
+              []
+            )
+            const changed = yield* capture()
+            assert(changed._tag === "Snapshot")
+            assert.deepStrictEqual(changed.root.name, { _tag: "Inferred", value: "Changed", from: "text" })
+            assert.deepStrictEqual(
+              yield* send({ op: "read", steps: [{ _tag: "Css", selector: "[tabindex]" }], read: { _tag: "Text" } }),
+              { _tag: "Read", value: "ChangedPrivate" }
+            )
+          }), timeout)
+
+        it.effect("names preserve child boundaries in owned display contents elements and owned breaks", () =>
+          Effect.gen(function*() {
+            const { send, call } = yield* open(
+              backend,
+              `<button data-t aria-owns="owned br tail">One</button><span id="owned" style="display:contents">Two</span><br id="br"><span id="tail">Three</span>`
+            )
+            assert.deepStrictEqual(namesOf(yield* send(marked)), ["OneTwo Three"])
+            yield* call(`() => { document.querySelector('#owned').innerHTML = '<div>Two</div>' }`, [])
+            assert.deepStrictEqual(namesOf(yield* send(marked)), ["One Two Three"])
+          }), timeout)
+
         it.effect("snapshot names show a non-breaking space as a space, and names keep it", () =>
           Effect.gen(function*() {
             const { send } = yield* open(backend, `<button data-t>a&nbsp;b</button>`)
