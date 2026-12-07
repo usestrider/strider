@@ -375,7 +375,6 @@ export const connect: (
     const failConnect = (error: Protocol.ProtocolError) =>
       Launch.fail(new Browser.ConnectionFailed({ stage: "handshake", hint: error.message }), "connect")
     const version = yield* BrowserCdp.getVersion().pipe(Protocol.on(root), Effect.catch(failConnect))
-    state.defaultUserAgent = version.userAgent
     const info = new Browser.Info({
       product: version.product,
       version: version.product.split("/")[1] ?? version.product,

@@ -371,7 +371,9 @@ export interface Emulation {
   /**
    * The client hints that describe `userAgent`, which must be set with them; Chromium only
    * (`emulation.clientHints`). Unset, Chromium sends no `Sec-CH-UA` headers for an emulated `userAgent`, and
-   * `navigator.userAgentData` describes the browser itself. Nothing is derived from the user-agent string.
+   * `navigator.userAgentData` reports no brands, an empty platform, and `mobile: false`. Nothing is derived from the
+   * user-agent string. A service or shared worker reports the hints in its own `navigator.userAgentData`, but its
+   * requests carry no `Sec-CH-UA` headers, as on Chromium without emulation.
    *
    * @default undefined
    */

@@ -732,7 +732,7 @@ describe("CDP combined locale and user-agent declarations", () => {
           const releaseFirst = yield* install(browserScope, first)
           yield* snapshot(
             "first kind",
-            order === "Locale first" ? "HeadlessChrome" : "Browser UA",
+            order === "Locale first" ? "" : "Browser UA",
             order === "Locale first" ? "en-GB" : undefined,
             order === "Locale first" ? undefined : "Browser platform"
           )
@@ -775,13 +775,13 @@ describe("CDP combined locale and user-agent declarations", () => {
           yield* releaseSecond
           yield* snapshot(
             "release second kind",
-            order === "Locale first" ? "HeadlessChrome" : "Browser UA",
+            order === "Locale first" ? "" : "Browser UA",
             order === "Locale first" ? "en-GB" : undefined,
             order === "Locale first" ? undefined : "Browser platform"
           )
           // A fresh target with no declarations needs no command; restoration is checked on the existing target.
           yield* releaseFirst
-          if (timing === "existing target") yield* snapshot("release last kind", "HeadlessChrome")
+          if (timing === "existing target") yield* snapshot("release last kind", "")
           assert.deepStrictEqual(observed, expected)
         }))
     }
@@ -886,7 +886,7 @@ describe("CDP complete intermediate locale and user-agent payloads", () => {
           const releaseFirst = yield* install(browserScope, first)
           yield* snapshot(
             "first kind",
-            order === "Locale first" ? "HeadlessChrome" : "Browser UA",
+            order === "Locale first" ? "" : "Browser UA",
             order === "Locale first" ? "en-GB" : undefined,
             order === "Locale first" ? undefined : "Browser platform"
           )
@@ -908,7 +908,7 @@ describe("CDP complete intermediate locale and user-agent payloads", () => {
           yield* releaseSecond
           yield* snapshot(
             "release second kind",
-            order === "Locale first" ? "HeadlessChrome" : "Browser UA",
+            order === "Locale first" ? "" : "Browser UA",
             order === "Locale first" ? "en-GB" : undefined,
             order === "Locale first" ? undefined : "Browser platform"
           )
@@ -1025,7 +1025,7 @@ describe("CDP locale declaration release", () => {
             assert.deepStrictEqual(localeCommands.at(-1)?.params, remaining === undefined ? {} : { locale: remaining })
             const languageCommands = commands.filter((command) => command.method === "Emulation.setUserAgentOverride")
             assert.deepStrictEqual(languageCommands.at(-1)?.params, {
-              userAgent: "HeadlessChrome",
+              userAgent: "",
               ...(remaining === undefined ? {} : { acceptLanguage: remaining })
             })
             assert.strictEqual(languageCommands.at(-1)?.sessionId, "S1")
@@ -1131,7 +1131,7 @@ describe("CDP locale declaration release", () => {
         )
         assert.deepStrictEqual(
           commands.filter((command) => command.method === "Emulation.setUserAgentOverride").at(-1)?.params,
-          { userAgent: "HeadlessChrome" }
+          { userAgent: "" }
         )
       })
     ))
