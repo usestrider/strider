@@ -226,21 +226,26 @@ const crashingWebUiHosts = new Set(["apps", "extensions", "help", "history", "pa
 
 /**
  * The crashing WebUI host `url` names, in any spelling Chromium reads as one: any case, `chrome:` with any number
- * of slashes or backslashes, a `view-source:` prefix, tabs and newlines anywhere, surrounding spaces or controls,
- * userinfo, a port, and escaped letters in the host.
+ * of slashes or backslashes, one `view-source:` prefix, tabs and newlines anywhere, surrounding spaces or controls,
+ * userinfo, a port, valid or not, and a host that maps to one of them, as fullwidth or escaped letters and soft
+ * hyphens do. A nested `view-source:` isn't one: Chromium opens `about:blank` for it.
  */
 export const crashingWebUiHost = (url: string): string | undefined => {
-  // The URL parser removes tabs and newlines anywhere, and trims controls and spaces at either end
-  let rest = url.replace(/[\t\n\r]/g, "").replace(/^[\u0000-\u0020]+|[\u0000-\u0020]+$/g, "").toLowerCase()
-  while (rest.startsWith("view-source:")) rest = rest.slice("view-source:".length)
+  // The URL parser removes tabs and newlines anywhere, and trims controls and spaces at either end, of the URL and
+  // of the one a `view-source:` URL shows
+  const trim = (text: string) => text.replace(/^[\u0000-\u0020]+|[\u0000-\u0020]+$/g, "")
+  let rest = trim(url.replace(/[\t\n\r]/g, "")).toLowerCase()
+  if (rest.startsWith("view-source:")) rest = trim(rest.slice("view-source:".length))
   const authority = /^chrome:[/\\]*([^/\\?#]*)/.exec(rest)?.[1]
   if (authority === undefined) return undefined
+  // Chromium drops the port, even one that isn't a number, and maps the host as an HTTP URL's host is mapped:
+  // escapes decoded, then IDNA, which folds fullwidth letters and removes soft hyphens
   const named = authority.slice(authority.lastIndexOf("@") + 1).split(":")[0]!
   let host: string
   try {
-    host = decodeURIComponent(named).toLowerCase()
+    host = new URL(`http://${named}/`).hostname
   } catch {
-    host = named
+    return undefined
   }
   return crashingWebUiHosts.has(host) ? host : undefined
 }
