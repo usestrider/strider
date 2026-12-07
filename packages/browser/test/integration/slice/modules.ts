@@ -629,6 +629,14 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
           }))
         }), timeout)
 
+      // Whether the browser sends an uncaught exception's thrown value, which tells an Error from a string: partly
+      // means for a script of the page's own origin, not one from another origin served without CORS
+      const thrownValueSent = (crossOrigin: boolean) =>
+        Effect.map(
+          status("exceptions.thrownValue"),
+          (found) => found === "supported" || (found === "partial" && !crossOrigin)
+        )
+
       it.effect(
         "reports uncaught exceptions by message, with their kind where the backend knows it",
         () =>
@@ -661,11 +669,16 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
               const history = yield* UncaughtException.history(page)
               Schema.encodeUnknownSync(Subscription.History(UncaughtException.UncaughtException))(history)
               assert.strictEqual(history.entries.length, 3)
-              // A thrown string has no `stack` property in the page, so none is reported
-              assert.isTrue(
-                Option.isNone(value.stack),
-                `a thrown string has no stack: ${Option.getOrUndefined(value.stack)}`
-              )
+              // A thrown string has no `stack` property in the page, so none is reported where the browser sends the
+              // thrown value; where it doesn't, the stack is written from the frames under the value's text
+              if (yield* thrownValueSent(false)) {
+                assert.isTrue(
+                  Option.isNone(value.stack),
+                  `a thrown string has no stack: ${Option.getOrUndefined(value.stack)}`
+                )
+              } else {
+                assert.match(Option.getOrElse(value.stack, () => ""), /^a string\n {4}at /)
+              }
             }))
           }),
         timeout
@@ -736,7 +749,7 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
               code: "const error = new Error(\"renamed\"); error.name = \"my-name\"; throw error",
               header: "my-name: renamed"
             },
-            { title: "a string containing a colon", code: "throw \"a: b\"", header: undefined }
+            { title: "a string containing a colon", code: "throw \"a: b\"", header: "a: b", string: true }
           ]
         ) {
           it.effect(
@@ -754,9 +767,11 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
                   yield* page.goto(url)
                   const error = yield* thrown
                   assert.isNotEmpty(error.stackTrace, "the browser reports the throw's frames")
-                  if (sample.header === undefined) {
+                  if ("string" in sample && (yield* thrownValueSent(crossOrigin))) {
                     assert.isTrue(Option.isNone(error.stack), "a thrown string has no stack")
                   } else {
+                    // An Error, or a string where the browser doesn't send the thrown value, so that nothing tells
+                    // them apart: the stack is written from the frames, under the text the browser reports
                     assert.isTrue(
                       Option.isSome(error.stack),
                       "an Error has a stack even without a usual name or message"

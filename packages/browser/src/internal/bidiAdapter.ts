@@ -253,6 +253,7 @@ export const capabilities = (
         "a script that doesn't parse has no location, since Firefox sends its syntax error with no stack and names no " +
         "script"
       ]),
+      entry("exceptions.thrownValue", "supported"),
       entry("network.servedBy", "partial", [
         "a cache and a service worker look alike: both are cacheOrServiceWorker (Firefox's fromCache)"
       ]),

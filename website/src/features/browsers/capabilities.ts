@@ -76,6 +76,7 @@ export const groups: ReadonlyArray<{ readonly label: string; readonly names: Rea
       "console.source": "Whether a console message came from the page or the browser, `source`",
       "console.method": "Which `console` method the page called, `source.method`",
       "exceptions.kind": "Telling a throw from an unhandled rejection",
+      "exceptions.thrownValue": "Telling a thrown Error from another thrown value, such as a string",
       prompts: "Dialogs",
       "prompts.kind": "Which kind a dialog is",
       fileChooser: "File choosers",

@@ -136,11 +136,6 @@ const uncaught = (
   const rejection = message.text.startsWith("Unhandled Promise Rejection: ")
   const text = rejection ? message.text.slice("Unhandled Promise Rejection: ".length) : message.text
   const colon = text.indexOf(": ")
-  // An Error's text is `Name: message`; a thrown value that isn't one, such as a string, is the value alone, and has
-  // no stack in the page
-  const error = colon > 0 && /^\w+$/.test(text.slice(0, colon))
-  const name = error ? text.slice(0, colon) : "Error"
-  const errorMessage = error ? text.slice(colon + 2) : text
   const realm = worker?.realm ?? mainRealmOf(target)
   const stackTrace = stackFrames(message.stackTrace?.callFrames)
   state.buffer.emit({
@@ -148,11 +143,12 @@ const uncaught = (
     realm: Option.fromUndefinedOr(realm?.id),
     exception: new UncaughtException.UncaughtException({
       kind: rejection ? "unhandledRejection" : "thrown",
-      name,
-      message: errorMessage,
-      stack: error && stackTrace.length > 0
-        ? Option.some(Kit.formatStack(name, errorMessage, stackTrace))
-        : Option.none(),
+      name: colon > 0 && /^\w+$/.test(text.slice(0, colon)) ? text.slice(0, colon) : "Error",
+      message: colon > 0 && /^\w+$/.test(text.slice(0, colon)) ? text.slice(colon + 2) : text,
+      // WebKit sends the exception's text and frames but not the thrown value, so nothing tells an Error from another
+      // value, such as a string: the stack is written from the frames, under the text WebKit reports, which is the
+      // value as a string
+      stack: stackTrace.length > 0 ? Option.some(Kit.formatStack("", text, stackTrace)) : Option.none(),
       stackTrace,
       location: stackTrace.length > 0 ? Kit.topLocation(stackTrace) : messageLocation(message),
       origin: worker?.realm !== undefined

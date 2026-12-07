@@ -205,6 +205,10 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
       entry("workers.evaluate", "supported"),
       entry("exceptions.kind", "supported"),
       entry("exceptions.location", "supported"),
+      entry("exceptions.thrownValue", "unsupported", [
+        "WebKit sends an uncaught exception's text and frames but not the thrown value, so a thrown value that isn't " +
+        "an Error, such as a string, has a stack written from its frames"
+      ]),
       entry("cookies", "partial", [
         "a context's list is the cookies its pages' documents and resources are sent"
       ]),
