@@ -2312,6 +2312,20 @@ export const declarations = (
           }))
         }), timeout)
 
+      it.effect("refuses an unknown permission whose name is inherited from Object.prototype", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            const error = yield* Effect.flip(page.context.grant(["toString"], { origin }))
+            const refusal = (yield* supports("permissions")) ? "InvalidInput" : "Unsupported"
+            assert(Declaration.isDeclarationError(error) && error.reason._tag === refusal, String(error))
+            if (Declaration.isDeclarationError(error) && error.reason._tag === "InvalidInput") {
+              assert.include(error.reason.hint, "toString")
+            }
+          }))
+        }), timeout)
+
       it.effect("uses the latest permission declaration across explicit and every-origin settings", () =>
         Effect.gen(function*() {
           if (!(yield* supports("permissions.anyOrigin"))) {
