@@ -1112,6 +1112,20 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
         })), timeout)
 
       it.effect(
+        "applies aria-disabled only to an element whose role supports it",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() => `<span aria-disabled="true"><h1>Heading</h1></span>`)
+            const page = yield* newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            assert.strictEqual(yield* page.locator("h1").isEnabled, true)
+            assert.strictEqual(yield* page.getByRole("heading", { disabled: true }).count, 0)
+            assert.strictEqual(yield* page.getByRole("heading", { disabled: false }).count, 1)
+          })),
+        timeout
+      )
+
+      it.effect(
         "does not infer a new pointer cursor on content inheriting it from a slot",
         () =>
           Effect.scoped(Effect.gen(function*() {
@@ -3408,7 +3422,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                 ? "target.style.display = \"none\"; setTimeout(() => target.style.display = \"\", 100)"
                 : change.startsWith("readonly")
                 ? "target.setAttribute(\"aria-readonly\", \"true\")"
-                : "target.setAttribute(\"aria-disabled\", \"true\")"
+                : "target.setAttribute(\"role\", \"textbox\"); target.setAttribute(\"aria-disabled\", \"true\")"
               const { url } = yield* fixture(() =>
                 `<input id="other"><p id="target">old</p><script>
               document.designMode = "on";
@@ -5858,7 +5872,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                   }</fieldset>`
                   : control
               }
-              <label for="box"><span id="go" ${mode === "target" ? "aria-disabled=\"true\"" : ""} ${
+              <label for="box"><span id="go" ${mode === "target" ? "role=\"group\" aria-disabled=\"true\"" : ""} ${
                 mode === "own"
                   ? `role="checkbox" aria-checked="false" onclick="this.setAttribute('aria-checked', 'true')"`
                   : ""

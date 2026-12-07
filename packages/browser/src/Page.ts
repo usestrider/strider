@@ -254,7 +254,8 @@ export type ScreenshotOptions = ScreenshotFormat & {
   /**
    * What to capture: `"viewport"`, `"fullPage"`, `{ clip }`, a rectangle of the page in CSS pixels, or
    * `{ element }`, the one element a locator matches. A clip or an element is captured beyond the viewport if
-   * needed, unless `beyondViewport` is `false`, never by scrolling.
+   * needed, unless `beyondViewport` is `false`, never by scrolling. A clip, or an element's box, without a positive
+   * width and height fails the capture with `InvalidInput`.
    *
    * @default "viewport"
    */
@@ -1641,6 +1642,10 @@ export interface Page extends ReadonlyPage {
    *
    * On Chromium, a route that matches a cross-origin request also sees its CORS preflight, an `OPTIONS`
    * request, which Firefox and WebKit don't show. WebKit pauses only a redirect's first hop.
+   *
+   * On stock WebKit, a route doesn't see a synchronous XHR: the request goes to the network unrouted. A route
+   * whose pattern matches the URL of a `<link rel=preload>` stops the preload from loading at all, and no
+   * request, response, or failure is reported for it.
    *
    * The phase defaults to `"request"`. Response-only handlers require `{ phase: "response" }`, and
    * authentication handlers require `{ phase: "auth" }`. When options may omit the phase, the handler must

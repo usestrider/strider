@@ -31,6 +31,7 @@ import * as Queue from "effect/Queue"
 import type * as Schema from "effect/Schema"
 import type * as Scope from "effect/Scope"
 import * as Protocol from "../protocol/Protocol.ts"
+import type * as Transport from "../protocol/Transport.ts"
 import type { Fold, FoldControl, IntegrityFailure, Limits, Session, Synced } from "./protocolClient.ts"
 import { matches, type Subscriber } from "./subscriberBuffer.ts"
 
@@ -116,8 +117,8 @@ export interface Options {
   readonly released: (session: Session) => void
   /** Ends a session, which then queues its end here. */
   readonly end: (session: Session, why: Protocol.SessionEnded["why"]) => void
-  /** Whether the connection is lost, after which `FoldControl.run` runs nothing. */
-  readonly lost: () => boolean
+  /** Why the connection was lost, once it is, after which `FoldControl.run` runs nothing. */
+  readonly lost: () => Transport.ConnectionLost | undefined
 }
 
 /** The ingestion of one connection. */
@@ -212,7 +213,7 @@ export const make: (options: Options) => Effect.Effect<Ingestion, never, Scope.S
       received: options.received,
       run: (effect) =>
         Effect.suspend(() => {
-          if (options.lost()) return Effect.void
+          if (options.lost() !== undefined) return Effect.void
           const done = Deferred.makeUnsafe<void>()
           runs.add(done)
           Queue.offerUnsafe(inbox, { _tag: "Run", effect, done })
@@ -339,7 +340,18 @@ export const make: (options: Options) => Effect.Effect<Ingestion, never, Scope.S
     const finishAll = Effect.suspend(() =>
       Effect.forEach(
         [...live],
-        (ingest) => finish(ingest, ingest.ending ?? new Protocol.SessionEnded({ why: "connectionLost" })),
+        (ingest) => {
+          const lost = options.lost()
+          return finish(
+            ingest,
+            ingest.ending ??
+              new Protocol.SessionEnded(
+                lost === undefined
+                  ? { why: "connectionLost" }
+                  : { why: "connectionLost", description: lost.description }
+              )
+          )
+        },
         { discard: true }
       ).pipe(
         Effect.andThen(Effect.sync(() => {

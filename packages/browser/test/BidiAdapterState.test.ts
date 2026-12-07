@@ -925,13 +925,14 @@ describe("BidiAdapter state", () => {
       Effect.gen(function*() {
         const entered = yield* Deferred.make<void>()
         const release = yield* Deferred.make<void>()
+        const url = "http://past.example/"
         const { facts, page, realm, state, sent } = yield* withPage({
           "browsingContext.traverseHistory": Effect.andThen(
             Deferred.succeed(entered, undefined),
             Deferred.await(release)
-          )
+          ),
+          "script.evaluate": { type: "success", realm: "R2", result: { type: "string", value: url } }
         })
-        const url = "http://past.example/"
         const from = page.document!.id
         page.past.set(url, from)
         const handlers = Evaluation.register(Navigation.register(Kit.handlers<State.Event>()))
@@ -940,7 +941,8 @@ describe("BidiAdapter state", () => {
         handlers.apply("browsingContext.navigationStarted", {
           context: page.bidi,
           navigation: "announced",
-          url,
+          // Firefox 158 announces a restore at the history entry's original URL, before its redirect
+          url: "http://requested.example/",
           timestamp: 1
         }, { state })
         handlers.apply("script.realmDestroyed", { realm: realm.bidi }, { state })
@@ -978,7 +980,8 @@ describe("BidiAdapter state", () => {
           facts.filter((fact) => fact._tag === "NavigationStarted" && fact.navigation === navigation.value),
           1
         )
-        assert.isFalse(sent.includes("script.evaluate"))
+        assert.strictEqual(page.document!.url, url)
+        assert.isTrue(sent.includes("script.evaluate"))
       }))
   }
 

@@ -3490,7 +3490,7 @@ describe("CdpAdapter evaluation in a context destroyed by a frame swap", () => {
             received: () => mock,
             released: () => {},
             end: () => {},
-            lost: () => false
+            lost: () => undefined
           })
           const ingest = ingestion.track(mock, false, 0)
           const at = yield* BrowserClock.after(100)

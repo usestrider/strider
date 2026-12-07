@@ -200,8 +200,9 @@ export interface RoleOptions {
    * aria-disabled. An option inherits native disabled state from its optgroup or fieldset, but not its select.
    * These explicit native rules give the same filter matches across browsers; enabled reads, expectations,
    * and action checks still use the browser's `:disabled` result and can differ for options and optgroups.
-   * Unlike Playwright, the disabled `<fieldset>` element itself also matches; aria-disabled is
-   * case-sensitive, applies on any role, and false on a descendant does not cancel a disabled ancestor.
+   * aria-disabled counts only on a role that supports it, such as a button, checkbox, textbox, or group, set on
+   * the element or an ancestor. Unlike Playwright, the disabled `<fieldset>` element itself also matches;
+   * aria-disabled is case-sensitive, and false on a descendant does not cancel a disabled ancestor.
    *
    * **Example** (Filter by disabled)
    *
@@ -981,9 +982,12 @@ export interface ReadonlyLocator
    * Text inputs, settable inputs (date, datetime-local, month, week, time, color, and range),
    * textareas, and inherited contenteditable elements qualify when enabled and not read-only.
    * Native disabled state, including disabled fieldsets, and aria-disabled="true" on the element
-   * or an ancestor disable editing. The readonly attribute on a textarea, or on a text, number, date, or
-   * time input, and aria-readonly="true" on the element, prevent editing; readonly doesn't apply to a color
-   * or range input, which stays editable. ARIA tokens are case-sensitive. Visibility and inertness are not checked.
+   * or an ancestor disable editing, aria-disabled only where the element's role supports it, as a text input's
+   * or a textarea's `textbox` role does. Editable controls with no such role, such as a password input or a
+   * contenteditable element without a role like `textbox`, stay editable under aria-disabled. The readonly
+   * attribute on a textarea, or on a text, number, date, or time input, and aria-readonly="true" on the element,
+   * prevent editing; readonly doesn't apply to a color or range input, which stays editable. ARIA tokens are
+   * case-sensitive. Visibility and inertness are not checked.
    * Other kinds, including selects, checkboxes, and ARIA-only textboxes, return false.
    *
    * **Gotchas**
@@ -991,7 +995,7 @@ export interface ReadonlyLocator
    * Fails with NoMatch or StrictViolation unless exactly one element matches; never waits.
    * Unlike Playwright, unsupported kinds return false, and only kinds supported by Strider's
    * editing actions qualify. Strider also honors aria-readonly on native inputs and contenteditable
-   * elements, and aria-disabled on ancestors regardless of role. Use toBeEditable when the state
+   * elements. Use toBeEditable when the state
    * needs time to change.
    *
    * **Example** (Reading whether a name can be changed)
@@ -1015,6 +1019,8 @@ export interface ReadonlyLocator
    * when it and the nearest such control both are. The control is found through shadow roots and the slots the
    * element is assigned to: a span inside a disabled button is disabled. Inputs, textareas, selects, and editable
    * content are read on themselves alone. Native `disabled`, a disabled `fieldset`, and `aria-disabled` all count.
+   * `aria-disabled` counts only on an element whose role supports it, such as a button, checkbox, or textbox, set on
+   * it or an ancestor: a heading inside a wrapper with `aria-disabled` stays enabled.
    *
    * **Example** (Reading whether checkout is available)
    *

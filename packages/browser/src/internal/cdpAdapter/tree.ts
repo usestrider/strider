@@ -185,12 +185,14 @@ export const commit = (
     removeFrame(state, child, new L1Target.FrameDetached({}), "cdp: the parent's document was replaced")
   }
   const old = frame.document
+  const cause = createdBy(navigation)
   const document: DocumentEntry = {
     id: state.ids.document(),
     frame,
     loaderId: snapshot.loaderId,
     url: snapshot.url,
     generation: 0,
+    initialBlank: cause._tag === "InitialBlank",
     realms: new Set()
   }
   state.documents.set(document.id, document)
@@ -202,7 +204,7 @@ export const commit = (
     navigable: frame.id,
     url: Urls.reported(snapshot.url),
     origin: snapshot.origin,
-    createdBy: createdBy(navigation),
+    createdBy: cause,
     replaced: Option.fromUndefinedOr(old?.id),
     evidence
   })
