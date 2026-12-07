@@ -3709,6 +3709,27 @@ export const contents = (
           }))
         }), timeout)
 
+      it.effect("a frame owner's snapshot keeps page and child refs in their documents", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(fixtureUrl(
+              origin,
+              `<iframe id="one" src="${fixtureUrl(origin, counter("One"))}"></iframe>`
+            ))
+            const frame = page.frame(page.locator("#one"))
+            yield* frame.getByRole("heading").pipe(Expect.toHaveText("One"))
+            const whole = yield* page.snapshot()
+            const part = yield* frame.owner.snapshot()
+            const iframe = [...whole.refs].find(([, node]) => node.role.role === "iframe")![0]
+            const button = [...whole.refs].find(([, node]) => node.role.role === "button")![0]
+            assert.strictEqual(Option.getOrThrow(part.root.ref), iframe, part.text)
+            assert.isTrue(part.refs.has(button), part.text)
+            assert.strictEqual(yield* part.ref(button).readText, "Add")
+          }))
+        }), timeout)
+
       it.effect("a frame's ref from before it navigated fails with StaleRef", () =>
         Effect.gen(function*() {
           const { origin } = yield* site

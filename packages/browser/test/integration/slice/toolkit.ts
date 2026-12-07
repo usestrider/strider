@@ -501,6 +501,32 @@ export const toolkit = (name: string, backend: Layer.Layer<Browser.Browser, unkn
       )
 
       it.effect(
+        "exported frame places include frames whose controls were hidden",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const served = yield* site
+            const html = "<iframe srcdoc='<input type=password data-frame=other hidden>'></iframe>" +
+              "<iframe srcdoc='<input type=password data-frame=target>'></iframe>"
+            const recorded = yield* SharedContext.newPage
+            yield* recorded.goto(`${served.origin}/fixture?html=${encodeURIComponent(html)}`)
+            yield* Expect.toHaveCount(recorded.frame(recorded.locator("iframe").nth(0)).locator("input"), 1)
+            yield* Expect.toHaveCount(recorded.frame(recorded.locator("iframe").nth(1)).locator("input"), 1)
+            const snapshot = yield* recorded.snapshot()
+            const node = [...snapshot.refs.values()].find((each) =>
+              each.role._tag === "Inferred" && each.role.evidence.includes("password")
+            )!
+            const query = ExportTest.locatorOf("page", Option.getOrThrow(node.ref), snapshot)
+            const replay = yield* SharedContext.newPage
+            yield* replay.goto(`${served.origin}/fixture?html=${encodeURIComponent(html.replace(" hidden", ""))}`)
+            yield* Expect.toHaveCount(replay.frame(replay.locator("iframe").nth(0)).locator("input"), 1)
+            yield* Expect.toHaveCount(replay.frame(replay.locator("iframe").nth(1)).locator("input"), 1)
+            const locator = yield* exportedLocator(query, replay)
+            assert.deepEqual(yield* locator.readAttribute("data-frame"), Option.some("target"), query)
+          })),
+        timeout
+      )
+
+      it.effect(
         "exports an unnamed password query selecting a nested recorded frame",
         () =>
           Effect.scoped(Effect.gen(function*() {
