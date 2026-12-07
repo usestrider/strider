@@ -13,7 +13,9 @@
  *   `Target.targetDestroyed` ends it, and so does `Target.didCommitProvisionalTarget` for the target it swaps
  *   out.
  * - **A worker** is reached through its target the same way, wrapped in `Worker.sendMessageToWorker` and
- *   `Worker.dispatchMessageFromWorker`, and announced by `Worker.workerCreated`.
+ *   `Worker.dispatchMessageFromWorker`, and announced by `Worker.workerCreated`. `Worker.workerTerminated` ends
+ *   it, and so does a `Page.frameNavigated` for its target's main frame: WebKit reports no end for a dedicated
+ *   worker when the document is replaced.
  *
  * A wrapper is a command of its own, with an id. Each one takes the negated id of the command it carries:
  * WebKit accepts negative ids, and the wrapped command's reply still comes with the positive id. The wrapper's
@@ -218,6 +220,16 @@ export const wire: Wire = {
       case "Worker.workerTerminated":
         if (at?._tag === "Target" && typeof params.workerId === "string") {
           sessions.ended(workerKey(at.pageProxyId, at.targetId, params.workerId), "targetDestroyed")
+        }
+        return
+      case "Page.frameNavigated":
+        // WebKit sends no `Worker.workerTerminated` for a target's dedicated workers when its main frame commits
+        // a new document, and doesn't say which frame started one, so they end with the main document. A worker
+        // the new document starts is announced after this, and messages from an ended one are dropped
+        if (at?._tag === "Target" && isRecord(params.frame) && params.frame.parentId === undefined) {
+          for (const child of sessions.children(targetKey(at.pageProxyId, at.targetId))) {
+            sessions.ended(child, "targetDestroyed")
+          }
         }
         return
     }

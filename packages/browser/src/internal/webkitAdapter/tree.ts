@@ -46,21 +46,6 @@ export const endNavigation = (
     if (state.navigations.get(navigation.loaderId) === navigation) state.navigations.delete(navigation.loaderId)
   })
 
-/**
- * Ends a page's dedicated workers. WebKit reports no end for them when the page's document is replaced: no
- * `Worker.workerTerminated`, target end or session end, and a worker can still send a message after the commit. Nor
- * does it say which frame started a worker, so all of a page's workers end with its main document. Once dropped from
- * `state.workers`, whatever its session sends later, including a page restored from the back/forward cache with the
- * worker still running, finds no worker and is ignored.
- */
-export const endWorkers = (state: State, page: PageEntry, reason: L1Target.CloseReason) => {
-  for (const [session, worker] of Array.from(state.workers)) {
-    if (worker.target.page !== page) continue
-    state.workers.delete(session)
-    if (worker.realm !== undefined) removeRealm(state, worker.realm, reason)
-  }
-}
-
 const dropDocument = (state: State, document: DocumentEntry, reason: L1Target.CloseReason) => {
   for (const realm of Array.from(document.realms)) removeRealm(state, realm, reason)
   state.documents.delete(document.id)
@@ -146,10 +131,7 @@ export const commit = (
     evidence
   })
   // WebKit never reports a context destroyed: the old document's realms end with it
-  if (old !== undefined) {
-    dropDocument(state, old, new L1Target.RealmDestroyed({}))
-    if (frame.parent === undefined) endWorkers(state, frame.page, new L1Target.RealmDestroyed({}))
-  }
+  if (old !== undefined) dropDocument(state, old, new L1Target.RealmDestroyed({}))
   return document
 }
 

@@ -41,8 +41,7 @@ describe("WebKit navigation of a page attached while it loads", () => {
         documents: new Map(),
         navigations: new Map(),
         errorLoaders: new Map(),
-        errorPageFor: new Map(),
-        workers: new Map()
+        errorPageFor: new Map()
       } as unknown as State.State
       const later = "http://later.example/"
       const earlier = "http://earlier.example/"
@@ -97,8 +96,7 @@ describe("WebKit navigation of a page attached while it loads", () => {
         documents: new Map(),
         navigations: new Map(),
         errorLoaders: new Map(),
-        errorPageFor: new Map(),
-        workers: new Map()
+        errorPageFor: new Map()
       } as unknown as State.State
       const later = "http://later.example/"
       const earlier = later
@@ -163,8 +161,7 @@ describe("WebKit navigation of a page attached while it loads", () => {
         documents: new Map(),
         navigations: new Map(),
         errorLoaders: new Map(),
-        errorPageFor: new Map(),
-        workers: new Map()
+        errorPageFor: new Map()
       } as unknown as State.State
       const expected = Kit.expect(state.ids, frame.expected, "about:blank")
       const handlers = Navigation.register(Kit.handlers<State.Event>())
@@ -184,22 +181,19 @@ describe("WebKit worker sessions after document replacement", () => {
     Effect.gen(function*() {
       const browser = yield* makeBrowser
       const client = yield* ProtocolClient.make(browser.transport, WebKitWire.wire)
-      const ids = Kit.makeIds()
-      const buffer = yield* Kit.makeFactBuffer(() => Effect.void)
-      const page = { id: ids.navigable() } as State.PageEntry
-      const frame = {
-        id: page.id,
-        page,
-        parent: undefined,
-        children: new Set(),
-        document: undefined
-      } as unknown as State.FrameEntry
-      const state = {
-        ids,
-        buffer,
-        documents: new Map(),
-        workers: new Map()
-      } as unknown as State.State
+      const fromTarget = (message: unknown) =>
+        browser.receive({
+          pageProxyId: "5",
+          method: "Target.dispatchMessageFromTarget",
+          params: { targetId: "t", message: JSON.stringify(message) }
+        })
+      const navigated = (frame: Record<string, unknown>) =>
+        fromTarget({
+          method: "Page.frameNavigated",
+          params: {
+            frame: { loaderId: "L", url: "http://localhost/next", securityOrigin: "http://localhost", ...frame }
+          }
+        })
       yield* browser.receive({ method: "Envelope.pageProxyCreated", params: { pageProxyId: "5" } })
       yield* browser.receive({
         pageProxyId: "5",
@@ -207,46 +201,42 @@ describe("WebKit worker sessions after document replacement", () => {
         params: { targetInfo: { targetId: "t", type: "page" } }
       })
       yield* browser.delivered
-      const session = client.session(WebKitWire.targetKey("5", "t"))!
-      const target = { page, session } as State.TargetEntry
-      const commit = (generation: number) =>
-        Tree.commit(
-          state,
-          frame,
-          { loaderId: String(generation), url: "http://localhost/next", origin: "http://localhost" },
-          { _tag: "Adopted" },
-          "webkit:Page.frameNavigated"
-        )
-      commit(0)
-      // WebKitGTK 2.54.1 reports creation and a main-document commit, but no worker termination.
-      // Exercise the real wire/client session ownership and the adapter's document replacement together.
+      const target = client.session(WebKitWire.targetKey("5", "t"))!
+      // WebKitGTK 2.54.1 reports each worker's creation and the main frame's commit, but no worker termination
       const retained: Array<number> = []
       for (let generation = 1; generation <= 3; generation++) {
         const workerId = `worker:${generation}`
-        yield* browser.receive({
-          pageProxyId: "5",
-          method: "Target.dispatchMessageFromTarget",
+        yield* fromTarget({ method: "Worker.workerCreated", params: { workerId, url: "http://localhost/worker.js" } })
+        yield* browser.delivered
+        assert.isDefined(client.session(WebKitWire.workerKey("5", "t", workerId)))
+        // A child frame's document and a same-document navigation leave the worker running
+        yield* navigated({ id: "child", parentId: "main" })
+        yield* fromTarget({ method: "Page.navigatedWithinDocument", params: { frameId: "main", url: "#a" } })
+        yield* browser.delivered
+        assert.strictEqual(client.children(target).length, 1)
+        yield* navigated({ id: "main" })
+        yield* browser.delivered
+        retained.push(client.children(target).length)
+        assert.isUndefined(client.session(WebKitWire.workerKey("5", "t", workerId)))
+        // What the ended worker sends later is dropped
+        yield* fromTarget({
+          method: "Worker.dispatchMessageFromWorker",
           params: {
-            targetId: "t",
-            message: JSON.stringify({
-              method: "Worker.workerCreated",
-              params: { workerId, url: "http://localhost/worker.js" }
-            })
+            workerId,
+            message: JSON.stringify({ method: "Console.messageAdded", params: { message: { text: "late" } } })
           }
         })
+        yield* fromTarget({ method: "Worker.workerTerminated", params: { workerId } })
         yield* browser.delivered
-        const workerSession = client.session(WebKitWire.workerKey("5", "t", workerId))!
-        assert.isDefined(workerSession)
-        // Realm removal is separate from ownership of the protocol session.
-        state.workers.set(workerSession, { target, session: workerSession, realm: undefined } as State.WorkerEntry)
-        commit(generation)
-        assert.strictEqual(state.workers.size, 0)
-        retained.push(client.children(session).length)
+        assert.isUndefined(client.session(WebKitWire.workerKey("5", "t", workerId)))
       }
-      assert.deepStrictEqual(
-        retained,
-        [0, 0, 0],
-        "retired worker sessions must not accumulate under the live page target"
-      )
+      assert.deepStrictEqual(retained, [0, 0, 0], "ended worker sessions must not accumulate under the page target")
+      // A worker the new document starts is attached as usual
+      yield* fromTarget({
+        method: "Worker.workerCreated",
+        params: { workerId: "worker:4", url: "http://localhost/w.js" }
+      })
+      yield* browser.delivered
+      assert.strictEqual(client.children(target).length, 1)
     }))
 })

@@ -88,6 +88,8 @@ export interface Lifecycle {
     kind?: string | undefined
   ) => void
   readonly ended: (key: Protocol.SessionKey, why: Protocol.SessionEnded["why"]) => void
+  /** The keys of the sessions attached under `key` that haven't ended. */
+  readonly children: (key: Protocol.SessionKey) => ReadonlyArray<Protocol.SessionKey>
 }
 
 /** What a backend supplies. */
@@ -836,6 +838,11 @@ export const make: (
     ended: (key, why) => {
       const state = sessions.get(key)
       if (state !== undefined) end(state, why)
+    },
+    children: (key) => {
+      const keys: Array<Protocol.SessionKey> = []
+      for (const child of sessions.get(key)?.children ?? []) if (child.key !== undefined) keys.push(child.key)
+      return keys
     }
   }
 
