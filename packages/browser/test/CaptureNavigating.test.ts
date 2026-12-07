@@ -107,4 +107,25 @@ describe("a capture's frame being replaced", () => {
       })
       assert.deepStrictEqual((yield* entry.state.get).navigating, [])
     }))
+
+  it.effect("clears a completed navigation after other pages exceed the navigation history limit", () =>
+    Effect.gen(function*() {
+      const { end, fold, navigating, start } = yield* setup()
+      yield* start("oldest", "crossDocument")
+      // Pending navigations on separate pages can outnumber the fold's retained navigation records.
+      for (let index = 0; index < 256; index++) {
+        const other = `other-${index}` as Target.NavigableId
+        yield* fold.sink({
+          _tag: "PageAdded",
+          page: other,
+          context: "context" as UserContext.Id,
+          kind: "tab",
+          origin: { _tag: "Created" },
+          url: "about:blank" as Url.Url
+        })
+        yield* start(`pending-${index}`, "crossDocument", other)
+      }
+      yield* end("oldest")
+      assert.isFalse(yield* navigating(page))
+    }))
 })
