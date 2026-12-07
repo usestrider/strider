@@ -181,6 +181,8 @@ const initializeContext = Effect.fnUntraced(function*(
       ...(options.requestSizes ? { requestSizes: true } : {})
     })
   )
+  // A declaration that follows sets the behavior itself; a second command here would only add a round trip
+  if (options.downloadsDeclared === true) return entry.id
   yield* Kit.protocol(applyDownloads(state, entry)).pipe(
     Effect.interruptible,
     Effect.onError(() => rollback(state, entry.id))

@@ -181,6 +181,21 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
           }))
         }), timeout)
 
+      it.effect("saves a download into directories that don't exist yet", () =>
+        Effect.gen(function*() {
+          if (yield* refused("downloads", (page) => Download.next(page))) return
+          const { url } = yield* fixture(() => `<a href="/download" download>Export</a>`)
+          const saved = path.join(temporary(), "these", "are", "new", "export.csv")
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url)
+            const download = yield* Download.next(page)
+            yield* page.getByText("Export").click()
+            yield* (yield* download).saveAs(saved)
+            assert.strictEqual(fs.readFileSync(saved, "utf8"), "hello, download")
+          }))
+        }), timeout)
+
       it.effect("reads a download's bytes, and its file goes with its context", () =>
         Effect.gen(function*() {
           if (yield* refused("downloads", (page) => Download.next(page))) return
@@ -1226,6 +1241,67 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
             assert.strictEqual(status.document.readiness, "complete")
           }))
         }), timeout)
+
+      it.effect(
+        "fails a wait for a frame's navigation when the frame is removed before it commits",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const served = yield* site
+            const page = yield* SharedContext.newPage
+            yield* page.goto(fixtureUrl(served.origin, `<iframe id="inner" src="/child"></iframe>`), {
+              waitUntil: "load"
+            })
+            const child = (yield* page.frames).children[0]!
+            assert.isDefined(child)
+            yield* Effect.asVoid(served.hold("/stalled-frame"))
+            // The wait takes the deadline in force when it subscribes
+            const wait = yield* PageNavigation.next(
+              page,
+              { frames: "all" },
+              (navigation) => Effect.succeed(navigation.frame === child.id)
+            ).pipe(Deadline.within("5 seconds"))
+            yield* page.evaluateInMainWorld(() => {
+              ;(document.getElementById("inner") as HTMLIFrameElement).src = "/stalled-frame"
+            })
+            yield* served.requested("/stalled-frame")
+            yield* page.evaluateInMainWorld(() => document.getElementById("inner")!.remove())
+            const error = yield* Effect.flip(wait)
+            assert(Target.isTargetGone(error), String(error))
+            assert.strictEqual(error.reason._tag, "FrameDetached")
+          })),
+        timeout
+      )
+
+      it.effect(
+        "fails a wait for a frame's load when the frame is removed after its navigation commits",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const served = yield* site
+            const page = yield* SharedContext.newPage
+            yield* page.goto(fixtureUrl(served.origin, `<iframe id="inner" src="/child"></iframe>`), {
+              waitUntil: "load"
+            })
+            const child = (yield* page.frames).children[0]!
+            assert.isDefined(child)
+            const target = fixtureUrl(served.origin, `<img src="/pending-image"><p>Loading</p>`)
+            // The wait takes the deadline in force when it subscribes
+            const wait = yield* PageNavigation.next(
+              page,
+              { frames: "all", waitUntil: "load" },
+              (navigation) => Effect.succeed(navigation.frame === child.id)
+            ).pipe(Deadline.within("5 seconds"))
+            yield* page.evaluateInMainWorld((target) => {
+              ;(document.getElementById("inner") as HTMLIFrameElement).src = target
+            }, target)
+            // The document asks for its image once it has committed, and never gets it, so the frame never loads
+            yield* served.requested("/pending-image")
+            yield* page.evaluateInMainWorld(() => document.getElementById("inner")!.remove())
+            const error = yield* Effect.flip(wait)
+            assert(Target.isTargetGone(error), String(error))
+            assert.strictEqual(error.reason._tag, "FrameDetached")
+          })),
+        timeout
+      )
 
       // ── NetworkRequest, NetworkResponse ──
 

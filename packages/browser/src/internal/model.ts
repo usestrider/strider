@@ -188,6 +188,12 @@ export interface RouteEntry {
   ) => Effect.Effect<RouteAnswer>
 }
 
+/**
+ * How a navigation ended, as the navigation channel reports it: what the browser reported, or the removal of the
+ * frame it ran in, which ends a navigation the browser reports no end for.
+ */
+export type NavigationOutcome = Adapter.NavigationOutcome | { readonly _tag: "FrameRemoved" }
+
 /** A navigation of a page, when it ended. */
 export interface NavigationEvent {
   readonly navigation: PageNavigation.Id
@@ -197,7 +203,7 @@ export interface NavigationEvent {
   readonly frame: Target.NavigableId
   /** Where it ended: the committed document's URL, or the one a same-document navigation set; else where it was going. */
   readonly url: Url.Url
-  readonly outcome: Adapter.NavigationOutcome
+  readonly outcome: NavigationOutcome
 }
 
 /** How a request hop ended. */
@@ -513,6 +519,11 @@ export interface ContextEntry {
   sizes?: Map<NetworkRequest.HopId, NetworkRequest.Sizes> | undefined
   /** Where its downloads go now, set on each setup, a reclaim's included; none where it sets no directory. */
   downloads?: DownloadDirectory | undefined
+  /**
+   * Whether it cancels challenges no route answers, set on each setup, a reclaim's included: its claim carries it, so
+   * a reclaim that doesn't set it keeps it.
+   */
+  cancelsChallenges?: boolean | undefined
   /** The viewport and user agent it was created with, for its life, set on each setup; none where it declares neither. */
   created?: CreatedEmulation | undefined
   readonly id: UserContext.Id

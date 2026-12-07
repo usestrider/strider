@@ -184,9 +184,9 @@ export interface Download extends Pipeable.Pipeable, Inspectable.Inspectable {
   readonly stream: Stream.Stream<Uint8Array, DownloadError | Target.TargetGone | Deadline.Timeout>
   /**
    * Copies the file to a path on this machine, waiting under the deadline in force for the download to complete.
-   * The file in a context's default temporary download directory is removed when the context closes, and saving
-   * it after that fails with `TargetGone`; after `delete`, saving fails with `DownloadDeleted`. A `delete` that
-   * runs while it copies waits for the copy.
+   * Directories on the way to the path that don't exist yet are created. The file in a context's default temporary
+   * download directory is removed when the context closes, and saving it after that fails with `TargetGone`; after
+   * `delete`, saving fails with `DownloadDeleted`. A `delete` that runs while it copies waits for the copy.
    *
    * **Example** (Saving under the suggested name)
    *

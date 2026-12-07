@@ -152,13 +152,28 @@ export const checkProfileLocation = (location: ProfileLocation) => {
 }
 
 /**
- * A profile directory: the caller's, or a temporary one, made in `temporaryDirectory` or the system's temporary
- * directory, and deleted after the browser exits.
+ * A profile directory: the caller's, made with its parents if it's missing, a relative one as an absolute path from
+ * the working directory; or a temporary one, made in `temporaryDirectory` or the system's temporary directory, and
+ * deleted after the browser exits.
  */
 export const profileDirectory = Effect.fnUntraced(function*(location: ProfileLocation, prefix: string) {
   yield* checkProfileLocation(location)
   const fs = yield* FileSystem.FileSystem
-  if (location.userDataDir !== undefined) return location.userDataDir
+  const { userDataDir } = location
+  if (userDataDir !== undefined) {
+    return yield* fs.makeDirectory(userDataDir, { recursive: true }).pipe(
+      Effect.flatMap(() => isAbsolute(userDataDir) ? Effect.succeed(userDataDir) : fs.realPath(userDataDir)),
+      Effect.catch((error) =>
+        fail(
+          new Browser.ConnectionFailed({
+            stage: "refused",
+            hint: `Couldn't create the profile directory ${JSON.stringify(userDataDir)}: ${error.message}`
+          }),
+          "create the profile"
+        )
+      )
+    )
+  }
   // In the ledger while it exists: the finalizer that forgets it runs after the one that removes it
   const ledger = yield* Ledger.CurrentLedger
   let made: string | undefined
