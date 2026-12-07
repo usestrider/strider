@@ -2154,8 +2154,9 @@ export interface Locator extends ReadonlyLocator {
    * Firefox and stock WebKit fail it, or a `remote` folder, with `Unsupported` before the input changes. It returns
    * once the input holds the new files, a folder's included. A launched browser's local path with no file is
    * `FileUnreadable`, naming the path, before the input changes: Strider checks it through the captured
-   * `FileSystem`, and without that service Firefox refuses it the same way, while Chromium and stock WebKit put the
-   * file on the input and the page's read of it fails. See `FileInput.local` for deployment caveats.
+   * `FileSystem` before the browser is asked. Without that service the browser decides: Firefox refuses it the same
+   * way, while Chromium and stock WebKit put the file on the input and the page's read of it fails. See
+   * `FileInput.local` for deployment caveats.
    *
    * **Gotchas**
    *

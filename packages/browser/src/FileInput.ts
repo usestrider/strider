@@ -73,10 +73,10 @@ export interface FileInput {
  * with a different file system requires `bytes` instead. Launched stock WebKit uses upload-time creation
  * timestamps instead of preserving disk modification times; attached transfers preserve available stat times.
  *
- * A launched browser's path with no file is `FileUnreadable` in `Locator.setInputFiles`, checked on this machine
- * through the captured `FileSystem`. Given to a file chooser, it is the browser's to read: Firefox refuses it, so
- * the handler's decision fails with `FileUnreadable` naming the path and the chooser is canceled, while Chromium
- * and stock WebKit put the file on the input and the page's read of it fails.
+ * A launched browser's path with no file is `FileUnreadable` naming the path, in `Locator.setInputFiles` and in a
+ * file chooser's decision alike, which then cancels the chooser: it is checked on this machine through the captured
+ * `FileSystem` before the browser is asked. Without that service the browser decides: Firefox refuses it the same
+ * way, while Chromium and stock WebKit put the file on the input and the page's read of it fails.
  *
  * An attached browser receives caller-side contents, read with the captured Effect `FileSystem` and `Path`
  * services. Relative paths resolve against the caller's working directory. The basename and available open-file
