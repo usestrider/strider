@@ -2228,6 +2228,97 @@ export const contents = (
         timeout
       )
 
+      it.effect("preserves a user run frame, an async frame, and a last-line frame", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(fixtureUrl(origin, "<p>hi</p>"), { waitUntil: "load" })
+            const evaluate = yield* evaluator(page)
+            const actual: Array<Option.Option<string> | undefined> = []
+            for (
+              const source of [
+                "function run() { throw new Error(\"boom\") }",
+                "async function later() { await Promise.resolve(); throw new Error(\"boom\") }",
+                "() => {\nthrow new Error(\"boom\") }"
+              ]
+            ) {
+              const fn = new Function("return " + source)() as () => never
+              const reason = (reasonOf(yield* Effect.exit(evaluate(fn))) as unknown as Page.PageError).reason
+              actual.push(reason._tag === "EvaluationThrown" ? reason.exception.stack : undefined)
+            }
+            assert.deepStrictEqual(
+              actual,
+              evaluationStackPositions[name]
+                ? [
+                  Option.some("Error: boom\n    at run (<anonymous>:1:25)"),
+                  Option.some("Error: boom\n    at later (<anonymous>:1:58)"),
+                  Option.some("Error: boom\n    at <anonymous>:2:7")
+                ]
+                : [
+                  Option.some("Error: boom\n    at run"),
+                  Option.some("Error: boom\n    at later"),
+                  Option.some("Error: boom\n    at <anonymous>")
+                ]
+            )
+          }))
+        }), timeout)
+
+      it.effect("omits the browser call frame after a declaration with a carriage-return newline", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(fixtureUrl(origin, "<p>hi</p>"), { waitUntil: "load" })
+            const evaluate = yield* evaluator(page)
+            // A bare CR is a JavaScript line terminator, just as LF is.
+            const fn = new Function("return () => {\rthrow new Error(\"boom\") }")() as () => never
+            const reason = (reasonOf(yield* Effect.exit(evaluate(fn))) as unknown as Page.PageError).reason
+            assert.strictEqual(reason._tag, "EvaluationThrown")
+            if (reason._tag !== "EvaluationThrown") {
+              return
+            }
+            assert.deepStrictEqual(
+              reason.exception.stack,
+              Option.some(
+                evaluationStackPositions[name]
+                  ? "Error: boom\n    at <anonymous>:2:7"
+                  : "Error: boom\n    at <anonymous>"
+              )
+            )
+          }))
+        }), timeout)
+
+      it.effect("keeps no evaluation stack when reading the Error stack throws a string", () =>
+        Effect.gen(function*() {
+          if (evaluationStackPositions[name]) {
+            return
+          }
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(fixtureUrl(origin, "<p>hi</p>"), { waitUntil: "load" })
+            const evaluate = yield* evaluator(page)
+            const reason = (reasonOf(
+              yield* Effect.exit(evaluate(() => {
+                const error = new Error("original")
+                Object.defineProperty(error, "stack", {
+                  get() {
+                    throw "stack getter failed"
+                  }
+                })
+                throw error
+              }))
+            ) as unknown as Page.PageError).reason
+            assert.strictEqual(reason._tag, "EvaluationThrown")
+            if (reason._tag !== "EvaluationThrown") {
+              return
+            }
+            assert.strictEqual(reason.exception.message, "original")
+            assert.deepStrictEqual(reason.exception.stack, Option.none())
+          }))
+        }), timeout)
+
       it.effect("evaluates a method shorthand and an async method", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
@@ -2522,11 +2613,15 @@ export const contents = (
               42
             )
             assert.strictEqual(String(number), `JSHandle(${number.realm} 42)`)
-            const text = yield* page.evaluateHandleInMainWorld(() => "hi")
+            const text = yield* page.evaluateHandleInMainWorld(() =>
+              "hi"
+            )
             assert.strictEqual(String(text), `JSHandle(${text.realm} "hi")`)
             const array = yield* page.evaluateHandleInMainWorld(() => [1, 2, 3])
             assert.strictEqual(String(array), `JSHandle(${array.realm} array)`)
-            const node = yield* page.evaluateHandleInMainWorld(() => document.querySelector("p"))
+            const node = yield* page.evaluateHandleInMainWorld(() =>
+              document.querySelector("p")
+            )
             assert.strictEqual(String(node), `JSHandle(${node.realm} node <p>)`)
             assert.strictEqual(String(secret), `JSHandle(${secret.realm} object)`)
             if (yield* isolatedRefused(page.locator("#x").evaluateHandle((element) => element))) return
