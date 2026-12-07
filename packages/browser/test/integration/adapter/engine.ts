@@ -3664,6 +3664,39 @@ document.getElementById("closed").attachShadow({ mode: "closed" }).innerHTML = '
             )
           }), timeout)
 
+        it.effect("preserves a CSS scope name separated from its colon by a comment", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(backend, "<section><p></p><div><p></p></div></section>")
+            assert.strictEqual(
+              count(
+                yield* send({
+                  op: "count",
+                  steps: [
+                    { _tag: "Css", selector: "section" },
+                    { _tag: "Css", selector: ":/**/scope > p" }
+                  ]
+                })
+              ),
+              1
+            )
+          }), timeout)
+
+        it.effect("consumes a CRLF ending a CSS hex escape as one newline", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(backend, "<div class=\"abc\"></div>")
+            assert.strictEqual(
+              count(
+                yield* send({
+                  op: "count",
+                  steps: [
+                    { _tag: "Css", selector: ".a\\62\r\nc" }
+                  ]
+                })
+              ),
+              1
+            )
+          }), timeout)
+
         it.effect("keeps CSS comments inside compounds", () =>
           Effect.gen(function*() {
             const { send } = yield* open(backend, "<div class=\"target\"></div>")
