@@ -2327,6 +2327,57 @@ describe("BidiAdapter state", () => {
       )
     }))
 
+  // Synthetic ordering: a wait:none reply binds a navigation before its start is observed. The reply
+  // ends the command call, but its reservation still waits for that start when the old load fails.
+  it.effect("keeps a replied command waiting for its start ahead of a later unanswered command", () =>
+    Effect.gen(function*() {
+      const old = "http://example.test/old"
+      const first = "http://example.test/first"
+      const second = "http://example.test/second"
+      const entered = yield* Deferred.make<void>()
+      const release = yield* Deferred.make<void>()
+      let calls = 0
+      const { facts, page, state } = yield* withPage({
+        "browsingContext.navigate": Effect.suspend(() =>
+          ++calls === 1
+            ? Effect.succeed({ navigation: "first", url: first })
+            : Effect.gen(function*() {
+              yield* Deferred.succeed(entered, undefined)
+              yield* Deferred.await(release)
+              return { navigation: "second", url: second }
+            })
+        )
+      })
+      const handlers = Navigation.register(Kit.handlers<State.Event>())
+      const event = (method: string) =>
+        handlers.apply(method, {
+          context: "C1",
+          navigation: "old",
+          url: old,
+          timestamp: 1
+        }, { state })
+      event("browsingContext.navigationStarted")
+      const previous = state.navigations.get("old")!.id
+      const earliest = yield* Navigation.navigate(state, page.id, first, {
+        referrer: Option.none(),
+        referrerPolicy: Option.none()
+      })
+      assert.strictEqual(page.commandNavigations.get("first")!.id, earliest)
+      const running = yield* Effect.forkChild(
+        Navigation.navigate(state, page.id, second, { referrer: Option.none(), referrerPolicy: Option.none() })
+      )
+      yield* Deferred.await(entered)
+      event("browsingContext.navigationFailed")
+      yield* Deferred.succeed(release, undefined)
+      yield* Fiber.join(running)
+      yield* state.buffer.flush
+      assert.deepStrictEqual(
+        facts.filter((fact) => fact._tag === "NavigationEnded").filter((fact) => fact.navigation === previous)
+          .map((fact) => fact.outcome),
+        [{ _tag: "Superseded", by: earliest }]
+      )
+    }))
+
   // Reduced from Firefox 158 navigating twice to the same fixture before its first load:
   // the delayed load names A before A starts, B commits, and the successful command replies with A.
   it.effect("correlates an early stale load when the replacement commits and the command replies with the first identity", () =>
