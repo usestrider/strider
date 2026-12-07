@@ -74,7 +74,9 @@ const addToCart = Effect.fn("addToCart")(function*(page: Page.Page) {
 - Collection ends with the subscription's scope or when borrowed inspect access is released; a subscription started with an expired grant fails with `TargetGone`.
 - A body that can't be read fails the wait with a `ResponseError`, whose reason is one of:
   - `BodyUnavailable`: there's no body to read. Its `why` says which: a redirect, over the limit, released by the
-    browser, a failed transfer, or a stream that never ends, such as server-sent events.
+    browser, a failed transfer, or a stream that never ends, such as server-sent events. On Firefox, a response
+    served from its cache, such as a stylesheet a reload takes from the memory cache, has no body: it fails with
+    `why: "notCollected"`.
   - `MalformedBody`: the body isn't what it was read as.
   - `Unsupported`: the browser cannot supply this body's bytes. On Firefox, a terminal response with status 301,
     302, 303, 307, or 308 without a `Location` header fails immediately with capability

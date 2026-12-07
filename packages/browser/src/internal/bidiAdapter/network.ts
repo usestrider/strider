@@ -249,11 +249,11 @@ const notCollected = (error: Parameters<typeof Kit.protocolError>[0]) =>
     )
     : Kit.protocolError(error)
 
-// Firefox keeps no data for a response it serves from its cache or a service worker, though a collector covers it
+// Firefox keeps no data for a response it serves from its cache, though a collector covers it
 const notKept = () =>
   Kit.unsupported(
     "network.responseBody.fromCache",
-    "Firefox keeps no body for a response served from its cache or a service worker"
+    "Firefox keeps no body for a response served from its cache"
   )
 
 const terminalRedirect = () =>

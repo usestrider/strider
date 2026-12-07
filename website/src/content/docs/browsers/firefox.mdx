@@ -168,7 +168,9 @@ top-level `var` and function declarations aren't globals. Assign to `window` to 
 
 **Bodies need a subscription first.** BiDi keeps a body only if collection was set up before the request started,
 by a subscription with [`body`](/docs/events/network#decoding-bodies) or by
-[`Har.record`](/docs/tools/recordings#har-files).
+[`Har.record`](/docs/tools/recordings#har-files). Firefox keeps no body for a response it serves from its cache, such
+as a stylesheet a reload takes from the memory cache, so reading one fails with `BodyUnavailable`,
+`why: "notCollected"`.
 
 **Pointer events land on whole pixels.** Strider sends the exact point an action picks, for mouse and touch
 input, but Firefox delivers it at the nearest whole pixel, so a click at a fractional point, such as an explicit `position` in a box at a

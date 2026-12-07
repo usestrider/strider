@@ -410,9 +410,9 @@ export const withBodyLimit: {
  *
  * **Gotchas**
  *
- * On Firefox, a response served from its cache or a service worker has no body to read, such as a stylesheet a
- * reload takes from the memory cache: reading it fails with `BodyUnavailable`, `why: "notCollected"`. Chromium and
- * WebKit return these bodies.
+ * On Firefox, a response served from its cache has no body to read, such as a stylesheet a reload takes from the
+ * memory cache: reading it fails with `BodyUnavailable`, `why: "notCollected"`. Chromium and WebKit return the body
+ * of a response served from their cache.
  *
  * **Example** (Waiting for the cart's response)
  *
@@ -500,9 +500,9 @@ export const next: {
  *
  * **Gotchas**
  *
- * On Firefox, a response served from its cache or a service worker has no body to read, such as a stylesheet a
- * reload takes from the memory cache: reading it fails with `BodyUnavailable`, `why: "notCollected"`. Chromium and
- * WebKit return these bodies.
+ * On Firefox, a response served from its cache has no body to read, such as a stylesheet a reload takes from the
+ * memory cache: reading it fails with `BodyUnavailable`, `why: "notCollected"`. Chromium and WebKit return the body
+ * of a response served from their cache.
  *
  * **Example** (Logging server errors)
  *
@@ -600,7 +600,7 @@ export const history = (
  * **Details**
  *
  * - `notCollected`: no subscription asked for it, or the browser kept none: Firefox keeps no body for a response
- *   served from its cache or a service worker.
+ *   served from its cache.
  * - `evicted`: the browser discarded it, or too many requests were in flight for Strider to keep it, before it
  *   was read.
  * - `redirect`: redirect hops have no body.

@@ -190,7 +190,10 @@ export interface RequestEntry {
   finished: Deferred.Deferred<void, string>
   /** A route fulfilled it, which Firefox reports as an ordinary response. */
   fulfilled: boolean
-  /** Firefox served the current hop's response from its cache or a service worker, and keeps no body for it. */
+  /**
+   * Firefox's `fromCache` for the current hop's response, true for its cache and a service worker alike: a body it
+   * refuses for such a response is one it didn't keep from its cache.
+   */
   fromCache: boolean
   /**
    * Each hop's request body size, `null` where Firefox doesn't say: a request's data is its first body, which a
