@@ -1,6 +1,7 @@
 import { assert, describe, it } from "@effect/vitest"
 import { Browser, NetworkRequest, PageNavigation, Target, Url } from "@usestrider/browser"
 import * as Effect from "effect/Effect"
+import * as Fiber from "effect/Fiber"
 import * as Headers from "effect/http/Headers"
 import * as Option from "effect/Option"
 import * as Events from "../src/internal/events.ts"
@@ -25,11 +26,11 @@ describe("A HAR recording", () => {
     return { target, ...started }
   })
   // A document load and its request, as the browser reports them before the navigation's caller resumes
-  const load = (target: Model.ContextEntry) => {
+  const load = (target: Model.ContextEntry, id = "1") => {
     Events.publish(
       target.events.request,
       new NetworkRequest.NetworkRequest({
-        hop: NetworkRequest.HopId.make("Q1"),
+        hop: NetworkRequest.HopId.make(`Q${id}`),
         method: "GET",
         url: Url.Url.make("http://example.com/"),
         resourceType: "document",
@@ -40,11 +41,11 @@ describe("A HAR recording", () => {
       })
     )
     Events.publish(target.events.navigation, {
-      navigation: PageNavigation.Id.make("N1"),
+      navigation: PageNavigation.Id.make(`N${id}`),
       page,
       frame: page,
       url: Url.Url.make("http://example.com/"),
-      outcome: { _tag: "Committed", document: Target.DocumentId.make("D1"), response: Option.none() }
+      outcome: { _tag: "Committed", document: Target.DocumentId.make(`D${id}`), response: Option.none() }
     })
   }
 
@@ -71,6 +72,25 @@ describe("A HAR recording", () => {
         yield* recorder.flush
         assert.deepStrictEqual(recorder.entries.map((entry) => String(entry.request.hop)), ["Q1"])
         assert.deepStrictEqual(recorder.loads.map((load) => String(load.document)), ["D1"])
+      })
+    ))
+  it.effect("keeps publication order when live consumers overlap an export drain", () =>
+    harness(() =>
+      Effect.gen(function*() {
+        const { target, recorder } = yield* start()
+        for (let i = 0; i < 1000; i++) load(target, String(i))
+        const later = yield* Effect.forkChild(Effect.sync(() => load(target, "1000")))
+        yield* recorder.flush
+        yield* Fiber.join(later)
+        yield* recorder.flush
+        assert.deepStrictEqual(
+          recorder.entries.map((entry) => String(entry.request.hop)),
+          Array.from({ length: 1001 }, (_, i) => `Q${i}`)
+        )
+        assert.deepStrictEqual(
+          recorder.loads.map((entry) => String(entry.document)),
+          Array.from({ length: 1001 }, (_, i) => `D${i}`)
+        )
       })
     ))
 })
