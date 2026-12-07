@@ -164,7 +164,12 @@ describe("CDP click cleanup", () => {
         ...target,
         kind: "iframe",
         targetId: "child-target",
-        session: { ...session, send: () => Effect.fail(ended) } as ProtocolClient.Session
+        // The child's session ends before the release is written
+        session: {
+          ...session,
+          send: () => Effect.fail(ended),
+          sendOrdered: () => Effect.fail(ended)
+        } as ProtocolClient.Session
       }
       state.targets.set(child.session, child)
       state.pressedOn.set(page.id, { target: child, x: 0, y: 0 })
