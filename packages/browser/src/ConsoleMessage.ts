@@ -374,6 +374,13 @@ export type Source = typeof Source.Type
  * clock can set, doesn't move it. `at` is when Strider received the message, by Strider's monotonic clock, which
  * orders it among the other events Strider reports but never reads as a date.
  *
+ * **Gotchas**
+ *
+ * Chromium sends an `Error`'s message and stack as one text, so a message whose own last lines are stack frames, as
+ * when it embeds another error's stack, loses them: on Chromium,
+ * `console.log(new Error("failed\n    at load (app.js:1:2)"))` reads `Error: failed`. Chromium also shortens an
+ * `Error` inside a preview to 100 characters, ending it with `…`.
+ *
  * **Example** (How long after navigating a page logged an error)
  *
  * ```ts import.meta.vitest
