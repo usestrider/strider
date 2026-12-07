@@ -12,6 +12,7 @@ import {
   Declaration,
   Device,
   Expect,
+  NetworkRequest,
   NetworkResponse,
   Page,
   PageClock,
@@ -1496,21 +1497,36 @@ export const declarations = (
           "plain 401",
           "canceled challenge",
           "unanswered challenge",
-          "routed 401"
+          "routed 401",
+          "credentials-omitted fetch challenge",
+          "closed fetch challenge"
         ] as const
       ) {
-        it.effect(`reports the ${mode} before its body finishes`, () =>
+        const label = mode === "closed fetch challenge"
+          ? "settles a retained challenge response when its page closes"
+          : `reports the ${mode} before its body finishes`
+        it.effect(label, () =>
           Effect.gen(function*() {
             // Stock WebKit waits for a 401's body before reporting its response headers.
             if (name === "WebKit" || (mode === "unanswered challenge" && name !== "Firefox")) {
               return
             }
-            const challenge = mode === "canceled challenge" || mode === "unanswered challenge"
+            const fetchWithoutCredentials = mode === "credentials-omitted fetch challenge" ||
+              mode === "closed fetch challenge"
+            const challenge = mode === "canceled challenge" || mode === "unanswered challenge" ||
+              fetchWithoutCredentials
             let pending: http.ServerResponse | undefined
             const server = yield* Effect.acquireRelease(
               Effect.promise(() =>
                 new Promise<http.Server>((resolve, reject) => {
-                  const server = http.createServer((_request, response) => {
+                  const server = http.createServer((request, response) => {
+                    if (fetchWithoutCredentials && request.url === "/") {
+                      response.writeHead(200, { "content-type": "text/html" })
+                      response.end(`<link rel="icon" href="data:,"><script>
+                      fetch('/unauthorized', { credentials: 'omit' }).then(r => { document.title = 'headers'; return r.text() })
+                    </script>`)
+                      return
+                    }
                     pending = response
                     response.writeHead(401, {
                       "content-type": "text/html",
@@ -1544,7 +1560,32 @@ export const declarations = (
             const next = yield* (mode === "routed 401"
               ? NetworkResponse.next(page, { url, body: "stream" })
               : NetworkResponse.next(page, { url })).pipe(Deadline.within("5 seconds"))
-            const navigation = yield* page.goto(url).pipe(Effect.forkScoped)
+            const sent = mode === "closed fetch challenge" ? yield* NetworkRequest.next(page, { url }) : undefined
+            const navigation = yield* page.goto(fetchWithoutCredentials ? new URL("/", url).href : url)
+              .pipe(Effect.forkScoped)
+            if (sent !== undefined) {
+              const retained = yield* NetworkRequest.response(page.context, yield* sent)
+              yield* Expect.that(
+                page.title,
+                Condition.make("received the fetch headers", (title: string) =>
+                  title === "headers")
+              )
+              yield* page.close()
+              yield* Effect.exit(next)
+              const settled = yield* retained.pipe(
+                Effect.catch((error) =>
+                  error instanceof NetworkRequest.RequestError &&
+                    error.reason._tag === "ResponseUnavailable" && error.reason.why === "targetClosed"
+                    ? Effect.succeed(Option.none())
+                    : Effect.fail(error)
+                ),
+                Deadline.within("5 seconds")
+              )
+              if (Option.isSome(settled)) {
+                assert.strictEqual(settled.value.status, 401)
+              }
+              return
+            }
             const response = yield* next
             assert.strictEqual(response.status, 401)
             if (mode === "routed 401") {
@@ -1560,7 +1601,7 @@ export const declarations = (
                 assert.strictEqual(
                   Option.map(committed.response, (response) =>
                     response.status).pipe(Option.getOrNull),
-                  401
+                  fetchWithoutCredentials ? 200 : 401
                 )
               }
             }
