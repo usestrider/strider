@@ -838,7 +838,37 @@ export class Encode extends Schema.Error<Encode>("@usestrider/browser/protocol/P
  * `why` is `detached` when the browser detached the session or no longer knows it, `targetDestroyed` when its
  * target went away, `connectionLost` when the connection ended, `swapped` when the target moved to a new
  * session, `crashed` when its target crashed, and `modelUnavailable` when the session's events could no longer be
- * followed and a fresh snapshot of its state couldn't be taken.
+ * followed and a fresh snapshot of its state couldn't be taken. A session's end ends the sessions under it with
+ * the same reason, so a page's workers and out-of-process frames end `crashed` when the page crashes.
+ *
+ * **Gotchas**
+ *
+ * On Chromium, a crashed page or out-of-process frame keeps its session attached and answers nothing sent on it.
+ * Strider ends that session as `crashed` once the browser reports the crash, so commands still waiting on it, and
+ * any sent to it after, fail at once with this reason rather than waiting out their deadline.
+ *
+ * **Example** (Telling a crashed renderer from a closed target)
+ *
+ * ```ts import.meta.vitest
+ * import { Runtime } from "@usestrider/browser/cdp"
+ * import { Protocol } from "@usestrider/browser/protocol"
+ * import { Effect } from "effect"
+ *
+ * const title = (page: Protocol.ProtocolSession) =>
+ *   Runtime.evaluate({ expression: "document.title" }).pipe(
+ *     Protocol.on(page),
+ *     Effect.catchReason(
+ *       "ProtocolError",
+ *       "SessionEnded",
+ *       (ended) =>
+ *         Effect.logWarning(
+ *           ended.why === "crashed"
+ *             ? "the renderer crashed"
+ *             : `the session ended: ${ended.why}`
+ *         )
+ *     )
+ *   )
+ * ```
  *
  * @stability experimental
  * @category reasons

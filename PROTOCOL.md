@@ -50,7 +50,7 @@ type ProtocolError =
   | { _tag: "SessionEnded"; reason: SessionEndReason }
   | { _tag: "Unsupported"; method: string }
 type RejectReason = "NoSuchTarget" | "NoSuchFrame" | "NoSuchNode" | "NoSuchObject" | "InvalidArgument" | "Unrecognized"
-type SessionEndReason = "detached" | "targetDestroyed" | "connectionLost" | "swapped"
+type SessionEndReason = "detached" | "targetDestroyed" | "connectionLost" | "swapped" | "crashed" | "modelUnavailable"
 
 // ── Error matchers: one table per backend, data ───────────
 interface ErrorMatcher {
@@ -154,6 +154,7 @@ interface ErrorMatcher {
 
 - **The reader is synchronous and never waits on a consumer.** It parses the envelope, resolves the pending reply, applies the session lifecycle, and offers events to subscriber queues. Results are decoded by the caller and event parameters by each subscriber, in their own fibers, so a payload that doesn't match its codec fails one call or one subscription. Anything that stops the reader, a defect included, ends the connection.
 - **Sessions form a tree.** `attachedToTarget` registers a session under the session it arrived on, and it arrives before any message on the new session and before the `attachToTarget` reply (recorded). `detachedFromTarget` ends the session and its children. A session that ends fails its pending commands and its subscriptions with `SessionEnded`, and later sends fail at once without reaching the wire.
+- **The adapter ends a crashed target's session.** When a renderer crashes, Chromium sends `Inspector.targetCrashed` on the session of the page or out-of-process frame that crashed (or `Target.targetCrashed`, with target discovery on), keeps the session attached, and answers nothing sent on it. The CDP adapter's fold then ends that session and its children itself, through `FoldControl.end`, with `SessionEnded{crashed}`, so their pending and later commands fail at once instead of each waiting out its deadline. A page's crash ends the page first, as `PageCrashed`, and its session once that end is delivered; a crashed out-of-process frame leaves its page open. Chromium's later `detachedFromTarget` finds the session already ended, and the first reason stands.
 - **Interruption** removes the pending entry; a late reply finds none and is dropped.
 - **The error table** has six rows, recorded against Chromium 155, each citing its evidence:
 
