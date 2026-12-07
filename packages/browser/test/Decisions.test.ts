@@ -173,6 +173,22 @@ describe("decision Effects", () => {
     })
   }
 
+  it.effect("matches later routes after a fragment-only rewrite without sending a URL override", () => {
+    const fixture = routed()
+    return Effect.scoped(Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      const url = "https://example.com/original"
+      const seen: Array<string> = []
+      yield* page.route(url, ({ request }) => {
+        seen.push(request.url)
+        return Route.continueWith(HttpClientRequest.setUrl(`${url}#last`))
+      })
+      yield* page.route(url, () => Route.fallthroughWith(HttpClientRequest.setUrl(`${url}#first`)))
+      assert.deepStrictEqual(yield* fixture.pause(page), [{ _tag: "Continue", overrides: Option.some({}) }])
+      assert.deepStrictEqual(seen, [url])
+    })).pipe(Effect.provide(fixture.connection))
+  })
+
   for (const pendingRefused of [false, true]) {
     it.effect(`preserves pending changes after a refusal, with pending changes refused: ${pendingRefused}`, () => {
       const fixture = routed((decision) =>
