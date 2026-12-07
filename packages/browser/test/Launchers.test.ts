@@ -2404,6 +2404,21 @@ describe("Launch profile location and environment", () => {
           assert.strictEqual(error.reason._tag, "ExecutableNotFound")
         }))
 
+      for (const option of ["-pc", "--websettings-user-agent", "--gst-gst-debug"]) {
+        it.effect(`on WebKit, does not treat the value of ${option} as a profile switch`, () =>
+          Effect.gen(function*() {
+            const error = yield* Effect.scoped(WebKitAutomation.start({
+              executablePath: "/nowhere/MiniBrowser",
+              args: [option, "--profile-dir"]
+            })).pipe(
+              Effect.flip,
+              onPlatform("linux"),
+              Effect.provide(SocketConnector.layer(() => Effect.die(new Error("no socket in these tests"))))
+            )
+            assert.strictEqual(error.reason._tag, "ExecutableNotFound")
+          }))
+      }
+
       for (
         const [name, args] of [
           ["an argument after --", ["--", "--profile-dir=kept"]],
