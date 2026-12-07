@@ -1967,6 +1967,17 @@ snapshot is text to read and diff, where a non-breaking space can't be seen. Rej
 which gave names no browser reports, and exact matches that tell a non-breaking space from a space, which would make a
 name typed with an ordinary space miss a `&nbsp;` the page author chose for layout.
 
+## Native names are the ones Chromium computes where the specifications and Playwright disagree
+
+An element's name from its host language, such as an input's label or value or a table's caption, follows HTML-AAM
+and Playwright where they agree, and where they disagree it is the name the pinned Chromium computes. That is the name
+the browser exposes to assistive technology, which is what a role query stands for. So a submit, reset, button, or
+image input is named by its label before its value; a `value` attribute names the input whenever it is present, even
+blank, and its default `Submit` or `Reset` applies only without one; and a table's caption names it even when empty,
+with its `summary` attribute only where there's no caption. Rejected: the HTML-AAM draft as written, which leaves out
+names the browser gives, such as a table's summary and an image input's value; and Playwright's `roleUtils`, which
+reads no label on a submit, reset, or button input and names one with a blank value `Submit` or `Reset`.
+
 ## A timer that throws fails the page clock's operation
 
 When a timer that `adjust` or `setTime` fires on a controlled page clock throws, the error is still reported to
