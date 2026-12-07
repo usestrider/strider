@@ -3257,6 +3257,23 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           }))
         }), timeout)
 
+      it.effect("press preserves a document selection when focusing a checkbox", () =>
+        Effect.gen(function*() {
+          const { url } = yield* fixture(() =>
+            `<p id="text">selected paragraph</p><input id="check" type="checkbox"><script>const range = document.createRange(); range.selectNodeContents(document.getElementById("text")); getSelection().addRange(range)</script>`
+          )
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            yield* page.locator("#check").press("Space")
+            assert.isTrue(yield* page.locator("#check").isChecked)
+            assert.strictEqual(
+              yield* page.evaluateInMainWorld(() => getSelection()?.toString()),
+              "selected paragraph"
+            )
+          }))
+        }), timeout)
+
       // JavaScript callers bypass the string type, including inside Redacted.
       for (
         const [label, value] of [
