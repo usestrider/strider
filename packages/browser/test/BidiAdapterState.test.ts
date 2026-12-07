@@ -5833,6 +5833,80 @@ it.effect("passes a closing page's reason to the WebSocket bridge after the real
     assert.deepStrictEqual(reason, new Target.PageClosed({ by: "command" }))
   }))
 
+it.effect("ends the WebSocket bridge when a download gives the same window a new realm", () =>
+  Effect.gen(function*() {
+    const browser = yield* makeBrowser
+    const handlers = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+    const folded = yield* Deferred.make<void>()
+    let state: State.State
+    const client = yield* ProtocolClient.make(browser.transport, BidiWire.wire, {
+      fold: () => ({
+        events: handlers.events,
+        apply: (_session, method, params) =>
+          Effect.sync(() => {
+            handlers.apply(method, params, { state })
+            if (method === "script.realmCreated") Deferred.doneUnsafe(folded, Effect.void)
+          }),
+        lost: () => Effect.void,
+        ended: () => Effect.void
+      })
+    })
+    const fixture = yield* withPage({}, {}, client.root)
+    state = fixture.state
+    const received = yield* Deferred.make<void>()
+    const ended = yield* Deferred.make<Target.CloseReason | undefined>()
+    const bridge: Adapter.HostBridge = {
+      name: "test-channel",
+      token: "test-token",
+      scope: yield* Effect.scope,
+      captured: () => Effect.void,
+      receive: () => {
+        Deferred.doneUnsafe(received, Effect.void)
+        return true
+      },
+      ended: (_realm, reason) => {
+        Deferred.doneUnsafe(ended, Effect.succeed(reason))
+      },
+      failed: () => {}
+    }
+    const preparing = yield* HostBridge.prepare(state, { _tag: "Browser" }, bridge).pipe(Effect.forkChild)
+    const command = yield* browser.next
+    yield* browser.receive({
+      type: "success",
+      id: command.id,
+      result: { type: "success", realm: fixture.realm.bidi, result: { type: "undefined" } }
+    })
+    yield* Fiber.join(preparing)
+    yield* browser.receive({
+      type: "event",
+      method: "script.message",
+      params: {
+        channel: bridge.name,
+        data: { type: "string", value: "payload" },
+        source: { realm: fixture.realm.bidi, context: fixture.page.bidi }
+      }
+    })
+    yield* Deferred.await(received)
+    // Firefox's download sequence: the old realm is never reported destroyed.
+    const navigation = { context: fixture.page.bidi, navigation: "N1", url: "http://127.0.0.1/download", timestamp: 1 }
+    for (
+      const [method, params] of [
+        ["browsingContext.navigationStarted", navigation],
+        ["browsingContext.downloadWillBegin", { ...navigation, download: "D1", suggestedFilename: "file.txt" }],
+        ["script.realmCreated", { realm: "same-window", context: fixture.page.bidi, type: "window", origin: "null" }]
+      ] as const
+    ) {
+      yield* browser.receive({ type: "event", method, params })
+    }
+    yield* Deferred.await(folded)
+    yield* state.buffer.flush
+    yield* Effect.yieldNow
+    assert.isTrue(fixture.realm.ended)
+    assert.isFalse(state.realms.has(fixture.realm.bidi))
+    assert.isTrue(Deferred.isDoneUnsafe(ended), "the bridge must release the old realm without a realmDestroyed event")
+    assert.deepStrictEqual(yield* Deferred.await(ended), new Target.RealmDestroyed({}))
+  }))
+
 it.effect("does not retain a preload removed before its reply timed out", () =>
   Effect.gen(function*() {
     const clock = yield* Clock.Clock
