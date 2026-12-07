@@ -112,11 +112,20 @@ const requestUnavailableHints: Record<NetworkRequest.RequestUnavailable["why"], 
   sizesNotEnabled: "Create the context with `requestSizes: true` to collect sizes"
 }
 
-const responseUnavailableHints: Record<NetworkRequest.ResponseUnavailable["why"], string> = {
-  evicted: "Strider's bounded request index forgot this request; read its response sooner",
+/** `NetworkRequest.response`'s hints: it fails only while no response is known. */
+const responseWaitHints: Record<NetworkRequest.ResponseUnavailable["why"], string> = {
+  evicted: "Strider's bounded request index forgot this request before it had a response; acquire the wait sooner",
   foreignTarget: otherOwner,
-  released: "The scope that acquired the response closed; read it inside that scope",
-  targetClosed: "The page or context closed before a response arrived"
+  released: "The scope that acquired the response closed; wait for it inside that scope",
+  targetClosed: "The page or context closed, or the browser connection was lost, before the request had a response"
+}
+
+/** `NetworkRequest.end`'s hints: it can fail after a response arrived, until the request ends. */
+const endWaitHints: Record<NetworkRequest.ResponseUnavailable["why"], string> = {
+  evicted: "Strider's bounded request index forgot this request before it ended; acquire the wait sooner",
+  foreignTarget: otherOwner,
+  released: "The scope that acquired the end closed; wait for it inside that scope",
+  targetClosed: "The page or context closed, or the browser connection was lost, before the request ended"
 }
 
 const redirectUnavailableHints: Record<NetworkRequest.RedirectUnavailable["why"], string> = {
@@ -548,7 +557,7 @@ export const response = (
     const unavailable = (why: NetworkRequest.ResponseUnavailable["why"]) =>
       new NetworkRequest.RequestError({
         hop: request.hop,
-        reason: new NetworkRequest.ResponseUnavailable({ why, hint: responseUnavailableHints[why] }),
+        reason: new NetworkRequest.ResponseUnavailable({ why, hint: responseWaitHints[why] }),
         diagnostics: Operation.diagnosticsNow()
       })
     const targetClosed = found.behind.entry.closed
@@ -604,7 +613,7 @@ export const end = (
     const unavailable = (why: NetworkRequest.ResponseUnavailable["why"]) =>
       new NetworkRequest.RequestError({
         hop: request.hop,
-        reason: new NetworkRequest.ResponseUnavailable({ why, hint: responseUnavailableHints[why] }),
+        reason: new NetworkRequest.ResponseUnavailable({ why, hint: endWaitHints[why] }),
         diagnostics: Operation.diagnosticsNow()
       })
     const targetClosed = found.behind.entry.closed

@@ -320,7 +320,7 @@ export const markSent: Effect.Effect<void, never, Current> = Effect.flatMap(
 export const observe = (value: unknown): Effect.Effect<void, never, Current> =>
   Effect.flatMap(
     Effect.service(Current),
-    (operation) => Effect.map(Internal.recordOf(operation), (record) => record.observe(value))
+    (operation) => Effect.map(Internal.recordOf(operation), (record) => record.observeValue(value))
   )
 
 /**

@@ -65,41 +65,88 @@ const sample = <S extends Schema.Top>(schema: S) =>
     Effect.map((values) => values[0] as S["Type"])
   )
 
-/** A field's value, as a message that shows it would render it, for the fields a message can show as they are. */
-const shown = (schema: Schema.Top, value: unknown): string | undefined => {
-  const ast = schema.ast
-  if (ast._tag === "String" && typeof value === "string") return value
-  if (ast._tag === "Literal" || (ast._tag === "Union" && ast.types.every((type) => type._tag === "Literal"))) {
-    return String(value)
-  }
-  return undefined
+type Ast = Schema.Top["ast"]
+
+/**
+ * Whether a message is expected to show a field's value as it is: a string, a literal, or a number, or an optional
+ * one when it's set.
+ */
+const shownAsIs = (ast: Ast): "string" | "number" | "literal" | undefined => {
+  if (ast._tag === "String") return "string"
+  if (ast._tag === "Number") return "number"
+  if (ast._tag === "Literal") return "literal"
+  if (ast._tag !== "Union") return undefined
+  if (ast.types.every((type) => type._tag === "Literal")) return "literal"
+  const defined = ast.types.filter((type) => type._tag !== "Undefined")
+  return defined.length === 1 && defined.length < ast.types.length ? shownAsIs(defined[0]!) : undefined
+}
+
+const cause = "the underlying error, which the module error lifts as its cause; the hint says what failed"
+const going = "an optional URL, rendered as \"to <url>\" when the navigation knew where it was going"
+
+/**
+ * The fields of other kinds, such as arrays, structs, options, and unknown values, that a reason's message
+ * summarizes or leaves out, each with why. Any other such field fails the test until it's listed here.
+ */
+const summarized: Readonly<Record<string, string>> = {
+  "BackendFailure.cause": cause,
+  "ConnectionFailed.cause": cause,
+  "FileUnreadable.cause": cause,
+  "ReadFailed.cause": cause,
+  "WriteFailed.cause": cause,
+  "NavigationFailed.url": going,
+  "NavigationCanceled.url": going,
+  "NavigationSuperseded.url": going,
+  "BecameDownload.url": going,
+  "NoContent.url": going,
+  "EvaluationThrown.exception": "summarized as the exception's name and message; its stack stays out",
+  "ViewportMismatch.requested": "rendered as <width>x<height>",
+  "ViewportMismatch.actual": "rendered as <width>x<height>",
+  "Incompatible.partitions": "summarized as how many partitions it can't apply",
+  "StrictViolation.candidates": "summarized as the match count; each description is page text",
+  "StrictViolation.suggestions": "the hint carries the suggestion when there is one",
+  "DocumentsDiffer.documents": "two internal document ids, which mean nothing to a reader",
+  "LocatorHandlerFailed.error": "the handler's own error, from the caller's code, kept as data",
+  "ExecutableNotFound.searched": "left out; the hint says where Strider looked, but not the paths themselves",
+  "ProcessExited.code": "left out; the standard error the message ends with says why the browser exited"
 }
 
 /**
- * One value of a reason, its string fields set to markers naming the field and where it is, so a message that
- * drops one shows which; and what its message is expected to contain.
+ * One value of a reason, its string and number fields set to markers naming the field and where it is, so a message
+ * that drops one shows which; what its message is expected to contain; and its fields of other kinds that aren't
+ * listed in `summarized`.
  */
 const reasonOf = Effect.fnUntraced(function*(error: string, reason: ReasonClass) {
   const sampled = (yield* sample(reason)) as Record<string, unknown>
-  const where = `${error}.${tagOf(reason)}`
+  const tag = tagOf(reason)
+  const where = `${error}.${tag}`
   const fields: Record<string, unknown> = { ...sampled }
+  let number = 515_001
   for (const [name, schema] of Object.entries(reason.fields)) {
-    if (name !== "_tag" && schema.ast._tag === "String") fields[name] = `<${name} of ${where}>`
+    const kind = shownAsIs(schema.ast)
+    if (name !== "_tag" && kind === "string") fields[name] = `<${name} of ${where}>`
+    if (kind === "number") fields[name] = number++
   }
   const value = (() => {
     try {
       return new reason(fields)
     } catch {
-      // A string field with a format of its own keeps the sampled value
+      // A field with a format of its own keeps the sampled value
       return new reason({ ...sampled, ...("hint" in reason.fields ? { hint: `<hint of ${where}>` } : {}) })
     }
   })()
-  const expected = Object.entries(reason.fields).flatMap(([name, schema]) => {
-    if (name === "_tag") return []
-    const text = shown(schema, (value as unknown as Record<string, unknown>)[name])
-    return text === undefined || text === "" ? [] : [{ name, text }]
-  })
-  return { value, expected }
+  const expected: Array<{ readonly name: string; readonly text: string }> = []
+  const unlisted: Array<string> = []
+  for (const [name, schema] of Object.entries(reason.fields)) {
+    if (name === "_tag") continue
+    if (shownAsIs(schema.ast) === undefined) {
+      if (!(`${tag}.${name}` in summarized)) unlisted.push(`${tag}.${name}`)
+      continue
+    }
+    const field = (value as unknown as Record<string, unknown>)[name]
+    if (field !== undefined && field !== "") expected.push({ name, text: String(field) })
+  }
+  return { value, expected, unlisted }
 })
 
 const surfaces = (error: unknown) => {
@@ -148,7 +195,8 @@ describe("every module error's reason reaches the toolkit and the CLI", () => {
         const reasonTag = tagOf(reason)!
         it.effect(reasonTag, () =>
           Effect.gen(function*() {
-            const { value, expected } = yield* reasonOf(errorTag, reason)
+            const { value, expected, unlisted } = yield* reasonOf(errorTag, reason)
+            assert.deepStrictEqual(unlisted, [], "fields of these kinds must be listed in summarized, with why")
             const sampled = (yield* sample(error)) as Record<string, unknown>
             const built = new error({ ...sampled, reason: value })
             const { failure, printed } = surfaces(built)
@@ -198,8 +246,15 @@ describe("a Timeout's observation reaches the toolkit and the CLI", () => {
     })
   }
 
-  /** One of Strider's own observations, named by its tag. */
-  const tagged = (phase: string) => ({ _tag: `Observed-${phase}` })
+  /** A real kind of Strider's own observation for each phase, which the message names by its tag. */
+  const observedIn: Readonly<Record<Deadline.Timeout["phase"], { readonly _tag: string; readonly by?: string }>> = {
+    resolving: { _tag: "NoMatch" },
+    waitingForCondition: { _tag: "Inert", by: "<page text>" },
+    dispatchedUnconfirmed: { _tag: "InputBusy" },
+    postcondition: { _tag: "NotStable" },
+    waitingForEvent: { _tag: "NotVisible" }
+  }
+  const tagged = (phase: Deadline.Timeout["phase"]) => observedIn[phase]
 
   for (const phase of phases) {
     it(`${phase}, with a hint`, () => {
@@ -217,7 +272,11 @@ describe("a Timeout's observation reaches the toolkit and the CLI", () => {
       const error = timeout(phase, Option.none(), tagged(phase))
       const { failure, printed } = surfaces(error)
       assert.strictEqual(failure.message, error.message)
-      assert.strictEqual(error.message, `Toolkit.click timed out while ${phase}: last observed Observed-${phase}`)
+      assert.strictEqual(
+        error.message,
+        `Toolkit.click timed out while ${phase}: last observed ${observedIn[phase]._tag}`
+      )
+      assert.notInclude(error.message, "<page text>")
       assert.strictEqual(printed, `Timeout: ${error.message}`)
     })
 

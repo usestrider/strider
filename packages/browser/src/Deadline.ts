@@ -20,6 +20,7 @@ import * as Predicate from "effect/Predicate"
 import * as Schema from "effect/Schema"
 import * as Diagnostics from "./Diagnostics.ts"
 import * as BrowserClock from "./internal/browserClock.ts"
+import * as Observations from "./internal/observations.ts"
 import type * as MonotonicInstant from "./MonotonicInstant.ts"
 
 /**
@@ -202,9 +203,10 @@ const TimeoutTypeId = "~@usestrider/browser/Deadline/Timeout"
  * operation observed or sent explains it, and the browser left a call unanswered at the deadline, the hint names that
  * call, such as "The browser didn't answer the call into the page before the deadline". The message ends with the
  * hint when there is one, so the failure says what the operation waited on wherever it's printed. Without a hint,
- * it ends with "last observed" and the tag of `last` when `last` is one of Strider's own observations, such as
- * `NotVisible`; a value the operation watched, which can come from the page or your own code, stays out of the
- * message and is read from `last`.
+ * it ends with "last observed" and a kind when `last` is one of the kinds of observation Strider's actions record,
+ * such as `NotVisible`, `Inert`, or `InputBusy`: the kind's name only, never the observation's other fields. Any
+ * other value in `last`, such as one recorded with `Operation.observe`, tagged or not, stays out of the message and
+ * is read from `last`.
  *
  * **Example** (Recovering when a click may have happened)
  *
@@ -247,11 +249,9 @@ export class Timeout extends Schema.TaggedError<Timeout>(TimeoutTypeId)("Timeout
   override get message(): string {
     const base = `${this.operation} timed out while ${this.phase}`
     if (Option.isSome(this.hint)) return `${base}: ${this.hint.value}`
-    // Only Strider's own observations are named: a watched value can be page or user data
-    const last = Option.getOrUndefined(this.last)?.value
-    return Predicate.hasProperty(last, "_tag") && typeof last._tag === "string"
-      ? `${base}: last observed ${last._tag}`
-      : base
+    // Only a kind from Strider's fixed set is named, never a field: any other value can be page or user data
+    const kind = Option.match(this.last, { onNone: () => undefined, onSome: ({ value }) => Observations.kindOf(value) })
+    return kind === undefined ? base : `${base}: last observed ${kind}`
   }
 }
 
