@@ -244,6 +244,86 @@ const sent = (
   })
 })
 
+describe("CDP navigation failures without a request record", () => {
+  it.effect("ignores a failure from another session with the navigation's loader id", () =>
+    Effect.gen(function*() {
+      const { state, target } = yield* withPage()
+      const navigation = Tree.startNavigation(
+        state,
+        state.frames.get("T1")!,
+        "L1",
+        `${origin}/document`,
+        "crossDocument",
+        false
+      )
+      const other: State.TargetEntry = {
+        ...target,
+        targetId: "T2",
+        session: { ...session, key: "S2" as Protocol.SessionKey }
+      }
+      const handlers = Network.register(Kit.handlers<State.Event>())
+      handlers.apply("Network.loadingFailed", {
+        requestId: "L1",
+        timestamp: 0,
+        type: "Document",
+        errorText: "net::ERR_BLOCKED_BY_CSP"
+      }, { state, target: other })
+      assert.isFalse(navigation.ended)
+      assert.isUndefined(navigation.failed)
+    }))
+
+  it.effect("does not reinterpret a retired request's late failure as an unreported document request", () =>
+    Effect.gen(function*() {
+      const { state, target } = yield* withPage()
+      const navigation = Tree.startNavigation(
+        state,
+        state.frames.get("T1")!,
+        "L1",
+        `${origin}/document`,
+        "crossDocument",
+        false
+      )
+      const handlers = Network.register(Kit.handlers<State.Event>())
+      const event = { state, target }
+      handlers.apply("Network.requestWillBeSent", {
+        ...sent(`${origin}/document`),
+        requestId: "L1",
+        type: "Document"
+      }, event)
+      handlers.apply("Network.loadingFailed", {
+        requestId: "L1",
+        timestamp: 0,
+        type: "Document",
+        errorText: "net::ERR_ABORTED",
+        canceled: true
+      }, event)
+      assert.isFalse(navigation.ended)
+      // The abort waits for navigation evidence while other finished requests fill the bounded request index.
+      for (let i = 0; i < 1000; i++) {
+        const requestId = `fetch-${i}`
+        handlers.apply("Network.requestWillBeSent", {
+          ...sent(`${origin}/data`),
+          requestId,
+          loaderId: ""
+        }, event)
+        handlers.apply("Network.loadingFinished", {
+          requestId,
+          timestamp: 1,
+          encodedDataLength: 0
+        }, event)
+      }
+      assert.isFalse(state.requests.has(State.requestKey(target, "L1")))
+      handlers.apply("Network.loadingFailed", {
+        requestId: "L1",
+        timestamp: 2,
+        type: "Document",
+        errorText: "net::ERR_FAILED"
+      }, event)
+      assert.isFalse(navigation.ended)
+      assert.strictEqual(navigation.failed, "net::ERR_ABORTED")
+    }))
+})
+
 const received = (statusCode: number, headers: Record<string, string>) => ({
   requestId: "R1",
   blockedCookies: [],
