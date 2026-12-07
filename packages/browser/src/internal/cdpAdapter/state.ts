@@ -26,6 +26,7 @@ import * as Groups from "../objectGroups.ts"
 import type * as ProtocolClient from "../protocolClient.ts"
 import type * as Sizes from "../requestSizes.ts"
 import * as Retired from "../retired.ts"
+import * as WorldNames from "../worldNames.ts"
 
 // ── Entries ───────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -221,6 +222,8 @@ export interface DocumentEntry {
   loaderId: string | undefined
   url: string
   generation: number
+  /** The frame's initial `about:blank`, which a page opened to load a URL shows until that URL commits. */
+  readonly initialBlank: boolean
   readonly realms: Set<RealmEntry>
 }
 
@@ -364,9 +367,16 @@ export interface RequestEntry {
   readonly sentBodies: Array<{ readonly hasBody: boolean; readonly carried: Option.Option<Uint8Array> }>
   /**
    * A response that said `hasExtraInfo`, held until its `ExtraInfo` arrives, with the facts that came after it
-   * (QUIRKS.md, Q158).
+   * (QUIRKS.md, Q158). A document's also takes its place before its navigation's commit or end (`place`), where
+   * every later fact waits for it, for as long as its frame lasts. `State.held` lists every held response.
    */
-  held: { readonly response: Network.Response; readonly after: Array<() => void> } | undefined
+  held:
+    | {
+      readonly response: Network.Response
+      readonly after: Array<() => void>
+      place: { readonly frame: FrameEntry; readonly fill: (first: () => void) => void } | undefined
+    }
+    | undefined
 }
 
 export type ObligationEntry =
@@ -445,6 +455,8 @@ export interface State extends Kit.Ending {
   readonly captures: Set<CaptureGuard>
   readonly options: Adapter.ConnectOptions
   readonly ids: Kit.Ids
+  /** The names this connection gives its isolated worlds on the wire. */
+  readonly worlds: WorldNames.WorldNames
   readonly buffer: Kit.FactBuffer
   readonly control: ProtocolClient.FoldControl
   /** The browser's session, once the client is made: the fold never needs it. */
@@ -476,6 +488,8 @@ export interface State extends Kit.Ending {
   readonly navigations: Map<string, NavigationEntry>
   readonly requests: Map<string, RequestEntry>
   readonly hops: Map<NetworkRequest.HopId, RequestEntry>
+  /** The requests whose response is held (`RequestEntry.held`), which `releaseHeld` reports when its wait ends. */
+  readonly held: Set<RequestEntry>
   /** Retires a finished request by its key: finished requests stay answerable while there is room (Q177). */
   readonly retire: (key: string) => void
   /** A Fetch pause preceding its Network request shares this hop record until the request arrives or ends. */
@@ -546,6 +560,8 @@ export interface State extends Kit.Ending {
   readonly workerContexts: Map<TargetEntry, ContextEntry>
   /** Targets attached now existed before the connection: they are adopted. */
   attachedAtConnect: boolean
+  /** The service and shared workers attached at connect, whose first syncs the connect waits for. */
+  readonly connectWorkers: Array<ProtocolClient.Session>
   defaultUserAgent: string
   /** Whether a launch gave the whole browser a proxy, which a context created without one must not take. */
   launchProxy: boolean
@@ -570,6 +586,7 @@ export const make = (options: {
     captures: new Set(),
     options: options.connect,
     ids: options.ids,
+    worlds: WorldNames.make(),
     buffer: options.buffer,
     control: options.control,
     root: options.root,
@@ -592,6 +609,7 @@ export const make = (options: {
     navigations: new Map(),
     requests,
     hops,
+    held: new Set(),
     retire: Retired.make((key: string) => {
       const request = requests.get(key)
       if (request === undefined) return
@@ -625,6 +643,7 @@ export const make = (options: {
     escapeCanceled: new Set(),
     workerContexts: new Map(),
     attachedAtConnect: true,
+    connectWorkers: [],
     defaultUserAgent: "",
     launchProxy: false
   }

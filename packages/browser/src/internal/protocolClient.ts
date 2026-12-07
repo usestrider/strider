@@ -194,6 +194,12 @@ export interface FoldControl {
     live?: (method: string) => boolean
   ) => void
   /**
+   * Waits until every sync of the session started so far is done in the worker: its snapshot applied and the held
+   * events after it folded, or the sync failed, or the session ended. It waits on the syncs' own replies, not on
+   * an event, and returns at once for a session with no sync pending.
+   */
+  readonly settled: (session: Session) => Effect.Effect<void>
+  /**
    * The session attached under a key, as the fold knows it: the last one attached by the message the worker is
    * handling or one before it, found until the fold has heard of its end. While an event folds, that message is the
    * event, whether it folds at once, live during a sync, or held and replayed after the sync succeeds or fails; while
@@ -495,14 +501,16 @@ export const make: (
       const state = states.get(session)
       if (state !== undefined) end(state, why)
     },
-    lost: () => lost !== undefined
+    lost: () => lost
   })
 
   // ── Ending sessions ──
 
   const end = (state: SessionState, why: Protocol.SessionEnded["why"]): void => {
     if (state.endedWith !== undefined) return
-    const reason = new Protocol.SessionEnded({ why })
+    const reason = new Protocol.SessionEnded(
+      why === "connectionLost" && lost !== undefined ? { why, description: lost.description } : { why }
+    )
     state.endedWith = reason
     if (state.key !== undefined && sessions.get(state.key) === state) sessions.delete(state.key)
     state.parent?.children.delete(state)
@@ -515,6 +523,13 @@ export const make: (
     state.pending.clear()
     ingestion.end(state.ingest, reason, received)
   }
+
+  // A send the transport refused: the connection is lost, by the reason the reader recorded if it has, else by the
+  // transport's own.
+  const sendFailed = (error: Transport.TransportError): Protocol.ProtocolError =>
+    failure(
+      new Protocol.SessionEnded({ why: "connectionLost", description: (lost ?? error.reason).description })
+    )
 
   const loseConnection = (reason: ConnectionLost): void => {
     if (lost !== undefined) return
@@ -564,7 +579,7 @@ export const make: (
       if (state.endedWith !== undefined) return Effect.fail(failure(state.endedWith))
       const entry = register(state, method, params, [])
       return transport.send(wire.encode(entry.id, method, params, state.key)).pipe(
-        Effect.catch(() => Effect.fail(failure(new Protocol.SessionEnded({ why: "connectionLost" })))),
+        Effect.catch((error) => Effect.fail(sendFailed(error))),
         Effect.andThen(Deferred.await(entry.reply)),
         Effect.ensuring(Effect.sync(() => unregister(entry)))
       )
@@ -662,13 +677,13 @@ export const make: (
     const tracing = yield* Tracing.TraceProtocolCommands
     return {
       write: transport.send(wire.encode(entry.id, method, encoded, state.key)).pipe(
-        Effect.catch(() =>
+        Effect.catch((error) =>
           Effect.andThen(
             Effect.sync(() => {
               unregister(entry)
               settle(entry, "failure")
             }),
-            Effect.fail(failure(new Protocol.SessionEnded({ why: "connectionLost" })))
+            Effect.fail(sendFailed(error))
           )
         )
       ),

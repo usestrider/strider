@@ -240,6 +240,19 @@ describe("CookieJar filter isolation", () => {
     })).pipe(Effect.provide(Browser.layerTest(""))))
 })
 
+describe("CookieJar.set sameSite", () => {
+  it.effect("leaves SameSite unset when sameSite is omitted, and sets what it names", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const { cookies } = yield* Browser.newContext()
+      yield* cookies.set({ name: "unset", value: "1", scope: { url: "https://example.test/" } })
+      yield* cookies.set({ name: "lax", value: "1", scope: { url: "https://example.test/" }, sameSite: "lax" })
+      const listed = (yield* cookies.list).map((cookie) =>
+        `${cookie.name}: ${Option.getOrElse(cookie.sameSite, () => "unset")}`
+      ).sort()
+      assert.deepStrictEqual(listed, ["lax: lax", "unset: unset"])
+    })).pipe(Effect.provide(Browser.layerTest(""))))
+})
+
 describe("CookieJar nameless cookies", () => {
   it.effect("sets, lists and removes a cookie with an empty name, leaving a named one", () =>
     Effect.scoped(Effect.gen(function*() {

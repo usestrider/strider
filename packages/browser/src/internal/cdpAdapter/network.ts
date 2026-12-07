@@ -406,7 +406,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       // too and get none, so only the network's waits; one that gets none was sent with the request event's
       // headers, if it was sent at all
       if (params.hasExtraInfo === true && servedBy(request, params.response) === "network") {
-        request.held = { response: params.response, after: [] }
+        request.held = { response: params.response, after: [], place: undefined }
+        state.held.add(request)
         return expectExtraInfo(state, request, ["request", "response"])
       }
       noExtraInfo(state, request)
@@ -472,6 +473,9 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       }
       if (request.held !== undefined) request.held.after.push(finish)
       else finish()
+      // A document's commit waits for its response no longer than its load: an `ExtraInfo` that hasn't come by
+      // then may never come, and every fact after the commit waits with it
+      if (request.held?.place !== undefined) release(state, request)
       Deferred.doneUnsafe(request.finished, Effect.void)
       state.retire(requestKey(target, params.requestId))
     })
