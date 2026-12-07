@@ -48,6 +48,11 @@ describe("decision Effects", () => {
       Effect.Effect<FileChooser.Decision, FileChooser.FileChooserError | Target.TargetGone | Deadline.Timeout>
     >()
   })
+  it("limits chooser reasons to failures of selection validation and its input read", () => {
+    expect<FileChooser.FileChooserErrorReason["_tag"]>().type.toBe<
+      "InvalidInput" | "Unsupported" | "EvaluationThrown" | "BackendFailure" | "PromptBlocking"
+    >()
+  })
   it("requires Effect-only handler returns", () => {
     expect(page.route("**", () => plainRoute)).type.toRaiseError()
     expect(Dialog.handle(page, () => plainDialog)).type.toRaiseError()
