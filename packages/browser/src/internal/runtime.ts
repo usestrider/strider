@@ -1393,14 +1393,60 @@ export const pageEnded = (page: Model.PageEntry) =>
         Effect.fail(new Target.TargetGone({ target: { _tag: "Page", id: page.id }, reason, diagnostics })))
   )
 
+/** The input call an action has in flight, if any: the page's end waits for its answer (`pageEndedAfter`). */
+export interface InputInFlight {
+  /** Runs an input call, marking it in flight until it settles. */
+  readonly track: <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>
+  readonly settled: Effect.Effect<void>
+  /** Whether an input call has succeeded: the browser took that input. */
+  readonly delivered: () => boolean
+}
+
+export const inputInFlight = (): InputInFlight => {
+  let current: Deferred.Deferred<void> | undefined
+  let delivered = false
+  return {
+    delivered: () => delivered,
+    track: (effect) =>
+      Effect.suspend(() => {
+        const settled = Deferred.makeUnsafe<void>()
+        current = settled
+        return Effect.ensuring(
+          Effect.tap(effect, () =>
+            Effect.sync(() => {
+              delivered = true
+            })),
+          Effect.suspend(() => {
+            if (current === settled) current = undefined
+            return Deferred.succeed(settled, undefined)
+          })
+        )
+      }),
+    settled: Effect.suspend(() => current === undefined ? Effect.void : Deferred.await(current))
+  }
+}
+
 /**
- * The page's end, as `pageEnded`, for an action that sends input: while input it sent may have reached the page,
- * the page ending is that input's to answer, so this waits on. Input that closes its own page, as a release whose
- * handler calls `window.close()`, then completes the action, and input the page ended before taking fails it with
- * the page's close.
+ * The page's end, as `pageEnded`, for an action that sends input: once its input call in flight, if any, has
+ * settled, so that call answers whether the browser took its input before the page went.
  */
-export const pageEndedUnlessSent = (page: Model.PageEntry, record: Operation.Record) =>
-  Effect.flatMap(
-    Deferred.await(page.closed),
-    () => record.dispatch._tag === "MayHaveBeenSent" ? Effect.never : pageEnded(page)
-  )
+export const pageEndedAfter = (page: Model.PageEntry, input: InputInFlight) =>
+  Deferred.await(page.closed).pipe(Effect.andThen(input.settled), Effect.andThen(pageEnded(page)))
+
+/**
+ * An action's own page ending once the browser has acknowledged its input, as its record or its own input calls
+ * (`input`) say, which completes the action: its input
+ * may have closed the page, and what it would read after is gone with it. Any other failure stays the action's,
+ * as does the page's end before the browser acknowledged the input.
+ */
+export const completesOnOwnClose =
+  (page: Model.PageEntry, input?: InputInFlight) =>
+  <E, R>(effect: Effect.Effect<void, E, R>): Effect.Effect<void, E, R> =>
+    Effect.flatMap(Operation.record, (record) =>
+      Effect.catchIf(
+        effect,
+        (failure) =>
+          Target.isTargetGone(failure) && failure.target._tag === "Page" && failure.target.id === page.id &&
+          (record.dispatch._tag === "Acknowledged" || input?.delivered() === true),
+        () => Effect.void
+      ))
