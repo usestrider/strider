@@ -121,6 +121,52 @@ export const stalledNavigation = <E>(name: string, backend: Layer.Layer<Browser.
       )
 
       it.effect(
+        "returns from a link in a cross-site iframe without exposing the guard binding to the page",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const served = yield* stallingServer
+            const page = yield* Browser.newPage()
+            const inner = served.fixture(
+              `<a href="/frame-never">never</a><script>document.querySelector("a").dataset.binding = typeof globalThis.__striderGuardVerdict</script>`
+            ).replace("127.0.0.1", "localhost")
+            yield* page.goto(served.fixture(`<iframe src="${inner}"></iframe>`), { waitUntil: "load" })
+            const frame = page.frame(page.locator("iframe"))
+            assert.strictEqual(
+              yield* page.evaluateInMainWorld(() => typeof (globalThis as any).__striderGuardVerdict),
+              "undefined"
+            )
+            assert.strictEqual(
+              yield* frame.getByRole("link").readAttribute("data-binding").pipe(
+                Effect.map((value) => value._tag === "Some" ? value.value : "missing")
+              ),
+              "undefined"
+            )
+            const { elapsed, exit } = yield* timed(frame.getByRole("link").click().pipe(Deadline.within("1 second")))
+            assert.isTrue(exit._tag === "Success", `iframe click: ${String(exit)} after ${elapsed} ms`)
+            yield* served.requested("/frame-never")
+          })),
+        timeout
+      )
+
+      it.effect(
+        "does not acknowledge a click when document.open removes its guard before the press",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const served = yield* stallingServer
+            const page = yield* Browser.newPage()
+            yield* page.goto(
+              served.fixture(`
+              <button id="target" onmousemove="document.open(); document.write('<div style=position:fixed;inset:0>replacement</div>'); document.close()">Target</button>
+            `),
+              { waitUntil: "load" }
+            )
+            const { elapsed, exit } = yield* timed(page.locator("#target").click().pipe(Deadline.within("1 second")))
+            assert.isTrue(exit._tag === "Failure", `click without a guard verdict: ${String(exit)} after ${elapsed} ms`)
+          })),
+        timeout
+      )
+
+      it.effect(
         "fails a goto at once as a navigation failure when its server resets the connection",
         () =>
           Effect.scoped(Effect.gen(function*() {
