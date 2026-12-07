@@ -2958,6 +2958,23 @@ export const engine = (backend: Backend) =>
             )
           }), timeout)
 
+        it.effect("keeps a hidden select's explicitly visible option out of snapshots", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<select style="visibility:hidden"><option style="visibility:visible">Hidden select</option></select>`
+            )
+            assert.strictEqual(count(yield* send({ op: "count", steps: [role("option")] })), 0)
+            const snapshot = yield* send({
+              op: "snapshot",
+              steps: [{ _tag: "Css", selector: "body" }],
+              interactivity: false,
+              depth: null
+            })
+            assert(snapshot._tag === "Snapshot")
+            assert.deepStrictEqual(snapshot.root.children, [])
+          }), timeout)
+
         it.effect("matches role tokens ASCII case-insensitively", () =>
           Effect.gen(function*() {
             const { send } = yield* open(backend, `<div role="Button">Mixed</div><div role="LINK x">Upper</div>`)
