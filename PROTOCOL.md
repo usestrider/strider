@@ -47,10 +47,10 @@ interface ProtocolSession {
 type ProtocolError =
   | { _tag: "Rejected"; method: string; reason: RejectReason; code: number | string; message: string; target?: string }   // code and message sanitized, kept as evidence; target is the CDP target's kind (page, iframe, worker, service_worker, shared_worker, other), absent on the browser's session
   | { _tag: "Decode"; method: string; issue: string }
-  | { _tag: "SessionEnded"; reason: SessionEndReason }
+  | { _tag: "SessionEnded"; why: SessionEndReason; description?: string }   // description: the ConnectionLost's, when why is connectionLost
   | { _tag: "Unsupported"; method: string }
 type RejectReason = "NoSuchTarget" | "NoSuchFrame" | "NoSuchNode" | "NoSuchObject" | "InvalidArgument" | "Unrecognized"
-type SessionEndReason = "detached" | "targetDestroyed" | "connectionLost" | "swapped"
+type SessionEndReason = "detached" | "targetDestroyed" | "connectionLost" | "swapped" | "modelUnavailable"
 
 // ── Error matchers: one table per backend, data ───────────
 interface ErrorMatcher {
@@ -75,7 +75,7 @@ interface ErrorMatcher {
 
 **Built** (2026-10-19). `@usestrider/browser/protocol` exports `Transport`: `pipe(handle)` over a process spawned with `Transport.pipeFds`, and `webSocket(url, options?)` through the `Socket.WebSocketConstructor` in context. Both are our own small, fail-fast transports; neither goes through Effect's `Socket`, so there is nothing to wrap.
 
-- **Errors.** `TransportError` has two reasons. `ConnectFailed`: refused, rejected at the handshake, or not open within `openTimeout` (default 10 seconds). `ConnectionLost`: its `initiator` is `local` when our scope closed it and `remote` when the browser closed its pipe, exited, or closed the socket, and its `description` says which.
+- **Errors.** `TransportError` has two reasons. `ConnectFailed`: refused, rejected at the handshake, or not open within `openTimeout` (default 10 seconds). `ConnectionLost`: its `initiator` is `local` when our scope closed it and `remote` when the browser closed its pipe, exited, or closed the socket, and its `description` says which. A session the lost connection ends carries that description in its `SessionEnded`, whose message quotes it, so a command that fails because the connection ended, the connect handshake's included, says why: a WebSocket's close code and reason, or the browser's exit.
 - **Closing a pipe** ends file descriptor 3, and Chrome then exits with code 0 on its own (an integration test checks the exit code). The writer outlives the transport's scope for that: interrupting it would leave the pipe open. The process's own scope still terminates the browser.
 - **Message limits, measured** with Chromium 155 and Node 24.21:
   - Chrome sends 200 MiB replies over both transports.
