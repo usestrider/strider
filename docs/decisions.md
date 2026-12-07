@@ -2312,3 +2312,14 @@ keeps it. Rejected: keeping the interceptor installed from each target's start w
 made a new route in force at once, the dialog case included, but gives up the saving on every Chromium page load; it
 stays only for worker targets, whose loaders no command is known to follow. Rejected too: refusing a route declared
 while a dialog is open, which would refuse a call that works today to close the same rare gap.
+
+## aria-disabled counts only on roles that support it
+
+`aria-disabled="true"` disables an element only when the element's own role supports the attribute in ARIA 1.2: the
+widget roles, `application`, `group`, and their subclasses. For such an element it is read on the element and its
+flat-tree ancestors, so a disabled container's controls are disabled, and a nearer `aria-disabled="false"` doesn't
+re-enable one. Enabled checks, `isEnabled`, the enabled expectations, role filters, and snapshots all read this one
+rule, so a heading or plain text inside a wrapper with `aria-disabled` is enabled everywhere. Rejected: the earlier
+rule that `aria-disabled` on any ancestor disables any element, which made a plain wrapper disable its content and
+disagreed with the snapshots; and Playwright's rule that the nearest explicit value wins, which lets a control opt out
+of a disabled container that ARIA says disables its descendants.
