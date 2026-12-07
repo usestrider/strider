@@ -65,14 +65,16 @@ A shared reason is the same class in every module, so one handler serves them al
 `LocatorError`'s `Unsupported` too.
 
 `TargetGone` has reasons of the same kind, declared in `Target`: `PageClosed`, `FrameDetached`, `DocumentReplaced`,
-`ConnectionLost`, and the others. A popup that closes under a click is a `PageClosed`, which says what closed it:
+`ConnectionLost`, and the others. A popup that closes before a click reaches it, as one that closes itself on a
+timer can, fails the click with a `PageClosed`, which says what closed it. A click that closes the popup itself, on a
+button whose handler calls `window.close()`, isn't a failure: it completes, and the popup's `closed` has the reason.
 
 ```ts
 import { Page } from "@usestrider/browser"
 import { Effect } from "effect"
 
-const dismiss = Effect.fn("dismiss")(function*(popup: Page.Page) {
-  yield* popup.getByRole("button", { name: "Close" }).click().pipe(
+const accept = Effect.fn("accept")(function*(popup: Page.Page) {
+  yield* popup.getByRole("button", { name: "Accept" }).click().pipe(
     Effect.catchReason(
       "TargetGone",
       "PageClosed",

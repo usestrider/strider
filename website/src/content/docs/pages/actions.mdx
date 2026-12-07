@@ -109,6 +109,10 @@ filling one can insert text into the document body instead. This is a known brow
 An action sends its input at most once. If it fails after the input may have reached the page, the error's
 [`diagnostics.dispatch`](/docs/errors#diagnostics) says so.
 
+An action whose own input closes its page completes: a click on a button whose handler calls `window.close()`
+succeeds, and the page's `closed` reports the close. An action whose page closes before the browser takes its input
+fails with `TargetGone` ([Errors](/docs/errors)).
+
 Unchecking a checked native radio fails with `WrongElement` before input, including with
 `uncheck({ trial: true })`. Check another radio in the group instead. An already-unchecked native
 radio is a no-op; page-managed ARIA radios can be unchecked.
