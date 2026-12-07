@@ -3649,12 +3649,13 @@ document.getElementById("outer").attachShadow({ mode: "open" }).innerHTML =
 
         it.effect("rechecks a label's enabled state after focusing its control for fill", () =>
           Effect.gen(function*() {
-            const { send } = yield* open(
+            const { send, adapter, page } = yield* open(
               backend,
               `<label id="label" for="field">Date</label>
 <input id="field" type="date" value="2026-01-01"
   onfocus="document.getElementById('label').setAttribute('aria-disabled', 'true')">`
             )
+            yield* adapter.activatePage(page)
             const response = yield* send({
               op: "act",
               steps: [{ _tag: "Css", selector: "#label" }],
@@ -3674,12 +3675,7 @@ document.getElementById("outer").attachShadow({ mode: "open" }).innerHTML =
               steps: [{ _tag: "Css", selector: "#label" }],
               read: { _tag: "Attribute", name: "aria-disabled" }
             })
-            // Stock WebKit leaves the control unfocused in a page without focus, so the handler never runs there
-            if (backend.name.startsWith("WebKit") && disabled._tag === "Read" && disabled.value === null) {
-              assert(response._tag === "Ready", JSON.stringify(response))
-              assert.deepStrictEqual(value, { _tag: "Read", value: "2026-02-02" })
-              return
-            }
+            assert.deepStrictEqual(disabled, { _tag: "Read", value: "true" })
             assert.deepStrictEqual(value, { _tag: "Read", value: "2026-01-01" })
             assert(response._tag === "NotReady", JSON.stringify(response))
             assert.deepStrictEqual(response.reason, { _tag: "Disabled" })
