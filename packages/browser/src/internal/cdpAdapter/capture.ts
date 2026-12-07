@@ -111,101 +111,163 @@ export const screenshot = Effect.fnUntraced(
     let scale = options.clipScale
     const guard = yield* CurrentGuard
     // Chromium applies a capture's clip to the whole page while it captures, so captures of one page that overlap
-    // all return the last clip's image. One capture of a page runs at a time, from its layout metrics to its
-    // background's reset, so its metrics, background and clip are its own.
+    // all return the last clip's image. So a page has one capture at a time: a capture takes the page's permit before
+    // its layout metrics, and once `Page.captureScreenshot` is sent the permit belongs to that command, not to the
+    // caller, which can't take it back: it is released when the command settles (its reply or error, the session's
+    // loss, or the protocol's command timeout), or when the page's main document is replaced, since Chromium can
+    // leave a replaced document's capture unanswered and captures the replacement with it outstanding.
     const lock = page.captureLock ??= Semaphore.makeUnsafe(1)
-    const { data } = yield* lock.withPermits(1)(Effect.gen(function*() {
-      const metrics = yield* layoutMetrics(page.target.session).pipe(
-        Effect.catch((error) => {
-          const reason = error.reason
-          // A terminal metrics error must not overtake an already observed replacement. Metrics are
-          // preparation, not the native capture reply; a lost session or unanswered command keeps its error.
-          if (
-            guard === undefined || reason._tag !== "Protocol" ||
-            (reason.error.reason._tag !== "Rejected" && reason.error.reason._tag !== "Decode")
-          ) {
-            return Effect.fail(error)
-          }
-          return page.target.session.drainObserved.pipe(
-            Effect.andThen(guard.check),
-            Effect.andThen(Effect.fail(error))
-          )
+    let overridden = false
+    const reset = Effect.suspend(() =>
+      overridden ? Emulation.setDefaultBackgroundColorOverride({}).pipe(on, Effect.ignore) : Effect.void
+    )
+    const native = yield* Effect.uninterruptibleMask((restore) =>
+      Effect.gen(function*() {
+        yield* restore(lock.take(1))
+        let released = false
+        const release = Effect.suspend(() => {
+          if (released) return Effect.void
+          released = true
+          return Effect.andThen(reset, lock.release(1))
+        }).pipe(Operation.detached)
+        let registration: CaptureGuard | undefined
+        const unregister = Effect.sync(() => {
+          if (registration !== undefined) state.captures.delete(registration)
         })
-      )
-      if ((options.fullPage && clip === undefined) || options.scale === "css") {
-        if (options.fullPage && clip === undefined) {
-          clip = { x: 0, y: 0, width: metrics.cssContentSize.width, height: metrics.cssContentSize.height }
-        }
-        if (options.scale === "css") {
-          // A CSS pixel each: the capture scaled by the device pixel ratio's inverse. The layout metrics don't say the
-          // ratio, so the page is asked, without side effects
-          const ratio = yield* Kit.protocol(
-            Runtime.evaluate({ expression: "window.devicePixelRatio", returnByValue: true }).pipe(on)
-          )
-          scale *= 1 / (typeof ratio.result.value === "number" && ratio.result.value > 0 ? ratio.result.value : 1)
-          clip ??= {
-            x: metrics.cssVisualViewport.pageX,
-            y: metrics.cssVisualViewport.pageY,
-            width: metrics.cssVisualViewport.clientWidth,
-            height: metrics.cssVisualViewport.clientHeight
-          }
-        }
-      }
-      const viewport = metrics.cssVisualViewport
-      const fitsViewport = clip !== undefined &&
-        clip.x >= viewport.pageX && clip.y >= viewport.pageY &&
-        clip.x + clip.width <= viewport.pageX + viewport.clientWidth &&
-        clip.y + clip.height <= viewport.pageY + viewport.clientHeight
-      if (options.omitBackground) {
-        yield* Kit.protocol(Emulation.setDefaultBackgroundColorOverride({ color: { r: 0, g: 0, b: 0, a: 0 } }).pipe(on))
-      }
-      yield* page.target.session.drainObserved
-      if (guard !== undefined) yield* guard.check
-      return yield* Kit.protocol(
-        Page.captureScreenshot({
-          format: options.format,
-          ...(Option.isSome(options.quality) ? { quality: options.quality.value } : {}),
-          ...(clip === undefined ? {} : { clip: { ...clip, scale }, captureBeyondViewport: !fitsViewport }),
-          fromSurface: true
-        }).pipe(on, Effect.provideService(ProtocolClient.ReplyReceived, guard?.reply))
-      ).pipe(
-        Effect.catch((error) => {
-          const reason = error.reason
-          // Only a native terminal reply participates: a lost session or an unanswered command retains its error.
-          if (
-            guard === undefined || (reason._tag !== "Unsupported" && !(reason._tag === "Protocol" &&
-              (reason.error.reason._tag === "Rejected" || reason.error.reason._tag === "Decode")))
-          ) {
-            return Effect.fail(error)
-          }
-          return page.target.session.drainObserved.pipe(
-            Effect.andThen(guard.check),
-            Effect.andThen(Effect.fail(error))
-          )
-        }),
-        Effect.mapError((error) => {
-          const reason = error.reason
-          if (
-            reason._tag === "Protocol" && reason.error.reason._tag === "Rejected" &&
-            reason.error.reason.method === "Page.captureScreenshot" && reason.error.reason.code === -32000 &&
-            reason.error.reason.description === "Unable to capture screenshot"
-          ) {
-            return new Adapter.AdapterError({
-              reason: new Reason.BackendFailure({
-                kind: "Rejected",
-                method: "Page.captureScreenshot",
-                hint: "Chromium returned an empty image",
-                cause: reason.error
+        return yield* Effect.gen(function*() {
+          const fitsViewport = yield* restore(Effect.gen(function*() {
+            const metrics = yield* layoutMetrics(page.target.session).pipe(
+              Effect.catch((error) => {
+                const reason = error.reason
+                // A terminal metrics error must not overtake an already observed replacement. Metrics are
+                // preparation, not the native capture reply; a lost session or unanswered command keeps its error.
+                if (
+                  guard === undefined || reason._tag !== "Protocol" ||
+                  (reason.error.reason._tag !== "Rejected" && reason.error.reason._tag !== "Decode")
+                ) {
+                  return Effect.fail(error)
+                }
+                return page.target.session.drainObserved.pipe(
+                  Effect.andThen(guard.check),
+                  Effect.andThen(Effect.fail(error))
+                )
               })
-            })
+            )
+            if ((options.fullPage && clip === undefined) || options.scale === "css") {
+              if (options.fullPage && clip === undefined) {
+                clip = { x: 0, y: 0, width: metrics.cssContentSize.width, height: metrics.cssContentSize.height }
+              }
+              if (options.scale === "css") {
+                // A CSS pixel each: the capture scaled by the device pixel ratio's inverse. The layout metrics don't say the
+                // ratio, so the page is asked, without side effects
+                const ratio = yield* Kit.protocol(
+                  Runtime.evaluate({ expression: "window.devicePixelRatio", returnByValue: true }).pipe(on)
+                )
+                scale *= 1 / (typeof ratio.result.value === "number" && ratio.result.value > 0 ? ratio.result.value : 1)
+                clip ??= {
+                  x: metrics.cssVisualViewport.pageX,
+                  y: metrics.cssVisualViewport.pageY,
+                  width: metrics.cssVisualViewport.clientWidth,
+                  height: metrics.cssVisualViewport.clientHeight
+                }
+              }
+            }
+            const viewport = metrics.cssVisualViewport
+            const fitsViewport = clip !== undefined &&
+              clip.x >= viewport.pageX && clip.y >= viewport.pageY &&
+              clip.x + clip.width <= viewport.pageX + viewport.clientWidth &&
+              clip.y + clip.height <= viewport.pageY + viewport.clientHeight
+            if (options.omitBackground) {
+              overridden = true
+              yield* Kit.protocol(
+                Emulation.setDefaultBackgroundColorOverride({ color: { r: 0, g: 0, b: 0, a: 0 } }).pipe(on)
+              )
+            }
+            yield* page.target.session.drainObserved
+            if (guard !== undefined) yield* guard.check
+            return fitsViewport
+          }))
+          // Registered before the command is written, so a replacement between the two isn't missed
+          const replaced = yield* Deferred.make<void>()
+          yield* state.control.run(Effect.sync(() => {
+            const document = state.navigables.get(id)?.document?.id
+            if (document === undefined) return
+            registration = {
+              page: id,
+              document,
+              replaced: () => {
+                Deferred.doneUnsafe(replaced, Exit.void)
+              }
+            }
+            state.captures.add(registration)
+          }))
+          const reply = yield* Kit.protocol(
+            page.target.session.start(
+              Page.captureScreenshot({
+                format: options.format,
+                ...(Option.isSome(options.quality) ? { quality: options.quality.value } : {}),
+                ...(clip === undefined ? {} : { clip: { ...clip, scale }, captureBeyondViewport: !fitsViewport }),
+                fromSurface: true
+              }),
+              state.cleanupScope
+            ).pipe(Effect.provideService(ProtocolClient.ReplyReceived, guard?.reply), Operation.detached)
+          )
+          const settled = yield* Deferred.make<
+            { readonly result: Page.CaptureScreenshotResult },
+            Protocol.ProtocolError
+          >()
+          // A connection already tearing down runs no more fibers: its caller waits for the reply itself
+          if (state.cleanupScope.state._tag === "Closed") {
+            yield* Deferred.done(settled, yield* Effect.exit(restore(reply)))
+            yield* unregister
+            yield* release
+            return settled
           }
-          return error
-        }),
-        Effect.ensuring(
-          options.omitBackground ? Emulation.setDefaultBackgroundColorOverride({}).pipe(on, Effect.ignore) : Effect.void
+          state.buffer.start(reply.pipe(Effect.onExit((exit) => Deferred.done(settled, exit)), Operation.detached))
+          state.buffer.start(
+            Effect.raceFirst(Effect.exit(Deferred.await(settled)), Deferred.await(replaced)).pipe(
+              Effect.ensuring(unregister),
+              Effect.ensuring(release)
+            )
+          )
+          return settled
+        }).pipe(Effect.onError(() => Effect.andThen(unregister, release)))
+      })
+    )
+    const { result: { data } } = yield* Kit.protocol(Deferred.await(native)).pipe(
+      Effect.catch((error) => {
+        const reason = error.reason
+        // Only a native terminal reply participates: a lost session or an unanswered command retains its error.
+        if (
+          guard === undefined || (reason._tag !== "Unsupported" && !(reason._tag === "Protocol" &&
+            (reason.error.reason._tag === "Rejected" || reason.error.reason._tag === "Decode")))
+        ) {
+          return Effect.fail(error)
+        }
+        return page.target.session.drainObserved.pipe(
+          Effect.andThen(guard.check),
+          Effect.andThen(Effect.fail(error))
         )
-      )
-    }))
+      }),
+      Effect.mapError((error) => {
+        const reason = error.reason
+        if (
+          reason._tag === "Protocol" && reason.error.reason._tag === "Rejected" &&
+          reason.error.reason.method === "Page.captureScreenshot" && reason.error.reason.code === -32000 &&
+          reason.error.reason.description === "Unable to capture screenshot"
+        ) {
+          return new Adapter.AdapterError({
+            reason: new Reason.BackendFailure({
+              kind: "Rejected",
+              method: "Page.captureScreenshot",
+              hint: "Chromium returned an empty image",
+              cause: reason.error
+            })
+          })
+        }
+        return error
+      })
+    )
     yield* page.target.session.drainObserved
     if (guard !== undefined) yield* guard.check
     return yield* Kit.decodeBase64(data, "Page.captureScreenshot")

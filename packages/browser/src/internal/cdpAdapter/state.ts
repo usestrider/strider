@@ -189,7 +189,10 @@ export interface PageEntry {
    */
   closeRequested: L1Target.PageClosed | undefined
   ended: boolean
-  /** Held by a screenshot from its layout metrics to its reply: Chromium's clip is page-wide while it captures. */
+  /**
+   * One screenshot of the page at a time, since Chromium applies a capture's clip to the whole page: taken before its
+   * layout metrics, and once sent, held until the capture settles or the page's main document is replaced.
+   */
   captureLock?: Semaphore.Semaphore | undefined
 }
 
