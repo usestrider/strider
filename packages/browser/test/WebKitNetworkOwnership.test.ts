@@ -121,7 +121,7 @@ const fixture = Effect.fnUntraced(function*() {
     })
   const request = () => state.requests.get(State.requestKey(session, "1"))!
   const owner = () => Option.getOrThrow(fold.hop(request().hop))
-  return { state, context, fold, send, start, request, owner, response, removed }
+  return { state, context, fold, send, start, request, owner, response, removed, event }
 })
 
 describe("WebKit service-worker script ownership", () => {
@@ -165,6 +165,18 @@ describe("WebKit service-worker script ownership", () => {
       assert.isTrue(Option.isNone(f.owner().page))
       assert.strictEqual(Option.getOrThrow(f.owner().context).id, f.context.id)
       assert.strictEqual((yield* Deferred.await(f.owner().end))._tag, "Finished")
+    }).pipe(Effect.scoped))
+
+  it.effect("releases an unfinished script download when its target ends and its context lives on", () =>
+    Effect.gen(function*() {
+      const f = yield* fixture()
+      yield* f.start()
+      yield* f.state.buffer.run(() => Targets.endedEvent(f.event, { why: "targetClosed" } as never))
+      assert.isTrue(f.state.contexts.has(f.context.id))
+      assert.deepStrictEqual(
+        { timing: f.context.requestTiming!.size, sizes: f.context.requestSizes!.size, requests: f.state.requests.size },
+        { timing: 0, sizes: 0, requests: 0 }
+      )
     }).pipe(Effect.scoped))
 
   it.effect("releases unfinished script collectors when the context closes first", () =>

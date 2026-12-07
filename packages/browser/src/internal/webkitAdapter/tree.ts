@@ -20,6 +20,7 @@ import {
   type NavigationEntry,
   type PageEntry,
   type RealmEntry,
+  type RequestEntry,
   settleInitialization,
   type State
 } from "./state.ts"
@@ -69,9 +70,26 @@ export const removeFrame = (state: State, frame: FrameEntry, reason: L1Target.Cl
     if (frame.document !== undefined) dropDocument(state, frame.document, reason)
   })
 
+/**
+ * Drops the frameless requests a context holds, a service worker's script downloads, and their timing and sizes,
+ * once what they belong to ends: WebKit reports no end for one still loading as its target, page or context goes.
+ */
+export const releaseContextRequests = (state: State, belongs: (request: RequestEntry) => boolean) => {
+  for (const [key, request] of Array.from(state.requests)) {
+    if (request.frame !== undefined || request.context === undefined || !belongs(request)) continue
+    request.context.requestTiming?.delete(request.hop)
+    request.context.requestSizes?.delete(request.hop)
+    Deferred.doneUnsafe(request.finished, Effect.fail("Target ended"))
+    state.requests.delete(key)
+    for (let hop = 0; hop <= request.redirects; hop++) state.hops.delete(state.ids.hop(request.id, hop))
+  }
+}
+
 export const endPage = (state: State, page: PageEntry, reason: L1Target.CloseReason, evidence: string) => {
   if (page.ended) return
   page.ended = true
+  const sessions = [page.target?.session, page.provisional?.session]
+  releaseContextRequests(state, (request) => sessions.includes(request.session))
   for (const [frameId, frame] of Array.from(state.frames)) {
     if (frame === page.main) state.frames.delete(frameId)
   }
