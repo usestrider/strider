@@ -379,9 +379,16 @@ export const webSocketObservation = (name: string, backend: Layer.Layer<Browser.
             yield* exchange(page)
             const file = path.join(directory(), "context.har")
             yield* recording.exportHar(file)
+            const log = JSON.parse(fs.readFileSync(file, "utf8")).log
             assert.deepStrictEqual(
-              handshakes(JSON.parse(fs.readFileSync(file, "utf8")).log.entries),
+              handshakes(log.entries),
               [{ observedBy: "script", messages: pingPong }]
+            )
+            assert.deepStrictEqual(
+              log.entries.filter((entry: any) => entry._resourceType === "webSocket").map((entry: any) =>
+                entry.pageref
+              ),
+              [page.id]
             )
           }),
         timeout
@@ -412,6 +419,10 @@ export const webSocketObservation = (name: string, backend: Layer.Layer<Browser.
             assert.deepStrictEqual(
               recorded,
               [{ observedBy: native ? undefined : "script", messages: pingPong }]
+            )
+            assert.deepStrictEqual(
+              entries.filter((entry) => entry._resourceType === "webSocket").map((entry) => entry.pageref),
+              [page.id]
             )
           }),
         timeout
