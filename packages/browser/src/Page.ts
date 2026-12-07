@@ -1121,8 +1121,10 @@ export interface ReadonlyPage extends ObservedPage, Locator.Queries<Locator.Read
    * and another navigation can still intervene before dispatch.
    *
    * Chromium screenshots of one page run one at a time, since Chromium applies a capture's area to the whole
-   * page while it captures. A screenshot started while another of the same page is capturing waits for it to
-   * finish, within its own deadline. Screenshots of different pages still run together.
+   * page while it captures. A screenshot started while another of the same page is capturing waits, within its
+   * own deadline, until Chromium answers that capture or gives up on it, even if the screenshot that started it
+   * was interrupted or timed out, or until the page's main document is replaced. Screenshots of different pages
+   * still run together.
    *
    * On Chromium, committed main-document replacement before the native capture reply fails with
    * `CaptureInvalidated`, naming both documents, including a same-URL reload. Preparation belongs to the
