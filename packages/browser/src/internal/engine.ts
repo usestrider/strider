@@ -167,7 +167,8 @@ export type Action =
     readonly guard: boolean
     readonly checked?: boolean | undefined
   }
-  | { readonly _tag: "Focus" }
+  /** With `recipient`, the focus must then be on the element, as input sent to the focused element needs. */
+  | { readonly _tag: "Focus"; readonly recipient?: boolean }
   | { readonly _tag: "SelectText" }
   | { readonly _tag: "Blur" }
   | { readonly _tag: "Scroll" }
@@ -879,6 +880,7 @@ export function engine(render: (root: SnapNode) => string) {
     innerText: getter(HTMLElement.prototype, "innerText"),
     activeElement: getter(Document.prototype, "activeElement"),
     documentElement: getter(Document.prototype, "documentElement"),
+    body: getter(Document.prototype, "body"),
     doctype: getter(Document.prototype, "doctype"),
     title: getter(Document.prototype, "title"),
     designMode: getter(Document.prototype, "designMode"),
@@ -3133,6 +3135,37 @@ export function engine(render: (root: SnapNode) => string) {
     }
     return active
   }
+  /**
+   * Who has the focus instead of the element, where input sent to the focused element would miss it, or `null` when
+   * it would reach it: the element, an element inside it, or the editing host or design-mode document it edits in.
+   */
+  const focusMiss = (element: Element): string | null => {
+    // A hidden, inert, or disabled element loses the focus at the browser's next rendering update, which may come
+    // before or after the input does
+    clearTreeCaches()
+    if (!rendered(element, false) || inertReason(element) !== null || element.matches(":disabled")) {
+      return "no element, since a hidden, inert, or disabled element can't keep the focus"
+    }
+    const active = deepActive()
+    if (active === null) return "nothing"
+    if (flatContains(element, active)) return null
+    if (flatContains(active, element) && active instanceof HTMLElement && dom.isContentEditable(active)) return null
+    if (
+      dom.designMode(document) === "on" && (active === dom.body(document) || active === dom.documentElement(document))
+    ) {
+      return null
+    }
+    return describe(active)
+  }
+  const focusMissed = (element: Element, active: string): Response => ({
+    _tag: "Final",
+    final: {
+      _tag: "WrongElement",
+      expected: "the focus on the element",
+      element: active,
+      hint: `${describe(element)} didn't keep the focus, so input would reach ${active} instead; nothing was sent`
+    }
+  })
 
   const valueOf = (element: Element): string | null =>
     element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement ||
@@ -3962,9 +3995,11 @@ export function engine(render: (root: SnapNode) => string) {
         }
         return answer
       }
-      case "Focus":
+      case "Focus": {
         if (element instanceof HTMLElement || element instanceof SVGElement) focus(element)
-        return answer
+        const miss = action.recipient === true ? focusMiss(element) : null
+        return miss === null ? answer : focusMissed(element, miss)
+      }
       case "Scroll":
         dom.scrollIntoView(element, { block: "center", inline: "center", behavior: "instant" })
         return answer
@@ -3995,7 +4030,10 @@ export function engine(render: (root: SnapNode) => string) {
               return { _tag: "Final", final: { _tag: "Refused", element: describe(element), value: action.value } }
             }
             selectContents(element)
-            return recheckFill() ?? { ...answer, fill: "type" }
+            const selected = recheckFill()
+            if (selected !== undefined) return selected
+            const miss = focusMiss(element)
+            return miss === null ? { ...answer, fill: "type" } : focusMissed(element, miss)
           }
           const candidate = fillCandidate(element, action.value)
           if (candidate === undefined) {
@@ -4011,7 +4049,11 @@ export function engine(render: (root: SnapNode) => string) {
         if (checks.editable && !editableKind(element)) {
           return { _tag: "Final", final: { _tag: "NotEditable", element: describe(element) } }
         }
-        return recheckFill() ?? {
+        const selected = recheckFill()
+        if (selected !== undefined) return selected
+        const miss = focusMiss(element)
+        if (miss !== null) return focusMissed(element, miss)
+        return {
           ...answer,
           fill: dom.designMode(document) === "on" &&
               !(element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement) ?

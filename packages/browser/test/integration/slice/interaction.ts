@@ -67,6 +67,11 @@ const failsUninserted = (locator: Locator.Locator) => {
   return locator.owner.runtime.model.adapter.textInsertion === "beforeInputAndEditingCommand"
 }
 
+/** The failure of an input action whose target didn't keep the focus, before anything was sent. */
+const isFocusMiss = (failure: unknown) =>
+  Locator.isLocatorError(failure) && failure.reason._tag === "WrongElement" &&
+  failure.reason.expected === "the focus on the element"
+
 /** The failure of a fill whose editing command inserted nothing. */
 const isUninserted = (failure: unknown) =>
   Locator.isLocatorError(failure) && failure.reason._tag === "BackendFailure" &&
@@ -2942,14 +2947,12 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                   assert(result.failure.history.some((entry) => (entry.value as { _tag: string })._tag === reason))
                   assert.strictEqual(yield* target.readValue, old)
                   assert.strictEqual(yield* page.locator("#out").readText, "untouched")
-                } else if (type === "text" && mode === "override" && failsUninserted(target)) {
-                  // An override skips readiness; the editing command can still refuse a hidden or inert target, and
-                  // the fill's outcome says whether it did
-                  const filled = (yield* target.readValue) === value
-                  assert(
-                    filled ? result._tag === "Success" : result._tag === "Failure" && isUninserted(result.failure),
-                    String(result)
-                  )
+                } else if (type === "text" && mode === "override") {
+                  // An override skips readiness, but a hidden or inert element can't keep the focus that input
+                  // needs, so nothing is sent
+                  assert(result._tag === "Failure" && isFocusMiss(result.failure), String(result))
+                  assert.strictEqual(yield* target.readValue, old)
+                  assert.strictEqual(yield* page.locator("#out").readText, "untouched")
                 } else {
                   assert.strictEqual(result._tag, "Success")
                   if (mode === "recovery") {
@@ -3043,14 +3046,18 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                   })
                   assert.strictEqual(yield* page.locator("#before").readText, "old|focus;")
                 } else {
-                  // Skipping actionability does not bypass the browser's native typing restrictions.
-                  const uninserted = failsUninserted(page.locator("#field"))
+                  // Skipping actionability does not bypass the browser's native typing restrictions: a disabled
+                  // input can't keep the focus, and a read-only one takes no text, which only an editing command
+                  // that answers says
+                  const uninserted = property === "readOnly" && failsUninserted(page.locator("#field"))
                   assert.deepStrictEqual(state, {
-                    result: uninserted ? "Failure" : "Success",
+                    result: property === "disabled" || uninserted ? "Failure" : "Success",
                     value: "old",
                     events: "focus;"
                   })
-                  if (uninserted) {
+                  if (property === "disabled") {
+                    assert(result._tag === "Failure" && isFocusMiss(result.failure), String(result))
+                  } else if (uninserted) {
                     assert(result._tag === "Failure" && isUninserted(result.failure), String(result))
                   }
                 }
@@ -3100,9 +3107,20 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                     assert.deepStrictEqual(state, { notEditable: false, value: "new", events: "input;" })
                     return
                   }
-                  const uninserted = !editable && failsUninserted(field)
-                  assert.strictEqual(result._tag, editable || uninserted ? "Failure" : "Success")
-                  if (uninserted) assert(result._tag === "Failure" && isUninserted(result.failure), String(result))
+                  if (!editable && kind === "contenteditable off") {
+                    // The element is no longer focusable: Chromium has moved the focus off it before the check,
+                    // and Firefox only at its next rendering update, after which its editing command answers
+                    // that it inserted nothing
+                    assert(
+                      result._tag === "Failure" &&
+                        (failsUninserted(field) ? isUninserted(result.failure) : isFocusMiss(result.failure)),
+                      String(result)
+                    )
+                  } else {
+                    const uninserted = !editable && failsUninserted(field)
+                    assert.strictEqual(result._tag, editable || uninserted ? "Failure" : "Success")
+                    if (uninserted) assert(result._tag === "Failure" && isUninserted(result.failure), String(result))
+                  }
                   assert.deepStrictEqual(
                     state,
                     { notEditable: editable, value: "old", events: "focus;" },
@@ -3976,6 +3994,27 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
               other: yield* page.locator("#other").readValue,
               target: yield* page.locator("#target").readValue
             }, { result: "Failure", other: "keep", target: "old" })
+          })),
+        timeout
+      )
+
+      it.effect(
+        "does not press into another field when an overridden target cannot take focus",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<input id="other" value="keep" onkeydown="events.textContent += 'keydown;'"><input id="target" value="old" style="visibility:hidden"><p id="events"></p>`
+            )
+            const page = yield* newPage
+            yield* page.goto(url)
+            yield* page.locator("#other").focus()
+            const error = yield* page.locator("#target").press("x", { checks: { visible: false } }).pipe(Effect.flip)
+            assert(Locator.isLocatorError(error) && error.reason._tag === "WrongElement", String(error))
+            assert.deepStrictEqual({
+              other: yield* page.locator("#other").readValue,
+              target: yield* page.locator("#target").readValue,
+              events: yield* page.locator("#events").readText
+            }, { other: "keep", target: "old", events: "" })
           })),
         timeout
       )
