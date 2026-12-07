@@ -5871,10 +5871,10 @@ describe("BiDi readiness of a context's first document", () => {
 
   it.effect("reports the readiness the document answers", () =>
     Effect.gen(function*() {
-      const { commands, readiness } = yield* openPopup(Effect.succeed(readyState("complete")))
+      const { commands, readiness, state } = yield* openPopup(Effect.succeed(readyState("complete")))
       assert.deepStrictEqual(commands.map((command) => command.params), [{
         expression: "document.readyState",
-        target: { context: "C2", sandbox: "__strider_utility__" },
+        target: { context: "C2", sandbox: WorldNames.wire(state.worlds, "__strider_utility__") },
         awaitPromise: false,
         resultOwnership: "none"
       }])

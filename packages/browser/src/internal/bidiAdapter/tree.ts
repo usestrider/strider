@@ -13,6 +13,7 @@ import * as L1Target from "../../Target.ts"
 import type * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import * as Urls from "../urls.ts"
+import * as WorldNames from "../worldNames.ts"
 import * as Carry from "./carry.ts"
 import * as Cleanup from "./cleanup.ts"
 import { applyCache } from "./declare.ts"
@@ -497,7 +498,7 @@ const askReadiness = (state: State, document: DocumentEntry) => {
   const generation = document.generation
   return state.send(Script.evaluate({
     expression: "document.readyState",
-    target: { context: navigable.bidi, sandbox: "__strider_utility__" },
+    target: { context: navigable.bidi, sandbox: WorldNames.wire(state.worlds, "__strider_utility__") },
     awaitPromise: false,
     resultOwnership: "none"
   })).pipe(
