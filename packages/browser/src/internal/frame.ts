@@ -13,7 +13,6 @@ import * as Frame from "../Frame.ts"
 import type * as JSHandle from "../JSHandle.ts"
 import type * as MonotonicInstant from "../MonotonicInstant.ts"
 import * as Page from "../Page.ts"
-import type * as PageNavigation from "../PageNavigation.ts"
 import * as Reason from "../Reason.ts"
 import * as Target from "../Target.ts"
 import type * as Url from "../Url.ts"
@@ -217,30 +216,6 @@ export const make = (owner: Owner): Frame.Frame => {
     gone
   }
 
-  /**
-   * A document that ends before its readiness counts as reached, as for a page; one that ended with its frame
-   * didn't get there.
-   */
-  const stillAttached = Effect.fnUntraced(
-    function*(result: PageNavigation.PageNavigation, id: Diagnostics.OperationId) {
-      if (result._tag !== "Committed") return
-      const committed = model.document(result.document)
-      const why = Option.isSome(committed) ? yield* Deferred.poll(committed.value.ended) : Option.none()
-      const detached = Option.isSome(why)
-        ? (yield* why.value)._tag === "FrameDetached"
-        : Option.isNone((yield* state.get).frame)
-      if (detached) {
-        return yield* Effect.fail(
-          new Target.TargetGone({
-            target,
-            reason: new Target.FrameDetached({}),
-            diagnostics: Operation.diagnostics(id)
-          })
-        )
-      }
-    }
-  )
-
   const goto = (url: string, options?: Page.GotoOptions | undefined) => {
     const operation = "Frame.goto"
     const base = BaseUrl.of(entry)
@@ -299,8 +274,7 @@ export const make = (owner: Owner): Frame.Frame => {
           })
         ),
       waitUntil,
-      options?.accept ?? [],
-      stillAttached
+      options?.accept ?? []
     ).pipe(Effect.map(Option.getOrThrow))
   }
 

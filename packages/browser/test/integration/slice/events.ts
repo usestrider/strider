@@ -29,6 +29,7 @@ import * as Fiber from "effect/Fiber"
 import * as HttpServerResponse from "effect/http/HttpServerResponse"
 import * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
+import * as Schedule from "effect/Schedule"
 import * as Schema from "effect/Schema"
 import * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
@@ -355,6 +356,66 @@ export const events = (name: string, backend: Layer.Layer<Browser.Browser, unkno
             assert.deepStrictEqual(error.reason, new Target.PageClosed({ by: "command" }))
           }))
         }), timeout)
+
+      // A locator's evaluation runs in an isolated world, which the contents slice checks the refusal of
+      it.effect(
+        "fails a pending evaluation in a loading frame with its page's reason when the page closes",
+        () =>
+          Effect.gen(function*() {
+            if (!(yield* supports("isolatedWorlds"))) return
+            const served = yield* site
+            const frameUrl = `${served.origin}/unended?pending-frame`
+            // The frame's document commits but its response doesn't end until the case asks, so it keeps loading
+            yield* Effect.addFinalizer(() =>
+              Effect.promise(() => fetch(`${served.origin}/end?pending-frame`)).pipe(Effect.ignore)
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              yield* page.goto(fixtureUrl(served.origin, `<iframe src="${frameUrl}"></iframe>`), {
+                waitUntil: "domContentLoaded"
+              })
+              const frame = page.frame(page.locator("iframe"))
+              // The frame's initial about:blank has no title, so `:root` resolves only in `/unended`'s document,
+              // which commits into the same realms as about:blank (QUIRKS.md, Q8)
+              yield* frame.locator("title").pipe(Expect.toBeAttached)
+              const evaluation = yield* frame.locator(":root").evaluate((root) => {
+                root.setAttribute("data-pending", "")
+                return new Promise<void>(() => {})
+              }).pipe(Effect.forkChild)
+              // Closed only once the evaluation runs in the frame
+              const seen = page.evaluateInMainWorld(() => {
+                const frameDocument = document.querySelector("iframe")!.contentDocument
+                return {
+                  url: frameDocument?.URL,
+                  attributes: frameDocument?.documentElement?.getAttributeNames() ?? []
+                }
+              })
+              yield* seen.pipe(
+                Effect.repeat({
+                  until: (state) => state.attributes.includes("data-pending"),
+                  schedule: Schedule.spaced("50 millis")
+                }),
+                Effect.timeoutOrElse({
+                  duration: "5 seconds",
+                  orElse: () =>
+                    Effect.flatMap(seen, (state) =>
+                      Effect.die(
+                        new Error(
+                          `the evaluation never marked the frame's root: the frame's document is ${state.url}, its root's attributes [${
+                            state.attributes.join(", ")
+                          }]`
+                        )
+                      ))
+                })
+              )
+              yield* page.close()
+              const error = yield* Fiber.join(evaluation).pipe(Effect.flip, Effect.timeout("10 seconds"))
+              assert(Target.isTargetGone(error), String(error))
+              assert.deepStrictEqual(error.reason, new Target.PageClosed({ by: "command" }))
+            }))
+          }),
+        timeout
+      )
 
       it.effect(
         "fails a pending evaluation with BrowserClosed when the browser's scope closes",
