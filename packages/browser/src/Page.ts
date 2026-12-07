@@ -151,6 +151,24 @@ export type Status = typeof Status.Type
 /**
  * A snapshot of a page's frame tree.
  *
+ * **Example** (Reading frame names)
+ *
+ * ```ts import.meta.vitest
+ * import { Page } from "@usestrider/browser"
+ * import { Effect, Option } from "effect"
+ *
+ * const frameNames = (tree: Page.FrameTree): ReadonlyArray<string> =>
+ *   tree.children.flatMap((frame) => [
+ *     ...Option.toArray(frame.name),
+ *     ...frameNames(frame)
+ *   ])
+ *
+ * const listFrameNames = Effect.fn("listFrameNames")(function*(page: Page.ObservedPage) {
+ *   const tree = yield* page.frames
+ *   return frameNames(tree)
+ * })
+ * ```
+ *
  * @stability unstable
  * @category models
  * @since 0.1.0
