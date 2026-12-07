@@ -15,6 +15,7 @@
  * link in the flat tree, or else the element, which a form field or editable element always is), the page never sees it, and the action checks again. With the check off,
  * nothing is armed, and the input lands on whatever is at the point.
  */
+import * as Deferred from "effect/Deferred"
 import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
 import * as Equal from "effect/Equal"
@@ -1947,14 +1948,33 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       { document: routed.document, steps: Runtime.split(this.steps).last, ancestor: false, identity: undefined }
     ]
     const documents = targets.map((target) => target.document)
+    const model = this.owner.runtime.model
+    const page = this.owner.page
+    // Taken now, while the documents are there: one that ends leaves the model, and its end with it
+    const entries = new Map(
+      documents.flatMap((document) => Option.toArray(model.document(document))).map((entry) => [
+        entry.id,
+        entry
+      ])
+    )
+    // A document that answers nothing has ended, or its end is coming. Once the model has folded it, a page that
+    // closed with it, as by the input's own handler, fails as the page's end; a document that another replaced
+    // fails as unconfirmed.
+    const ended = Effect.fnUntraced(function*(document: Target.DocumentId) {
+      const entry = entries.get(document)
+      if (entry !== undefined) yield* Deferred.await(entry.ended).pipe(BrowserClock.until(record.budget.at))
+      if (Deferred.isDoneUnsafe(page.closed)) return yield* Runtime.pageEnded(page)
+      return yield* Effect.fail(rejected())
+    })
     const call = (document: Target.DocumentId, request: Engine.Request) =>
-      Runtime.sendToDocument(this.owner.runtime, this.owner.page, document, request, record.id).pipe(
+      Runtime.sendToDocument(this.owner.runtime, page, document, request, record.id).pipe(
         Effect.mapError((failure) => this.sendFailure(operation, failure, record)),
         Effect.flatMap((response): Effect.Effect<
           Extract<Engine.Response, { _tag: "FillGuard" }>,
-          Locator.LocatorError
+          Locator.LocatorError | Target.TargetGone
         > => {
-          if (Option.isSome(response) && response.value._tag === "FillGuard") return Effect.succeed(response.value)
+          if (Option.isNone(response)) return ended(document)
+          if (response.value._tag === "FillGuard") return Effect.succeed(response.value)
           return Effect.fail(rejected())
         })
       )

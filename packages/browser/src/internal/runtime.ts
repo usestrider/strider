@@ -1181,7 +1181,23 @@ export const insertText = (
     while (true) {
       if ((yield* BrowserClock.left(at)) <= 0) return yield* Effect.fail<SendFailure>({ _tag: "Deadline" })
       // Never sent again: once sent, the page may have handled the input, so a realm lost after that fails
+      const entry = runtime.model.document(document)
       const answer = yield* sendToDocument(runtime, page, document, { op: "insert", text, beforeInput }, id, false)
+        .pipe(
+          // A realm that went once the insertion was sent went with its page, if the page closed: the input's own
+          // handler may close it, and the browser took the input, as input a page's end follows is taken
+          Effect.catchIf(
+            (failure) => failure._tag === "Gone",
+            (failure) =>
+              Effect.gen(function*() {
+                if (Option.isSome(entry)) {
+                  yield* Deferred.await(entry.value.ended).pipe(BrowserClock.until(at))
+                }
+                if (!Deferred.isDoneUnsafe(page.closed)) return yield* Effect.fail(failure)
+                return Option.some<Engine.Response>({ _tag: "Inserted", inserted: true })
+              })
+          )
+        )
       if (Option.isNone(answer)) {
         yield* Effect.yieldNow
         document = (yield* openState(page, id)).document.id
