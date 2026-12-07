@@ -123,5 +123,16 @@ describe("Chromium sent-header waiting", () => {
         yield* inherited.remove
         assert.deepStrictEqual(yield* headers, baseline)
       })))
+
+    it.effect("keeps the browser's own Client Hints under a locale alone", () =>
+      Effect.scoped(Effect.gen(function*() {
+        const { origin } = yield* site
+        const page = yield* Browser.newPage({ emulation: { locale: "de-DE" } })
+        const request = yield* NetworkRequest.next(page, { url: `${origin}/hello` })
+        yield* page.goto(`${origin}/hello`)
+        const sent = yield* NetworkRequest.headersSent(page, yield* request).pipe(Deadline.within("1 second"))
+        assert.match(sent["sec-ch-ua"] ?? "", /"Chromium";v="\d+"/)
+        assert.deepStrictEqual([sent["sec-ch-ua-platform"], sent["accept-language"]], ["\"Linux\"", "de-DE"])
+      })))
   })
 })
