@@ -14,11 +14,12 @@ import {
   Route,
   type UserContext
 } from "@usestrider/browser"
+import { Protocol } from "@usestrider/browser/protocol"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Fiber from "effect/Fiber"
 import * as HttpServerResponse from "effect/http/HttpServerResponse"
-import type * as Layer from "effect/Layer"
+import * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
 import * as Stream from "effect/Stream"
 import * as http from "node:http"
@@ -299,8 +300,8 @@ export const serviceWorkers = (name: string, backend: Layer.Layer<Browser.Browse
             await navigator.serviceWorker.ready
           })
           const worker = yield* started
-          // The worker's lifetime exceeds the default 30-second protocol reply timeout.
-          yield* Effect.sleep("31 seconds")
+          // On a connection of its own, the worker outlives the protocol command timeout before it is unregistered
+          yield* Effect.sleep("3 seconds")
           yield* page.evaluateInMainWorld(async () => {
             const registration = await navigator.serviceWorker.getRegistration()
             await registration!.unregister()
@@ -309,7 +310,7 @@ export const serviceWorkers = (name: string, backend: Layer.Layer<Browser.Browse
             Option.isSome(yield* worker.closed.pipe(Effect.timeoutOption("5 seconds"))),
             "the older unregistered service worker is still running"
           )
-        }), timeout)
+        }).pipe(Effect.provide(Layer.fresh(backend)), Protocol.withCommandTimeout("2 seconds")), timeout)
 
       it.effect("keeps an unregistered controlling worker until its page leaves", () =>
         Effect.gen(function*() {
