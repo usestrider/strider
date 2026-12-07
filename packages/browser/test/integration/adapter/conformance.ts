@@ -585,6 +585,29 @@ export const conformance = (backend: Backend) =>
             assert.strictEqual(yield* evaluate(world, popup.page, "() => window.seenByAuthor"), "string")
           }), timeout)
 
+        it.effect("evaluates: reads a thenable's then getter once", () =>
+          Effect.gen(function*() {
+            const world = yield* setup(backend)
+            const { page } = yield* newPage(world)
+            yield* gotoLoaded(world, page, `${world.site.origin}/form`)
+            assert.strictEqual(
+              yield* evaluate(
+                world,
+                page,
+                `() => {
+                let reads = 0
+                return {
+                  get then() {
+                    if (++reads !== 1) throw new Error('then read twice')
+                    return resolve => resolve(42)
+                  }
+                }
+              }`
+              ),
+              42
+            )
+          }), timeout)
+
         it.effect("evaluates: awaiting preserves a strict function's receiver", () =>
           Effect.gen(function*() {
             const world = yield* setup(backend)
