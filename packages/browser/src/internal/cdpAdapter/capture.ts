@@ -201,29 +201,23 @@ export const screenshot = Effect.fnUntraced(
             }
             state.captures.add(registration)
           }))
-          const reply = yield* Kit.protocol(
-            page.target.session.start(
-              Page.captureScreenshot({
-                format: options.format,
-                ...(Option.isSome(options.quality) ? { quality: options.quality.value } : {}),
-                ...(clip === undefined ? {} : { clip: { ...clip, scale }, captureBeyondViewport: !fitsViewport }),
-                fromSurface: true
-              }),
-              state.cleanupScope
-            ).pipe(Effect.provideService(ProtocolClient.ReplyReceived, guard?.reply), Operation.detached)
-          )
-          const settled = yield* Deferred.make<
-            { readonly result: Page.CaptureScreenshotResult },
-            Protocol.ProtocolError
-          >()
+          // Sent from a fiber of the connection's, so the caller's interruption or deadline can't end the wait that
+          // holds the permit
+          const capture = Page.captureScreenshot({
+            format: options.format,
+            ...(Option.isSome(options.quality) ? { quality: options.quality.value } : {}),
+            ...(clip === undefined ? {} : { clip: { ...clip, scale }, captureBeyondViewport: !fitsViewport }),
+            fromSurface: true
+          }).pipe(on, Effect.provideService(ProtocolClient.ReplyReceived, guard?.reply), Operation.detached)
+          const settled = yield* Deferred.make<Page.CaptureScreenshotResult, Protocol.ProtocolError>()
           // A connection already tearing down runs no more fibers: its caller waits for the reply itself
           if (state.cleanupScope.state._tag === "Closed") {
-            yield* Deferred.done(settled, yield* Effect.exit(restore(reply)))
+            yield* Deferred.done(settled, yield* Effect.exit(restore(capture)))
             yield* unregister
             yield* release
             return settled
           }
-          state.buffer.start(reply.pipe(Effect.onExit((exit) => Deferred.done(settled, exit)), Operation.detached))
+          state.buffer.start(capture.pipe(Effect.onExit((exit) => Deferred.done(settled, exit))))
           state.buffer.start(
             Effect.raceFirst(Effect.exit(Deferred.await(settled)), Deferred.await(replaced)).pipe(
               Effect.ensuring(unregister),
@@ -234,7 +228,7 @@ export const screenshot = Effect.fnUntraced(
         }).pipe(Effect.onError(() => Effect.andThen(unregister, release)))
       })
     )
-    const { result: { data } } = yield* Kit.protocol(Deferred.await(native)).pipe(
+    const { data } = yield* Kit.protocol(Deferred.await(native)).pipe(
       Effect.catch((error) => {
         const reason = error.reason
         // Only a native terminal reply participates: a lost session or an unanswered command retains its error.
