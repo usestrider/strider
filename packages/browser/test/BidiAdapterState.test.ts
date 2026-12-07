@@ -352,18 +352,41 @@ describe("BidiAdapter state", () => {
         assert.deepStrictEqual(pages(), ["about:newtab"])
       }))
 
-    it.effect("adds a hidden preload that navigates away from its own page", () =>
+    it.effect("asks for a tree when a hidden preload navigates away from its own page, and adds it with the navigation", () =>
       Effect.gen(function*() {
         const { event, state, tree } = yield* preloads()
         yield* event("browsingContext.contextCreated", info("P1"), 1)
         yield* tree(["C1"], 2)
-        yield* event("browsingContext.navigationStarted", {
-          context: "P1",
-          navigation: "N1",
-          timestamp: 0,
-          url: "https://example.com/"
-        }, 3)
-        assert.isTrue(state.navigables.has("P1"), "the preload a tab navigated wasn't added")
+        const navigation = { context: "P1", navigation: "N1", timestamp: 0, url: "https://example.com/" }
+        yield* event("browsingContext.navigationStarted", navigation, 3)
+        assert.isFalse(state.navigables.has("P1"), "a navigation alone added the hidden preload")
+        yield* event("browsingContext.navigationCommitted", navigation, 4)
+        yield* tree(["C1", "P1"], 5)
+        assert.strictEqual(state.navigables.get("P1")?.document?.url, navigation.url)
+      }))
+
+    it.effect("adds a real default-context blank tab with its navigation and main realm once its tree lists it", () =>
+      Effect.gen(function*() {
+        const { event, state, tree } = yield* preloads()
+        yield* event("browsingContext.contextCreated", info("T1", "about:blank"), 1)
+        assert.isFalse(state.navigables.has("T1"), "a possible preload entered the model before its tree")
+        yield* event("script.realmCreated", { realm: "T1-blank", type: "window", context: "T1", origin: "null" }, 2)
+        const navigation = { context: "T1", navigation: "N1", timestamp: 0, url: "https://example.com/" }
+        yield* event("browsingContext.navigationStarted", navigation, 4)
+        yield* event("script.realmDestroyed", { realm: "T1-blank" }, 5)
+        yield* event("script.realmCreated", {
+          realm: "T1-main",
+          type: "window",
+          context: "T1",
+          origin: "https://example.com"
+        }, 6)
+        yield* event("browsingContext.navigationCommitted", navigation, 7)
+        // Received before the navigation, applied after it
+        yield* tree(["C1", info("T1", "about:blank")], 3)
+        const tab = state.navigables.get("T1")
+        assert.strictEqual(tab?.document?.url, navigation.url)
+        assert.isTrue(state.realms.has("T1-main"), "the tab lost its main realm")
+        assert.isFalse(state.realms.get("T1-blank")?.ended === false, "the tab kept its replaced realm")
       }))
 
     it.effect("adds a context announced at about:newtab that the tree lists", () =>

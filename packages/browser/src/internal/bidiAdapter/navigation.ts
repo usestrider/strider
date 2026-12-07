@@ -20,7 +20,6 @@ import * as Urls from "../urls.ts"
 import * as Cleanup from "./cleanup.ts"
 import { applyCache } from "./declare.ts"
 import { errorPage, errorText, intended, originOf } from "./mapping.ts"
-import * as Preloads from "./preloads.ts"
 import {
   type CacheHold,
   type Event,
@@ -32,7 +31,6 @@ import {
   type State
 } from "./state.ts"
 import {
-  addTree,
   cancelRestoration,
   commit,
   endCacheHold,
@@ -353,9 +351,6 @@ export const register = (handlers: Kit.Handlers<Event>) => {
   }
   return handlers
     .on(BrowsingContext.navigationStarted, (params, { state }) => {
-      // A hidden new-tab preload leaving its own page is a tab's now, which took it without an event
-      const preload = Preloads.navigated(state, params.context, params.url)
-      if (preload !== undefined && addTree(state, preload, false) !== undefined) state.buffer.later(applyCache(state))
       const navigable = navigableOf(state, params.context)
       if (navigable === undefined) return
       started(state, navigable, params)
