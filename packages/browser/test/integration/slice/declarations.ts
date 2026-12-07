@@ -1621,6 +1621,28 @@ export const declarations = (
           assert.strictEqual(attempts["/second"], undefined)
         }), timeout)
 
+      it.effect("keeps a rejected auth route's credentials bounded after its last allowed hit", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const page = yield* Browser.newPage()
+          const registered = page.route(
+            `${origin}/auth`,
+            () =>
+              Route.provideCredentials({ username: "strider", password: Redacted.make("wrong") }),
+            { phase: "auth", times: 1 }
+          )
+          if (!(yield* supports("network.challenges"))) {
+            const error = yield* Effect.flip(registered)
+            assert(Route.isRouteError(error) && error.reason._tag === "Unsupported", String(error))
+            return
+          }
+          yield* registered
+          const rejected = yield* page.goto(`${origin}/auth`, { waitUntil: "load" }).pipe(Deadline.within("5 seconds"))
+          assert(rejected._tag === "Committed" && Option.isSome(rejected.response), rejected._tag)
+          assert.strictEqual(rejected.response.value.status, 401)
+          yield* page.getByText("who are you?").pipe(Expect.toBeVisible)
+        }), timeout)
+
       it.effect("answers an authentication challenge where the backend can", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
