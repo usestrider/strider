@@ -1786,6 +1786,37 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
         timeout
       )
 
+      it.effect(
+        "hands out a worker that a page's worker starts, and evaluates and hears it",
+        () =>
+          Effect.gen(function*() {
+            const { origin, url } = yield* fixture(() =>
+              button("Start", "window.worker = new Worker('/nesting-worker.js')")
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              yield* page.goto(url)
+              const outerStarted = yield* BrowserWorker.next(page, { url: `${origin}/nesting-worker.js` })
+              const nestedStarted = yield* BrowserWorker.next(page, { url: `${origin}/worker.js` })
+              const logged = yield* ConsoleMessage.next(page.context, { text: "from the worker" })
+              yield* page.getByText("Start").click()
+              const outer = yield* outerStarted
+              const nested = yield* nestedStarted
+              assert.deepStrictEqual([nested.kind, nested.url], ["dedicated", `${origin}/worker.js`])
+              const listed = yield* page.workers
+              assert.isTrue(listed.includes(outer), "the page's own worker")
+              assert.isTrue(listed.includes(nested), "the worker its worker started")
+              const message = yield* logged
+              // Firefox attributes a dedicated worker's console to its page (its `console` capability)
+              assert.strictEqual(message.origin._tag, name === "Firefox" ? "Page" : "Worker")
+              if (yield* supports("workers.evaluate")) {
+                assert.strictEqual(yield* nested.evaluate(() => self.location.pathname), "/worker.js")
+              }
+            }))
+          }),
+        timeout
+      )
+
       it.effect("finds a context's service worker where the backend says whose it is", () =>
         Effect.gen(function*() {
           const { origin, url } = yield* fixture(() => button("Register", "navigator.serviceWorker.register('/sw.js')"))

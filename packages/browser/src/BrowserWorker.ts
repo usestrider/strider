@@ -4,8 +4,8 @@
  * A worker has its owner's access: waiting on a `Page` or a `UserContext` gives a `BrowserWorker` you can evaluate
  * in, and waiting on a page or context you only observe gives an `ObservedBrowserWorker`.
  *
- * A worker is reported when it starts: a dedicated worker to its page and context, and a shared or service worker
- * to its context. Shared and service workers are reported on Chromium only; asking for them on Firefox or WebKit
+ * A worker is reported when it starts: a dedicated worker to its page and context, including one that another
+ * dedicated worker of the page starts, and a shared or service worker to its context. Shared and service workers are reported on Chromium only; asking for them on Firefox or WebKit
  * fails with `Unsupported` (`workers.shared`, `workers.service`).
  *
  * @stability unstable

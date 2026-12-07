@@ -864,7 +864,7 @@ export interface ObservedPage extends Pipeable.Pipeable, Equal.Equal, Inspectabl
    */
   readonly frames: Watchable.Watchable<FrameTree>
   /**
-   * The page's dedicated workers.
+   * The page's dedicated workers, including those its dedicated workers start.
    *
    * **Example** (Listing the page's workers)
    *
