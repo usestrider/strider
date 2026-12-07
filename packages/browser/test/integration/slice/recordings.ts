@@ -27,6 +27,7 @@ import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Zip from "effect/encoding/Zip"
 import * as Fiber from "effect/Fiber"
+import * as HttpBody from "effect/http/HttpBody"
 import * as HttpClientRequest from "effect/http/HttpClientRequest"
 import * as HttpServerResponse from "effect/http/HttpServerResponse"
 import type * as Layer from "effect/Layer"
@@ -824,6 +825,47 @@ export const recordings = (name: string, backend: Layer.Layer<Browser.Browser, u
               }
             }))
           }),
+        timeout
+      )
+
+      it.effect(
+        "records only headers actually sent when a route clears a body for GET",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const served = yield* site
+            const out = path.join(directory(), "cleared-body.har")
+            const page = yield* Browser.newPage()
+            yield* page.goto(`${served.origin}/cookie`, { waitUntil: "load" })
+            const har = yield* Har.record(page, { content: "embed", url: "**/echo*", inFlightAtStop: "wait" })
+            const next = yield* NetworkRequest.next(page, { url: "**/echo*" })
+            yield* page.route("**/echo*", () =>
+              Route.continueWith((request) =>
+                request.pipe(
+                  HttpClientRequest.setMethod("GET"),
+                  HttpClientRequest.setBody(HttpBody.empty)
+                )
+              ))
+            const echo = (yield* page.evaluateInMainWorld(() =>
+              fetch("/echo").then((response) => response.json())
+            )) as { readonly method: string; readonly body: string; readonly headers: Readonly<Record<string, string>> }
+            assert.deepStrictEqual([echo.method, echo.body], ["GET", ""])
+            const sent = yield* NetworkRequest.headersSent(page, yield* next)
+            yield* har.entries.waitFor((count) =>
+              count === 1
+            )
+            yield* har.exportHar(out, { include: ["requestBodies"] })
+            const entry = JSON.parse(fs.readFileSync(out, "utf8")).log.entries[0]
+            const length = entry.request.headers.find(
+              (header: { name: string; value: string }) =>
+                header.name.toLowerCase() === "content-length"
+            )?.value
+            assert.deepStrictEqual(
+              { accessor: sent["content-length"], har: length },
+              { accessor: echo.headers["content-length"], har: echo.headers["content-length"] }
+            )
+            assert.strictEqual(entry.request.bodySize, 0)
+            assert.isUndefined(entry.request.postData)
+          })),
         timeout
       )
 
