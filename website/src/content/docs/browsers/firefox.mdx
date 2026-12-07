@@ -45,6 +45,11 @@ const AdasFirefox = Firefox.layer({
 - Every launch also writes `accessibility.tagged_pdf_output.enabled` as `false`, unless the profile, your
   [`prefs`](#preferences), or a line of your own in a `userDataDir`'s `user.js` sets it: Firefox's PDFs are untagged, as
   [`page.pdf`](/docs/api/browser/Page#Page.pdf) asks for, and printing builds no accessibility tree for them.
+- A page among your `args` opens as the browser's first tab; Firefox reads its arguments itself, so the value of
+  `-width 800` is never a page. With none, Firefox opens its startup page, which every launch makes `about:blank` by
+  writing `browser.startup.page` as `0` and `browser.startup.homepage` as `"about:blank"`, each unless the profile
+  directory sets it already, in its `prefs.js` or a line of your own in its `user.js`. A `userDataDir` that restores
+  its last session or opens a home page keeps doing so; your [`prefs`](#preferences) set them over both.
 - No endpoint within 30 seconds fails the layer with [`ConnectionFailed`](/docs/api/browser/Browser#ConnectionFailed), or
   [`ProcessExited`](/docs/api/browser/Browser#ProcessExited) if Firefox exited.
 - On Firefox, a launch profile is the preferences it writes to the profile's `user.js`; its Chromium switches are
@@ -56,7 +61,8 @@ const AdasFirefox = Firefox.layer({
 - A `userDataDir` of your own is never deleted. Its `user.js` keeps its own preferences; Strider's go in a block
   after them, and its defaults, such as `accessibility.tagged_pdf_output.enabled`, in a block before them, so a line
   of yours sets them otherwise. Both blocks are replaced at each launch. Firefox saves the preferences a launch writes,
-  the headless pointer preferences and your `prefs` included, into the directory's `prefs.js`, so a later launch in
+  the startup page and headless pointer preferences and your `prefs` included, into the directory's `prefs.js`, so a
+  later launch in
   that directory keeps them, a launch
   with a window too.
 - Closing the layer's scope asks Firefox to quit and waits up to five seconds for it to exit, since Firefox writes

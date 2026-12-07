@@ -456,14 +456,15 @@ export interface LaunchOptions {
    * A page among them opens as the browser's first tab, in place of `about:blank`. On Chromium, a page is an argument
    * that doesn't start with `-`; a switch's value is joined to it with `=`, as in `--window-size=800,600`. Firefox
    * reads its own arguments, so a value it takes apart, as in `-width 800`, is never a page; with none, it opens its
-   * startup page, which a launch sets to `about:blank` unless the profile directory's `user.js` or `prefs` sets
-   * `browser.startup.page` otherwise. WebKit's MiniBrowser reads its own arguments too, and opens `about:blank` when
+   * startup page, which a launch makes `about:blank` by writing `browser.startup.page` `0` and
+   * `browser.startup.homepage` `"about:blank"`, each only where the profile directory's `prefs.js` or `user.js` doesn't
+   * set it already, so a kept profile's session restore or home page stays; the launch's `prefs` set them over both. WebKit's MiniBrowser reads its own arguments too, and opens `about:blank` when
    * none is a page.
    *
    * **Gotchas**
    *
    * On WebKit, each context runs a browser process of its own, launched with these arguments too, so a page among them
-   * also loads in each context's first window, which the context doesn't list as one of its pages.
+   * also starts loading in each context's first window, which the launch closes before the context is returned.
    *
    * @default none
    */
@@ -509,8 +510,9 @@ export interface LaunchOptions {
    *
    * **Gotchas**
    *
-   * Firefox saves the preferences a launch writes, from its launch profile, the startup page `browser.startup.page`
-   * and `browser.startup.homepage` set to `about:blank`, and, when headless, the pointer preferences
+   * Firefox saves the preferences a launch writes, from its launch profile, the startup page's
+   * `browser.startup.page` `0` and `browser.startup.homepage` `"about:blank"` each where the directory doesn't set it, and,
+   * when headless, the pointer preferences
    * `ui.primaryPointerCapabilities` and `ui.allPointerCapabilities`, into this directory's `prefs.js`. A
    * later launch in the same directory keeps them, even one that doesn't write them, such as a launch with a window.
    *
