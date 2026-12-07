@@ -147,6 +147,16 @@ describe("Firefox over WebDriver BiDi", () => {
         timeout
       )
 
+      it.effect("names the busy debugging port when its argument has a leading plus", () =>
+        Effect.gen(function*() {
+          const port = yield* heldPort
+          const error = yield* Layer.build(
+            Firefox.layer({ executablePath: executable, args: [`--remote-debugging-port=+${port}`] })
+          ).pipe(Effect.flip)
+          assert(error._tag === "BrowserError" && error.reason._tag === "ProcessExited", String(error))
+          assert.include(error.reason.hint, `port ${port}`)
+        }), timeout)
+
       it.effect("keeps the preferences a profile directory of the caller's sets", () =>
         Effect.gen(function*() {
           const fs = yield* FileSystem.FileSystem

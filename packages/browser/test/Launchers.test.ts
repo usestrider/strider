@@ -1022,6 +1022,21 @@ describe("Firefox launcher", () => {
           )
         }))
 
+      it.effect("reports the numeric port Firefox reads beyond decimal digit strings", () =>
+        Effect.sync(() => {
+          assert.deepStrictEqual(
+            ["+12345", "1e4", "0x3039", " 12345 ", "12345.0"].map((value) =>
+              FirefoxLauncher.debuggingPort([`--remote-debugging-port=${value}`])
+            ),
+            ["12345", "10000", "12345", "12345", "12345"]
+          )
+        }))
+
+      it.effect("reports an ephemeral port for Firefox's separate empty value", () =>
+        Effect.sync(() => {
+          assert.strictEqual(FirefoxLauncher.debuggingPort(["--remote-debugging-port", ""]), "0")
+        }))
+
       it.effect("allows system access only when the launch asks for it", () =>
         Effect.sync(() => {
           assert.notInclude(FirefoxLauncher.argsFor({}, "/p"), "--remote-allow-system-access")
