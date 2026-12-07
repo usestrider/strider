@@ -846,6 +846,32 @@ describe("CDP CORS preflight attribution", () => {
       }).pipe(Effect.scoped))
   }
 
+  it.effect("attributes a preflight whose request event arrives before the fetch it names", () =>
+    Effect.gen(function*() {
+      const { state, target, page, facts } = yield* withPage()
+      const handlers = Network.register(Kit.handlers<State.Event>())
+      const event = { state, target }
+      // Chromium can deliver the preflight event before the fetch event it names.
+      handlers.apply("Network.requestWillBeSent", preflight, event)
+      handlers.apply("Network.requestWillBeSent", fetch, event)
+      handlers.apply("Network.requestWillBeSentExtraInfo", { ...sentAs({}), requestId: "P1" }, event)
+      handlers.apply("Network.responseReceivedExtraInfo", { ...received(204, {}), requestId: "P1" }, event)
+      handlers.apply("Network.responseReceived", answered, event)
+      yield* state.buffer.flush
+      const requests = preflightSent(facts)
+      assert.lengthOf(requests, 1, "the preflight is published once")
+      const request = requests[0]!
+      assert.deepStrictEqual(request.initiator, {
+        _tag: "Document",
+        navigable: page.id,
+        navigation: Option.none()
+      })
+      assert.deepStrictEqual(request.cause, Option.some<Request.Cause>({ _tag: "Preflight" }))
+      const response = facts.find((fact) => fact._tag === "ResponseReceived" && fact.response.hop === request.hop)
+      assert(response !== undefined && response._tag === "ResponseReceived")
+      assert.strictEqual(response.response.status, 204)
+    }).pipe(Effect.scoped))
+
   it.effect("keeps a dedicated worker's preflight the worker's", () =>
     Effect.gen(function*() {
       const { state, target, page, facts } = yield* withPage()
