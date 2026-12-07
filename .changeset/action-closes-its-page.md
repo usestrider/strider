@@ -4,5 +4,8 @@
 
 A locator action whose own input closes its page now completes: a click on a button whose `click` handler calls
 `window.close()` no longer fails with `TargetGone` on Firefox, or now and then with `unknown: Rejected (The session
-ended: detached)` on Chromium. An action whose page closes before the browser takes its input, such as on Chromium a
+ended: detached)` on Chromium, and a `fill` whose `input` handler closes the page no longer fails with `Rejected
+(The insertion guard could not confirm the native input)`. This holds for `click`, `dblclick`, `tap`, `hover`,
+`dragTo`, `check`, `uncheck`, `fill`, `clear`, `press`, and `pressSequentially`; `selectOption`, which returns the
+values it selected, fails with `TargetGone`. An action whose page closes before the browser takes its input, such as on Chromium a
 press that loses its page, fails with `TargetGone` and the page's close reason instead of a protocol error.

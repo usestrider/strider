@@ -1122,7 +1122,10 @@ An action races its page's end only until its input may have reached the browser
 the action's outcome. So a click whose release runs `window.close()` completes, and the page reports its close,
 while input the browser refused because its page had already gone (Firefox's `NoSuchFrame`, a CDP session that
 ended before the release was written) fails with `TargetGone` and the page's reason. Chromium never answers a
-release whose page it closes, so a release written before the page's session ended counts as delivered. Rejected:
+release whose page it closes, so a release written before the page's session ended counts as delivered. The actions
+that complete this way are those that send input and return nothing: `click`, `dblclick`, `tap`, `hover`, `dragTo`,
+`check`, `uncheck`, `fill`, `clear`, `press`, and `pressSequentially`. `selectOption` returns the values it
+selected, which went with the page, so it fails with `TargetGone`. Rejected:
 failing every action whose page ends while it runs, which made a click that closes its own popup fail always on
 Firefox and now and then on Chromium, though the browser had taken all of its input; and treating any session end
 during a gesture as delivered, which would report a press the page closed before as a completed click.

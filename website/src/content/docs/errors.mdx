@@ -68,6 +68,8 @@ A shared reason is the same class in every module, so one handler serves them al
 `ConnectionLost`, and the others. A popup that closes before a click reaches it, as one that closes itself on a
 timer can, fails the click with a `PageClosed`, which says what closed it. A click that closes the popup itself, on a
 button whose handler calls `window.close()`, isn't a failure: it completes, and the popup's `closed` has the reason.
+So does a `fill`, `press`, or other action that returns nothing; `selectOption`, which returns the values it
+selected, fails with the `PageClosed`.
 
 ```ts
 import { Page } from "@usestrider/browser"
