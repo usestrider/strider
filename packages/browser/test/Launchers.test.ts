@@ -972,15 +972,24 @@ describe("Firefox launcher", () => {
           assert.include(FirefoxLauncher.argsFor({}, "/p"), "--headless")
         }))
 
-      it.effect("leaves the first tab to Firefox, whose startup page is about:blank unless the caller's user.js says", () =>
+      it.effect("leaves the first tab to Firefox, whose startup page is about:blank unless the profile sets it", () =>
         Effect.sync(() => {
           assert.notInclude(FirefoxLauncher.argsFor({ args: ["-width", "800"] }, "/p"), "about:blank")
-          const userJs = FirefoxLauncher.profileUserJs(
-            `user_pref("browser.startup.page", 1);`,
-            FirefoxLauncher.prefsFor({ profile: "stock" }),
-            { ...FirefoxLauncher.untaggedPdfPrefs, ...FirefoxLauncher.startupPagePrefs }
+          assert.deepStrictEqual(FirefoxLauncher.startupPrefsFor("", ""), FirefoxLauncher.startupPagePrefs)
+          // A profile's prefs.js or user.js lines keep what they set
+          assert.deepStrictEqual(
+            FirefoxLauncher.startupPrefsFor(`user_pref("browser.startup.page", 3);\n`, ""),
+            { "browser.startup.homepage": "about:blank" }
           )
-          assert.isBelow(userJs.indexOf(`"browser.startup.page", 0`), userJs.indexOf(`"browser.startup.page", 1`))
+          assert.deepStrictEqual(
+            FirefoxLauncher.startupPrefsFor("", `user_pref("browser.startup.homepage", "https://example.com/");`),
+            { "browser.startup.page": 0 }
+          )
+          // A name that only starts with one of theirs is another preference
+          assert.deepStrictEqual(
+            FirefoxLauncher.startupPrefsFor(`user_pref("browser.startup.homepage_override.mstone", "ignore");`, ""),
+            FirefoxLauncher.startupPagePrefs
+          )
         }))
 
       it.effect("allows system access only when the launch asks for it", () =>
