@@ -6,6 +6,7 @@ import {
   Dialog,
   FileChooser,
   FileInput,
+  FilePath,
   NetworkRequest,
   Page,
   Route
@@ -302,4 +303,49 @@ describe("decision Effects", () => {
       })).pipe(Effect.provide(connection))
     })
   }
+
+  it.effect("cancels a chooser whose handler's files the backend refuses, and reports it", () => {
+    let send!: Adapter.Sink
+    const calls: Array<Adapter.Decision> = []
+    const connection = BrowserImpl.layer((sink) => {
+      send = sink
+      return Fake.connect([], {
+        info: new Browser.Info(Fake.info),
+        capabilities: new Browser.CapabilitySet({
+          entries: Fake.capabilities.map((entry) =>
+            entry.name === "fileChooser" ? { ...entry, status: "supported", limitations: [] } : entry
+          )
+        })
+      })(sink).pipe(Effect.map((adapter) => ({
+        ...adapter,
+        resolve: (_obligation: Adapter.ObligationId, decision: Adapter.Decision) => {
+          calls.push(decision)
+          return decision._tag === "SetFiles"
+            ? Effect.fail(
+              new Adapter.AdapterError({
+                reason: { _tag: "Unsupported", capability: "fileChooser", hint: "refused by test adapter" }
+              })
+            )
+            : Effect.void
+        }
+      })))
+    })
+    return Effect.scoped(Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      yield* FileChooser.handle(page, FileChooser.choose(FileInput.remote(FilePath.Remote.make("/remote/file"))))
+      const resolution = yield* AutoResolution.next(page, { subject: "FileChooser" })
+      yield* send({
+        _tag: "ObligationOpened",
+        obligation: "chooser-refused" as Adapter.ObligationId,
+        subject: {
+          _tag: "FileChooser",
+          navigable: Handles.page(page).entry.id,
+          multiple: false,
+          element: Option.none()
+        }
+      })
+      assert.strictEqual((yield* resolution).decision, "cancel")
+      assert.deepStrictEqual(calls.map((call) => call._tag), ["SetFiles", "Cancel"])
+    })).pipe(Effect.provide(connection))
+  })
 })

@@ -21,28 +21,53 @@ const sum = (a: Option.Option<number>, b: Option.Option<number>) =>
   Option.isSome(a) && Option.isSome(b) ? count(a.value + b.value) : Option.none<number>()
 
 interface Metrics {
+  readonly protocol?: string | undefined
   readonly requestHeaderBytesSent?: number | undefined
   readonly requestBodyBytesSent?: number | undefined
   readonly responseHeaderBytesReceived?: number | undefined
   readonly responseBodyBytesReceived?: number | undefined
   readonly responseBodyDecodedSize?: number | undefined
 }
-export const webkit = (native: Metrics | undefined): Sizes => {
+/** A received header's comma-separated tokens, lowercased, from a header record of any name casing. */
+const tokens = (headers: { readonly [name: string]: unknown }, name: string): ReadonlyArray<string> =>
+  Object.entries(headers)
+    .filter(([key]) => key.toLowerCase() === name)
+    .flatMap(([, value]) => String(value).toLowerCase().split(/[,\n]/))
+    .map((token) => token.trim())
+    .filter((token) => token !== "")
+/**
+ * A body's own length, content-coded, without transfer framing, from WebKit's counts, chosen by the response's
+ * received headers and native protocol. `responseBodyBytesReceived` counts the protocol's framing: HTTP/1.1's
+ * chunks, and HTTP/2's and HTTP/3's frames. So a body with no content coding is its decoded size, on any protocol; a
+ * content-coded one is the received count only over HTTP/1.x without chunking, and unknown otherwise, as WebKit
+ * counts it no other way.
+ */
+const webkitBody = (native: Metrics, headers: { readonly [name: string]: unknown } | undefined) => {
+  if (headers === undefined) return Option.none<number>()
+  if (tokens(headers, "content-encoding").every((coding) => coding === "identity")) {
+    return count(native.responseBodyDecodedSize)
+  }
+  return /^http\/1\.[01]$/i.test(native.protocol ?? "") && !tokens(headers, "transfer-encoding").includes("chunked")
+    ? count(native.responseBodyBytesReceived)
+    : Option.none<number>()
+}
+export const webkit = (
+  native: Metrics | undefined,
+  responseHeaders: { readonly [name: string]: unknown } | undefined
+): Sizes => {
   if (native === undefined) return empty()
   const headers = count(native.responseHeaderBytesReceived)
-  const body = count(native.responseBodyBytesReceived)
   return new Sizes({
     ...empty(),
     requestHeadersSize: count(native.requestHeaderBytesSent),
     requestBodySize: count(native.requestBodyBytesSent),
     responseHeadersSize: headers,
-    responseBodySize: body,
+    responseBodySize: webkitBody(native, responseHeaders),
     responseBodyDecodedSize: count(native.responseBodyDecodedSize),
-    responseTransferSize: sum(headers, body)
+    responseTransferSize: sum(headers, count(native.responseBodyBytesReceived))
   })
 }
 interface Response {
-  readonly protocol: string
   readonly status: number
   readonly fromCache: boolean
   readonly bytesReceived: number
@@ -52,25 +77,21 @@ interface Response {
 }
 export const bidi = (native: Response, complete: boolean): Sizes => {
   if (native.fromCache || native.status === 304) return empty()
-  const headers = count(native.headersSize)
-  const total = complete ? count(native.bytesReceived) : Option.none<number>()
-  // The pinned HTTP/1.1 probes establish matching total/header accounting. No other protocol is inferred.
-  const body = native.protocol === "http/1.1" && Option.isSome(headers) && Option.isSome(total)
-    ? count(total.value - headers.value) :
-    Option.none<number>()
+  // Firefox's `bodySize` is the content-coded body without transfer framing, which `bytesReceived` counts
+  const body = complete ? count(native.bodySize) : Option.none<number>()
   return new Sizes({
     ...empty(),
-    responseHeadersSize: headers,
-    responseTransferSize: total,
+    responseHeadersSize: count(native.headersSize),
+    responseTransferSize: complete ? count(native.bytesReceived) : Option.none(),
     responseBodySize: body,
-    responseBodyEncodedSize: complete ? count(native.bodySize) : Option.none()
+    responseBodyEncodedSize: body
     // Firefox reports content.size=0 even for nonempty bodies; it is deliberately never used.
   })
 }
 /**
  * What a hop's end says of its response's bytes, by the same rules as its `Sizes`: `transferBytes` as
- * transferred, headers and all, and `bodyBytes`, its body's as transferred; `None` where the backend doesn't
- * report it.
+ * transferred, headers and framing and all, and `bodyBytes`, its body's own length, content-coded, without transfer
+ * framing; `None` where the backend doesn't report it.
  */
 export interface Transferred {
   readonly transferBytes: Option.Option<number>

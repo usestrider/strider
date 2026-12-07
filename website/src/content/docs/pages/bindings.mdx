@@ -27,8 +27,12 @@ const exposeTotal = Effect.fn("exposeTotal")(function*(page: Page.Page) {
 })
 ```
 
-Arguments and the answer cross by value, the way `evaluateInMainWorld`'s arguments do: `NaN`, `-0`, `undefined`,
-dates, maps, and sets keep their types. A value that can't cross, such as a function, rejects the page's promise.
+Arguments and the answer cross by value: `NaN`, `-0`, `undefined`, dates, maps, and sets keep their types. The
+arguments the page passes cross as an evaluation's result does, so functions and symbols inside them are left out, as
+[`JSHandle.Serialized`](/docs/api/browser/JSHandle#Serialized) says. The answer crosses as an evaluation's
+[arguments](/docs/api/browser/Page#ReadonlyPage.evaluate) do, so a function or symbol inside it, or another value that
+can't cross, rejects the page's promise with an `Error` whose message names its path, such as
+`Not serializable at result.cb`.
 When the arguments don't match the schema, or the handler fails, the promise rejects with an `Error` that carries the
 message. A defect in the handler rejects it with a fixed message and is logged.
 

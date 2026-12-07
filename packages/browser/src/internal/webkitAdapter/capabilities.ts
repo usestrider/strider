@@ -9,6 +9,12 @@ import * as Adapter from "../adapter.ts"
 // ── Capabilities ──────────────────────────────────────────────────────────────────────────────────────────
 
 /**
+ * Why stock WebKit refuses permission grants and resets.
+ */
+export const noPermissions =
+  "neither stock WebKit's inspector nor its Automation protocol grants permissions, apart from a camera and microphone switch for the whole context"
+
+/**
  * Stock WebKit's, attached: what its remote inspector serves. It has no `Input`, `Dialog`,
  * `Emulation` or `Screencast` domain, no navigate command, no worlds of its own and no `DOM.describeNode`, and no
  * events for a frame's attachment, a same-document navigation, a file chooser or a download.
@@ -153,6 +159,7 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
         "a frame's load is reported for the page's main frame only"
       ]),
       entry("fileChooser", "unsupported", ["stock WebKit's inspector reports no file chooser"]),
+      entry("fileChooser.detachedInput", "unsupported", ["stock WebKit's inspector reports no file chooser"]),
       entry("downloads", "unsupported", [`${noDownloads}: a navigation that becomes one ends as BecameDownload`]),
       entry("downloads.progress", "unsupported", [noDownloads]),
       entry("downloads.cancel", "unsupported", [noDownloads]),
@@ -160,6 +167,7 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
       entry("screenshot.format", "supported", [
         "stock WebKit's snapshotRect writes PNG, which WebKit's own encoder re-encodes as JPEG or WebP in the page; a build whose encoder lacks the type refuses it"
       ]),
+      entry("screenshot.crossSiteFrames", "supported"),
       entry("screenshot.cssScale", "unsupported", ["stock WebKit's snapshotRect captures device pixels, as PNG"]),
       entry("screenshot.clipScale", "unsupported", ["stock WebKit's snapshotRect captures a clip at its size"]),
       entry("screenshot.omitBackground", "unsupported", ["stock WebKit's inspector has no background override"]),
@@ -223,8 +231,8 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
       entry("storageState.partitioned", "supported", [
         "stock WebKit keys a frame's storage by its top-level origin, port included: a state saved without one is restored at its site's default port"
       ]),
-      entry("permissions", "unsupported", [noEmulation]),
-      entry("permissions.anyOrigin", "unsupported", [noEmulation]),
+      entry("permissions", "unsupported", [noPermissions]),
+      entry("permissions.anyOrigin", "unsupported", [noPermissions]),
       ...[
         "emulation.viewport",
         "emulation.viewport.mobile",
@@ -320,7 +328,9 @@ export const launchedCapabilities = (info: Browser.Info, video = false) => {
     "network.sizes": ["partial", ["context opt-in; native metrics only; cache and redirect totals unavailable"]],
     "network.sizes.request": ["supported", []],
     "network.sizes.responseHeaders": ["supported", []],
-    "network.sizes.responseBody": ["supported", []],
+    "network.sizes.responseBody": ["partial", [
+      "unavailable for a content-coded body sent chunked or over HTTP/2 or HTTP/3: stock WebKit counts it only with its framing"
+    ]],
     "network.sizes.encoded": ["unsupported", ["received body bytes include transfer framing"]],
     "network.sizes.decoded": ["supported", []],
     "network.timing": ["partial", [
@@ -372,8 +382,12 @@ export const launchedCapabilities = (info: Browser.Info, video = false) => {
     "navigation.referrerPolicy": ["unsupported", [
       "stock WebKit's Automation navigates with no policy of the caller's"
     ]],
-    fileChooser: ["unsupported", [
-      "a chooser a click opens is cancelled by the browser, unreported; a file input's files are set (setInputFiles)"
+    fileChooser: ["partial", [
+      "the input gets a cancel event as the chooser opens, before any decision, and chosen files arrive after it",
+      "the input isn't reported for one inside a closed shadow root unless a script opens it with click or showPicker, and files for its chooser are refused"
+    ]],
+    "fileChooser.detachedInput": ["unsupported", [
+      "files given by path can't be set on an input that isn't in the document: stock WebKit's Automation makes no node handle for a disconnected element"
     ]],
     "emulation.viewport": ["partial", [
       "the window is sized to it; no mobile viewport, and a device scale factor only as the context was created with"

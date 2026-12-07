@@ -5,10 +5,11 @@
  */
 import { assert } from "@effect/vitest"
 import { Deadline, Expect } from "@usestrider/browser"
-import type { Page } from "@usestrider/browser"
+import type { Browser, Page } from "@usestrider/browser"
 import * as Effect from "effect/Effect"
 import { pngRegion } from "../../pngRegion.ts"
 import { site } from "../adapter/harness.ts"
+import { fullySupports } from "./capabilities.ts"
 import type * as SharedContext from "./sharedContext.ts"
 import { newPage } from "./sharedContext.ts"
 
@@ -39,7 +40,7 @@ const playStates = (page: Page.Page) =>
   page.evaluateInMainWorld(() => document.getAnimations().map((animation) => animation.playState))
 
 /** The animation cases, registered in a suite whose shared context they leave as they found it. */
-export const animations = <R>(it: ReturnType<typeof SharedContext.guard<R>>) => {
+export const animations = (it: ReturnType<typeof SharedContext.guard<Browser.Browser>>) => {
   it.effect("captures an infinite animation at its start and runs it again after", () =>
     Effect.gen(function*() {
       const page = yield* opened(`${infinite()}<div class="box"></div>`)
@@ -77,12 +78,18 @@ export const animations = <R>(it: ReturnType<typeof SharedContext.guard<R>>) => 
           `</script>`
       )
       yield* Expect.toBeAttached(page.frame(page.locator("iframe")).locator(".box"))
+      // Where a cross-site frame shows as its renderer last drew it, its pixels in a capture aren't guaranteed
+      const drawn = yield* fullySupports("screenshot.crossSiteFrames")
       const before = yield* page.screenshot()
       assert.isTrue(pixelsAt(before, 10, 10, isBlue))
-      assert.isTrue(pixelsAt(before, 70, 10, isBlue))
+      if (drawn) {
+        assert.isTrue(pixelsAt(before, 70, 10, isBlue))
+      }
       const png = yield* page.screenshot({ animations: "disabled" })
       assert.isTrue(pixelsAt(png, 10, 10, isRed))
-      assert.isTrue(pixelsAt(png, 70, 10, isRed))
+      if (drawn) {
+        assert.isTrue(pixelsAt(png, 70, 10, isRed))
+      }
     }))
 
   it.effect("stops animations in a frame attached by a transitionend handler", () =>
