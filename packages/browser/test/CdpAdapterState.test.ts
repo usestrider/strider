@@ -62,6 +62,7 @@ const session = {
 
 const control: ProtocolClient.FoldControl = {
   sync: () => {},
+  settled: () => Effect.void,
   session: () => undefined,
   received: () => undefined,
   run: (effect) => effect
@@ -119,6 +120,50 @@ const withPage = Effect.fnUntraced(function*(protocolSession = session, requestT
   state.frames.set("T1", main)
   state.navigables.set(page.id, main)
   return { state, page, target, facts }
+})
+
+describe("CDP adopted out-of-process frames", () => {
+  it.effect("keeps the adopted frame through target detach and re-attach", () =>
+    Effect.gen(function*() {
+      const fixture = yield* withPage()
+      let child = { ...session, key: "child-1" } as ProtocolClient.Session
+      const state = { ...fixture.state, control: { ...control, session: () => child } }
+      const handlers = Targets.register(Kit.handlers<State.Event>())
+      const attach = () =>
+        handlers.apply("Target.attachedToTarget", {
+          sessionId: child.key,
+          waitingForDebugger: false,
+          targetInfo: {
+            targetId: "child",
+            type: "iframe",
+            title: "",
+            url: "https://child.test/",
+            attached: true,
+            parentFrameId: "T1"
+          }
+        }, { state, target: fixture.target, received: 0 })
+      attach()
+      const frame = state.frames.get("child")!
+      const adopted = state.targets.get(child)!
+      assert.strictEqual(adopted.frame, frame)
+      assert.strictEqual(adopted.event.target, adopted)
+      assert.strictEqual(frame.owner, adopted)
+      assert.strictEqual(state.navigables.get(frame.id), frame)
+      assert.isTrue(state.frames.get("T1")!.children.has(frame))
+      Targets.ended(state, child, new Protocol.SessionEnded({ why: "detached" }))
+      assert.strictEqual(frame.owner, fixture.target)
+      assert.strictEqual(state.frames.get("child"), frame)
+      child = { ...session, key: "child-2" } as ProtocolClient.Session
+      attach()
+      const reattached = state.targets.get(child)!
+      assert.strictEqual(reattached.frame, frame)
+      assert.strictEqual(reattached.event.target, reattached)
+      assert.strictEqual(frame.owner, reattached)
+      yield* state.buffer.flush
+      assert.deepStrictEqual(fixture.facts.filter((fact) => fact._tag === "FrameAdded"), [
+        { _tag: "FrameAdded", frame: frame.id, parent: fixture.page.id, page: fixture.page.id }
+      ])
+    }).pipe(Effect.scoped))
 })
 
 describe("CDP viewport diagnostics", () => {
@@ -4586,6 +4631,7 @@ describe("CDP popup opener reservations", () => {
     const sessions = new Map<string, ProtocolClient.Session>()
     const localControl: ProtocolClient.FoldControl = {
       ...control,
+      settled: () => Effect.void,
       session: (key) => sessions.get(key),
       received: (key) => sessions.get(key)
     }

@@ -510,6 +510,13 @@ needs to find and, for a negative index, would name a different selection.
 `{ _tag: "FullPage" }` for a choice with nothing in it; and constructors (`Screenshot.fullPage`), which add a module
 to import for plain data.
 
+**A cookie set without `sameSite` leaves SameSite unset.** The browser then applies its own default, as it does
+for a page's `document.cookie`, and `list` reports the cookie with no `sameSite` (WebKit, which stores it as Lax,
+reports `"lax"`), so setting back what `list` reports, with `sameSite: Option.getOrUndefined(cookie.sameSite)`, gives the same cookie, as an omitted `expires`
+gives back a session cookie. The browsers' defaults differ, so a caller who needs one SameSite on every browser
+names it. Rejected: keeping Lax as the default and also accepting an `Option` to ask for unset, which gives the
+field a second shape and makes a round trip pass the `Option` rather than the value `list` holds.
+
 **Checked and selected are independent states.** The seven supported ARIA checkable roles share checked parsing across reads, expectations, filters, actions, and snapshots. ARIA keywords `true`, `false`, `mixed`, and `undefined` are recognized ASCII case-insensitively, without trimming. `mixed` is false on radio, menuitemradio, and switch; on checkbox, menuitemcheckbox, option, and treeitem it matches neither boolean filter and reads false for boolean reads and actions. Absent, empty, undefined, and unrecognized values use the role default: unsupported checking on option/treeitem, false on the other five roles. Unsupported reads and check/uncheck fail with `WrongElement` before input. This invalid-token fallback is Strider policy, so malformed optional state cannot authorize a click; it does not claim browser accessibility parity. Snapshots mark checked for boolean true and `checked=mixed` for mixed. Keyword recognition follows HTML enumerated keyword matching without trimming; role-specific mixed behavior follows [WAI-ARIA checked](https://www.w3.org/TR/wai-aria-1.2/#aria-checked). Native checkbox/radio checked and indeterminate properties retain precedence; native options keep selected independent from checked. Rejected: accepting arbitrary nonempty optional state, which allows malformed markup to authorize input; mirroring Chromium's arbitrary-invalid-to-true accessibility mapping, which grants that input and is not evidence of cross-browser parity; treating mixed identically on all roles, which loses the two-state roles' false state; using selected as checked or suppressing checked snapshots on selectable roles, which conflates or hides independent states; one `mixed` snapshot marker whose meaning is read from the role, which loses a native indeterminate checkbox's checked state when its role is button. Snapshots mark `checked=mixed`, from the checked reader, and `pressed=mixed`, from the pressed reader, so ARIA patterns can state them; each comes from its own reader, and the role isn't used to tell them apart.
 
 **Checking a label prefers its own checked state and clicks the label.** `check` and `uncheck` read the
@@ -2016,10 +2023,13 @@ as default values with `pref()`, which Firefox doesn't save, was rejected: Firef
 ## A route's cache setting on Chromium is confirmed except during a navigation
 
 While a request or response route is in force, the CDP adapter turns a target's HTTP cache off with
-`Network.setCacheDisabled`, which the renderer answers. Chromium can hold that reply until a cross-process navigation
+`Network.setCacheDisabled`, which the renderer answers. Chromium can hold that reply until a cross-document navigation
 under way commits, so a route declared while the navigation waits on a server that waits on the caller would never
 return. The declaration waits for the reply unless a navigation is pending in the target; then the command is written
-before the declaration returns and reaches the new document at its commit. A declaration that wants the value a
+before the declaration returns and reaches the new document once the browser has handled its commit, which can be after
+that document's first script has issued requests under the old setting; a route added before navigating avoids it. Continuing
+the requests of that window with `Cache-Control: no-cache` was rejected, since `Route.continue` sends the request
+unchanged. A declaration that wants the value a
 command still unanswered sent waits for that reply by the same rule, rather than returning at once. The reply is awaited apart from the
 declaration, under the connection's own command deadline, and one that fails or never comes leaves the setting
 unknown, so the next change sends it again. Rejected: always awaiting the reply, which deadlocks with a held

@@ -349,6 +349,12 @@ export type CheckedOptions =
 /**
  * Expects the one match to have focus.
  *
+ * **Details**
+ *
+ * An element has focus when it is the active element of its own document or shadow root: the focused element
+ * itself, and each shadow host above it, whether its shadow root is open or closed. The window doesn't need system
+ * focus. A failure reports the deepest active element reachable through open shadow roots.
+ *
  * **Example** (Checking that a dialog focuses its first field)
  *
  * ```ts import.meta.vitest

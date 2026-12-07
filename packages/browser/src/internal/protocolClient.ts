@@ -194,6 +194,12 @@ export interface FoldControl {
     live?: (method: string) => boolean
   ) => void
   /**
+   * Waits until every sync of the session started so far is done in the worker: its snapshot applied and the held
+   * events after it folded, or the sync failed, or the session ended. It waits on the syncs' own replies, not on
+   * an event, and returns at once for a session with no sync pending.
+   */
+  readonly settled: (session: Session) => Effect.Effect<void>
+  /**
    * The session attached under a key, as the fold knows it: the last one attached by the message the worker is
    * handling or one before it, found until the fold has heard of its end. While an event folds, that message is the
    * event, whether it folds at once, live during a sync, or held and replayed after the sync succeeds or fails; while
