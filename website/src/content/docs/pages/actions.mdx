@@ -106,6 +106,30 @@ until the deadline, the timeout's history reports the focus preparation. Firefox
 filling one can insert text into the document body instead. This is a known browser limitation of
 [`fill`](/docs/api/browser/Locator#Locator.fill).
 
+The step that focuses the element in `fill`, `clear`, `focus`, `press`, `pressSequentially`, and `selectText` runs
+as a user gesture, since a browser may refuse focus from a script without one, as stock WebKit does in a
+cross-origin frame. The page sees user activation from that step, and it may outlast the step.
+
+Before `fill`, `clear`, `press`, or `pressSequentially` sends any text or key, the focus must be on the element,
+inside it, or on the editing host or design-mode document it edits in. When it isn't, as for a hidden, inert, or
+disabled element whose check was turned off, the action fails with `WrongElement` and sends nothing, so the input
+never reaches another field:
+
+```ts
+import { Page } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const fillHidden = Effect.fn("fillHidden")(function*(page: Page.Page) {
+  // Fails with WrongElement: a hidden input can't keep the focus
+  yield* page.locator("#hidden-code").fill("1234", { checks: { visible: false } })
+})
+```
+
+On Firefox and stock WebKit, `fill` also fails with `BackendFailure` (`method: "insertText"`) when the page's
+editing command reports that it inserted nothing; a canceled `beforeinput` isn't a failure. Chromium's command
+reports nothing, and stock WebKit's can report an insertion into an element that took none, such as a read-only
+one, so there such a fill succeeds with the element unchanged.
+
 An action sends its input at most once. If it fails after the input may have reached the page, the error's
 [`diagnostics.dispatch`](/docs/errors#diagnostics) says so.
 

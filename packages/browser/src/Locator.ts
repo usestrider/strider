@@ -1889,6 +1889,11 @@ export interface Locator extends ReadonlyLocator {
   /**
    * Focuses the one match, from an isolated world of Strider's. Checks: visible, notInert.
    *
+   * **Details**
+   *
+   * The step that focuses it runs as a user gesture, since a browser may refuse focus from a script without one, as
+   * stock WebKit does in a cross-origin frame; the page sees user activation from that step, which may outlast it.
+   *
    * **Example** (Focusing the search field)
    *
    * ```ts import.meta.vitest
@@ -1936,6 +1941,7 @@ export interface Locator extends ReadonlyLocator {
    * **Details**
    *
    * It's `fill("")`: the contents are selected and deleted with a key, or a value that isn't typed is set to empty.
+   * Its focusing step runs as a user gesture, and it fails as `fill` does when the element doesn't keep the focus.
    *
    * **Example** (Removing a coupon code)
    *
@@ -1981,10 +1987,16 @@ export interface Locator extends ReadonlyLocator {
    *   `false`), since Firefox's editing command fires none; see `Keyboard.insertText`.
    * - The step that focuses the element runs as a user gesture, as `focus`, `press`, `pressSequentially`, and
    *   `selectText` do, since a browser may refuse focus from a script without one, as stock WebKit does in a
-   *   cross-origin frame. The page sees that step's user activation.
-   * - On Firefox and stock WebKit, which insert with the page's editing command, a fill whose command inserted
-   *   nothing, as when the focus left the element before the text arrived, fails with `BackendFailure`
-   *   (`method: "insertText"`). A canceled `beforeinput` isn't a failure.
+   *   cross-origin frame. The page sees user activation from that step, which may outlast it.
+   * - Before any text is sent, the focus must be on the element, inside it, or on the editing host or design-mode
+   *   document it edits in. When it isn't, as for a hidden, inert, or disabled element whose check was turned off,
+   *   or one whose focus handler moved the focus elsewhere, the fill fails with `WrongElement` and sends nothing,
+   *   so no other field gets the text.
+   * - On Firefox and stock WebKit, which insert with the page's editing command, a fill fails with
+   *   `BackendFailure` (`method: "insertText"`) when that command reports that it inserted nothing. A canceled
+   *   `beforeinput` isn't a failure. The check has limits: Chromium's command reports nothing, and stock WebKit's
+   *   can report an insertion into an element that took none, as a read-only one, so there such a fill succeeds
+   *   with the element unchanged.
    * - An input whose value isn't typed (`date`, `time`, `color`, `range`, and their kin) has it set from that
    *   world, with `input` then `change` dispatched. Equivalent browser serialization is accepted, such as
    *   lowercase color hex or omitted zero seconds. A malformed value, or a range value changed by clamping
@@ -2029,6 +2041,10 @@ export interface Locator extends ReadonlyLocator {
    * A key is a UI Events `key` value (`"Enter"`, `"a"`, `"ArrowDown"`), one character, or a key's UI Events `code`
    * (`"ControlRight"`, `"Numpad1"`, `"KeyW"`), as `Keyboard.Key` describes; anything else fails with `InvalidInput`. `modifiers` are pressed before it and released after, and Shift turns `"a"` into `"A"`.
    *
+   * The step that focuses it runs as a user gesture, which the page sees as user activation that may outlast it.
+   * When the focus then isn't on the element or inside it, as for a hidden, inert, or disabled element whose check
+   * was turned off, it fails with `WrongElement` and sends no key, so no other field gets it.
+   *
    * **Example** (Submitting a search with Enter)
    *
    * ```ts import.meta.vitest
@@ -2052,6 +2068,10 @@ export interface Locator extends ReadonlyLocator {
    * Accepts a string or a `Redacted` string; any other value fails with `InvalidInput` before contacting the browser.
    * `\n` is Enter and `\t` is Tab; `delay` waits between keys. A `Redacted` text is never shown in spans, traces, or
    * errors.
+   *
+   * The step that focuses it runs as a user gesture, which the page sees as user activation that may outlast it.
+   * When the focus then isn't on the element or inside it, as for a hidden, inert, or disabled element whose check
+   * was turned off, it fails with `WrongElement` and sends no key, so no other field gets it.
    *
    * **Example** (Typing into an autocomplete)
    *
@@ -2090,6 +2110,9 @@ export interface Locator extends ReadonlyLocator {
    * hit test, enabled, editable, or inert check. Native focus may scroll. `trial: true` checks without
    * focus or selection; `checks: { visible: false }` skips visibility. There is no blanket force option.
    * Focus and selection handlers can change the resulting selection; this operation does not lock it.
+   *
+   * The step that focuses it runs as a user gesture, since a browser may refuse focus from a script without one, as
+   * stock WebKit does in a cross-origin frame; the page sees user activation from that step, which may outlast it.
    *
    * **Example** (Selecting a field's text)
    *
