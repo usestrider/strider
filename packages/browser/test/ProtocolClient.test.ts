@@ -14,10 +14,12 @@ import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
+import * as Option from "effect/Option"
 import * as Result from "effect/Result"
 import * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
 import * as TestClock from "effect/testing/TestClock"
+import * as Tracer from "effect/Tracer"
 import * as Condition from "../src/Condition.ts"
 import * as Deadline from "../src/Deadline.ts"
 import * as Expect from "../src/Expect.ts"
@@ -341,6 +343,28 @@ describe("ProtocolClient", () => {
       assert.strictEqual(reason._tag === "Rejected" ? reason.target : undefined, "iframe")
       assert.include(reason.message, "Page.enable rejected on the iframe target")
     }))
+
+  it.effect("folds events apart from the operation that made the client, its deadline and its span", () =>
+    Effect.gen(function*() {
+      const browser = yield* makeBrowser
+      const seen: Array<readonly [boolean, boolean, boolean]> = []
+      const { fold } = makeFold({
+        apply: Effect.fnUntraced(function*() {
+          const span = yield* Effect.serviceOption(Tracer.ParentSpan)
+          const deadline = yield* Deadline.CurrentDeadline
+          const operation = yield* Operation.current
+          seen.push([Option.isSome(span), Option.isSome(deadline), Option.isSome(operation)])
+        })
+      })
+      // Made inside an operation, as a launch makes its connection's client, which outlives it
+      const client = yield* ProtocolClient.make(browser.transport, CdpWire.wire, { fold }).pipe(
+        Operation.named("Browser.launch")
+      )
+      yield* attach(browser, client, "S1")
+      yield* load(browser, 1)
+      yield* browser.delivered
+      assert.deepStrictEqual(seen, [[false, false, false]])
+    }).pipe(Effect.scoped))
 
   it.effect("folds only declared live decisions during sync and never replays them", () =>
     Effect.gen(function*() {
