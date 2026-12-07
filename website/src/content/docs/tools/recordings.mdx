@@ -197,6 +197,10 @@ const cartFixture = Effect.fn("cartFixture")(function*(page: Page.Page) {
   rather than for a count, which any call the page load made satisfies.
 - `exportHar` writes what's recorded so far. With `inFlightAtStop: "wait"`, it first waits for the requests in
   flight; otherwise they're marked incomplete. The recording stops when its scope closes.
+- `exportHar` writes the HAR a piece at a time, so a failed or interrupted export removes the file it was writing
+  and doesn't restore one that was there before. Body files it wrote into `resourcesDir` stay. A zip
+  (`content: "attach"` without `resourcesDir`) is built in memory first, so a HAR that can't be encoded leaves a
+  file already at the path as it was.
 
 ## Redaction
 

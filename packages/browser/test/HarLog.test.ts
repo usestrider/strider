@@ -64,7 +64,7 @@ describe("HarLog.text", () => {
           }
         }
       }])
-      const result = yield* Effect.exit(Stream.runDrain(HarLog.text(value)))
+      const result = yield* Effect.exit(Stream.runDrain(Stream.unwrap(HarLog.text(value))))
       assert.isTrue(Exit.isFailure(result))
       if (Exit.isFailure(result)) {
         assert.isTrue(Cause.hasFails(result.cause), Cause.pretty(result.cause))
@@ -75,7 +75,9 @@ describe("HarLog.text", () => {
   it.effect("serializes each piece as it is pulled, one at a time", () =>
     Effect.gen(function*() {
       const value = log(Array.from({ length: 30 }, (_, index) => entry(`https://a.test/${index}`, "body")))
-      const sizes = yield* Stream.runCollect(Stream.map(Stream.chunks(HarLog.text(value)), (chunk) => chunk.length))
+      const sizes = yield* Stream.runCollect(
+        Stream.map(Stream.chunks(Stream.unwrap(HarLog.text(value))), (chunk) => chunk.length)
+      )
       assert.isAbove(sizes.length, 30)
       assert.isTrue(sizes.every((size) => size === 1))
     }))
@@ -96,7 +98,7 @@ describe("HarLog.text", () => {
           } as unknown as FileSystem.File)
       })
       const value = log(Array.from({ length: 30 }, (_, index) => entry(`https://a.test/${index}`, "é😀")))
-      const text = HarLog.text(value).pipe(
+      const text = Stream.unwrap(HarLog.text(value)).pipe(
         Stream.map((piece) => {
           produced++
           pending = Math.max(pending, produced - written)
@@ -131,7 +133,7 @@ describe("HarLog.text", () => {
               }
             }
             const encoded = yield* Schema.encodeEffect(HarLog.Log)(value)
-            const pieces = yield* Stream.runCollect(HarLog.text(value))
+            const pieces = yield* Stream.runCollect(Stream.unwrap(HarLog.text(value)))
             assert.deepStrictEqual(
               new TextEncoder().encode([...pieces].join("")),
               new TextEncoder().encode(JSON.stringify(encoded, null, 2))
@@ -150,7 +152,7 @@ describe("HarLog.text", () => {
         ]]
       ) {
         const value = log(entries)
-        const pieces = yield* Stream.runCollect(HarLog.text(value))
+        const pieces = yield* Stream.runCollect(Stream.unwrap(HarLog.text(value)))
         const encoded = yield* Schema.encodeEffect(HarLog.Log)(value)
         assert.strictEqual([...pieces].join(""), JSON.stringify(encoded, null, 2))
       }
@@ -164,7 +166,7 @@ describe("HarLog.text", () => {
       let length = 0
       let head = ""
       let tail = ""
-      yield* Stream.runForEach(HarLog.text(value), (piece) =>
+      yield* Stream.runForEach(Stream.unwrap(HarLog.text(value)), (piece) =>
         Effect.sync(() => {
           length += piece.length
           if (head.length < 64) head += piece.slice(0, 64 - head.length)

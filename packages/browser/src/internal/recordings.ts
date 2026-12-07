@@ -7,6 +7,7 @@
  */
 import * as Effect from "effect/Effect"
 import * as Zip from "effect/encoding/Zip"
+import * as Exit from "effect/Exit"
 import type * as FileSystem from "effect/FileSystem"
 import * as Mime from "effect/http/Mime"
 import * as Option from "effect/Option"
@@ -110,7 +111,7 @@ export const write = (
 /**
  * Writes a file a piece at a time, creating the directories on the way to it: each piece is written before the next
  * is pulled, so the file is never whole in memory. A write that fails or is interrupted once the file is open removes
- * it, so no truncated file is left at the path.
+ * it, as best it can: an error removing it is ignored. A file that couldn't be opened is left as it was.
  */
 export const writeStream = (
   runtime: Runtime.Runtime,
@@ -118,12 +119,21 @@ export const writeStream = (
   pieces: Stream.Stream<Uint8Array, WriteFailure>
 ): Effect.Effect<FilePath.Local, WriteFailure> =>
   writeWith(runtime, path, (fs) =>
-    Effect.scoped(
-      Effect.flatMap(fs.open(path, { flag: "w" }), (file) =>
-        Stream.runForEach(pieces, (piece) => file.writeAll(piece)).pipe(
-          Effect.onError(() => Effect.ignore(fs.remove(path)))
-        ))
-    ))
+    Effect.scoped(Effect.gen(function*() {
+      let opened = false
+      // Added before the file is opened, so it runs after the file is closed
+      yield* Effect.addFinalizer((exit) =>
+        opened && Exit.isFailure(exit) ? Effect.ignore(fs.remove(path)) : Effect.void
+      )
+      // Opened and marked in one uninterruptible region, so an interruption can't fall between the two
+      const file = yield* Effect.uninterruptible(
+        Effect.map(fs.open(path, { flag: "w" }), (file) => {
+          opened = true
+          return file
+        })
+      )
+      yield* Stream.runForEach(pieces, (piece) => file.writeAll(piece))
+    })))
 
 const writeWith = (
   runtime: Runtime.Runtime,

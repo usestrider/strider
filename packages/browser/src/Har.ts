@@ -172,6 +172,13 @@ export interface Recording extends Declaration.Registration {
   /**
    * Writes the HAR to `path`, redacted except for the classes of secret `include` names.
    *
+   * **Gotchas**
+   *
+   * The HAR is written to `path` a piece at a time, so a failed or interrupted export removes the file it was
+   * writing and doesn't restore one that was there before; with `resourcesDir`, the body files it wrote stay. With
+   * `content: "attach"` and no `resourcesDir`, the zip is built in memory first, so a HAR that can't be encoded
+   * leaves a file already at `path` as it was.
+   *
    * **Example** (Exporting a sign-up with the bodies it sent)
    *
    * ```ts import.meta.vitest
@@ -411,12 +418,13 @@ export const record = (
             },
             { name: info.product, version: info.version }
           )
-          const text = HarLog.text(log).pipe(
+          const unencoded = (error: { readonly message: string }): Recordings.WriteFailure => ({
+            path: "",
+            hint: `The HAR couldn't be encoded: ${error.message}`
+          })
+          const text = (yield* Effect.mapError(HarLog.text(log), unencoded)).pipe(
             Stream.encodeText,
-            Stream.mapError((error): Recordings.WriteFailure => ({
-              path: "",
-              hint: `The HAR couldn't be encoded: ${error.message}`
-            }))
+            Stream.mapError(unencoded)
           )
           if (resources !== undefined) {
             // A body file that is already there may be a link out of the directory

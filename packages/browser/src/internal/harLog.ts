@@ -166,22 +166,21 @@ export class Unserializable extends Data.TaggedError("Unserializable")<{ readonl
 
 /**
  * A HAR file's text, indented by two spaces as an export writes it, in pieces whose concatenation is the file: the
- * header, each entry, and the closing brackets. A HAR with bodies embedded can be longer than the longest string the
+ * header, each entry, and the closing brackets. The log is encoded by its schema at once, so a log that doesn't fit
+ * it fails before anything is written. A HAR with bodies embedded can be longer than the longest string the
  * JavaScript engine allows, so it is never one string; only an entry is. Each piece is serialized as it is pulled,
  * so a writer holds one at a time.
  */
-export const text = (log: Log): Stream.Stream<string, Schema.SchemaError | Unserializable> =>
-  Stream.unwrap(
-    Effect.map(Schema.encodeEffect(Log)(log), (encoded) =>
-      Stream.fromIterable(pieces(encoded), { chunkSize: 1 }).pipe(
-        Stream.mapEffect((piece) =>
-          Effect.try({
-            try: piece,
-            catch: (cause) => new Unserializable({ message: cause instanceof Error ? cause.message : String(cause) })
-          })
-        )
-      ))
-  )
+export const text = (log: Log): Effect.Effect<Stream.Stream<string, Unserializable>, Schema.SchemaError> =>
+  Effect.map(Schema.encodeEffect(Log)(log), (encoded) =>
+    Stream.fromIterable(pieces(encoded), { chunkSize: 1 }).pipe(
+      Stream.mapEffect((piece) =>
+        Effect.try({
+          try: piece,
+          catch: (cause) => new Unserializable({ message: cause instanceof Error ? cause.message : String(cause) })
+        })
+      )
+    ))
 
 // JSON.stringify(value, null, 2) nested `depth` levels down; a JSON text has no raw line break in a string
 const nested = (value: unknown, depth: number) => (): string =>
