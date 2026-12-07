@@ -13,6 +13,7 @@ import {
   ConsoleMessage,
   Deadline,
   Declaration,
+  Dialog,
   Download,
   Expect,
   FileChooser,
@@ -752,6 +753,36 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
             }))
           }), timeout)
       }
+
+      it.effect("delivers an uncaught exception before a later alert is dismissed", () =>
+        Effect.gen(function*() {
+          const { url } = yield* fixture(() =>
+            `<script>throw new Error("before-alert")</script>` +
+            `<script>console.log("after-error"); alert("hold-error-read")</script>`
+          )
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* Browser.newPage({ dialogs: "leaveOpen" })
+            const thrown = yield* UncaughtException.next(page).pipe(Deadline.within("2 seconds"))
+            const logged = yield* ConsoleMessage.next(page, { text: "after-error" }).pipe(Deadline.within("2 seconds"))
+            const release = yield* Deferred.make<void>()
+            yield* Dialog.handle(page, (dialog) =>
+              Deferred.await(release).pipe(Effect.andThen(Dialog.dismissAll(dialog))))
+            const opened = yield* Dialog.next(page)
+            yield* page.goto(url).pipe(Effect.forkScoped)
+            yield* opened
+            const results = yield* Effect.all([
+              thrown.pipe(Effect.exit),
+              logged.pipe(Effect.exit)
+            ], { concurrency: "unbounded" }).pipe(Effect.ensuring(Deferred.succeed(release, undefined)))
+            assert.deepStrictEqual(
+              results.map((result) =>
+                result._tag === "Success"
+              ),
+              [true, true],
+              "exception and console must arrive while the alert is open"
+            )
+          }))
+        }), timeout)
 
       it.effect("locates a syntax error at its script's line", () =>
         Effect.gen(function*() {

@@ -5,8 +5,9 @@
 import * as NodeServices from "@effect/platform-node/NodeServices"
 import * as NodeSocket from "@effect/platform-node/NodeSocket"
 import { assert, describe, layer } from "@effect/vitest"
-import { Browser, BrowserWorker, Deadline, Dialog, Expect, Ledger } from "@usestrider/browser"
+import { Browser, BrowserWorker, Deadline, Dialog, Expect, Ledger, UncaughtException } from "@usestrider/browser"
 import * as BrowserCdp from "@usestrider/browser/cdp/Browser"
+import * as Debugger from "@usestrider/browser/cdp/Debugger"
 import * as Page from "@usestrider/browser/cdp/Page"
 import * as Runtime from "@usestrider/browser/cdp/Runtime"
 import * as Target from "@usestrider/browser/cdp/Target"
@@ -532,6 +533,147 @@ describe("Chromium adapter, CDP only", () => {
             }))
           }, { sink, ownership: "launched" })
         }))
+
+      for (const mode of ["debugger", "busy loop"] as const) {
+        it.effect(
+          `delivers an uncaught exception while the page is stopped by a ${mode}`,
+          () =>
+            Effect.gen(function*() {
+              const served = yield* site
+              const facts = makeRecorder()
+              const { launched, transport } = yield* ChromiumLauncher.launchWithPort({ executablePath: executable })
+              const adapter = yield* CdpAdapter.connect(transport, { sink: facts.sink, ownership: "launched" })
+              const { port, browserPath } = yield* DevToolsActivePort.read(launched.userDataDir)
+              const other = yield* CdpConnection.make(
+                yield* Transport.webSocket(`ws://127.0.0.1:${port}${browserPath}`)
+              )
+              const before = new Set(
+                (yield* Target.getTargets({}).pipe(Protocol.on(other.browser))).targetInfos.map((t) => t.targetId)
+              )
+              const page = yield* adapter.createPage(adapter.defaultContext)
+              const target = (yield* Target.getTargets({}).pipe(Protocol.on(other.browser))).targetInfos.find((t) =>
+                t.type === "page" && !before.has(t.targetId)
+              )!
+              const { sessionId } = yield* Target.attachToTarget({ targetId: target.targetId, flatten: true }).pipe(
+                Protocol.on(other.browser)
+              )
+              const session = yield* other.session(sessionId)
+              const stopped = yield* Deferred.make<void>()
+              if (mode === "debugger") {
+                const events = yield* session.subscribe(Debugger.paused)
+                yield* Stream.runForEach(events, () => Deferred.succeed(stopped, undefined)).pipe(Effect.forkScoped)
+                yield* Debugger.enable({}).pipe(Protocol.on(session))
+              } else {
+                const events = yield* session.subscribe(Runtime.consoleAPICalled)
+                yield* Stream.runForEach(events, () => Deferred.succeed(stopped, undefined)).pipe(Effect.forkScoped)
+                yield* Runtime.enable().pipe(Protocol.on(session))
+              }
+              const stop = mode === "debugger"
+                ? "debugger"
+                : "const end = Date.now() + 2500; while (Date.now() < end) {}"
+              const html =
+                `<script>throw new Error("before-stop")</script><script>console.log("after-stop-error"); ${stop}</script>`
+              yield* adapter.navigate(page, `${served.origin}/fixture?html=${encodeURIComponent(html)}`, {
+                referrer: Option.none(),
+                referrerPolicy: Option.none()
+              }).pipe(Effect.forkScoped)
+              yield* Deferred.await(stopped).pipe(Effect.timeout("5 seconds"))
+              const results = yield* Effect.all([
+                facts.when("UncaughtException").pipe(Effect.timeout("1 second"), Effect.exit),
+                facts.when("ConsoleMessage", (f) => f.message.text === "after-stop-error").pipe(
+                  Effect.timeout("1 second"),
+                  Effect.exit
+                )
+              ], { concurrency: "unbounded" }).pipe(Effect.ensuring(
+                mode === "debugger"
+                  ? Debugger.resume({}).pipe(Protocol.on(session), Effect.orDie, Effect.asVoid)
+                  : Effect.void
+              ))
+              assert.deepStrictEqual(
+                results.map((r) => r._tag),
+                ["Success", "Success"],
+                "the exception and console message must arrive before the page continues"
+              )
+            }),
+          timeout
+        )
+      }
+
+      it.effect(
+        "releases remote errors created when reading an uncaught exception is refused",
+        () =>
+          Effect.gen(function*() {
+            const served = yield* site
+            const log: Array<{ readonly sent: boolean; readonly wire: any }> = []
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* Browser.newPage()
+              const thrown = yield* UncaughtException.next(page)
+              const html =
+                `<script>const e = new Error("refused-read"); Object.defineProperty(e, "name", {get() { globalThis.changed = true; return "Changed" }}); throw e</script>`
+              yield* page.goto(`${served.origin}/fixture?html=${encodeURIComponent(html)}`, { waitUntil: "load" })
+              yield* thrown
+              yield* page.evaluateInMainWorld(() => undefined)
+              const read = log.find(({ sent, wire }) =>
+                sent && wire.method === "Runtime.callFunctionOn" && wire.params.throwOnSideEffect
+              )
+              assert.isDefined(read)
+              const reply = log.find(({ sent, wire }) => !sent && wire.id === read!.wire.id)
+              const rejected = [
+                reply?.wire.result?.result?.objectId,
+                reply?.wire.result?.exceptionDetails?.exception?.objectId
+              ]
+              assert.isTrue(
+                rejected.every((id) => typeof id === "string"),
+                "the refused read returns both error handles"
+              )
+              assert.deepStrictEqual(
+                rejected.map((id) =>
+                  log.some(({ sent, wire }) =>
+                    sent && wire.method === "Runtime.releaseObject" && wire.params.objectId === id
+                  )
+                ),
+                [true, true],
+                "both the result and exceptionDetails remote errors must be released"
+              )
+            })).pipe(Effect.provide(loggedBackend(log)))
+          }),
+        timeout
+      )
+
+      it.effect("reads and releases an uncaught exception in a dedicated worker", () =>
+        Effect.gen(function*() {
+          const log: Array<{ readonly sent: boolean; readonly wire: any }> = []
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* Browser.newPage()
+            const started = yield* BrowserWorker.next(page)
+            yield* page.evaluateInMainWorld(() => {
+              const url = URL.createObjectURL(
+                new Blob([
+                  "onmessage = () => { const e = new Error(\"worker-error\"); e.name = \"WorkerError\"; throw e }"
+                ], { type: "text/javascript" })
+              )
+              ;(globalThis as any).worker = new Worker(url)
+              URL.revokeObjectURL(url)
+            })
+            yield* started
+            const thrown = yield* UncaughtException.next(page.context)
+            yield* page.evaluateInMainWorld(() => (globalThis as any).worker.postMessage("throw"))
+            const error = yield* thrown
+            assert.deepStrictEqual([error.name, error.message, error.origin._tag], [
+              "WorkerError",
+              "worker-error",
+              "Worker"
+            ])
+            const event = log.find(({ sent, wire }) =>
+              !sent && wire.method === "Runtime.exceptionThrown" && wire.params.exceptionDetails.exception?.objectId
+            )
+            assert.isDefined(event)
+            assert.isTrue(log.some(({ sent, wire }) =>
+              sent && wire.method === "Runtime.releaseObject" && wire.sessionId === event!.wire.sessionId &&
+              wire.params.objectId === event!.wire.params.exceptionDetails.exception.objectId
+            ))
+          })).pipe(Effect.provide(loggedBackend(log)))
+        }), timeout)
 
       const workerPage = (served: { readonly origin: string }, script = "/slow-worker.js") =>
         `${served.origin}/fixture?html=${

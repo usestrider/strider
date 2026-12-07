@@ -137,6 +137,30 @@ describe("AdapterKit", () => {
         assert.strictEqual(facts.length, 2)
       }))
 
+    it.effect("discards a pending realm's deferred fact when the realm ends before its read", () =>
+      Effect.gen(function*() {
+        const { buffer, facts } = yield* recording()
+        const ids = Kit.makeIds()
+        const realm: Kit.RealmNode = { id: ids.realm(), ended: false, pending: true, held: [] }
+        const read = yield* Deferred.make<Adapter.Fact>()
+        const finalized = yield* Deferred.make<void>()
+        const fact: Adapter.Fact = { _tag: "PageReady", page: ids.navigable() }
+        buffer.emitFromRead(
+          realm,
+          Deferred.await(read).pipe(Effect.ensuring(Deferred.succeed(finalized, undefined))),
+          fact
+        )
+        buffer.emitFrom(realm, fact)
+        yield* buffer.flush
+        Kit.removeRealm(buffer, realm, new Target.RealmDestroyed({}), () => {})
+        yield* Deferred.succeed(read, fact)
+        yield* Deferred.await(finalized)
+        yield* Effect.yieldNow
+        yield* buffer.flush
+        assert.deepStrictEqual(facts, [])
+        assert.deepStrictEqual(realm.held, [])
+      }))
+
     it.effect("wakes a wait after the flush that satisfies it, with what it found", () =>
       Effect.gen(function*() {
         const { buffer, facts } = yield* recording()
