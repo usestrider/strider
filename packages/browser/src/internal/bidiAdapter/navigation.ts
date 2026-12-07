@@ -127,8 +127,10 @@ const readiness = (
     // Loaded again after it was complete: `document.open()` replaced its tree (probe 17)
     document.generation++
     document.complete = false
+    document.interactive = false
     state.buffer.emit({ _tag: "DocumentOpened", document: document.id, generation: document.generation })
   }
+  if (readiness === "interactive") document.interactive = true
   if (readiness === "complete") {
     document.complete = true
     // A reload past the cache holds it until its document has loaded, with every frame the page created as it did
