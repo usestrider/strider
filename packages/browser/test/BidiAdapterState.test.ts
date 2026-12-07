@@ -4620,6 +4620,39 @@ it.effect("does not reuse a blank tab missing with its page from a rebuilt tree"
     assert.isUndefined(Windows.take(state), "the next page must not reference a blank tab absent from the tree")
   }))
 
+it.effect("keeps reusing a blank tab a rebuilt tree lists, though its page is missing", () =>
+  Effect.gen(function*() {
+    const { page, state } = yield* withPage()
+    const windows = Windows.of(state)
+    windows.pages.set(page.bidi, "blank")
+    windows.blanks.add("blank")
+    Tree.reconcile(state, {
+      contexts: [{
+        context: "blank" as BrowsingContext.BrowsingContext,
+        userContext: "default" as BrowsingContext.Info["userContext"],
+        originalOpener: null,
+        clientWindow: "window" as BrowsingContext.Info["clientWindow"],
+        url: "about:blank",
+        children: [],
+        parent: null
+      }]
+    })
+    assert.isTrue(page.removed)
+    assert.isFalse(state.navigables.has("blank"), "the blank tab stays hidden")
+    assert.strictEqual(Windows.take(state), "blank", "the window it keeps is idle")
+  }))
+
+it.effect("keeps a blank tab whose creation answered after the rebuilt tree was asked for", () =>
+  Effect.gen(function*() {
+    const { state } = yield* withPage()
+    const windows = Windows.of(state)
+    windows.blanks.add("blank")
+    windows.idle.push("blank")
+    Tree.reconcile(state, { contexts: [] }, new Set())
+    assert.isTrue(windows.blanks.has("blank"))
+    assert.strictEqual(Windows.take(state), "blank")
+  }))
+
 it.effect("forgets a page's window when its context's removal answers before the page's contextDestroyed", () =>
   Effect.gen(function*() {
     let state!: State.State
