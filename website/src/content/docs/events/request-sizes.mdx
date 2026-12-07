@@ -43,7 +43,7 @@ header evidence without inventing final totals. Missing values prove neither com
 | --- | --- | --- | --- |
 | `requestHeadersSize` | None | None | Native sent headers |
 | `requestBodySize` | None | None | Native sent body |
-| `responseHeadersSize` | Native received headers over HTTP/1.x; else None | Native received headers | Native received headers |
+| `responseHeadersSize` | Native received headers over HTTP/1.x, with any interim 103 response's; else None | Native received headers | Native received headers |
 | `responseBodySize` | Decoded size where not content-coded; total less headers where content-coded over HTTP/1.x unchunked; else None | Native content-encoded entity size | Decoded size where not content-coded; received body where content-coded over HTTP/1.x unchunked; else None |
 | `responseBodyEncodedSize` | None | Native content-encoded entity size | None |
 | `responseBodyDecodedSize` | Native decoded chunks on completion | None | Native decoded entity size |
@@ -55,7 +55,8 @@ Stock WebKit counts a received body only with its framing, so its response heade
 count: its decoded size where the response has no content coding, on any protocol; where it has one, the
 received count over HTTP/1.x without chunking, and `None` when chunked or over HTTP/2 or HTTP/3. Chromium
 counts a response's headers only over HTTP/1.x, and the rest of its total, framing included, is the body, so its
-response body follows the same rule, with the total less its headers for a content-coded body. Firefox's decoded field remains unavailable because the browser reports zero for
+response body follows the same rule, with the total less its headers for a content-coded body. After an interim 103 response, Chromium's header count
+includes that response's header block too, so the body, the total less the headers, stays exact. Firefox's decoded field remains unavailable because the browser reports zero for
 nonempty bodies. Chromium's encoded chunk counts do not reliably identify encoded entity length.
 
 Totals describe browser HTTP accounting, excluding the request and TCP/TLS overhead. Native header accounting
@@ -63,8 +64,7 @@ can differ between protocols. Sums and differences use valid same-hop native cou
 headers, Content-Length, or decoded text.
 
 Redirect hops keep separate observations. Chromium and stock WebKit redirect totals are unavailable; Firefox
-can report completed redirect-hop counts. Chromium returns `None` for every size field when `loadingFinished`
-arrives before `responseReceivedExtraInfo`, which is common for images. Cache, revalidation, routed responses, and
+can report completed redirect-hop counts. Cache, revalidation, routed responses, and
 worker requests without a page-attributed collector can leave fields unavailable. Cache reuse can also omit a
 second request event altogether. Neither absent events nor response source labels establish zero transfer.
 
