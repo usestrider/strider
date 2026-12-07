@@ -739,10 +739,37 @@ export const declarations = (
               ],
               [[null, "1", "1"], [null, "1", "1"]]
             )
-            // Firefox's headers as sent after the route still carry the cookie; stock WebKit reports none (Q226)
-            if (yield* fullySupports("network.headersSent")) {
-              assert.include(sent.cookie, "flavor=oat")
-            }
+            // WebKit's completion metrics include the cookie for a routed request that finishes.
+            assert.include(sent.cookie, "flavor=oat")
+          }))
+        }), timeout)
+
+      it.effect("settles changed sent headers when a response body is aborted", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.route(`${origin}/events`, () =>
+              Route.continueWith((request) =>
+                request.pipe(
+                  HttpClientRequest.removeHeader("x-removed"),
+                  HttpClientRequest.setHeader("x-added", "1")
+                )
+              ))
+            const request = yield* NetworkRequest.next(page, { url: `${origin}/events` })
+            const result = yield* run(
+              page,
+              origin,
+              `const controller = new AbortController();
+               const response = await fetch('/events', { signal: controller.signal, headers: { 'x-removed': '1' } });
+               const body = response.text();
+               controller.abort();
+               return body.then(() => 'finished', () => 'aborted')`
+            )
+            assert.strictEqual(result, "aborted")
+            const sent = yield* NetworkRequest.headersSent(page, yield* request).pipe(Deadline.within("1 second"))
+            assert.isUndefined(sent["x-removed"])
+            assert.strictEqual(sent["x-added"], "1")
           }))
         }), timeout)
 
@@ -965,6 +992,7 @@ export const declarations = (
             const firstUrl = `${origin}/redirect-to?to=${encodeURIComponent(next)}`
             const first = yield* NetworkRequest.next(page, { url: firstUrl })
             const second = yield* NetworkRequest.next(page, { url: `${origin}${next}` })
+            const last = yield* NetworkRequest.next(page, { url: `${origin}/echo` })
             const result = yield* run(
               page,
               origin,
@@ -972,10 +1000,11 @@ export const declarations = (
               headers: { 'x-chain': 'original' }
             }).then((r) => r.json()).then((r) => r.headers['x-chain'])`
             )
+            assert.strictEqual((yield* NetworkRequest.headersSent(page, yield* first))["x-chain"], "changed")
+            assert.strictEqual((yield* NetworkRequest.headersSent(page, yield* last))["x-chain"], result)
             if (yield* fullySupports("interception.redirects")) {
               assert.deepStrictEqual(seen, ["original", "changed"])
               assert.strictEqual(result, "original")
-              assert.strictEqual((yield* NetworkRequest.headersSent(page, yield* first))["x-chain"], "changed")
               assert.strictEqual((yield* NetworkRequest.headersSent(page, yield* second))["x-chain"], "original")
             }
           }))
