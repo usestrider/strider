@@ -58,7 +58,7 @@ The principles (docs/design.md), as they apply to this layer, written the way Ef
   - `Unsupported`: "supported on: chromium (CDP)"
   - `StrictViolation`: "2 matches; try `getByRole('button', { name: 'Save' })`"
   - `Timeout` awaiting a `next`: "a matching download started 12 ms before `Download.next` subscribed; call it before the action that causes it"
-- **A `Timeout` without a hint names what it last observed,** when that is one of Strider's own observations: "Toolkit.click timed out while waitingForCondition: last observed NotVisible". A watched value, which can be page or user data, stays in `last` and out of the message.
+- **A `Timeout` without a hint names what it last observed,** when that is one of the kinds of observation Strider's actions record (`NotVisible`, `Inert`, `InputBusy`, and the other readiness checks): "Toolkit.click timed out while waitingForCondition: last observed NotVisible". Only the kind's name is shown, never its fields. Any other value, such as one recorded with `Operation.observe`, tagged or not, stays in `last` and out of the message.
 
 **Names**
 - **Spec names first, then Effect's types.** `UserContext` is the spec's and BiDi's term, and it avoids Effect's `Context`. Where Effect has the type, we use it: `Headers`, `HttpMethod`, `HttpServerResponse`, `HttpClientRequest`, and `HttpIncomingMessage` from `effect/http`; `DateTime.DateTime.Input`; `Duration.Input`; and `Config`. A module name gets a prefix only where a bare one would clash with the DOM (`FileInput`, `BrowserWorker`, `ConsoleMessage`) or with Effect (`PageClock`). Long, explicit names are fine.

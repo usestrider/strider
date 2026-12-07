@@ -2306,8 +2306,11 @@ while a dialog is open, which would refuse a call that works today to close the 
 ## A timeout's message names only Strider's observations
 
 An error's message is all the toolkit and the CLI carry, so every reason's message includes its hint, and a
-`Timeout` with no hint ends with "last observed" and the tag of its `last` when that is one of Strider's own
-observations, such as `NotVisible`. A watched value, which can be page or user data, stays out of the message,
-so no capture preset has to mask it. A browser that exits at launch ends its message with its standard error's
+`Timeout` with no hint ends with "last observed" and the kind of its `last` when that kind is in the fixed set
+Strider's actions record (the readiness checks, such as `NotVisible`, and `InputBusy`), declared once and typed at
+every place the library records one. Only the kind's name is shown, never its fields; any other value, tagged or
+not, such as one recorded through `Operation.observe`, stays out of the message, so no capture preset has to mask
+it. A browser that exits at launch ends its message with its standard error's
 last 20 lines, which are the browser's output, not the page's. Rejected: rendering any `last`, which would put page
-content in every printed timeout and need the capture presets to mask it there too.
+content in every printed timeout and need the capture presets to mask it there too; and naming any `_tag`, which
+would print a caller's own tagged data as though Strider had observed it.
