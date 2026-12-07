@@ -6605,3 +6605,178 @@ describe("BiDi response decisions", () => {
       }))
   }
 })
+
+describe("BiDi pending response answer lifetime", () => {
+  for (
+    const ending of [
+      "completed",
+      "failed",
+      "page closed",
+      "context closed",
+      "redirected",
+      "reply before completion",
+      "completion before reply"
+    ] as const
+  ) {
+    it.effect(
+      ending === "redirected"
+        ? "keeps a redirect successor's pending answer when its predecessor's reply arrives"
+        : ending === "reply before completion" || ending === "completion before reply"
+        ? `reports an accepted answer once with ${ending}`
+        : `discards an unaccepted answer when ${ending} precedes a refusal`,
+      () =>
+        Effect.gen(function*() {
+          const sent = yield* Deferred.make<void>()
+          const reply = yield* Deferred.make<unknown, Protocol.ProtocolError>()
+          const nextSent = yield* Deferred.make<void>()
+          const nextReply = yield* Deferred.make<unknown, Protocol.ProtocolError>()
+          let calls = 0
+          const { facts, page, state } = yield* withPage({
+            "network.continueResponse": Effect.suspend(() =>
+              ++calls === 1
+                ? Deferred.succeed(sent, undefined).pipe(Effect.andThen(Deferred.await(reply)))
+                : Deferred.succeed(nextSent, undefined).pipe(Effect.andThen(Deferred.await(nextReply)))
+            )
+          })
+          // A removable user context, with a page of its own, for the context teardown path.
+          const context = { ...page.context, id: state.ids.userContext(), bidi: "owned" as State.ContextEntry["bidi"] }
+          state.contexts.set(context.id, context)
+          state.contextsByBidi.set(context.bidi, context)
+          const owned = Tree.addNavigable(state, {
+            context: "C2" as BrowsingContext.BrowsingContext,
+            userContext: context.bidi,
+            originalOpener: null,
+            url: "about:blank"
+          }, false)!
+          const registration = state.ids.registration()
+          state.intercepts.set(registration, {
+            registration,
+            bidi: "route" as State.InterceptEntry["bidi"],
+            scope: { _tag: "Browser" },
+            globs: [],
+            phases: ["response"]
+          })
+          const handlers = Network.register(Contexts.register(Kit.handlers<State.Event>()))
+          const params = {
+            context: owned.bidi,
+            userContext: context.bidi,
+            navigation: null,
+            timestamp: 1,
+            redirectCount: 0,
+            isBlocked: false,
+            request: { request: "pending", url: "http://site.test/json", method: "GET", headers: [], bodySize: 0 },
+            response: {
+              url: "http://site.test/json",
+              status: ending === "redirected" ? 302 : 200,
+              statusText: "OK",
+              protocol: "HTTP/1.1",
+              headers: ending === "redirected"
+                ? [{ name: "location", value: { type: "string", value: "/second" } }]
+                : [{ name: "x-test", value: { type: "string", value: "yes" } }],
+              fromCache: false,
+              bytesReceived: 0
+            }
+          }
+          handlers.apply("network.beforeRequestSent", params, { state })
+          handlers.apply("network.responseStarted", { ...params, isBlocked: true, intercepts: ["route"] }, { state })
+          const entry = state.requests.get("pending")!
+          const obligation = [...state.obligations.keys()][0]!
+          const resolving = yield* Obligations.resolve(state, obligation, {
+            _tag: "ContinueResponse",
+            status: Option.none(),
+            headers: Option.some(
+              ending === "redirected" ?
+                { location: "/second", "x-route": "one" }
+                : ending === "reply before completion" || ending === "completion before reply" ?
+                { "x-route": "one" }
+                : { "bad header": "value" }
+            )
+          }).pipe(Effect.exit, Effect.forkChild)
+          yield* Deferred.await(sent)
+          assert.isDefined(entry.answering)
+          if (ending === "reply before completion" || ending === "completion before reply") {
+            if (ending === "completion before reply") handlers.apply("network.responseCompleted", params, { state })
+            yield* Deferred.succeed(reply, {})
+            assert(Exit.isSuccess(yield* Fiber.join(resolving)))
+            if (ending === "reply before completion") handlers.apply("network.responseCompleted", params, { state })
+            yield* state.buffer.flush
+            assert.isUndefined(entry.answering)
+            const ordered = facts.filter((fact) => fact._tag === "ResponseReceived" || fact._tag === "RequestFinished")
+            assert.deepStrictEqual(ordered.map((fact) => fact._tag), ["ResponseReceived", "RequestFinished"])
+            assert(ordered[0]?._tag === "ResponseReceived")
+            assert.deepStrictEqual(ordered[0].response.headers, Headers.fromInput({ "x-route": "one" }))
+            return
+          }
+          if (ending === "redirected") {
+            const next = {
+              ...params,
+              redirectCount: 1,
+              request: { ...params.request, url: "http://site.test/second" },
+              response: { ...params.response, status: 200, url: "http://site.test/second" }
+            }
+            handlers.apply("network.responseCompleted", params, { state })
+            handlers.apply("network.beforeRequestSent", next, { state })
+            handlers.apply("network.responseStarted", { ...next, isBlocked: true, intercepts: ["route"] }, { state })
+            const nextObligation = [...state.obligations.keys()].find((id) => id !== obligation)!
+            const nextResolving = yield* Obligations.resolve(state, nextObligation, {
+              _tag: "ContinueResponse",
+              status: Option.none(),
+              headers: Option.some({ "bad header": "value" })
+            }).pipe(Effect.exit, Effect.forkChild)
+            yield* Deferred.await(nextSent)
+            const candidate = entry.answering
+            yield* Deferred.succeed(reply, {})
+            assert(Exit.isSuccess(yield* Fiber.join(resolving)))
+            const afterPreviousReply = entry.answering
+            yield* Deferred.fail(
+              nextReply,
+              new Protocol.ProtocolError({
+                reason: new Protocol.Rejected({
+                  method: "network.continueResponse",
+                  reason: "InvalidArgument",
+                  code: "invalid argument",
+                  description: "Invalid header: bad header"
+                })
+              })
+            )
+            assert(Exit.isFailure(yield* Fiber.join(nextResolving)))
+            yield* state.buffer.flush
+            assert.strictEqual(afterPreviousReply, candidate)
+            assert.strictEqual(facts.filter((fact) => fact._tag === "ResponseReceived").length, 1)
+            return
+          }
+          if (ending === "completed") handlers.apply("network.responseCompleted", params, { state })
+          else if (ending === "failed") {
+            handlers.apply("network.fetchError", { ...params, errorText: "NS_BINDING_ABORTED" }, { state })
+          } else if (ending === "page closed") {
+            handlers.apply("browsingContext.contextDestroyed", { context: owned.bidi }, { state })
+          } else yield* Contexts.removeUserContext(state, context.id)
+          yield* state.buffer.flush
+          // Teardown must discard the candidate without waiting for the outstanding command's reply.
+          const pendingAtEnd = entry.answering
+          yield* Deferred.fail(
+            reply,
+            new Protocol.ProtocolError({
+              reason: new Protocol.Rejected({
+                method: "network.continueResponse",
+                reason: "InvalidArgument",
+                code: "invalid argument",
+                description: "Invalid header: bad header"
+              })
+            })
+          )
+          assert(Exit.isFailure(yield* Fiber.join(resolving)))
+          yield* state.buffer.flush
+          assert.isUndefined(pendingAtEnd)
+          assert.isUndefined(entry.answering)
+          const responses = facts.filter((fact) => fact._tag === "ResponseReceived")
+          if (ending === "completed") {
+            assert.strictEqual(responses.length, 1)
+            assert.deepStrictEqual(responses[0]!.response.headers, Headers.fromInput({ "x-test": "yes" }))
+            const ordered = facts.filter((fact) => fact._tag === "ResponseReceived" || fact._tag === "RequestFinished")
+            assert.deepStrictEqual(ordered.map((fact) => fact._tag), ["ResponseReceived", "RequestFinished"])
+          } else assert.deepStrictEqual(responses, [])
+        })
+    )
+  }
+})
