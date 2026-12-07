@@ -188,6 +188,12 @@ export interface RouteEntry {
   ) => Effect.Effect<RouteAnswer>
 }
 
+/**
+ * How a navigation ended, as the navigation channel reports it: what the browser reported, or the removal of the
+ * frame it ran in, which ends a navigation the browser reports no end for.
+ */
+export type NavigationOutcome = Adapter.NavigationOutcome | { readonly _tag: "FrameRemoved" }
+
 /** A navigation of a page, when it ended. */
 export interface NavigationEvent {
   readonly navigation: PageNavigation.Id
@@ -197,7 +203,7 @@ export interface NavigationEvent {
   readonly frame: Target.NavigableId
   /** Where it ended: the committed document's URL, or the one a same-document navigation set; else where it was going. */
   readonly url: Url.Url
-  readonly outcome: Adapter.NavigationOutcome
+  readonly outcome: NavigationOutcome
 }
 
 /** How a request hop ended. */

@@ -29,6 +29,7 @@ import * as Contexts from "../src/internal/cdpAdapter/contexts.ts"
 import * as Declare from "../src/internal/cdpAdapter/declare.ts"
 import * as Evaluation from "../src/internal/cdpAdapter/evaluation.ts"
 import * as CdpInput from "../src/internal/cdpAdapter/input.ts"
+import * as Navigation from "../src/internal/cdpAdapter/navigation.ts"
 import * as Network from "../src/internal/cdpAdapter/network.ts"
 import * as Obligations from "../src/internal/cdpAdapter/obligations.ts"
 import * as Responses from "../src/internal/cdpAdapter/responses.ts"
@@ -61,6 +62,7 @@ const session = {
 
 const control: ProtocolClient.FoldControl = {
   sync: () => {},
+  settled: () => Effect.void,
   session: () => undefined,
   received: () => undefined,
   run: (effect) => effect
@@ -118,6 +120,50 @@ const withPage = Effect.fnUntraced(function*(protocolSession = session, requestT
   state.frames.set("T1", main)
   state.navigables.set(page.id, main)
   return { state, page, target, facts }
+})
+
+describe("CDP adopted out-of-process frames", () => {
+  it.effect("keeps the adopted frame through target detach and re-attach", () =>
+    Effect.gen(function*() {
+      const fixture = yield* withPage()
+      let child = { ...session, key: "child-1" } as ProtocolClient.Session
+      const state = { ...fixture.state, control: { ...control, session: () => child } }
+      const handlers = Targets.register(Kit.handlers<State.Event>())
+      const attach = () =>
+        handlers.apply("Target.attachedToTarget", {
+          sessionId: child.key,
+          waitingForDebugger: false,
+          targetInfo: {
+            targetId: "child",
+            type: "iframe",
+            title: "",
+            url: "https://child.test/",
+            attached: true,
+            parentFrameId: "T1"
+          }
+        }, { state, target: fixture.target, received: 0 })
+      attach()
+      const frame = state.frames.get("child")!
+      const adopted = state.targets.get(child)!
+      assert.strictEqual(adopted.frame, frame)
+      assert.strictEqual(adopted.event.target, adopted)
+      assert.strictEqual(frame.owner, adopted)
+      assert.strictEqual(state.navigables.get(frame.id), frame)
+      assert.isTrue(state.frames.get("T1")!.children.has(frame))
+      Targets.ended(state, child, new Protocol.SessionEnded({ why: "detached" }))
+      assert.strictEqual(frame.owner, fixture.target)
+      assert.strictEqual(state.frames.get("child"), frame)
+      child = { ...session, key: "child-2" } as ProtocolClient.Session
+      attach()
+      const reattached = state.targets.get(child)!
+      assert.strictEqual(reattached.frame, frame)
+      assert.strictEqual(reattached.event.target, reattached)
+      assert.strictEqual(frame.owner, reattached)
+      yield* state.buffer.flush
+      assert.deepStrictEqual(fixture.facts.filter((fact) => fact._tag === "FrameAdded"), [
+        { _tag: "FrameAdded", frame: frame.id, parent: fixture.page.id, page: fixture.page.id }
+      ])
+    }).pipe(Effect.scoped))
 })
 
 describe("CDP viewport diagnostics", () => {
@@ -279,6 +325,216 @@ const landedAs = (served?: { readonly hasExtraInfo: boolean; readonly fromDiskCa
 })
 
 const landed = landedAs()
+
+describe("CdpAdapter headers of a document response", () => {
+  const url = `${origin}/cookie`
+
+  // A document response awaiting ExtraInfo, with its commit left to the caller.
+  const pendingDocument = Effect.fnUntraced(function*(child = false) {
+    const { facts, page, state, target: parentTarget } = yield* withPage()
+    const frameId = child ? "C1" : "T1"
+    const frame = child ? Tree.addFrame(state, frameId, state.frames.get("T1")!, parentTarget) : undefined
+    const target: State.TargetEntry = child
+      ? {
+        ...parentTarget,
+        kind: "iframe",
+        targetId: "C1",
+        session: { ...session, key: "S2" as Protocol.SessionKey },
+        page,
+        frame
+      }
+      : parentTarget
+    if (frame !== undefined) {
+      frame.owner = target
+      state.targets.set(target.session, target)
+      state.targetsById.set(target.targetId, target)
+    }
+    const handlers = Navigation.register(Network.register(Kit.handlers<State.Event>()))
+    const event = { state, target, received: 0 }
+    const apply = (method: string, params: unknown) => handlers.apply(method, params, event)
+    apply("Page.frameStartedNavigating", { frameId, url, loaderId: "L1", navigationType: "differentDocument" })
+    apply("Network.requestWillBeSent", {
+      ...sent(url),
+      frameId,
+      requestId: "L1",
+      documentURL: url,
+      initiator: { type: "other" },
+      type: "Document"
+    })
+    apply("Network.responseReceived", {
+      ...landed,
+      frameId,
+      requestId: "L1",
+      type: "Document",
+      response: { ...landed.response, url, headers: { "content-type": "text/html" }, mimeType: "text/html" }
+    })
+    const commit = () =>
+      apply("Page.frameNavigated", {
+        frame: {
+          id: frameId,
+          loaderId: "L1",
+          url,
+          domainAndRegistry: "",
+          securityOrigin: origin,
+          mimeType: "text/html",
+          secureContextType: "InsecureScheme",
+          crossOriginIsolatedContextType: "NotIsolated",
+          gatedAPIFeatures: []
+        },
+        type: "Navigation"
+      })
+    yield* state.buffer.flush
+    return { apply, commit, facts, page, state, target }
+  })
+
+  const committedAhead = Effect.fnUntraced(function*(outOfProcess = false) {
+    const fixture = yield* pendingDocument()
+    if (outOfProcess) fixture.state.frames.get("T1")!.owner = { ...fixture.target, targetId: "C1" }
+    fixture.commit()
+    fixture.apply("Page.loadEventFired", { timestamp: 0 })
+    yield* fixture.state.buffer.flush
+    return fixture
+  })
+
+  const tags = (facts: ReadonlyArray<{ readonly _tag: string }>) =>
+    facts.map((fact) => fact._tag).filter((tag) =>
+      tag === "ResponseReceived" || tag === "DocumentCommitted" || tag === "NavigationEnded" ||
+      tag === "RequestFinished" || tag === "RequestFailed"
+    )
+
+  const responses = (facts: ReadonlyArray<Adapter.Fact>) =>
+    facts.flatMap((fact) => fact._tag === "ResponseReceived" ? [fact.response] : [])
+
+  // Chromium can send a document response's ExtraInfo, with its `Set-Cookie`, after the document commits: seen on
+  // macOS Chrome for Testing 155, where `responseReceivedExtraInfo` came 11 ms after `Page.frameNavigated`
+  it.effect("gives a document its Set-Cookie when the ExtraInfo comes after the commit", () =>
+    Effect.gen(function*() {
+      const { apply, facts, state } = yield* committedAhead()
+      // The commit and what follows it wait for the response
+      assert.deepStrictEqual(tags(facts), [])
+      apply("Network.requestWillBeSentExtraInfo", { ...sentAs({}), requestId: "L1" })
+      apply("Network.responseReceivedExtraInfo", {
+        ...received(200, { "content-type": "text/html", "set-cookie": "flavor=oat; Path=/" }),
+        requestId: "L1"
+      })
+      yield* state.buffer.flush
+      assert.deepStrictEqual(tags(facts), ["ResponseReceived", "DocumentCommitted", "NavigationEnded"])
+      assert.strictEqual(responses(facts)[0]!.headers["set-cookie"], "flavor=oat; Path=/")
+    }).pipe(Effect.scoped))
+
+  it.effect("reports a held document response before its commit when its request fails", () =>
+    Effect.gen(function*() {
+      const { apply, facts, state } = yield* committedAhead()
+      apply("Network.loadingFailed", { requestId: "L1", timestamp: 0, type: "Document", errorText: "net::ERR_ABORTED" })
+      yield* state.buffer.flush
+      assert.deepStrictEqual(tags(facts), ["ResponseReceived", "DocumentCommitted", "NavigationEnded", "RequestFailed"])
+      assert.strictEqual(responses(facts)[0]!.headers["set-cookie"], undefined)
+    }).pipe(Effect.scoped))
+
+  it.effect("reports a held document response at once when its document commits in another session", () =>
+    Effect.gen(function*() {
+      // That session reports the ExtraInfo and the load's end, for a request it doesn't hold
+      const { facts } = yield* committedAhead(true)
+      assert.deepStrictEqual(tags(facts), ["ResponseReceived", "DocumentCommitted", "NavigationEnded"])
+    }).pipe(Effect.scoped))
+
+  it.effect("reports a document response when its load finished before its commit", () =>
+    Effect.gen(function*() {
+      const { apply, commit, facts, state } = yield* pendingDocument()
+      apply("Network.loadingFinished", { requestId: "L1", timestamp: 0, encodedDataLength: 20 })
+      commit()
+      yield* state.buffer.flush
+      assert.deepStrictEqual(tags(facts), [
+        "ResponseReceived",
+        "RequestFinished",
+        "DocumentCommitted",
+        "NavigationEnded"
+      ])
+    }).pipe(Effect.scoped))
+
+  it.effect("releases a held document response when its iframe session ends", () =>
+    Effect.gen(function*() {
+      const { commit, facts, state, target } = yield* pendingDocument(true)
+      commit()
+      yield* state.buffer.flush
+      // An out-of-process frame's session can end while its parent page remains alive.
+      Targets.ended(state, target.session, new Protocol.SessionEnded({ why: "detached" }))
+      state.buffer.emit({ _tag: "UserContextAdded", context: state.defaultContext, isDefault: true })
+      yield* state.buffer.flush
+      assert.deepStrictEqual(tags(facts), ["ResponseReceived", "DocumentCommitted", "NavigationEnded"])
+      assert.strictEqual(facts.at(-1)?._tag, "UserContextAdded")
+    }).pipe(Effect.scoped))
+
+  it.effect("releases a held document response when its frame is removed", () =>
+    Effect.gen(function*() {
+      const { apply, commit, facts, state } = yield* pendingDocument(true)
+      commit()
+      apply("Page.frameDetached", { frameId: "C1", reason: "remove" })
+      yield* state.buffer.flush
+      assert.deepStrictEqual(tags(facts), ["ResponseReceived", "DocumentCommitted", "NavigationEnded"])
+      assert.strictEqual(facts.at(-1)?._tag, "NavigableRemoved")
+    }).pipe(Effect.scoped))
+
+  it.effect("reports a held document response at once when its navigation becomes a download", () =>
+    Effect.gen(function*() {
+      const { facts, state, target } = yield* pendingDocument()
+      // The download's request leaves the frame, which may never see its ExtraInfo or its end
+      Contexts.register(Kit.handlers<State.Event>()).apply("Browser.downloadWillBegin", {
+        frameId: "T1",
+        guid: "G1",
+        url,
+        suggestedFilename: "cookie"
+      }, { state, target, received: 0 })
+      state.buffer.emit({ _tag: "UserContextAdded", context: state.defaultContext, isDefault: true })
+      yield* state.buffer.flush
+      assert.deepStrictEqual(tags(facts), ["ResponseReceived", "NavigationEnded"])
+      assert.strictEqual(facts.at(-1)?._tag, "UserContextAdded")
+    }).pipe(Effect.scoped))
+
+  it.effect("releases a held document response when its session loses events", () =>
+    Effect.gen(function*() {
+      const { commit, facts, state, target } = yield* pendingDocument()
+      commit()
+      // What the session discarded may have been the response's ExtraInfo or its end
+      Targets.lost(state, target.session)
+      state.buffer.emit({ _tag: "UserContextAdded", context: state.defaultContext, isDefault: true })
+      yield* state.buffer.flush
+      assert.deepStrictEqual(tags(facts), ["ResponseReceived", "DocumentCommitted", "NavigationEnded"])
+      assert.strictEqual(facts.at(-1)?._tag, "UserContextAdded")
+    }).pipe(Effect.scoped))
+
+  it.effect("reports a held document response before its commit when its page ends", () =>
+    Effect.gen(function*() {
+      const { facts, page, state } = yield* committedAhead()
+      Tree.endPage(state, page, new Target.PageClosed({ by: "script" }), "test page end")
+      yield* state.buffer.flush
+      assert.deepStrictEqual(tags(facts), ["ResponseReceived", "DocumentCommitted", "NavigationEnded"])
+      assert.strictEqual(facts.at(-1)?._tag, "NavigableRemoved")
+    }).pipe(Effect.scoped))
+
+  it.effect("reports a held document response before its commit when its load finishes first", () =>
+    Effect.gen(function*() {
+      const { apply, facts, state } = yield* committedAhead()
+      apply("Network.loadingFinished", { requestId: "L1", timestamp: 0, encodedDataLength: 20 })
+      yield* state.buffer.flush
+      assert.deepStrictEqual(tags(facts), [
+        "ResponseReceived",
+        "RequestFinished",
+        "DocumentCommitted",
+        "NavigationEnded"
+      ])
+      // An ExtraInfo that comes after it still reports the hop's headers
+      apply("Network.responseReceivedExtraInfo", {
+        ...received(200, { "content-type": "text/html", "set-cookie": "flavor=oat; Path=/" }),
+        requestId: "L1"
+      })
+      yield* state.buffer.flush
+      assert.strictEqual(responses(facts).length, 1)
+      assert.isTrue(
+        facts.some((fact) => fact._tag === "HopHeaders" && fact.headers["set-cookie"] === "flavor=oat; Path=/")
+      )
+    }).pipe(Effect.scoped))
+})
 
 describe("CDP events after a locally answered request", () => {
   it.effect("does not retain extra headers after dropping a request", () =>
@@ -1839,6 +2095,29 @@ describe("CDP restoration cleanup", () => {
       }, { state, target, received: 0 })
       yield* state.buffer.flush
       assert.strictEqual(state.downloads.get("late")?.context, context, "retirement still needs download attribution")
+    })))
+
+  it.effect("leaves a new context's download behavior to the declaration that follows its creation", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const sent: Array<string> = []
+      const mock = {
+        ...session,
+        send: (command: { readonly method: string }) =>
+          Effect.sync(() => {
+            sent.push(command.method)
+            return command.method === "Target.createBrowserContext" ? { browserContextId: "created" } : {}
+          })
+      } as unknown as ProtocolClient.Session
+      const { state } = yield* withPage(mock)
+      sent.length = 0
+      yield* Contexts.createUserContext(state, {
+        proxy: Option.none(),
+        acceptInsecureCerts: false,
+        downloadsDeclared: true
+      })
+      assert.deepStrictEqual(sent, ["Target.createBrowserContext"])
+      yield* Contexts.createUserContext(state, { proxy: Option.none(), acceptInsecureCerts: false })
+      assert.deepStrictEqual(sent.slice(1), ["Target.createBrowserContext", "Browser.setDownloadBehavior"])
     })))
 
   it.effect("attributes a retired frame's download in a context created after browser-wide Allow", () =>
@@ -4352,6 +4631,7 @@ describe("CDP popup opener reservations", () => {
     const sessions = new Map<string, ProtocolClient.Session>()
     const localControl: ProtocolClient.FoldControl = {
       ...control,
+      settled: () => Effect.void,
       session: (key) => sessions.get(key),
       received: (key) => sessions.get(key)
     }

@@ -89,8 +89,8 @@ const openHelp = Effect.fn("openHelp")(function*(page: Page.Page) {
 })
 ```
 
-Subscribe after the click and the wait times out with a hint: "a popup came 12 ms before Popup.next subscribed;
-call Popup.next before the action that causes it".
+Subscribe after the click and the wait times out with a hint: "waited for a popup; a popup came 12 ms before
+Popup.next subscribed; call Popup.next before the action that causes it".
 
 Playwright emulates focus for every page. Strider doesn't by default, so on Chromium the opener stops rendering
 once the popup opens, and actions on it time out until [`page.activate`](/docs/api/browser/Page#Page.activate).
