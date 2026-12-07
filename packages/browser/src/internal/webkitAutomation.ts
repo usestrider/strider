@@ -15,7 +15,8 @@
  *   minimized and never announced: a context's process keeps its first window; the default context's announces its
  *   first window as the browser's first tab, as every backend does (Q141), and opens one more. When the first window
  *   was given a page among the launch's arguments, the process's first `createBrowsingContext` opens a window
- *   rather than take it, and that window is the anchor.
+ *   rather than take it, and that window is the anchor: the default context's first window stays its first tab, and
+ *   a context's is closed.
  * - **The port.** A browser told a port that's taken keeps running without its server, saying so on stderr; the
  *   launch tries another.
  */
@@ -669,7 +670,14 @@ const startProcess = Effect.fnUntraced(function*(
     }
     anchor = claimed
     if (tookFirst) holdNext = undefined
-    else yield* waitFor(opened, "The browser didn't list its anchor")
+    else {
+      // The first window, loading the page it was given, belongs to no page of the context: once the window the
+      // command opened is held as the anchor, it's closed, and the process lives on in the anchor
+      yield* waitFor(opened, "The browser didn't list its anchor")
+      for (const context of before.contexts) {
+        yield* run(Automation.closeBrowsingContext({ handle: context.handle }).pipe(Protocol.on(client.root)))
+      }
+    }
   }
   yield* run(Automation.hideWindowOfBrowsingContext({ handle: anchor }).pipe(Protocol.on(client.root)))
     .pipe(Effect.ignore)
