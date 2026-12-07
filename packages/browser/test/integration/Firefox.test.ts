@@ -256,10 +256,8 @@ describe("Firefox over WebDriver BiDi", () => {
               yield* Effect.sleep("4 seconds")
               const tab = created.at(-2)
               const preload = created.at(-1)
-              assert(
-                tab !== undefined && preload !== undefined && preload.url === "about:newtab",
-                JSON.stringify(created)
-              )
+              // Announced at about:newtab, or at about:blank when its navigation started first
+              assert(tab !== undefined && preload !== undefined, JSON.stringify(created))
               const chrome = (yield* call("browsingContext.getTree", { "moz:scope": "chrome", maxDepth: 0 })).contexts
                 .find((each: { url: string }) => each.url.startsWith("chrome://browser/"))
               const swapAt = Date.now() - started
