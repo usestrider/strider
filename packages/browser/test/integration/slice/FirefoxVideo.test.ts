@@ -11,6 +11,7 @@ import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
+import * as Scope from "effect/Scope"
 import { execFileSync } from "node:child_process"
 import * as fs from "node:fs"
 import * as os from "node:os"
@@ -114,6 +115,26 @@ describe("Firefox video file", () => {
           yield* Effect.sleep("800 millis")
           yield* page.close()
           yield* settlesReadable(recording.file, "Page closed inside the scope")
+        }),
+      60_000
+    )
+
+    it.effect(
+      "finishes the file when its user context is removed with its pages",
+      () =>
+        Effect.gen(function*() {
+          const target = path.join(yield* directory, "context-closed.webm")
+          const contextScope = yield* Scope.make()
+          yield* Effect.addFinalizer(() => Scope.close(contextScope, Exit.void))
+          const context = yield* Browser.newContext().pipe(Scope.provide(contextScope))
+          const page = yield* context.newPage
+          yield* page.goto(drawing, { waitUntil: "load" })
+          const recording = yield* page.capability(Capability.Video, { path: target })
+          yield* Effect.sleep("800 millis")
+          yield* Scope.close(contextScope, Exit.void)
+          const file = yield* recording.file.pipe(Effect.timeoutOption("5 seconds"))
+          assert(Option.isSome(file), "Removing the user context left its recording unsettled")
+          assert.isUndefined(probe(file.value).unreadable)
         }),
       60_000
     )

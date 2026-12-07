@@ -11,6 +11,7 @@ import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
+import * as FileSystem from "effect/FileSystem"
 import * as Headers from "effect/http/Headers"
 import * as Logger from "effect/Logger"
 import * as Option from "effect/Option"
@@ -19,6 +20,7 @@ import * as Schema from "effect/Schema"
 import * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
 import * as TestClock from "effect/testing/TestClock"
+import { readFileSync } from "node:fs"
 import * as BrowsingContext from "../src/bidi-protocol/BrowsingContext.ts"
 import * as Script from "../src/bidi-protocol/Script.ts"
 import * as Deadline from "../src/Deadline.ts"
@@ -137,6 +139,87 @@ const errorNavigation = (
 }
 
 describe("BidiAdapter state", () => {
+  it.effect("keeps a stopped recording when the connection ends during the file read", () =>
+    Effect.gen(function*() {
+      const reading = yield* Deferred.make<void>()
+      const resume = yield* Deferred.make<void>()
+      const { state: original, page } = yield* withPage({
+        "browsingContext.startScreencast": { screencast: "video" },
+        "browsingContext.stopScreencast": { path: "/video.webm" }
+      })
+      const state = {
+        ...original,
+        fileSystem: FileSystem.makeNoop({
+          stream: () =>
+            Stream.fromEffect(Effect.gen(function*() {
+              yield* Deferred.succeed(reading, undefined)
+              yield* Deferred.await(resume)
+              return readFileSync(new URL("./fixtures/firefox-video-with-frames.webm", import.meta.url))
+            }))
+        })
+      }
+      const file = yield* Capture.video(state, page.id, {
+        directory: Option.some("/"),
+        size: Option.none(),
+        fps: Option.none()
+      })
+      const stop = yield* Capture.stopScreencasts(state).pipe(Effect.forkChild)
+      yield* Deferred.await(reading)
+      Capture.screencastsLost(state)
+      yield* Deferred.succeed(resume, undefined)
+      yield* Fiber.join(stop)
+      assert.deepStrictEqual(yield* Effect.exit(file), Exit.succeed("/video.webm"))
+    }))
+
+  it.effect("does not mistake a TrackUID for a frame in a header-only recording", () =>
+    Effect.gen(function*() {
+      // Firefox 158 output from stopping before the first frame. TrackUID is a four-byte integer, not an
+      // element ID: choosing this valid UID must not make a file with no Cluster look like it has a frame.
+      const header = readFileSync(new URL("./fixtures/firefox-video-no-frame.webm", import.meta.url))
+      assert.deepStrictEqual(Array.from(header.subarray(176, 179)), [0x73, 0xc5, 0x84])
+      header.set([0x1f, 0x43, 0xb6, 0x75], 179)
+      const { state: original, page } = yield* withPage({
+        "browsingContext.startScreencast": { screencast: "video" },
+        "browsingContext.stopScreencast": { path: "/video.webm" }
+      })
+      const state = {
+        ...original,
+        fileSystem: FileSystem.makeNoop({
+          stream: () => Stream.succeed(header),
+          remove: () => Effect.void
+        })
+      }
+      const file = yield* Capture.video(state, page.id, {
+        directory: Option.some("/"),
+        size: Option.none(),
+        fps: Option.none()
+      })
+      yield* Capture.stopScreencasts(state)
+      assert.isTrue(Exit.isFailure(yield* Effect.exit(file)))
+    }))
+
+  it.effect("rejects a screencast stop that reports an encoder error", () =>
+    Effect.gen(function*() {
+      const { state: original, page } = yield* withPage({
+        "browsingContext.startScreencast": { screencast: "video" },
+        "browsingContext.stopScreencast": { path: "/video.webm", error: "Encoder failed" }
+      })
+      const state = {
+        ...original,
+        fileSystem: FileSystem.makeNoop({
+          stream: () =>
+            Stream.succeed(readFileSync(new URL("./fixtures/firefox-video-with-frames.webm", import.meta.url)))
+        })
+      }
+      const file = yield* Capture.video(state, page.id, {
+        directory: Option.some("/"),
+        size: Option.none(),
+        fps: Option.none()
+      })
+      yield* Capture.stopScreencasts(state)
+      assert.isTrue(Exit.isFailure(yield* Effect.exit(file)))
+    }))
+
   it.effect("hides a window's blank tab when a tree rebuild precedes its create reply", () =>
     Effect.gen(function*() {
       const closed = yield* Deferred.make<void>()
