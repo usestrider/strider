@@ -254,7 +254,8 @@ export type ScreenshotOptions = ScreenshotFormat & {
   /**
    * What to capture: `"viewport"`, `"fullPage"`, `{ clip }`, a rectangle of the page in CSS pixels, or
    * `{ element }`, the one element a locator matches. A clip or an element is captured beyond the viewport if
-   * needed, unless `beyondViewport` is `false`, never by scrolling.
+   * needed, unless `beyondViewport` is `false`, never by scrolling. A clip, or an element's box, without a positive
+   * width and height fails the capture with `InvalidInput`.
    *
    * @default "viewport"
    */
@@ -1215,9 +1216,10 @@ export interface ReadonlyPage extends ObservedPage, Locator.Queries<Locator.Read
    *
    * Arguments cross by value: undefined, null, strings, numbers (including NaN, -0, and infinities), booleans,
    * bigints, Date, RegExp, Map, and Set retain their types recursively inside arrays and objects. Objects copy
-   * their own enumerable string keys, except that Firefox currently drops an own `__proto__` key.
+   * their own enumerable string keys, except that Firefox currently drops an own `__proto__` key. A function or
+   * symbol anywhere in an argument fails with `NotSerializable` at its path, such as `args[0].cb`.
    * Handles passed as arguments refer to their existing values in the same realm. These argument rules are
-   * separate from `JSHandle.Serialized`, which describes the returned value.
+   * separate from `JSHandle.Serialized`, which describes the returned value and leaves functions out.
    *
    * **Gotchas**
    *
@@ -1507,9 +1509,10 @@ export interface Page extends ReadonlyPage {
    *
    * Arguments cross by value: undefined, null, strings, numbers (including NaN, -0, and infinities), booleans,
    * bigints, Date, RegExp, Map, and Set retain their types recursively inside arrays and objects. Objects copy
-   * their own enumerable string keys, except that Firefox currently drops an own `__proto__` key.
+   * their own enumerable string keys, except that Firefox currently drops an own `__proto__` key. A function or
+   * symbol anywhere in an argument fails with `NotSerializable` at its path, such as `args[0].cb`.
    * Handles passed as arguments refer to their existing values in the same realm. These argument rules are
-   * separate from `JSHandle.Serialized`, which describes the returned value.
+   * separate from `JSHandle.Serialized`, which describes the returned value and leaves functions out.
    *
    * **Gotchas**
    *
@@ -1627,11 +1630,22 @@ export interface Page extends ReadonlyPage {
    * route, even before its headers arrive. A response that does pause selects the current routes by precedence.
    *
    * On Chromium, the cache setting is confirmed before this returns, except while a navigation is under way in
-   * the page: then it is sent before this returns, and the new document has it from its commit. On Firefox, a
-   * dedicated worker's requests still use the cache.
+   * the page or a dialog is open on it: then it is sent before this returns, and the page has it from the dialog's
+   * close, or shortly after the new document commits. A route added while the page is navigating may not keep that
+   * new document's earliest requests out of the HTTP cache, so one its first script sends can still be answered
+   * from the cache; add the route before navigating to be sure. On Firefox, a dedicated worker's requests still use
+   * the cache.
+   *
+   * On Chromium, a route added while a dialog is open, on a page with no route yet, can miss the request the
+   * page's script starts as that dialog returns, such as a `fetch` right after `alert`. Requests that start later
+   * are routed.
    *
    * On Chromium, a route that matches a cross-origin request also sees its CORS preflight, an `OPTIONS`
    * request, which Firefox and WebKit don't show. WebKit pauses only a redirect's first hop.
+   *
+   * On stock WebKit, a route doesn't see a synchronous XHR: the request goes to the network unrouted. A route
+   * whose pattern matches the URL of a `<link rel=preload>` stops the preload from loading at all, and no
+   * request, response, or failure is reported for it.
    *
    * The phase defaults to `"request"`. Response-only handlers require `{ phase: "response" }`, and
    * authentication handlers require `{ phase: "auth" }`. When options may omit the phase, the handler must

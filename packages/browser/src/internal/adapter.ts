@@ -942,6 +942,11 @@ export interface UserContextOptions {
   /** The loopback port of the context's client certificate proxy, which its HTTPS traffic must go through. */
   readonly certificateProxy?: Option.Option<number> | undefined
   readonly acceptInsecureCerts: boolean
+  /**
+   * A `Downloads` declaration for the context follows its creation, before any page can open in it, so the backend
+   * need not set the context's download behavior as it creates it.
+   */
+  readonly downloadsDeclared?: boolean | undefined
 }
 
 // ── Capabilities ──────────────────────────────────────────────────────────────────────────────────────────
@@ -1187,8 +1192,8 @@ export interface AdapterConnection {
   /** Creates a page and waits until it is ready: initialized, with the declarations in force. */
   readonly createPage: (context: UserContext.Id) => Effect.Effect<Target.NavigableId, AdapterError>
   /**
-   * Closes a page, returning once the browser has answered, or once the command is sent where the reply waits on a
-   * beforeunload prompt; its end is the page's fact, which L1 waits for.
+   * Closes a page, returning once the browser has answered; with `runBeforeUnload`, a backend whose reply waits on
+   * the beforeunload prompt returns once the command is sent. Its end is the page's fact, which L1 waits for.
    */
   readonly closePage: (page: Target.NavigableId, options: ClosePage) => Effect.Effect<void, AdapterError>
   /** Reads the viewport declaration in force, without measuring the browser window. */

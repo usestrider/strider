@@ -68,6 +68,8 @@ export interface Ingest {
   held: Array<QueuedEvent>
   heldBytes: number
   drains: Array<{ readonly target: number; readonly done: Deferred.Deferred<void> }>
+  /** Waiters for the syncs started so far to be done in the worker (`FoldControl.settled`). */
+  settles: Array<Deferred.Deferred<void>>
 }
 
 interface QueuedEvent {
@@ -199,6 +201,14 @@ export const make: (options: Options) => Effect.Effect<Ingestion, never, Scope.S
           )
         )
       },
+      settled: (session) =>
+        Effect.suspend(() => {
+          const ingest = ingests.get(session)
+          if (ingest === undefined || ingest.finished || ingest.syncs === 0) return Effect.void
+          const done = Deferred.makeUnsafe<void>()
+          ingest.settles.push(done)
+          return Deferred.await(done)
+        }),
       session: (key) => options.session(key, handling ?? handled),
       received: options.received,
       run: (effect) =>
@@ -243,7 +253,8 @@ export const make: (options: Options) => Effect.Effect<Ingestion, never, Scope.S
         lastLiveDuringSync: 0,
         held: [],
         heldBytes: 0,
-        drains: []
+        drains: [],
+        settles: []
       }
       ingests.set(session, ingest)
       live.add(ingest)
@@ -303,6 +314,11 @@ export const make: (options: Options) => Effect.Effect<Ingestion, never, Scope.S
       })
     }
 
+    const settle = (ingest: Ingest) => {
+      for (const done of ingest.settles) Deferred.doneUnsafe(done, Effect.void)
+      ingest.settles = []
+    }
+
     // The fold hears of the end first, as of any event; then subscribers and waiters do.
     const finish = Effect.fnUntraced(function*(ingest: Ingest, reason: Protocol.SessionEnded) {
       if (ingest.finished) return
@@ -317,6 +333,7 @@ export const make: (options: Options) => Effect.Effect<Ingestion, never, Scope.S
       ingest.subscribers.clear()
       for (const drain of ingest.drains) Deferred.doneUnsafe(drain.done, Effect.void)
       ingest.drains = []
+      settle(ingest)
       Deferred.doneUnsafe(ingest.ended, Effect.succeed(reason))
     })
 
@@ -422,10 +439,13 @@ export const make: (options: Options) => Effect.Effect<Ingestion, never, Scope.S
       return { value: decoded.success, codec: fold.events.get(event.method)!.Params }
     })
 
-    // A sync is done in the worker: an end that waited on the last one is delivered.
+    // A sync is done in the worker: an end that waited on the last one is delivered, and once none is left, what
+    // waits for the session to settle stops waiting.
     const syncDone = Effect.fnUntraced(function*(ingest: Ingest) {
       ingest.syncs--
-      if (ingest.syncs === 0 && ingest.endAfterSync !== undefined) yield* finish(ingest, ingest.endAfterSync)
+      if (ingest.syncs > 0) return
+      if (ingest.endAfterSync !== undefined) yield* finish(ingest, ingest.endAfterSync)
+      settle(ingest)
     })
 
     const process = Effect.fnUntraced(function*(work: Work) {

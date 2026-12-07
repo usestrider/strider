@@ -893,6 +893,105 @@ describe("ProtocolClient", () => {
       assert.strictEqual(client.session(key), undefined)
     }))
 
+  it.effect("settled waits for a session's sync to be applied, or to fail", () =>
+    Effect.gen(function*() {
+      const browser = yield* makeBrowser
+      const snapshots = new Map<string, Deferred.Deferred<void, string>>()
+      const applied: Array<string> = []
+      let control!: ProtocolClient.FoldControl
+      const client = yield* ProtocolClient.make(browser.transport, CdpWire.wire, {
+        fold: (value) => {
+          control = value
+          return {
+            events: new Map([[Target.attachedToTarget.method, Target.attachedToTarget]]),
+            apply: (_parent, _method, params) =>
+              Effect.sync(() => {
+                const key = (params as Target.AttachedToTargetParams).sessionId as string
+                const snapshot = Deferred.makeUnsafe<void, string>()
+                snapshots.set(key, snapshot)
+                control.sync(
+                  control.session(key as Protocol.SessionKey)!,
+                  Deferred.await(snapshot).pipe(
+                    Effect.as({ through: 0, apply: Effect.sync(() => void applied.push(key)) })
+                  )
+                )
+              }),
+            lost: () => Effect.void,
+            ended: () => Effect.void
+          }
+        }
+      })
+      const applies = yield* attach(browser, client, "S1")
+      const fails = yield* attach(browser, client, "S2")
+      const first = yield* control.settled(applies).pipe(Effect.forkChild)
+      const second = yield* control.settled(fails).pipe(Effect.forkChild)
+      yield* Effect.yieldNow
+      assert.isUndefined(first.pollUnsafe())
+      yield* Deferred.succeed(snapshots.get("S1")!, undefined)
+      yield* Fiber.join(first)
+      assert.deepStrictEqual(applied, ["S1"])
+      assert.isUndefined(second.pollUnsafe())
+      yield* Deferred.fail(snapshots.get("S2")!, "refused")
+      yield* Fiber.join(second)
+      assert.deepStrictEqual(applied, ["S1"])
+      // With no sync pending, it returns at once
+      yield* control.settled(applies)
+    }))
+
+  for (const outcome of ["replies", "detaches"] as const) {
+    it.effect(`settled waits for overlapping syncs when the session ${outcome}`, () =>
+      Effect.gen(function*() {
+        const browser = yield* makeBrowser
+        let control!: ProtocolClient.FoldControl
+        const applied: Array<number> = []
+        const client = yield* ProtocolClient.make(browser.transport, CdpWire.wire, {
+          fold: (value) => {
+            control = value
+            return {
+              events: new Map([[Target.attachedToTarget.method, Target.attachedToTarget]]),
+              apply: (_parent, _method, params) =>
+                Effect.sync(() => {
+                  const key = (params as Target.AttachedToTargetParams).sessionId as string
+                  const session = control.session(key as Protocol.SessionKey)!
+                  control.sync(
+                    session,
+                    session.send(Page.enable()).pipe(
+                      Effect.as({ through: 0, apply: Effect.sync(() => void applied.push(1)) })
+                    )
+                  )
+                }),
+              lost: () => Effect.void,
+              ended: () => Effect.void
+            }
+          }
+        })
+        const session = yield* attach(browser, client, "S1")
+        const first = yield* browser.next
+        const waiter = yield* control.settled(session).pipe(Effect.forkChild)
+        yield* Effect.yieldNow
+        // A further sync starts while a caller is already waiting for the first.
+        control.sync(
+          session,
+          session.send(Page.enable()).pipe(
+            Effect.as({ through: 0, apply: Effect.sync(() => void applied.push(2)) })
+          )
+        )
+        const second = yield* browser.next
+        // Finish the newer sync first. The older one's reply is still outstanding.
+        yield* browser.receive({ id: second.id, sessionId: "S1", result: {} })
+        yield* control.run(Effect.void)
+        assert.isUndefined(waiter.pollUnsafe())
+        if (outcome === "replies") {
+          yield* browser.receive({ id: first.id, sessionId: "S1", result: {} })
+        } else {
+          yield* browser.receive({ method: "Target.detachedFromTarget", params: { sessionId: "S1", targetId: "T-S1" } })
+        }
+        yield* Fiber.join(waiter)
+        assert.deepStrictEqual(applied, outcome === "replies" ? [2, 1] : [2])
+        yield* control.settled(session)
+      }))
+  }
+
   it.effect("finds the new session for a reused key while the old session waits for its sync", () =>
     Effect.gen(function*() {
       const browser = yield* makeBrowser
