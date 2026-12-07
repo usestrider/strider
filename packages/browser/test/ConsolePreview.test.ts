@@ -8,13 +8,13 @@ const number = (value: string): ConsolePreview.PreviewProperty => ({ name: "", t
 
 describe("ConsolePreview.remote", () => {
   it("renders primitives as the console prints them", () => {
-    assert.strictEqual(ConsolePreview.remote({ type: "string", value: "str" }), "str")
-    assert.strictEqual(ConsolePreview.remote({ type: "undefined" }), "undefined")
-    assert.strictEqual(ConsolePreview.remote({ type: "object", subtype: "null", value: null }), "null")
+    assert.strictEqual(ConsolePreview.remote({ type: "string", value: "str" }, "v8"), "str")
+    assert.strictEqual(ConsolePreview.remote({ type: "undefined" }, "v8"), "undefined")
+    assert.strictEqual(ConsolePreview.remote({ type: "object", subtype: "null", value: null }, "v8"), "null")
     // CDP sends -0 as unserializable, WebKit as 0 described as -0
-    assert.strictEqual(ConsolePreview.remote({ type: "number", unserializableValue: "-0" }), "-0")
-    assert.strictEqual(ConsolePreview.remote({ type: "number", value: 0, description: "-0" }), "-0")
-    assert.strictEqual(ConsolePreview.remote({ type: "bigint", description: "1n" }), "1n")
+    assert.strictEqual(ConsolePreview.remote({ type: "number", unserializableValue: "-0" }, "v8"), "-0")
+    assert.strictEqual(ConsolePreview.remote({ type: "number", value: 0, description: "-0" }, "v8"), "-0")
+    assert.strictEqual(ConsolePreview.remote({ type: "bigint", description: "1n" }, "v8"), "1n")
   })
 
   it("renders a sparse array's holes, trailing ones included, and an overflow", () => {
@@ -26,7 +26,7 @@ describe("ConsolePreview.remote", () => {
         className: "Array",
         description: "Array(13)",
         preview: { type: "object", subtype: "array", overflow: false, properties }
-      }),
+      }, "v8"),
       "[empty, 1, empty x 8, 2, empty x 2]"
     )
     // WebKit says the length in `size`
@@ -37,7 +37,7 @@ describe("ConsolePreview.remote", () => {
         description: "Array",
         size: 3,
         preview: { type: "object", overflow: true, properties: [{ ...number("1"), name: "0" }] }
-      }),
+      }, "v8"),
       "[1, …]"
     )
   })
@@ -59,15 +59,15 @@ describe("ConsolePreview.remote", () => {
       ]
     }
     assert.strictEqual(
-      ConsolePreview.remote({ type: "object", className: "Object", description: "Object", preview }),
+      ConsolePreview.remote({ type: "object", className: "Object", description: "Object", preview }, "v8"),
       "{s: 'x', f: Function, a: Array(2), n: div#d.c.e, …}"
     )
     assert.strictEqual(
-      ConsolePreview.remote({ type: "object", className: "Foo", description: "Foo", preview }),
+      ConsolePreview.remote({ type: "object", className: "Foo", description: "Foo", preview }, "v8"),
       "Foo"
     )
     assert.strictEqual(
-      ConsolePreview.remote({ type: "object", subtype: "node", description: "#text \"t\"" }),
+      ConsolePreview.remote({ type: "object", subtype: "node", description: "#text \"t\"" }, "v8"),
       "#text"
     )
   })
@@ -85,20 +85,86 @@ describe("ConsolePreview.remote", () => {
           subtype: "array",
           properties: [{ name: "0", type: "object", subtype: "error", value: description }]
         }
-      }),
+      }, "v8"),
       `[${description}]`
+    )
+  })
+
+  it("removes only lines in V8's frame syntax, the frame kinds V8 writes included", () => {
+    const error = (description: string) =>
+      ConsolePreview.remote({ type: "object", subtype: "error", className: "Error", description }, "v8")
+    assert.strictEqual(
+      error(
+        "Error: boom\n    at new F (http://x/a.js:1:2)\n    at async g (file:///a.js:3:4)\n    at Array.map (<anonymous>)" +
+          "\n    at h (native)\n    at async Promise.all (index 0)\n    at eval (eval at f (http://x/a.js:1:2), <anonymous>:1:1)" +
+          "\n    at <anonymous>:1:5"
+      ),
+      "Error: boom"
+    )
+    // A message line that starts as a frame does but names no location stays. V8 writes the message's lines from
+    // the first such line twice: once ending the message, once starting the stack (Chromium 155's description of
+    // `new Error("boom\n    at message text")`)
+    assert.strictEqual(
+      error("Error: boom\n    at message text\n    at message text\n    at <anonymous>:1:20"),
+      "Error: boom\n    at message text"
+    )
+    assert.strictEqual(
+      error("Error: boom\n    at a\nb\n    at a\nb\n    at f (http://x/a.js:1:2)"),
+      "Error: boom\n    at a\nb"
+    )
+    // A stack that repeats a frame, as recursion does, is still frames alone
+    assert.strictEqual(error("Error: boom\n    at f (x.js:1:2)\n    at f (x.js:1:2)"), "Error: boom")
+    // A message whose own last lines are frames, as when it embeds another error's stack, loses them
+    assert.strictEqual(
+      error("Error: boom\n    at g (x.js:5:6)\n    at g (x.js:5:6)\n    at f (x.js:1:2)"),
+      "Error: boom"
+    )
+  })
+
+  it("removes a frame V8 cut short in a nested description only when it has begun one", () => {
+    const nested = (value: string) =>
+      ConsolePreview.remote({
+        type: "object",
+        subtype: "array",
+        description: "Array(1)",
+        preview: {
+          type: "object",
+          subtype: "array",
+          properties: [{ name: "0", type: "object", subtype: "error", value }]
+        }
+      }, "v8")
+    assert.strictEqual(nested("Error: boom\n    at f (http://x/a.js:1:2)\n    at http://x/a…"), "[Error: boom]")
+    assert.strictEqual(nested("Error: boom\n    at …"), "[Error: boom\n    at …]")
+    assert.strictEqual(nested("Error: boom\n   …"), "[Error: boom\n   …]")
+    // A top-level description is never abbreviated, so its last line is the message's
+    assert.strictEqual(
+      ConsolePreview.remote({ type: "object", subtype: "error", description: "Error: boom\n    at http://x/a…" }, "v8"),
+      "Error: boom\n    at http://x/a…"
+    )
+  })
+
+  it("leaves WebKit's error descriptions, which have no stack, as they are", () => {
+    assert.strictEqual(
+      ConsolePreview.remote(
+        { type: "object", subtype: "error", description: "Error: boom\n    at http://x/a.js:1:2" },
+        "webkit"
+      ),
+      "Error: boom\n    at http://x/a.js:1:2"
     )
   })
 
   it("renders an Error as its name and whole message, without V8's stack, nested ones included", () => {
     const stack = "Error: boom\nsecond line\n    at f (http://x/a.js:1:2)\n    at http://x/a.js:3:4"
     assert.strictEqual(
-      ConsolePreview.remote({ type: "object", subtype: "error", className: "Error", description: stack }),
+      ConsolePreview.remote({ type: "object", subtype: "error", className: "Error", description: stack }, "v8"),
       "Error: boom\nsecond line"
     )
     // WebKit's description has no stack
     assert.strictEqual(
-      ConsolePreview.remote({ type: "object", subtype: "error", className: "Error", description: "Error: boom" }),
+      ConsolePreview.remote(
+        { type: "object", subtype: "error", className: "Error", description: "Error: boom" },
+        "webkit"
+      ),
       "Error: boom"
     )
     // V8 abbreviates a nested description with `…`, which can cut a frame's line short
@@ -115,7 +181,7 @@ describe("ConsolePreview.remote", () => {
         className: "Array",
         description: "Array(1)",
         preview: { type: "object", subtype: "array", overflow: false, properties: [error(stack)] }
-      }),
+      }, "v8"),
       "[Error: boom\nsecond line]"
     )
     assert.strictEqual(
@@ -131,8 +197,8 @@ describe("ConsolePreview.remote", () => {
             name: "b"
           }]
         }
-      }),
-      "{a: TypeError: a, b: Error: b}"
+      }, "v8"),
+      "{a: TypeError: a\n  …, b: Error: b}"
     )
     assert.strictEqual(
       ConsolePreview.remote({
@@ -146,7 +212,7 @@ describe("ConsolePreview.remote", () => {
           overflow: false,
           entries: [{ value: { type: "object", subtype: "error", description: "RangeError: c\n    at g (x:1:1)" } }]
         }
-      }),
+      }, "v8"),
       "Set(1) {RangeError: c}"
     )
   })

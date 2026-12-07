@@ -92,7 +92,7 @@ const consoleMessage = (
     message: new ConsoleMessage.ConsoleMessage({
       level: Kit.consoleLevel(message.level),
       text: message.parameters !== undefined && message.parameters.length > 0
-        ? ConsoleFormat.format(message.parameters.map(Kit.argumentOf))
+        ? ConsoleFormat.format(message.parameters.map(Kit.argumentOf("webkit")))
         : message.text,
       location: stackTrace.length > 0 ? Kit.topLocation(stackTrace) : messageLocation(message),
       stackTrace,

@@ -422,7 +422,7 @@ export const evaluate = Effect.fnUntraced(function*(
       }
       if (reply.wasThrown === true) {
         const thrown = reply.result
-        const text = thrown.description ?? Kit.textOf(thrown)
+        const text = thrown.description ?? Kit.textOf(thrown, "webkit")
         return {
           _tag: "Exception",
           text,
@@ -515,7 +515,7 @@ export const encodeImage = Effect.fnUntraced(function*(
     })
   )
   if (reply.wasThrown === true || typeof reply.result.value !== "string") {
-    const reason = reply.result.description ?? Kit.textOf(reply.result)
+    const reason = reply.result.description ?? Kit.textOf(reply.result, "webkit")
     return yield* Effect.fail(
       Kit.unsupported(capability, `stock WebKit couldn't encode ${type} in the page: ${reason}`)
     )

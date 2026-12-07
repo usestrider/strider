@@ -79,29 +79,67 @@ const element = (name: string, id: string | undefined, classes: string | undefin
   (classes ?? "").split(/\s+/).filter((each) => each !== "").map((each) => `.${each}`).join("")
 
 /**
- * An error's description without its stack. V8 describes an error as its stack, `Name: message` and then a line for
- * each frame (`    at …`), and inside a preview abbreviates the description with `…`, which can cut a frame's line
- * short. WebKit's description has no stack.
+ * The engine whose remote objects a preview reads: V8's, which CDP sends, describes an error as its stack, and
+ * WebKit's as its name and message alone.
  */
-const withoutStack = (description: string) =>
-  description.replace(/(?:\n {4}at .*)*(?:\n {4}at .*|\n {0,4}(?:at?)?…)$/, "")
+export type Engine = "v8" | "webkit"
+
+/**
+ * Where a V8 stack frame ends: `url:line:col`, `<anonymous>` for a script with no URL, `native`, or `index n` for an
+ * element of `Promise.all`. An `eval` frame names its origin first (`eval at f (url:1:2), <anonymous>:1:1`).
+ */
+const location = String.raw`(?:[^\s()]+:\d+:\d+|<anonymous>|native|index \d+)`
+
+/** One line of V8's stack syntax: `    at f (location)` or `    at location`. */
+const frame = String.raw`\n {4}at (?:[^\n]* \()?(?:[^\n]*, )?${location}\)?`
+
+/** Frames at the end of a description, and a description's tail that is frames alone. */
+const frames = new RegExp(String.raw`(?:${frame})+$`)
+const onlyFrames = new RegExp(String.raw`^(?:${frame})*$`)
+
+/** A frame's line V8 cut short when it abbreviated a description with `…`, once the line has begun a frame. */
+const cutFrame = /\n {4}at [^\n]+…$/
+
+/**
+ * An error's name and message from V8's description of it. V8 writes `Name: message` and then the error's stack from
+ * its first line that starts `    at `, which is a frame unless the message has such a line of its own: then the
+ * message's lines from there on come twice, once ending the message and once starting the stack, before the frames.
+ * So the message ends where what follows its first such line repeats and only frames come after; a message whose own
+ * last lines are frames loses them. Inside a preview, V8 abbreviates a description to 100 characters with `…`, which
+ * can cut a frame's line short.
+ */
+const v8Message = (description: string, abbreviated: boolean): string => {
+  const whole = abbreviated ? description.replace(cutFrame, "") : description
+  const start = whole.indexOf("\n    at ")
+  if (start === -1) return whole
+  const tail = whole.slice(start)
+  for (let repeat = 0; repeat !== -1 && 2 * repeat <= tail.length; repeat = tail.indexOf("\n    at ", repeat + 1)) {
+    const lines = tail.slice(0, repeat)
+    if (tail.startsWith(lines, repeat) && onlyFrames.test(tail.slice(2 * repeat))) return whole.slice(0, start) + lines
+  }
+  return whole.replace(frames, "")
+}
+
+/** An error's description as its name and message. WebKit's description is that already, with no stack. */
+const errorText = (description: string, engine: Engine, abbreviated: boolean) =>
+  engine === "webkit" ? description : v8Message(description, abbreviated)
 
 const holes = (count: number) => count === 1 ? ["empty"] : count > 1 ? [`empty x ${count}`] : []
 
 /** A value inside a preview: a string quoted, an object as its class. */
-const nested = (property: PreviewProperty): string => {
+const nested = (property: PreviewProperty, engine: Engine): string => {
   if (property.type === "string") return quote(property.value ?? "")
   if (property.type === "function") return "Function"
   if (property.type !== "object") return property.value ?? property.type
   if (property.subtype === "null") return "null"
   const text = property.value ?? property.valuePreview?.description ?? "Object"
-  if (property.subtype === "error") return withoutStack(text)
+  if (property.subtype === "error") return errorText(text, engine, true)
   if (property.subtype === "array") return sized(text, property.valuePreview?.size)
   return property.subtype === "node" ? nodeName(text) : text
 }
 
 /** A map's or set's key or value, which CDP and WebKit give as a preview of its own. */
-const entry = (preview: Preview): string =>
+const entry = (preview: Preview, engine: Engine): string =>
   preview.type === "string"
     ? quote(preview.description ?? "")
     : preview.type === "function"
@@ -111,10 +149,10 @@ const entry = (preview: Preview): string =>
     : preview.subtype === "null"
     ? "null"
     : preview.subtype === "error"
-    ? withoutStack(preview.description ?? "Error")
+    ? errorText(preview.description ?? "Error", engine, true)
     : preview.description ?? preview.type
 
-const array = (preview: Preview, length: number | undefined): string => {
+const array = (preview: Preview, length: number | undefined, engine: Engine): string => {
   const indexed = (preview.properties ?? [])
     .map((property) => ({ index: Number(property.name), property }))
     .filter(({ index }) => Number.isInteger(index) && index >= 0)
@@ -122,7 +160,7 @@ const array = (preview: Preview, length: number | undefined): string => {
   const tokens: Array<string> = []
   let last = -1
   for (const { index, property } of indexed) {
-    tokens.push(...holes(index - last - 1), nested(property))
+    tokens.push(...holes(index - last - 1), nested(property, engine))
     last = index
   }
   if (preview.overflow === true) tokens.push("…")
@@ -133,8 +171,8 @@ const array = (preview: Preview, length: number | undefined): string => {
 const braces = (tokens: ReadonlyArray<string>, overflow: boolean) =>
   `{${[...tokens, ...(overflow ? ["…"] : [])].join(", ")}}`
 
-/** A CDP or WebKit argument's text. */
-export const remote = (value: Remote): string => {
+/** A CDP or WebKit argument's text, from the remote object the engine describes. */
+export const remote = (value: Remote, engine: Engine): string => {
   switch (value.type) {
     case "string":
       return String(value.value)
@@ -153,19 +191,19 @@ export const remote = (value: Remote): string => {
   const description = value.description ?? value.className ?? "Object"
   const preview = value.preview
   if (value.subtype === "node") return nodeName(description)
-  if (value.subtype === "error") return withoutStack(description)
+  if (value.subtype === "error") return errorText(description, engine, false)
   if (preview === undefined) return description
-  if (value.subtype === "array") return array(preview, sizeOf(description, value.size ?? preview.size))
+  if (value.subtype === "array") return array(preview, sizeOf(description, value.size ?? preview.size), engine)
   if (value.subtype === "map" || value.subtype === "set") {
     const name = sized(description, value.size ?? preview.size)
     const tokens = (preview.entries ?? []).map((each) =>
-      each.key === undefined ? entry(each.value) : `${entry(each.key)} => ${entry(each.value)}`
+      each.key === undefined ? entry(each.value, engine) : `${entry(each.key, engine)} => ${entry(each.value, engine)}`
     )
     return `${name} ${braces(tokens, preview.overflow === true)}`
   }
   if (value.className === "Object" && value.subtype === undefined) {
     return braces(
-      (preview.properties ?? []).map((property) => `${property.name}: ${nested(property)}`),
+      (preview.properties ?? []).map((property) => `${property.name}: ${nested(property, engine)}`),
       preview.overflow === true
     )
   }

@@ -771,12 +771,16 @@ export const consoleMethod = (type: string | undefined, level: string = type ?? 
 /** A console argument as CDP and WebKit describe one: a `Runtime.RemoteObject`. */
 export type RemoteObject = ConsolePreview.Remote
 
-/** A remote object's text, as the console prints it: an object as a preview of its value. */
-export const textOf = (value: RemoteObject): string => ConsolePreview.remote(value)
+/**
+ * A remote object's text, as the console prints it: an object as a preview of its value, read as the engine that
+ * described it (V8's for CDP, WebKit's).
+ */
+export const textOf = (value: RemoteObject, engine: ConsolePreview.Engine): string =>
+  ConsolePreview.remote(value, engine)
 
 /** A console argument, for the Console Standard's formatter (QUIRKS.md, Q33). */
-export const argumentOf = (value: RemoteObject): ConsoleFormat.Argument => ({
-  text: textOf(value),
+export const argumentOf = (engine: ConsolePreview.Engine) => (value: RemoteObject): ConsoleFormat.Argument => ({
+  text: textOf(value, engine),
   value: value.type === "string" || value.type === "number"
     ? (typeof value.value === "string" || typeof value.value === "number" ? value.value : undefined) ??
       (value.unserializableValue === undefined ? undefined : Number(value.unserializableValue))

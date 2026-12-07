@@ -317,7 +317,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         args,
         message: new ConsoleMessage.ConsoleMessage({
           level: Kit.consoleLevel(params.type),
-          text: ConsoleFormat.format(params.args.map(Kit.argumentOf)),
+          text: ConsoleFormat.format(params.args.map(Kit.argumentOf("v8"))),
           location: Kit.topLocation(stackTrace),
           stackTrace,
           origin: realm.frame !== undefined
