@@ -312,6 +312,35 @@ describe("CDP events after a locally answered request", () => {
       assert.strictEqual(state.obligations.size, 0)
     }).pipe(Effect.scoped))
 
+  it.effect("releases an undecided favicon pause when its Network event is lost", () =>
+    Effect.gen(function*() {
+      const { state, target: pageTarget } = yield* withPage()
+      // Pageless targets resynchronize without a frame snapshot. A dropped Network event cannot be replayed.
+      const target = { ...pageTarget, kind: "service_worker" as const }
+      state.targets.set(session, target)
+      const syncs: Array<Effect.Effect<ProtocolClient.Synced, unknown>> = []
+      Object.assign(state, {
+        control: {
+          ...control,
+          sync: (_session: ProtocolClient.Session, sync: Effect.Effect<ProtocolClient.Synced, unknown>) =>
+            syncs.push(sync)
+        }
+      })
+      const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
+      handlers.apply("Fetch.requestPaused", {
+        requestId: "F1",
+        networkId: "R1",
+        resourceType: "Fetch",
+        request: sent(`${origin}/favicon.ico`).request
+      }, { state, target, received: 0 })
+      assert.strictEqual(state.undecidedPauses.size, 1)
+      // Ingestion drops queued events on overflow and calls this hook before resynchronizing the session.
+      Targets.lost(state, session)
+      for (const sync of syncs) yield* (yield* sync).apply
+      yield* state.buffer.flush
+      assert.strictEqual(state.undecidedPauses.size, 0)
+    }).pipe(Effect.scoped))
+
   for (
     const [whose, type, initiator] of [
       ["the browser's own site icon", "Other", "other"],
