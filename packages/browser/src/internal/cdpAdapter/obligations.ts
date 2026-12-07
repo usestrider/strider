@@ -345,7 +345,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         id: obligation,
         prompt,
         target,
-        beforeUnload: params.type === "beforeunload"
+        beforeUnload: params.type === "beforeunload",
+        frame: frameOf(state, params.frameId)
       })
       state.buffer.emit({
         _tag: "ObligationOpened",
@@ -572,12 +573,19 @@ export const resolve = Effect.fnUntraced(
           }).pipe(on)
         )
         // Chromium closes a refused beforeunload prompt before its close or navigation attempt has ended: that ends
-        // when the renderer's beforeunload answer reaches the browser, and until then the browser folds a new close
-        // or navigation into the attempt, so it never prompts and never happens. The renderer sends that answer
-        // before it can run a command of this session, on the same ordered channel, so this command's reply comes
-        // back only once the attempt has ended and the page takes the next close or navigation.
+        // when the beforeunload answer of the frame that opened the prompt reaches the browser, and until then the
+        // browser folds a new close or navigation into the attempt, so it never prompts and never happens. The
+        // frame's renderer sends that answer before it can run a command of the session that owns the frame, on the
+        // same ordered channel, so this command's reply comes back only once the refusal has ended the attempt. The
+        // prompt is answered on the page's session, which for a frame out of process is another renderer's.
         if (obligation.beforeUnload && decision._tag === "Dismiss") {
-          yield* Kit.protocol(Runtime.getIsolateId().pipe(on))
+          const frame = obligation.frame
+          // A frame the adapter never saw has no session to order against
+          if (frame === undefined) return yield* Effect.fail(Kit.foreign(obligation.prompt))
+          // Chromium treats a frame removed before its answer as letting the close go on, which doesn't end the
+          // attempt the refusal was for, so a removed frame confirms nothing
+          if (frame.removed) return yield* Effect.fail(Kit.ended({ _tag: "Frame", id: frame.id }))
+          yield* Kit.protocol(Runtime.getIsolateId().pipe(Protocol.on(frame.owner.session)))
         }
         return
       }

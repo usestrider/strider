@@ -391,6 +391,11 @@ export type ObligationEntry =
     readonly prompt: Dialog.PromptId
     readonly target: TargetEntry
     readonly beforeUnload: boolean
+    /**
+     * The frame whose document opened the prompt, when the adapter knows it. Chromium reports every prompt on the
+     * page's session, but the frame's renderer, out of process or not, is the one that answers `beforeunload`.
+     */
+    readonly frame: FrameEntry | undefined
   }
   | {
     readonly _tag: "FileChooser"

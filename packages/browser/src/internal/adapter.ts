@@ -1266,7 +1266,8 @@ export interface AdapterConnection {
   // Obligations and declarations
   /**
    * Sends a decision for an obligation. A `Dismiss` of a `beforeunload` prompt returns once the browser has ended the
-   * close or navigation the prompt held, so the page takes the next one.
+   * close or navigation the prompt held, so the page takes the next one, whichever of the page's frames opened it;
+   * it fails if that frame is removed first, since its removal doesn't end the attempt as refused.
    */
   readonly resolve: (obligation: ObligationId, decision: Decision) => Effect.Effect<void, AdapterError>
   /** Registers a declaration for the scope: applied to every target in scope before this returns, and to new targets before their scripts run. */
