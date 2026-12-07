@@ -227,6 +227,7 @@ export const capabilities = (
       entry("permissions.anyOrigin", "supported"),
       entry("interception.responseBody", "supported"),
       entry("interception.responseFulfill", "supported"),
+      entry("interception.fulfillCharset", "supported"),
       entry("interception.responseHeaders", "supported"),
       entry("interception.continueUrl", "supported"),
       entry("interception.abortReason", "supported"),

@@ -101,6 +101,11 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
         "WebKit's Network.getResponseBody has no content for a response paused there"
       ]),
       entry("interception.responseFulfill", "supported"),
+      entry("interception.fulfillCharset", "partial", [
+        "a fulfilled response's text decodes in the page's default encoding unless the body declares its own, as " +
+        "with <meta charset>: WebKit's interception takes a MIME type with no parameters and ignores the charset in " +
+        "Content-Type"
+      ]),
       entry("interception.responseHeaders", "unsupported", [
         "WebKit's Network.getResponseBody has no content for a response paused there, so it can't send it on with " +
         "new headers"
