@@ -137,6 +137,16 @@ other pages are.
 **On CDP, popups are paused browser-wide or not at all.** Only auto-attach pauses a target before its scripts run.
 Discovering targets and attaching on `targetCreated` comes too late, so pausing per opener isn't possible.
 
+**On CDP, Strider stays attached to a service worker until its version is redundant.** Chromium never ends a
+service worker a session is attached to, and that session is what carries the worker's routes, network events,
+console, and evaluation. So the adapter keeps it while the worker can still be used, and detaches once the worker's
+own `statechange` reports it redundant (unregistered with no page left to control, or replaced by a newer version);
+Chromium then ends it, and `closed` follows its `Target.targetDestroyed`. Chromium sends no protocol event for the
+change, and its `ServiceWorker` domain exists only on page sessions, so the worker reports it through a binding, from
+a listener installed before its script where the worker attaches paused. Rejected: detaching from every service worker
+on discovery, as Puppeteer does, which gives up routing and events for them; watching from page sessions, which
+costs every page and misses a context with none left; a pending evaluation, which a command timeout ends.
+
 **Stock WebKit is driven over its inspector socket, by a client of our own.** Rejected:
 
 - `WebKitWebDriver` as a go-between: one more process, with no events and nothing the socket can't do.

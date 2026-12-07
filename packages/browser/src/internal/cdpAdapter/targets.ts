@@ -530,10 +530,20 @@ const workerGate = Effect.fnUntraced(function*(state: State, target: TargetEntry
   // A shared worker's main script is held until its `Fetch.enable` has its reply, and no longer: the worker's other
   // commands are answered only once it runs, which it can't before its script is fetched
   const written = Effect.sync(() => interceptsWritten(target))
+  const service = target.kind === "service_worker"
   yield* Effect.all([
     Runtime.enable().pipe(on),
     Log.enable().pipe(on),
     Network.enable({}).pipe(on),
+    // A service worker reports its version turning redundant through a binding (`watchRedundant`). One waiting for
+    // the debugger pauses before its script, where the watch is installed ahead of the script's own listeners.
+    ...(service ? [Runtime.addBinding({ name: redundantBinding }).pipe(on)] : []),
+    ...(service && waiting
+      ? [
+        Debugger.enable({}).pipe(on),
+        Debugger.setInstrumentationBreakpoint({ instrumentation: "beforeScriptExecution" }).pipe(on)
+      ]
+      : []),
     ...(pageless(target)
       ? configureWorker(state, target, (command) => command.pipe(on, Effect.asVoid), written)
       : [workerCache(state, target, (command) => command.pipe(on, Effect.asVoid))]),
@@ -542,32 +552,34 @@ const workerGate = Effect.fnUntraced(function*(state: State, target: TargetEntry
     concurrency: "unbounded",
     discard: true
   }).pipe(Effect.ensuring(written), Effect.ignore)
-  if (target.kind === "service_worker") yield* Effect.forkIn(releaseWhenRedundant(state, target), state.cleanupScope)
+  // A worker already running when attached has run its script: the watch goes in after the script's listeners
+  if (service && !waiting) yield* Runtime.evaluate({ expression: watchRedundant }).pipe(on, Effect.ignore)
   return { through: 0, apply: Effect.void } satisfies ProtocolClient.Synced
 })
 
-// Resolves once the service worker's own version is redundant: unregistered with no page left to control, or
-// replaced by a newer version
-const whenRedundant = "new Promise((resolve) => { const version = self.serviceWorker; " +
-  "const check = () => { if (version.state === 'redundant') resolve(); }; " +
-  "version.addEventListener('statechange', check); check(); })"
-
 // Chromium doesn't end a service worker while a session is attached to it, even once its version is redundant and
-// nothing can use it again: Strider lets go of the worker then, and Chromium ends it at once (recorded on
-// Chromium 155). The worker's realm ends when Chromium destroys its target, not when Strider detaches (`ended`).
-// A worker that still controls a page isn't redundant, so it stays attached.
-const releaseWhenRedundant = (state: State, target: TargetEntry) =>
-  Runtime.evaluate({ expression: whenRedundant, awaitPromise: true }).pipe(
-    Protocol.on(target.session),
-    Effect.andThen(Effect.suspend(() => {
-      if (target.ended || target.session.key === undefined) return Effect.void
-      target.released = true
-      return Target.detachFromTarget({ sessionId: Target.SessionID.make(target.session.key) }).pipe(
-        Protocol.on(state.root())
-      )
-    })),
-    Effect.ignore
+// nothing can use it again, and it sends no protocol event when the version turns redundant (recorded on
+// Chromium 155). The worker's own `statechange` says so: unregistered with no page left to control, or replaced by a
+// newer version. A listener reports it through a binding, which keeps no command pending, and Strider then lets go
+// of the worker, which Chromium ends at once. The worker's realm ends when Chromium destroys its target, not when
+// Strider detaches (`ended`). A worker that still controls a page isn't redundant, so it stays attached.
+const redundantBinding = "__striderServiceWorkerRedundant"
+
+// Installed before the worker's script where it can be, so the script's own listeners, which may stop the event's
+// propagation, come after it. The binding's global is removed once the listener holds it.
+const watchRedundant = `(() => { const report = self.${redundantBinding}; delete self.${redundantBinding}; ` +
+  "const version = self.serviceWorker; const check = () => { if (version.state !== 'redundant') return; " +
+  "version.removeEventListener('statechange', check); report(''); }; " +
+  "version.addEventListener('statechange', check); check(); })()"
+
+/** A service worker's version turned redundant: Strider detaches from it so Chromium can end it. */
+const releaseRedundant = (state: State, target: TargetEntry) => {
+  if (target.ended || target.released === true || target.session.key === undefined) return
+  target.released = true
+  state.buffer.later(
+    Target.detachFromTarget({ sessionId: Target.SessionID.make(target.session.key) }).pipe(Protocol.on(state.root()))
   )
+}
 
 // Ordinary contexts share the original gates. Only an opted-in context gets own gate properties.
 ContextEntry.prototype.gate = gate
@@ -652,10 +664,21 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       if (target?.released === true) target.released = false
     })
     // A dedicated worker paused before its first script by its gate's breakpoint: its init scripts run, and it
-    // goes on
+    // goes on. A service worker paused there gets its redundancy watch.
     .on(Debugger.paused, (params, { state, target }) => {
-      if (target === undefined || target.kind !== "worker" || params.reason !== "instrumentation") return
+      if (target === undefined || params.reason !== "instrumentation") return
       const on = Protocol.on(target.session)
+      if (target.kind === "service_worker") {
+        state.buffer.later(
+          Effect.all([
+            Runtime.evaluate({ expression: watchRedundant }).pipe(on, Effect.ignore),
+            Debugger.resume({}).pipe(on),
+            Debugger.disable().pipe(on)
+          ], { discard: true })
+        )
+        return
+      }
+      if (target.kind !== "worker") return
       const bundle = target.page === undefined
         ? Option.none<string>()
         : state.registry.workerBundle(placement(target.page))
@@ -667,6 +690,9 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           Debugger.disable().pipe(on)
         ], { discard: true }).pipe(Effect.ensuring(Effect.sync(() => release(target))))
       )
+    })
+    .on(Runtime.bindingCalled, (params, { state, target }) => {
+      if (params.name === redundantBinding && target?.kind === "service_worker") releaseRedundant(state, target)
     })
     // A dedicated worker's script has loaded: evaluations held for it go out
     .on(Inspector.workerScriptLoaded, (_params, { target }) => {
