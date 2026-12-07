@@ -2,8 +2,10 @@
  * Captures on BiDi: screenshots, PDFs, and a video, which Firefox writes as a WebM file in the directory it is
  * given, or else where the page's context downloads to.
  */
+import * as Cause from "effect/Cause"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
+import * as Exit from "effect/Exit"
 import type * as FileSystem from "effect/FileSystem"
 import * as Option from "effect/Option"
 import * as Stream from "effect/Stream"
@@ -14,6 +16,7 @@ import type * as L1Target from "../../Target.ts"
 import * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import { navigableById, type ScreencastEntry, type State } from "./state.ts"
+import * as Webm from "./webm.ts"
 
 export const screenshot = Effect.fnUntraced(
   function*(state: State, id: L1Target.NavigableId, options: Adapter.ScreenshotOptions) {
@@ -173,45 +176,39 @@ export const pdf = Effect.fnUntraced(function*(state: State, id: L1Target.Naviga
 export const pdfStream = (state: State, id: L1Target.NavigableId, options: Adapter.PdfOptions) =>
   Effect.map(pdf(state, id, options), (bytes) => Stream.succeed(bytes))
 
-/** The ID of a Matroska Cluster, the element that holds a WebM file's frames. */
-const clusterId = [0x1f, 0x43, 0xb6, 0x75]
-
 /**
  * The file Firefox wrote, once it holds a frame. A screencast stopped before its first frame still answers with a
- * path, to a file of only its header, which no player reads: that file is removed and the recording fails.
+ * path, to a file of only its header, which no player reads: that file is removed and the recording fails. The file
+ * is read only as far as its first frame, which Firefox writes a few hundred bytes in.
  */
-const holdsFrame = (fs: FileSystem.FileSystem, path: string): Effect.Effect<string, Adapter.AdapterError> =>
-  // Firefox writes its first Cluster right after the header, which is a few hundred bytes
-  fs.stream(path, { bytesToRead: 65536 }).pipe(
-    Stream.runFold(() => new Uint8Array(0), (head, chunk) => {
-      const joined = new Uint8Array(head.length + chunk.length)
-      joined.set(head)
-      joined.set(chunk, head.length)
-      return joined
-    }),
-    Effect.mapError((error) => failed("FileSystem", `Couldn't read the recording at ${path}: ${error.message}`)),
-    Effect.flatMap((head) =>
-      includes(head, clusterId)
-        ? Effect.succeed(path)
-        : fs.remove(path).pipe(
-          Effect.ignore,
-          Effect.andThen(Effect.fail(failed(
-            "browsingContext.stopScreencast",
-            "The recording ended before receiving a frame; Firefox wrote no frame, and the file was removed"
-          )))
-        )
+const withFrame = (fs: FileSystem.FileSystem, path: string): Effect.Effect<string, Adapter.AdapterError> =>
+  Effect.suspend(() => {
+    let read = new Uint8Array(0)
+    let found: Webm.Found = "more"
+    return fs.stream(path).pipe(
+      Stream.takeUntil((chunk) => {
+        const joined = new Uint8Array(read.length + chunk.length)
+        joined.set(read)
+        joined.set(chunk, read.length)
+        read = joined
+        found = Webm.holdsFrame(read)
+        return found !== "more"
+      }),
+      Stream.runDrain,
+      Effect.mapError((error) => failed("FileSystem", `Couldn't read the recording at ${path}: ${error.message}`)),
+      Effect.flatMap(() =>
+        found === "frame"
+          ? Effect.succeed(path)
+          : fs.remove(path).pipe(
+            Effect.ignore,
+            Effect.andThen(Effect.fail(failed(
+              "browsingContext.stopScreencast",
+              "The recording ended before receiving a frame; Firefox wrote no frame, and the file was removed"
+            )))
+          )
+      )
     )
-  )
-
-const includes = (bytes: Uint8Array, sequence: ReadonlyArray<number>): boolean => {
-  outer: for (let at = 0; at + sequence.length <= bytes.length; at++) {
-    for (let i = 0; i < sequence.length; i++) {
-      if (bytes[at + i] !== sequence[i]) continue outer
-    }
-    return true
-  }
-  return false
-}
+  })
 
 const failed = (method: string, hint: string): Adapter.AdapterError =>
   new Adapter.AdapterError({ reason: new Reason.BackendFailure({ kind: "Rejected", method, hint }) })
@@ -288,6 +285,7 @@ export const video = Effect.fnUntraced(function*(
   })))
   const written = Deferred.makeUnsafe<string, Adapter.AdapterError>()
   let sent = false
+  let confirmed = false
   const entry: ScreencastEntry = {
     context: navigable.bidi,
     // Sent once, in the connection's scope, so a caller that stops waiting leaves it running; each caller waits
@@ -296,18 +294,34 @@ export const video = Effect.fnUntraced(function*(
       if (!sent) {
         sent = true
         state.buffer.start(
-          Kit.protocol(state.send(BrowsingContext.stopScreencast({ screencast: started.screencast }))).pipe(
-            Effect.flatMap((stopped) => holdsFrame(fs, stopped.path)),
-            Effect.exit,
-            Effect.flatMap((exit) => Deferred.done(written, exit)),
-            Effect.onInterrupt(() => Effect.sync(() => entry.lost(connectionEnded()))),
-            Effect.ensuring(Effect.sync(() => state.screencasts.delete(entry)))
+          // Once Firefox has confirmed the stop, the file is finished whatever becomes of the connection, so only the
+          // reply can be interrupted, and the check runs to its end
+          Effect.uninterruptibleMask((restore) =>
+            restore(Kit.protocol(state.send(BrowsingContext.stopScreencast({ screencast: started.screencast })))).pipe(
+              Effect.tap(() => Effect.sync(() => (confirmed = true))),
+              Effect.flatMap((stopped) =>
+                stopped.error !== undefined
+                  ? Effect.fail(failed(
+                    "browsingContext.stopScreencast",
+                    `Firefox reported an error finishing the recording at ${stopped.path}: ${stopped.error}`
+                  ))
+                  : withFrame(fs, stopped.path)
+              ),
+              Effect.exit,
+              Effect.flatMap((exit) =>
+                Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)
+                  ? Effect.sync(() => entry.lost(connectionEnded()))
+                  : Deferred.done(written, exit)
+              ),
+              Effect.ensuring(Effect.sync(() => state.screencasts.delete(entry)))
+            )
           )
         )
       }
       return Effect.ignore(Deferred.await(written))
     }),
     lost: (error) => {
+      if (confirmed) return
       sent = true
       state.screencasts.delete(entry)
       Deferred.doneUnsafe(written, Effect.fail(error))

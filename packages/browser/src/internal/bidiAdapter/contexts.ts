@@ -405,6 +405,8 @@ export const removeUserContext = Effect.fnUntraced(function*(state: State, id: U
       // A successful removal confirms every page ended, even if no separate destruction event was observed.
       for (const page of Array.from(state.navigables.values())) {
         if (page.context === context && page.parent === undefined) {
+          // Its recordings are stopped too, which Firefox still finishes after the page is gone
+          Capture.pageEnded(state, page.bidi)
           removeNavigable(
             state,
             page,
