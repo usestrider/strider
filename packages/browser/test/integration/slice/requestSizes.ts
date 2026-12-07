@@ -105,10 +105,12 @@ const ended = (page: Page.ObservedPage, request: NetworkRequest.NetworkRequest) 
     Effect.timeout("5 seconds")
   )
 
-// Whether the backend counts a path's body: where it counts bodies only in part, as stock WebKit does, it has no
-// count of a content-coded one sent chunked or over HTTP/2 or HTTP/3, and these paths are HTTP/1.1
+// Whether the backend counts a path's body. Every backend counts these HTTP/1.1 bodies where they have no content
+// coding or no chunked framing; where it counts bodies only in part, it has no count of a content-coded one sent
+// chunked or over HTTP/2 or HTTP/3
 const bodyCounted = Effect.fnUntraced(function*(path: string) {
-  if (!(yield* supports("network.sizes.responseBody"))) return false
+  assert.isTrue(yield* supports("network.sizes.responseHeaders"), "network.sizes.responseHeaders")
+  assert.isTrue(yield* supports("network.sizes.responseBody"), "network.sizes.responseBody")
   return path !== "/chunked" || (yield* fullySupports("network.sizes.responseBody"))
 })
 
@@ -278,6 +280,13 @@ export const requestSizes = (name: string, backend: Layer.Layer<Browser.Browser,
             const error = yield* Effect.flip(read(99))
             assert(NetworkResponse.isResponseError(error), String(error))
             assert.deepInclude(error.reason, { _tag: "BodyUnavailable", why: "overLimit" })
+            // A gzip body is held to the limit as sent, 38 bytes, not as decoded, 4096
+            const gzipped = yield* NetworkResponse.next(page, {
+              url: `${served.origin}/fixed`,
+              body: (message) => message.text
+            }).pipe(NetworkResponse.withBodyLimit(1000))
+            yield* page.evaluateInMainWorld(() => fetch("/fixed").then((r) => r.text()))
+            assert.strictEqual((yield* gzipped).body, text)
           }).pipe(Effect.scoped),
         60_000
       )

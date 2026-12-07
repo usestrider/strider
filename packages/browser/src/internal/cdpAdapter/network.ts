@@ -394,6 +394,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       const request = state.requests.get(requestKey(target, params.requestId))
       if (request === undefined) return
       request.network = servedBy(request, params.response) === "network" && params.response.status !== 304
+      request.framing = Sizes.cdpFraming(params.response)
       if (request.navigation !== undefined && request.requestId === request.navigation.loaderId) {
         request.navigation.responded = true
       }
@@ -405,7 +406,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       // too and get none, so only the network's waits; one that gets none was sent with the request event's
       // headers, if it was sent at all
       if (params.hasExtraInfo === true && servedBy(request, params.response) === "network") {
-        request.held = { response: params.response, after: [] }
+        request.held = { response: params.response, after: [], place: undefined }
+        state.held.add(request)
         return expectExtraInfo(state, request, ["request", "response"])
       }
       noExtraInfo(state, request)
@@ -457,18 +459,23 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           state.buffer.emit({
             _tag: "HopSizes",
             hop: request.hop,
-            sizes: Sizes.cdp(params.encodedDataLength, sizes.decoded)
+            sizes: Sizes.cdp(params.encodedDataLength, request.framing, sizes.decoded)
           })
         }
         state.buffer.emit({
           _tag: "RequestFinished",
           hop: request.hop,
-          ...(counted ? Sizes.transferred(Sizes.cdp(params.encodedDataLength, undefined)) : Sizes.unknown),
+          ...(counted
+            ? Sizes.transferred(Sizes.cdp(params.encodedDataLength, request.framing, sizes?.decoded))
+            : Sizes.unknown),
           at
         })
       }
       if (request.held !== undefined) request.held.after.push(finish)
       else finish()
+      // A document's commit waits for its response no longer than its load: an `ExtraInfo` that hasn't come by
+      // then may never come, and every fact after the commit waits with it
+      if (request.held?.place !== undefined) release(state, request)
       Deferred.doneUnsafe(request.finished, Effect.void)
       state.retire(requestKey(target, params.requestId))
     })
