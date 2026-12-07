@@ -531,14 +531,20 @@ export interface Handlers<C> {
   ) => Handlers<C>
   /** The events the handlers need, by method: the fold's `events`. */
   readonly events: ReadonlyMap<string, Protocol.EventDef<string, any>>
-  /** Calls the handler of a method, if there is one. */
+  /** Calls the handler of a method, if there is one, unless the guard claims the event. */
   readonly apply: (method: string, params: unknown, context: C) => void
+  /**
+   * Sets a check every event passes before its handler: an event it claims, returning `true`, is the guard's, and
+   * no handler sees it.
+   */
+  readonly guard: (claim: (method: string, params: unknown, context: C) => boolean) => Handlers<C>
 }
 
 /** An empty table of handlers. A method handled twice is a defect, as the fold could call only one. */
 export const handlers = <C>(): Handlers<C> => {
   const events = new Map<string, Protocol.EventDef<string, any>>()
   const table = new Map<string, (params: unknown, context: C) => void>()
+  let claim: ((method: string, params: unknown, context: C) => boolean) | undefined
   const self: Handlers<C> = {
     on: (event, handler) => {
       if (table.has(event.method)) throw new Error(`${event.method} is handled twice`)
@@ -548,7 +554,14 @@ export const handlers = <C>(): Handlers<C> => {
       return self
     },
     events,
-    apply: (method, params, context) => table.get(method)?.(params, context)
+    apply: (method, params, context) => {
+      if (claim?.(method, params, context) === true) return
+      table.get(method)?.(params, context)
+    },
+    guard: (check) => {
+      claim = check
+      return self
+    }
   }
   return self
 }

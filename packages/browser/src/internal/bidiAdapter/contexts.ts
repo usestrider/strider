@@ -43,32 +43,37 @@ import * as Windows from "./windows.ts"
 // ── Events ────────────────────────────────────────────────────────────────────────────────────────────────
 
 /**
- * Settles the possible preloads held so far by a tree received after their announcements, in the worker after every
- * event received before it: the contexts it lists are tabs, and are folded with their frames.
+ * Settles the held contexts that may be preloads by a tree, once the fold has folded or recorded every event received
+ * before it (`preloads.ts`).
  */
-export const settlePreloads = (state: State) =>
+const settlePreloads = (state: State) =>
   Effect.flatMap(
-    state.root().sendSequenced(BrowsingContext.getTree({})),
-    ({ received, result }) =>
-      state.buffer.run(() => {
-        for (const info of Preloads.settle(state, result, received)) {
-          const navigable = addTree(state, info, false)
-          if (navigable !== undefined) state.buffer.later(applyCache(state))
-        }
-      })
+    state.root().sendSequenced(BrowsingContext.getTree({ maxDepth: 0 })),
+    ({ received, result }) => state.buffer.run(() => Preloads.settle(state, result, received))
   )
 
 export const register = (handlers: Kit.Handlers<Event>) =>
   handlers
-    .on(BrowsingContext.contextCreated, (params, { received, state }) => {
+    // A context that may be Firefox's hidden new-tab preload is held, its events recorded, until a tree settles it,
+    // as only the tree tells a preload from a tab (`preloads.ts`). Strider's own blank tabs are held first
+    .guard((method, params, { received, state }) =>
+      !(method === "browsingContext.contextCreated" &&
+        Windows.hidden(state, (params as BrowsingContext.Info).context)) &&
+      !(method === "browsingContext.contextCreated" && Windows.of(state).pending > 0 &&
+        (params as BrowsingContext.Info).url === "about:blank") &&
+      Preloads.claim(
+        state,
+        method,
+        params,
+        received,
+        (event) => handlers.apply(event.method, event.params, { state, received: event.received }),
+        () => state.buffer.later(settlePreloads(state))
+      )
+    )
+    .on(BrowsingContext.contextCreated, (params, { state }) => {
       if (Windows.hidden(state, params.context)) return
       // It may be a blank tab whose creation hasn't answered: held until it does
       if (Windows.hold(state, params, state.adopting)) return
-      // It may be Firefox's hidden new-tab preload, which no tab holds: held until a tree taken after this event
-      // settles it, as only the tree tells a preload from a tab (`preloads.ts`)
-      const preload = Preloads.hold(state, params, received)
-      if (preload === "candidate") state.buffer.later(settlePreloads(state))
-      if (preload !== undefined) return
       const known = state.navigables.has(params.context)
       const navigable = addNavigable(state, params, state.adopting)
       // A page the session's cache setting doesn't suit, as one in a context without routes while another
@@ -85,7 +90,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       }
       const navigable = state.navigables.get(params.context)
       if (navigable === undefined) {
-        if (!Preloads.ended(state, params.context)) Windows.unpark(state, params.context)
+        Windows.unpark(state, params.context)
         return
       }
       if (windows.pages.has(params.context)) {
@@ -503,6 +508,8 @@ export const createPage = Effect.fnUntraced(function*(state: State, id: UserCont
   windows.pages.set(created.context, blank)
   // The context was announced before the reply; it is folded once this returns
   yield* state.root().drainObserved
+  // Held back as a possible preload, it is a tab: the reply says so
+  Preloads.listed(state, created.context)
   // Held back as a possible blank tab of a close under way, it is the page's: the reply says so
   const at = windows.parked.findIndex((parked) => parked.info.context === created.context)
   if (at !== -1) {
