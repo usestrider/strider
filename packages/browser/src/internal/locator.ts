@@ -1199,22 +1199,6 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           const given = yield* FileInputImpl.prepare(owner.runtime, list).pipe(
             Effect.mapError((reason) => this.error("Locator.setInputFiles", reason, id))
           )
-          if (given._tag === "Paths" && Option.isSome(owner.runtime.fileSystem)) {
-            for (let index = 0; index < list.length; index++) {
-              if (FileInputImpl.source(list[index]!)._tag !== "Local") continue
-              const path = given.files[index]!
-              const exists = yield* owner.runtime.fileSystem.value.exists(path).pipe(Effect.orElseSucceed(() => false))
-              if (!exists) {
-                return yield* Effect.fail(
-                  this.error(
-                    "Locator.setInputFiles",
-                    new Locator.FileUnreadable({ path, hint: "No file is at that path on this machine" }),
-                    id
-                  )
-                )
-              }
-            }
-          }
           const budget = record.budget
           const found = yield* Runtime.element(owner.runtime, owner.page, this.steps, id, budget.at).pipe(
             Effect.mapError((failure) => this.sendFailure("Locator.setInputFiles", failure, record))
