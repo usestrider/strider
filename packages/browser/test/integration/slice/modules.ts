@@ -24,6 +24,7 @@ import {
   Page,
   PageLifecycle,
   PageNavigation,
+  Popup,
   Reason,
   Route,
   Subscription,
@@ -38,6 +39,7 @@ import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import * as HttpIncomingMessage from "effect/http/HttpIncomingMessage"
+import * as HttpServerResponse from "effect/http/HttpServerResponse"
 import type * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
 import * as Schema from "effect/Schema"
@@ -234,6 +236,64 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
             const second = yield* fromContext
             assert.isTrue(second.page === page)
             assert.notStrictEqual(yield* second.path, written)
+          }))
+        }), timeout)
+
+      // A page opened to load an attachment downloads it instead: the download is the opener's, where the link was
+      // clicked or the script ran. A popup that loaded a page of its own keeps the downloads it starts.
+      it.effect(
+        "reports a download a target=_blank link starts on the page that opened it",
+        () =>
+          Effect.gen(function*() {
+            if (yield* refused("downloads", (page) => Download.next(page))) return
+            const { url } = yield* fixture((origin) =>
+              `<a href="/download" target="_blank">Export</a><a href="/download" target="_blank" rel="noopener">Export without opener</a>${
+                button("Export by script", "window.open('/download')")
+              }` +
+              `<a href="${fixtureUrl(origin, `<a href="/download">Export here</a>`)}" target="_blank">Open</a>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* Browser.newPage()
+              yield* page.goto(url)
+              for (const name of ["Export", "Export by script", "Export without opener"]) {
+                const download = yield* Download.next(page)
+                yield* page.getByText(name, { exact: true }).click()
+                const file = yield* download
+                assert.isTrue(file.page === page, name)
+                // Firefox suggests `hello(1).txt` for the second, after the first in the same directory
+                assert.isTrue(file.url.endsWith("/download"), file.url)
+                yield* file.finished
+              }
+              const opened = yield* Popup.next(page)
+              yield* page.getByText("Open", { exact: true }).click()
+              const popup = yield* (yield* opened).control
+              const download = yield* Download.next(popup)
+              yield* popup.getByText("Export here").click()
+              const file = yield* download
+              assert.isTrue(file.page === popup)
+              yield* file.finished
+            }))
+          }),
+        timeout
+      )
+
+      it.effect("keeps a later download on an already open blank popup", () =>
+        Effect.gen(function*() {
+          if (yield* refused("downloads", (page) => Download.next(page))) return
+          const { url } = yield* fixture(() => button("Open blank", "window.open()"))
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* Browser.newPage()
+            yield* page.goto(url)
+            const opened = yield* Popup.next(page)
+            yield* page.getByText("Open blank").click()
+            const popup = yield* (yield* opened).control
+            assert.strictEqual(yield* popup.url, "about:blank")
+            const download = yield* Download.next(page.context)
+            const navigation = yield* popup.goto(new URL("/download", url).href, { accept: ["download"] })
+            assert.strictEqual(navigation._tag, "BecameDownload")
+            const file = yield* download
+            yield* file.finished
+            assert.isTrue(file.page === popup, "an already open blank popup keeps its download")
           }))
         }), timeout)
 
@@ -865,6 +925,50 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
             assert.strictEqual(yield* page.url, href)
           }))
         }), timeout)
+
+      it.effect(
+        "reports a route-fulfilled redirect's target as the URL after goto, back and forward",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            // WebKit doesn't follow a redirect a route fulfills (QUIRKS.md, Q90)
+            if (!(yield* fullySupports("interception.redirects"))) return
+            const { url: other } = yield* fixture(() => "<title>other</title>")
+            const requested = "https://theverge.com/"
+            const target = "https://www.theverge.com/"
+            const page = yield* Browser.newPage()
+            yield* page.route(requested, () =>
+              Route.fulfill(HttpServerResponse.empty({ status: 301, headers: { location: target } })))
+            yield* page.route(target, () =>
+              Route.fulfill(
+                HttpServerResponse.text(`<title>target</title><link rel="icon" href="data:,">`, {
+                  contentType: "text/html"
+                })
+              ))
+            const check = Effect.fnUntraced(function*(step: string) {
+              assert.deepStrictEqual(
+                {
+                  step,
+                  url: yield* page.url,
+                  href: yield* page.evaluateInMainWorld(() =>
+                    location.href
+                  )
+                },
+                { step, url: target, href: target }
+              )
+            })
+            yield* page.goto(other, { waitUntil: "load" })
+            yield* page.goto(requested, { waitUntil: "load" })
+            yield* check("goto")
+            if (!(yield* supports("navigation.traverse"))) return
+            yield* page.back({ waitUntil: "load" })
+            yield* page.forward({ waitUntil: "load" })
+            yield* check("forward")
+            yield* page.goto(other, { waitUntil: "load" })
+            yield* page.back({ waitUntil: "load" })
+            yield* check("back")
+          })),
+        timeout
+      )
 
       for (const direction of ["back", "forward"] as const) {
         it.effect(`traverses ${direction} through a pushState entry`, () =>
