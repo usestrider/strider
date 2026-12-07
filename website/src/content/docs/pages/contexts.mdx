@@ -510,6 +510,23 @@ const lastVisit = Effect.fn("lastVisit")(function*(page: Page.Page) {
   `InvalidInput` for it, and so do `newContext` and `setStorageState` for a saved state that holds one, before they
   change anything.
 
+A cookie that cross-site requests send, such as an embedded widget's, sets both:
+
+```ts
+import { Page } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const withWidgetSession = Effect.fn("withWidgetSession")(function*(page: Page.Page) {
+  yield* page.context.cookies.set({
+    name: "widget-session",
+    value: "abc123",
+    scope: { url: "https://widget.example.com" },
+    sameSite: "none",
+    secure: true
+  })
+})
+```
+
 ## Replacing storage in a live context
 
 `context.setStorageState` replaces a live context's cookies and storage with a saved state, such as another user's
