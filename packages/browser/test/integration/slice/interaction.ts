@@ -1687,6 +1687,51 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
         )
       }
 
+      for (const behavior of ["scroll-behavior:smooth", "scroll-snap-type:both mandatory"] as const) {
+        it.effect(`scrolls an explicit position with ${behavior}`, () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<!doctype html><div style="width:200px;height:200px;overflow:auto;${behavior}"><button id="go" style="width:6000px;height:6000px;border-width:8px;scroll-snap-align:start">Go</button></div><output id="out"></output><script>go.onclick=e=>out.textContent=JSON.stringify({x:e.offsetX,y:e.offsetY})</script>`
+            )
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            yield* page.locator("#go").click({ position: { x: 1900, y: 1910 } }).pipe(Deadline.within("1 second"))
+            assert.deepStrictEqual(JSON.parse(yield* page.locator("#out").readText), { x: 1900, y: 1910 })
+          })), timeout)
+      }
+
+      it.effect(
+        "leaves an unrelated scroller unchanged when clicking an explicit position",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<!doctype html><div id="s" style="width:100px;height:100px;overflow:auto"><div style="height:1000px"></div><button id="go" style="position:fixed;left:300px;top:300px;width:100px;height:40px">Go</button></div><output id="out"></output>${recordsClick}`
+            )
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            const before = yield* page.evaluateInMainWorld(async () => {
+              const scroller = document.getElementById("s")!
+              scroller.scrollTo({ top: 10.5, behavior: "instant" })
+              await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))
+              scroller.setAttribute("data-scrolls", "0")
+              scroller.addEventListener("scroll", () => {
+                scroller.setAttribute("data-scrolls", String(Number(scroller.getAttribute("data-scrolls")) + 1))
+              })
+              return scroller.scrollTop
+            })
+            yield* page.locator("#go").click({ position: { x: 10, y: 10 } }).pipe(Deadline.within("1 second"))
+            const after = yield* page.evaluateInMainWorld(async () => {
+              await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))
+              const scroller = document.getElementById("s")!
+              return { top: scroller.scrollTop, events: Number(scroller.getAttribute("data-scrolls")) }
+            })
+            assert.strictEqual(after.top, before, JSON.stringify({ before, after }))
+            assert.strictEqual(after.events, 0, JSON.stringify({ before, after }))
+            assert.strictEqual(JSON.parse(yield* page.locator("#out").readText).target, "go")
+          })),
+        timeout
+      )
+
       for (const clipping of ["overflow:clip", "contain:paint"] as const) {
         it.effect(
           `viewport check alone does not scroll unrelated scrollers for ${clipping}`,
