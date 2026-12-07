@@ -293,8 +293,14 @@ describe("evaluation results are what arrives", () => {
     expect<JSHandle.Serialized<typeof record>>().type.toBe<typeof record>()
   })
 
-  it("returning an Error from evaluate is a compile error", () => {
-    expect(page.evaluate(() => new Error("x"))).type.toRaiseError()
-    expect(page.evaluateInMainWorld(() => new Error("x"))).type.toRaiseError()
+  it("an Error returned from evaluate is typed NotSerializable, so reading its fields is a compile error", () => {
+    type Refused = JSHandle.NotSerializable<
+      "Errors don't cross by value; return { name, message, stack } yourself, or use evaluateHandle"
+    >
+    const isolated = page.evaluate(() => new Error("x"))
+    const main = page.evaluateInMainWorld(() => new Error("x"))
+    expect<Effect.Success<typeof isolated>>().type.toBe<Refused>()
+    expect<Effect.Success<typeof main>>().type.toBe<Refused>()
+    expect(isolated.pipe(Effect.map((error) => error.message))).type.toRaiseError()
   })
 })
