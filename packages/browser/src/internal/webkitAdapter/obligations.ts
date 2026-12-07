@@ -13,6 +13,7 @@ import * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import * as Urls from "../urls.ts"
 import { automationOf, knownPageHandleOf, processOfContext } from "./automation.ts"
+import { isConnectedLaunched, setInputFilesLaunched } from "./input.ts"
 import { bodyOf, servedBy } from "./network.ts"
 import { type Event, type PageEntry, type RequestEntry, requestKey, type State, type TargetEntry } from "./state.ts"
 
@@ -258,6 +259,36 @@ export const resolve = Effect.fnUntraced(function*(
       state.obligations.delete(id)
       yield* state.buffer.run(() =>
         state.buffer.emit({ _tag: "ObligationEnded", obligation: id, reason: "resolved", evidence: "webkit:Network" })
+      )
+      return
+    }
+    case "FileChooser": {
+      // The browser cancelled the chooser as it opened: only chosen files are left to set. Automation makes no node
+      // handle for an element outside its document, so files for one aren't sent, nor for a chooser whose input
+      // wasn't identified; a refused decision leaves the obligation for the cancel that follows
+      if (decision._tag === "SetFiles") {
+        if (obligation.element === undefined) {
+          return yield* Effect.fail(Kit.unsupported(
+            "fileChooser",
+            "the chooser's input wasn't identified: an input inside a closed shadow root is found only when a script opens it with click or showPicker"
+          ))
+        }
+        if (!(yield* isConnectedLaunched(state, obligation.element))) {
+          return yield* Effect.fail(Kit.unsupported(
+            "fileChooser.detachedInput",
+            "stock WebKit's Automation makes no node handle for an input that isn't in the document"
+          ))
+        }
+        yield* setInputFilesLaunched(state, obligation.element, decision.files)
+      }
+      state.obligations.delete(id)
+      yield* state.buffer.run(() =>
+        state.buffer.emit({
+          _tag: "ObligationEnded",
+          obligation: id,
+          reason: "resolved",
+          evidence: "webkit:Automation.setFilesForInputFileUpload"
+        })
       )
       return
     }

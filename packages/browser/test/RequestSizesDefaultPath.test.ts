@@ -31,7 +31,7 @@ const setup = Effect.fnUntraced(function*() {
     end: () => {
       throw new Error("Unexpected session loss")
     },
-    lost: () => false,
+    lost: () => undefined,
     decoder: (codec, method) => (params) =>
       Effect.sync(() => {
         decodes.push(method)
@@ -61,7 +61,7 @@ const setup = Effect.fnUntraced(function*() {
         apply: (session, method, params) =>
           Effect.sync(() => {
             dispatches.push(session.key!)
-            handlers.apply(method, params, { state, target: state.targets.get(session) })
+            handlers.apply(method, params, { state, target: state.targets.get(session), received: 0 })
           }),
         lost: (_session, failure) =>
           Effect.sync(() => {

@@ -12,6 +12,7 @@ import * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import * as Keys from "../keys.ts"
 import * as Operation from "../operation.ts"
+import * as WorldNames from "../worldNames.ts"
 import { buttons, keyValue } from "./mapping.ts"
 import { documentOf, navigableById, type NavigableEntry, navigableOf, type State } from "./state.ts"
 
@@ -47,7 +48,7 @@ const framelessContext = Effect.fnUntraced(function*(state: State, page: Navigab
     if (boxes !== undefined && !boxes.some(within)) return sent
     const reply = yield* Kit.protocol(state.send(Script.callFunction({
       functionDeclaration: hitFrame,
-      target: { context: sent.navigable.bidi, sandbox: "__strider_utility__" },
+      target: { context: sent.navigable.bidi, sandbox: WorldNames.wire(state.worlds, "__strider_utility__") },
       arguments: [{ type: "number", value: x - sent.x }, { type: "number", value: y - sent.y }],
       awaitPromise: false,
       resultOwnership: "none"
@@ -121,7 +122,7 @@ const frameBoxes = Effect.fnUntraced(function*(state: State, page: NavigableEntr
   if (contexts?.has(navigable) === true) return contexts.get(navigable)
   const boxes = yield* Kit.protocol(state.send(Script.callFunction({
     functionDeclaration: readFrameBoxes,
-    target: { context: navigable.bidi, sandbox: "__strider_utility__" },
+    target: { context: navigable.bidi, sandbox: WorldNames.wire(state.worlds, "__strider_utility__") },
     arguments: [],
     awaitPromise: false,
     resultOwnership: "none"
@@ -214,7 +215,7 @@ const ownOrigin = (navigable: NavigableEntry): boolean =>
 const viewportWidth = (state: State, navigable: NavigableEntry) =>
   Kit.protocol(state.send(Script.callFunction({
     functionDeclaration: "() => innerWidth",
-    target: { context: navigable.bidi, sandbox: "__strider_utility__" },
+    target: { context: navigable.bidi, sandbox: WorldNames.wire(state.worlds, "__strider_utility__") },
     arguments: [],
     awaitPromise: false,
     resultOwnership: "none"
@@ -472,7 +473,7 @@ export const contentFrame = Effect.fnUntraced(function*(state: State, node: Adap
   const document = yield* documentOf(state, node.document)
   const reply = yield* Kit.protocol(state.send(Script.callFunction({
     functionDeclaration: "(element) => element.contentWindow",
-    target: { context: document.navigable.bidi, sandbox: "__strider_utility__" },
+    target: { context: document.navigable.bidi, sandbox: WorldNames.wire(state.worlds, "__strider_utility__") },
     arguments: [{ sharedId: node.binding as Script.SharedId }],
     awaitPromise: false,
     resultOwnership: "none"
