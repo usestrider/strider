@@ -79,3 +79,71 @@ it.effect("matches same-URL script connections to handshakes from their own page
       )
     })
   ))
+
+for (const boundary of ["stops", "exports"] as const) {
+  for (const pending of ["connection", "frames"] as const) {
+    it.effect(`keeps a queued WebSocket ${pending} event when a recording ${boundary}`, () =>
+      harness(() =>
+        Effect.gen(function*() {
+          const context = yield* Browser.newContext()
+          const found = Handles.target(context)
+          const target = found.behind.entry as Model.ContextEntry
+          const { recorder, stop } = yield* Har.start(found.behind.runtime, target, {
+            content: "omit",
+            requestBodies: false,
+            matches: () => true,
+            webSocketFrames: "script",
+            inFlightAtStop: "markIncomplete"
+          }, yield* Effect.scope)
+          const page = Target.NavigableId.make("page")
+          const connection: Model.ConnectionEntry = {
+            id: NetworkConnection.Id.make("socket"),
+            kind: "webSocket",
+            url: Url.Url.make("ws://example.com/socket"),
+            observedBy: "script",
+            openedAt: DateTime.nowUnsafe(),
+            page: { id: page } as Model.PageEntry,
+            frames: Events.make({ _tag: "Page", id: page }, () => 100),
+            closed: yield* Deferred.make<Target.CloseReason>()
+          }
+          Events.publish(
+            target.events.request,
+            new NetworkRequest.NetworkRequest({
+              hop: NetworkRequest.HopId.make("socket"),
+              method: "GET",
+              url: Url.Url.make("http://example.com/socket"),
+              resourceType: "webSocket",
+              headers: Headers.empty,
+              cause: Option.none(),
+              initiator: { _tag: "Document", navigable: page, navigation: Option.none() },
+              at: 0 as NetworkRequest.NetworkRequest["at"]
+            })
+          )
+          yield* recorder.flush
+          Events.publish(target.events.connection, connection)
+          if (pending === "frames") {
+            // Establish the subscription before publishing the frame whose delivery is under test.
+            yield* Effect.yieldNow
+            yield* Effect.yieldNow
+            assert.isTrue(Option.isSome(recorder.entries[0]!.observedBy))
+            Events.publish(
+              connection.frames,
+              new NetworkConnection.Frame({
+                direction: "sent",
+                payload: { _tag: "Text", text: "last message" },
+                at: 0 as NetworkConnection.Frame["at"]
+              })
+            )
+          }
+          // No scheduling gap between publication and the recording boundary.
+          yield* boundary === "stops" ? stop : recorder.flush
+          assert.deepStrictEqual(recorder.entries[0]!.observedBy, Option.some("script"))
+          if (pending === "frames") {
+            assert.deepStrictEqual(recorder.entries[0]!.frames.map((frame) => frame.payload), [
+              { _tag: "Text", text: "last message" }
+            ])
+          }
+        })
+      ))
+  }
+}
