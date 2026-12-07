@@ -508,8 +508,9 @@ export const createPage = Effect.fnUntraced(function*(state: State, id: UserCont
   windows.pages.set(created.context, blank)
   // The context was announced before the reply; it is folded once this returns
   yield* state.root().drainObserved
-  // Held back as a possible preload, it is a tab: the reply says so
-  Preloads.listed(state, created.context)
+  // Held back as a possible preload, it is a tab: the reply says so. Its recorded events are folded in the worker,
+  // which delivers what they report
+  yield* state.buffer.run(() => Preloads.listed(state, created.context))
   // Held back as a possible blank tab of a close under way, it is the page's: the reply says so
   const at = windows.parked.findIndex((parked) => parked.info.context === created.context)
   if (at !== -1) {
