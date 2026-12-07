@@ -45,7 +45,7 @@ import * as Protocol from "../../../src/protocol/Protocol.ts"
 import { pngRegion } from "../../pngRegion.ts"
 import { site } from "../adapter/harness.ts"
 import { animations } from "./animations.ts"
-import { consoleMethodReads, crossSiteFrameCaptured, fullySupports, status, supports } from "./capabilities.ts"
+import { consoleMethodReads, fullySupports, status, supports } from "./capabilities.ts"
 import { consoleCalls } from "./consoleCalls.ts"
 import { garbage } from "./garbage.ts"
 import { overlays } from "./overlays.ts"
@@ -2078,15 +2078,18 @@ export const contents = (
               ))
             )
             assert.strictEqual((rejected as unknown as Page.PageError).reason._tag, "EvaluationThrown")
+            // A function inside an object argument is refused, not left out
             const argument = reasonOf(
-              yield* Effect.exit(evaluate((value: unknown) =>
-                value, {
-                fn: () =>
-                  1,
-                nested: [Symbol("s")]
+              yield* Effect.exit(evaluate((value: { readonly cb: () => number }) =>
+                value.cb(), {
+                cb: () =>
+                  1
               }))
             )
-            assert.deepInclude((argument as unknown as Page.PageError).reason, { _tag: "NotSerializable" })
+            assert.deepInclude((argument as unknown as Page.PageError).reason, {
+              _tag: "NotSerializable",
+              path: "args[0].cb"
+            })
             const node = reasonOf(
               yield* Effect.exit(evaluate(() =>
                 document.body as unknown
@@ -4643,7 +4646,10 @@ export const contents = (
             const inner = page.frame(page.locator("#frame")).locator("#inner")
             yield* inner.pipe(Expect.toBeVisible)
             const framed = yield* page.screenshot({ mask: [inner] })
-            assert.deepStrictEqual(at(framed, 30, 30), [255, 0, 255, 255])
+            // Where a cross-site frame shows as its renderer last drew it, the mask's pixels inside it aren't guaranteed
+            if (yield* fullySupports("screenshot.crossSiteFrames")) {
+              assert.deepStrictEqual(at(framed, 30, 30), [255, 0, 255, 255])
+            }
             assert.deepStrictEqual(at(framed, 100, 30), [255, 255, 255, 255])
             const full = yield* page.screenshot({ area: "fullPage", mask: [page.locator("#price")] })
             assert.deepStrictEqual(at(full, 30, 2130), [255, 0, 255, 255])
@@ -4654,6 +4660,100 @@ export const contents = (
             })
             assert.deepStrictEqual(at(card, 30, 30), [255, 0, 255, 255])
             assert.deepStrictEqual(at(card, 5, 5), [30, 170, 90, 255])
+          }))
+        }), timeout)
+
+      it.effect(
+        "masks an element in a cross-site iframe whose document is busy when the mask is drawn and removed",
+        () =>
+          Effect.gen(function*() {
+            const { crossSite, origin } = yield* site
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              // The iframe's document keeps its main thread busy for a second from the task after anything is added
+              // to its root, as the mask's host is: the mask is in its DOM when the engine answers, but the iframe's
+              // renderer can't paint a frame with it until that task ends
+              const busy = `<script>new MutationObserver(() => { const channel = new MessageChannel(); ` +
+                `channel.port1.onmessage = () => { const end = performance.now() + 1000; ` +
+                `while (performance.now() < end); }; channel.port2.postMessage(0) })` +
+                `.observe(document.documentElement, { childList: true })</script>`
+              yield* page.goto(
+                fixtureUrl(
+                  origin,
+                  `<!DOCTYPE html><body style="margin:0;background:white"><iframe id="frame" style="display:block;border:0;width:200px;height:100px" src="${
+                    fixtureUrl(
+                      crossSite,
+                      `<!DOCTYPE html><body style="margin:0;background:white"><div id="inner" style="margin:20px;width:40px;height:40px;background:blue"></div>${busy}</body>`
+                    )
+                  }"></iframe></body>`
+                ),
+                { waitUntil: "load" }
+              )
+              const ratio = yield* page.evaluateInMainWorld(() =>
+                devicePixelRatio
+              )
+              const inner = page.frame(page.locator("#frame")).locator("#inner")
+              yield* inner.pipe(Expect.toBeVisible)
+              // Where a cross-site frame shows as its renderer last drew it, the capture returns without waiting for
+              // the busy renderer, and its pixels there aren't guaranteed
+              const drawn = yield* fullySupports("screenshot.crossSiteFrames")
+              const framed = yield* page.screenshot({ mask: [inner] })
+              if (!drawn) {
+                return assert.isAbove(framed.length, 0)
+              }
+              assert.deepStrictEqual(pngRegion(framed, { x: 30 * ratio, y: 30 * ratio, width: 1, height: 1 })[0], [
+                255,
+                0,
+                255,
+                255
+              ])
+              // Removing the mask keeps the iframe busy again, and a capture after the masked one, which draws nothing,
+              // shows it gone
+              const after = yield* page.screenshot({ caret: "initial" })
+              assert.deepStrictEqual(pngRegion(after, { x: 30 * ratio, y: 30 * ratio, width: 1, height: 1 })[0], [
+                0,
+                0,
+                255,
+                255
+              ])
+            }))
+          }),
+        timeout
+      )
+
+      it.effect("checks the viewport after the page replaces IntersectionObserver", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            // The button is inside the viewport but scrolled out of its scroller, so the click's viewport check
+            // observes it with the scroller's clipping expanded before scrolling it into view
+            yield* page.goto(
+              fixtureUrl(
+                origin,
+                `<style>body{margin:0}#s{position:absolute;left:20px;top:100px;width:240px;height:60px;overflow:auto}` +
+                  `#go{display:block;width:100px;height:24px;margin-top:120px}#tail{height:160px}</style>` +
+                  `<p id="seen">seen</p><div id="s"><button id="go">Go</button><div id="tail"></div></div>` +
+                  `<output id="out"></output><script>document.querySelector("#go").addEventListener("click", () => ` +
+                  `{ document.querySelector("#out").textContent = "clicked" })</script>`
+              ),
+              { waitUntil: "load" }
+            )
+            // The engine is in the page before the page replaces the constructor
+            yield* page.locator("#seen").count
+            yield* page.evaluateInMainWorld(() => {
+              Object.defineProperty(globalThis, "IntersectionObserver", {
+                value: class {
+                  constructor() {
+                    throw new Error("page observer replacement")
+                  }
+                },
+                configurable: true
+              })
+            })
+            yield* page.locator("#seen").pipe(Expect.toBeInViewport(), Deadline.within("5 seconds"))
+            yield* page.locator("#go").click().pipe(Deadline.within("5 seconds"))
+            assert.strictEqual(yield* page.locator("#out").readText, "clicked")
           }))
         }), timeout)
 
@@ -4869,11 +4969,7 @@ export const contents = (
             const hook = vi.spyOn(adapter, "screenshot").mockImplementation(() =>
               Deferred.succeed(ready, undefined).pipe(Effect.andThen(Effect.never))
             )
-            yield* Effect.addFinalizer(() =>
-              Effect.sync(() =>
-                hook.mockRestore()
-              )
-            )
+            yield* Effect.addFinalizer(() => Effect.sync(() => hook.mockRestore()))
             const pending = yield* page.screenshot().pipe(Effect.forkChild)
             yield* Deferred.await(ready)
             yield* page.locator("#second").focus()
@@ -4944,7 +5040,9 @@ export const contents = (
               { waitUntil: "load" }
             )
             yield* page.locator("#field").focus()
-            const ratio = yield* page.evaluateInMainWorld(() => devicePixelRatio)
+            const ratio = yield* page.evaluateInMainWorld(() =>
+              devicePixelRatio
+            )
             // Each capture of the field's box, a blink apart, so a caret that shows in any of them is seen
             for (let i = 0; i < 6; i++) {
               const png = yield* page.screenshot()
@@ -5001,7 +5099,7 @@ export const contents = (
             assert.deepStrictEqual(at(styled, 150, 20), [0, 255, 0, 255])
             // Chromium draws a cross-site frame in a process of its own and captures what that process last drew,
             // which may not have the style yet
-            const crossSiteDrawn = crossSiteFrameCaptured[name]
+            const crossSiteDrawn = yield* fullySupports("screenshot.crossSiteFrames")
             if (crossSiteDrawn) assert.deepStrictEqual(at(styled, 150, 140), [0, 255, 0, 255])
             const after = yield* page.screenshot()
             assert.deepStrictEqual(at(after, 150, 20), [255, 255, 255, 255])
@@ -5414,7 +5512,8 @@ export const contents = (
             )!
             assert.strictEqual(Redacted.value(token.value), "secret")
             assert.strictEqual(token.path, "/app")
-            assert.deepStrictEqual(token.sameSite, Option.some("lax"))
+            // Set without a SameSite, as the page's own: WebKit reports Lax, the others nothing (QUIRKS.md)
+            assert.deepStrictEqual(token.sameSite, name === "WebKit" ? Option.some("lax") : Option.none())
             assert.deepStrictEqual(token.partitionKey, { _tag: "Unpartitioned" })
             const converted = CookieJar.toCookie(token)
             assert(Result.isSuccess(converted))
@@ -5478,6 +5577,56 @@ export const contents = (
               yield* Effect.exit(jar.set({ name: "a b", value: "1", scope: { url: origin } }))
             )
             assert.strictEqual((invalid as unknown as CookieJar.CookieJarError).reason._tag, "InvalidInput")
+          }))
+        }), timeout)
+
+      it.effect("sets back the cookies it lists unchanged, a SameSite the page left unset too", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* Browser.newPage()
+            yield* page.goto(
+              fixtureUrl(
+                origin,
+                `<script>document.cookie = "plain=1; path=/"; ` +
+                  `document.cookie = "strict=2; path=/; SameSite=Strict"</script><p>hi</p>`
+              ),
+              { waitUntil: "load" }
+            )
+            const jar = page.context.cookies
+            const fields = Effect.map(jar.list, (cookies) =>
+              cookies.map((cookie) => ({
+                name: cookie.name,
+                value: Redacted.value(cookie.value),
+                domain: cookie.domain,
+                path: cookie.path,
+                expires: cookie.expires,
+                httpOnly: cookie.httpOnly,
+                secure: cookie.secure,
+                sameSite: cookie.sameSite
+              })).sort((a, b) =>
+                a.name.localeCompare(b.name)
+              ))
+            const listed = yield* jar.list
+            const before = yield* fields
+            assert.deepStrictEqual(
+              before.map((cookie) =>
+                cookie.name
+              ),
+              ["plain", "strict"]
+            )
+            yield* jar.clear
+            for (const cookie of listed) {
+              yield* jar.set({
+                name: cookie.name,
+                value: cookie.value,
+                scope: { domain: cookie.domain, path: cookie.path },
+                httpOnly: cookie.httpOnly,
+                secure: cookie.secure,
+                sameSite: Option.getOrUndefined(cookie.sameSite)
+              })
+            }
+            assert.deepStrictEqual(yield* fields, before)
           }))
         }), timeout)
 

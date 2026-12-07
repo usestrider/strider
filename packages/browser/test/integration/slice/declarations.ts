@@ -44,6 +44,7 @@ import {
   cachesFetches,
   fullySupports,
   responseRouteInFlight,
+  screenFollowsViewport,
   status,
   supports,
   workerFetchesBypassCache
@@ -259,6 +260,60 @@ export const declarations = (
           yield* page.close()
           const gone = yield* read.viewportSize.pipe(Effect.flip)
           assert.strictEqual(gone._tag, "TargetGone")
+        })), timeout)
+
+      it.effect("gives the screen a declared viewport's size", () =>
+        Effect.scoped(Effect.gen(function*() {
+          if (!(yield* supports("emulation.viewport"))) {
+            return
+          }
+          const page = yield* SharedContext.newPage
+          yield* page.emulate({ viewport: { width: 500, height: 300 } })
+          const screen = page.evaluateInMainWorld(() =>
+            [window.screen.width, window.screen.height, window.screen.availWidth, window.screen.availHeight] as const
+          )
+          if (!screenFollowsViewport[name]) {
+            assert.notDeepEqual(yield* screen, [500, 300, 500, 300])
+            return
+          }
+          assert.deepStrictEqual(yield* screen, [500, 300, 500, 300])
+        })), timeout)
+
+      it.effect("turns a mobile viewport's screen by its shape: portrait when taller, landscape when wider", () =>
+        Effect.scoped(Effect.gen(function*() {
+          if (!(yield* supports("emulation.viewport.mobile"))) {
+            return
+          }
+          const { origin } = yield* site
+          const orientation = Effect.fnUntraced(function*(width: number, height: number) {
+            const page = yield* SharedContext.newPage
+            yield* page.emulate({ viewport: { width, height, mobile: true } })
+            yield* page.goto(fixtureUrl(origin, "<p>Turned</p>"), { waitUntil: "load" })
+            return yield* page.evaluateInMainWorld(
+              () => [window.screen.orientation.type, Reflect.get(window, "orientation")]
+            )
+          })
+          assert.deepStrictEqual(yield* orientation(300, 400), ["portrait-primary", 0])
+          assert.deepStrictEqual(yield* orientation(400, 300), ["landscape-primary", 90])
+        })), timeout)
+
+      it.effect("fires orientationchange when a mobile page's viewport turns", () =>
+        Effect.scoped(Effect.gen(function*() {
+          if (!(yield* supports("emulation.viewport.mobile"))) {
+            return
+          }
+          const { origin } = yield* site
+          const page = yield* SharedContext.newPage
+          yield* page.emulate({ viewport: { width: 300, height: 400, mobile: true } })
+          yield* page.goto(
+            fixtureUrl(
+              origin,
+              `<pre id="out">none</pre><script>addEventListener('orientationchange', () => { document.getElementById('out').textContent = String(window.orientation) })</script>`
+            ),
+            { waitUntil: "load" }
+          )
+          yield* page.emulate({ viewport: { width: 400, height: 300, mobile: true } })
+          yield* page.locator("#out").pipe(Expect.toHaveText("90"))
         })), timeout)
 
       // ── Viewport releases with a popup open ──
@@ -939,11 +994,15 @@ export const declarations = (
             encodeURIComponent(`${crossSite}/echo`)
           }').then((r) => r.json());
              return [echo.url, echo.headers.host, echo.headers['x-set'] ?? null, echo.headers.origin ?? null]`
-          // The hop keeps the Origin the browser sends it without a route
-          const unrouted = (yield* Effect.scoped(
-            Effect.flatMap(SharedContext.newPage, (page) =>
-              run(page, origin, code))
-          )) as ReadonlyArray<unknown>
+          // The hop keeps the Origin the browser sends it where the page has a route, which the route's continue
+          // doesn't change. Chromium leaves the Origin off a cross-origin redirect's hop while its interceptor is
+          // installed on the page, whatever it pauses, so the reference has a route on another URL
+          const unrouted = (yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.route(`${origin}/unrelated*`, () =>
+              Route.continue)
+            return yield* run(page, origin, code)
+          }))) as ReadonlyArray<unknown>
           yield* redirected(
             HttpClientRequest.setHeader("x-set", "1"),
             code,
@@ -1278,8 +1337,12 @@ export const declarations = (
           }))
         }), timeout)
 
+      // A route declared while the document's response is held sees every request of that document, and declaring it
+      // doesn't wait for the document. Chromium applies the cache setting only after the new document's first script
+      // may have issued its requests, so whether those reach the server isn't asserted: a URL an earlier document of
+      // the page cached can be answered from the cache
       it.effect(
-        "sends each fetch of a cacheable URL to the server from a document whose navigation was held as its route was declared",
+        "routes each fetch of a cached URL from a document whose navigation was held as its route was declared",
         () =>
           Effect.gen(function*() {
             const page = yield* SharedContext.newPage
@@ -1288,22 +1351,30 @@ export const declarations = (
               arrived = resolve
             })
             let release!: () => void
-            let served = 0
             const server = yield* Effect.acquireRelease(
               Effect.promise(() =>
                 new Promise<http.Server>((resolve, reject) => {
                   const server = http.createServer((request, response) => {
                     if (request.url === "/cached.js") {
-                      served++
                       response.writeHead(200, { "content-type": "text/javascript", "cache-control": "max-age=3600" })
                       response.end("// cached")
                       return
                     }
+                    const html =
+                      `<script>window.probe = (async () => { const read = () => fetch('/cached.js').then((r) => r.status); return [await read(), await read()] })()</script><pre id="out">pending</pre><script>probe.then((value) => { document.getElementById('out').textContent = JSON.stringify(value) })</script>`
+                    if (request.url === "/warm") {
+                      response.writeHead(200, { "content-type": "text/html", "cache-control": "no-store" })
+                      response.end(html)
+                      return
+                    }
+                    if (request.url !== "/held") {
+                      response.writeHead(404)
+                      response.end()
+                      return
+                    }
                     release = () => {
                       response.writeHead(200, { "content-type": "text/html", "cache-control": "no-store" })
-                      response.end(
-                        `<pre id="out">pending</pre><script>(async () => { const read = () => fetch('/cached.js').then((r) => r.status); return [await read(), await read()] })().then((value) => { document.getElementById('out').textContent = JSON.stringify(value) })</script>`
-                      )
+                      response.end(html)
                     }
                     arrived()
                   })
@@ -1323,22 +1394,23 @@ export const declarations = (
                 )
             )
             const origin = `http://127.0.0.1:${(server.address() as net.AddressInfo).port}`
+            const out = page.locator("#out")
+            const finished = Condition.make("finished", (text: string) =>
+              text !== "pending")
+            yield* page.goto(`${origin}/warm`)
+            yield* Expect.that(out.readText, finished)
             const navigation = yield* page.goto(`${origin}/held`).pipe(Effect.forkChild)
             yield* Effect.promise(() =>
               arrival
             ).pipe(Effect.timeout("10 seconds"))
+            // The server holds the document until the route is declared, so this returns while the navigation waits
             const route = yield* page.route(`${origin}/cached.js`, () =>
               Route.continue)
             release()
             yield* Fiber.join(navigation)
-            const out = page.locator("#out")
-            yield* Expect.that(
-              out.readText,
-              Condition.make("finished", (text: string) =>
-                text !== "pending")
-            )
+            yield* Expect.that(out.readText, finished)
             assert.deepStrictEqual(JSON.parse(yield* out.readText), [200, 200])
-            assert.deepStrictEqual({ routed: yield* route.hits, served }, { routed: 2, served: 2 })
+            assert.strictEqual(yield* route.hits, 2)
           }),
         timeout
       )
@@ -1420,7 +1492,9 @@ export const declarations = (
             yield* cancel.remove
             yield* canceled.goto(`${origin}/auth`)
             yield* canceled.getByText("signed in").pipe(Expect.toBeVisible)
-            const isolated = yield* Browser.newPage()
+            // Another context has none of the credentials: it gets the server's 401 page where it cancels the
+            // challenge no route answers, which Chromium does only when asked
+            const isolated = yield* Browser.newPage({ cancelChallenges: true })
             yield* isolated.goto(`${origin}/auth`)
             yield* isolated.getByText("who are you?").pipe(Expect.toBeVisible)
             const refused = yield* Browser.newContext({
@@ -1594,11 +1668,20 @@ export const declarations = (
               assert(Deadline.isTimeout(waited), String(waited))
               return
             }
+            let target = page
+            if (challenges === "partial") {
+              // Chromium cancels challenges only when asked, since pausing every document slows every request: by
+              // default the navigation fails, as the browser's own handling does headless
+              const failed = yield* Effect.flip(page.goto(`${origin}/auth`))
+              assert(Page.isPageError(failed) && failed.reason._tag === "NavigationFailed", String(failed))
+              assert.include(JSON.stringify(failed.reason), "ERR_INVALID_AUTH_CREDENTIALS")
+              target = yield* Browser.newPage({ cancelChallenges: true })
+            }
             // No route, no prompt: the 401 the server sent, as its page
-            const navigation = yield* page.goto(`${origin}/auth`)
+            const navigation = yield* target.goto(`${origin}/auth`)
             assert(navigation._tag === "Committed" && Option.isSome(navigation.response), navigation._tag)
             assert.strictEqual(navigation.response.value.status, 401)
-            yield* page.getByText("who are you?").pipe(Expect.toBeVisible)
+            yield* target.getByText("who are you?").pipe(Expect.toBeVisible)
             // A fetch's challenge too, where the backend pauses every challenge, not a document's alone
             if (challenges === "supported") {
               assert.deepStrictEqual(
