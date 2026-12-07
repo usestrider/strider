@@ -296,3 +296,50 @@ describe("evaluation results are what arrives", () => {
     expect<JSHandle.Serialized<Entry>>().type.toBe<Entry>()
   })
 })
+
+describe("serialization structural boundaries", () => {
+  it("preserves collections, nodes and unconstrained values", () => {
+    expect<JSHandle.Serialized<Map<string, number>>>().type.toBe<Map<string, number>>()
+    expect<JSHandle.Serialized<Set<number>>>().type.toBe<Set<number>>()
+    expect<JSHandle.Serialized<Array<number>>>().type.toBe<Array<number>>()
+    expect<JSHandle.Serialized<Node>>().type.toBe<
+      JSHandle.NotSerializable<"DOM nodes don't cross by value; use evaluateHandle">
+    >()
+    expect<JSHandle.Serialized<any>>().type.toBe<any>()
+    expect<JSHandle.Serialized<unknown>>().type.toBe<{}>()
+    expect<JSHandle.Serialized<never>>().type.toBe<never>()
+  })
+
+  it("serializes user dimensions with a close method as data", () => {
+    class Surface {
+      width = 640
+      height = 480
+      close() {}
+    }
+    expect<Surface>().type.toBeAssignableTo<ImageBitmap>()
+    expect<JSHandle.Serialized<Surface>>().type.toBe<{ width: number; height: number }>()
+  })
+
+  it("serializes user timing records with a toJSON method as data", () => {
+    type Timing = { name: string; entryType: string; startTime: number; duration: number }
+    type JsonTiming = Timing & { toJSON(): Timing }
+    expect<JsonTiming>().type.toBeAssignableTo<PerformanceEntry>()
+    expect<JSHandle.Serialized<JsonTiming>>().type.toBe<Timing>()
+  })
+
+  it("serializes user rectangles with a toJSON method as data", () => {
+    type Rect = {
+      x: number
+      y: number
+      width: number
+      height: number
+      top: number
+      right: number
+      bottom: number
+      left: number
+    }
+    type JsonRect = Rect & { toJSON(): Rect }
+    expect<JsonRect>().type.toBeAssignableTo<DOMRectReadOnly>()
+    expect<JSHandle.Serialized<JsonRect>>().type.toBe<Rect>()
+  })
+})

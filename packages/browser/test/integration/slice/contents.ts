@@ -2149,6 +2149,57 @@ export const contents = (
               return new UserEvents() as unknown
             })
             assert.deepStrictEqual(plain, { count: 1 })
+            const records = yield* page.evaluateInMainWorld(() => {
+              class Surface {
+                width = 640
+                height = 480
+                close() {}
+              }
+              return {
+                surface: new Surface(),
+                timing: {
+                  name: "render",
+                  entryType: "custom",
+                  startTime: 1,
+                  duration: 2,
+                  toJSON() {
+                    return {
+                      name: this.name,
+                      entryType: this.entryType,
+                      startTime: this.startTime,
+                      duration: this.duration
+                    }
+                  }
+                },
+                rect: {
+                  x: 0,
+                  y: 0,
+                  width: 10,
+                  height: 20,
+                  top: 0,
+                  right: 10,
+                  bottom: 20,
+                  left: 0,
+                  toJSON() {
+                    return {
+                      x: this.x,
+                      y: this.y,
+                      width: this.width,
+                      height: this.height,
+                      top: this.top,
+                      right: this.right,
+                      bottom: this.bottom,
+                      left: this.left
+                    }
+                  }
+                }
+              } as unknown
+            })
+            assert.deepStrictEqual(records, {
+              surface: { width: 640, height: 480 },
+              timing: { name: "render", entryType: "custom", startTime: 1, duration: 2 },
+              rect: { x: 0, y: 0, width: 10, height: 20, top: 0, right: 10, bottom: 20, left: 0 }
+            })
           }))
         }), timeout)
 
