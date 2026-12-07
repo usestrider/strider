@@ -464,7 +464,7 @@ interface Page extends ReadonlyPage {
     // spellings) set the request's Referer and document.referrer, whatever the page left allows; while the page's
     // extra headers set Referer they own it, and either option is InvalidInput, before anything is sent;
     // both Unsupported over BiDi and on stock WebKit; on Chromium, a context other than the default refuses
-    // chrome://apps, extensions, help, history, password-manager and settings, in any spelling, with Unsupported
+    // chrome://apps, extensions, help, history, password-manager, and settings, in any spelling, with Unsupported
     // before anything is sent: Chromium exits opening them there
   setContent(html: string, options?: { readonly waitUntil?: PageNavigation.LoadState | undefined } | undefined): Effect<void, PageError | TargetGone | Timeout>
     // default "load"; document.open/write/close replaces the DOM, preserving URL, history and document identity

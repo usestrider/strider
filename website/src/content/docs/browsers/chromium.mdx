@@ -208,6 +208,23 @@ deadline.
 
 **A failed navigation's document is Chromium's error page,** not a navigation of its own.
 
+**Some of Chromium's own pages open only in the default context.** `chrome://apps`, `chrome://extensions`,
+`chrome://help`, `chrome://history`, `chrome://password-manager`, and `chrome://settings`, however the URL is spelled,
+take Chromium down in a context it created over its protocol, so `goto` there fails with `Unsupported` before anything
+is sent. A page in the browser's [default context](/docs/pages/contexts#logging-in-once) opens them:
+
+```ts
+import { Browser } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const openSettings = Effect.fn("openSettings")(function*() {
+  const browser = yield* Browser.Browser
+  const context = yield* browser.defaultContext.control
+  const page = yield* context.newPage
+  return yield* page.goto("chrome://settings")
+}, Effect.scoped)
+```
+
 **Native HTML drag and drop works.** [`html: "synthetic"`](/docs/pages/actions#dragging) works too, but Chromium ignores a script's `dropEffect`.
 
 **[Video](/docs/tools/video) takes a writer.** `Capability.Video` needs a
