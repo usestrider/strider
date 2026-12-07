@@ -1262,9 +1262,10 @@ const build = Effect.fnUntraced(function*<E, R>(
   const inner = yield* Scope.fork(outer)
   return yield* Effect.gen(function*() {
     // The model outlives a launch: its fold keeps the context it's made in for every step it applies and the handlers
-    // those run, so it's made in the layer's, with none of the launch's operation, deadline or span
+    // those run, so it's made in the layer's in place of the launch's, with none of its operation, deadline or span
     const made = Model.make().pipe(Scope.provide(inner))
-    const { sink, attach, closing } = yield* (outside === undefined ? made : Effect.provideContext(made, outside))
+    const { sink, attach, closing } =
+      yield* (outside === undefined ? made : Effect.updateContext(made, (_: Context.Context<never>) => outside))
     yield* Effect.addFinalizer(() => closing)
     const adapter = yield* connect(sink).pipe(Scope.provide(inner))
     const model = yield* attach(adapter).pipe(Scope.provide(inner))

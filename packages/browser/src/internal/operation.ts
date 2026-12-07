@@ -22,6 +22,7 @@ import * as Reason from "../Reason.ts"
 import * as Target from "../Target.ts"
 import { AdapterError, now } from "./adapter.ts"
 import * as BrowserClock from "./browserClock.ts"
+import * as OperationKey from "./operationKey.ts"
 import * as ProtocolClient from "./protocolClient.ts"
 import * as Recorders from "./recorders.ts"
 import * as Spans from "./spans.ts"
@@ -32,7 +33,7 @@ let operations = 0
 const operationId = (): Diagnostics.OperationId => `OP${++operations}` as Diagnostics.OperationId
 
 /** `Operation.Current`'s key, the public tag's runtime identity, which `Operation.ts` declares its class with. */
-export const CurrentKey = "@usestrider/browser/Operation/Current"
+export const CurrentKey = OperationKey.CurrentKey
 
 /**
  * `Operation.Current`, by its key: the same slot in a context as the public class, which this module can't load,

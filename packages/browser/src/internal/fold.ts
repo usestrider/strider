@@ -12,6 +12,7 @@
  * (`readable.ts`). The fold's tables, which find an entity by id, are its own, and its indexes of requests and
  * navigations are bounded (`networkIndex.ts`).
  */
+import * as Context from "effect/Context"
 import * as DateTime from "effect/DateTime"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
@@ -164,8 +165,8 @@ export const make = Effect.fnUntraced(function*(options: {
 
   // ── The stream ──
 
-  // Every step runs with the model's context, whoever applies it: what it forks carries no caller's operation,
-  // deadline or span
+  // Every step runs with the model's context in place of its caller's, whoever applies it: what it forks carries no
+  // caller's operation, deadline or span
   const context = yield* Effect.context<never>()
   const inbox: Array<Input> = []
   let busy = false
@@ -176,7 +177,7 @@ export const make = Effect.fnUntraced(function*(options: {
       busy = false
       return Effect.void
     }
-    return Effect.exit(Effect.provideContext(next.step, context)).pipe(
+    return Effect.exit(Effect.updateContext(next.step, (_: Context.Context<never>) => context)).pipe(
       Effect.flatMap((exit) => Deferred.done(next.done, exit)),
       Effect.andThen(drain)
     )
@@ -196,7 +197,8 @@ export const make = Effect.fnUntraced(function*(options: {
       }
       busy = true
       return Effect.uninterruptible(
-        Effect.flatMap(Effect.exit(Effect.provideContext(step, context)), (exit) => Effect.as(drain, exit))
+        Effect.flatMap(Effect.exit(Effect.updateContext(step, (_: Context.Context<never>) => context)), (exit) =>
+          Effect.as(drain, exit))
       ).pipe(Effect.flatten)
     })
 
