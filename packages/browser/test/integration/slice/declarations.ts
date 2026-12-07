@@ -343,6 +343,59 @@ export const declarations = (
           assert.deepStrictEqual(yield* size(popup), [700, 700])
         }), timeout)
 
+      for (const kind of ["blocked call", "named reuse", "noopener", "late viewport"] as const) {
+        it.effect(`matches popup size after ${kind}`, () =>
+          Effect.gen(function*() {
+            if (name !== "Chromium") {
+              return
+            }
+            const { origin } = yield* site
+            const context = yield* Browser.newContext(
+              kind === "late viewport" ? {} : { emulation: { viewport: { width: 700, height: 700 } } }
+            )
+            const page = yield* context.newPage
+            const url = fixtureUrl(origin, "<h1>Popup</h1>")
+            const features = kind === "noopener" ? "noopener,width=600,height=300" : "width=600,height=300"
+            yield* page.goto(
+              fixtureUrl(
+                origin,
+                `<button onclick="window.open('${url}', 'existing', 'width=450,height=350')">First</button>
+              <button onclick="window.open('${url}', 'existing', 'width=550,height=450')">Reuse</button>
+              <button onclick="window.open('${url}', '_blank', '${features}')">Next</button>`
+              )
+            )
+            if (kind === "blocked call") {
+              const blocked = yield* page.evaluateInMainWorld((url) =>
+                window.open(url, "_blank", "width=450,height=350") === null, url)
+              assert.isTrue(blocked)
+            }
+            if (kind === "named reuse") {
+              const first = yield* Popup.next(page)
+              yield* page.getByRole("button", { name: "First", exact: true }).click()
+              yield* first
+              yield* page.activate
+              yield* page.getByRole("button", { name: "Reuse", exact: true }).click()
+              yield* page.activate
+            }
+            const opened = yield* Popup.next(page)
+            yield* page.getByRole("button", { name: "Next", exact: true }).click()
+            const popup = yield* opened
+            yield* popup.getByRole("heading").pipe(Expect.toHaveText("Popup"))
+            if (kind === "late viewport") {
+              yield* context.emulate({ viewport: { width: 700, height: 700 } })
+            }
+            const actual = yield* size(popup)
+            if (kind === "blocked call") {
+              assert(
+                actual[0] === 600 && actual[1] === 300 || actual[0] === 700 && actual[1] === 700,
+                `a mismatched record must use the context viewport, got ${actual}`
+              )
+            } else {
+              assert.deepStrictEqual(actual, [600, 300])
+            }
+          }), timeout)
+      }
+
       // ── Viewport releases with a popup open ──
 
       it.effect("releases a page's own context's viewport promptly after it opened a popup", () =>
