@@ -114,6 +114,109 @@ const withPage = Effect.fnUntraced(function*(protocolSession = session, requestT
   return { state, page, target, facts }
 })
 
+describe("CDP iframe crash lifetime", () => {
+  it.effect("ends only the iframe on Target.targetCrashed and ignores its later detach", () =>
+    Effect.gen(function*() {
+      const { state, page, target: parent, facts } = yield* withPage()
+      const handlers = Targets.register(Kit.handlers<State.Event>())
+      const childSession = { ...session, key: "child" } as ProtocolClient.Session
+      const frame = Tree.addFrame(state, "child", state.frames.get("T1")!, parent)
+      const child: State.TargetEntry = {
+        ...parent,
+        kind: "iframe",
+        targetId: "child",
+        session: childSession,
+        frame,
+        page,
+        rendererChecked: Deferred.makeUnsafe()
+      }
+      frame.owner = child
+      state.targets.set(childSession, child)
+      state.targetsById.set("child", child)
+      const realm = Tree.addRealm(state, {
+        uniqueId: "child-main",
+        contextId: 2,
+        target: child,
+        frame,
+        world: { _tag: "Main" },
+        origin: "https://child.test"
+      })
+      handlers.apply("Target.targetCrashed", { targetId: "child", status: "crashed", errorCode: 1 }, {
+        state,
+        target: undefined
+      })
+      yield* state.buffer.flush
+      assert.isFalse(page.ended)
+      assert.isTrue(state.pages.has(page.id))
+      assert.isTrue(child.ended)
+      assert.isFalse(state.targets.has(childSession))
+      assert.isFalse(state.targetsById.has("child"))
+      assert.strictEqual(frame.owner, parent)
+      assert.isFalse(frame.removed)
+      assert.isTrue(realm.ended)
+      assert.isFalse(state.realms.has(realm.id))
+      assert.isTrue(Deferred.isDoneUnsafe(child.rendererChecked!))
+      const beforeDetach = facts.slice()
+      Targets.ended(state, childSession, new Protocol.SessionEnded({ why: "targetDestroyed" }))
+      handlers.apply("Target.targetCrashed", { targetId: "child", status: "crashed", errorCode: 1 }, {
+        state,
+        target: undefined
+      })
+      yield* state.buffer.flush
+      assert.deepStrictEqual(facts, beforeDetach)
+    }).pipe(Effect.scoped))
+})
+
+describe("CDP iframe snapshot lifetime", () => {
+  it.effect("does not reinstall an iframe snapshot after its crash has ended the target", () =>
+    Effect.gen(function*() {
+      const { state, page, target: parent } = yield* withPage()
+      const handlers = Targets.register(Kit.handlers<State.Event>())
+      const childSession = {
+        ...session,
+        key: "child",
+        start: () => Effect.succeed(Effect.succeed({ result: {}, received: 1 })),
+        sendSequenced: () =>
+          Effect.succeed({
+            result: {
+              frameTree: {
+                frame: {
+                  id: "child",
+                  loaderId: "child-loader",
+                  url: "https://child.test/",
+                  securityOrigin: "https://child.test",
+                  mimeType: "text/html"
+                }
+              }
+            },
+            received: 2
+          })
+      } as unknown as ProtocolClient.Session
+      const frame = Tree.addFrame(state, "child", state.frames.get("T1")!, parent)
+      const child: State.TargetEntry = {
+        ...parent,
+        kind: "iframe",
+        targetId: "child",
+        session: childSession,
+        frame,
+        page
+      }
+      frame.owner = child
+      state.targets.set(childSession, child)
+      state.targetsById.set("child", child)
+      const snapshot = yield* page.context.gate(state, child, page, false, false)
+      // The crash is folded before the queued snapshot is installed by the worker.
+      handlers.apply("Target.targetCrashed", { targetId: "child", status: "crashed", errorCode: 1 }, {
+        state,
+        target: undefined
+      })
+      assert.strictEqual(frame.owner, parent)
+      yield* snapshot.apply
+      assert.isFalse(frame.owner.ended, "the late snapshot must not restore the ended iframe target as owner")
+      assert.isUndefined(frame.document, "the late snapshot must not commit a crashed target's document")
+    }).pipe(Effect.scoped))
+})
+
 describe("CDP viewport diagnostics", () => {
   it.effect("creates no execution world, so no realm appears in the adapter", () =>
     Effect.gen(function*() {
