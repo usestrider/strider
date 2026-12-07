@@ -194,6 +194,75 @@ describe("integration cost", () => {
       assert.deepStrictEqual(testCalls(source.join("\n")).map((c) => [c.start, c.end]), [[1, 4]])
     })
 
+    it("does not let a suite gap select an unchanged nested sibling", () => {
+      const source = [
+        "describe(\"outer\", () => {",
+        "  it(\"clicks\", () => {",
+        "    changed()",
+        "  })",
+        "  describe(\"nested\", () => {",
+        "    it(\"clicks\", () => unchanged())",
+        "  })",
+        "})"
+      ].join("\n")
+      const cases: Array<Listed> = [
+        { job: "firefox", file: "case.ts", name: "outer > clicks" },
+        { job: "firefox", file: "case.ts", name: "outer > nested > clicks" }
+      ]
+      const { titles } = touchedCalls(new Map([["case.ts", [[3, 3]]]]), () => source)
+      assert.deepStrictEqual(select(cases, cases, titles, () => []).targets, [{ ...cases[0]!, kind: "changed" }])
+    })
+
+    it("finds a changed case inside an unnamed layer wrapper", () => {
+      const source = [
+        "describe(\"outer\", () => {",
+        "  layer(ServiceLive)((it) => {",
+        "    it.effect(\"clicks\", () => {",
+        "      changed()",
+        "    })",
+        "  })",
+        "})"
+      ].join("\n")
+      const { titles } = touchedCalls(new Map([["case.ts", [[4, 4]]]]), () => source)
+      assert.isTrue(titles.get("case.ts")?.some((pattern) => pattern.test("outer > clicks")) ?? false)
+    })
+
+    it("recognizes a regex statement after an if condition", () => {
+      const source = [
+        "it(\"checks text\", () => {",
+        "  if (ready) /\\)/.test(text)",
+        "  changed()",
+        "})"
+      ].join("\n")
+      const { titles } = touchedCalls(new Map([["case.ts", [[3, 3]]]]), () => source)
+      assert.isTrue(titles.get("case.ts")?.some((pattern) => pattern.test("checks text")) ?? false)
+    })
+
+    it("does not read division after a string as a regex and swallow a closing parenthesis", () => {
+      const source = [
+        "it(\"halves\", () => {",
+        "  const half = Number(\"8\" / 2)",
+        "  changed(half)",
+        "})",
+        "it(\"unrelated\", () => {})"
+      ].join("\n")
+      assert.deepStrictEqual(testCalls(source).map((c) => [c.start, c.end]), [[1, 4], [5, 5]])
+    })
+
+    it("keeps dollar and percent text literal in a non-each title", () => {
+      const source = ["it(\"reads $name\", () => {", "  changed()", "})"].join("\n")
+      const { titles } = touchedCalls(new Map([["case.ts", [[2, 2]]]]), () => source)
+      const pattern = titles.get("case.ts")![0]!
+      assert.isTrue(pattern.test("reads $name"))
+      assert.isFalse(pattern.test("reads something else"))
+    })
+
+    it("selects each substitutions that render an empty string", () => {
+      const source = ["it.each([\"\"])(\"reads %s\", () => {", "  changed()", "})"].join("\n")
+      const { titles } = touchedCalls(new Map([["case.ts", [[2, 2]]]]), () => source)
+      assert.isTrue(titles.get("case.ts")?.some((pattern) => pattern.test("reads ")) ?? false)
+    })
+
     it("selects an each registration's cases by its placeholders", () => {
       const source = ["it.each([1, 2])(\"counts %s\", (n) => {", "  expect(n).toBe(n)", "})"].join("\n")
       const { titles } = touchedCalls(new Map([["case.ts", [[2, 2]]]]), () => source)
@@ -202,6 +271,35 @@ describe("integration cost", () => {
   })
 
   describe("statistics", () => {
+    it("counts only the invocations for a target's own file", () => {
+      const targets: Plan["targets"] = [
+        { job: "firefox", file: "a.ts", name: "one", kind: "new" },
+        { job: "firefox", file: "b.ts", name: "two", kind: "new" }
+      ]
+      const plan: Plan = {
+        head: "h",
+        base: "b",
+        mergeBase: "m",
+        pr: null,
+        targets,
+        removed: [],
+        notes: [],
+        complete: true
+      }
+      const runs = targets.map((target) => ({
+        job: target.job,
+        kind: "cases" as const,
+        snapshot: snapshot([{
+          project: "integration",
+          file: target.file,
+          executionMs: 1000,
+          errors: [],
+          tests: [{ name: target.name!, outcome: "passed", durationMs: 1000 }]
+        }])
+      }))
+      assert.deepStrictEqual(measure(plan, runs, {}).map((m) => m.outcomes), [{ passed: 1 }, { passed: 1 }])
+    })
+
     it("gives the median and the range", () => {
       assert.deepStrictEqual(spread([3, 1, 2]), { min: 1, median: 2, max: 3 })
       assert.deepStrictEqual(spread([4, 1, 2, 3]), { min: 1, median: 2.5, max: 4 })
@@ -364,6 +462,20 @@ describe("integration cost", () => {
       const row = report.split("\n").find((line) => line.startsWith("| firefox | 2.00 /"))!
       assert.isString(row)
       assert.notInclude(row, "under goal")
+    })
+
+    it("withholds the aggregate verdict when one job could not be planned", () => {
+      const report = renderReport({
+        plan: { ...plan, targets: [plan.targets[0]!], removed: [], complete: false, notes: ["Listing webkit failed"] },
+        runs: 3,
+        measured: [measured[0]!],
+        nightly: { ...nightly, issues: {} },
+        notes: []
+      })
+      const row = report.split("\n").find((line) => line.startsWith("| **Aggregate file execution**"))!
+      assert.isString(row)
+      assert.notInclude(row, "under goal")
+      assert.include(row, "no conclusion")
     })
 
     it("says when the nightly's totals are unavailable", () => {
