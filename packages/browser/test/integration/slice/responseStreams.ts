@@ -1,6 +1,6 @@
 /** Response bodies read as a stream of chunks through the public API. */
 import { assert, describe, layer } from "@effect/vitest"
-import { type Browser, Expect, NetworkResponse, type Page } from "@usestrider/browser"
+import { type Browser, Expect, NetworkRequest, NetworkResponse, type Page } from "@usestrider/browser"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
@@ -19,7 +19,18 @@ const site = Effect.gen(function*() {
   const releases = new Map<string, () => void>()
   const writes = new Map<string, (text: string) => void>()
   const server = http.createServer((request, response) => {
-    if (request.url?.startsWith("/redirect?")) {
+    if (request.url === "/document-empty") {
+      response.writeHead(204)
+      response.end()
+    } else if (request.url === "/document-download") {
+      response.writeHead(200, {
+        "content-type": "application/octet-stream",
+        "content-disposition": "attachment; filename=\"body.bin\""
+      })
+      response.end("download")
+    } else if (request.url === "/document-failure") {
+      response.destroy()
+    } else if (request.url?.startsWith("/redirect?")) {
       response.writeHead(302, { location: new URL(request.url, "http://localhost").searchParams.get("to")! })
       response.end()
     } else if (request.url === "/document-held" || request.url === "/document-broken") {
@@ -323,6 +334,40 @@ export const responseStreams = (name: string, backend: Layer.Layer<Browser.Brows
               assert.include((yield* next).body, "<title>/final</title>")
             }), timeout)
         }
+
+        for (const path of ["document-empty", "document-download", "document-failure"] as const) {
+          it.effect(`ends an iframe request without a commit (${path})`, () =>
+            Effect.gen(function*() {
+              const { page, served } = yield* open()
+              const url = served.origin.replace("127.0.0.1", "localhost") + "/" + path
+              const next = yield* NetworkRequest.next(page, { url })
+              yield* page.evaluateInMainWorld((url) => {
+                const frame = document.createElement("iframe")
+                frame.src = url
+                document.body.append(frame)
+              }, url)
+              const end = yield* NetworkRequest.end(page, yield* next)
+              assert.strictEqual((yield* end)._tag, "Failed")
+            }), timeout)
+        }
+
+        it.effect("ends an iframe body stream when its frame is removed on response", () =>
+          Effect.gen(function*() {
+            const { page, served } = yield* open()
+            const url = served.origin.replace("127.0.0.1", "localhost") + "/document-held"
+            const next = yield* NetworkResponse.next(page, { url, body: "stream" })
+            yield* page.evaluateInMainWorld((url) => {
+              const frame = document.createElement("iframe")
+              frame.src = url
+              document.body.append(frame)
+            }, url)
+            const response = yield* next
+            yield* Effect.addFinalizer(() => Effect.sync(() => served.release("/document-held")))
+            const reading = yield* response.body.pipe(Stream.runCollect, Effect.exit, Effect.forkScoped)
+            yield* page.evaluateInMainWorld(() => document.querySelector("iframe")!.remove())
+            const exit = yield* Fiber.join(reading).pipe(Effect.timeout("5 seconds"))
+            assert.isTrue(Exit.isFailure(exit))
+          }), timeout)
 
         it.effect("streams an iframe document immediately on its response", () =>
           Effect.gen(function*() {

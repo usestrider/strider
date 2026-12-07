@@ -4400,6 +4400,125 @@ describe("CDP document handover authentication lifetime", () => {
     }))
 })
 
+describe("CDP document stream commit waits", () => {
+  const setup = Effect.fnUntraced(function*(child: boolean, crossSite = false) {
+    const commands: Array<string> = []
+    const wire = {
+      ...session,
+      send: (command: { method: string }) => {
+        commands.push(command.method)
+        return Effect.succeed(
+          command.method === "Network.getResponseBody"
+            ? { body: "body", base64Encoded: false }
+            : { bufferedData: btoa("body") }
+        )
+      }
+    } as unknown as ProtocolClient.Session
+    const { state, page, target } = yield* withPage(wire)
+    const frame = child
+      ? Tree.newFrame({
+        frameId: "F1",
+        id: state.ids.navigable(),
+        page,
+        parent: state.frames.get("T1")!,
+        owner: target
+      })
+      : state.frames.get("T1")!
+    state.frames.set(frame.frameId, frame)
+    state.navigables.set(frame.id, frame)
+    const handlers = Network.register(Kit.handlers<State.Event>())
+    handlers.apply("Network.requestWillBeSent", {
+      ...sent(`${crossSite ? "http://localhost:8000" : origin}/document`),
+      type: "Document",
+      loaderId: "R1",
+      frameId: frame.frameId
+    }, { state, target })
+    const entry = [...state.requests.values()][0]!
+    const reading = yield* Network.responseBodyChunks(state, entry.hop).pipe(Stream.runHead, Effect.forkChild)
+    yield* TestClock.adjust("0 millis")
+    return { state, page, target, frame, handlers, reading, commands }
+  })
+
+  for (const child of [false, true]) {
+    it.effect(`does not wait for a commit for a ${child ? "same-process iframe" : "page"} document`, () =>
+      Effect.gen(function*() {
+        const { state, commands, reading } = yield* setup(child)
+        assert.deepStrictEqual(commands, ["Network.streamResourceContent"])
+        assert.strictEqual(state.commits.size, 0)
+        assert.isDefined(reading.pollUnsafe())
+      }))
+  }
+
+  for (const terminal of ["aborted", "failure", "finished"] as const) {
+    it.effect(`ends a document commit wait on ${terminal}`, () =>
+      Effect.gen(function*() {
+        const { state, target, handlers, reading } = yield* setup(true, true)
+        assert.strictEqual(state.commits.size, 1)
+        if (terminal === "finished") {
+          handlers.apply("Network.loadingFinished", { requestId: "R1", timestamp: 1, encodedDataLength: 4 }, {
+            state,
+            target
+          })
+        } else {
+          handlers.apply("Network.loadingFailed", {
+            requestId: "R1",
+            timestamp: 1,
+            type: "Document",
+            canceled: terminal !== "failure",
+            errorText: terminal === "failure" ? "net::ERR_CONNECTION_RESET" : "net::ERR_ABORTED"
+          }, { state, target })
+        }
+        yield* TestClock.adjust("0 millis")
+        assert.isDefined(reading.pollUnsafe())
+        assert.strictEqual(state.commits.size, 0)
+      }))
+  }
+
+  it.effect("ends a stream when removal aborts on the parent before the iframe target detaches", () =>
+    Effect.gen(function*() {
+      const { state, page, target, frame, handlers, reading } = yield* setup(true, true)
+      const child: State.TargetEntry = {
+        ...target,
+        kind: "iframe",
+        targetId: frame.frameId,
+        frame,
+        page,
+        session: { ...session, key: "iframe" } as ProtocolClient.Session
+      }
+      state.targets.set(child.session, child)
+      frame.owner = child
+      Network.handOver(state, frame)
+      // Chromium reports the aborted load on the parent before detaching the just-attached iframe target.
+      handlers.apply("Network.loadingFailed", {
+        requestId: "R1",
+        timestamp: 1,
+        type: "Document",
+        errorText: "net::ERR_ABORTED",
+        canceled: true
+      }, { state, target })
+      Targets.ended(state, child.session, new Protocol.SessionEnded({ why: "targetDestroyed" }))
+      Tree.removeFrame(state, frame, new Target.FrameDetached({}), "cdp:Page.frameDetached")
+      yield* TestClock.adjust("0 millis")
+      assert.isDefined(reading.pollUnsafe(), "removing the frame must end the body stream")
+      assert.strictEqual(state.commits.size, 0)
+    }))
+
+  it.effect("releases a canceled reader's commit wait when the request later fails", () =>
+    Effect.gen(function*() {
+      const { state, target, handlers, reading } = yield* setup(true, true)
+      assert.strictEqual(state.commits.size, 1)
+      yield* Fiber.interrupt(reading)
+      handlers.apply("Network.loadingFailed", {
+        requestId: "R1",
+        timestamp: 1,
+        type: "Document",
+        errorText: "net::ERR_ABORTED",
+        canceled: true
+      }, { state, target })
+      assert.strictEqual(state.commits.size, 0)
+    }))
+})
+
 describe("CDP response body chunks", () => {
   for (const durable of [false, true]) {
     it.effect(`orders chunks racing the command reply and releases the listener (durable: ${durable})`, () =>
