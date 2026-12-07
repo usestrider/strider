@@ -33,7 +33,7 @@ import * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
 import { TestClock } from "effect/testing"
 import { site } from "../adapter/harness.ts"
-import { supports } from "./capabilities.ts"
+import { answersAlertInSameProcessPopup, supports } from "./capabilities.ts"
 import * as SharedContext from "./sharedContext.ts"
 
 const timeout = 60_000
@@ -532,12 +532,18 @@ export const events = (name: string, backend: Layer.Layer<Browser.Browser, unkno
               })
               const closes = yield* DialogClose.next(page.context)
               // The popup is about:blank in the opener's process, so the alert holds the script until it is answered
-              const returned = yield* page.evaluateInMainWorld(() => {
+              const evaluated = page.evaluateInMainWorld(() => {
                 const popup = window.open("")!
                 popup.alert("hello")
                 popup.close()
                 return 1
               }).pipe(Page.withUserGesture)
+              if (!(answersAlertInSameProcessPopup[name as keyof typeof answersAlertInSameProcessPopup] ?? true)) {
+                const error = yield* evaluated.pipe(Deadline.within("1 second"), Effect.flip)
+                assert(Deadline.isTimeout(error), String(error))
+                return
+              }
+              const returned = yield* evaluated
               assert.strictEqual(returned, 1)
               const close = yield* closes
               assert.strictEqual(close.dialog.message, "hello")
