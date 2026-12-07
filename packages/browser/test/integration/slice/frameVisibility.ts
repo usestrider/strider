@@ -132,4 +132,79 @@ export const frameVisibility = <R>(it: ReturnType<typeof SharedContext.guard<R>>
       })
       yield* button.pipe(Expect.toBeVisible, Deadline.within("1 second"))
     }).pipe(Effect.scoped))
+  it.effect("clicks through a visible-filtered nested iframe", () =>
+    Effect.gen(function*() {
+      const { origin } = yield* site
+      const page = yield* newPage
+      const inner = fixtureUrl(origin, counter("Inner"))
+      const outer = fixtureUrl(origin, `<iframe src="${inner}"></iframe>`)
+      yield* page.goto(fixtureUrl(origin, `<iframe src="${outer}"></iframe>`), { waitUntil: "load" })
+      const frame = page.frame(page.locator("iframe"))
+      const nested = page.frame(frame.locator("iframe").filter({ visible: true }))
+      const button = nested.locator("button")
+      yield* button.click()
+      assert.strictEqual(yield* nested.locator("#count").readText, "1")
+    }).pipe(Deadline.within("5 seconds"), Effect.scoped))
+
+  it.effect("normalizes through a visible-filtered nested iframe", () =>
+    Effect.gen(function*() {
+      const { origin } = yield* site
+      const page = yield* newPage
+      const inner = fixtureUrl(origin, counter("Inner"))
+      const outer = fixtureUrl(origin, `<iframe src="${inner}"></iframe>`)
+      yield* page.goto(fixtureUrl(origin, `<iframe src="${outer}"></iframe>`), { waitUntil: "load" })
+      const frame = page.frame(page.locator("iframe"))
+      const nested = page.frame(frame.locator("iframe").filter({ visible: true }))
+      const button = nested.locator("button")
+      const normalized = yield* button.normalize
+      assert.strictEqual(yield* normalized.readText, "Add")
+    }).pipe(Deadline.within("5 seconds"), Effect.scoped))
+
+  it.effect("captures through a visible-filtered nested iframe", () =>
+    Effect.gen(function*() {
+      const { origin } = yield* site
+      const page = yield* newPage
+      const inner = fixtureUrl(origin, counter("Inner"))
+      const outer = fixtureUrl(origin, `<iframe src="${inner}"></iframe>`)
+      yield* page.goto(fixtureUrl(origin, `<iframe src="${outer}"></iframe>`), { waitUntil: "load" })
+      const frame = page.frame(page.locator("iframe"))
+      const nested = page.frame(frame.locator("iframe").filter({ visible: true }))
+      const button = nested.locator("button")
+      const image = yield* page.screenshot({ area: { element: button } })
+      assert.isAbove(image.length, 0)
+    }).pipe(Deadline.within("5 seconds"), Effect.scoped))
+
+  it.effect("observes the viewport of a visible-filtered element in a frame", () =>
+    Effect.gen(function*() {
+      const { origin } = yield* site
+      const page = yield* newPage
+      const inner = fixtureUrl(origin, `<button>Add</button>`)
+      yield* page.goto(fixtureUrl(origin, `<iframe src="${inner}"></iframe>`), { waitUntil: "load" })
+      const target = page.frame(page.locator("iframe")).locator("button").filter({ visible: true })
+      yield* target.pipe(Expect.toBeInViewport())
+    }).pipe(Deadline.within("5 seconds"), Effect.scoped))
+
+  it.effect("fills a visible-filtered design-mode element in a frame", () =>
+    Effect.gen(function*() {
+      const { origin } = yield* site
+      const page = yield* newPage
+      const inner = fixtureUrl(origin, `<script>document.designMode = "on"</script><div>old</div>`)
+      yield* page.goto(fixtureUrl(origin, `<iframe src="${inner}"></iframe>`), { waitUntil: "load" })
+      const target = page.frame(page.locator("iframe")).locator("div").filter({ visible: true })
+      yield* target.fill("filled")
+      assert.strictEqual(yield* target.readText, "filled")
+    }).pipe(Deadline.within("5 seconds"), Effect.scoped))
+
+  it.effect("clicks a visible-filtered element in a frame after clipping observation", () =>
+    Effect.gen(function*() {
+      const { origin } = yield* site
+      const page = yield* newPage
+      const inner = fixtureUrl(
+        origin,
+        `<div style="height:30px;overflow:auto"><div style="height:60px"></div><button>Add</button></div>`
+      )
+      yield* page.goto(fixtureUrl(origin, `<iframe src="${inner}"></iframe>`), { waitUntil: "load" })
+      const target = page.frame(page.locator("iframe")).locator("button").filter({ visible: true })
+      yield* target.click()
+    }).pipe(Deadline.within("5 seconds"), Effect.scoped))
 }
