@@ -708,6 +708,34 @@ export const declarations = (
           }))
         }), timeout)
 
+      it.effect("fulfills HEAD at the response phase with the caller's length and no body", () =>
+        Effect.gen(function*() {
+          if (!(yield* supports("interception.responseFulfill"))) {
+            return
+          }
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            const methods: Array<string> = []
+            yield* page.route(`${origin}/json`, (intercepted) => {
+              methods.push(intercepted.request.method)
+              return Route.fulfill(HttpServerResponse.raw(new TextEncoder().encode("abc"), {
+                contentType: "text/plain",
+                headers: { "content-length": "42" }
+              }))
+            }, { phase: "response" })
+            assert.deepStrictEqual(
+              yield* run(
+                page,
+                origin,
+                `return fetch('/json', { method: 'HEAD' }).then(async (r) => [r.headers.get('content-length'), await r.text()])`
+              ),
+              ["42", ""]
+            )
+            assert.deepStrictEqual(methods, ["HEAD"])
+          }))
+        }), timeout)
+
       it.effect("passes a changed request to the routes below, which continue it as changed", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
