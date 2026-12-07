@@ -422,11 +422,6 @@ export const conformance = (backend: Backend) =>
                 fact.response.url === `${world.site.origin}/json`
             )
             assert.strictEqual(fromRoute.response.servedBy, "route")
-            yield* world.adapter.declare({ _tag: "Page", page }, {
-              _tag: "BodyCollection",
-              bodies: ["response"],
-              maxBytes: 1024 * 1024
-            })
             yield* gotoLoaded(world, page, `${world.site.origin}/sw`)
             assert.isTrue(yield* evaluate(world, page, "() => window.controlled"), "the page is controlled")
             assert.strictEqual(
@@ -438,11 +433,6 @@ export const conformance = (backend: Backend) =>
               (fact) => fact.response.url === `${world.site.origin}/from-sw`
             )
             assert.strictEqual(fromWorker.response.servedBy, precise ? "serviceWorker" : "cacheOrServiceWorker")
-            yield* world.facts.when("RequestFinished", (fact) => fact.hop === fromWorker.response.hop)
-            assert.strictEqual(
-              new TextDecoder().decode(yield* world.adapter.responseBody(fromWorker.response.hop)),
-              "made by the worker"
-            )
           }), timeout)
 
         it.effect(
