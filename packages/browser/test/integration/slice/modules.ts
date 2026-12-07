@@ -419,7 +419,7 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
         }), timeout)
 
       it.effect(
-        "refuses a missing local file, or gives it to a chooser's input where the browser takes it",
+        "refuses a missing local file through an input and through a chooser",
         () =>
           Effect.gen(function*() {
             if (yield* refused("fileChooser", (page) => FileChooser.next(page))) return
@@ -428,22 +428,18 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
             yield* Effect.scoped(Effect.gen(function*() {
               const page = yield* SharedContext.newPage
               yield* page.goto(url)
-              // An input's launched local path is checked on this machine first, on every backend
+              // A launched local path is checked on this machine before the browser is asked
               const refusal = yield* page.locator("#f").setInputFiles(FileInput.local(missing)).pipe(Effect.flip)
               assert(Locator.isLocatorError(refusal) && refusal.reason._tag === "FileUnreadable", String(refusal))
               assert.strictEqual(refusal.reason.path, missing)
-              // A chooser's is the browser's to read: Firefox refuses it, and Chromium and stock WebKit put it on the input
+              // A chooser's decision fails with `FileUnreadable` the same way, which is logged, and the chooser is
+              // canceled with the input left empty
               const decisions = yield* AutoResolution.next(page, { subject: "FileChooser" })
               const handler = yield* FileChooser.handle(page, FileChooser.choose(FileInput.local(missing)))
               yield* page.getByRole("button", { name: "Upload" }).click()
-              yield* handler.handled.waitFor((count) => count === 1)
-              if (name === "Firefox") {
-                // The handler's decision fails with `FileUnreadable`, which is logged, and the chooser is canceled
-                assert.strictEqual((yield* decisions).decision, "cancel")
-                yield* page.getByText("nothing yet").pipe(Expect.toBeVisible)
-              } else {
-                yield* page.getByText("missing.txt").pipe(Expect.toBeVisible)
-              }
+              assert.strictEqual((yield* decisions).decision, "cancel")
+              assert.strictEqual(yield* handler.handled, 0)
+              yield* page.getByText("nothing yet").pipe(Expect.toBeVisible)
             }))
           }),
         timeout
