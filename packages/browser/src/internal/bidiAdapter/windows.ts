@@ -7,6 +7,7 @@
  */
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
+import * as Semaphore from "effect/Semaphore"
 import * as BrowsingContext from "../../bidi-protocol/BrowsingContext.ts"
 import type { State } from "./state.ts"
 
@@ -75,7 +76,10 @@ export interface Windows {
   readonly blanks: Set<string>
   /** Idle windows, by their blank tab, oldest first. */
   readonly idle: Array<string>
-  /** Each page alone in a window Strider opened, by BiDi context, with the window's blank tab once it has one. */
+  /**
+   * Each page alone in a window Strider opened, by BiDi context, with the window's blank tab once it has one; and each
+   * other page given a blank tab as the browser's last tab, as a launched browser's first tab, with that tab.
+   */
   readonly pages: Map<string, string | undefined>
   /** The pages whose close is adding their window's blank tab, which a refused close takes away again. */
   readonly added: Set<string>
@@ -86,6 +90,8 @@ export interface Windows {
   readonly last: Set<string>
   /** Each blank tab creation not yet answered, done once it is. */
   readonly creating: Set<Deferred.Deferred<void>>
+  /** Held while a close counts the browser's tabs and adds a blank tab if its page is the last, one close at a time. */
+  readonly lock: Semaphore.Semaphore
   /** Set as Strider disconnects from a browser it didn't launch: no blank tab is created or reused after. */
   ending: boolean
 }
@@ -104,6 +110,7 @@ export const of = (state: State): Windows => {
       added: new Set(),
       last: new Set(),
       creating: new Set(),
+      lock: Semaphore.makeUnsafe(1),
       ending: false
     }
     all.set(state, windows)

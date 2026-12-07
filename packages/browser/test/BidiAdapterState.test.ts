@@ -292,7 +292,8 @@ describe("BidiAdapter state", () => {
       })
       const { commands, state } = world
       Windows.of(state).pages.set("C1", undefined)
-      yield* Contexts.closePage(state, world.page.id, { runBeforeUnload: false })
+      // The close waits for its blank tab before it is sent
+      const closingPage = yield* Effect.forkChild(Contexts.closePage(state, world.page.id, { runBeforeUnload: false }))
       yield* Deferred.await(requested)
       const closing = yield* Effect.forkChild(Windows.closeAll(state))
       yield* Effect.yieldNow
@@ -304,6 +305,7 @@ describe("BidiAdapter state", () => {
       assert.notInclude(closed(), "blank")
       yield* Deferred.succeed(answer, undefined)
       yield* Fiber.join(closing)
+      yield* Fiber.join(closingPage)
       assert.include(closed(), "blank", "the blank tab created during the disconnect must close")
     }))
 

@@ -508,7 +508,7 @@ export const createPage = Effect.fnUntraced(function*(state: State, id: UserCont
 
 /**
  * Whether closing `page` would leave the browser without a tab, counting every top-level context in every window and
- * user context, the ones Strider never adopted included, but those whose close is under way. A failed count says no.
+ * user context, the ones Strider never adopted included, but those whose close is under way.
  */
 const lastTab = (state: State, page: BrowsingContext.BrowsingContext) =>
   state.send(BrowsingContext.getTree({ maxDepth: 0 })).pipe(
@@ -518,8 +518,7 @@ const lastTab = (state: State, page: BrowsingContext.BrowsingContext) =>
         const other = state.navigables.get(info.context)
         return other !== undefined && (other.closing !== undefined || other.closeRequested !== undefined)
       })
-    ),
-    Effect.orElseSucceed(() => false)
+    )
   )
 
 export const closePage = Effect.fnUntraced(
@@ -541,32 +540,33 @@ export const closePage = Effect.fnUntraced(
             windows.added.add(navigable.bidi)
             if (last) windows.last.add(navigable.bidi)
           })
-        ),
-        Effect.ignore
+        )
       )
     // Any other page, as a launched browser's first tab or an attached browser's, gets a blank tab too when it is the
     // browser's last tab: Firefox answers the close of its last tab with success and keeps the tab, so its end would
-    // never come (the case is unspecified, w3c/webdriver-bidi#187). Its window is then idle, like one Strider opened
+    // never come (the case is unspecified, w3c/webdriver-bidi#187). Its window is then idle, like one Strider opened.
+    // One close at a time counts and adds its blank tab, so a close that counts after another sees that one's blank
+    // tab, and a window gets one. A count or a blank tab that fails fails the close, which isn't sent
     const before = keep
       ? addBlank(false)
       : windows.ending || windows.pages.has(navigable.bidi)
       ? Effect.void
-      : lastTab(state, navigable.bidi).pipe(Effect.flatMap((last) => last ? addBlank(true) : Effect.void))
+      : lastTab(state, navigable.bidi).pipe(
+        Effect.flatMap((last) => last ? addBlank(true) : Effect.void),
+        windows.lock.withPermits(1)
+      )
+    const undo = Effect.fnUntraced(function*(cause: Cause.Cause<unknown>) {
+      if (closing === undefined) navigable.closeRequested = undefined
+      if (navigable.closing !== closing) return
+      navigable.closing = undefined
+      if (Option.exists(Cause.findErrorOption(cause), Cleanup.sessionEnded)) return
+      if (!navigable.removed) yield* recoverViewport(state, { _tag: "Page", page: navigable.id })
+    })
+    yield* Kit.protocol(before.pipe(Effect.onError((cause) => Effect.ignore(undo(cause)))))
     // The reply may wait on a beforeunload prompt, which the context's end reports
     state.buffer.start(
-      before.pipe(
-        Effect.andThen(
-          state.send(BrowsingContext.close({ context: navigable.bidi, promptUnload: options.runBeforeUnload }))
-        ),
-        Effect.onError((cause) =>
-          Effect.gen(function*() {
-            if (closing === undefined) navigable.closeRequested = undefined
-            if (navigable.closing !== closing) return
-            navigable.closing = undefined
-            if (Option.exists(Cause.findErrorOption(cause), Cleanup.sessionEnded)) return
-            if (!navigable.removed) yield* recoverViewport(state, { _tag: "Page", page: navigable.id })
-          })
-        )
+      state.send(BrowsingContext.close({ context: navigable.bidi, promptUnload: options.runBeforeUnload })).pipe(
+        Effect.onError(undo)
       )
     )
   }

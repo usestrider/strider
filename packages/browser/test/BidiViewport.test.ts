@@ -375,8 +375,9 @@ describe("BidiAdapter viewports", () => {
             : entry.method === "browsingContext.getTree"
             ? Effect.succeed({ contexts: [{ context: "P1" }] })
             : next
-        yield* Contexts.closePage(state, target.id, { runBeforeUnload: false })
-        const result = yield* Effect.exit(command)
+        // The close fails with the prerequisite's error, and its command is never started
+        const result = yield* Effect.exit(Contexts.closePage(state, target.id, { runBeforeUnload: false }))
+        yield* command
         // Without a confirmed spare tab Firefox can acknowledge this close without destroying the page.
         assert.deepStrictEqual(sent.filter((entry) => entry.method === "browsingContext.close"), [])
         assert.isTrue(Exit.isFailure(result))
