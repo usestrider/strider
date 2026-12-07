@@ -4125,6 +4125,47 @@ export const contents = (
           }))
         }), timeout)
 
+      it.effect("refuses to capture an element with no height", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(
+              fixtureUrl(origin, `<!DOCTYPE html><div id="flat" style="width:100px;height:0"></div>`),
+              { waitUntil: "load" }
+            )
+            const exit = yield* Effect.exit(page.screenshot({ area: { element: page.locator("#flat") } }))
+            assert(Exit.isFailure(exit), "a capture of an element with no height succeeded")
+            const error = reasonOf(exit)
+            assert.strictEqual(error?._tag, "PageError", String(exit))
+            assert.strictEqual(error?.reason?._tag, "InvalidInput", String(exit))
+          }))
+        }), timeout)
+
+      it.effect("refuses a zero-width element before cutting its capture to the viewport", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(
+              fixtureUrl(origin, `<!DOCTYPE html><div id="thin" style="width:0;height:100px"></div>`),
+              { waitUntil: "load" }
+            )
+            const element = page.locator("#thin")
+            for (const beyondViewport of [false, true]) {
+              const exit = yield* Effect.exit(page.screenshot({ area: { element }, beyondViewport }))
+              assert(Exit.isFailure(exit), "a capture of a zero-width element succeeded")
+              const error = reasonOf(exit)
+              if (!Page.isPageError(error) || error.reason._tag !== "InvalidInput") {
+                return assert.fail(String(exit))
+              }
+              assert.strictEqual(error.reason.input, "area")
+              assert.strictEqual(error.reason.expected, "an element with a positive width and height")
+              assert.match(error.reason.hint, /is 0×100$/)
+            }
+          }))
+        }), timeout)
+
       it.effect("captures in CSS pixels and without a background where the backend can", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
