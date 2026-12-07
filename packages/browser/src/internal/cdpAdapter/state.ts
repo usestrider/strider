@@ -241,10 +241,13 @@ export const closingReason = (state: State, page: PageEntry): L1Target.CloseReas
     ? new L1Target.PageClosed({ by: "userContextRemoved" })
     : page.closeRequested ?? state.browserEnd)
 
-/** Why a realm's page is closing, once a close command or its context's removal closes it. */
+/**
+ * Why a realm's page is closing, once a close command or its context's removal closes it, or why it ended, as a
+ * crashed page ends before the sessions under it do.
+ */
 export const closingOf = (state: State, realm: RealmEntry) => (): L1Target.CloseReason | undefined => {
   const page = realm.frame?.page ?? realm.target.page
-  return page === undefined ? state.browserEnd : closingReason(state, page)
+  return page === undefined ? state.browserEnd : closingReason(state, page) ?? state.endedPages.get(page.id)
 }
 
 /** Why a realm ends when the browser destroys it: its page's reason while the page closes, else `RealmDestroyed`. */

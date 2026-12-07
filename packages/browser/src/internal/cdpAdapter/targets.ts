@@ -243,13 +243,15 @@ export const ended = (state: State, session: ProtocolClient.Session, reason: Pro
     : reason.why === "crashed"
     ? new L1Target.PageCrashed({})
     : closingReason(state, page) ?? new L1Target.PageClosed({ by: "script" })
-  // A page's realms end with it, for its reason; a worker's or a frame's are destroyed
+  // A page's realms end with it, for its reason; a worker's or a frame's end with its page's, where the page ended
+  // first, as a crashed page's children do, and are destroyed otherwise
+  const pageEnd = page === undefined && target.page !== undefined ? state.endedPages.get(target.page.id) : undefined
   for (const realm of Array.from(state.realms.values())) {
     if (realm.target === target) {
       removeRealm(
         state,
         realm,
-        why ??
+        why ?? pageEnd ??
           (reason.why === "connectionLost" ? Kit.closed(state) : state.browserEnd ?? new L1Target.RealmDestroyed({}))
       )
     }
@@ -591,13 +593,16 @@ export const installHostBridgeGates = Effect.fnUntraced(
 )
 
 /**
- * A page's renderer crashed. Chromium keeps the page's session attached but answers nothing sent on it, so the page
- * ends as crashed, and then, once that end is delivered, so does its session, with the sessions under it (its
- * workers and out-of-process frames): the commands waiting on them fail at once, and so does any sent after,
- * rather than each waiting out its deadline.
+ * A target's renderer crashed. Chromium keeps the target's session attached but answers nothing sent on it, so the
+ * session ends, with the sessions under it (a page's workers and out-of-process frames): the commands waiting on
+ * them fail at once, and so does any sent after, rather than each waiting out its deadline. A page ends as crashed
+ * first, and its session once that end is delivered, so what waits on the page sees `PageCrashed`. A crashed
+ * out-of-process frame leaves its page open; its realms go as when its session detaches.
  */
-const crashed = (state: State, target: TargetEntry, page: PageEntry, evidence: string) => {
-  endPage(state, page, new L1Target.PageCrashed({}), evidence)
+const crashed = (state: State, target: TargetEntry, evidence: string) => {
+  if (target.kind === "page" && target.page !== undefined) {
+    endPage(state, target.page, new L1Target.PageCrashed({}), evidence)
+  }
   const session = target.session
   state.buffer.later(Effect.sync(() => state.control.end(session, "crashed")))
 }
@@ -632,12 +637,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     })
     .on(Target.targetCrashed, (params, { state }) => {
       const target = state.targetsById.get(params.targetId)
-      if (target?.kind === "page" && target.page !== undefined) {
-        crashed(state, target, target.page, "cdp:Target.targetCrashed")
-      }
+      if (target !== undefined) crashed(state, target, "cdp:Target.targetCrashed")
     })
     .on(Inspector.targetCrashed, (_params, { state, target }) => {
-      if (target?.kind === "page" && target.page !== undefined) {
-        crashed(state, target, target.page, "cdp:Inspector.targetCrashed")
-      }
+      if (target !== undefined) crashed(state, target, "cdp:Inspector.targetCrashed")
     })
