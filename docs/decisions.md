@@ -79,7 +79,9 @@ the heaviest work its main process does while a new page's first commands wait o
 kept for the next page in any user context, which opens as a tab in front of a blank tab the adapter keeps there, in
 the default user context, and never reports. Idle windows outlive the context whose page closed, because tests and
 scripts make a context per case: a pool per context is empty when the next context's first page comes. The browser keeps at most two, which close with the browser,
-or as Strider disconnects from a browser it didn't launch, so a headed Firefox shows up to two blank windows. Rejected
+or as Strider disconnects from a browser it didn't launch, so a headed Firefox shows up to two blank windows. A
+page's close that would take Firefox's last tab, which Firefox would answer without closing it, first adds such a
+blank tab, so that window is idle too; disconnecting leaves it if it is then the browser's last, which Firefox keeps. Rejected
 on Firefox: a tab per page, which leaves the pages behind it barely rendering; a pool per user context, for the reason
 above; a longer deadline for the calls that wait, which hides the wait.
 Rejected: tabs and emulated focus by default; choosing tabs from a focus declaration that can be released later;
