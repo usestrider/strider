@@ -2419,6 +2419,19 @@ describe("Launch profile location and environment", () => {
           }))
       }
 
+      it.effect("on WPE MiniBrowser, does not treat a config-file value as a profile switch", () =>
+        Effect.gen(function*() {
+          const error = yield* Effect.scoped(WebKitAutomation.start({
+            executablePath: "/nowhere/wpe/MiniBrowser",
+            args: ["--config-file", "--profile-dir"]
+          })).pipe(
+            Effect.flip,
+            onPlatform("linux"),
+            Effect.provide(SocketConnector.layer(() => Effect.die(new Error("no socket in these tests"))))
+          )
+          assert.strictEqual(error.reason._tag, "ExecutableNotFound")
+        }))
+
       for (
         const [name, args] of [
           ["an argument after --", ["--", "--profile-dir=kept"]],
