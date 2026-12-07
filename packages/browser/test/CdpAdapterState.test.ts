@@ -121,6 +121,44 @@ const withPage = Effect.fnUntraced(function*(protocolSession = session, requestT
   return { state, page, target, facts }
 })
 
+describe("CDP crash session cleanup", () => {
+  it.effect("keeps PageCrashed when a child worker's session ends with its page", () =>
+    Effect.gen(function*() {
+      const { state, target, page, facts } = yield* withPage()
+      const worker: State.TargetEntry = {
+        ...target,
+        page,
+        kind: "worker",
+        ownerFrameId: "T1",
+        session: { ...session, key: "worker" as Protocol.SessionKey }
+      }
+      state.targets.set(worker.session, worker)
+      const realm = Tree.addRealm(state, {
+        uniqueId: "worker-realm",
+        contextId: 1,
+        target: worker,
+        frame: undefined,
+        world: { _tag: "Main" },
+        origin: "https://example.test"
+      })
+      // The page end is delivered before the client's recursive session end reaches its children.
+      Tree.endPage(state, page, new Target.PageCrashed({}), "cdp:Inspector.targetCrashed")
+      yield* state.buffer.flush
+      Targets.ended(state, worker.session, new Protocol.SessionEnded({ why: "crashed" }))
+      yield* state.buffer.flush
+      const removed = facts.find((fact) => fact._tag === "RealmRemoved" && fact.realm === realm.id)
+      assert(removed?._tag === "RealmRemoved")
+      assert.strictEqual(removed.reason._tag, "PageCrashed")
+      const error = Kit.realmFailure(realm)(
+        new Protocol.ProtocolError({
+          reason: new Protocol.SessionEnded({ why: "crashed" })
+        })
+      )
+      assert(error.reason._tag === "Gone")
+      assert.strictEqual(error.reason.reason._tag, "PageCrashed")
+    }).pipe(Effect.scoped))
+})
+
 describe("CDP viewport diagnostics", () => {
   it.effect("creates no execution world, so no realm appears in the adapter", () =>
     Effect.gen(function*() {

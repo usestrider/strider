@@ -1971,6 +1971,71 @@ describe("Chromium adapter, CDP only", () => {
       )
 
       it.effect(
+        "settles an evaluation when an out-of-process frame crashes",
+        () =>
+          Effect.gen(function*() {
+            const served = yield* site
+            const dispatched = yield* Deferred.make<void>()
+            const crashed = yield* Deferred.make<string>()
+            let evaluating = false
+            let evaluationSession: string | undefined
+            const { launched, transport } = yield* ChromiumLauncher.launchWithPort({ executablePath: executable })
+            const { port, browserPath } = yield* DevToolsActivePort.read(launched.userDataDir)
+            const other = yield* CdpConnection.make(yield* Transport.webSocket(`ws://127.0.0.1:${port}${browserPath}`))
+            const backend = BrowserImpl.layer(Effect.fnUntraced(function*(sink) {
+              return yield* CdpAdapter.connect({
+                ...transport,
+                messages: transport.messages.pipe(Stream.tap((message) => {
+                  const wire = JSON.parse(message)
+                  return wire.method === "Inspector.targetCrashed"
+                    ? Deferred.succeed(crashed, wire.sessionId)
+                    : Effect.void
+                })),
+                send: Effect.fnUntraced(function*(message: string) {
+                  const wire = JSON.parse(message)
+                  yield* transport.send(message)
+                  if (evaluating && wire.method === "Runtime.callFunctionOn") {
+                    evaluationSession = wire.sessionId
+                    yield* Deferred.succeed(dispatched, undefined)
+                  }
+                })
+              }, { sink, ownership: "launched" })
+            }))
+            yield* Effect.gen(function*() {
+              const page = yield* Browser.newPage()
+              const fixture = (origin: string, html: string) => `${origin}/fixture?html=${encodeURIComponent(html)}`
+              yield* page.goto(
+                fixture(served.origin, `<iframe src="${fixture(served.crossSite, "<p>crash me</p>")}"></iframe>`),
+                { waitUntil: "load" }
+              )
+              const frame = yield* page.frame(page.locator("iframe")).resolve
+              const { targetInfos } = yield* Target.getTargets({}).pipe(Protocol.on(other.browser))
+              const target = targetInfos.find((info) => info.type === "iframe")
+              assert.isDefined(target)
+              const { sessionId } = yield* Target.attachToTarget({ targetId: target!.targetId, flatten: true }).pipe(
+                Protocol.on(other.browser)
+              )
+              evaluating = true
+              const pending = yield* frame.evaluateInMainWorld(() => new Promise<void>(() => {})).pipe(
+                Effect.exit,
+                Effect.forkScoped
+              )
+              yield* Deferred.await(dispatched)
+              evaluating = false
+              yield* Page.crash().pipe(Protocol.on(yield* other.session(sessionId)), Effect.exit, Effect.forkScoped)
+              assert.strictEqual(yield* Deferred.await(crashed), evaluationSession)
+              assert.strictEqual(yield* page.evaluateInMainWorld(() => 42), 42)
+              const result = yield* Fiber.join(pending).pipe(Effect.timeoutOrElse({
+                duration: "2 seconds",
+                orElse: () => Effect.die(new Error("the crashed frame's evaluation did not settle within 2 seconds"))
+              }))
+              assert.isTrue(Exit.isFailure(result))
+            }).pipe(Effect.provide(backend))
+          }),
+        timeout
+      )
+
+      it.effect(
         "settles a command in flight on a page when the page crashes",
         () =>
           Effect.gen(function*() {
