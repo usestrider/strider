@@ -293,6 +293,14 @@ describe("evaluation results are what arrives", () => {
     expect<JSHandle.Serialized<typeof record>>().type.toBe<typeof record>()
   })
 
+  it("data typed with an optional cause beside name and message is taken for an Error", () => {
+    expect<JSHandle.Serialized<{ name: string; message: string; cause?: unknown }>>().type.toBe<
+      JSHandle.NotSerializable<
+        "Errors don't cross by value; return { name, message, stack } yourself, or use evaluateHandle"
+      >
+    >()
+  })
+
   it("an Error returned from evaluate is typed NotSerializable, so reading its fields is a compile error", () => {
     type Refused = JSHandle.NotSerializable<
       "Errors don't cross by value; return { name, message, stack } yourself, or use evaluateHandle"

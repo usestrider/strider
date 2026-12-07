@@ -39,10 +39,13 @@ export interface NotSerializable<Message extends string> {
   readonly [NotSerializableTypeId]: Message
 }
 
-// An Error is told from data with its fields by `cause`, which every Error and subclass declares (ES2022) and plain
-// data rarely does. Data that declares `cause` beside `name` and `message` is taken for an Error, and an Error typed
-// through an interface without `cause` is taken for data, though it fails at run time.
-type IsError<A> = A extends Error ? "cause" extends keyof A ? true : false : false
+// An Error is told from data with its fields by an optional `cause`, which every Error and subclass declares
+// (ES2022 and later) and an object literal never does: a literal's `cause` is required. Data typed with an optional
+// `cause` beside `name` and `message` is taken for an Error, and an Error typed through an interface without
+// `cause`, or under a lib before ES2022, is taken for data, though it fails at run time.
+type IsError<A> = A extends Error ? "cause" extends keyof A ? {} extends Pick<A, "cause" & keyof A> ? true : false
+  : false
+  : false
 
 /**
  * What arrives when a value of type `A` crosses out of the page by value.
@@ -53,9 +56,32 @@ type IsError<A> = A extends Error ? "cause" extends keyof A ? true : false : fal
  * - Maps, sets, and arrays arrive as mutable copies with serialized contents.
  * - Functions and symbols are dropped, including methods on objects.
  * - Class instances arrive as plain objects with their data fields.
- * - DOM nodes are a compile error; use `evaluateHandle`.
- * - Errors, including subclasses such as `TypeError`, are a compile error: the browser sends no name, message, or
- *   stack. Return `{ name, message, stack }` from the function, or use `evaluateHandle`.
+ * - DOM nodes are typed `NotSerializable`, a compile error where the result is used; use `evaluateHandle`.
+ * - Errors, including subclasses such as `TypeError`, are typed `NotSerializable`, because the browser sends no name,
+ *   message, or stack: the `evaluate` call compiles, and reading the result's `name`, `message`, or `stack` doesn't.
+ *   Return `{ name, message, stack }` from the function, or use `evaluateHandle`.
+ *
+ * **Gotchas**
+ *
+ * - A type is taken for an Error when it has Error's fields and declares `cause` optional, as `Error` and its
+ *   subclasses do. Data typed that way is refused too, while an object literal with `name`, `message`, and `cause`
+ *   arrives as data, since its `cause` is required. Under a TypeScript lib before ES2022, whose `Error` has no
+ *   `cause`, Errors are typed as data, though they still fail at run time.
+ *
+ * **Example** (Returning an Error's fields)
+ *
+ * ```ts import.meta.vitest
+ * import { Page } from "@usestrider/browser"
+ * import { Effect } from "effect"
+ *
+ * const pageError = Effect.fn("pageError")(function*(page: Page.Page) {
+ *   const error = yield* page.evaluate(() => {
+ *     const error = new Error("x")
+ *     return { name: error.name, message: error.message, stack: error.stack }
+ *   })
+ *   return error.message
+ * })
+ * ```
  *
  * @stability unstable
  * @category utility types
