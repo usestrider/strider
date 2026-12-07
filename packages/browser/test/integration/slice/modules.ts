@@ -1626,6 +1626,26 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
         timeout
       )
 
+      it.effect(
+        "reports a dedicated worker's redirect back to the same script URL",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { origin, url } = yield* fixture(() =>
+              button(
+                "Work",
+                "window.worker = new Worker('/redirect-worker-repeat.js'); window.worker.onmessage = () => document.title = 'ready'"
+              )
+            )
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url)
+            yield* page.getByText("Work").click()
+            yield* page.pipe(Expect.toHaveTitle("ready"))
+            const responses = yield* NetworkResponse.history(page, { url: `${origin}/redirect-worker-repeat.js` })
+            assert.deepStrictEqual(responses.entries.map((response) => response.status), [302, 200])
+          })),
+        timeout
+      )
+
       // Stock WebKit reports no response for the redirect a blocked worker script took
       if (name !== "WebKit") {
         it.effect(

@@ -174,6 +174,21 @@ const routes: Record<string, Route> = {
     response.writeHead(200, { "content-type": "text/javascript" })
     response.end(`console.log("from the worker"); postMessage("ready")`)
   },
+  "/redirect-worker-repeat.js": (request, response) => {
+    if (!(request.headers.cookie ?? "").includes("workerRedirected=1")) {
+      response.writeHead(302, {
+        location: "/redirect-worker-repeat.js",
+        "set-cookie": "workerRedirected=1; Path=/"
+      })
+      response.end()
+    } else {
+      response.writeHead(200, {
+        "content-type": "text/javascript",
+        "set-cookie": "workerRedirected=; Max-Age=0; Path=/"
+      })
+      response.end("postMessage(\"ready\")")
+    }
+  },
   // A dedicated worker that fetches `/json?from=worker` as it starts
   "/fetching-worker.js": (_request, response) => {
     response.writeHead(200, { "content-type": "text/javascript" })
