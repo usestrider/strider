@@ -303,6 +303,15 @@ export const dropPending = (state: State, key: string, targetClosed = false) => 
   state.pendingAttribution.delete(key)
 }
 
+/** A CORS preflight waiting for the request it precedes (`State.awaitingInitiator`). */
+export interface AwaitingInitiator {
+  readonly target: TargetEntry
+  /** The `Network` id of the request it precedes. */
+  readonly initiator: string
+  /** Its events that came meanwhile, its request event first, to apply in their order once that request comes. */
+  readonly events: Array<() => void>
+}
+
 export interface RequestEntry {
   readonly id: NetworkRequest.Id
   readonly target: TargetEntry
@@ -477,6 +486,11 @@ export interface State extends Kit.Ending {
   readonly retire: (key: string) => void
   /** A Fetch pause preceding its Network request shares this hop record until the request arrives or ends. */
   readonly pendingAttribution: Map<string, Attribution>
+  /**
+   * CORS preflights whose request event came before that of the request they precede, by the preflight's request
+   * key, each until that request comes or the preflight's target ends.
+   */
+  readonly awaitingInitiator: Map<string, AwaitingInitiator>
   /** How many bodies each session is streaming, whose `Network.dataReceived` events are kept for them. */
   readonly streaming: Map<ProtocolClient.Session, number>
   /**
@@ -598,6 +612,7 @@ export const make = (options: {
       for (let hop = 0; hop <= request.redirects; hop++) hops.delete(state.ids.hop(request.id, hop))
     }),
     pendingAttribution: new Map(),
+    awaitingInitiator: new Map(),
     streaming: new Map(),
     bodyStreams: new Set(),
     credentialsAttempted: new Map(),

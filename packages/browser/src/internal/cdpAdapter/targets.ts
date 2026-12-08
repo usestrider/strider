@@ -221,6 +221,12 @@ export const ended = (state: State, session: ProtocolClient.Session, reason: Pro
   for (const [key, pending] of state.pendingAttribution) {
     if (pending.target === target) dropPending(state, key, true)
   }
+  // A preflight still waiting for the request it precedes is never reported, nor are its events
+  for (const [key, waiting] of state.awaitingInitiator) {
+    if (waiting.target !== target) continue
+    state.awaitingInitiator.delete(key)
+    state.earlyHeaders.delete(key)
+  }
   if (target.page === undefined) state.credentialsAttempted.delete(credentialsScope(target))
   else {
     // A worker or frame target ending inside a live page can no longer finish its requests, so their chains'
