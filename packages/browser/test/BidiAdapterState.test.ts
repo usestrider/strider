@@ -4339,7 +4339,7 @@ describe("BidiAdapter state", () => {
           // An awaited object might be a thenable: a second call settles it, and the first result's handle goes
           const settle = yield* browser.next
           assert.strictEqual(settle.method, "script.callFunction")
-          assert.deepStrictEqual((settle.params as { arguments: unknown }).arguments, [{ handle: "LATE" }])
+          assert.deepStrictEqual((settle.params as { this: unknown }).this, { handle: "LATE" })
           yield* browser.receive({
             type: "success",
             id: settle.id,

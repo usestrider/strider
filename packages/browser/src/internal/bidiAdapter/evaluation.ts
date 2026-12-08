@@ -388,13 +388,26 @@ export const realm = Effect.fnUntraced(function*(state: State, id: L1Target.Docu
 })
 
 /**
- * Settles what an awaited call returned as `await` would: a thenable is awaited, anything else is returned as it is,
- * at once. Firefox's `awaitPromise` waits only for a native promise, so a call whose result might be a thenable is
- * followed by this one, given that result. It reads `then` to decide, and `await` reads it again to call it: reading
- * it once would take `Function.prototype.call` or `Reflect.apply`, which the page can replace. A result that isn't a
- * thenable queues no job, so a page whose scripts are off still answers.
+ * Settles what an awaited call returned, given as its `this`, as `await` would: a thenable is awaited, anything else
+ * is returned as it is, at once. Firefox's `awaitPromise` waits only for a native promise, so a call whose result
+ * might be a thenable is followed by this one. It reads `then` once and keeps it on `home`, an object of its own; a
+ * thenable is awaited through a fresh one whose `then` calls the kept function as `super.then`, which passes the
+ * method's `this`, the result. Only syntax calls it, so nothing the page can replace, such as
+ * `Function.prototype.call`, is involved. A result that isn't a thenable queues no job, so a page whose scripts are
+ * off still answers.
  */
-const settle = "(value) => typeof value.then === \"function\" ? (async () => await value)() : value"
+const settle = `(() => {
+  const home = { __proto__: null }
+  return ({
+    __proto__: home,
+    settle() {
+      const then = this.then
+      if (typeof then !== "function") return this
+      home.then = then
+      return (async () => await { __proto__: null, then: (resolve, reject) => { super.then(resolve, reject) } })()
+    }
+  }).settle
+})()`
 
 export const evaluate = Effect.fnUntraced(function*(state: State, id: L1Target.RealmId, call: Adapter.EvaluationCall) {
   const realm = yield* realmOf(state, id)
@@ -419,13 +432,15 @@ export const evaluate = Effect.fnUntraced(function*(state: State, id: L1Target.R
     functionDeclaration: string,
     args: ReadonlyArray<Script.LocalValue>,
     owned: boolean,
-    serialized: boolean
+    serialized: boolean,
+    receiver?: Script.LocalValue
   ) =>
     state.send(Script.callFunction({
       functionDeclaration,
       awaitPromise: call.awaitPromise,
       target: { realm: realm.bidi },
       arguments: [...args],
+      ...(receiver === undefined ? {} : { this: receiver }),
       resultOwnership: owned ? "root" : "none",
       serializationOptions: { maxObjectDepth: serialized ? 64 : 0, maxDomDepth: 0 },
       userActivation: call.userActivation
@@ -480,7 +495,7 @@ export const evaluate = Effect.fnUntraced(function*(state: State, id: L1Target.R
     return resultOf(reply, true)
   }
   const handle = first.handle
-  return yield* send(settle, [{ handle }], keep, !keep).pipe(
+  return yield* send(settle, [], keep, !keep, { handle }).pipe(
     Effect.map((settled) => resultOf(settled, keep)),
     Effect.ensuring(Effect.sync(() => disown(handle, reply.realm)))
   )
