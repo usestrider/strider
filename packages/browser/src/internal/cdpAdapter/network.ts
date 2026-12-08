@@ -359,12 +359,13 @@ const sent = (
  * `redirectResponse` comes on either session. The session that sent the request gets each hop's `ExtraInfo` pair,
  * the redirect's a 3xx naming its `location`; then the worker's session gets the response of the URL it landed on,
  * under the request's first id, or the request fails there, as when its redirect leaves the page's origin (recorded,
- * Chromium 155). So while the response, if any, isn't for the current hop's URL, the 3xx `ExtraInfo` waiting for it
- * ends that hop as its redirect, with the headers and status it carries, and the next hop is the one that lands or
- * fails.
+ * Chromium 155). So each waiting response `ExtraInfo` that is a 3xx with a `location` ends the current hop as its
+ * redirect, with the headers and status it carries, whatever the URLs are: a script can redirect back to its own URL,
+ * as when the redirect sets a cookie. The first response `ExtraInfo` that isn't one is the landed response's own, and
+ * the hop it belongs to is the one that lands or fails.
  */
 const unannouncedRedirects = (state: State, request: RequestEntry, landed: Network.Response | undefined) => {
-  while (landed?.url !== request.url) {
+  while (true) {
     const extra = request.ahead.find((each) => each.phase === "response")
     if (extra?.statusCode === undefined || extra.statusCode < 300 || extra.statusCode > 399) return
     const location = Object.entries(extra.headers).find(([name]) => name.toLowerCase() === "location")?.[1]
