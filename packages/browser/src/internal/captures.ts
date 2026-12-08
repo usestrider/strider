@@ -88,12 +88,13 @@ const elementBox = (
     let x = response.rect.x
     let y = response.rect.y
     let scroll = response.scroll
-    for (const hop of [...answer.routed.hops].reverse()) {
+    for (const [index, hop] of [...answer.routed.hops.entries()].reverse()) {
       const frame = yield* Runtime.sendToDocument(runtime, page, hop.document, {
         op: "frame",
         steps: hop.steps,
         scroll: false,
-        point: null
+        point: null,
+        ...Runtime.shownAt(answer.routed.hops, index)
       }, id)
       if (Option.isNone(frame) || frame.value._tag !== "Frame") return Option.none()
       x += frame.value.origin.x

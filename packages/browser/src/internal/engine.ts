@@ -1105,7 +1105,7 @@ export function engine(render: (root: SnapNode) => string) {
     const probe = dom.createElement(document, "div") as HTMLElement
     maskDom.setProperty(maskDom.style(probe), "background-color", request.color)
     if (maskDom.getPropertyValue(maskDom.style(probe), "background-color") === "") return { _tag: "InvalidColor" }
-    const found = resolve(request.steps)
+    const found = resolve(request.steps, shownOf(request))
     const root = dom.documentElement(document)
     if (found.length === 0 || root === null) return { _tag: "Masked", count: 0 }
     if (maskHost === null || maskRoot === null) {
@@ -2004,38 +2004,26 @@ export function engine(render: (root: SnapNode) => string) {
     return rect.width > 0 && rect.height > 0
   }
 
-  /**
-   * How the iframes that embed this document show it, as the request being handled read them on its way here:
-   * each request carries its own reading, so a check never sees another request's. `undefined` outside a request.
-   */
-  let embedding: FrameShown | undefined
   /** Whether this is a page's own document, which no iframe embeds. */
   const topLevel = window.top === window
-
-  /** Runs `f` with the embedding `shown` a request carries. */
-  const within = <A>(shown: FrameShown | undefined, f: () => A): A => {
-    const outer = embedding
-    embedding = shown
-    try {
-      return f()
-    } finally {
-      embedding = outer
-    }
-  }
+  /** How the iframes on a request's way show the document it's answered in, as the request carries it. */
+  const shownOf = (request: object): FrameShown | undefined => (request as Embedded).frameShown
 
   /**
    * An element is rendered when its own document renders it and the iframes that embed the document are rendered
-   * too: content inherits nothing from the iframe's styles, so its own checks alone count it as shown. A frame's
-   * document judged without its iframes' reading is a request routed without them, which fails rather than guess.
+   * too: content inherits nothing from the iframe's styles, so its own checks alone count it as shown. `shown` is how
+   * those iframes show the document, as the request being judged read them on its way here, so each request is judged
+   * by its own reading, in every continuation. A frame's document judged without it is a request routed without
+   * it, which fails rather than guess.
    */
-  const rendered = (element: Element, opacityProperty: boolean): boolean => {
-    const shown = embedding ?? (topLevel ? "visible" : undefined)
-    if (shown === undefined) throw new Error("A frame's visibility was judged without its iframes' visibility")
-    return (shown === "visible" || (shown === "rendered" && !opacityProperty)) &&
+  const rendered = (element: Element, opacityProperty: boolean, shown: FrameShown | undefined): boolean => {
+    const embedding = shown ?? (topLevel ? "visible" : undefined)
+    if (embedding === undefined) throw new Error("A frame's visibility was judged without its iframes' visibility")
+    return (embedding === "visible" || (embedding === "rendered" && !opacityProperty)) &&
       renderedHere(element, opacityProperty)
   }
 
-  const visible = (element: Element): boolean => rendered(element, true)
+  const visible = (element: Element, shown: FrameShown | undefined): boolean => rendered(element, true, shown)
 
   /** How an iframe shows the document it holds, in this document alone. */
   const frameShown = (iframe: Element): FrameShown =>
@@ -2822,9 +2810,10 @@ export function engine(render: (root: SnapNode) => string) {
     }
   }
 
-  /** The matches of a locator's steps, from the document. */
+  /** The matches of a locator's steps, from the document, judging visibility by the request's `shown`. */
   const resolve = (
     steps: ReadonlyArray<Step>,
+    shown: FrameShown | undefined,
     from: ReadonlyArray<Document | Element> = [document]
   ): Array<Element> => {
     validateSteps(steps)
@@ -2843,28 +2832,28 @@ export function engine(render: (root: SnapNode) => string) {
             if (!(scope instanceof Element)) return false
             if (step.hasText !== null && !matches(step.hasText, textOf(scope))) return false
             if (step.hasNotText !== null && matches(step.hasNotText, textOf(scope))) return false
-            if (step.has !== null && resolve(step.has, [scope]).length === 0) return false
-            if (step.hasNot !== null && resolve(step.hasNot, [scope]).length > 0) return false
-            if (step.visible !== null && visible(scope) !== step.visible) return false
+            if (step.has !== null && resolve(step.has, shown, [scope]).length === 0) return false
+            if (step.hasNot !== null && resolve(step.hasNot, shown, [scope]).length > 0) return false
+            if (step.visible !== null && visible(scope, shown) !== step.visible) return false
             return true
           })
           break
         }
         // Both operands start where this chain started: the document, or the match a `Chain` runs from
         case "And": {
-          const other = new Set(resolve(step.other, from))
+          const other = new Set(resolve(step.other, shown, from))
           current = current.filter((element) => element instanceof Element && other.has(element))
           break
         }
         case "Or":
           current = treeOrder([
             ...current.filter((scope): scope is Element => scope instanceof Element),
-            ...resolve(step.other, from)
+            ...resolve(step.other, shown, from)
           ])
           break
         case "Chain": {
           const found = new Set<Element>()
-          for (const scope of current) for (const element of resolve(step.steps, [scope])) found.add(element)
+          for (const scope of current) for (const element of resolve(step.steps, shown, [scope])) found.add(element)
           current = current.length === 1 ? Array.from(found) : treeOrder(found)
           break
         }
@@ -3212,7 +3201,7 @@ export function engine(render: (root: SnapNode) => string) {
       ? { _tag: "NoPointerEvents", element: describe(element) }
       : { _tag: "Covered", by: hit === null ? "nothing at that point" : describe(hit) }
 
-  const inertReason = (element: Element): NotReady | null => {
+  const inertReason = (element: Element, shown: FrameShown | undefined): NotReady | null => {
     const by = inertAncestor(element)
     const modal = blockingModal(element)
     if (by !== null) {
@@ -3221,7 +3210,7 @@ export function engine(render: (root: SnapNode) => string) {
       const dialog = modal ??
         documentElements().find((d) =>
           dom.matches(d, "[role=dialog][aria-modal=true],[role=alertdialog][aria-modal=true]") &&
-          !flatContains(d, element) && inertAncestor(d) === null && visible(d)
+          !flatContains(d, element) && inertAncestor(d) === null && visible(d, shown)
         )
       return { _tag: "Inert", by: describe(by), dialog: dialog && describe(dialog) }
     }
@@ -3529,9 +3518,14 @@ export function engine(render: (root: SnapNode) => string) {
       accepted: current?.accepted ?? false
     }
   }
-  const armFill = (steps: ReadonlyArray<Step>, ancestor: boolean, identity: string | undefined) => {
+  const armFill = (
+    steps: ReadonlyArray<Step>,
+    ancestor: boolean,
+    identity: string | undefined,
+    shown: FrameShown | undefined
+  ) => {
     fillDisarm()
-    const matches = resolve(steps)
+    const matches = resolve(steps, shown)
     const element = matches.length === 1 ? matches[0]! : null
     const types = ["keydown", "keypress", "keyup", "beforeinput"]
     const current = {
@@ -3647,7 +3641,10 @@ export function engine(render: (root: SnapNode) => string) {
     }
     if (blocked()) return { _tag: "Inserted", inserted: false }
     if (active instanceof HTMLIFrameElement || active instanceof HTMLFrameElement) {
-      return { _tag: "InFrame", index: resolve([{ _tag: "Css", selector: "iframe, frame" }]).indexOf(active) }
+      return {
+        _tag: "InFrame",
+        index: resolve([{ _tag: "Css", selector: "iframe, frame" }], undefined).indexOf(active)
+      }
     }
     if (beforeInput && active !== null) {
       const event = new InputEvent("beforeinput", {
@@ -3731,7 +3728,7 @@ export function engine(render: (root: SnapNode) => string) {
   ): Response | undefined | Promise<Response | undefined> => {
     treeScope = {}
     try {
-      return within((request as Embedded).frameShown, () => checkActionIn(request, state))
+      return checkActionIn(request, state)
     } finally {
       treeScope = null
     }
@@ -3742,9 +3739,11 @@ export function engine(render: (root: SnapNode) => string) {
     state: ActionState
   ): Response | undefined | Promise<Response | undefined> => {
     const action = request.action
+    // The request's own reading, which the clipping observation's continuation judges by too
+    const shown = shownOf(request)
     clearTreeCaches()
-    const found = resolve(request.steps)
-    if (found.length > 1) return strict(found)
+    const found = resolve(request.steps, shown)
+    if (found.length > 1) return strict(found, shown)
     const element = found[0]
     if (element !== state.tracked) {
       state.tracked = element ?? null
@@ -3793,7 +3792,7 @@ export function engine(render: (root: SnapNode) => string) {
       // Computed once: its dialog search may walk the whole document
       let inert: NotReady | null = null
       if (element === undefined) reason = { _tag: "NoMatch" }
-      else if (checks.visible && !rendered(element, false)) reason = { _tag: "NotVisible" }
+      else if (checks.visible && !rendered(element, false, shown)) reason = { _tag: "NotVisible" }
       else if (
         checks.enabled && (
           !enabledControl(element) || (action._tag === "Point" && action.checked === true &&
@@ -3801,7 +3800,7 @@ export function engine(render: (root: SnapNode) => string) {
         )
       ) reason = { _tag: "Disabled" }
       else if (checks.editable && readOnly(element)) reason = { _tag: "ReadOnly" }
-      else if (checks.notInert && (inert = inertReason(element)) !== null) reason = inert
+      else if (checks.notInert && (inert = inertReason(element, shown)) !== null) reason = inert
       else if (checks.inViewport && (visibleFragment(element, request.clip) === null || clipped)) {
         reason = { _tag: "OutsideViewport" }
         if (!state.scrolled) {
@@ -3870,7 +3869,7 @@ export function engine(render: (root: SnapNode) => string) {
         }
         // `ready` runs page code, such as focus handlers, which can change the tree: what follows walks it afresh
         treeScope = null
-        let response = ready(element, action, request.apply, state.scrolled, point, checks)
+        let response = ready(element, action, request.apply, state.scrolled, point, checks, shown)
         if (response._tag === "Retry") {
           reason = response.reason
         } else {
@@ -3909,7 +3908,7 @@ export function engine(render: (root: SnapNode) => string) {
       // A stopped action must not scroll or apply anything after its owner has gone.
       if (state.stopped || result === null || now() >= state.end) return
       clearTreeCaches()
-      const current = resolve(request.steps)
+      const current = resolve(request.steps, shown)
       // An observation belongs to one node; a replacement must start its own complete check.
       if (current.length !== 1 || current[0] !== element) return
       // The continuation runs after `checkAction` closed its tree scope, so it opens its own
@@ -3958,7 +3957,8 @@ export function engine(render: (root: SnapNode) => string) {
     apply: boolean,
     scrolled: boolean,
     point: { x: number; y: number } | null,
-    checks: Checks
+    checks: Checks,
+    shown: FrameShown | undefined
   ): Response | { readonly _tag: "Retry"; readonly reason: NotReady } => {
     const answer = {
       _tag: "Ready" as const,
@@ -4027,10 +4027,10 @@ export function engine(render: (root: SnapNode) => string) {
           // Focus handlers may have changed the tree: read it afresh
           clearTreeCaches()
           let reason: NotReady | null = null
-          if (checks.visible && !rendered(element, false)) reason = { _tag: "NotVisible" }
+          if (checks.visible && !rendered(element, false, shown)) reason = { _tag: "NotVisible" }
           else if (checks.enabled && !enabled(element)) reason = { _tag: "Disabled" }
           else if (checks.editable && readOnly(element)) reason = { _tag: "ReadOnly" }
-          else if (checks.notInert) reason = inertReason(element)
+          else if (checks.notInert) reason = inertReason(element, shown)
           return reason === null ? undefined : { _tag: "Retry", reason }
         }
         if (settable(element)) {
@@ -4094,8 +4094,8 @@ export function engine(render: (root: SnapNode) => string) {
 
   // Reads
   const read = (request: Extract<Request, { op: "read" }>): Response => {
-    const found = resolve(request.steps)
-    if (found.length > 1) return strict(found)
+    const found = resolve(request.steps, shownOf(request))
+    if (found.length > 1) return strict(found, shownOf(request))
     const element = found[0]
     if (element === undefined) return { _tag: "NoMatch" }
     const wrong = (expected: string): Response => ({
@@ -4178,9 +4178,7 @@ export function engine(render: (root: SnapNode) => string) {
     steps: ReadonlyArray<Step>,
     expectation: Expectation,
     shown: FrameShown | undefined
-  ): { passed: boolean; observed: unknown } => within(shown, () => evaluateIn(steps, expectation))
-
-  const evaluateIn = (steps: ReadonlyArray<Step>, expectation: Expectation): { passed: boolean; observed: unknown } => {
+  ): { passed: boolean; observed: unknown } => {
     clearTreeCaches()
     if (expectation._tag === "Title") {
       const title = collapse(dom.title(document))
@@ -4191,21 +4189,21 @@ export function engine(render: (root: SnapNode) => string) {
       const matches = matchPattern(expectation.pattern, root)
       return { passed: expectation.not ? !matches : matches, observed: render(root) }
     }
-    const found = resolve(steps)
+    const found = resolve(steps, shown)
     switch (expectation._tag) {
       case "Attached":
         return { passed: found.length === 1, observed: { matches: found.length } }
       case "Detached":
         return { passed: found.length === 0, observed: { matches: found.length } }
       case "Visible": {
-        const visibleCount = found.filter(visible).length
+        const visibleCount = found.filter((element) => visible(element, shown)).length
         return {
           passed: found.length === 1 && visibleCount === 1,
           observed: { matches: found.length, visible: visibleCount }
         }
       }
       case "Hidden": {
-        const visibleCount = found.filter(visible).length
+        const visibleCount = found.filter((element) => visible(element, shown)).length
         return { passed: visibleCount === 0, observed: { matches: found.length, visible: visibleCount } }
       }
       case "Count":
@@ -4375,6 +4373,7 @@ export function engine(render: (root: SnapNode) => string) {
   const sampleViewport = (
     steps: ReadonlyArray<Step>,
     expectation: Extract<Expectation, { _tag: "Viewport" }>,
+    shown: FrameShown | undefined,
     publish: (result: { passed: boolean; observed: unknown }, provisional?: boolean) => void,
     complete: (error?: unknown) => void,
     requireUnchangedRendering = false
@@ -4396,7 +4395,7 @@ export function engine(render: (root: SnapNode) => string) {
     }
     clearTreeCaches()
     try {
-      const found = resolve(steps)
+      const found = resolve(steps, shown)
       if (found.length !== 1) {
         publish({ passed: found.length === 0 && !expectation.inViewport, observed: { matches: found.length } })
         finish()
@@ -4408,7 +4407,7 @@ export function engine(render: (root: SnapNode) => string) {
           if (!active) return
           clearTreeCaches()
           try {
-            const current = resolve(steps)
+            const current = resolve(steps, shown)
             // A new box needs a host check; moving an existing box needs no stability gate.
             if (
               current.length === 1 && current[0] === element &&
@@ -4465,7 +4464,7 @@ export function engine(render: (root: SnapNode) => string) {
         if (done) return
         if (samples > 0 && now() >= end) return finish()
         changed = samples++ > 0
-        cancelObservation = sampleViewport(request.steps, expectation, (result, pending) => {
+        cancelObservation = sampleViewport(request.steps, expectation, shownOf(request), (result, pending) => {
           // Keep the previous complete observation while a new native observation is pending.
           if (!pending || last.observed === null) {
             last = result
@@ -4492,10 +4491,10 @@ export function engine(render: (root: SnapNode) => string) {
    */
   const expect = (request: Extract<Request, { op: "expect" }>): Promise<Response> => {
     if (request.expectation._tag === "Viewport") {
-      resolve(request.steps)
+      resolve(request.steps, shownOf(request))
       return expectViewport(request)
     }
-    const first = evaluate(request.steps, request.expectation, (request as Embedded).frameShown)
+    const first = evaluate(request.steps, request.expectation, shownOf(request))
     if (first.passed || request.cap <= 0) {
       return Promise.resolve({ _tag: "Expected", passed: first.passed, observed: first.observed, changed: false })
     }
@@ -4515,7 +4514,7 @@ export function engine(render: (root: SnapNode) => string) {
       const recheck = () => {
         if (done) return
         try {
-          last = evaluate(request.steps, request.expectation, (request as Embedded).frameShown)
+          last = evaluate(request.steps, request.expectation, shownOf(request))
         } catch {
           return
         }
@@ -5047,8 +5046,8 @@ export function engine(render: (root: SnapNode) => string) {
     provenance = request.provenance === true
     const walk = walkOf(request.interactivity, request.depth)
     if (request.steps === null) return { _tag: "Snapshot", root: documentNode(walk), generation }
-    const found = resolve(request.steps)
-    if (found.length > 1) return strict(found)
+    const found = resolve(request.steps, shownOf(request))
+    if (found.length > 1) return strict(found, shownOf(request))
     if (found.length === 0) return { _tag: "NoMatch" }
     return { _tag: "Snapshot", root: rootNode(found[0]!, walk), generation }
   }
@@ -5125,14 +5124,14 @@ export function engine(render: (root: SnapNode) => string) {
     return previous[b.length]!
   }
 
-  const explain = (steps: ReadonlyArray<Step>): Response => {
-    if (resolve(steps).length > 0) {
+  const explain = (steps: ReadonlyArray<Step>, shown: FrameShown | undefined): Response => {
+    if (resolve(steps, shown).length > 0) {
       return { _tag: "Explained", matched: true, nearest: null, suggestions: [], prefix: steps.length }
     }
     let prefix = steps.length - 1
     let anchor: Element | null = null
     for (; prefix > 0; prefix--) {
-      const found = resolve(steps.slice(0, prefix))
+      const found = resolve(steps.slice(0, prefix), shown)
       if (found.length > 0) {
         anchor = found[0]!
         break
@@ -5157,9 +5156,9 @@ export function engine(render: (root: SnapNode) => string) {
     return { _tag: "Explained", matched: false, nearest, suggestions, prefix }
   }
 
-  const rect = (steps: ReadonlyArray<Step>): Response => {
-    const found = resolve(steps)
-    if (found.length > 1) return strict(found)
+  const rect = (steps: ReadonlyArray<Step>, shown: FrameShown | undefined): Response => {
+    const found = resolve(steps, shown)
+    if (found.length > 1) return strict(found, shown)
     if (found.length === 0) return { _tag: "NoMatch" }
     const box = dom.getBoundingClientRect(found[0]!)
     return {
@@ -5284,13 +5283,14 @@ export function engine(render: (root: SnapNode) => string) {
 
   /** The queries a person would write for `target`, in order of preference, the first that finds only it. */
   const normalize = (request: Extract<Request, { op: "normalize" }>): Response => {
-    const found = resolve(request.steps)
-    if (found.length > 1) return strict(found)
+    const shown = shownOf(request)
+    const found = resolve(request.steps, shown)
+    if (found.length > 1) return strict(found, shown)
     const target = found[0]
     if (target === undefined) return { _tag: "NoMatch" }
     const exact = (value: string) => ({ _tag: "String", value, exact: true }) as const
     const only = (steps: ReadonlyArray<Step>) => {
-      const matched = resolve(steps)
+      const matched = resolve(steps, shown)
       return matched.length === 1 && matched[0] === target
     }
     const tag = dom.localName(target)
@@ -5328,7 +5328,7 @@ export function engine(render: (root: SnapNode) => string) {
       }
       const name = attribute("name")
       if (name !== null) yield [{ _tag: "Css", selector: `${tag}[name=${JSON.stringify(name)}]` }]
-      const index = resolve([{ _tag: "Css", selector: tag }]).indexOf(target)
+      const index = resolve([{ _tag: "Css", selector: tag }], shown).indexOf(target)
       if (index >= 0) yield [{ _tag: "Css", selector: tag }, { _tag: "Nth", index }]
     }
     for (const steps of candidates()) if (only(steps)) return { _tag: "Normalized", steps }
@@ -5339,11 +5339,14 @@ export function engine(render: (root: SnapNode) => string) {
   }
 
   // Every match's count and how many are visible, and the first ten described
-  const strict = (found: ReadonlyArray<Element>): Response => ({
+  const strict = (found: ReadonlyArray<Element>, shown: FrameShown | undefined): Response => ({
     _tag: "Strict",
     count: found.length,
-    visible: found.filter((element) => visible(element)).length,
-    candidates: found.slice(0, 10).map((element) => ({ description: describe(element), visible: visible(element) }))
+    visible: found.filter((element) => visible(element, shown)).length,
+    candidates: found.slice(0, 10).map((element) => ({
+      description: describe(element),
+      visible: visible(element, shown)
+    }))
   })
 
   // Each iframe's identity with the frame it holds: one id per iframe and window, shared by every lookup and kept
@@ -5378,7 +5381,7 @@ export function engine(render: (root: SnapNode) => string) {
    */
   const element = (text: string): Element | Array<Element> | readonly [Element, string | null, FrameShown] | string => {
     const request = JSON.parse(text) as ElementRequest
-    return within(request.frameShown, () => elementOf(request))
+    return elementOf(request)
   }
   const elementOf = (
     request: ElementRequest
@@ -5387,7 +5390,7 @@ export function engine(render: (root: SnapNode) => string) {
     let found: Array<Element>
     try {
       if (request.validationSteps !== undefined) validateSteps(request.validationSteps)
-      found = resolve(request.steps)
+      found = resolve(request.steps, request.frameShown)
     } catch (error) {
       if (isInvalidSelector(error)) {
         return JSON.stringify(
@@ -5404,7 +5407,7 @@ export function engine(render: (root: SnapNode) => string) {
     }
     if (request.all === true) return found
     if (found.length === 0) return JSON.stringify({ _tag: "NoMatch" } satisfies Response)
-    if (found.length > 1) return JSON.stringify(strict(found))
+    if (found.length > 1) return JSON.stringify(strict(found, request.frameShown))
     const one = found[0]!
     if (request.frame === true && !(one instanceof HTMLIFrameElement || one instanceof HTMLFrameElement)) {
       return JSON.stringify(
@@ -5422,8 +5425,10 @@ export function engine(render: (root: SnapNode) => string) {
 
   /** An iframe's content box origin, scrolled into view when asked, and what the pointer would hit at a point. */
   const frame = async (request: Extract<Request, { op: "frame" }>): Promise<Response> => {
-    const found = resolve(request.steps)
-    if (found.length > 1) return strict(found)
+    // The request's own reading, which the re-resolve after the clipping observation judges by too
+    const shown = shownOf(request)
+    const found = resolve(request.steps, shown)
+    if (found.length > 1) return strict(found, shown)
     const iframe = found[0]
     if (iframe === undefined) return { _tag: "NoMatch" }
     let scrolled = false
@@ -5434,7 +5439,7 @@ export function engine(render: (root: SnapNode) => string) {
         if (observation !== null) {
           const result = await observation
           clearTreeCaches()
-          const current = resolve(request.steps)
+          const current = resolve(request.steps, shown)
           if (result === null || current.length !== 1 || current[0] !== iframe) return { _tag: "NoMatch" }
           outside = result
         }
@@ -5653,10 +5658,11 @@ export function engine(render: (root: SnapNode) => string) {
   const run = async (text: string): Promise<string> => {
     const request = JSON.parse(text) as Request
     clearTreeCaches()
-    return within((request as Embedded).frameShown, () => dispatch(request))
+    return dispatch(request)
   }
-  /** Answers a request; an async one's later checks take its embedding again where they resume. */
+  /** Answers a request; each check judges visibility by the request's own reading, in every continuation. */
   const dispatch = async (request: Request): Promise<string> => {
+    const shown = shownOf(request)
     try {
       switch (request.op) {
         case "validationStart":
@@ -5670,24 +5676,26 @@ export function engine(render: (root: SnapNode) => string) {
             } satisfies Response
           )
         case "count":
-          return JSON.stringify({ _tag: "Count", count: resolve(request.steps).length } satisfies Response)
+          return JSON.stringify({ _tag: "Count", count: resolve(request.steps, shown).length } satisfies Response)
         case "candidates":
-          return JSON.stringify(strict(resolve(request.steps)))
+          return JSON.stringify(strict(resolve(request.steps, shown), shown))
         case "visible": {
-          const found = resolve(request.steps)
-          if (found.length > 1) return JSON.stringify(strict(found))
+          const found = resolve(request.steps, shown)
+          if (found.length > 1) return JSON.stringify(strict(found, shown))
           return JSON.stringify(
             {
               _tag: "Visible",
               count: found.length,
-              visible: found.length === 1 && visible(found[0]!)
+              visible: found.length === 1 && visible(found[0]!, shown)
             } satisfies Response
           )
         }
         case "act":
           return JSON.stringify(await act(request))
         case "fillGuard":
-          return JSON.stringify(armFill(request.steps, request.ancestor, request.identity) satisfies Response)
+          return JSON.stringify(
+            armFill(request.steps, request.ancestor, request.identity, shownOf(request)) satisfies Response
+          )
         case "fillDisarm":
           return JSON.stringify(fillDisarm() satisfies Response)
         case "insert":
@@ -5714,9 +5722,9 @@ export function engine(render: (root: SnapNode) => string) {
         case "snapshot":
           return JSON.stringify(snapshot(request))
         case "explain":
-          return JSON.stringify(explain(request.steps))
+          return JSON.stringify(explain(request.steps, shown))
         case "rect":
-          return JSON.stringify(rect(request.steps))
+          return JSON.stringify(rect(request.steps, shown))
         case "animationsStop":
           return JSON.stringify(await stopAnimations(request.token))
         case "animationsResume":
@@ -5739,7 +5747,7 @@ export function engine(render: (root: SnapNode) => string) {
           return JSON.stringify(
             {
               _tag: "Roles",
-              roles: resolve(request.steps).map((element) => ({
+              roles: resolve(request.steps, shown).map((element) => ({
                 role: roleOf(element),
                 // A hidden element's name counts its hidden content; a shown one's, what a reader gets
                 name: accessibleName(element, hiddenFromAccessibility(element))
@@ -6174,6 +6182,7 @@ function cooperativeEngine(helpers: ReturnType<ReturnType<typeof engine>["cooper
             cancelObservation = helpers.sampleViewport(
               session.request.steps,
               expectation,
+              (session.request as Embedded).frameShown,
               (result, provisional) => {
                 if (!provisional || session.observed === null) {
                   session.observed = result.observed

@@ -569,8 +569,11 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       let steps = yield* named(answer.response)
       // Each iframe on the way, named in the document it is in, innermost first: each document is asked in its own
       // realm, so a cross-origin frame's iframe is named by its parent
-      for (const hop of [...answer.routed.hops].reverse()) {
-        const response = yield* Runtime.sendToDocument(runtime, page, hop.document, request(hop.steps), id).pipe(
+      for (const [index, hop] of [...answer.routed.hops.entries()].reverse()) {
+        const response = yield* Runtime.sendToDocument(runtime, page, hop.document, {
+          ...request(hop.steps),
+          ...Runtime.shownAt(answer.routed.hops, index)
+        }, id).pipe(
           Effect.mapError(failed)
         )
         const iframe = yield* named(Option.getOrElse(response, (): Engine.Response => ({ _tag: "NoMatch" })))
@@ -1942,13 +1945,20 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
     insert: Effect.Effect<void, Locator.LocatorError | Target.TargetGone | Deadline.Timeout>
   ) {
     const targets = [
-      ...routed.hops.map((hop) => ({
+      ...routed.hops.map((hop, index) => ({
         document: hop.document,
         steps: hop.steps,
         ancestor: true,
-        identity: hop.identity
+        identity: hop.identity,
+        shown: Runtime.shownAt(routed.hops, index)
       })),
-      { document: routed.document, steps: Runtime.split(this.steps).last, ancestor: false, identity: undefined }
+      {
+        document: routed.document,
+        steps: Runtime.split(this.steps).last,
+        ancestor: false,
+        identity: undefined,
+        shown: Runtime.shownAt(routed.hops, routed.hops.length)
+      }
     ]
     const documents = targets.map((target) => target.document)
     const call = (document: Target.DocumentId, request: Engine.Request) =>
@@ -1986,7 +1996,8 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
               op: "fillGuard",
               steps: target.steps,
               ancestor: target.ancestor,
-              ...(target.identity === undefined ? {} : { identity: target.identity })
+              ...(target.identity === undefined ? {} : { identity: target.identity }),
+              ...target.shown
             }))
           // Guards armed on iframes that no longer hold the hops' frames guard another frame: insert nothing
           if (guards.some((guard) => guard.held === false)) {
@@ -2096,7 +2107,8 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           scroll: checks.inViewport,
           cap: Runtime.roundCap((yield* Operation.record).left()),
           point: checks.receivesPointer ? at : null,
-          identity: hop.identity
+          identity: hop.identity,
+          ...Runtime.shownAt(routed.hops, index)
         }, id)
         // The geometry is the hop's iframe's only while the steps find the iframe that holds its frame
         if (Option.isNone(answer) || answer.value._tag !== "Frame" || answer.value.held !== true) {

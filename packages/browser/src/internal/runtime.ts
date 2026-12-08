@@ -270,6 +270,15 @@ const frameShown = (hops: ReadonlyArray<Hop> | undefined): { readonly frameShown
   }
 
 /**
+ * How the iframes on the way show the document of the hop at `index`, the one its iframe is in: those of the hops
+ * before it, so a request into that document carries its own reading.
+ */
+export const shownAt = (
+  hops: ReadonlyArray<Hop>,
+  index: number
+): { readonly frameShown?: Engine.FrameShown } => frameShown(hops.slice(0, index))
+
+/**
  * Where a request went: its document, and the iframes entered on the way, outermost first. For a lookup that
  * returns node bindings, `document` is the bindings' document, which differs from the one first routed to when a
  * frame commits mid-lookup.
@@ -788,7 +797,7 @@ const prepareRound = Effect.fnUntraced(function*(
     ((request.action._tag === "Point" && request.action.position === null) || request.checks.receivesPointer)
   ) {
     // Read each ancestor in its own document: this also works across origin and process boundaries.
-    for (const hop of routed.hops) {
+    for (const [index, hop] of routed.hops.entries()) {
       const answer = yield* sendToDocument(runtime, page, hop.document, {
         op: "frame",
         steps: hop.steps,
@@ -796,7 +805,8 @@ const prepareRound = Effect.fnUntraced(function*(
         cap: request.cap,
         point: null,
         identity: hop.identity,
-        ...(clip === undefined ? {} : { clip })
+        ...(clip === undefined ? {} : { clip }),
+        ...shownAt(routed.hops, index)
       }, id)
       if (Option.isNone(answer)) return { _tag: "Moved" } as const
       if (answer.value._tag === "NoMatch") {
