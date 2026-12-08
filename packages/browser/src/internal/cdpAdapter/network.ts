@@ -184,11 +184,20 @@ const dropCarried = (state: State, networkId: string) => {
   state.buffer.later(carryIntercepts(state, carried.target).pipe(Effect.ignore))
 }
 
+/** A request's chain needs no challenge answered once it ends, and its target pauses only what it declared again. */
+const dropAttempted = (state: State, target: TargetEntry, networkId: string) => {
+  const attempted = state.credentialsAttempted.get(credentialsScope(target))
+  const held = attempted?.get(networkId)
+  if (held === undefined) return
+  attempted!.delete(networkId)
+  state.buffer.later(carryIntercepts(state, held).pipe(Effect.ignore))
+}
+
 /** Ends a request as failed, as the browser's `Network.loadingFailed` reports it; a request already ended stays so. */
 const fail = (state: State, target: TargetEntry, requestId: string, errorText: string, canceled: boolean) => {
   dropCarried(state, requestId)
   dropPending(state, requestKey(target, requestId))
-  state.credentialsAttempted.get(credentialsScope(target))?.delete(requestId)
+  dropAttempted(state, target, requestId)
   state.answeredLocally.delete(requestKey(target, requestId))
   for (const [id, auth] of target.proxyAuth ?? []) {
     if (auth.networkId === requestId) target.proxyAuth!.delete(id)
@@ -435,7 +444,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       if (target === undefined) return
       dropCarried(state, params.requestId)
       dropPending(state, requestKey(target, params.requestId))
-      state.credentialsAttempted.get(credentialsScope(target))?.delete(params.requestId)
+      dropAttempted(state, target, params.requestId)
       state.answeredLocally.delete(requestKey(target, params.requestId))
       for (const [id, auth] of target.proxyAuth ?? []) {
         if (auth.networkId === params.requestId) target.proxyAuth!.delete(id)

@@ -517,8 +517,8 @@ const decide = (
         if (networkId === undefined || attempted?.has(networkId) === true) {
           return Fetch.continueWithAuth({ requestId, authChallengeResponse: { response: "CancelAuth" } }).pipe(on)
         }
-        if (attempted === undefined) state.credentialsAttempted.set(scope, new Set([networkId]))
-        else attempted.add(networkId)
+        if (attempted === undefined) state.credentialsAttempted.set(scope, new Map([[networkId, obligation.target]]))
+        else attempted.set(networkId, obligation.target)
       }
       return Fetch.continueWithAuth({
         requestId,

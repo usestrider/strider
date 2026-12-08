@@ -34,6 +34,7 @@ import * as HostBridge from "./hostBridge.ts"
 import { contextLock, downloadDirectory, forgetRetiredFrames } from "./state.ts"
 import {
   type ContextEntry,
+  credentialsScope,
   type PageEntry,
   pageless,
   placement,
@@ -558,7 +559,13 @@ const writeIntercepts = Effect.fnUntraced(function*(
   const proxyAuth = context.proxy?.credentials !== undefined
   const challenges = state.registry.challenges(where)
   const carrying = [...state.carried.values()].some((entry) => entry.target === target)
-  const key = JSON.stringify({ intercepts, challenges, proxyAuth, carrying })
+  // A chain credentials were sent for keeps its challenges answered here until it ends, so a later one is cancelled
+  // and the page gets the server's response, even once the route that answered has gone: without the interceptor,
+  // Chromium fails the request with `net::ERR_INVALID_AUTH_CREDENTIALS`
+  const attempting = [...(state.credentialsAttempted.get(credentialsScope(target))?.values() ?? [])].some((entry) =>
+    entry === target
+  )
+  const key = JSON.stringify({ intercepts, challenges, proxyAuth, carrying, attempting })
   if (key === target.intercepts) return
   // Chromium fetches a shared worker's main script through the session of the frame that created the worker, as a
   // request of type `Other`, and builds the worker's loader once that script has been fetched: a `Fetch.enable` on
@@ -567,7 +574,7 @@ const writeIntercepts = Effect.fnUntraced(function*(
   // request, a frame's session pauses `Other` requests as they start, so the worker's script can be held until
   // the worker's interception is in place (`Obligations`); any other `Other` request goes on at once. Where a
   // pattern already pauses every request as it starts, the script is paused anyway, and nothing is added
-  const everyRequest = proxyAuth || carrying ||
+  const everyRequest = proxyAuth || carrying || attempting ||
     [...intercepts.request, ...intercepts.auth].some((pattern) => /^\*+$/.test(pattern))
   const holdsWorkerScripts = (target.kind === "page" || target.kind === "iframe") &&
     intercepts.request.length > 0 && !everyRequest
@@ -580,7 +587,7 @@ const writeIntercepts = Effect.fnUntraced(function*(
       urlPattern,
       requestStage: "Request" as const
     })),
-    ...(proxyAuth || carrying ? [{ urlPattern: "*", requestStage: "Request" as const }] : []),
+    ...(proxyAuth || carrying || attempting ? [{ urlPattern: "*", requestStage: "Request" as const }] : []),
     ...(holdsWorkerScripts
       ? [{ urlPattern: "*", resourceType: "Other" as const, requestStage: "Request" as const }]
       : []),
@@ -632,7 +639,7 @@ const writeIntercepts = Effect.fnUntraced(function*(
   } else {
     const enable = Fetch.enable({
       patterns: patterns.length > 0 ? patterns : [{ urlPattern: nothing, requestStage: "Request" as const }],
-      handleAuthRequests: intercepts.auth.length > 0 || challenges || proxyAuth
+      handleAuthRequests: intercepts.auth.length > 0 || challenges || proxyAuth || attempting
     })
     if (live && !worker && !fetchEnabled.has(target)) yield* tracked(interceptorInstalled(state, target, enable))
     else yield* tracked(enable.pipe(on))
@@ -642,9 +649,10 @@ const writeIntercepts = Effect.fnUntraced(function*(
 })
 
 /**
- * Pauses every request on `target` while a redirect chain there carries a continue's header change, so each later
- * hop can carry it whatever its URL, and goes back to the declared patterns once none does. Only a page that changed
- * a request's headers pays for it, and only while that request is in flight.
+ * Pauses every request on `target` while a redirect chain there carries a continue's header change, or was sent
+ * credentials, so each later hop can carry the change, or have its challenge cancelled, whatever its URL, and goes
+ * back to the declared patterns once none does. Only a page that changed a request's headers or answered a
+ * challenge pays for it, and only while that request is in flight.
  */
 export const carryIntercepts = (state: State, target: TargetEntry) =>
   target.kind === "worker" || target.page === undefined
