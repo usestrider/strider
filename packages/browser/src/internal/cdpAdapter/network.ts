@@ -198,9 +198,12 @@ const fail = (state: State, target: TargetEntry, requestId: string, errorText: s
   const request = state.requests.get(requestKey(target, requestId))
   if (request === undefined) {
     // Chromium sends no `Network.requestWillBeSent` for a navigation it blocks before sending its request, as one the
-    // page's content security policy refuses; its `Network.loadingFailed` carries the navigation's loader id
+    // page's content security policy refuses; its `Network.loadingFailed` carries the navigation's loader id, on the
+    // session of the navigation's frame. A request that was announced and has since been retired isn't one of these.
     const navigation = state.navigations.get(requestId)
-    if (navigation !== undefined) failNavigation(state, navigation, errorText, routed)
+    if (navigation !== undefined && !navigation.announced && navigation.frame.owner === target) {
+      failNavigation(state, navigation, errorText, routed)
+    }
     return
   }
   if (Deferred.isDoneUnsafe(request.finished)) return
@@ -315,6 +318,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       } else {
         const frame = frameOf(state, params.frameId)
         const navigation = params.type === "Document" ? state.navigations.get(params.loaderId) : undefined
+        if (navigation !== undefined && params.requestId === navigation.loaderId) navigation.announced = true
         const id = pending?.attribution.request ?? state.ids.request()
         request = {
           id,

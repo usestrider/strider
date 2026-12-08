@@ -257,6 +257,8 @@ export interface NavigationEntry extends Kit.NavigationNode {
   status: number | undefined
   /** Whether the document request's latest hop has had its response; a redirect starts a hop with none. */
   responded: boolean
+  /** Whether `Network.requestWillBeSent` announced the document request, which a navigation blocked before it has none. */
+  announced: boolean
   failed: string | undefined
 }
 
