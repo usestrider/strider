@@ -3481,7 +3481,8 @@ export const contents = (
               fixtureUrl(
                 origin,
                 `<button autofocus>Stay</button><label>Entry<input required></label><label>Disabled<input required disabled></label><label>Readonly<input required readonly></label><output>0</output><script>document.addEventListener("invalid", () => { document.querySelector("output").textContent = String(Number(document.querySelector("output").textContent) + 1) }, true)</script>`
-              )
+              ),
+              { waitUntil: "load" }
             )
             yield* page.getByRole("button", { name: "Stay" }).focus()
             yield* page.evaluateInMainWorld(() =>

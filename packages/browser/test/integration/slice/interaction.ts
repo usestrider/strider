@@ -852,7 +852,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             const context = yield* Browser.newContext()
             const page = yield* context.newPage
             const other = yield* newPage
-            yield* other.goto(url)
+            yield* other.goto(url, { waitUntil: "load" })
             yield* other.locator("#field").focus()
             yield* page.goto(url, { waitUntil: "load" })
             yield* page.locator("#field").focus()
@@ -2845,7 +2845,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
               `<span id="host"><span id="inner" style="pointer-events:none">Click target</span></span><output id="out"></output><script>host.attachShadow({mode:'open'}).innerHTML='<a href="#"><slot></slot></a>';host.shadowRoot.querySelector('a').onclick=()=>out.textContent='clicked'</script>`
             )
             const page = yield* newPage
-            yield* page.goto(url)
+            yield* page.goto(url, { waitUntil: "load" })
             yield* page.locator("#inner").click().pipe(Deadline.within("1 second"))
             assert.strictEqual(yield* page.locator("#out").readText, "clicked")
           })),
@@ -2942,7 +2942,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             `<div id="app" inert><button id="go">Pay</button></div><div id="host"></div><script>host.attachShadow({mode:'open'}).innerHTML='<div id="picker" role="dialog" aria-modal="true">Pick one</div>'</script>`
           )
           const page = yield* newPage
-          yield* page.goto(url)
+          yield* page.goto(url, { waitUntil: "load" })
           const error = yield* page.locator("#go").click().pipe(Deadline.within("1 second"), Effect.flip)
           assert(Deadline.isTimeout(error), String(error))
           assert.include(error.message, "a modal dialog, div#picker \"Pick one\", is open")
@@ -2956,7 +2956,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
               `<div id="app" inert><button id="go">Pay</button></div><div id="host"><div role="dialog" aria-modal="true">Pick one</div></div><script>host.attachShadow({mode:'open'}).innerHTML='<div inert><slot></slot></div>'</script>`
             )
             const page = yield* newPage
-            yield* page.goto(url)
+            yield* page.goto(url, { waitUntil: "load" })
             const error = yield* page.locator("#go").click().pipe(Deadline.within("1 second"), Effect.flip)
             assert(Deadline.isTimeout(error), String(error))
             assert.notInclude(error.message, "modal dialog")
@@ -4091,7 +4091,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             )
             yield* Effect.scoped(Effect.gen(function*() {
               const page = yield* newPage
-              yield* page.goto(url)
+              yield* page.goto(url, { waitUntil: "load" })
               yield* page.activate
               yield* page.locator("#other").click()
               yield* page.locator("#other").fill("other")
@@ -5034,7 +5034,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             )
             yield* Effect.scoped(Effect.gen(function*() {
               const page = yield* newPage
-              yield* page.goto(url)
+              yield* page.goto(url, { waitUntil: "load" })
               const result = yield* page.locator("#d").setInputFiles(FileInput.local(folder)).pipe(Effect.exit)
               const name = path.basename(folder)
               assert.deepStrictEqual(yield* page.evaluateInMainWorld(chosenFiles), [
@@ -5361,7 +5361,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                 )
                 yield* Effect.scoped(Effect.gen(function*() {
                   const page = yield* newPage
-                  yield* page.goto(url)
+                  yield* page.goto(url, { waitUntil: "load" })
                   const result = yield* page.locator(selector).uncheck({ trial }).pipe(Effect.exit)
                   assert.strictEqual(yield* page.locator("#radio").isChecked, checked)
                   assert.strictEqual(yield* page.locator("#clicks").readText, "0")
@@ -5676,7 +5676,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           )
           yield* Effect.scoped(Effect.gen(function*() {
             const page = yield* newPage
-            yield* page.goto(url)
+            yield* page.goto(url, { waitUntil: "load" })
             for (const role of roles) {
               const target = page.locator(`#${role}`)
               for (const action of [target.check(), target.uncheck()]) {
@@ -5742,7 +5742,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             )
             yield* Effect.scoped(Effect.gen(function*() {
               const page = yield* newPage
-              yield* page.goto(url)
+              yield* page.goto(url, { waitUntil: "load" })
               yield* page.locator("#target").check()
               assert.strictEqual(yield* page.locator("#box").isChecked, true)
             }))
@@ -6244,7 +6244,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           )
           yield* Effect.scoped(Effect.gen(function*() {
             const page = yield* newPage
-            yield* page.goto(url)
+            yield* page.goto(url, { waitUntil: "load" })
             for (const id of ["missing", "text", "plain"]) {
               const label = page.locator(`#${id}`)
               for (const action of [label.check(), label.uncheck()]) {
@@ -8460,7 +8460,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                 `<div id="editor" contenteditable></div><script>document.getElementById("editor").addEventListener("beforeinput",e=>{e.preventDefault();if(e.inputType==="insertText")e.target.textContent=e.data})</script>`
               )
               const page = yield* newPage
-              yield* page.goto(url)
+              yield* page.goto(url, { waitUntil: "load" })
               yield* page.locator("#editor").fill("Playwright")
               assert.strictEqual(yield* page.locator("#editor").readText, "Playwright")
             })),
