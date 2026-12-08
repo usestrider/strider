@@ -6501,7 +6501,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             )
             yield* Effect.scoped(Effect.gen(function*() {
               const page = yield* newPage
-              yield* page.goto(url)
+              yield* page.goto(url, { waitUntil: "load" })
               yield* page.mouse.move({ x: 10, y: 10 })
               yield* Effect.scoped(Effect.gen(function*() {
                 yield* page.mouse.hold("left")
