@@ -4430,6 +4430,31 @@ export const contents = (
           }))
         }), timeout)
 
+      it.effect("captures a full page taller than 65535 rows, or refuses it with the browser's reason", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(
+              fixtureUrl(origin, `<!DOCTYPE html><body style="margin:0"><div style="height:70000px"></div></body>`),
+              { waitUntil: "load" }
+            )
+            const ratio = yield* page.evaluateInMainWorld(() =>
+              devicePixelRatio
+            )
+            const full = yield* Effect.exit(page.screenshot({ area: "fullPage" }))
+            // A browser that captures it gives every row; one that caps a capture's height (Firefox, at 65535)
+            // refuses it with its own reason: the command itself is implemented
+            if (Exit.isSuccess(full)) {
+              assert.strictEqual(pngSize(full.value).height, 70000 * ratio)
+            } else {
+              const reason = (reasonOf(full) as unknown as Page.PageError).reason
+              assert.notStrictEqual(reason._tag, "Unsupported", JSON.stringify(reason))
+              assert.include(JSON.stringify(reason), "exceeds the maximum allowed screenshot height of 65535 pixels")
+            }
+          }))
+        }), timeout)
+
       it.effect("scales a clip's image where the backend can, and refuses a scale that isn't positive", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
@@ -4969,7 +4994,11 @@ export const contents = (
             const hook = vi.spyOn(adapter, "screenshot").mockImplementation(() =>
               Deferred.succeed(ready, undefined).pipe(Effect.andThen(Effect.never))
             )
-            yield* Effect.addFinalizer(() => Effect.sync(() => hook.mockRestore()))
+            yield* Effect.addFinalizer(() =>
+              Effect.sync(() =>
+                hook.mockRestore()
+              )
+            )
             const pending = yield* page.screenshot().pipe(Effect.forkChild)
             yield* Deferred.await(ready)
             yield* page.locator("#second").focus()
@@ -5040,9 +5069,7 @@ export const contents = (
               { waitUntil: "load" }
             )
             yield* page.locator("#field").focus()
-            const ratio = yield* page.evaluateInMainWorld(() =>
-              devicePixelRatio
-            )
+            const ratio = yield* page.evaluateInMainWorld(() => devicePixelRatio)
             // Each capture of the field's box, a blink apart, so a caret that shows in any of them is seen
             for (let i = 0; i < 6; i++) {
               const png = yield* page.screenshot()

@@ -255,7 +255,8 @@ export type ScreenshotOptions = ScreenshotFormat & {
    * What to capture: `"viewport"`, `"fullPage"`, `{ clip }`, a rectangle of the page in CSS pixels, or
    * `{ element }`, the one element a locator matches. A clip or an element is captured beyond the viewport if
    * needed, unless `beyondViewport` is `false`, never by scrolling. A clip, or an element's box, without a positive
-   * width and height fails the capture with `InvalidInput`.
+   * width and height fails the capture with `InvalidInput`. Firefox can't capture an image wider or taller than
+   * 65535 pixels: a larger area fails the capture with `InvalidInput` naming `area`, with Firefox's message.
    *
    * @default "viewport"
    */

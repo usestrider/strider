@@ -507,8 +507,10 @@ export const screenshot = (
       }
       record.markSent()
       return yield* runtime.model.adapter.screenshot(page.id, captureOptions).pipe(
+        // A capture the browser refuses, such as one taller than Firefox can take, names the area
         Effect.mapError((error) =>
-          error._tag === "AdapterError" && error.reason._tag === "CaptureInvalidated"
+          error._tag === "AdapterError" &&
+            (error.reason._tag === "CaptureInvalidated" || error.reason._tag === "InvalidInput")
             ? pageError(operation, error.reason, id)
             : failed(operation, record)(Runtime.fromAdapter(error, id, runtime.backend))
         ),

@@ -1051,8 +1051,8 @@ export const unsent = (error: AdapterError): AdapterError => new AdapterError({ 
 
 /**
  * An adapter error for a protocol failure. A command the browser doesn't implement is `Unsupported`, named by
- * its method, as every missing capability is; a time zone the browser refuses is `InvalidInput` naming
- * `timezone`; anything else is `Protocol`.
+ * its method, as every missing capability is, with the browser's own description as its hint where it gave one;
+ * a time zone the browser refuses is `InvalidInput` naming `timezone`; anything else is `Protocol`.
  */
 export const protocolError = (error: Protocol.ProtocolError): AdapterError =>
   new AdapterError({
@@ -1060,7 +1060,9 @@ export const protocolError = (error: Protocol.ProtocolError): AdapterError =>
       ? {
         _tag: "Unsupported",
         capability: error.reason.method,
-        hint: "This browser doesn't implement it"
+        hint: error.reason.description === undefined || error.reason.description === ""
+          ? "This browser doesn't implement it"
+          : error.reason.description
       }
       : refusedTimeZone(error.reason)
       ? new Reason.InvalidInput({
