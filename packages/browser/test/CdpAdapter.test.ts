@@ -2460,6 +2460,22 @@ describe("Chromium capture document replacement", () => {
       })
     ).pipe(onTestClock))
 
+  it.effect("returns an omitBackground screenshot only once its background is reset", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const h = yield* sentHeaders()
+        const page = yield* h.page.control
+        const pending = yield* Effect.forkScoped(page.screenshot({ caret: "initial", omitBackground: true }))
+        yield* replyCapture(h.browser, yield* Queue.take(h.captures))
+        let reset = yield* Queue.take(h.preparation)
+        while (reset.method !== "Emulation.setDefaultBackgroundColorOverride") reset = yield* Queue.take(h.preparation)
+        yield* drain
+        assert.isUndefined(pending.pollUnsafe(), "the screenshot returns after its background reset")
+        yield* h.browser.receive({ id: reset.id, sessionId: reset.sessionId, result: {} })
+        assert.deepStrictEqual(Array.from(yield* Fiber.join(pending)), [0])
+      })
+    ).pipe(onTestClock))
+
   it.effect("keeps an interrupted native capture exclusive until its reply", () =>
     withProtocolScheduler((drain) =>
       Effect.gen(function*() {
