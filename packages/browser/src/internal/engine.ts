@@ -2635,10 +2635,13 @@ export function engine(render: (root: SnapNode) => string) {
     readonly scope: boolean
   }
 
-  /** CSS whitespace, the only characters that separate compounds: a no-break space is part of an identifier. */
-  const CSS_SPACE = /^[ \t\n\r\f]$/
+  /**
+   * CSS whitespace once the input is preprocessed, the only characters that separate compounds: a no-break space is
+   * part of an identifier.
+   */
+  const CSS_SPACE = /^[ \t\n]$/
   /** What follows a backslash in an escape: up to six hex digits and the one whitespace that ends them. */
-  const CSS_HEX_ESCAPE = /^([0-9a-fA-F]{1,6})[ \t\n\r\f]?/
+  const CSS_HEX_ESCAPE = /^([0-9a-fA-F]{1,6})[ \t\n]?/
   /** A character of an identifier, unescaped: ASCII letters, digits, `-`, `_`, and anything past ASCII. */
   const CSS_NAME = /^[\w\u0080-￿-]$/
 
@@ -2646,10 +2649,12 @@ export function engine(render: (root: SnapNode) => string) {
    * A selector list that parses, split at its top-level commas, each member into its compounds: `a > b c` is `a`,
    * `>` `b` and ` ` `c`. Strings, escapes, comments, brackets and parentheses are read through, so a combinator
    * inside `:is()`, `:has()`, `:not()`, `:where()` or an attribute value stays in its compound, and a comment
-   * joins nothing. A pseudo-class name is read with its escapes decoded, outside strings and attribute selectors,
-   * to tell whether a member names `:scope`.
+   * joins nothing. The input is read as CSS Syntax reads it: CR LF, CR and form feed are one newline, and NUL is
+   * U+FFFD. A pseudo-class name is the identifier after its colon, comments between them dropped, read with its
+   * escapes decoded, outside strings and attribute selectors, to tell whether a member names `:scope`.
    */
-  const splitSelector = (selector: string): Array<CssMember> => {
+  const splitSelector = (source: string): Array<CssMember> => {
+    const selector = source.replace(/\r\n?|\f/g, "\n").replace(/\0/g, "\ufffd")
     const list: Array<CssMember> = []
     let parts: Array<CssPart> = []
     let compound = ""
@@ -2672,10 +2677,21 @@ export function engine(render: (root: SnapNode) => string) {
       scope = false
       start = end + 1
     }
-    /** The escape at `index`, a backslash: its length and the character it stands for. */
-    const escape = (index: number): { readonly length: number; readonly char: string } => {
+    /** The end of the comment that starts at `index`, or of the input when it isn't closed. */
+    const commentEnd = (index: number): number => {
+      const close = selector.indexOf("*/", index + 2)
+      return close < 0 ? selector.length : close + 2
+    }
+    /**
+     * The escape at `index`, a backslash: its length and the character it stands for. A backslash before a newline
+     * escapes nothing, and one at the end stands for U+FFFD.
+     */
+    const escape = (index: number): { readonly length: number; readonly char: string | null } => {
+      const after = selector[index + 1]
+      if (after === undefined) return { length: 1, char: "\ufffd" }
+      if (after === "\n") return { length: 1, char: null }
       const hex = CSS_HEX_ESCAPE.exec(selector.slice(index + 1))
-      if (hex === null) return { length: 2, char: selector[index + 1] ?? "" }
+      if (hex === null) return { length: 2, char: after }
       const code = parseInt(hex[1]!, 16)
       return {
         length: 1 + hex[0].length,
@@ -2694,20 +2710,28 @@ export function engine(render: (root: SnapNode) => string) {
         compound += selector.slice(index, end + 1)
         index = end
       } else if (char === "/" && selector[index + 1] === "*") {
-        const close = selector.indexOf("*/", index + 2)
-        const end = close < 0 ? selector.length : close + 2
+        const end = commentEnd(index)
         // A comment between compounds is dropped; one inside a compound stays there, where it separates nothing
         if (compound !== "") compound += selector.slice(index, end)
         index = end - 1
       } else if (char === ":" && brackets === 0) {
-        // A pseudo-class or pseudo-element: its name, with escapes decoded, says whether it is `:scope`
+        // A pseudo-class or pseudo-element: the identifier after its colons, which comments may separate from them
+        // as from any token, says with its escapes decoded whether it is `:scope`
         let end = index + 1
-        while (selector[end] === ":") end++
+        let colons = 1
+        for (;;) {
+          if (selector[end] === ":") {
+            colons++
+            end++
+          } else if (selector.startsWith("/*", end)) end = commentEnd(end)
+          else break
+        }
         let name = ""
         while (end < selector.length) {
           const next = selector[end]!
           if (next === "\\") {
             const decoded = escape(end)
+            if (decoded.char === null) break
             name += decoded.char
             end += decoded.length
           } else if (CSS_NAME.test(next)) {
@@ -2715,7 +2739,7 @@ export function engine(render: (root: SnapNode) => string) {
             end++
           } else break
         }
-        if (selector[index + 1] !== ":" && name.toLowerCase() === "scope") scope = true
+        if (colons === 1 && name.toLowerCase() === "scope") scope = true
         compound += selector.slice(index, end)
         index = end - 1
       } else if (char === "(" || char === "[") {
