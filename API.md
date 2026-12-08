@@ -143,6 +143,7 @@ class NetworkResponse extends Schema.Class<NetworkResponse>("@usestrider/browser
   hop: NetworkRequest.HopId,
   url: Url.Url,
   status: StatusCode,                                   // a branded Int from 100 to 599, so it goes wherever Effect HTTP expects a status
+                                                        // as the response came: the server's, a revalidation's 304 included (servedBy network), or a route's or service worker's own; on Chromium, a page's response reported before the server's status keeps the browser's
   statusText: Schema.String,                            // the reason phrase; empty for HTTP/2 and later
   httpVersion: Schema.Option(Schema.String),            // http/1.1, h2…; None on WebKit, which says it only at the end
   serverAddress: Schema.Option(ServerAddress),          // { ip, port }; None on WebKit, which says it only at the end, and on Firefox

@@ -272,6 +272,8 @@ export interface NavigationEntry extends Kit.NavigationNode {
 /** A hop's headers as the network sent or received them, from an `ExtraInfo` event. */
 export interface ExtraInfo {
   readonly statusCode?: number | undefined
+  /** The status line's reason phrase, from the raw headers' text, which Chromium gives only for HTTP/1. */
+  readonly statusText?: string | undefined
   readonly phase: "request" | "response"
   readonly headers: Network.Headers
 }
@@ -347,6 +349,11 @@ export interface RequestEntry {
   readonly resourceType: NetworkRequest.ResourceType
   /** The current hop's headers as received, from `responseReceivedExtraInfo` (QUIRKS.md, Q158). */
   received: Network.Headers | undefined
+  /**
+   * The current hop's status as the server sent it, from `responseReceivedExtraInfo`: a revalidated response's 304,
+   * where the response event gives the cached response's status.
+   */
+  receivedStatus: { readonly code: number; readonly text: string } | undefined
   /** The current hop's headers as the request event gave them, and whether the headers sent were reported. */
   requestHeaders: Network.Headers
   sentReported: boolean
