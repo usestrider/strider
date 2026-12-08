@@ -64,6 +64,11 @@ const handler: http.RequestListener = (request, response) => {
       "text/javascript",
       "self.serviceWorker.addEventListener('statechange', event => event.stopImmediatePropagation());"
     )
+  } else if (request.url === "/wrapped-events-sw.js") {
+    send(
+      "text/javascript",
+      "self.serviceWorker.removeEventListener = () => { throw new Error('event removal is disabled'); };"
+    )
   } else if (request.url === "/imported.js") send("text/javascript", "self.imported = true;")
   else if (request.url === "/shared.js") send("text/javascript", sharedWorker)
   else if (request.url === "/data") send("text/plain", "network")
@@ -288,6 +293,26 @@ export const serviceWorkers = (name: string, backend: Layer.Layer<Browser.Browse
           const ended = yield* worker.closed.pipe(Effect.timeoutOption("5 seconds"))
           assert(Option.isSome(ended), "the unregistered service worker is still running")
         }), timeout)
+
+      it.effect(
+        "ends an unregistered service worker after its script replaces event removal",
+        () =>
+          Effect.gen(function*() {
+            if (!(yield* supports("workers.service"))) return
+            const { context, origin, page } = yield* open()
+            yield* page.goto(`${origin}/`, { waitUntil: "load" })
+            const started = yield* BrowserWorker.next(context, { kind: "service" })
+            yield* page.evaluateInMainWorld(async () => {
+              const registration = await navigator.serviceWorker.register("/wrapped-events-sw.js")
+              await navigator.serviceWorker.ready
+              await registration.unregister()
+            })
+            const worker = yield* started
+            const ended = yield* worker.closed.pipe(Effect.timeoutOption("5 seconds"))
+            assert(Option.isSome(ended), "the unregistered service worker is still running")
+          }),
+        timeout
+      )
 
       it.effect("ends a service worker unregistered after the protocol command timeout", () =>
         Effect.gen(function*() {
