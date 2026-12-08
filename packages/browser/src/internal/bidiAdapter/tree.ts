@@ -205,6 +205,7 @@ export const removeNavigable = (
     }
     navigable.traversalCommands.clear()
     navigable.navigationCommands.clear()
+    navigable.sentCommands.length = 0
     navigable.commandNavigations.clear()
     navigable.pendingTerminals.length = 0
     navigable.failedNavigation = undefined
@@ -420,6 +421,7 @@ export const addNavigable = (state: State, info: {
     traversalCommands: new Set(),
     expected: Kit.makeExpectations(),
     navigationCommands: new Set(),
+    sentCommands: [],
     commandEnds: new Map(),
     commandNavigations: new Map(),
     pendingTerminals: [],

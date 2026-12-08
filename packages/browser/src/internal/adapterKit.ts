@@ -485,11 +485,12 @@ export const take = (expectations: Expectations, url: string): Expected | undefi
 
 /**
  * The navigation that replaced one the browser cancelled before announcing the replacement's start: the earliest
- * sent of the navigable's navigate commands still waiting for their navigation to start when the cancel was
- * received (`waiting`, in the order they were sent), other than the cancelled navigation's own. Navigating a frame
- * aborts the navigation in progress there, and Firefox and stock WebKit report that abort before the new navigation
- * starts. A command sent after the cancel was received can't have caused it, so the caller takes `waiting` then. The
- * replacement's later start takes the command's expectation, so it reports under the same id.
+ * sent of the navigable's navigate commands still waiting for their navigation to start, replied or not, when the
+ * adapter processes the cancel (`waiting`, in the order they were sent), other than the cancelled navigation's own.
+ * Navigating a frame aborts the navigation in progress there, and Firefox and stock WebKit report that abort before
+ * the new navigation starts. The caller reads `waiting` as it processes the cancel and, for a failure it resolves
+ * later, keeps that list. The replacement's later start takes the command's expectation, so it reports under the same
+ * id.
  */
 export const replacement = (
   waiting: Iterable<PageNavigation.Id>,

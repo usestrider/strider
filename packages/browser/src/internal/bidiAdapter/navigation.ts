@@ -222,13 +222,27 @@ const committed = (state: State, navigable: NavigableEntry, params: BrowsingCont
   if (isError || navigable.pendingTerminals.length === 0) navigable.failedNavigation = undefined
 }
 
-/** The navigate commands waiting for their navigation to start, in the order they were sent. */
-const waitingCommands = (navigable: NavigableEntry): ReadonlyArray<PageNavigation.Id> => {
-  const waiting = new Set([
+const waitingIds = (navigable: NavigableEntry): ReadonlySet<PageNavigation.Id> =>
+  new Set([
     ...navigable.expected.list.map((expected) => expected.id),
     ...Array.from(navigable.commandNavigations.values(), (expected) => expected.id)
   ])
-  return [...navigable.navigationCommands].filter((id) => waiting.has(id))
+
+/**
+ * The navigate commands waiting for their navigation to start, in the order they were sent, whether or not they have
+ * replied.
+ */
+const waitingCommands = (navigable: NavigableEntry): ReadonlyArray<PageNavigation.Id> => {
+  const waiting = waitingIds(navigable)
+  return navigable.sentCommands.filter((id) => waiting.has(id))
+}
+
+/** Records a navigate command as sent, dropping those that neither await a reply nor wait for a start. */
+const recordSent = (navigable: NavigableEntry, id: PageNavigation.Id) => {
+  const waiting = waitingIds(navigable)
+  const kept = navigable.sentCommands.filter((sent) => navigable.navigationCommands.has(sent) || waiting.has(sent))
+  navigable.sentCommands.length = 0
+  navigable.sentCommands.push(...kept, id)
 }
 
 const failed = (
@@ -463,6 +477,7 @@ const sendNavigation = (
   noNavigation?: string
 ) =>
   Effect.suspend(() => {
+    recordSent(navigable, id)
     navigable.navigationCommands.add(id)
     const ended = Deferred.makeUnsafe<void>()
     navigable.commandEnds.set(id, ended)

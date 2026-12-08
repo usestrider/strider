@@ -86,6 +86,11 @@ export interface NavigableEntry extends Kit.NavigableNode<NavigableEntry> {
   readonly expected: Kit.Expectations
   /** Commands awaiting replies; unknown error commits wait for their navigation identities. */
   readonly navigationCommands: Set<PageNavigation.Id>
+  /**
+   * Navigate commands in the order they were sent, kept while the command awaits its reply or its navigation waits to
+   * start (`expected` or `commandNavigations`).
+   */
+  readonly sentCommands: Array<PageNavigation.Id>
   /** Completed when a command's navigation ends, so the command stops waiting on a reply that may never come. */
   readonly commandEnds: Map<PageNavigation.Id, Deferred.Deferred<void>>
   readonly commandNavigations: Map<string, Kit.Expected>
