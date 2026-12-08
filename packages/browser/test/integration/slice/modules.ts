@@ -684,6 +684,41 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
         timeout
       )
 
+      for (const world of ["isolated", "main"] as const) {
+        it.effect(
+          `reports the uncaught stack of a string thrown by a timer set in an evaluation in the ${world} world`,
+          () =>
+            Effect.gen(function*() {
+              const { url } = yield* fixture(() => "<p>timer</p>")
+              yield* Effect.scoped(Effect.gen(function*() {
+                const page = yield* SharedContext.newPage
+                yield* page.goto(url)
+                const thrown = yield* UncaughtException.next(page)
+                const run = () => {
+                  setTimeout(() => {
+                    throw "timer string"
+                  })
+                }
+                const evaluate = world === "main" ? page.evaluateInMainWorld(run) : page.evaluate(run)
+                if (world === "isolated" && !(yield* supports("isolatedWorlds"))) {
+                  const error = yield* Effect.flip(evaluate)
+                  assert.isTrue("reason" in error && error.reason._tag === "Unsupported")
+                  return
+                }
+                yield* evaluate
+                const error = yield* thrown
+                assert.isNotEmpty(error.stackTrace, "the browser reports the timer's throw frames")
+                if (yield* thrownValueSent(false)) {
+                  assert.isTrue(Option.isNone(error.stack), "a thrown string has no stack where its value is sent")
+                } else {
+                  assert.match(Option.getOrElse(error.stack, () => ""), /^timer string\n {4}at /)
+                }
+              }))
+            }),
+          timeout
+        )
+      }
+
       // A script that throws through named functions from its top level, written as V8 writes a stack: `at fn (url:l:c)`
       // for a named frame and `at url:l:c` for the top level's. Each frame's place is the browser's own: JavaScriptCore
       // places a call after its callee, as `(` of `b()`, and a `new` past its closing parenthesis, where V8 places the
