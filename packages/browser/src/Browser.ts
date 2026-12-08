@@ -29,6 +29,7 @@ import * as Clock from "effect/Clock"
 import * as Context from "effect/Context"
 import * as Effect from "effect/Effect"
 import * as Layer from "effect/Layer"
+import * as Option from "effect/Option"
 import * as Predicate from "effect/Predicate"
 import type * as Redacted from "effect/Redacted"
 import * as Schema from "effect/Schema"
@@ -819,6 +820,10 @@ export const TraceProtocolCommands: Context.Reference<boolean> = Tracing.TracePr
 /**
  * Reason for a launch whose `executablePath` names no file.
  *
+ * **Details**
+ *
+ * `searched` is the paths Strider looked at, which the message names.
+ *
  * @stability unstable
  * @category reasons
  * @since 0.1.0
@@ -831,7 +836,8 @@ export class ExecutableNotFound
   })
 {
   override get message(): string {
-    return `No browser executable found (${this.hint})`
+    const at = this.searched.length === 0 ? "" : ` at ${this.searched.join(", ")}`
+    return `No browser executable found${at} (${this.hint})`
   }
 }
 
@@ -844,8 +850,8 @@ const stderrLines = 20
  * **Details**
  *
  * `stderrTail` is the end of what the browser wrote to its standard error, up to 8 KiB, and `code` its exit
- * code when it has one. The message ends with the tail's last 20 lines, so a printed failure shows why the
- * browser exited.
+ * code when it has one, such as none for a signal. The message gives the code when there is one and ends with the
+ * tail's last 20 lines, so a printed failure shows why the browser exited.
  *
  * @stability unstable
  * @category reasons
@@ -859,7 +865,8 @@ export class ProcessExited extends Schema.Error<ProcessExited>("@usestrider/brow
 }) {
   override get message(): string {
     const tail = this.stderrTail.trim().split("\n").slice(-stderrLines).join("\n").trim()
-    const base = `The browser exited before it was ready (${this.hint})`
+    const code = Option.match(this.code, { onNone: () => "", onSome: (code) => ` with exit code ${code}` })
+    const base = `The browser exited before it was ready${code} (${this.hint})`
     return tail === "" ? base : `${base}; its standard error ended:\n${tail}`
   }
 }

@@ -81,6 +81,36 @@ const shownAsIs = (ast: Ast): "string" | "number" | "literal" | undefined => {
   return defined.length === 1 && defined.length < ast.types.length ? shownAsIs(defined[0]!) : undefined
 }
 
+/**
+ * How a message is expected to show a field: as it is; each element of an array of those; or an `Option` of one
+ * when it's `Some`.
+ */
+const shapeOf = (
+  ast: Ast
+): { readonly kind: "string" | "number" | "literal"; readonly in: "value" | "array" | "option" } | undefined => {
+  const scalar = shownAsIs(ast)
+  if (scalar !== undefined) return { kind: scalar, in: "value" }
+  if (ast._tag === "Arrays" && ast.elements.length === 0 && ast.rest.length === 1) {
+    const element = shownAsIs(ast.rest[0]!)
+    return element === undefined ? undefined : { kind: element, in: "array" }
+  }
+  if (ast._tag === "Declaration" && ast.typeParameters.length === 1) {
+    const inner = shownAsIs(ast.typeParameters[0]!)
+    return inner === undefined ? undefined : { kind: inner, in: "option" }
+  }
+  return undefined
+}
+
+/** The texts a message is expected to contain for a field's value, by its shape. */
+const textsOf = (shape: NonNullable<ReturnType<typeof shapeOf>>, field: unknown): ReadonlyArray<string> => {
+  const values = shape.in === "array"
+    ? field as ReadonlyArray<unknown>
+    : shape.in === "option"
+    ? (Option.isOption(field) ? Option.toArray(field) : [])
+    : [field]
+  return values.filter((value) => value !== undefined && value !== "").map(String)
+}
+
 const cause = "the underlying error, which the module error lifts as its cause; the hint says what failed"
 const going = "an optional URL, rendered as \"to <url>\" when the navigation knew where it was going"
 
@@ -106,13 +136,11 @@ const summarized: Readonly<Record<string, string>> = {
   "StrictViolation.candidates": "summarized as the match count; each description is page text",
   "StrictViolation.suggestions": "the hint carries the suggestion when there is one",
   "DocumentsDiffer.documents": "two internal document ids, which mean nothing to a reader",
-  "LocatorHandlerFailed.error": "the handler's own error, from the caller's code, kept as data",
-  "ExecutableNotFound.searched": "left out; the hint says where Strider looked, but not the paths themselves",
-  "ProcessExited.code": "left out; the standard error the message ends with says why the browser exited"
+  "LocatorHandlerFailed.error": "the handler's own error, from the caller's code, kept as data"
 }
 
 /**
- * One value of a reason, its string and number fields set to markers naming the field and where it is, so a message
+ * One value of a reason, its string and number fields, and those in an array or an `Option`, set to markers naming the field and where it is, so a message
  * that drops one shows which; what its message is expected to contain; and its fields of other kinds that aren't
  * listed in `summarized`.
  */
@@ -123,9 +151,10 @@ const reasonOf = Effect.fnUntraced(function*(error: string, reason: ReasonClass)
   const fields: Record<string, unknown> = { ...sampled }
   let number = 515_001
   for (const [name, schema] of Object.entries(reason.fields)) {
-    const kind = shownAsIs(schema.ast)
-    if (name !== "_tag" && kind === "string") fields[name] = `<${name} of ${where}>`
-    if (kind === "number") fields[name] = number++
+    const shape = name === "_tag" ? undefined : shapeOf(schema.ast)
+    if (shape === undefined || shape.kind === "literal") continue
+    const marker = shape.kind === "string" ? `<${name} of ${where}>` : number++
+    fields[name] = shape.in === "array" ? [marker] : shape.in === "option" ? Option.some(marker) : marker
   }
   const value = (() => {
     try {
@@ -139,12 +168,14 @@ const reasonOf = Effect.fnUntraced(function*(error: string, reason: ReasonClass)
   const unlisted: Array<string> = []
   for (const [name, schema] of Object.entries(reason.fields)) {
     if (name === "_tag") continue
-    if (shownAsIs(schema.ast) === undefined) {
+    const shape = shapeOf(schema.ast)
+    if (shape === undefined || `${tag}.${name}` in summarized) {
       if (!(`${tag}.${name}` in summarized)) unlisted.push(`${tag}.${name}`)
       continue
     }
-    const field = (value as unknown as Record<string, unknown>)[name]
-    if (field !== undefined && field !== "") expected.push({ name, text: String(field) })
+    for (const text of textsOf(shape, (value as unknown as Record<string, unknown>)[name])) {
+      expected.push({ name, text })
+    }
   }
   return { value, expected, unlisted }
 })
