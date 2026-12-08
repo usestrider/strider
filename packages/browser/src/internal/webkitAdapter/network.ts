@@ -109,7 +109,11 @@ const serverAddress = (address: string | undefined) => {
   return parsed === null ? undefined : new NetworkResponse.ServerAddress({ ip: parsed[1]!, port: Number(parsed[2]) })
 }
 
-/** What answered, from the response's source; a route's response is `inspector-override`. */
+/**
+ * What answered, from the response's source; a route's response is `inspector-override`. A 304 the server answered
+ * a revalidation with comes as `memory-cache` or `disk-cache`, the cached response it validated, but the network
+ * answered it; a service worker's or a route's 304 keeps their source.
+ */
 export const servedBy = (request: RequestEntry | undefined, response: Network.Response): NetworkResponse.ServedBy => {
   if (request?.fulfilled === true) return "route"
   switch (response.source) {
@@ -117,7 +121,7 @@ export const servedBy = (request: RequestEntry | undefined, response: Network.Re
       return "network"
     case "memory-cache":
     case "disk-cache":
-      return "cache"
+      return response.status === 304 ? "network" : "cache"
     case "service-worker":
       return "serviceWorker"
     case "inspector-override":
