@@ -8,8 +8,10 @@
  * - **Pages.** One for each navigable a top-level document committed in while the recording lived, whether or
  *   not the browser reported a request for it (a `data:` document has none), whatever the URL filter, which
  *   chooses entries; and one for each frame an entry names. A page starts at its first load or request.
- * - **Stopping and exports** take what the subscriptions still hold before they read, so an event published before
- *   either, such as a navigation's before `goto` returns, is in the HAR.
+ * - **Order.** A request, a load, a connection or a frame is recorded as the event is published, inside the fold
+ *   (`Events.observe`), so entries, loads and frames are in the order they were published, and an event published
+ *   before stopping or an export, such as a navigation's before `goto` returns, is in the HAR. Nothing published
+ *   after stopping is. Reading a hop's bodies is left to a fiber, which stopping starts for every hop not yet taken.
  * - **Timings** come from the library's clock, so they mean the same on every backend: `send` is 0, `wait`
  *   runs from the request to its response, and `receive` from the response to the hop's end. The phases no
  *   backend reports alike (`blocked`, `dns`, `connect`, `ssl`) are -1.
@@ -37,7 +39,6 @@ import * as FiberSet from "effect/FiberSet"
 import * as Option from "effect/Option"
 import * as Queue from "effect/Queue"
 import * as Scope from "effect/Scope"
-import * as Stream from "effect/Stream"
 import * as SubscriptionRef from "effect/SubscriptionRef"
 import type * as Types from "effect/Types"
 import type * as Deadline from "../Deadline.ts"
@@ -184,11 +185,63 @@ export const start = (
         )
       }
     })
-    const queue = yield* Events.recorded(
-      target.events.request,
-      (entry) => settings.matches(entry.value.url)
-    ).pipe(Scope.provide(own))
-    const recordRequest = Effect.fnUntraced(function*(entry: Events.Entry<NetworkRequest.NetworkRequest>) {
+    // The entries recorded but not yet followed, and how many have been
+    const unfollowed = yield* Queue.unbounded<Recorded>()
+    let followed = 0
+    // Followed before it is counted, so a wait woken by the count finds it in flight
+    const begin = Effect.fnUntraced(function*(recorded: Recorded) {
+      yield* FiberSet.run(hops, follow(recorded))
+      followed++
+      yield* SubscriptionRef.set(count, followed)
+    })
+    // Each connection's handshake, once it is claimed
+    const sockets = new Map<Model.ConnectionEntry, Recorded>()
+    // The connections whose handshake hasn't been recorded yet, and the frames they reported meanwhile
+    const waiting: Array<
+      { readonly connection: Model.ConnectionEntry; readonly frames: Array<NetworkConnection.Frame> }
+    > = []
+    // Each handshake takes one connection's frames
+    const claimed = new Set<Recorded>()
+    // A handshake is the connection's when it has its URL and came from its page, and its frame where that is known
+    const unclaimed = (connection: Model.ConnectionEntry) =>
+      entries.find((each) => {
+        if (
+          claimed.has(each) || each.request.resourceType !== "webSocket" ||
+          socketUrl(each.request.url) !== socketUrl(connection.url)
+        ) {
+          return false
+        }
+        const frame = NetworkRequest.frame(each.request)
+        if (connection.frame !== undefined && !Option.contains(frame, connection.frame)) return false
+        // A handshake whose hop names no page belongs to the page of its frame, the page's own for a main frame
+        const page = Option.flatMap(each.hop, (hop) => hop.page).pipe(
+          Option.map((page) => page.id),
+          Option.orElse(() => connection.frame === undefined ? frame : Option.some(connection.page.id))
+        )
+        return Option.contains(page, connection.page.id)
+      })
+    // Matches waiting connections to the handshakes recorded so far, the earliest connection first
+    const claim = () => {
+      for (let index = 0; index < waiting.length;) {
+        const { connection, frames } = waiting[index]!
+        const handshake = unclaimed(connection)
+        if (handshake === undefined) {
+          index++
+          continue
+        }
+        waiting.splice(index, 1)
+        claimed.add(handshake)
+        handshake.observedBy = Option.some(connection.observedBy)
+        handshake.frames.push(...frames)
+        // Later frames go to the handshake as they are published
+        frames.length = 0
+        sockets.set(connection, handshake)
+      }
+    }
+    // Each subscription below records an event as the fold publishes it, so the entries, the loads and a
+    // handshake's frames are in the order the events were published, and nothing published before stopping or an
+    // export is still on its way to them. Only following a hop takes an effect, which a fiber starts after.
+    yield* Events.observe(target.events.request, (entry) => settings.matches(entry.value.url), (entry) => {
       if (stopped) return
       const recorded: Recorded = {
         request: entry.value,
@@ -201,93 +254,61 @@ export const start = (
         done: Deferred.makeUnsafe<void>()
       }
       entries.push(recorded)
-      // Followed before it is counted, so a wait woken by the count finds it in flight
-      yield* FiberSet.run(hops, follow(recorded))
-      yield* SubscriptionRef.set(count, entries.length)
-    })
+      Queue.offerUnsafe(unfollowed, recorded)
+      claim()
+    }).pipe(Scope.provide(own))
     // A load has a page whatever its URL, as the filter chooses entries, not pages; a frame's load has none
-    const navigations = yield* Events.recorded(
+    yield* Events.observe(
       target.events.navigation,
-      (entry) => entry.value.frame === entry.value.page && entry.value.outcome._tag === "Committed"
-    ).pipe(Scope.provide(own))
-    const recordLoad = (entry: Events.Entry<Model.NavigationEvent>) =>
-      Effect.sync(() => {
+      (entry) => entry.value.frame === entry.value.page && entry.value.outcome._tag === "Committed",
+      (entry) => {
         if (stopped || entry.value.outcome._tag !== "Committed") return
         loads.push({ navigable: entry.value.page, document: entry.value.outcome.document, at: entry.at })
-      })
-    // An event taken off its queue is recorded whole, so neither stopping nor an export finds it half-recorded
-    const consume = <A>(
-      events: Queue.Dequeue<Events.Entry<A>, Events.Failure>,
-      record: (entry: Events.Entry<A>) => Effect.Effect<void>
-    ) =>
-      Effect.forever(
-        Effect.uninterruptibleMask((restore) => Effect.flatMap(restore(Queue.take(events)), record))
-      ).pipe(Effect.ignore, Operation.detached, Effect.forkIn(own))
-    yield* consume(queue, recordRequest)
-    yield* consume(navigations, recordLoad)
-    // What the subscriptions accepted but the loops haven't taken yet: an event is published as the browser reports
-    // it, before the operation it ends returns, so stopping and exporting take it from the queue themselves
-    const drain = Effect.gen(function*() {
-      const requests = yield* Queue.clear(queue).pipe(Effect.orElseSucceed(() => []))
-      for (const entry of requests) yield* recordRequest(entry)
-      const committed = yield* Queue.clear(navigations).pipe(Effect.orElseSucceed(() => []))
-      for (const entry of committed) yield* recordLoad(entry)
-    }).pipe(Effect.uninterruptible)
+      }
+    ).pipe(Scope.provide(own))
+    // A hop taken off the queue is followed and counted whole, so stopping finds it either queued or followed
+    yield* Effect.forever(
+      Effect.uninterruptibleMask((restore) => Effect.flatMap(restore(Queue.take(unfollowed)), begin))
+    ).pipe(Operation.detached, Effect.forkIn(own))
     if (settings.webSocketFrames !== undefined) {
+      // The frames subscriptions are made as connections are published, so they end with the recording
+      const removals: Array<() => void> = []
+      yield* Scope.addFinalizer(own, Effect.sync(() => removals.forEach((remove) => remove())))
       // One source only, so where both report a socket its frames are recorded once
-      const connections = yield* Events.recorded(
+      yield* Events.observe(
         target.events.connection,
         (entry) =>
           entry.value.kind === "webSocket" && entry.value.observedBy === settings.webSocketFrames &&
-          (WebSocketObservations.isLost(entry.value) || settings.matches(entry.value.url))
-      ).pipe(Scope.provide(own))
-      // Each handshake takes one connection's frames
-      const claimed = new Set<Recorded>()
-      // A handshake is the connection's when it has its URL and came from its page, and its frame where that is known
-      const unclaimed = (connection: Model.ConnectionEntry, url: string) =>
-        entries.find((each) => {
-          if (claimed.has(each) || each.request.resourceType !== "webSocket" || socketUrl(each.request.url) !== url) {
-            return false
-          }
-          const frame = NetworkRequest.frame(each.request)
-          if (connection.frame !== undefined && !Option.contains(frame, connection.frame)) return false
-          // A handshake whose hop names no page belongs to the page of its frame, the page's own for a main frame
-          const page = Option.flatMap(each.hop, (hop) => hop.page).pipe(
-            Option.map((page) => page.id),
-            Option.orElse(() => connection.frame === undefined ? frame : Option.some(connection.page.id))
-          )
-          return Option.contains(page, connection.page.id)
-        })
-      const attach = Effect.fnUntraced(function*(connection: Model.ConnectionEntry) {
-        const frames = yield* Events.recorded(connection.frames, () => true).pipe(Scope.provide(own))
-        // A page script reports its socket as it is created, before the browser reports the handshake's request
-        const url = socketUrl(connection.url)
-        const handshake = unclaimed(connection, url) ?? (yield* SubscriptionRef.changes(count).pipe(
-          Stream.map(() => unclaimed(connection, url)),
-          Stream.filter((each): each is Recorded => each !== undefined),
-          Stream.runHead,
-          Effect.map(Option.getOrUndefined)
-        ))
-        if (handshake === undefined) return
-        claimed.add(handshake)
-        handshake.observedBy = Option.some(connection.observedBy)
-        while (true) handshake.frames.push((yield* Queue.take(frames)).value)
-      })
-      yield* Effect.gen(function*() {
-        while (true) {
-          const connection = (yield* Queue.take(connections)).value
-          yield* attach(connection).pipe(Effect.ignore, Operation.detached, Effect.forkIn(own))
+          (WebSocketObservations.isLost(entry.value) || settings.matches(entry.value.url)),
+        (entry) => {
+          const connection = entry.value
+          if (stopped || WebSocketObservations.isLost(connection)) return
+          // A page script reports its socket as it is created, before the browser reports the handshake's request
+          const pending = { connection, frames: [] as Array<NetworkConnection.Frame> }
+          removals.push(Events.observeUnsafe(connection.frames, () => true, (frame) => {
+            if (stopped) return
+            const handshake = sockets.get(connection)
+            if (handshake === undefined) pending.frames.push(frame.value)
+            else handshake.frames.push(frame.value)
+          }))
+          waiting.push(pending)
+          claim()
         }
-      }).pipe(Effect.ignore, Operation.detached, Effect.forkIn(own))
+      ).pipe(Scope.provide(own))
     }
+    // Every hop recorded has been taken off the queue to be followed, or is taken here
+    const followAll = Effect.flatMap(Queue.clear(unfollowed), (rest) => Effect.forEach(rest, begin, { discard: true }))
+      .pipe(Effect.uninterruptible)
     const settle = Effect.gen(function*() {
-      yield* drain
       const { at } = yield* Operation.budget
-      yield* FiberSet.awaitEmpty(hops).pipe(BrowserClock.until(at), Effect.asVoid)
+      const all = [...entries]
+      yield* Effect.forEach(all, (recorded) => Deferred.await(recorded.done), { discard: true }).pipe(
+        BrowserClock.until(at),
+        Effect.asVoid
+      )
     })
     // A hop that ended has its body read at once; an export waits for that, never for a hop in flight
     const flush = Effect.gen(function*() {
-      yield* drain
       const { at } = yield* Operation.budget
       const ended = entries.filter((recorded) => Option.exists(recorded.hop, (hop) => Deferred.isDoneUnsafe(hop.end)))
       yield* Effect.forEach(ended, (recorded) => Deferred.await(recorded.done), { discard: true }).pipe(
@@ -295,17 +316,14 @@ export const start = (
         Effect.asVoid
       )
     })
-    // Stopping records what was published before it, waits for the hops in flight only when asked, and records
-    // nothing new meanwhile
+    // Stopping records nothing published after it, follows every hop recorded before it, and waits for those in
+    // flight only when asked
     yield* Scope.addFinalizer(
       own,
-      Effect.andThen(
-        drain,
-        Effect.suspend(() => {
-          stopped = true
-          return settings.inFlightAtStop === "wait" ? settle : Effect.void
-        })
-      )
+      Effect.suspend(() => {
+        stopped = true
+        return Effect.andThen(followAll, settings.inFlightAtStop === "wait" ? settle : Effect.void)
+      })
     )
     return {
       recorder: { clock: Recordings.anchor(), entries, loads, count, settle, flush },

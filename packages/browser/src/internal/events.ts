@@ -12,6 +12,10 @@
  * are delivered, and filter on what an entry knows, which can grow: a popup's URL arrives with its first
  * navigation, so `revise` offers the entry again to the subscriptions it now matches.
  *
+ * A recording that must keep every event in the order it was published observes the channel instead (`observe`):
+ * the fold calls its function with each event as it publishes it, so nothing sits in a buffer between publication
+ * and the recording.
+ *
  * Delivering can take an effect: a response's body loads after the response, and a
  * navigation waited for until `load` ends after it commits. It runs in the subscriber, as `where` does, and its
  * failure fails the wait or the stream. `history` only projects, and never waits.
@@ -97,6 +101,16 @@ interface Subscriber<A> {
   readonly from: number
 }
 
+/** A synchronous subscription: told of each entry its filter accepts as it is published (`observe`). */
+interface Observer<A> {
+  readonly accepts: (entry: Entry<A>) => boolean
+  readonly record: (entry: Entry<A>) => void
+  /** The entries offered already, so a revised entry reaches it at most once. */
+  readonly offered: WeakSet<Entry<A>>
+  /** The first entry it may see: none published before it subscribed, even when revised after. */
+  readonly from: number
+}
+
 export interface Channel<A> {
   readonly target: Target.Description
   /** The log's cap, read at each append: the context's `eventLog`. */
@@ -115,6 +129,7 @@ export interface Channel<A> {
   /** The sequence number of the next entry. */
   published: number
   readonly subscribers: Set<Subscriber<A>>
+  readonly observers: Set<Observer<A>>
   end: Option.Option<End>
   /**
    * What a source lost for good and will never report, by the source that lost it: a subscription made while one
@@ -132,6 +147,7 @@ export const make = <A>(target: Target.Description, cap: () => number): Channel<
   droppedWithoutPage: 0,
   published: 0,
   subscribers: new Set(),
+  observers: new Set(),
   end: Option.none(),
   losses: new Map()
 })
@@ -140,6 +156,11 @@ const gone = (target: Target.Description, reason: Target.CloseReason) =>
   new Target.TargetGone({ target, reason, diagnostics: Operation.diagnosticsNow() })
 
 const offer = <A>(channel: Channel<A>, entry: Entry<A>): void => {
+  for (const observer of channel.observers) {
+    if (entry.sequence < observer.from || observer.offered.has(entry) || !observer.accepts(entry)) continue
+    observer.offered.add(entry)
+    observer.record(entry)
+  }
   for (const subscriber of channel.subscribers) {
     if (entry.sequence < subscriber.from || subscriber.offered.has(entry) || !subscriber.accepts(entry)) continue
     subscriber.offered.add(entry)
@@ -226,9 +247,18 @@ const overflowed = <A>(subscriber: Subscriber<A>): void => {
   )
 }
 
+/** An event its source lost, as though it had been published now. */
+const stand = <A>(channel: Channel<A>, lost: A): Entry<A> => ({
+  value: lost,
+  at: now(),
+  sequence: channel.published,
+  order,
+  navigated: undefined
+})
+
 /** Whether a subscription's filter accepts an event its source lost, as though it had been published now. */
 const accepting = <A>(channel: Channel<A>, subscriber: Subscriber<A>, lost: A): boolean =>
-  subscriber.accepts({ value: lost, at: now(), sequence: channel.published, order, navigated: undefined })
+  subscriber.accepts(stand(channel, lost))
 
 /**
  * Fails the subscriptions of a channel with `EventOverflow`, as a full buffer fails its own, for an event its source
@@ -236,6 +266,9 @@ const accepting = <A>(channel: Channel<A>, subscriber: Subscriber<A>, lost: A): 
  * a later subscription sees what comes after.
  */
 export const overflow = <A>(channel: Channel<A>, lost?: A | undefined): void => {
+  for (const observer of channel.observers) {
+    if (lost === undefined || observer.accepts(stand(channel, lost))) channel.observers.delete(observer)
+  }
   for (const subscriber of channel.subscribers) {
     if (lost !== undefined && !accepting(channel, subscriber, lost)) continue
     channel.subscribers.delete(subscriber)
@@ -264,6 +297,7 @@ export const end = <A>(channel: Channel<A>, how: End): void => {
   channel.end = Option.some(how)
   for (const subscriber of channel.subscribers) close(channel, subscriber, how)
   channel.subscribers.clear()
+  channel.observers.clear()
 }
 
 const close = <A>(channel: Channel<A>, subscriber: Subscriber<A>, how: End): void => {
@@ -329,6 +363,38 @@ export const recorded = <A>(
   accepts: (entry: Entry<A>) => boolean
 ): Effect.Effect<Queue.Dequeue<Entry<A>, Failure>, never, Scope.Scope> =>
   Effect.map(subscribe(channel, accepts, Number.POSITIVE_INFINITY), (subscriber) => subscriber.queue)
+
+/**
+ * Calls `record` with every entry the filter accepts from now on, as `publish` offers it, so it sees them in the
+ * order they were published and none waits in a buffer. `record` runs inside the fold: it must not throw, block or
+ * publish. Returns what removes the subscription. It ends with its channel's target, and as a recording's queue
+ * overflows, when its source loses an event the filter accepts; one made while such a loss stands records nothing.
+ */
+export const observeUnsafe = <A>(
+  channel: Channel<A>,
+  accepts: (entry: Entry<A>) => boolean,
+  record: (entry: Entry<A>) => void
+): () => void => {
+  const observer: Observer<A> = { accepts, record, offered: new WeakSet(), from: channel.published }
+  const remove = () => {
+    channel.observers.delete(observer)
+  }
+  if (Option.isSome(channel.end)) return remove
+  for (const lost of channel.losses.values()) {
+    if (accepts(stand(channel, lost))) return remove
+  }
+  channel.observers.add(observer)
+  return remove
+}
+
+/** `observeUnsafe` for the scope: the subscription ends as it closes. */
+export const observe = <A>(
+  channel: Channel<A>,
+  accepts: (entry: Entry<A>) => boolean,
+  record: (entry: Entry<A>) => void
+): Effect.Effect<void, never, Scope.Scope> =>
+  Effect.acquireRelease(Effect.sync(() => observeUnsafe(channel, accepts, record)), (remove) => Effect.sync(remove))
+    .pipe(Effect.asVoid)
 
 /** What a module tells the mechanism about its events. */
 export interface Kind<A, B> {
