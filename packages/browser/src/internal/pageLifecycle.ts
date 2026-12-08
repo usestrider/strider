@@ -17,6 +17,11 @@ export const { history, next, stream } = EventModule.make<
 >({
   name: "PageLifecycle",
   noun: "a page lifecycle event",
+  describe: (filter) =>
+    Filters.described([
+      Filters.describeAmong("of type", filter?.events),
+      filter?.frames === "all" ? "in any frame" : undefined
+    ]),
   prepare: (target, filter) => {
     const kinds = Filters.among(filter?.events)
     const all = filter?.frames === "all"
