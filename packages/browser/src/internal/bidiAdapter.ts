@@ -76,7 +76,7 @@ export const capabilities = (
       entry("network.sizes.request", "unsupported", ["no proven native sent-byte counts"]),
       entry("browser.close", "supported"),
       entry("network.sizes.responseHeaders", "supported"),
-      entry("network.sizes.responseBody", "partial"),
+      entry("network.sizes.responseBody", "supported"),
       entry("network.sizes.encoded", "supported"),
       entry("network.sizes.decoded", "unsupported"),
       entry("network.bodyChunks", "unsupported", ["a streamed body is read whole once it has loaded"]),
@@ -203,6 +203,11 @@ export const capabilities = (
             "an attached session leaves file choosers to the browser, since a session's prompt settings are the whole browser's and dismissing would cancel the user's own"
           ]
       ),
+      ownership === "launched"
+        ? entry("fileChooser.detachedInput", "supported")
+        : entry("fileChooser.detachedInput", "unsupported", [
+          "an attached session leaves file choosers to the browser"
+        ]),
       entry("downloads", "supported"),
       entry("downloads.progress", "unsupported", ["WebDriver BiDi reports a download's start and end only"]),
       access.downloads._tag === "Present"
@@ -265,6 +270,7 @@ export const capabilities = (
       entry("interception.responseFulfill", "unsupported", [
         "Firefox refuses network.provideResponse's body and status there as an unsupported operation"
       ]),
+      entry("interception.fulfillCharset", "supported"),
       entry("interception.responseHeaders", "supported"),
       entry("interception.continueUrl", "partial", [Obligations.continueUrlLimit]),
       entry("interception.abortReason", "unsupported", ["WebDriver BiDi has one failure for every reason"]),
@@ -306,6 +312,7 @@ export const capabilities = (
       entry("emulation.touch", "unsupported", ["Firefox 158 answers unknown command to emulation.setTouchOverride"]),
       entry("emulation.focus", "unsupported", ["WebDriver BiDi has no focus emulation"]),
       entry("bypassCSP", "unsupported", ["Firefox doesn't implement browsingContext.setBypassCSP"]),
+      entry("screenshot.crossSiteFrames", "supported"),
       entry("screenshot.cssScale", "partial", [Capture.cssBelowOne]),
       entry("screenshot.clipScale", "unsupported", ["WebDriver BiDi captures a clip at its size"]),
       entry("screenshot.omitBackground", "unsupported", ["WebDriver BiDi has no background override"]),
