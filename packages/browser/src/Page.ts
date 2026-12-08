@@ -1932,6 +1932,8 @@ export interface Page extends ReadonlyPage {
    *
    * - On Firefox, a dedicated worker's requests send the browser's own `user-agent` header, though its
    *   `navigator.userAgent` is emulated (`emulation.userAgent.dedicatedWorkerRequests`).
+   * - A dedicated worker that's already running keeps the `navigator.userAgent` it started with; its languages and
+   *   request headers follow a new or removed declaration.
    *
    * **Example** (A phone-sized viewport for one step)
    *
