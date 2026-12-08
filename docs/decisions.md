@@ -419,8 +419,9 @@ running clocks unmovable.
 browser's own answer to an authentication challenge is a prompt nobody sees: Firefox and stock WebKit wait on it, and
 Chromium fails a navigation with `net::ERR_INVALID_AUTH_CREDENTIALS` and leaves a `fetch` waiting. A timeout that
 stands for a prompt tells a test nothing it can act on, while the server's `401` page is what a visitor without
-credentials sees. So every context the library creates pauses the challenges its backend can, and one no route
-answers is canceled.
+credentials sees. So a context the library creates pauses the challenges its backend can, and one no route answers
+is canceled: by default on Firefox, and on Chromium only with `cancelChallenges`, since pausing its documents keeps
+request interception on (Chromium's request interception, below).
 
 - **Why only documents on Chromium.** Chromium asks about a challenge only for a request it paused as it started, so
   asking about a subresource's would pause every request, a round trip each: about 0.17 ms over a local pipe, and a
@@ -508,6 +509,13 @@ needs to find and, for a negative index, would name a different selection.
 `?: never` where a caller could write both, so the union stays exclusive. Outputs keep `_tag`, since a caller matches on them. Rejected: tagged objects, which made callers spell
 `{ _tag: "FullPage" }` for a choice with nothing in it; and constructors (`Screenshot.fullPage`), which add a module
 to import for plain data.
+
+**A cookie set without `sameSite` leaves SameSite unset.** The browser then applies its own default, as it does
+for a page's `document.cookie`, and `list` reports the cookie with no `sameSite` (WebKit, which stores it as Lax,
+reports `"lax"`), so setting back what `list` reports, with `sameSite: Option.getOrUndefined(cookie.sameSite)`, gives the same cookie, as an omitted `expires`
+gives back a session cookie. The browsers' defaults differ, so a caller who needs one SameSite on every browser
+names it. Rejected: keeping Lax as the default and also accepting an `Option` to ask for unset, which gives the
+field a second shape and makes a round trip pass the `Option` rather than the value `list` holds.
 
 **Checked and selected are independent states.** The seven supported ARIA checkable roles share checked parsing across reads, expectations, filters, actions, and snapshots. ARIA keywords `true`, `false`, `mixed`, and `undefined` are recognized ASCII case-insensitively, without trimming. `mixed` is false on radio, menuitemradio, and switch; on checkbox, menuitemcheckbox, option, and treeitem it matches neither boolean filter and reads false for boolean reads and actions. Absent, empty, undefined, and unrecognized values use the role default: unsupported checking on option/treeitem, false on the other five roles. Unsupported reads and check/uncheck fail with `WrongElement` before input. This invalid-token fallback is Strider policy, so malformed optional state cannot authorize a click; it does not claim browser accessibility parity. Snapshots mark checked for boolean true and `checked=mixed` for mixed. Keyword recognition follows HTML enumerated keyword matching without trimming; role-specific mixed behavior follows [WAI-ARIA checked](https://www.w3.org/TR/wai-aria-1.2/#aria-checked). Native checkbox/radio checked and indeterminate properties retain precedence; native options keep selected independent from checked. Rejected: accepting arbitrary nonempty optional state, which allows malformed markup to authorize input; mirroring Chromium's arbitrary-invalid-to-true accessibility mapping, which grants that input and is not evidence of cross-browser parity; treating mixed identically on all roles, which loses the two-state roles' false state; using selected as checked or suppressing checked snapshots on selectable roles, which conflates or hides independent states; one `mixed` snapshot marker whose meaning is read from the role, which loses a native indeterminate checkbox's checked state when its role is button. Snapshots mark `checked=mixed`, from the checked reader, and `pressed=mixed`, from the pressed reader, so ARIA patterns can state them; each comes from its own reader, and the role isn't used to tell them apart.
 
@@ -830,7 +838,7 @@ Rejected: an unbounded resumption, which lets a page that stops answering after 
 
 ## No drawing wait for Chromium's cross-site iframes
 
-A Chromium screenshot doesn't wait for out-of-process (cross-site) iframes to draw, so it can show one as it last drew, without a change the capture just made there: its `style`, masks, or hidden caret. `Page.screenshot` documents this as a gotcha. `Page.captureScreenshot` redraws only the top-level renderer and is refused on an iframe's own session, and no protocol command makes such an iframe draw or reports that it has. A wait has nothing to end it on an iframe Chromium has stopped drawing, and it would turn a stale iframe into a screenshot that hangs to its deadline.
+A Chromium screenshot doesn't wait for out-of-process (cross-site) iframes to draw, so it can show one as it last drew, without a change the capture just made there: its `style`, masks, or hidden caret. `Page.screenshot` documents this as a gotcha, and the capability table marks `screenshot.crossSiteFrames` partial on Chromium. `Page.captureScreenshot` redraws only the top-level renderer and is refused on an iframe's own session, and no protocol command makes such an iframe draw or reports that it has. A wait has nothing to end it on an iframe Chromium has stopped drawing, and it would turn a stale iframe into a screenshot that hangs to its deadline.
 
 Rejected: a wait for two animation frames inside each such iframe, which fixed the stale pixels but never ended for a settled `visibility:hidden` iframe, one with an open dialog, or one whose page replaced `requestAnimationFrame`, and failed the capture when the iframe navigated during it; and deciding which iframes to wait for by copying Chromium's throttling rules (displayed, visible, of nonzero size, in the viewport, for each enclosing frame), which would track Chromium's internals by hand, with a miss again a hang or a stale iframe.
 
@@ -1260,9 +1268,10 @@ files after an empty native-path command. The collector validates live input typ
 and again before final assignment. The one-call Bytes path validates before constructing and assigning Files.
 Neither path mutates selection or dispatches events before validation and construction succeed. Locator native
 selections also check live cardinality before dispatch, since native backends do not uniformly refuse several
-files on a single-file input. Detached
-chooser inputs remain valid when the backend identifies them. No WebKit adapter behavior is changed here: stock
-WebKit currently appends native paths on multiple inputs, an existing replacement limitation.
+files on a single-file input. Identified
+detached chooser inputs take native paths only where the backend can address them; stock WebKit's Automation makes
+no node handle for a disconnected element, so it refuses them. Stock WebKit currently appends native paths on
+multiple inputs, an existing replacement limitation.
 
 The caller's basename and available open-file stat modification time survive transfer. Effect MIME lookup infers
 MIME from the extension, falling back to `application/octet-stream`. Missing timestamps and Bytes use page-side
@@ -1349,39 +1358,30 @@ browser through `env -i` was rejected, since `env` reads an executable whose pat
 a variable; so was starting without the shell when `env` is given, which would report a crash late, after its core is
 written, in exactly those launches.
 
-## Retain Chromium's startup window by default
+## Chromium's startup window is a launch option, off by default
 
-Keep the initial window in Chromium's automation profile and, by inheritance, concurrent. Skipping it saves
-measurable time, but changes default-context session behavior and the initial tabs exposed by the CLI and tools.
-A saving paid once per browser does not justify those changes. Stock, custom, and attach behavior also stays
-unchanged. Callers who choose the trade can already opt in through launch options with
-`args: ["--no-startup-window"]`; no new option or persistence exception is introduced.
+`Chromium.LaunchOptions` has `startupWindow`, `false` by default. Without it, a launch passes
+`--no-startup-window` and starts with no page; callers open one with `newPage`. With `true`, the launch keeps
+Chromium's first tab in the default context, listed in `defaultContext.pages` at launch, and the default context's
+session cookies last while that window is open. `true` with `--no-startup-window` in `args` is refused with
+`InvalidInput` before the browser starts. The `strider` command launches with the window, so `strider tabs` and
+the `tabs` tool still list the first tab. Firefox and stock WebKit keep their first tab.
 
-On pinned Linux Chromium 155.0.8059.79, Playwright 1.64.1, and Node 24.21.0, two reversed-order sweeps each used
-three warmup and twenty measured alternating Strider/Playwright pairs per variant. Launch and first isolated,
-configured page were timed from the same browser, with validation and cleanup outside timing. Combined Strider
-medians fell from 205.916 to 147.624 ms and from 191.340 to 151.012 ms: savings of 58.292 and 40.328 ms.
-Playwright's combined control medians changed by −0.705 and +3.372 ms. First-page medians rose by 0.808 and
-5.437 ms, so skipping the window did not merely move the launch cost to that page. The control medians support
-the saving, but the reverse sweep's Playwright combined p95 rose from 124.144 to 178.997 ms. These measurements
-do not establish a stable tail improvement, parity, or a headed-launch benefit.
+Measured on CI (`benchmarks.yml`, Chromium 155.0.8059.79 against Playwright 1.64.1, 40 pairs per case), the window
+cost about 125 ms of launch plus first page: without it, launch took 0.641× and first page 0.743× as long, and
+launch plus first page went from about 1.56× Playwright's to 1.07×. The cost is Chromium creating the window, not
+Strider's work on the startup page: a build that sent no command to that page measured 1.003× [0.983, 1.023] of
+launch and 1.006× of launch plus first page. Without the window, the default context's session cookies are cleared
+when its last page closes while the browser runs; isolated contexts keep theirs.
 
-On the same Chromium pin, closing the last page in a windowless default context dropped its session cookie;
-a later page retained a lasting cookie and localStorage. Leaving the ordinary startup page open preserved the
-session cookie, while closing that startup page first exposed the same loss. Isolated contexts retained their
-session cookies. This is an observed boundary while the browser remains alive, not a traced Chromium cause or
-a claim about other session-only state. It affects default contexts with temporary as well as supplied profile
-directories, so preserving the window only for `userDataDir` would leave part of the behavior change in place.
-It is distinct from shutdown of a connected Chromium layer, which attempts graceful close before signals.
+The sandbox stays on. Turning it off, as Playwright does with `--no-sandbox`, saved about 23 ms of launch and
+nothing on the first page, while letting a page that exploits a renderer bug run with the user's full file and
+network access.
 
-Without a startup window, initial `strider tabs` and the `tabs` tool return empty listings. Existing callers
-would have to create a page explicitly. Retain the current initial-page behavior and the session-cookie guard;
-the benchmark and explicit-argument windowless tests remain useful without changing the production default.
-
-Rejected: enabling the flag in automation and concurrent for a once-per-browser 40–58 ms median saving while
-silently changing session-cookie lifetime and initial tab listings; enabling it only without a supplied profile,
-which still changes temporary default contexts; and treating the saving as evidence that the startup page has
-no behavioral role. Caller opt-in keeps that trade explicit.
+Rejected: keeping the window by default, which pays about 125 ms on every launch for a first tab and default-context
+session state most callers don't use; leaving `args: ["--no-startup-window"]` as the only way to skip it, an untyped
+flag with no stated trade; and deferring Strider's attach work on the startup page, which recovered nothing and
+would have dropped that page's early events.
 
 ## Owned Chromium and Firefox attempt graceful close before termination
 
@@ -1639,7 +1639,8 @@ redirect hops was rejected because attribution must remain correct.
 ## Context proxy routing and authentication
 
 Route a context through an HTTP proxy at its creation, leaving omitted proxy settings unchanged and keeping
-loopback destinations direct. A launch's default context takes its proxy as the whole browser's (Chromium's command
+loopback destinations direct. Link-local destinations go through the proxy like any other: Chromium, whose
+implicit direct rules cover them too, gets `<-loopback>` and an explicit loopback list. A launch's default context takes its proxy as the whole browser's (Chromium's command
 line, the Firefox session's capability, stock WebKit's first process), because the default context exists before any
 context option could reach it; Chromium and Firefox would give that proxy to every later context, so a context
 created without one is set explicitly to go direct rather than inherit a setting it never asked for. Rejected: a
@@ -1677,7 +1678,7 @@ Snapshots and role filters use the same pressed, expanded, and selected readers,
 
 ## Route declaration boundary
 
-A route is in force for requests that start after its declaration returns. On Chromium, requests already underway without response interception may miss a later response route; existing response pauses select the current routes by precedence. This follows the browser's selection of interception stages at request start while keeping later handler selection current. Requiring retroactive response interception was rejected because it would require pausing responses from the start even without response routes.
+A route is in force for requests that start after its declaration returns. On Chromium, requests already underway without response interception may miss a later response route; existing response pauses select the current routes by precedence. On Chromium, a route added while a dialog is open, on a page with no route yet, can miss the request the page's script starts as that dialog returns (Chromium's request interception, below). This follows the browser's selection of interception stages at request start while keeping later handler selection current. Requiring retroactive response interception was rejected because it would require pausing responses from the start even without response routes.
 
 
 ## Pay for what you use
@@ -2023,10 +2024,13 @@ as default values with `pref()`, which Firefox doesn't save, was rejected: Firef
 ## A route's cache setting on Chromium is confirmed except during a navigation
 
 While a request or response route is in force, the CDP adapter turns a target's HTTP cache off with
-`Network.setCacheDisabled`, which the renderer answers. Chromium can hold that reply until a cross-process navigation
+`Network.setCacheDisabled`, which the renderer answers. Chromium can hold that reply until a cross-document navigation
 under way commits, so a route declared while the navigation waits on a server that waits on the caller would never
 return. The declaration waits for the reply unless a navigation is pending in the target; then the command is written
-before the declaration returns and reaches the new document at its commit. A declaration that wants the value a
+before the declaration returns and reaches the new document once the browser has handled its commit, which can be after
+that document's first script has issued requests under the old setting; a route added before navigating avoids it. Continuing
+the requests of that window with `Cache-Control: no-cache` was rejected, since `Route.continue` sends the request
+unchanged. A declaration that wants the value a
 command still unanswered sent waits for that reply by the same rule, rather than returning at once. The reply is awaited apart from the
 declaration, under the connection's own command deadline, and one that fails or never comes leaves the setting
 unknown, so the next change sends it again. Rejected: always awaiting the reply, which deadlocks with a held
@@ -2286,3 +2290,37 @@ Chromium and stock WebKit report the error just before the close, so the error i
 reason on the handle can't be missed by a caller who waits after it happened. Rejected: a separate stream of socket
 errors, as Playwright's `socketerror` event, which would report the end twice and lose an error that arrived before
 its subscription.
+
+## Chromium's request interception is enabled only while something needs it
+
+Chromium slows every request while its DevTools interceptor is installed, whatever its patterns pause: a page of 100
+images loaded about 1.4 times as slowly as Playwright's, which enables it only once a route exists. So a page or frame
+target enables `Fetch` only while a route, an `auth` route, proxy credentials, or challenge handling needs it, and
+disables it once none does. Chromium answers `Fetch.enable` before the page has the interceptor's loaders, so a
+declaration that enables it from disabled waits for one `Runtime.evaluate` round trip, which reaches the page behind
+them; a request the page starts after the declaration returns is intercepted. Chromium holds that answer while a
+cross-document navigation is under way in the target and while a dialog is open on it, so the wait also ends when
+the model has either. A navigation in flight still gets the loaders before its old document's next request. The
+browser process gives the loaders only to the documents it has taken in, so a document the renderer committed just
+before the enable keeps the loaders its commit carried; the browser reports each document it takes in with
+`Network.policyUpdated`, ordered with replies on the session, so when one comes after `Fetch.enable`'s reply and
+before the round trip's answer, the declaration enables again, until a round trip sees none. A
+dialog's script resumes before them, so a route added while a dialog is open, on a page with no route yet, can miss
+the request the page's script starts as that dialog returns; the route's documentation says so. Canceling unanswered
+challenges pauses every document, so on Chromium it is the context option `cancelChallenges`, off by default, where
+Firefox, whose pausing costs nothing, keeps it on; a context's claim carries it, so a reclaim that doesn't set it
+keeps it. Rejected: keeping the interceptor installed from each target's start with a pattern nothing matches, which
+made a new route in force at once, the dialog case included, but gives up the saving on every Chromium page load; it
+stays only for worker targets, whose loaders no command is known to follow. Rejected too: refusing a route declared
+while a dialog is open, which would refuse a call that works today to close the same rare gap.
+
+## aria-disabled counts only on roles that support it
+
+`aria-disabled="true"` disables an element only when the element's own role supports the attribute in ARIA 1.2: the
+widget roles, `application`, `group`, and their subclasses. For such an element it is read on the element and its
+flat-tree ancestors, so a disabled container's controls are disabled, and a nearer `aria-disabled="false"` doesn't
+re-enable one. Enabled checks, `isEnabled`, the enabled expectations, role filters, and snapshots all read this one
+rule, so a heading or plain text inside a wrapper with `aria-disabled` is enabled everywhere. Rejected: the earlier
+rule that `aria-disabled` on any ancestor disables any element, which made a plain wrapper disable its content and
+disagreed with the snapshots; and Playwright's rule that the nearest explicit value wins, which lets a control opt out
+of a disabled container that ARIA says disables its descendants.

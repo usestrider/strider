@@ -337,9 +337,11 @@ export interface Filter {
  * **Details**
  *
  * It's read when a subscription with a `body` starts, and declared to the browser with it; `Har.record` and
- * `Trace.record` with `network` read it too. A larger body fails with `BodyUnavailable`, `why: "overLimit"`: the
- * body as transferred, without its headers, where the browser counts it (Firefox and WebKit), and as read
- * otherwise (Chromium).
+ * `Trace.record` with `network` read it too. A larger body fails with `BodyUnavailable`, `why: "overLimit"`. The size
+ * compared is the body as sent, content-coded, without its headers or transfer framing, where the browser counts
+ * it (Firefox, and Chromium and WebKit unless the body is content-coded and sent chunked or over HTTP/2 or
+ * HTTP/3), and the body as read otherwise, which is decoded: a 38-byte gzip body that decodes to 4096 bytes is
+ * held to the limit as 38 on Firefox and, chunked, as 4096 on Chromium and WebKit.
  * Effect's `HttpIncomingMessage.MaxBodySize` bounds what this program reads, and is a separate setting.
  *
  * @stability unstable
