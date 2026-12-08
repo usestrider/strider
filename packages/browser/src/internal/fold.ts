@@ -241,10 +241,16 @@ export const make = Effect.fnUntraced(function*(options: {
       readonly url: Url.Url
     }
   >(maxNavigations)
+  // The page of each navigation in a page's `navigating`, until it ends: kept apart from `started`, which forgets
+  // the oldest starts past its bound while their navigations may still be under way
+  const navigatingPages = new Map<PageNavigation.Id, Model.PageEntry>()
   // A removed frame's navigations, and a closed page's, end with it, with no NavigationEnded of their own
   const forgetNavigations = (page: Model.PageEntry, gone: (frame: Target.NavigableId) => boolean) => {
     for (const each of started.values()) {
       if (each.page === page && gone(each.frame)) started.delete(each.navigation)
+    }
+    for (const each of page.state.getUnsafe().navigating) {
+      if (gone(each.frame)) navigatingPages.delete(each.navigation)
     }
   }
   const navigationHops = new Set<NetworkRequest.HopId>()
@@ -883,6 +889,7 @@ export const make = Effect.fnUntraced(function*(options: {
               url: fact.url
             })
             if (!fact.sameDocument) {
+              navigatingPages.set(fact.navigation, page.value)
               yield* update(page.value.state, (state) => ({
                 ...state,
                 navigating: [...state.navigating, { navigation: fact.navigation, frame: fact.navigable }]
@@ -1052,15 +1059,17 @@ export const make = Effect.fnUntraced(function*(options: {
         case "NavigationEnded": {
           // The event first, then the outcome: `goto` returns once the outcome is latched, and a `next` its caller
           // subscribes then must not see the navigation `goto` made
+          const pending = navigatingPages.get(fact.navigation)
+          if (pending !== undefined) {
+            navigatingPages.delete(fact.navigation)
+            yield* update(pending.state, (state) => ({
+              ...state,
+              navigating: state.navigating.filter((each) => each.navigation !== fact.navigation)
+            }))
+          }
           const start = started.get(fact.navigation)
           if (Option.isSome(start)) {
             started.delete(fact.navigation)
-            if (start.value.page.state.getUnsafe().navigating.some((each) => each.navigation === fact.navigation)) {
-              yield* update(start.value.page.state, (state) => ({
-                ...state,
-                navigating: state.navigating.filter((each) => each.navigation !== fact.navigation)
-              }))
-            }
             if (pages.has(start.value.page.id)) {
               publish(
                 ownerOfPage(Option.some(start.value.page)),
