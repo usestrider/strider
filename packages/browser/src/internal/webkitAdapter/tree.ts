@@ -80,7 +80,7 @@ export const endPage = (state: State, page: PageEntry, reason: L1Target.CloseRea
   state.endedPages.set(page.id, reason)
   state.pagesByProxy.delete(page.pageProxyId)
   for (const [id, obligation] of state.obligations) {
-    const owner = obligation._tag === "Prompt" ? obligation.page : obligation.target.page
+    const owner = obligation._tag === "PausedRequest" ? obligation.target.page : obligation.page
     if (owner === page) {
       state.obligations.delete(id)
       state.buffer.emit({ _tag: "ObligationEnded", obligation: id, reason: "targetGone", evidence })
