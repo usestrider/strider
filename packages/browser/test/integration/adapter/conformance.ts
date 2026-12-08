@@ -2241,12 +2241,13 @@ export const conformance = (backend: Backend) =>
               "conformance.ts"
             )
             // A path with no file: Firefox refuses it, naming it; Chromium and stock WebKit put it on the input
-            const missing = `${import.meta.dirname}/nowhere/missing.txt`
+            // The existing path is a prefix of the missing one; the refusal must name the missing file.
+            const missing = `${import.meta.filename}.missing.txt`
             yield* evaluate(world, page, "() => document.querySelector('#f').click()", true)
             const again = yield* world.facts.when("ObligationOpened", (fact) =>
               fact.subject._tag === "FileChooser" && fact.obligation !== opened.obligation)
             const set = yield* Effect.exit(
-              world.adapter.resolve(again.obligation, { _tag: "SetFiles", files: [missing] })
+              world.adapter.resolve(again.obligation, { _tag: "SetFiles", files: [import.meta.filename, missing] })
             )
             if (Exit.isFailure(set)) {
               const error = Cause.squash(set.cause) as { readonly reason?: unknown }
@@ -2255,7 +2256,7 @@ export const conformance = (backend: Backend) =>
               // Stock WebKit appends to a multiple input's files rather than replacing them
               assert.strictEqual(
                 yield* evaluate(world, page, "() => [...document.querySelector('#f').files].at(-1).name"),
-                "missing.txt"
+                "conformance.ts.missing.txt"
               )
             }
           }), timeout)
