@@ -123,7 +123,9 @@ const SharedChrome = Layer.unwrap(Effect.gen(function*() {
 })).pipe(Layer.provide(NodeSocket.layerWebSocketConstructor))
 ```
 
-- An HTTP endpoint is read for its WebSocket at `/json/version`. `headers` go with both requests.
+- An HTTP endpoint is read for its WebSocket at `/json/version`, added to the endpoint's path and keeping its
+  query, so `http://host/browser?token=…` is read at `/browser/json/version?token=…`. `headers` go with both
+  requests.
 - That lookup follows the environment's proxy: `HTTP_PROXY` for an `http:` endpoint, `HTTPS_PROXY` for an `https:`
   one through a `CONNECT` tunnel, and the lower-case names first. Hosts `NO_PROXY` lists are asked directly. The
   WebSocket itself is connected to directly.
