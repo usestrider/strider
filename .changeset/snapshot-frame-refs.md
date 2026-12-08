@@ -9,4 +9,5 @@ document the first time a snapshot reaches it and never gives that number again,
 element, or fails with `StaleRef` once its document is gone. Rebuilding a document's ref table, which leaves its refs
 stale, gives the frame a new number too. A snapshot of a locator inside a frame now prefixes its refs as the page's
 snapshot does, rather than leaving them unprefixed. An exported test's unnamed password query in a frame finds the
-frame by its place among the recorded snapshot's frames, rather than by its prefix.
+frame by its iframe's place among the snapshot's iframes, counted depth-first whether or not the frame shows any
+element, as before, rather than by the ref's prefix, and matches only that frame's own document.
