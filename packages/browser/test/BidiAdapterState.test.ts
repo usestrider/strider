@@ -6695,7 +6695,8 @@ describe("BiDi pending response answer lifetime", () => {
           yield* Deferred.await(sent)
           assert.isDefined(entry.answering)
           if (ending === "reply before completion" || ending === "completion before reply") {
-            // Firefox's completion reports the headers it delivered, which are the route's once it took them.
+            // A completion that precedes the reply reports the headers Firefox delivered, the route's. One that
+            // follows it keeps the original headers, so the route's can only come from the accepted answer.
             const delivered = {
               ...params,
               response: { ...params.response, headers: [{ name: "x-route", value: { type: "string", value: "one" } }] }
@@ -6706,7 +6707,7 @@ describe("BiDi pending response answer lifetime", () => {
             yield* Deferred.succeed(reply, {})
             assert(Exit.isSuccess(yield* Fiber.join(resolving)))
             if (ending === "reply before completion") {
-              handlers.apply("network.responseCompleted", delivered, { state })
+              handlers.apply("network.responseCompleted", params, { state })
             }
             yield* state.buffer.flush
             assert.isUndefined(entry.answering)
