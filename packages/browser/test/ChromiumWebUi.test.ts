@@ -50,6 +50,18 @@ describe("crashingWebUiHost", () => {
     assert.strictEqual(crashingWebUiHost("view-source:view-source:chrome://settings"), undefined)
   })
 
+  it("ignores nonnumeric and out-of-range ports that Chromium discards", () => {
+    for (const url of ["chrome://settings:bogus", "chrome://settings:99999", "chrome://settings:%3a"]) {
+      assert.strictEqual(crashingWebUiHost(url), "settings", url)
+    }
+  })
+
+  for (const url of ["chrome://settings:80:90", "chrome://settings:[]"]) {
+    it(`passes an authority Chromium rejects: ${url}`, () => {
+      assert.strictEqual(crashingWebUiHost(url), undefined)
+    })
+  }
+
   it("passes other pages and lookalikes", () => {
     for (
       const url of [
