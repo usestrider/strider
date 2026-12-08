@@ -913,6 +913,11 @@ export function engine(render: (root: SnapNode) => string) {
   const svgFocus = SVGElement.prototype.focus
   const htmlBlur = HTMLElement.prototype.blur
   const svgBlur = SVGElement.prototype.blur
+  /**
+   * The input types that edit text as a text field, with the page's selection inside them while focused, but throw
+   * from `setSelectionRange`.
+   */
+  const textFieldsWithoutSelectionApi: ReadonlySet<string> = new Set(["number", "email"])
   /** Focuses an HTML or SVG element. */
   const focus = (element: HTMLElement | SVGElement): void =>
     call(element instanceof SVGElement ? svgFocus : htmlFocus, element, [])
@@ -3974,12 +3979,16 @@ export function engine(render: (root: SnapNode) => string) {
           try {
             dom.setSelectionRange(element, 0, 0)
           } catch {
-            // Types without the selection API, such as number and email, throw. Stock WebKit still selects their
-            // whole value on focus, and moving the page's selection to the start of the editable value collapses it
-            // there without key, input, or select events. Firefox keeps an input's selection apart from the page's,
-            // so there it doesn't reach the input.
+            // Types without the selection API throw. Of those, the ones in `textFieldsWithoutSelectionApi` still edit
+            // text, and stock WebKit selects their whole value on focus: moving the page's selection to the start of
+            // the editable value collapses it there without key, input, or select events. Firefox keeps an input's
+            // selection apart from the page's, so there it doesn't reach the input. The others, such as checkbox or
+            // range, edit no text, and the page's selection belongs to other text, which this would collapse.
             const selection = getSelection()
-            if (selection !== null && deepActiveElement() === element) {
+            if (
+              selection !== null && textFieldsWithoutSelectionApi.has(element.type) &&
+              deepActiveElement() === element
+            ) {
               dom.modifySelection(selection, "move", "backward", "documentboundary")
             }
           }
