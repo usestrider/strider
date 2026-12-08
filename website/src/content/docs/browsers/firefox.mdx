@@ -166,6 +166,11 @@ Measured on Firefox 158.0, a session that opens and closes many pages grew by ab
 **[Init scripts](/docs/events/init-scripts) given as `{ source }` or `{ path }` run inside a function,** so their
 top-level `var` and function declarations aren't globals. Assign to `window` to share something.
 
+**An init script misses a same-origin frame's first document.** A same-origin iframe's or popup's first document
+keeps the window of its blank `about:blank` start, and Firefox runs a script only in a new window, so the script runs
+in the blank document alone: what it put on `window` carries over, but the loaded document gets no run of its own.
+The capability `initScripts.reusedWindow` is `partial` here.
+
 **Bodies need a subscription first.** BiDi keeps a body only if collection was set up before the request started,
 by a subscription with [`body`](/docs/events/network#decoding-bodies) or by
 [`Har.record`](/docs/tools/recordings#har-files).

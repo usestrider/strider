@@ -12,7 +12,9 @@ import {
   Deadline,
   Dialog,
   DialogClose,
+  Download,
   Expect,
+  FileChooser,
   Locator,
   NetworkRequest,
   Page,
@@ -27,6 +29,7 @@ import * as Fiber from "effect/Fiber"
 import * as HttpServerResponse from "effect/http/HttpServerResponse"
 import * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
+import * as Schedule from "effect/Schedule"
 import * as Schema from "effect/Schema"
 import * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
@@ -84,6 +87,39 @@ export const events = (name: string, backend: Layer.Layer<Browser.Browser, unkno
   describe(`${name} events`, () => {
     layer(SharedContext.layer(backend), { excludeTestServices: true, timeout })((suite) => {
       const it = SharedContext.guard(suite)
+
+      it.effect("describes the download URL in an event wait timeout", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const page = yield* SharedContext.newPage
+          if (!(yield* supports("downloads"))) {
+            const error = yield* Effect.flip(Effect.asVoid(Download.next(page, { url: "**/report.csv" })))
+            assert.deepInclude(error.reason, { _tag: "Unsupported", capability: "downloads" })
+            return
+          }
+          const wait = yield* Download.next(page, { url: "**/report.csv" }).pipe(Deadline.within("20 millis"))
+          const error = yield* Effect.flip(wait)
+          assert(Deadline.isTimeout(error), String(error))
+          assert.include(Option.getOrElse(error.hint, () => ""), "**/report.csv")
+        })), timeout)
+
+      it.effect(
+        "describes the file chooser multiplicity in an event wait timeout",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            if (!(yield* supports("fileChooser"))) {
+              const error = yield* Effect.flip(Effect.asVoid(FileChooser.next(page, { multiple: true })))
+              assert.deepInclude(error.reason, { _tag: "Unsupported", capability: "fileChooser" })
+              return
+            }
+            const wait = yield* FileChooser.next(page, { multiple: true }).pipe(Deadline.within("20 millis"))
+            const error = yield* Effect.flip(wait)
+            assert(Deadline.isTimeout(error), String(error))
+            assert.include(Option.getOrElse(error.hint, () => ""), "multiple")
+          })),
+        timeout
+      )
+
       for (const rel of ["opener", "noopener"]) {
         it.effect(`loads a routed popup from a rel="${rel}" link`, () =>
           Effect.gen(function*() {
@@ -205,6 +241,43 @@ export const events = (name: string, backend: Layer.Layer<Browser.Browser, unkno
           }))
         }), timeout)
 
+      it.effect("reports a popup's initial about:blank document as parsed", () =>
+        Effect.gen(function*() {
+          if (yield* popupsRefused()) return
+          const { url } = yield* fixture(() =>
+            `<button onclick="window.open('about:blank')">Blank</button><button onclick="window.open()">Empty</button>`
+          )
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url)
+            for (const name of ["Blank", "Empty"]) {
+              const popups = yield* Popup.next(page)
+              yield* page.activate
+              yield* page.getByText(name).click()
+              const popup = yield* popups
+              const status = yield* popup.status.waitFor((status) =>
+                status._tag === "Open" && status.document.readiness !== "loading"
+              ).pipe(Deadline.within("1 second"))
+              assert(status._tag === "Open", name)
+              assert.strictEqual(status.url, "about:blank", name)
+            }
+          }))
+        }), timeout)
+
+      it.effect("reports a new page's initial about:blank document as complete", () =>
+        Effect.gen(function*() {
+          // The CDP adapter doesn't yet report its own new tab's initial document as loaded
+          if (name === "Chromium") return
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            const status = yield* page.status.waitFor((status) =>
+              status._tag === "Open" && status.document.readiness === "complete"
+            ).pipe(Deadline.within("1 second"))
+            assert(status._tag === "Open")
+            assert.strictEqual(status.url, "about:blank")
+          }))
+        }), timeout)
+
       it.effect("names the event a late next missed", () =>
         Effect.gen(function*() {
           if (yield* popupsRefused()) return
@@ -320,6 +393,66 @@ export const events = (name: string, backend: Layer.Layer<Browser.Browser, unkno
             assert.deepStrictEqual(error.reason, new Target.PageClosed({ by: "command" }))
           }))
         }), timeout)
+
+      // A locator's evaluation runs in an isolated world, which the contents slice checks the refusal of
+      it.effect(
+        "fails a pending evaluation in a loading frame with its page's reason when the page closes",
+        () =>
+          Effect.gen(function*() {
+            if (!(yield* supports("isolatedWorlds"))) return
+            const served = yield* site
+            const frameUrl = `${served.origin}/unended?pending-frame`
+            // The frame's document commits but its response doesn't end until the case asks, so it keeps loading
+            yield* Effect.addFinalizer(() =>
+              Effect.promise(() => fetch(`${served.origin}/end?pending-frame`)).pipe(Effect.ignore)
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              yield* page.goto(fixtureUrl(served.origin, `<iframe src="${frameUrl}"></iframe>`), {
+                waitUntil: "domContentLoaded"
+              })
+              const frame = page.frame(page.locator("iframe"))
+              // The frame's initial about:blank has no title, so `:root` resolves only in `/unended`'s document,
+              // which commits into the same realms as about:blank (QUIRKS.md, Q8)
+              yield* frame.locator("title").pipe(Expect.toBeAttached)
+              const evaluation = yield* frame.locator(":root").evaluate((root) => {
+                root.setAttribute("data-pending", "")
+                return new Promise<void>(() => {})
+              }).pipe(Effect.forkChild)
+              // Closed only once the evaluation runs in the frame
+              const seen = page.evaluateInMainWorld(() => {
+                const frameDocument = document.querySelector("iframe")!.contentDocument
+                return {
+                  url: frameDocument?.URL,
+                  attributes: frameDocument?.documentElement?.getAttributeNames() ?? []
+                }
+              })
+              yield* seen.pipe(
+                Effect.repeat({
+                  until: (state) => state.attributes.includes("data-pending"),
+                  schedule: Schedule.spaced("50 millis")
+                }),
+                Effect.timeoutOrElse({
+                  duration: "5 seconds",
+                  orElse: () =>
+                    Effect.flatMap(seen, (state) =>
+                      Effect.die(
+                        new Error(
+                          `the evaluation never marked the frame's root: the frame's document is ${state.url}, its root's attributes [${
+                            state.attributes.join(", ")
+                          }]`
+                        )
+                      ))
+                })
+              )
+              yield* page.close()
+              const error = yield* Fiber.join(evaluation).pipe(Effect.flip, Effect.timeout("10 seconds"))
+              assert(Target.isTargetGone(error), String(error))
+              assert.deepStrictEqual(error.reason, new Target.PageClosed({ by: "command" }))
+            }))
+          }),
+        timeout
+      )
 
       it.effect(
         "fails a pending evaluation with BrowserClosed when the browser's scope closes",
