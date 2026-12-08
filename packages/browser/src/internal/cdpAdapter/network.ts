@@ -15,6 +15,7 @@ import * as NetworkRequest from "../../NetworkRequest.ts"
 import * as Protocol from "../../protocol/Protocol.ts"
 import * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
+import * as HeaderFields from "../headerFields.ts"
 import type * as ProtocolClient from "../protocolClient.ts"
 import * as Sizes from "../requestSizes.ts"
 import * as Timing from "../requestTiming.ts"
@@ -71,14 +72,17 @@ const deliver = (
   state: State,
   request: RequestEntry,
   hop: NetworkRequest.HopId,
-  { headers, phase, statusCode, statusText }: ExtraInfo
+  { headers, headersText, phase, statusCode, statusText }: ExtraInfo
 ) => {
+  // The record has a key per case a name was sent in, its repeats joined with a newline, and the keys sorted: over
+  // HTTP/1 the text, which has the same fields, gives their order
+  const fields = HeaderFields.ordered(HeaderFields.fieldsOf(headers), headersText)
   // A 304 says only here that the response is the cache's, revalidated
   if (statusCode === 304 && hop === request.hop) request.network = false
-  state.buffer.emit({ _tag: "HopHeaders", hop, phase, headers: Kit.headersOf(headers) })
+  state.buffer.emit({ _tag: "HopHeaders", hop, phase, fields })
   if (hop !== request.hop) return
   if (phase === "response") {
-    request.received = headers
+    request.received = fields
     // A reloaded document's response event gives the cached 200 its revalidation answered; this, the server's 304
     if (statusCode !== undefined) request.receivedStatus = { code: statusCode, text: statusText ?? "" }
     release(state, request)
@@ -117,7 +121,7 @@ const noExtraInfo = (state: State, request: RequestEntry) => {
     _tag: "HopHeaders",
     hop: request.hop,
     phase: "request",
-    headers: Kit.headersOf(request.requestHeaders)
+    fields: HeaderFields.fieldsOf(request.requestHeaders)
   })
 }
 
@@ -380,7 +384,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           hop: request.hop,
           method: Kit.methodOf(params.request.method),
           url: Urls.reported(params.request.url),
-          headers: Kit.headersOf(params.request.headers),
+          ...HeaderFields.of(HeaderFields.fieldsOf(params.request.headers)),
           resourceType: resourceTypes[params.type ?? "Other"] ?? "other",
           initiator: requestInitiator(state, target, request, undefined),
           cause: request.cause,
@@ -402,6 +406,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       rawHeaders(state, requestKey(target, params.requestId), {
         phase: "response",
         headers: params.headers,
+        headersText: params.headersText,
         statusCode: params.statusCode,
         statusText: reasonPhrase(params.headersText)
       })

@@ -175,10 +175,20 @@ export class SecurityDetails extends Schema.Class<SecurityDetails>(
  *
  * **Details**
  *
+ * - `url` is the URL of the request it answers, without a fragment, which is never sent.
  * - `status` is the status the response came with: for one the network answered, the server's, so a revalidated
  *   response is the server's 304, not the cached response the page gets, and its `servedBy` is `network`; for a
  *   route's or a service worker's, the status they gave it. On Chromium, a page's response reported before the
  *   server's status arrives keeps the status the browser gave it, which for a revalidated page is the cached one.
+ * - `headerFields` lists the header fields in the order and grouping the browser reports, names in the case
+ *   reported, a value the browser joined with a newline split into a field per line. `headers` is the same fields
+ *   as one value per lower-cased name: a name's values joined in order, with a newline for `Set-Cookie`, whose
+ *   values can hold commas, and with `, ` otherwise.
+ * - Chromium groups a name's fields by the case they were sent in and sorts the names: over HTTP/1 the order
+ *   they were received in is read back from the response's header text, and over HTTP/2 and later it stays
+ *   Chromium's.
+ * - Firefox and WebKit can report a field sent more than once as one value already joined with `, `, which stays
+ *   one field. WebKit's `Set-Cookie` is split back into a field per cookie, at each `, ` a `name=` follows.
  * - `servedBy` says what answered: the network, a cache, a service worker, or a route.
  * - `statusText` is the status line's reason phrase as the browser reports it, empty for HTTP/2 and later.
  * - `httpVersion` is the protocol as the browser names it, such as `http/1.1` or `h2`. It's `None` where the
@@ -191,8 +201,8 @@ export class SecurityDetails extends Schema.Class<SecurityDetails>(
  *
  * **Gotchas**
  *
- * - Code that builds or decodes a `NetworkResponse` itself supplies every field, `serverAddress` and
- *   `securityDetails` included, as `Option.none()` where they aren't known.
+ * - Code that builds or decodes a `NetworkResponse` itself supplies every field: `headerFields`, and
+ *   `serverAddress` and `securityDetails` as `Option.none()` where they aren't known.
  *
  * **Example** (Checking that a page came over TLS 1.3)
  *
@@ -224,11 +234,12 @@ export class NetworkResponse extends Schema.Class<NetworkResponse>("@usestrider/
   serverAddress: Schema.Option(ServerAddress),
   securityDetails: Schema.Option(SecurityDetails),
   headers: Schema.Headers,
+  headerFields: Schema.Array(NetworkRequest.HeaderField),
   servedBy: ServedBy,
   at: MonotonicInstant.MonotonicInstant
 }) {
   [Redactable.symbolRedactable](context: Context.Context<never>): unknown {
-    return Redaction.withUrl("NetworkResponse", this, context)
+    return Redaction.withHeaderFields("NetworkResponse", this, context)
   }
 }
 

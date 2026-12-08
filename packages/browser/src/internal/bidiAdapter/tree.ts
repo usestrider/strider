@@ -232,6 +232,10 @@ export const removeNavigable = (
       if (realm.navigable === navigable) removeRealm(state, realm, reason)
     }
     if (navigable.parent !== undefined) return
+    const extra = Windows.pageEnded(state, navigable.bidi)
+    if (extra.length > 0) {
+      state.buffer.later(Effect.forEach(extra, (tab) => Windows.close(state, tab), { discard: true }))
+    }
     releaseReserved(state, navigable.id)
     state.endedPages.set(navigable.id, reason)
     for (const [id, obligation] of state.obligations) {
@@ -532,8 +536,16 @@ export const addTree = (state: State, info: BrowsingContext.Info, adopted: boole
   return navigable
 }
 
-/** Rebuilds from a fresh tree: contexts that are gone end, new ones are adopted. */
-export const reconcile = (state: State, tree: BrowsingContext.GetTreeResult) => {
+/**
+ * Rebuilds from a fresh tree: contexts that are gone end, new ones are adopted. Of `blanks`, the blank tabs whose
+ * creation had answered when the tree was asked for, those it doesn't list have closed, and their windows are no
+ * longer reused; a blank tab whose creation answered later may be missing from it, and stays.
+ */
+export const reconcile = (
+  state: State,
+  tree: BrowsingContext.GetTreeResult,
+  blanks: ReadonlySet<string> = Windows.of(state).blanks
+) => {
   const seen = new Set<string>()
   const visit = (info: BrowsingContext.Info) => {
     seen.add(info.context)
@@ -559,6 +571,10 @@ export const reconcile = (state: State, tree: BrowsingContext.GetTreeResult) => 
     visit(top)
   }
   for (const info of tree.contexts) visitTree(info)
+  // Before the pages that are gone end, so none of their windows is kept idle by a blank tab that closed with it
+  for (const blank of Array.from(blanks)) {
+    if (!seen.has(blank)) Windows.ended(state, blank)
+  }
   for (const navigable of Array.from(state.navigables.values())) {
     if (navigable.parent === undefined && !seen.has(navigable.bidi)) {
       removeNavigable(state, navigable, new L1Target.ModelUnavailable({}), "bidi:browsingContext.getTree")

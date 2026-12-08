@@ -19,6 +19,7 @@ import * as os from "node:os"
 import * as path from "node:path"
 import * as Har from "../src/internal/har.ts"
 import * as HarLog from "../src/internal/harLog.ts"
+import * as HeaderFields from "../src/internal/headerFields.ts"
 import type * as Model from "../src/internal/model.ts"
 import * as RouteDecision from "../src/internal/routeDecision.ts"
 import * as Routes from "../src/internal/routes.ts"
@@ -65,6 +66,7 @@ const request = (method: NetworkRequest.NetworkRequest["method"], url: string, h
     hop: "Q1.0" as NetworkRequest.HopId,
     method,
     url: url as NetworkRequest.NetworkRequest["url"],
+    headerFields: HeaderFields.fieldsOf(headers),
     headers: Headers.fromInput(headers),
     resourceType: "fetch",
     cause: Option.none(),
@@ -122,6 +124,7 @@ describe("NetworkResponse encoding", () => {
       httpVersion: Option.some("h2"),
       serverAddress,
       securityDetails,
+      headerFields: [],
       headers: Headers.empty,
       servedBy: "network",
       at: 0 as NetworkResponse.NetworkResponse["at"]
@@ -557,6 +560,170 @@ describe("Route.fromHar", () => {
       assert.strictEqual(yield* sent({}), "baz3")
     }).pipe(Effect.provide(NodeServices.layer)))
 
+  it.effect("matches a multipart form's body whatever boundary each submission chose", () =>
+    Effect.gen(function*() {
+      const url = "https://shop.example.com/api/upload"
+      const form = (boundary: string) =>
+        `--${boundary}\r\nContent-Disposition: form-data; name="name"\r\n\r\nshoes\r\n--${boundary}--\r\n`
+      const contentType = (boundary: string) => `multipart/form-data; boundary=${boundary}`
+      const recorded = "----WebKitFormBoundaryRecorded0001"
+      const each = entry("POST", url, { status: 200, text: "done" })
+      const handler = yield* Route.fromHar(write(
+        "multipart.har",
+        harOf([{
+          ...each,
+          request: {
+            ...each.request,
+            headers: [{ name: "content-type", value: contentType(recorded) }],
+            postData: { mimeType: contentType(recorded), text: form(recorded) }
+          }
+        }])
+      ))
+      // The browser picks a fresh boundary for each submission of the same fields
+      const sent = "----WebKitFormBoundaryReplayed0002"
+      const decision = yield* handler({
+        phase: "request",
+        request: request("POST", url, { "content-type": contentType(sent) }),
+        requestBody: Effect.succeed(Option.some(new TextEncoder().encode(form(sent))))
+      })
+      assert.strictEqual(bodyText(fulfilled(decision)), "done")
+    }).pipe(Effect.provide(NodeServices.layer)))
+
+  it.effect("doesn't match a multipart form whose fields differ, whatever its boundary", () =>
+    Effect.gen(function*() {
+      const url = "https://shop.example.com/api/upload"
+      const form = (boundary: string, value: string) =>
+        `--${boundary}\r\nContent-Disposition: form-data; name="name"\r\n\r\n${value}\r\n--${boundary}--\r\n`
+      const contentType = (boundary: string) => `multipart/form-data; boundary=${boundary}`
+      const recorded = "----WebKitFormBoundaryRecorded0001"
+      const each = entry("POST", url, { status: 200, text: "done" })
+      const handler = yield* Route.fromHar(write(
+        "multipart-differs.har",
+        harOf([{
+          ...each,
+          request: { ...each.request, postData: { mimeType: contentType(recorded), text: form(recorded, "shoes") } }
+        }])
+      ))
+      const sent = "----WebKitFormBoundaryReplayed0002"
+      const decision = yield* handler({
+        phase: "request",
+        request: request("POST", url, { "content-type": contentType(sent) }),
+        requestBody: Effect.succeed(Option.some(new TextEncoder().encode(form(sent, "boots"))))
+      })
+      assert.deepStrictEqual(decided(decision), { _tag: "Abort", reason: "failed" })
+    }).pipe(Effect.provide(NodeServices.layer)))
+
+  for (
+    const [label, recordedValue, sentValue, expected] of [
+      [
+        "matches an unchanged field containing the recorded boundary",
+        "prefix-Recorded-suffix",
+        "prefix-Recorded-suffix",
+        "Fulfill"
+      ],
+      [
+        "rejects changed fields containing their respective boundaries",
+        "prefix-Recorded-suffix",
+        "prefix-Replayed-suffix",
+        "Abort"
+      ]
+    ] as const
+  ) {
+    it.effect(label, () =>
+      Effect.gen(function*() {
+        const url = "https://shop.example.com/api/upload"
+        const form = (boundary: string, value: string) =>
+          `--${boundary}\r\nContent-Disposition: form-data; name="name"\r\n\r\n${value}\r\n--${boundary}--\r\n`
+        const each = entry("POST", url, { status: 200, text: "done" })
+        const handler = yield* Route.fromHar(write(
+          `multipart-value-${expected}.har`,
+          harOf([{
+            ...each,
+            request: {
+              ...each.request,
+              postData: { mimeType: "multipart/form-data; boundary=Recorded", text: form("Recorded", recordedValue) }
+            }
+          }])
+        ))
+        const decision = yield* handler({
+          phase: "request",
+          request: request("POST", url, { "content-type": "multipart/form-data; boundary=Replayed" }),
+          requestBody: Effect.succeed(Option.some(new TextEncoder().encode(form("Replayed", sentValue))))
+        })
+        assert.strictEqual(decided(decision)._tag, expected)
+      }).pipe(Effect.provide(NodeServices.layer)))
+  }
+
+  it.effect("matches binary multipart files with quoted boundaries and case-varied content types", () =>
+    Effect.gen(function*() {
+      const url = "https://shop.example.com/api/upload"
+      const form = (boundary: string) =>
+        new Uint8Array([
+          ...new TextEncoder().encode(
+            `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="data.bin"\r\n\r\n`
+          ),
+          0,
+          255,
+          254,
+          ...new TextEncoder().encode(`\r\n--${boundary}--\r\n`)
+        ])
+      write("multipart-request.bin", form("Recorded"))
+      const each = entry("POST", url, { status: 200, text: "done" })
+      const handler = yield* Route.fromHar(write(
+        "multipart-file.har",
+        harOf([{
+          ...each,
+          request: {
+            ...each.request,
+            headers: [{ name: "Content-Type", value: "Multipart/Form-Data; BOUNDARY=\"Recorded\"" }],
+            postData: { mimeType: "application/octet-stream", _file: "multipart-request.bin" }
+          }
+        }])
+      ))
+      for (
+        const [type, expected] of [
+          ["MULTIPART/FORM-DATA; Boundary=\"Replayed\"", "Fulfill"],
+          ["application/octet-stream; boundary=\"Replayed\"", "Abort"],
+          ["multipart/form-data", "Abort"]
+        ] as const
+      ) {
+        const decision = yield* handler({
+          phase: "request",
+          request: request("POST", url, { "content-type": type }),
+          requestBody: Effect.succeed(Option.some(form("Replayed")))
+        })
+        assert.strictEqual(decided(decision)._tag, expected)
+      }
+    }).pipe(Effect.provide(NodeServices.layer)))
+
+  it.effect("matches a body that isn't multipart only byte for byte", () =>
+    Effect.gen(function*() {
+      const url = "https://shop.example.com/api/upload"
+      const body = (boundary: string) => `{"separator":"${boundary}"}`
+      // A boundary parameter on another type is no boundary
+      const contentType = (boundary: string) => `application/json; boundary=${boundary}`
+      const recorded = "----WebKitFormBoundaryRecorded0001"
+      const each = entry("POST", url, { status: 200, text: "done" })
+      const handler = yield* Route.fromHar(write(
+        "json-boundary.har",
+        harOf([{
+          ...each,
+          request: {
+            ...each.request,
+            headers: [{ name: "content-type", value: contentType(recorded) }],
+            postData: { mimeType: contentType(recorded), text: body(recorded) }
+          }
+        }])
+      ))
+      const sent = "----WebKitFormBoundaryReplayed0002"
+      const decision = yield* handler({
+        phase: "request",
+        request: request("POST", url, { "content-type": contentType(sent) }),
+        requestBody: Effect.succeed(Option.some(new TextEncoder().encode(body(sent))))
+      })
+      assert.deepStrictEqual(decided(decision), { _tag: "Abort", reason: "failed" })
+    }).pipe(Effect.provide(NodeServices.layer)))
+
   it.effect("fails as it is made for a file that isn't a HAR", () =>
     Effect.gen(function*() {
       const error = yield* Effect.flip(Route.fromHar(write("not.har", "{\"entries\": []}")))
@@ -593,6 +760,7 @@ describe("A HAR an export writes", () => {
           httpVersion: Option.some("http/1.1"),
           serverAddress: Option.none(),
           securityDetails: Option.none(),
+          headerFields: HeaderFields.fieldsOf(response.headers),
           headers: Headers.fromInput(response.headers),
           servedBy: "network",
           at: at(2)

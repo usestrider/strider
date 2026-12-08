@@ -1170,10 +1170,10 @@ export const make = Effect.fnUntraced(function*(options: {
           const hop = hops.get(fact.hop)
           if (Option.isNone(hop)) return
           if (fact.phase === "request") {
-            yield* update(hop.value.state, (state) => ({ ...state, sent: Option.some(fact.headers) }))
+            yield* update(hop.value.state, (state) => ({ ...state, sent: Option.some(fact.fields) }))
             Deferred.doneUnsafe(hop.value.sentKnown, Effect.void)
           } else {
-            yield* update(hop.value.state, (state) => ({ ...state, received: Option.some(fact.headers) }))
+            yield* update(hop.value.state, (state) => ({ ...state, received: Option.some(fact.fields) }))
           }
           return
         }

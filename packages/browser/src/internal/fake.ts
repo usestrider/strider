@@ -302,6 +302,7 @@ export const connect = (
                     method: "GET",
                     url,
                     headers: Headers.empty,
+                    headerFields: [],
                     resourceType: "fetch",
                     cause: Option.none(),
                     initiator: { _tag: "Document", navigable: page.id, navigation: Option.none() },
@@ -319,6 +320,7 @@ export const connect = (
                     serverAddress: Option.none(),
                     securityDetails: Option.none(),
                     headers: Headers.empty,
+                    headerFields: [],
                     servedBy: "network",
                     at: Adapter.now()
                   })

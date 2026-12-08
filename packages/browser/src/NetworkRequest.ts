@@ -230,9 +230,52 @@ export const Method = Schema.Literals(
 )
 
 /**
+ * One header field as the browser reported it: its name, in the case reported, and its value.
+ *
+ * **Details**
+ *
+ * A request's or response's `headerFields` lists them in the order and grouping the browser reports, a value it
+ * joined with a newline split into a field per line. A browser can report a field sent more than once as one
+ * value already joined with `, `, which is then one `HeaderField`.
+ *
+ * **Example** (Listing the cookies a response set)
+ *
+ * ```ts import.meta.vitest
+ * import { NetworkResponse, Page } from "@usestrider/browser"
+ * import { Effect } from "effect"
+ *
+ * const cookiesSet = Effect.fn("cookiesSet")(function*(page: Page.Page) {
+ *   const document = yield* NetworkResponse.next(page, { url: "https://example.com/" })
+ *   yield* page.goto("https://example.com/")
+ *   const { headerFields } = yield* document
+ *   return headerFields.filter(({ name }) => name.toLowerCase() === "set-cookie").map((
+ *     { value }
+ *   ) => value)
+ * })
+ * ```
+ *
+ * @stability unstable
+ * @category models
+ * @since 0.1.0
+ */
+export class HeaderField extends Schema.Class<HeaderField>("@usestrider/browser/NetworkRequest/HeaderField")({
+  name: Schema.String,
+  value: Schema.String
+}) {}
+
+/**
  * One redirect hop of a request.
  *
  * **Details**
+ *
+ * `headerFields` lists the header fields in the order and grouping the browser reports, names in the case
+ * reported, a value the browser joined with a newline split into a field per line. Firefox and WebKit can report
+ * a field sent more than once as one value already joined with `, `, which stays one field. `headers` is the same
+ * fields as one value per lower-cased name: a name's values joined in order, with a newline for `Set-Cookie`,
+ * whose values can hold commas, and with `, ` otherwise.
+ *
+ * `url` is the URL the request was sent to, without a fragment, which is never sent: a navigation to
+ * `https://example.com/docs#intro` requests `https://example.com/docs`. The page's URL keeps the fragment.
  *
  * `initiator` is what made the request, and `cause` how it started, `None` where the browser reported nothing: a
  * request a route paused on Chromium before Chromium reported it has none.
@@ -246,6 +289,7 @@ export class NetworkRequest extends Schema.Class<NetworkRequest>("@usestrider/br
   method: Method,
   url: Url.Url,
   headers: Schema.Headers,
+  headerFields: Schema.Array(HeaderField),
   resourceType: ResourceType,
   initiator: Initiator,
   cause: Schema.Option(Cause),
@@ -255,7 +299,7 @@ export class NetworkRequest extends Schema.Class<NetworkRequest>("@usestrider/br
     const preset = Context.get(context, Diagnostics.CurrentPreset)
     const url = (value: Url.Url) => Redaction.url(value, preset)
     return {
-      ...Redaction.withUrl("NetworkRequest", this, context),
+      ...Redaction.withHeaderFields("NetworkRequest", this, context),
       // The document and scripts that started it carry URLs too
       cause: Option.map(this.cause, (cause): unknown =>
         cause._tag === "Parser"

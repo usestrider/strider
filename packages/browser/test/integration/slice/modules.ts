@@ -18,6 +18,7 @@ import {
   FileChooser,
   FileInput,
   Frame,
+  Har,
   NetworkConnection,
   NetworkRequest,
   NetworkResponse,
@@ -38,6 +39,7 @@ import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
+import * as HttpClientRequest from "effect/http/HttpClientRequest"
 import * as HttpIncomingMessage from "effect/http/HttpIncomingMessage"
 import * as HttpServerResponse from "effect/http/HttpServerResponse"
 import type * as Layer from "effect/Layer"
@@ -1374,6 +1376,85 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
             assert.strictEqual((yield* one).hop, first!.hop)
             const replay = NetworkRequest.toHttpClientRequest(first!)
             assert.deepStrictEqual([replay.method, replay.url], ["GET", `${origin}/json`])
+          }))
+        }), timeout)
+
+      it.effect(
+        "reports a navigation's request and response without the fragment, which is never sent",
+        () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            const sent = `${origin}/empty.html`
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              const routed = yield* Deferred.make<string>()
+              yield* page.route(
+                `${sent}*`,
+                ({ request }) => Deferred.succeed(routed, request.url).pipe(Effect.andThen(Route.continue))
+              )
+              const exact = yield* Deferred.make<void>()
+              yield* page.route(sent, () => Deferred.succeed(exact, undefined).pipe(Effect.andThen(Route.fallthrough)))
+              const request = yield* NetworkRequest.next(page, { url: `${sent}*` })
+              const response = yield* NetworkResponse.next(page, { url: `${sent}*` })
+              yield* page.goto(`${sent}#hash`)
+              assert.deepStrictEqual({
+                page: yield* page.url,
+                request: (yield* request).url,
+                response: (yield* response).url,
+                routed: yield* Deferred.await(routed),
+                exactRouteMatched: yield* Deferred.isDone(exact)
+              }, { page: `${sent}#hash`, request: sent, response: sent, routed: sent, exactRouteMatched: true })
+            }))
+          }),
+        timeout
+      )
+
+      it.effect("matches fragment-free request filters and HAR entries", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            const sent = `${origin}/empty.html`
+            const directory = yield* Effect.acquireRelease(
+              Effect.sync(temporary),
+              (directory) => Effect.sync(() => fs.rmSync(directory, { recursive: true, force: true }))
+            )
+            const har = yield* Har.record(page, { url: sent, content: "omit", inFlightAtStop: "wait" })
+            const request = yield* NetworkRequest.next(page, { url: sent })
+            const response = yield* NetworkResponse.next(page, { url: sent })
+            yield* page.goto(`${sent}#hash`, { waitUntil: "load" })
+            assert.strictEqual((yield* request).url, sent)
+            assert.strictEqual((yield* response).url, sent)
+            const output = path.join(directory, "network.har")
+            yield* har.exportHar(output)
+            const recorded = JSON.parse(fs.readFileSync(output, "utf8"))
+            assert.deepStrictEqual(
+              recorded.log.entries.map((entry: { request: { url: string } }) => entry.request.url),
+              [sent]
+            )
+          }))
+        }), timeout)
+
+      it.effect("omits a rewritten fragment from the request seen by later routes", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            const sent = `${origin}/empty.html?changed`
+            const seen: Array<string> = []
+            let exact = false
+            yield* page.route(`${origin}/empty.html*`, ({ request }) => {
+              seen.push(request.url)
+              return Route.continue
+            })
+            yield* page.route(sent, () => {
+              exact = true
+              return Route.fallthrough
+            })
+            yield* page.route(`${origin}/empty.html?original`, () =>
+              Route.fallthroughWith(HttpClientRequest.setUrl(`${sent}#new`)))
+            yield* page.goto(`${origin}/empty.html?original`)
+            assert.deepStrictEqual({ seen, exact }, { seen: [sent], exact: true })
           }))
         }), timeout)
 

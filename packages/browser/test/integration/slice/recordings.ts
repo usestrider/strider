@@ -128,9 +128,15 @@ const fetcher = `<button>Fetch</button><p id="out">waiting</p>
 </script>`
 
 interface HarEntry {
-  readonly request: { readonly url: string; readonly headers: ReadonlyArray<{ name: string; value: string }> }
+  readonly request: {
+    readonly url: string
+    readonly headers: ReadonlyArray<{ name: string; value: string }>
+    readonly bodySize: number
+  }
   readonly response: {
     readonly status: number
+    readonly bodySize: number
+    readonly _transferSize?: number
     readonly statusText: string
     readonly httpVersion: string
     readonly cookies: ReadonlyArray<{ name: string; value: string; path?: string }>
@@ -140,6 +146,7 @@ interface HarEntry {
       readonly text?: string
       readonly _file?: string
       readonly size: number
+      readonly compression?: number
     }
   }
   readonly timings: Record<string, number>
@@ -648,6 +655,11 @@ export const recordings = (name: string, backend: Layer.Layer<Browser.Browser, u
             const [entry] = entries
             assert.deepStrictEqual(entry!.request.headers, [])
             assert.deepStrictEqual(entry!.timings, { send: -1, wait: -1, receive: -1 })
+            // Minimal leaves sizes out: body sizes are -1, and the transfer size and compression aren't written
+            assert.strictEqual(entry!.request.bodySize, -1)
+            assert.strictEqual(entry!.response.bodySize, -1)
+            assert.notProperty(entry!.response, "_transferSize")
+            assert.notProperty(entry!.response.content, "compression")
             const file = entry!.response.content._file!
             assert.isString(file)
             assert.strictEqual(text(files.get(file)), `{"hello":"world"}`)

@@ -2640,6 +2640,109 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           assert.include(error.message, "iframe#frame doesn't receive pointer events")
         })), timeout)
 
+      for (const event of ["mousedown", "click"] as const) {
+        it.effect(`clicks a target in an iframe its ${event} removes`, () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<iframe srcdoc='<div id="go" style="height:40px">Go</div><script>go.addEventListener("${event}",()=>frameElement.remove())</script>'></iframe>`
+            )
+            const page = yield* newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            yield* page.frame(page.locator("iframe")).locator("#go").click().pipe(Deadline.within("1 second"))
+            assert.strictEqual(yield* page.locator("iframe").count, 0)
+          })), timeout)
+      }
+
+      it.effect(
+        "does not move the mouse after a completed click removes its iframe",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<iframe srcdoc='<div id="go" style="height:40px">Go</div><script>go.onclick=()=>{parent.document.body.dataset.moves="0";frameElement.remove()}</script>'></iframe><script>document.addEventListener("mousemove",()=>{if(document.body.dataset.moves!==undefined)document.body.dataset.moves=String(Number(document.body.dataset.moves)+1)})</script>`
+            )
+            const page = yield* newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            yield* page.frame(page.locator("iframe")).locator("#go").click().pipe(Deadline.within("1 second"))
+            assert.strictEqual(yield* page.evaluateInMainWorld(() => document.body.dataset.moves), "0")
+          })),
+        timeout
+      )
+
+      it.effect("clicks a target whose ancestor iframe is removed", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const inner =
+            `<div id="go" style="height:40px">Go</div><script>go.onmousedown=()=>parent.frameElement.remove()</script>`
+          const outer = `<iframe srcdoc="${inner.replaceAll("\"", "&quot;")}"></iframe>`
+          const { url } = yield* fixture(() =>
+            `<iframe srcdoc="${outer.replaceAll("&", "&amp;").replaceAll("\"", "&quot;")}"></iframe>`
+          )
+          const page = yield* newPage
+          yield* page.goto(url, { waitUntil: "load" })
+          const outerFrame = page.frame(page.locator("iframe"))
+          yield* outerFrame.frame(outerFrame.locator("iframe")).locator("#go").click().pipe(
+            Deadline.within("1 second")
+          )
+          assert.strictEqual(yield* page.locator("iframe").count, 0)
+        })), timeout)
+
+      it.effect(
+        "keeps an earlier held key after a click removes its iframe",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<iframe srcdoc='<div id="go" style="height:40px">Go</div><script>go.onclick=()=>frameElement.remove()</script>'></iframe><input id="text" onkeydown="this.dataset.shift=String(event.shiftKey)">`
+            )
+            const page = yield* newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            yield* page.keyboard.hold("Shift")
+            yield* page.frame(page.locator("iframe")).locator("#go").click().pipe(Deadline.within("1 second"))
+            yield* page.locator("#text").focus()
+            yield* page.keyboard.press("a")
+            assert.strictEqual(yield* page.locator("#text").readValue, "A")
+            assert.strictEqual(
+              yield* page.evaluateInMainWorld(() => document.querySelector("#text")!.getAttribute("data-shift")),
+              "true"
+            )
+          })),
+        timeout
+      )
+
+      it.effect("taps a target whose touchstart removes its iframe", () =>
+        Effect.scoped(Effect.gen(function*() {
+          if (!(yield* supports("input.touch"))) return
+          const { url } = yield* fixture(() =>
+            `<iframe srcdoc='<div id="go" style="height:40px">Go</div><script>go.addEventListener("touchstart",()=>frameElement.remove())</script>'></iframe>`
+          )
+          const page = yield* newPage
+          yield* page.goto(url, { waitUntil: "load" })
+          yield* page.frame(page.locator("iframe")).locator("#go").tap().pipe(Deadline.within("1 second"))
+          assert.strictEqual(yield* page.locator("iframe").count, 0)
+        })), timeout)
+
+      it.effect(
+        "clicks normally after a click whose mousedown removes its iframe",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<iframe srcdoc='<div id="go" style="height:40px">Go</div><script>go.addEventListener("mousedown",()=>frameElement.remove())</script>'></iframe><button id="b" style="display:block;width:100px;height:40px">Next</button><script>window.events=[];for(const type of ["mousedown","mouseup","click"])document.addEventListener(type,e=>events.push(e.type+" "+e.target.id+" "+e.buttons),true)</script>`
+            )
+            const page = yield* newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            yield* page.frame(page.locator("iframe")).locator("#go").click().pipe(Deadline.within("1 second"))
+            yield* page.locator("#b").click().pipe(Deadline.within("1 second"))
+            const events = yield* page.evaluateInMainWorld(() =>
+              (globalThis as unknown as { events: Array<string> }).events
+            )
+            // Nothing of the first click's button stays down: the next click's press is a press of the left button
+            assert.deepStrictEqual(events.filter((event) => event.includes(" b ")), [
+              "mousedown b 1",
+              "mouseup b 0",
+              "click b 0"
+            ])
+          })),
+        timeout
+      )
+
       it.effect(
         "clicks a pointer-events none target through its pointer-events auto descendant",
         () =>
@@ -7465,7 +7568,9 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
               yield* page.locator("#summary-hint").pipe(Expect.toHaveAccessibleDescription("Summary hint"))
               // A summary without a role describes itself by its content only when aria-label or aria-labelledby named it.
               yield* page.locator("#plain-summary").pipe(Expect.toHaveAccessibleDescription(""))
-              yield* page.locator("#titled-summary").pipe(Expect.toHaveAccessibleDescription("Shipping", { not: true }))
+              // A summary named by its content is described by its title.
+              yield* page.locator("#titled-summary").pipe(Expect.toHaveAccessibleName("Shipping"))
+              yield* page.locator("#titled-summary").pipe(Expect.toHaveAccessibleDescription("Show shipping"))
               yield* page.locator("#labelled-summary").pipe(Expect.toHaveAccessibleDescription("Shipping"))
               yield* page.getByRole("button", { name: "Only title" }).pipe(Expect.toHaveAccessibleDescription(""))
               yield* page.locator("#prohibited").pipe(Expect.toHaveAccessibleDescription("Paragraph hint"))

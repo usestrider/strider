@@ -127,6 +127,7 @@ class Captured<B> extends Inspectable.Class
   readonly serverAddress: Option.Option<NetworkResponse.ServerAddress>
   readonly securityDetails: Option.Option<NetworkResponse.SecurityDetails>
   readonly headers: Headers.Headers
+  readonly headerFields: ReadonlyArray<NetworkRequest.HeaderField>
   readonly servedBy: NetworkResponse.ServedBy
   readonly at: MonotonicInstant.MonotonicInstant
   readonly remoteAddress = Option.none<string>()
@@ -148,6 +149,7 @@ class Captured<B> extends Inspectable.Class
     this.serverAddress = response.serverAddress
     this.securityDetails = response.securityDetails
     this.headers = response.headers
+    this.headerFields = response.headerFields
     this.servedBy = response.servedBy
     this.at = response.at
     const text = Effect.sync(() => charset(response.headers).decode(bytes))
@@ -167,7 +169,7 @@ class Captured<B> extends Inspectable.Class
   }
 
   [Redactable.symbolRedactable](context: Context.Context<never>): unknown {
-    return Redaction.withUrl("NetworkResponse", this, context)
+    return Redaction.withHeaderFields("NetworkResponse", this, context)
   }
 
   override toString(): string {
@@ -189,6 +191,7 @@ class Streamed extends Inspectable.Class implements NetworkResponse.StreamedResp
   readonly serverAddress: Option.Option<NetworkResponse.ServerAddress>
   readonly securityDetails: Option.Option<NetworkResponse.SecurityDetails>
   readonly headers: Headers.Headers
+  readonly headerFields: ReadonlyArray<NetworkRequest.HeaderField>
   readonly servedBy: NetworkResponse.ServedBy
   readonly at: MonotonicInstant.MonotonicInstant
   readonly body: Stream.Stream<Uint8Array, NetworkResponse.ResponseError>
@@ -207,12 +210,13 @@ class Streamed extends Inspectable.Class implements NetworkResponse.StreamedResp
     this.serverAddress = response.serverAddress
     this.securityDetails = response.securityDetails
     this.headers = response.headers
+    this.headerFields = response.headerFields
     this.servedBy = response.servedBy
     this.at = response.at
   }
 
   [Redactable.symbolRedactable](context: Context.Context<never>): unknown {
-    return Redaction.withUrl("NetworkResponse", this, context)
+    return Redaction.withHeaderFields("NetworkResponse", this, context)
   }
 
   override toString(): string {

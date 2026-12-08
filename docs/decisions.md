@@ -329,8 +329,9 @@ has ended, as everything has once the connection is lost, sends nothing and isn'
   no adapter reads, so a browser that never ended a page held the scope's close forever, silently. The wait belongs
   in L1 because only the end differs by backend, and each adapter already knows its own: Chromium may answer the
   dispose before its pages' sessions end, a stock WebKit context's pages end with its process's connection, and
-  Firefox answers `browser.removeUserContext` after the `contextDestroyed` events of its pages, which the adapter
-  folds before it reports the end. So each adapter reports the end as a fact, as it does a page's, and L1 has one wait
+  Firefox answers `browser.removeUserContext` once the context's tabs are gone, but before the `contextDestroyed` of
+  a page that takes its window with it, so the adapter ends the context's pages itself when the reply comes, before
+  it reports the end. So each adapter reports the end as a fact, as it does a page's, and L1 has one wait
   for both, with one set of warnings.
 - **Rejected:** bounding each adapter's wait in its own way, three mechanisms with three warnings and the dispose
   still in the finalizer's fiber; keeping the wait in the adapter and racing the whole call in L1, whose warning
@@ -1966,6 +1967,17 @@ snapshot is text to read and diff, where a non-breaking space can't be seen. Rej
 which gave names no browser reports, and exact matches that tell a non-breaking space from a space, which would make a
 name typed with an ordinary space miss a `&nbsp;` the page author chose for layout.
 
+## Native names are the ones Chromium computes where the specifications and Playwright disagree
+
+An element's name from its host language, such as an input's label or value or a table's caption, follows HTML-AAM
+and Playwright where they agree, and where they disagree it is the name the pinned Chromium computes. That is the name
+the browser exposes to assistive technology, which is what a role query stands for. So a submit, reset, button, or
+image input is named by its label before its value; a `value` attribute names the input whenever it is present, even
+blank, and its default `Submit` or `Reset` applies only without one; and a table's caption names it even when empty,
+with its `summary` attribute only where there's no caption. Rejected: the HTML-AAM draft as written, which leaves out
+names the browser gives, such as a table's summary and an image input's value; and Playwright's `roleUtils`, which
+reads no label on a submit, reset, or button input and names one with a blank value `Submit` or `Reset`.
+
 ## A timer that throws fails the page clock's operation
 
 When a timer that `adjust` or `setTime` fires on a controlled page clock throws, the error is still reported to
@@ -2324,3 +2336,13 @@ rule, so a heading or plain text inside a wrapper with `aria-disabled` is enable
 rule that `aria-disabled` on any ancestor disables any element, which made a plain wrapper disable its content and
 disagreed with the snapshots; and Playwright's rule that the nearest explicit value wins, which lets a control opt out
 of a disabled container that ARIA says disables its descendants.
+
+## A cookie set for an https URL is Secure unless it says
+
+When `CookieJar.set` is given no `secure`, a `Url` scope makes the cookie `Secure` if the URL is `https:`, and a
+domain and path scope leaves it not `Secure`; an explicit `secure`, `false` included, always wins. A caller who names
+an https URL means the cookie for that site, and every browser refuses `SameSite=None` without `Secure`, so with a
+`false` default such a cookie was dropped by Chromium and stock WebKit and refused by Firefox, with nothing to say
+why. A domain and path name no scheme, so they keep the plain default. Rejected: keeping `false`, which leaves an
+https URL's cookie open to http requests and loses `SameSite=None` cookies differently on each browser; and refusing
+`SameSite=None` without `Secure` as `InvalidInput`, which would make the caller restate what the URL already says.

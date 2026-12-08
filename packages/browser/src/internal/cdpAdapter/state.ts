@@ -276,6 +276,8 @@ export interface ExtraInfo {
   readonly statusText?: string | undefined
   readonly phase: "request" | "response"
   readonly headers: Network.Headers
+  /** The response's status line and header lines as received, over HTTP/1. */
+  readonly headersText?: string | undefined
 }
 
 /** Shared by a Fetch pause and its Network hop, even when the pause comes first. */
@@ -348,7 +350,7 @@ export interface RequestEntry {
   /** What the `Network` domain calls it: `Fetch` calls a `fetch()` an `XHR`. */
   readonly resourceType: NetworkRequest.ResourceType
   /** The current hop's headers as received, from `responseReceivedExtraInfo` (QUIRKS.md, Q158). */
-  received: Network.Headers | undefined
+  received: ReadonlyArray<NetworkRequest.HeaderField> | undefined
   /**
    * The current hop's status as the server sent it, from `responseReceivedExtraInfo`: a revalidated response's 304,
    * where the response event gives the cached response's status.

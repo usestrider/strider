@@ -8,6 +8,7 @@ import type * as Network from "../../bidi-protocol/Network.ts"
 import type * as NetworkRequest from "../../NetworkRequest.ts"
 import type * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
+import * as HeaderFields from "../headerFields.ts"
 
 const destinations: Readonly<Record<string, NetworkRequest.ResourceType>> = {
   document: "document",
@@ -61,8 +62,13 @@ export const bytesText = (value: Network.BytesValue): string =>
 export const bytesOf = (value: Network.BytesValue, method: string): Effect.Effect<Uint8Array, Adapter.AdapterError> =>
   Kit.bodyBytes(value.value, value.type === "base64", method)
 
+/** The header fields of BiDi's list of them, in its order. */
+export const fieldsOf = (headers: ReadonlyArray<Network.Header>): Array<NetworkRequest.HeaderField> =>
+  HeaderFields.fieldsOfList(headers.map((header) => ({ name: header.name, value: bytesText(header.value) })))
+
+/** The headers of BiDi's list of them, a name's repeats joined. */
 export const headersOf = (headers: ReadonlyArray<Network.Header>): Headers.Headers =>
-  Headers.fromInput(Object.fromEntries(headers.map((header) => [header.name, bytesText(header.value)])))
+  HeaderFields.headersOf(fieldsOf(headers))
 
 // Several cookies come as one value, a line each (routes.ts)
 export const bidiHeaders = (headers: Readonly<Record<string, string>>): Array<Network.Header> =>

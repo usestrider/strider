@@ -67,18 +67,6 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         Windows.unpark(state, params.context)
         return
       }
-      if (windows.pages.has(params.context)) {
-        const blank = windows.pages.get(params.context)
-        windows.pages.delete(params.context)
-        windows.added.delete(params.context)
-        // Its window, kept by its blank tab, is idle; the browser keeps at most `Windows.maxIdle`
-        if (blank !== undefined && windows.blanks.has(blank)) {
-          const extra = Windows.idle(state, blank)
-          if (extra.length > 0) {
-            state.buffer.later(Effect.forEach(extra, (tab) => Windows.close(state, tab), { discard: true }))
-          }
-        }
-      }
       removeNavigable(
         state,
         navigable,
@@ -387,8 +375,9 @@ export const removeUserContext = Effect.fnUntraced(function*(state: State, id: U
       )
     }
     yield* Kit.protocol(state.send(BrowserBidi.removeUserContext({ userContext: context.bidi })))
-    // The command closes the context's navigables before it answers, and their `contextDestroyed` events come
-    // before the reply on the one connection: once they are folded, its pages have ended, so the context ends now
+    // Firefox answers once the context's tabs are gone, but a page that takes its window with it reports its
+    // `contextDestroyed` only after the reply, once the window has closed. The events observed so far are folded,
+    // and the context's pages still open in the model are ended below
     yield* state.root().drainObserved
     context.proxyAttempts?.clear()
     context.proxy = undefined

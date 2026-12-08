@@ -387,12 +387,18 @@ Evaluation.register(handlers)
 Network.register(handlers)
 Obligations.register(handlers)
 
-/** A fresh tree of the browsing contexts, and how far the session's events had come when it was taken. */
+/**
+ * A fresh tree of the browsing contexts, how far the session's events had come when it was taken, and the blank tabs
+ * whose creation had answered when it was asked for, which it lists unless they have closed.
+ */
 const snapshot = (state: State.State) =>
-  Effect.map(
-    state.root().sendSequenced(BrowsingContext.getTree({})),
-    ({ received, result }) => ({ tree: result, received })
-  )
+  Effect.suspend(() => {
+    const blanks = new Set(Windows.of(state).blanks)
+    return Effect.map(
+      state.root().sendSequenced(BrowsingContext.getTree({})),
+      ({ received, result }) => ({ tree: result, received, blanks })
+    )
+  })
 
 const fold = (state: State.State): ProtocolClient.Fold => ({
   events: handlers.events,
@@ -406,10 +412,10 @@ const fold = (state: State.State): ProtocolClient.Fold => ({
       // Rebuild from a fresh tree: contexts that are gone end, new ones are adopted
       state.control.sync(
         session,
-        Effect.map(snapshot(state), ({ received, tree }) => ({
+        Effect.map(snapshot(state), ({ blanks, received, tree }) => ({
           through: received,
           apply: Effect.suspend(() => {
-            Tree.reconcile(state, tree)
+            Tree.reconcile(state, tree, blanks)
             return state.buffer.flush
           })
         }))
@@ -522,7 +528,7 @@ export const connect: (
     }
     // An attached browser's contexts, empty ones too, are asked for alongside its tree: no event announces them, and
     // a launched browser's fresh profile has none
-    const [{ tree }, userContexts] = yield* Effect.all([
+    const [{ blanks, tree }, userContexts] = yield* Effect.all([
       snapshot(state),
       options.ownership === "launched"
         ? Effect.succeed(Option.none())
@@ -532,7 +538,7 @@ export const connect: (
       if (Option.isSome(userContexts)) {
         for (const { userContext } of userContexts.value.userContexts) Tree.contextFor(state, userContext)
       }
-      Tree.reconcile(state, tree)
+      Tree.reconcile(state, tree, blanks)
       state.adopting = false
     })
     if (options.ownership === "launched" && options.allowSystemAccess === true) {
