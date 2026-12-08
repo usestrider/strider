@@ -33,8 +33,10 @@ import {
   type DownloadEntry,
   type Event,
   forgetRetiredFrames,
+  type FrameEntry,
   frameOf,
   keepEndedFramesIfDeclared,
+  type PageEntry,
   pageNow,
   pageOf,
   type State,
@@ -63,7 +65,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       state.buffer.emit({
         _tag: "DownloadStarted",
         download: download.id,
-        page: frame.page.id,
+        page: downloadingPage(state, frame).id,
         url: Urls.reported(params.url),
         suggestedFilename: params.suggestedFilename
       })
@@ -105,6 +107,20 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           : { _tag: "Canceled" }
       })
     })
+
+/**
+ * The page a download belongs to: its frame's, unless that frame is the main frame of a popup still on its initial
+ * `about:blank`, as one a `target=_blank` link or `window.open` opens to load an attachment, which Chromium closes
+ * once the download starts. That download is its opener's, as BiDi reports it. An opener not yet attached, or
+ * already ended, leaves it on the popup, the one page of the two a subscription can reach.
+ */
+const downloadingPage = (state: State, frame: FrameEntry): PageEntry => {
+  const page = frame.page
+  if (frame.parent !== undefined || page.openerId === undefined) return page
+  if (frame.document !== undefined && !frame.document.initialBlank) return page
+  const opener = state.targetsById.get(page.openerId)?.page
+  return opener === undefined || opener.ended ? page : opener
+}
 
 // ── Contexts and pages ────────────────────────────────────────────────────────────────────────────────────
 
@@ -165,6 +181,8 @@ const initializeContext = Effect.fnUntraced(function*(
       ...(options.requestSizes ? { requestSizes: true } : {})
     })
   )
+  // A declaration that follows sets the behavior itself; a second command here would only add a round trip
+  if (options.downloadsDeclared === true) return entry.id
   yield* Kit.protocol(applyDownloads(state, entry)).pipe(
     Effect.interruptible,
     Effect.onError(() => rollback(state, entry.id))

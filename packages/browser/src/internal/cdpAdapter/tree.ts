@@ -11,7 +11,7 @@ import type * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import * as Urls from "../urls.ts"
 import * as HostBridge from "./hostBridge.ts"
-import { releaseDocument } from "./responses.ts"
+import { holdForDocument, releaseHeld } from "./responses.ts"
 import {
   ContextEntry,
   contextKey,
@@ -59,7 +59,8 @@ export const endNavigation = (
 ) => {
   if (navigation.ended) return
   Kit.endNavigation(state.buffer, navigation, outcome, evidence, (navigation) => {
-    releaseDocument(state, navigation)
+    // A download's response leaves the frame, which can't wait for its headers
+    holdForDocument(state, navigation, outcome._tag === "Download")
     navigation.frame.navigations.delete(navigation.loaderId)
     // A later commit under the same loader id, such as a restore, mustn't find this one
     if (state.navigations.get(navigation.loaderId) === navigation) state.navigations.delete(navigation.loaderId)
@@ -99,6 +100,8 @@ export const removeFrame = (state: State, frame: FrameEntry, reason: L1Target.Cl
     }
     state.frames.delete(frame.frameId)
     state.navigables.delete(frame.id)
+    // A document response the frame held back goes with the headers it has, and the facts behind it with it
+    releaseHeld(state, (_, held) => held === frame)
     // A held mouse kept by a frame that is gone goes back to the page, and the frame starts no drag
     const pressed = state.pressedIn.get(frame.page.id)
     if (pressed?.includes(frame)) {
@@ -135,6 +138,8 @@ export const endPage = (state: State, page: PageEntry, reason: L1Target.CloseRea
   if (page.ended) return
   page.ended = true
   state.endedPages.set(page.id, reason)
+  // A document's response its page held back goes with the headers it has, and the facts behind it with it
+  releaseHeld(state, (_, held) => held?.page === page)
   const main = state.frames.get(page.targetId)
   if (main !== undefined) removeFrame(state, main, reason, evidence)
   for (const [key, pending] of state.pendingAttribution) {
@@ -174,18 +179,20 @@ export const commit = (
   navigation: NavigationEntry | undefined,
   evidence: string
 ): DocumentEntry => {
-  releaseDocument(state, navigation)
+  holdForDocument(state, navigation)
   // Children of the document being replaced end with it: CDP doesn't say so (probe 8)
   for (const child of Array.from(frame.children)) {
     removeFrame(state, child, new L1Target.FrameDetached({}), "cdp: the parent's document was replaced")
   }
   const old = frame.document
+  const cause = createdBy(navigation)
   const document: DocumentEntry = {
     id: state.ids.document(),
     frame,
     loaderId: snapshot.loaderId,
     url: snapshot.url,
     generation: 0,
+    initialBlank: cause._tag === "InitialBlank",
     realms: new Set()
   }
   state.documents.set(document.id, document)
@@ -197,7 +204,7 @@ export const commit = (
     navigable: frame.id,
     url: Urls.reported(snapshot.url),
     origin: snapshot.origin,
-    createdBy: createdBy(navigation),
+    createdBy: cause,
     replaced: Option.fromUndefinedOr(old?.id),
     evidence
   })

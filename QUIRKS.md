@@ -363,11 +363,13 @@ An entry with no marker is open.
 - *We:* arm interception on every page of a context the library creates.
 - *Reconsider:* nothing yet.
 - **Kept**: the *We* line is the decision.
+- **Revised**: WebKitGTK 2.54.1's MiniBrowser in automation mode cancels the chooser at once, firing `cancel` on the input, and reports it with Automation's `fileChooserDismissed`.
 
 **Q31. `input.showPicker()` opens a chooser on Chromium, not on WebKit** (Browser). Firefox wasn't probed (Q29 left its picker open).
 - *We:* nothing.
 - *Reconsider:* probe Firefox now that it dismisses.
 - **Kept**: Firefox opens a chooser for `showPicker()` and reports it with `input.fileDialogOpened`; only WebKit doesn't.
+- **Revised**: WebKitGTK 2.54.1's MiniBrowser in automation mode opens a chooser for `showPicker()` under user activation, cancels it, and reports it with Automation's `fileChooserDismissed`, as for a click.
 
 **Q32. WebKit's `downloadCreated` names a frame id that isn't the page's** (Browser).
 - *Seen:* WebKit probe 15.
@@ -524,7 +526,7 @@ An entry with no marker is open.
 - *Seen:* a HAR of a page that set a cookie had none on Chromium.
 - *We:* the CDP adapter reports them as a hop's own headers (`HopHeaders`), which recordings prefer; `NetworkRequest` and `NetworkResponse` keep the headers the main events give. An `ExtraInfo` that comes before its request waits for it; one for a redirect's next hop that comes before that hop starts is given to the hop before.
 - *Reconsider:* holding a response until its `ExtraInfo` arrives, as Playwright does, so every event has the headers sent.
-- **Resolved** in `fa0a3a9`: the CDP adapter holds a response whose `responseReceived` says `hasExtraInfo` until its `ExtraInfo` arrives, with the hop's end if it comes first, and reports it with the headers received, so `NetworkResponse.headers` has `Set-Cookie` on every backend. Only a response from the network waits: one from a cache announced by `requestServedFromCache` said `hasExtraInfo` and got none. A request that fails, a navigation that ends or commits, and a request retired from the table (Q177) release what was held. Requests keep the headers their main event gives: nothing says an `ExtraInfo` will follow one.
+- **Resolved** in `fa0a3a9`: the CDP adapter holds a response whose `responseReceived` says `hasExtraInfo` until its `ExtraInfo` arrives, with the hop's end if it comes first, and reports it with the headers received, so `NetworkResponse.headers` has `Set-Cookie` on every backend. Only a response from the network waits: one from a cache announced by `requestServedFromCache` said `hasExtraInfo` and got none. A request that fails, a request retired from the table (Q177), and a session that ends release what its requests held, with the headers they have; so does a session that discarded events, which may have been an `ExtraInfo` or an end. A navigation's commit and end come after its document's response: while that response waits for its `ExtraInfo`, they and every fact after them wait with it, until the `ExtraInfo`, the request's end or failure, or the end of the frame it committed in, its request's session, or its page reports it. A frame's removal and a page's end release only the responses holding a commit's or a navigation end's place in them. A response whose load finished before its commit, or whose navigation became a download, which the frame no longer loads, goes at once instead of waiting. So a document whose `ExtraInfo` comes after Chromium's `Page.frameNavigated`, as on macOS Chrome for Testing 155, keeps its `Set-Cookie`. A document that commits in a session other than its request's, as a cross-site frame's does, gets its `ExtraInfo` and its load's end in that session, which doesn't hold the request, so its response goes at the commit with the headers it has. Requests keep the headers their main event gives: nothing says an `ExtraInfo` will follow one.
 - **Resolved** in `f223b83`: `NetworkRequest.headersSent(target, request)` waits for a request's headers as sent, cookies included, which on Chromium come in the `ExtraInfo` a response's `hasExtraInfo` promises, or are the request event's when it promises none; elsewhere they are known with the response (Q181) or at once. A request event's `headers` stay what it gave.
 
 **Q159. Chromium never ends a favicon request cut off by the next navigation** (Browser). The page's favicon request, started as one document loaded and cut off by a `goto`, gets no response, no `loadingFinished` and no `loadingFailed`.
