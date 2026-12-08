@@ -10,11 +10,12 @@ import * as NetworkRequest from "../../NetworkRequest.ts"
 import * as NetworkResponse from "../../NetworkResponse.ts"
 import * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
+import * as HeaderFields from "../headerFields.ts"
 import * as Sizes from "../requestSizes.ts"
 import * as Timing from "../requestTiming.ts"
 import * as Urls from "../urls.ts"
 import * as Carry from "./carry.ts"
-import { bytesOf, headersOf, resourceType } from "./mapping.ts"
+import { bytesOf, fieldsOf, headersOf, resourceType } from "./mapping.ts"
 import { continued, pause, requestSnapshot } from "./obligations.ts"
 import { type Event, navigableOf, placement, type RequestEntry, type State } from "./state.ts"
 import { endNavigation, startNavigation } from "./tree.ts"
@@ -100,7 +101,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         hop: request.hop,
         method: Kit.methodOf(data.method),
         url: Urls.reportedSent(data.url),
-        headers: headersOf(data.headers),
+        ...HeaderFields.of(fieldsOf(data.headers)),
         resourceType: resourceType(data),
         initiator: navigable === undefined
           ? { _tag: "Unattributed" }
@@ -113,7 +114,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         state.buffer.emit({ _tag: "HopTiming", hop: request.hop, timing: Timing.bidi(data.timings, false) })
       }
       // The headers the request event gives are the ones sent, cookies included
-      state.buffer.emit({ _tag: "HopHeaders", hop: snapshot.hop, phase: "request", headers: snapshot.headers })
+      state.buffer.emit({ _tag: "HopHeaders", hop: snapshot.hop, phase: "request", fields: snapshot.headerFields })
       if (params.isBlocked) pause(state, params, "request", snapshot, Option.none())
     })
     .on(Network.responseStarted, (params, { state }) => {
@@ -145,7 +146,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         httpVersion: Option.fromUndefinedOr(params.response.protocol || undefined),
         serverAddress: Option.none(),
         securityDetails: Option.none(),
-        headers: headersOf(params.response.headers),
+        ...HeaderFields.of(fieldsOf(params.response.headers)),
         // BiDi says only whether the network served it: Firefox's fromCache is true for a service
         // worker's response too
         servedBy: request.fulfilled ? "route" : params.response.fromCache ? "cacheOrServiceWorker" : "network",

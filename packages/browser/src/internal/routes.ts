@@ -30,6 +30,7 @@ import type * as Adapter from "./adapter.ts"
 import * as BaseUrl from "./baseUrl.ts"
 import * as BrowserClock from "./browserClock.ts"
 import * as Handlers from "./handlers.ts"
+import * as HeaderFields from "./headerFields.ts"
 import type * as Model from "./model.ts"
 import * as Operation from "./operation.ts"
 import * as RouteDecision from "./routeDecision.ts"
@@ -176,7 +177,7 @@ const changedTo = (
         ...paused.request,
         method: request.method as typeof paused.request.method,
         url: after as Url.Url,
-        headers: request.headers
+        ...HeaderFields.of(HeaderFields.fieldsOf(request.headers))
       }),
       body: Option.fromUndefinedOr(body),
       decision: {
@@ -215,7 +216,7 @@ const toAdapter = (
           headers = {}
           for (const [name, value] of Object.entries(plain(data.headers))) {
             // Several cookies in one record, a line each, as a fulfilled response's are
-            headers[name] = name === "set-cookie" ? value.split(/\r?\n|, (?=[^;=]+=)/).join("\n") : value
+            headers[name] = name === "set-cookie" ? HeaderFields.splitCookies(value).join("\n") : value
           }
         }
         return {

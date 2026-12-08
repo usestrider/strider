@@ -9,7 +9,7 @@ import * as Option from "effect/Option"
 import type * as Network from "../../cdp/Network.ts"
 import * as NetworkResponse from "../../NetworkResponse.ts"
 import * as Adapter from "../adapter.ts"
-import * as Kit from "../adapterKit.ts"
+import * as HeaderFields from "../headerFields.ts"
 import * as Urls from "../urls.ts"
 import type { FrameEntry, NavigationEntry, RequestEntry, State } from "./state.ts"
 
@@ -63,7 +63,7 @@ export const emitResponse = (state: State, request: RequestEntry, response: Netw
           })
       ),
       // The headers as received, where `ExtraInfo` said them: the main event leaves out cookies (Q158)
-      headers: Kit.headersOf(request.received ?? response.headers),
+      ...HeaderFields.of(request.received ?? HeaderFields.fieldsOf(response.headers)),
       servedBy: servedBy(request, response),
       at: Adapter.now()
     })
