@@ -293,6 +293,17 @@ describe("evaluation results are what arrives", () => {
     expect<JSHandle.Serialized<typeof record>>().type.toBe<typeof record>()
   })
 
+  it("an Error subclass with a required cause does not cross by value", () => {
+    class AppError extends Error {
+      override readonly cause = "maintenance"
+    }
+    expect<JSHandle.Serialized<AppError>>().type.toBe<
+      JSHandle.NotSerializable<
+        "Errors don't cross by value; return { name, message, stack } yourself, or use evaluateHandle"
+      >
+    >()
+  })
+
   it("data typed with an optional cause beside name and message is taken for an Error", () => {
     expect<JSHandle.Serialized<{ name: string; message: string; cause?: unknown }>>().type.toBe<
       JSHandle.NotSerializable<
