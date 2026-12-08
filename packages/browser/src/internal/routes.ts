@@ -37,6 +37,7 @@ import * as RouteDecision from "./routeDecision.ts"
 import type * as Runtime from "./runtime.ts"
 import * as Spans from "./spans.ts"
 import * as UrlPattern from "./urlPattern.ts"
+import * as Urls from "./urls.ts"
 import * as Watchable from "./watchable.ts"
 
 /** Where a route is registered: a page or a context. */
@@ -142,8 +143,10 @@ const changedTo = (
       Effect.map(HttpClientRequest.toWeb(request), (web) => web.url).pipe(
         Effect.mapError((error) => new Undecidable({ message: `its URL doesn't parse: ${error.message}` }))
       )
-    const before = yield* url(original)
-    const after = yield* url(request)
+    // A fragment is never sent: the routes below see the URL without it, and one that changes only the fragment
+    // changes nothing the browser is sent
+    const before = Urls.sent(yield* url(original))
+    const after = Urls.sent(yield* url(request))
     const headers = sameHeaders(request.headers, original.headers) ? undefined : plain(request.headers)
     let body: Uint8Array | undefined
     if (request.body !== base.body) {

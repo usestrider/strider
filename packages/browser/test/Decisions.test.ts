@@ -6,6 +6,7 @@ import {
   Dialog,
   FileChooser,
   FileInput,
+  FilePath,
   NetworkRequest,
   Page,
   Route
@@ -174,6 +175,22 @@ describe("decision Effects", () => {
     })
   }
 
+  it.effect("matches later routes after a fragment-only rewrite without sending a URL override", () => {
+    const fixture = routed()
+    return Effect.scoped(Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      const url = "https://example.com/original"
+      const seen: Array<string> = []
+      yield* page.route(url, ({ request }) => {
+        seen.push(request.url)
+        return Route.continueWith(HttpClientRequest.setUrl(`${url}#last`))
+      })
+      yield* page.route(url, () => Route.fallthroughWith(HttpClientRequest.setUrl(`${url}#first`)))
+      assert.deepStrictEqual(yield* fixture.pause(page), [{ _tag: "Continue", overrides: Option.some({}) }])
+      assert.deepStrictEqual(seen, [url])
+    })).pipe(Effect.provide(fixture.connection))
+  })
+
   for (const pendingRefused of [false, true]) {
     it.effect(`preserves pending changes after a refusal, with pending changes refused: ${pendingRefused}`, () => {
       const fixture = routed((decision) =>
@@ -303,4 +320,49 @@ describe("decision Effects", () => {
       })).pipe(Effect.provide(connection))
     })
   }
+
+  it.effect("cancels a chooser whose handler's files the backend refuses, and reports it", () => {
+    let send!: Adapter.Sink
+    const calls: Array<Adapter.Decision> = []
+    const connection = BrowserImpl.layer((sink) => {
+      send = sink
+      return Fake.connect([], {
+        info: new Browser.Info(Fake.info),
+        capabilities: new Browser.CapabilitySet({
+          entries: Fake.capabilities.map((entry) =>
+            entry.name === "fileChooser" ? { ...entry, status: "supported", limitations: [] } : entry
+          )
+        })
+      })(sink).pipe(Effect.map((adapter) => ({
+        ...adapter,
+        resolve: (_obligation: Adapter.ObligationId, decision: Adapter.Decision) => {
+          calls.push(decision)
+          return decision._tag === "SetFiles"
+            ? Effect.fail(
+              new Adapter.AdapterError({
+                reason: { _tag: "Unsupported", capability: "fileChooser", hint: "refused by test adapter" }
+              })
+            )
+            : Effect.void
+        }
+      })))
+    })
+    return Effect.scoped(Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      yield* FileChooser.handle(page, FileChooser.choose(FileInput.remote(FilePath.Remote.make("/remote/file"))))
+      const resolution = yield* AutoResolution.next(page, { subject: "FileChooser" })
+      yield* send({
+        _tag: "ObligationOpened",
+        obligation: "chooser-refused" as Adapter.ObligationId,
+        subject: {
+          _tag: "FileChooser",
+          navigable: Handles.page(page).entry.id,
+          multiple: false,
+          element: Option.none()
+        }
+      })
+      assert.strictEqual((yield* resolution).decision, "cancel")
+      assert.deepStrictEqual(calls.map((call) => call._tag), ["SetFiles", "Cancel"])
+    })).pipe(Effect.provide(connection))
+  })
 })

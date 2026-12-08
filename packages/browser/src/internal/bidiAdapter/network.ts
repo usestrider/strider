@@ -100,7 +100,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       const snapshot = new NetworkRequest.NetworkRequest({
         hop: request.hop,
         method: Kit.methodOf(data.method),
-        url: Urls.reported(data.url),
+        url: Urls.reportedSent(data.url),
         ...HeaderFields.of(fieldsOf(data.headers)),
         resourceType: resourceType(data),
         initiator: navigable === undefined
@@ -140,7 +140,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       if (request.navigation !== undefined) request.navigation.status = params.response.status
       const response = new NetworkResponse.NetworkResponse({
         hop: request.hop,
-        url: Urls.reported(params.response.url),
+        url: Urls.reportedSent(params.response.url),
         status: Math.min(599, Math.max(100, params.response.status || 200)) as NetworkResponse.StatusCode,
         statusText: params.response.statusText,
         httpVersion: Option.fromUndefinedOr(params.response.protocol || undefined),

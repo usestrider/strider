@@ -40,7 +40,7 @@ export const requestSnapshot = (
   new NetworkRequest.NetworkRequest({
     hop: request.hop,
     method: Kit.methodOf(params.request.method),
-    url: Urls.reported(params.request.url),
+    url: Urls.reportedSent(params.request.url),
     ...HeaderFields.of(fieldsOf(params.request.headers)),
     resourceType: resourceType(params.request),
     initiator: request.navigable === undefined
@@ -87,7 +87,7 @@ export const pause = (
     (where === undefined
       ? intercept.scope._tag === "Browser"
       : Declarations.covers(intercept.scope, where)) &&
-    (intercept.globs.length === 0 || intercept.globs.some((glob) => glob.test(params.request.url)))
+    (intercept.globs.length === 0 || intercept.globs.some((glob) => glob.test(Urls.sent(params.request.url))))
   )
   // A later hop of a chain whose headers a continue changed carries the change, applied to the headers the browser
   // gives this hop

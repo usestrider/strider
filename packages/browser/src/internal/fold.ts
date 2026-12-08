@@ -234,7 +234,12 @@ export const make = Effect.fnUntraced(function*(options: {
   // A page's navigations and its frames', from their start to their end: where they went, for the event
   const started = NetworkIndex.bounded<
     PageNavigation.Id,
-    { readonly page: Model.PageEntry; readonly frame: Target.NavigableId; readonly url: Url.Url }
+    {
+      readonly navigation: PageNavigation.Id
+      readonly page: Model.PageEntry
+      readonly frame: Target.NavigableId
+      readonly url: Url.Url
+    }
   >(maxNavigations)
   const navigationHops = new Set<NetworkRequest.HopId>()
   const responses = NetworkIndex.bounded<NetworkRequest.HopId, NetworkResponse.NetworkResponse>(maxResponses)
@@ -349,7 +354,11 @@ export const make = Effect.fnUntraced(function*(options: {
       return Deferred.succeed(entry.ended, reason)
     })
 
-  /** Removes a frame and the frames inside it, and ends their documents. */
+  /**
+   * Removes a frame and the frames inside it, and ends their documents and their open navigations: a browser can
+   * report a removed frame's navigation as failed after the removal, or never, so each ends here, once, with the
+   * frame's removal.
+   */
   const removeFrame = Effect.fnUntraced(function*(page: Model.PageEntry, id: Target.NavigableId) {
     const list = (yield* page.state.get).frames
     const gone = new Set([id])
@@ -376,6 +385,22 @@ export const make = Effect.fnUntraced(function*(options: {
     }
     for (const frame of list) {
       if (gone.has(frame.id)) publishLifecycle(page, { _tag: "FrameRemoved", page: page.id, frame: frame.id })
+    }
+    for (const start of started.values()) {
+      if (start.page !== page || !gone.has(start.frame)) continue
+      started.delete(start.navigation)
+      publish(
+        ownerOfPage(Option.some(page)),
+        {
+          navigation: start.navigation,
+          page: page.id,
+          frame: start.frame,
+          url: start.url,
+          outcome: { _tag: "FrameRemoved" }
+        },
+        (events) => events.navigation,
+        (events) => events.navigation
+      )
     }
     yield* update(page.state, (state) => ({ ...state, frames: state.frames.filter((frame) => !gone.has(frame.id)) }))
     for (const document of Array.from(documents.values())) {
@@ -857,7 +882,12 @@ export const make = Effect.fnUntraced(function*(options: {
           // A page's navigations are its events, and its frames' too, each naming its navigable
           const page = pageOf(fact.navigable)
           if (Option.isSome(page)) {
-            started.set(fact.navigation, { page: page.value, frame: fact.navigable, url: fact.url })
+            started.set(fact.navigation, {
+              navigation: fact.navigation,
+              page: page.value,
+              frame: fact.navigable,
+              url: fact.url
+            })
           }
           return
         }

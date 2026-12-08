@@ -21,6 +21,7 @@ import type * as Socket from "effect/socket/Socket"
 import * as Browser from "../Browser.ts"
 import * as Transport from "../protocol/Transport.ts"
 import * as Reason from "../Reason.ts"
+import * as EndpointUrl from "./endpointUrl.ts"
 import * as Launch from "./launch.ts"
 import * as Spans from "./spans.ts"
 import * as WebKitStockTransport from "./webkitStockTransport.ts"
@@ -65,7 +66,7 @@ export const chromiumWebSocket = (
       "a Chromium browser's WebSocket URL (ws://…/devtools/browser/…) or its HTTP endpoint (http://host:port)"
     )
     if (url.protocol === "ws:" || url.protocol === "wss:") return url.href
-    const version = new URL("/json/version", url)
+    const version = EndpointUrl.under(url, "json/version")
     const answer = yield* Effect.flatMap(
       HttpClient.HttpClient,
       (client) =>
@@ -84,7 +85,7 @@ export const chromiumWebSocket = (
 export const firefoxWebSocket = (endpoint: string) =>
   Effect.map(
     parse(endpoint, ["ws:", "wss:"], "Firefox's remote agent WebSocket, such as ws://127.0.0.1:9222"),
-    (url) => url.pathname === "/" || url.pathname === "" ? new URL("/session", url).href : url.href
+    (url) => url.pathname === "/" || url.pathname === "" ? EndpointUrl.under(url, "session").href : url.href
   )
 
 /** A BiDi endpoint, as given. */
