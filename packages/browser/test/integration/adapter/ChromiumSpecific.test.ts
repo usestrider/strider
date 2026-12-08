@@ -12,6 +12,7 @@ import * as Runtime from "@usestrider/browser/cdp/Runtime"
 import * as Target from "@usestrider/browser/cdp/Target"
 import { Chromium } from "@usestrider/browser/chromium"
 import { CdpConnection, Protocol, Transport } from "@usestrider/browser/protocol"
+import * as Cause from "effect/Cause"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
@@ -2029,7 +2030,11 @@ describe("Chromium adapter, CDP only", () => {
                 duration: "2 seconds",
                 orElse: () => Effect.die(new Error("the crashed frame's evaluation did not settle within 2 seconds"))
               }))
-              assert.isTrue(Exit.isFailure(result))
+              assert(Exit.isFailure(result))
+              assert.deepInclude(Cause.squash(result.cause), {
+                _tag: "TargetGone",
+                reason: new L1Target.RealmDestroyed({})
+              })
             }).pipe(Effect.provide(backend))
           }),
         timeout

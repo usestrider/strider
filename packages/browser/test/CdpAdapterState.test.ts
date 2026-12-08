@@ -141,19 +141,25 @@ describe("CDP crash session cleanup", () => {
         world: { _tag: "Main" },
         origin: "https://example.test"
       })
+      const failure = new Protocol.ProtocolError({ reason: new Protocol.SessionEnded({ why: "crashed" }) })
+      const failed = Kit.realmFailure(realm, State.closingOf(state, realm))
+      state.endedPages.set(state.ids.navigable(), new Target.PageCrashed({}))
+      const unrelated = failed(failure)
+      assert(unrelated.reason._tag === "Gone")
+      assert.strictEqual(unrelated.reason.reason._tag, "RealmDestroyed")
       // The page end is delivered before the client's recursive session end reaches its children.
       Tree.endPage(state, page, new Target.PageCrashed({}), "cdp:Inspector.targetCrashed")
       yield* state.buffer.flush
+      assert.isFalse(realm.ended)
+      const beforeRemoval = failed(failure)
+      assert(beforeRemoval.reason._tag === "Gone")
+      assert.strictEqual(beforeRemoval.reason.reason._tag, "PageCrashed")
       Targets.ended(state, worker.session, new Protocol.SessionEnded({ why: "crashed" }))
       yield* state.buffer.flush
       const removed = facts.find((fact) => fact._tag === "RealmRemoved" && fact.realm === realm.id)
       assert(removed?._tag === "RealmRemoved")
       assert.strictEqual(removed.reason._tag, "PageCrashed")
-      const error = Kit.realmFailure(realm)(
-        new Protocol.ProtocolError({
-          reason: new Protocol.SessionEnded({ why: "crashed" })
-        })
-      )
+      const error = failed(failure)
       assert(error.reason._tag === "Gone")
       assert.strictEqual(error.reason.reason._tag, "PageCrashed")
     }).pipe(Effect.scoped))
