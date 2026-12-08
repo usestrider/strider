@@ -345,7 +345,7 @@ export const launchedCapabilities = (info: Browser.Info, video = false) => {
     acceptInsecureCerts: ["supported", ["native capability in the context-owned process"]],
     userContexts: ["supported", ["each context is a browser process of its own"]],
     "userContexts.proxy": ["supported", [
-      "isolated process environment; http, socks5 and socks4 endpoints; loopback stays direct"
+      "isolated process environment; http, socks5 and socks4 endpoints; loopback stays direct, link-local goes through the proxy"
     ]],
     "userContexts.proxy.socks4": ["supported", ["names are resolved at the proxy (SOCKS4a)"]],
     "pauseOnStart.popups": ["unsupported", [

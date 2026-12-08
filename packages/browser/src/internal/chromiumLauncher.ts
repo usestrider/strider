@@ -78,13 +78,28 @@ export const refuseProxy = (proxy: Adapter.ProxyOptions): Reason.Unsupported | u
     : undefined
 
 /**
- * The browser's proxy as switches. Chromium bypasses loopback unless the list says `<-loopback>`, so loopback stays
- * direct as it does for a context's proxy.
+ * The bypass list Chromium gets for a proxy. `<-loopback>` lifts Chromium's implicit direct rules, which cover
+ * link-local addresses (169.254.0.0/16 and fe80::/10) as well as loopback, so link-local destinations go through the
+ * proxy. Loopback is then listed as those rules had it, so it stays direct: `localhost` and its subdomains, each with
+ * or without a trailing dot, 127.0.0.0/8 (which also covers IPv4-mapped IPv6 such as `[::ffff:127.0.0.1]`), and
+ * `[::1]`.
  */
+export const proxyBypass = (proxy: Adapter.ProxyOptions): ReadonlyArray<string> => [
+  "<-loopback>",
+  "localhost",
+  "*.localhost",
+  "localhost.",
+  "*.localhost.",
+  "127.0.0.0/8",
+  "[::1]",
+  ...proxy.bypass
+]
+
+/** The browser's proxy as switches, with the same bypass list as a context's proxy. */
 export const proxyArgs = (proxy: Adapter.ProxyOptions | undefined): ReadonlyArray<string> =>
   proxy === undefined ? [] : [
     `--proxy-server=${Proxy.endpoint(proxy)}`,
-    ...(proxy.bypass.length === 0 ? [] : [`--proxy-bypass-list=${proxy.bypass.join(";")}`])
+    `--proxy-bypass-list=${proxyBypass(proxy).join(";")}`
   ]
 
 /**

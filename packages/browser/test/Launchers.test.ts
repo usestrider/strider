@@ -2521,12 +2521,15 @@ describe("Launch proxies", () => {
 
   it.effect("gives Chromium the proxy and its bypass list before the caller's arguments, and nothing without one", () =>
     Effect.sync(() => {
+      // Chromium's implicit rules lifted, so link-local goes through the proxy, and loopback listed to stay direct
+      const loopback = "<-loopback>;localhost;*.localhost;localhost.;*.localhost.;127.0.0.0/8;[::1]"
       assert.deepStrictEqual(ChromiumLauncher.proxyArgs(http), [
         "--proxy-server=http://proxy.test:8080",
-        "--proxy-bypass-list=skip.test;.internal"
+        `--proxy-bypass-list=${loopback};skip.test;.internal`
       ])
       assert.deepStrictEqual(ChromiumLauncher.proxyArgs({ ...http, bypass: [] }), [
-        "--proxy-server=http://proxy.test:8080"
+        "--proxy-server=http://proxy.test:8080",
+        `--proxy-bypass-list=${loopback}`
       ])
       const args = ChromiumLauncher.argsFor(
         { startupWindow: true, proxy: http, args: ["--proxy-server=direct://"] },

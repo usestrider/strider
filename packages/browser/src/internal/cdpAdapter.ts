@@ -100,7 +100,7 @@ export const capabilities = (
         "a loopback proxy per context for HTTPS and WebSocket over TLS; not with proxy or a reclaimable context"
       ]),
       entry("userContexts.proxy", "supported", [
-        "http, https and socks5 endpoints for HTTP, HTTPS and WebSocket destinations; .domain bypass matches subdomains only; loopback stays direct"
+        "http, https and socks5 endpoints for HTTP, HTTPS and WebSocket destinations; .domain bypass matches subdomains only; loopback stays direct, link-local goes through the proxy"
       ]),
       entry("userContexts.proxy.socks4", "unsupported", ["Chromium's SOCKS4 resolves names locally, not at the proxy"]),
       entry("userContexts.proxy.https", "supported", ["the proxy's certificate must be one the browser trusts"]),
