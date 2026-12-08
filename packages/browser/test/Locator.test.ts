@@ -92,6 +92,104 @@ it.effect("runtime never reroutes an applying engine round after its realm ends"
     }).pipe(Effect.scoped, Effect.provide(layer))
   }).pipe(Effect.scoped))
 
+it.effect("runtime refuses insertion when its cached realm ends before the adapter sends it", () =>
+  Effect.gen(function*() {
+    let close: Effect.Effect<void, Adapter.AdapterError> = Effect.void
+    let attempts = 0
+    const layer = BrowserImpl.layer((sink) =>
+      Fake.connect([], {
+        info: new Browser.Info(Fake.info),
+        capabilities: new Browser.CapabilitySet({ entries: Fake.capabilities })
+      })(sink).pipe(Effect.map((adapter): Adapter.AdapterConnection => ({
+        ...adapter,
+        realm: () => Effect.succeed("insertion-realm" as Target.RealmId),
+        evaluate: Effect.fnUntraced(function*(_realm, call) {
+          if (call.functionDeclaration === Engine.install) {
+            return { _tag: "Value", value: { type: "string", value: "installed" } } as const
+          }
+          attempts++
+          // BiDi's realmOf refuses an ended cached realm before script.callFunction is sent.
+          // The page's removal can reach the model before that refusal reaches the runtime.
+          yield* close
+          return yield* Effect.fail(
+            new Adapter.AdapterError({
+              reason: {
+                _tag: "Gone",
+                target: { _tag: "Realm", id: "insertion-realm" as Target.RealmId },
+                reason: new Target.RealmDestroyed({})
+              }
+            })
+          )
+        })
+      })))
+    )
+    yield* Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      const { entry, runtime } = Handles.page(page)
+      close = runtime.model.adapter.closePage(page.id, { runBeforeUnload: false }).pipe(Effect.orDie)
+      const result = yield* Effect.gen(function*() {
+        const record = yield* Operation.record
+        return yield* Runtime.insertText(runtime, entry, "new", false, record.id)
+      }).pipe(Operation.named("test.insertBeforeSend"), Effect.result)
+      assert.strictEqual(attempts, 1)
+      assert.strictEqual(result._tag, "Failure")
+      if (result._tag === "Failure") assert.strictEqual(result.failure._tag, "Gone")
+    }).pipe(Effect.scoped, Effect.provide(layer))
+  }).pipe(Effect.scoped))
+
+it.effect("pressSequentially preserves a later input refusal after an earlier character succeeded", () =>
+  Effect.gen(function*() {
+    let attempts = 0
+    const layer = BrowserImpl.layer((sink) =>
+      Fake.connect([], {
+        info: new Browser.Info(Fake.info),
+        capabilities: new Browser.CapabilitySet({ entries: Fake.capabilities })
+      })(sink).pipe(Effect.map((adapter): Adapter.AdapterConnection => ({
+        ...adapter,
+        realm: () => Effect.succeed("typing-realm" as Target.RealmId),
+        dispatchInput: Effect.fnUntraced(function*(page) {
+          if (++attempts === 1) return
+          yield* adapter.closePage(page, { runBeforeUnload: false })
+          return yield* Effect.fail(
+            new Adapter.AdapterError({
+              reason: {
+                _tag: "Gone",
+                target: { _tag: "Page", id: page },
+                reason: new Target.PageClosed({ by: "command" })
+              }
+            })
+          )
+        }),
+        evaluate: (_realm, call) =>
+          Effect.succeed({
+            _tag: "Value",
+            value: {
+              type: "string",
+              value: call.functionDeclaration === Engine.install ? "installed" : JSON.stringify({
+                _tag: "Ready",
+                element: "input#target",
+                scrolled: false,
+                point: null,
+                draggable: false,
+                checked: null,
+                fill: null,
+                selected: null
+              })
+            }
+          })
+      })))
+    )
+    yield* Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      const result = yield* page.locator("#target").pressSequentially("ab").pipe(Effect.result)
+      assert.strictEqual(attempts, 2)
+      assert.strictEqual(result._tag, "Failure")
+      if (result._tag === "Failure") {
+        assert.strictEqual(result.failure._tag, "TargetGone")
+      }
+    }).pipe(Effect.scoped, Effect.provide(layer))
+  }).pipe(Effect.scoped))
+
 for (const loss of ["realm", "engine"] as const) {
   it.effect(
     loss === "realm"
@@ -1202,6 +1300,92 @@ it.effect("does not acknowledge native fill while its insertion guard is still p
       assert(Deadline.isTimeout(error))
       assert.strictEqual(inputs, 0)
       assert.deepStrictEqual(error.diagnostics.dispatch, { _tag: "NotSent" })
+    })).pipe(Effect.provide(layer), Effect.provideService(BrowserClock.CurrentClock, clock))
+  }).pipe(Effect.scoped))
+
+it.effect("rejects a live document whose fill guard engine is missing", () =>
+  Effect.gen(function*() {
+    const clock = BrowserClock.fromClock(yield* Effect.service(Clock.Clock))
+    const guarding = yield* Deferred.make<void>()
+    let inputs = 0
+    let finishedAt: number | undefined
+    const layer = BrowserImpl.layer((sink) =>
+      Fake.connect([], {
+        info: new Browser.Info(Fake.info),
+        capabilities: new Browser.CapabilitySet({ entries: Fake.capabilities })
+      })(sink).pipe(Effect.map((adapter): Adapter.AdapterConnection => ({
+        ...adapter,
+        realm: () => Effect.succeed("fill-realm" as Target.RealmId),
+        dispatchInput: () =>
+          Effect.sync(() => {
+            inputs++
+          }),
+        evaluate: Effect.fnUntraced(function*(_realm, call) {
+          if (call.functionDeclaration === Engine.install) {
+            return { _tag: "Value", value: { type: "string", value: "installed" } } as const
+          }
+          const argument = call.arguments[0]
+          assert(argument?._tag === "Value" && argument.value.type === "string")
+          const request = JSON.parse(argument.value.value) as Engine.Request
+          if (request.op === "fillGuard") {
+            return {
+              _tag: "Value",
+              value: {
+                type: "string",
+                value: JSON.stringify({ _tag: "FillGuard", blocked: null, unsafe: false, accepted: false })
+              }
+            } as const
+          }
+          if (request.op === "fillDisarm") {
+            yield* Deferred.succeed(guarding, undefined)
+            return { _tag: "Value", value: { type: "string", value: Engine.missing } } as const
+          }
+          assert(request.op === "act" && request.action._tag === "Fill")
+          return {
+            _tag: "Value",
+            value: {
+              type: "string",
+              value: JSON.stringify({
+                _tag: "Ready",
+                element: "p#target",
+                scrolled: false,
+                point: null,
+                draggable: false,
+                checked: null,
+                fill: request.apply ? "guarded" : null,
+                selected: null
+              })
+            }
+          } as const
+        })
+      })))
+    )
+    yield* Effect.scoped(Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      const startedAt = clock.now()
+      const pending = yield* page.locator("#target").fill("new").pipe(
+        Deadline.within("1 second"),
+        Effect.flip,
+        Effect.tap(() =>
+          Effect.sync(() => {
+            finishedAt = clock.now()
+          })
+        ),
+        Effect.forkChild
+      )
+      yield* Deferred.await(guarding)
+      yield* TestClock.adjust("1 second")
+      const error = yield* Fiber.join(pending)
+      assert.strictEqual(inputs, 1)
+      assert.strictEqual(
+        finishedAt,
+        startedAt,
+        "a live engine's missing response must fail without waiting for document end"
+      )
+      assert.strictEqual(error._tag, "LocatorError")
+      if (error._tag === "LocatorError") {
+        assert.strictEqual(error.reason._tag, "BackendFailure")
+      }
     })).pipe(Effect.provide(layer), Effect.provideService(BrowserClock.CurrentClock, clock))
   }).pipe(Effect.scoped))
 
