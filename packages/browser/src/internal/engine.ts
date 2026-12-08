@@ -2849,8 +2849,52 @@ export function engine(render: (root: SnapNode) => string) {
     return out
   }
 
-  /** `aria-disabled` on the element or a flat-tree ancestor, so a slotted element inherits its slot's. */
+  /**
+   * The roles that support `aria-disabled` in ARIA 1.2: the widget roles, `application`, `group` and their
+   * subclasses. On an element of any other role, such as a heading or plain text, `aria-disabled` has no effect.
+   */
+  const ARIA_DISABLED_ROLES = new Set([
+    "application",
+    "button",
+    "checkbox",
+    "columnheader",
+    "combobox",
+    "grid",
+    "gridcell",
+    "group",
+    "link",
+    "listbox",
+    "menu",
+    "menubar",
+    "menuitem",
+    "menuitemcheckbox",
+    "menuitemradio",
+    "option",
+    "radio",
+    "radiogroup",
+    "row",
+    "rowheader",
+    "scrollbar",
+    "searchbox",
+    "separator",
+    "slider",
+    "spinbutton",
+    "switch",
+    "tab",
+    "tablist",
+    "textbox",
+    "toolbar",
+    "tree",
+    "treegrid",
+    "treeitem"
+  ])
+
+  /**
+   * `aria-disabled="true"` on an element whose role supports it, or on a flat-tree ancestor of one, so a slotted
+   * element inherits its slot's. A nearer `aria-disabled="false"` doesn't re-enable a descendant of a disabled one.
+   */
   const ariaDisabled = (element: Element): boolean => {
+    if (!ARIA_DISABLED_ROLES.has(roleOf(element) ?? "")) return false
     for (let current: Element | null = element; current !== null; current = flatParent(current)) {
       if (dom.getAttribute(current, "aria-disabled") === "true") return true
     }
@@ -2887,6 +2931,9 @@ export function engine(render: (root: SnapNode) => string) {
 
   const SET = new Set(["date", "datetime-local", "month", "week", "time", "color", "range"])
 
+  /** Input types the readonly attribute applies to; it doesn't stop a color or range input changing. */
+  const READONLY_APPLIES = new Set([...TYPED, "date", "datetime-local", "month", "week", "time"])
+
   const settable = (element: Element): element is HTMLInputElement =>
     element instanceof HTMLInputElement && SET.has(element.type)
 
@@ -2918,7 +2965,8 @@ export function engine(render: (root: SnapNode) => string) {
 
   /** The Editable predicate: enabled, not read-only, and an editable kind (CONCEPTS.md §8). */
   const readOnly = (element: Element): boolean =>
-    ((element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement) && element.readOnly) ||
+    (element instanceof HTMLTextAreaElement && element.readOnly) ||
+    (element instanceof HTMLInputElement && READONLY_APPLIES.has(element.type) && element.readOnly) ||
     dom.getAttribute(element, "aria-readonly") === "true"
 
   const CHECKABLE_ROLES = new Set([
@@ -4016,10 +4064,22 @@ export function engine(render: (root: SnapNode) => string) {
       case "Select": {
         const select = element as HTMLSelectElement
         const chosen = new Set<HTMLOptionElement>()
-        for (const [index, option] of Array.from(select.options).entries()) {
-          const matches = action.choices.some((choice) => optionMatches(option, index, choice))
-          option.selected = matches
-          if (matches) chosen.add(option)
+        const options = Array.from(select.options)
+        const matching = (option: HTMLOptionElement, index: number) =>
+          action.choices.some((choice) => optionMatches(option, index, choice))
+        if (select.multiple) {
+          for (const [index, option] of options.entries()) {
+            const matches = matching(option, index)
+            option.selected = matches
+            if (matches) chosen.add(option)
+          }
+        } else {
+          // A select without multiple holds one option: the first match in document order. Setting each option's
+          // `selected` would leave the last match, and deselecting them all makes a drop-down reset to its first
+          // option, so the selection is set once, and -1 clears it.
+          const index = options.findIndex(matching)
+          select.selectedIndex = index
+          if (index >= 0) chosen.add(options[index]!)
         }
         fire(select, "input")
         fire(select, "change")
@@ -4229,8 +4289,17 @@ export function engine(render: (root: SnapNode) => string) {
         }
       }
       case "Focused": {
+        // Focused when it is the active element of its own document or shadow root, which the browser retargets to
+        // each host whose tree holds focus, open or closed, whether or not the window has system focus; the
+        // observation names the deepest active element reachable through open shadow roots
+        const root = dom.getRootNode(element)
+        const own = root instanceof ShadowRoot
+          ? root.activeElement
+          : root instanceof Document
+          ? dom.activeElement(root)
+          : null
         const active = deepActive()
-        return { passed: active === element, observed: active === null ? "nothing focused" : describe(active) }
+        return { passed: own === element, observed: active === null ? "nothing focused" : describe(active) }
       }
       case "Empty": {
         const empty = dom.nodeName(element) === "INPUT" || dom.nodeName(element) === "TEXTAREA"
@@ -4574,25 +4643,6 @@ export function engine(render: (root: SnapNode) => string) {
   }
 
   // Snapshots
-  const INTERACTIVE = new Set([
-    "button",
-    "checkbox",
-    "combobox",
-    "link",
-    "listbox",
-    "menuitem",
-    "menuitemcheckbox",
-    "menuitemradio",
-    "option",
-    "radio",
-    "searchbox",
-    "slider",
-    "spinbutton",
-    "switch",
-    "tab",
-    "textbox",
-    "treeitem"
-  ])
 
   interface Walk {
     readonly interactivity: boolean
@@ -4643,14 +4693,14 @@ export function engine(render: (root: SnapNode) => string) {
     return { interactivity, depth, owns, owned: new Set(owners.keys()), visited: new Set() }
   }
 
-  const statesOf = (element: Element, role: string | null): Array<string> => {
+  const statesOf = (element: Element): Array<string> => {
     const states: Array<string> = []
     const checked = checkedState(element).state
     if (checked === "mixed") states.push("checked=mixed")
     else if (checked === true) states.push("checked")
     if (expandedOf(element) === true) states.push("expanded")
     if (selectedOf(element) === true) states.push("selected")
-    if ((INTERACTIVE.has(role ?? "") || dom.matches(element, ":disabled")) && !enabled(element)) states.push("disabled")
+    if (!enabled(element)) states.push("disabled")
     if (deepActive() === element) states.push("focused")
     const pressed = pressedOf(element)
     if (pressed === "mixed") states.push("pressed=mixed")
@@ -4952,7 +5002,7 @@ export function engine(render: (root: SnapNode) => string) {
       ref: refFor(element),
       role,
       name,
-      states: statesOf(element, role._tag === "Aria" ? role.role : null),
+      states: statesOf(element),
       ...(level_ > 0 ? { level: level_ } : {}),
       ...(field ? { editable: true } : {}),
       validationMessage: validationMessageOf(element),
