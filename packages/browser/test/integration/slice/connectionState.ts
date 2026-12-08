@@ -50,7 +50,12 @@ export const chromiumStartable = (
   start: Effect.gen(function*() {
     const fs = yield* FileSystem.FileSystem
     const dir = yield* fs.makeTempDirectoryScoped({ prefix: "strider-connection-" })
-    const launched = yield* Launch.spawn(chromium.executable, ChromiumLauncher.argsFor({}, dir, "port"), dir, {})
+    const launched = yield* Launch.spawn(
+      chromium.executable,
+      ChromiumLauncher.argsFor({ startupWindow: true }, dir, "port"),
+      dir,
+      {}
+    )
     const { port } = yield* DevToolsActivePort.read(dir, { timeout: "10 seconds" })
     return { endpoint: `http://127.0.0.1:${port}`, process: launched.handle }
   })

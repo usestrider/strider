@@ -13,6 +13,7 @@ import { assertPinned, firefox } from "../browsers.ts"
 import { anyFrame } from "./anyFrame.ts"
 import { attaching, firefoxAttachable } from "./attaching.ts"
 import { baseUrl } from "./baseUrl.ts"
+import { childFrames } from "./childFrames.ts"
 import { clientCertificates } from "./clientCertificates.ts"
 import { contents } from "./contents.ts"
 import { deadlines } from "./deadlines.ts"
@@ -92,3 +93,4 @@ responseSecurityCases("Firefox", backend)
 serviceWorkers("Firefox", backend)
 serviceWorkerBlocking("Firefox", backend)
 baseUrl("Firefox", backend)
+childFrames("Firefox", backend)

@@ -96,7 +96,7 @@ export const capabilities = (
         "a loopback proxy per context, which forwards plain HTTP unchanged; needs a launched Firefox; not with proxy"
       ]),
       entry("userContexts.proxy", "supported", [
-        "http, socks5 and socks4 endpoints for HTTP, HTTPS and WebSocket destinations; .domain bypass matches subdomains only; loopback stays direct"
+        "http, socks5 and socks4 endpoints for HTTP, HTTPS and WebSocket destinations; .domain bypass matches subdomains only; loopback stays direct, link-local goes through the proxy"
       ]),
       entry("userContexts.proxy.socks4", "supported", ["names are resolved at the proxy (SOCKS4a)"]),
       entry("userContexts.proxy.https", "unsupported", ["BiDi proxy settings have no TLS connection to the proxy"]),
@@ -114,6 +114,11 @@ export const capabilities = (
       ]),
       entry("pauseOnStart.workers", "unsupported", ["preload scripts don't run in workers"]),
       entry("initScripts.workers", "unsupported", ["WebDriver BiDi's preload scripts run in documents only"]),
+      entry("initScripts.reusedWindow", "partial", [
+        "a same-origin iframe's or popup's first document keeps its initial `about:blank` window, and WebDriver " +
+        "BiDi runs preload scripts only in a new window, so a script runs once, in the blank document: what it put " +
+        "on `window` carries over, but the loaded document gets no run of its own"
+      ]),
       entry("network.serviceWorkers", "unsupported", ["service and shared workers aren't attached"]),
       entry("pauseOnStart.popups", "supported", [
         "nothing is paused: WebDriver BiDi applies the context's scripts and settings to each new popup itself"
@@ -270,6 +275,7 @@ export const capabilities = (
       entry("interception.responseFulfill", "unsupported", [
         "Firefox refuses network.provideResponse's body and status there as an unsupported operation"
       ]),
+      entry("interception.fulfillCharset", "supported"),
       entry("interception.responseHeaders", "supported"),
       entry("interception.continueUrl", "partial", [Obligations.continueUrlLimit]),
       entry("interception.abortReason", "unsupported", ["WebDriver BiDi has one failure for every reason"]),
