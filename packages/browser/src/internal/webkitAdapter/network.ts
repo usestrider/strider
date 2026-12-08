@@ -202,6 +202,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           network: false,
           hop: state.ids.hop(id, 0),
           responded: undefined,
+          responseHeaders: undefined,
           url: params.request.url,
           frame,
           navigation: navigation !== undefined && navigation.documentHop === undefined ? navigation : undefined,
@@ -261,6 +262,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       const request = state.requests.get(requestKey(session, params.requestId))
       if (request !== undefined) {
         request.network = servedBy(request, params.response) === "network" && params.response.status !== 304
+        request.responseHeaders = params.response.headers
         request.frame?.page.context.requestTiming?.get(request.hop)?.response(params.response.timing)
         emitResponse(state, request, params.response)
       }
@@ -270,7 +272,11 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       if (request === undefined) return
       const sizes = request.frame?.page.context.requestSizes?.get(request.hop)
       if (sizes !== undefined && request.network) {
-        state.buffer.emit({ _tag: "HopSizes", hop: request.hop, sizes: Sizes.webkit(params.metrics) })
+        state.buffer.emit({
+          _tag: "HopSizes",
+          hop: request.hop,
+          sizes: Sizes.webkit(params.metrics, request.responseHeaders)
+        })
       }
       request.frame?.page.context.requestTiming?.get(request.hop)?.finish(params.timestamp)
       request.frame?.page.context.requestTiming?.delete(request.hop)
@@ -278,7 +284,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       state.buffer.emit({
         _tag: "RequestFinished",
         hop: request.hop,
-        ...(request.network ? Sizes.transferred(Sizes.webkit(params.metrics)) : Sizes.unknown),
+        ...(request.network ? Sizes.transferred(Sizes.webkit(params.metrics, request.responseHeaders)) : Sizes.unknown),
         at: Adapter.now(),
         httpVersion: params.metrics?.protocol,
         serverAddress: serverAddress(params.metrics?.remoteAddress),
@@ -318,6 +324,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         network: false,
         hop: state.ids.hop(id, 0),
         responded: undefined,
+        responseHeaders: undefined,
         url: resource.url,
         frame,
         navigation: undefined,
