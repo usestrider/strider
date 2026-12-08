@@ -43,7 +43,7 @@ import { LocatorImpl } from "../../../src/internal/locator.ts"
 import * as Runtime from "../../../src/internal/runtime.ts"
 import * as Protocol from "../../../src/protocol/Protocol.ts"
 import { pngRegion } from "../../pngRegion.ts"
-import { site } from "../adapter/harness.ts"
+import { site, tlsSite } from "../adapter/harness.ts"
 import { animations } from "./animations.ts"
 import { consoleMethodReads, fullySupports, status, supports } from "./capabilities.ts"
 import { consoleCalls } from "./consoleCalls.ts"
@@ -5715,6 +5715,23 @@ export const contents = (
           }))
         }), timeout)
 
+      it.effect("sets a SameSite=None cookie scoped by an https URL Secure when it doesn't say", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const secure = yield* tlsSite
+          const page = yield* Browser.newPage({ acceptInsecureCerts: true })
+          const jar = page.context.cookies
+          // Browsers refuse SameSite=None without Secure, so the cookie is kept only if the https scope makes it Secure
+          yield* jar.set({ name: "embed", value: "1", scope: { url: `${secure.origin}/` }, sameSite: "none" })
+          // Where a context lists only the cookies its pages are sent (QUIRKS.md, Q225), a page at the origin shows it
+          yield* page.goto(secure.origin, { waitUntil: "load" })
+          const cookie = (yield* jar.list).find((each) =>
+            each.name === "embed"
+          )
+          assert.isDefined(cookie)
+          assert.isTrue(cookie.secure)
+          assert.deepStrictEqual(cookie.sameSite, Option.some("none"))
+        })), timeout)
+
       it.effect("restores a partitioned cookie to its top-level site's frames alone", () =>
         Effect.gen(function*() {
           const { crossSite, origin } = yield* site
@@ -5773,7 +5790,9 @@ export const contents = (
             assert.deepStrictEqual(yield* page.localStorage.get("missing"), Option.none())
             yield* page.localStorage.set("b", Redacted.make("2"))
             assert.strictEqual(
-              yield* page.evaluateInMainWorld(() => localStorage.getItem("b")),
+              yield* page.evaluateInMainWorld(() =>
+                localStorage.getItem("b")
+              ),
               "2"
             )
             assert.deepStrictEqual(

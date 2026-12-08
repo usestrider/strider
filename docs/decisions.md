@@ -2324,3 +2324,13 @@ rule, so a heading or plain text inside a wrapper with `aria-disabled` is enable
 rule that `aria-disabled` on any ancestor disables any element, which made a plain wrapper disable its content and
 disagreed with the snapshots; and Playwright's rule that the nearest explicit value wins, which lets a control opt out
 of a disabled container that ARIA says disables its descendants.
+
+## A cookie set for an https URL is Secure unless it says
+
+When `CookieJar.set` is given no `secure`, a `Url` scope makes the cookie `Secure` if the URL is `https:`, and a
+domain and path scope leaves it not `Secure`; an explicit `secure`, `false` included, always wins. A caller who names
+an https URL means the cookie for that site, and every browser refuses `SameSite=None` without `Secure`, so with a
+`false` default such a cookie was dropped by Chromium and stock WebKit and refused by Firefox, with nothing to say
+why. A domain and path name no scheme, so they keep the plain default. Rejected: keeping `false`, which leaves an
+https URL's cookie open to http requests and loses `SameSite=None` cookies differently on each browser; and refusing
+`SameSite=None` without `Secure` as `InvalidInput`, which would make the caller restate what the URL already says.
