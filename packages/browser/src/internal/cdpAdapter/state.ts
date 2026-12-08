@@ -306,8 +306,10 @@ export const dropPending = (state: State, key: string, targetClosed = false) => 
 export interface RequestEntry {
   readonly id: NetworkRequest.Id
   /**
-   * The target whose session reports the request and answers for its body: the one that sent it, or the
-   * out-of-process frame its document request was handed to (`handOver`).
+   * The target whose session answers for the request's body: the one that sent it or, for a frame's document
+   * request, the target that owns the frame now (`handOver`): the out-of-process frame's own once it attaches, and
+   * the parent's again if it rejoins the parent's process. Events of the request on a session it moved from still
+   * find it until it ends (`RequestTable`).
    */
   target: TargetEntry
   readonly requestId: string
@@ -470,7 +472,7 @@ export interface State extends Kit.Ending {
   readonly realmsByContext: Map<string, RealmEntry>
   readonly realmsByUnique: Map<string, RealmEntry>
   readonly navigations: Map<string, NavigationEntry>
-  readonly requests: Map<string, RequestEntry>
+  readonly requests: RequestTable
   readonly hops: Map<NetworkRequest.HopId, RequestEntry>
   /** Retires a finished request by its key: finished requests stay answerable while there is room (Q177). */
   readonly retire: (key: string) => void
@@ -560,7 +562,7 @@ export const make = (options: {
   readonly root: () => ProtocolClient.Session
   readonly release: (state: State, request: RequestEntry) => void
 }): State => {
-  const requests = new Map<string, RequestEntry>()
+  const requests = new RequestTable()
   const hops = new Map<NetworkRequest.HopId, RequestEntry>()
   const state: State = {
     handlers: options.handlers,
@@ -652,6 +654,57 @@ export const dispatchContext = (state: State, target: TargetEntry | undefined): 
 export const contextKey = (target: TargetEntry, contextId: number) => `${target.session.key ?? ""}|${contextId}`
 
 export const requestKey = (target: TargetEntry, requestId: string) => `${target.session.key ?? ""}|${requestId}`
+
+/**
+ * The adapter's requests by key (`requestKey`). A request moved to another session (`move`) keeps the keys it had
+ * as aliases, so an event of its on a session it left still finds it: Chromium can report a frame's document
+ * request on the parent's session after handing it to the frame's own, as a load the frame's removal aborted. An
+ * alias answers while the request is in the table under its key, and goes with it. Iterating the table visits each
+ * request once, under its key.
+ */
+export class RequestTable extends Map<string, RequestEntry> {
+  readonly #aliases = new Map<string, RequestEntry>()
+
+  override get(key: string): RequestEntry | undefined {
+    const own = super.get(key)
+    if (own !== undefined) return own
+    const aliased = this.#aliases.get(key)
+    if (aliased === undefined) return undefined
+    if (super.get(requestKey(aliased.target, aliased.requestId)) === aliased) return aliased
+    this.#aliases.delete(key)
+    return undefined
+  }
+
+  override has(key: string): boolean {
+    return this.get(key) !== undefined
+  }
+
+  /** Forgets a request by its key or an alias, with every alias it has. */
+  override delete(key: string): boolean {
+    const request = this.get(key)
+    if (request === undefined) return false
+    super.delete(requestKey(request.target, request.requestId))
+    for (const [alias, each] of this.#aliases) {
+      if (each === request) this.#aliases.delete(alias)
+    }
+    return true
+  }
+
+  override clear(): void {
+    super.clear()
+    this.#aliases.clear()
+  }
+
+  /** Moves a request to `target`'s session; the key it had stays an alias of it. */
+  move(request: RequestEntry, target: TargetEntry): void {
+    const from = requestKey(request.target, request.requestId)
+    super.delete(from)
+    request.target = target
+    super.set(requestKey(target, request.requestId), request)
+    this.#aliases.delete(requestKey(target, request.requestId))
+    this.#aliases.set(from, request)
+  }
+}
 
 /**
  * What a request's `Network` id is unique within for credentials: its page, whose own and whose dedicated

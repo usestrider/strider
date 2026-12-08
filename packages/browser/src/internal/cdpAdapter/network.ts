@@ -196,6 +196,11 @@ const dropProxyAuth = (target: TargetEntry, request: RequestEntry | undefined, r
   }
 }
 
+/** A finished request's document no longer waits to commit: its body streams read it whole (`settled`). */
+const endCommitWait = (state: State, request: RequestEntry) => {
+  if (request.resourceType === "document") state.commits.delete(request.requestId)
+}
+
 /** Ends a request as failed, as the browser's `Network.loadingFailed` reports it; a request already ended stays so. */
 const fail = (state: State, target: TargetEntry, requestId: string, errorText: string, canceled: boolean) => {
   dropCarried(state, requestId)
@@ -227,7 +232,8 @@ const fail = (state: State, target: TargetEntry, requestId: string, errorText: s
     at: Adapter.now()
   })
   Deferred.doneUnsafe(request.finished, Effect.fail(errorText))
-  state.retire(requestKey(target, requestId))
+  endCommitWait(state, request)
+  state.retire(requestKey(request.target, requestId))
   const navigation = request.navigation
   if (navigation === undefined || navigation.ended || request.requestId !== navigation.loaderId) return
   navigation.failed = errorText
@@ -249,6 +255,19 @@ const fail = (state: State, target: TargetEntry, requestId: string, errorText: s
   }
   // An abort stays pending until a download, a new navigation, an error page or the frame's
   // `Page.frameStoppedLoading` says what it was
+}
+
+/**
+ * Ends the unfinished document request of a frame that is removed, as aborted. Chromium may report the aborted
+ * load only on a session the request moved from, or not at all once the frame's target has detached.
+ */
+export const endRemovedDocument = (state: State, frame: FrameEntry) => {
+  for (const request of Array.from(state.requests.values())) {
+    if (request.frame !== frame || request.resourceType !== "document" || Deferred.isDoneUnsafe(request.finished)) {
+      continue
+    }
+    fail(state, request.target, request.requestId, "net::ERR_ABORTED", true)
+  }
 }
 
 /**
@@ -471,7 +490,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       if (request.held !== undefined) request.held.after.push(finished)
       else state.buffer.emit(finished)
       Deferred.doneUnsafe(request.finished, Effect.void)
-      state.retire(requestKey(target, params.requestId))
+      endCommitWait(state, request)
+      state.retire(requestKey(request.target, params.requestId))
     })
     .on(Network.loadingFailed, (params, { state, target }) => {
       if (target === undefined) return
@@ -570,26 +590,28 @@ const bodyStreamed = (state: State, request: RequestEntry) => {
  * session; once the frame's target attaches, the rest of its events (`Network.dataReceived`,
  * `Network.loadingFinished`, `Network.loadingFailed`) come on the frame's session, which alone has its body. A frame
  * that rejoins its parent's process does the reverse: its target detaches, and the parent's session ends the
- * request. The frame's other requests stay where they are: they are its parent's, or an earlier document's.
+ * request. Reads go to the session it moved to; the one it left still finds it by its old key until it ends
+ * (`RequestTable`), since Chromium can report its end there, as a load the frame's removal aborted. The frame's
+ * other requests stay where they are: they are its parent's, or an earlier document's.
  */
 export const handOver = (state: State, frame: FrameEntry) => {
   const to = frame.owner
-  for (const [key, request] of Array.from(state.requests)) {
+  for (const request of Array.from(state.requests.values())) {
     if (
       request.frame !== frame || request.target === to || request.resourceType !== "document" ||
       Deferred.isDoneUnsafe(request.finished)
     ) continue
-    state.requests.delete(key)
-    state.requests.set(requestKey(to, request.requestId), request)
-    request.target = to
+    state.requests.move(request, to)
   }
 }
 
 /**
  * Waits until a frame's document request can't move to another session (`handOver`): once its document commits,
  * on the session that owns the frame then, or once it ends. Until then, the session it is on stops answering for
- * it as Chromium hands it over, and the one it goes to answers only once it has committed the document. A page's
- * own document doesn't move.
+ * it as Chromium hands it over, and the one it goes to answers only once it has committed the document. Every
+ * subframe's document waits, in its parent's process or not: whether it moves is known only once it commits, and
+ * nothing is lost by waiting, since `Network.streamResourceContent` returns what was buffered before it. A page's
+ * own document doesn't move. The wait ends at the commit (`commit`), or as the request ends, whatever its readers do.
  */
 const settled = (state: State, request: RequestEntry) =>
   Effect.suspend(() => {
@@ -602,12 +624,11 @@ const settled = (state: State, request: RequestEntry) =>
       committed = Deferred.makeUnsafe<void>()
       state.commits.set(request.requestId, committed)
     }
+    // The commit or the request's end removes the wait, whichever comes first, so it never outlives the request
+    // whatever its readers do, and readers of the same request share it
     return Deferred.await(committed).pipe(
       Effect.raceFirst(Effect.exit(Deferred.await(request.finished))),
-      Effect.asVoid,
-      Effect.ensuring(Effect.sync(() => {
-        if (Deferred.isDoneUnsafe(request.finished)) state.commits.delete(request.requestId)
-      }))
+      Effect.asVoid
     )
   })
 

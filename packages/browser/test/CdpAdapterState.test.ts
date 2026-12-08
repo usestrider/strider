@@ -4439,15 +4439,22 @@ describe("CDP document stream commit waits", () => {
     return { state, page, target, frame, handlers, reading, commands }
   })
 
-  for (const child of [false, true]) {
-    it.effect(`does not wait for a commit for a ${child ? "same-process iframe" : "page"} document`, () =>
-      Effect.gen(function*() {
-        const { state, commands, reading } = yield* setup(child)
-        assert.deepStrictEqual(commands, ["Network.streamResourceContent"])
-        assert.strictEqual(state.commits.size, 0)
-        assert.isDefined(reading.pollUnsafe())
-      }))
-  }
+  it.effect("does not wait for a commit for a page document", () =>
+    Effect.gen(function*() {
+      const { state, commands, reading } = yield* setup(false)
+      assert.deepStrictEqual(commands, ["Network.streamResourceContent"])
+      assert.strictEqual(state.commits.size, 0)
+      assert.isDefined(reading.pollUnsafe())
+    }))
+
+  // Whether a subframe's document request moves to another session is known only once it commits
+  it.effect("waits for the commit of a same-process iframe document", () =>
+    Effect.gen(function*() {
+      const { state, commands, reading } = yield* setup(true)
+      assert.deepStrictEqual(commands, [])
+      assert.strictEqual(state.commits.size, 1)
+      assert.isUndefined(reading.pollUnsafe())
+    }))
 
   for (const terminal of ["aborted", "failure", "finished"] as const) {
     it.effect(`ends a document commit wait on ${terminal}`, () =>
