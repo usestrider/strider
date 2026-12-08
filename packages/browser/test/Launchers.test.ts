@@ -992,6 +992,15 @@ describe("Firefox launcher", () => {
           )
         }))
 
+      it.effect("ignores commented-out startup preferences", () =>
+        Effect.sync(() => {
+          const commented = `/* Disabled startup settings:
+user_pref("browser.startup.page", 3);
+user_pref("browser.startup.homepage", "https://example.com/");
+*/`
+          assert.deepStrictEqual(FirefoxLauncher.startupPrefsFor("", commented), FirefoxLauncher.startupPagePrefs)
+        }))
+
       it.effect("allows system access only when the launch asks for it", () =>
         Effect.sync(() => {
           assert.notInclude(FirefoxLauncher.argsFor({}, "/p"), "--remote-allow-system-access")

@@ -7,6 +7,7 @@ import { Firefox } from "@usestrider/browser/firefox"
 import * as Effect from "effect/Effect"
 import * as FileSystem from "effect/FileSystem"
 import * as Layer from "effect/Layer"
+import { site } from "./adapter/harness.ts"
 import { firefox } from "./browsers.ts"
 
 const timeout = 60_000
@@ -25,6 +26,21 @@ describe("Firefox launch preferences", () => {
           Effect.provide(Firefox.layer({ executablePath: firefox.executable, prefs })),
           Effect.map((ratio) => assert.strictEqual(ratio, 1.5))
         ), timeout)
+
+      it.effect("keeps a retained homepage's default startup mode", () =>
+        Effect.gen(function*() {
+          const fs = yield* FileSystem.FileSystem
+          const served = yield* site
+          const profile = yield* fs.makeTempDirectoryScoped({ prefix: "strider-firefox-homepage-" })
+          const homepage = `${served.origin}/`
+          // Firefox need not save browser.startup.page when it has its default value, 1.
+          yield* fs.writeFileString(`${profile}/prefs.js`, `user_pref("browser.startup.homepage", "${homepage}");`)
+          yield* Browser.Browser.pipe(
+            Effect.provide(Firefox.layer({ executablePath: firefox.executable, userDataDir: profile }))
+          )
+          // Mode 0 persists past this launch and disables the homepage in later ordinary Firefox launches.
+          assert.notInclude(yield* fs.readFileString(`${profile}/prefs.js`), `user_pref("browser.startup.page", 0);`)
+        }).pipe(Effect.scoped), timeout)
 
       it.effect("keeps a retained profile's session-restore and homepage preferences", () =>
         Effect.gen(function*() {
