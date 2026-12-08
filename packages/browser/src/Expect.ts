@@ -1613,6 +1613,9 @@ const ExpectationFailedTypeId = "~@usestrider/browser/Expect/ExpectationFailed"
  *   deadline of its own fails the expectation with that `Deadline.Timeout`, and a callback that loses its page
  *   fails with `TargetGone`; neither is wrapped here. When the expectation's own deadline passes while a callback
  *   runs, the expectation fails with this error, its observations, and no `handlerFailure`.
+ * - `handlerTrigger` is set when the deadline passed while a locator handler's callback had returned and the
+ *   expectation was waiting for that handler's trigger to be hidden: it names the trigger's locator, and `message`
+ *   says the expectation was waiting for it. A check that ran before then left what it saw in `last`.
  * - `history` contains observed values and diagnostic error entries, with repeats in a row dropped;
  *   `last` is its final entry. For locator expectations, page values must reach Strider before the deadline.
  *   If neither a page value nor a diagnostic error is recorded, `history` is empty and `last` is `Option.none()`.
@@ -1652,6 +1655,7 @@ export class ExpectationFailed extends Schema.TaggedError<ExpectationFailed>(Exp
   "ExpectationFailed",
   {
     handlerFailure: Schema.optional(Reason.LocatorHandlerFailed),
+    handlerTrigger: Schema.optional(Schema.String),
     subject: Schema.String,
     condition: Schema.String,
     last: Schema.Option(Diagnostics.ObservedValue),
@@ -1668,9 +1672,11 @@ export class ExpectationFailed extends Schema.TaggedError<ExpectationFailed>(Exp
 ) {
   readonly [ExpectationFailedTypeId] = ExpectationFailedTypeId
   override get message(): string {
-    return this.handlerFailure === undefined
-      ? `Expected ${this.subject} ${this.condition}`
-      : this.handlerFailure.message
+    if (this.handlerFailure !== undefined) return this.handlerFailure.message
+    const expected = `Expected ${this.subject} ${this.condition}`
+    return this.handlerTrigger === undefined
+      ? expected
+      : `${expected}: a locator handler had run, and the deadline passed waiting for its trigger ${this.handlerTrigger} to be hidden`
   }
 }
 
