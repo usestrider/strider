@@ -111,16 +111,18 @@ as a user gesture, since a browser may refuse focus from a script without one, a
 cross-origin frame. The page sees user activation from that step, and it may outlast the step.
 
 Before `fill`, `clear`, `press`, or `pressSequentially` sends any text or key, the focus must be on the element,
-inside it, or on the editing host or design-mode document it edits in. When it isn't, as for a hidden, inert, or
-disabled element whose check was turned off, the action fails with `WrongElement` and sends nothing, so the input
-never reaches another field:
+inside it, or on the editing host or design-mode document it edits in. For an element in a frame, each document above
+it must also have the focus on the frame that leads to it. When the focus is elsewhere, as for an element with
+`visibility: hidden`, an inert one, or a disabled one whose check was turned off, or when a focus handler moved the
+focus out of the element's frame, the action fails with `WrongElement` and sends nothing, so the input never reaches
+another field. A zero-size element keeps the focus, so it can still be filled with the `visible` check off:
 
 ```ts
 import { Page } from "@usestrider/browser"
 import { Effect } from "effect"
 
 const fillHidden = Effect.fn("fillHidden")(function*(page: Page.Page) {
-  // Fails with WrongElement: a hidden input can't keep the focus
+  // Fails with WrongElement: an input with visibility: hidden can't keep the focus
   yield* page.locator("#hidden-code").fill("1234", { checks: { visible: false } })
 })
 ```
