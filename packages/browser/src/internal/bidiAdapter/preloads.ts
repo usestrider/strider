@@ -11,14 +11,15 @@
  * announcement settles it: listed, it is a tab, and its recording, complete from its announcement, is folded then, so
  * it reaches the model as it would have with its events folded live; not listed, it is a hidden preload, which never
  * reaches the model: its recording is dropped, and only its ids, and its frames' and realms', are kept, so their later
- * events are dropped too. One that ends while held or hidden is forgotten. A real blank tab is a page one round trip
+ * events are dropped too, with the announcements of its window realms while they live. One that ends while held or hidden is forgotten. A real blank tab is a page one round trip
  * later; one Strider creates is the reply's, at once.
  *
  * When Firefox opens a tab with its own new-tab command, the tab takes the preload as it is: the same context, with no
  * event at all. So a hidden preload is adopted once a later tree lists it: the one that settles the window's next
  * preload, which Firefox makes at once, or one a navigation of it away from `about:newtab` asks for, as a preload never
  * makes one. It is built from a snapshot of its own: a sequenced tree rooted at it, and a sequenced `script.getRealms`
- * for each of its frames. What it receives while that is in flight is recorded, and what came after the tree is folded
+ * for each of its frames, or, for a frame whose realms Firefox won't report, as `about:newtab`'s in privileged scope,
+ * the window realms kept alive. What it receives while that is in flight is recorded, and what came after the tree is folded
  * after it, but a realm the snapshot reported. A snapshot has its current state only: a dedicated worker started while
  * it was hidden is missing, as `getRealms` by context reports window realms. A rebuild from the tree adds a held
  * context from that tree, as any other, with the realms `getRealms` reports for each context it adds (`realmsOf`). A
@@ -57,6 +58,11 @@ interface Held {
   /** The context, its frames, and their realms, by BiDi id, so their events are known as its own. */
   readonly contexts: Set<string>
   readonly realms: Set<string>
+  /**
+   * The window realms alive while it is hidden, as announced, by realm: what its snapshot takes for a frame whose
+   * realms Firefox won't report, as a privileged `about:newtab`'s.
+   */
+  readonly live: Map<string, unknown>
   events: Array<Recorded | Deferred>
 }
 
@@ -155,6 +161,7 @@ export const claim = (
       phase: "settling",
       contexts: new Set([info.context]),
       realms: new Set(),
+      live: new Map(),
       events: [event]
     })
     settle()
@@ -168,6 +175,7 @@ export const claim = (
   }
   if (method === "script.realmCreated") held.realms.add(field(params, "realm") as string)
   if (held.phase !== "hidden") held.events.push(event)
+  else alive(held, event)
   // A navigation away from its own page, which a preload never makes: a tab may hold it now
   const url = field(params, "url")
   if (
@@ -175,6 +183,20 @@ export const claim = (
     !announced.has(url)
   ) settle()
   return true
+}
+
+/** Keeps a hidden context's window realms alive as an event announces or ends them. */
+const alive = (held: Held, event: Recorded) => {
+  if (event.method === "script.realmCreated" && field(event.params, "type") === "window") {
+    held.live.set(field(event.params, "realm") as string, event.params)
+  } else if (event.method === "script.realmDestroyed") held.live.delete(field(event.params, "realm") as string)
+}
+
+/** Hides a settling context: its recording is dropped, but for the window realms it leaves alive. */
+const hide = (held: Held) => {
+  held.phase = "hidden"
+  for (const event of held.events) if (!("run" in event)) alive(held, event)
+  held.events = []
 }
 
 /**
@@ -208,7 +230,14 @@ export const park = (state: State, info: BrowsingContext.Info, add: () => void, 
   }
   visit(info)
   // Announced before any tree still to come
-  preloads.held.set(info.context, { at: 0, phase: "settling", contexts, realms: new Set(), events: [{ run: add }] })
+  preloads.held.set(info.context, {
+    at: 0,
+    phase: "settling",
+    contexts,
+    realms: new Set(),
+    live: new Map(),
+    events: [{ run: add }]
+  })
   settle()
   return true
 }
@@ -260,9 +289,22 @@ const snapshot = (state: State, preloads: Preloads, context: string, held: Held)
       )
       const top = tree.result.contexts[0]
       const frames = top === undefined ? [] : flatten(top)
+      // Firefox refuses a privileged context's, as `about:newtab`'s: the realms announced while it was hidden stand in
       const realms = yield* Effect.forEach(
         frames,
-        (frame) => session.sendSequenced(Script.getRealms({ context: frame.context })),
+        (frame) =>
+          session.sendSequenced(Script.getRealms({ context: frame.context })).pipe(
+            Effect.map(({ result }) => result),
+            Effect.catch(() =>
+              Effect.succeed({
+                realms: Array.from(held.live.values()).filter((realm) =>
+                  field(realm, "context") === frame.context
+                ) as Array<
+                  Script.RealmInfo
+                >
+              })
+            )
+          ),
         { concurrency: "unbounded" }
       )
       yield* state.buffer.run(() => {
@@ -273,7 +315,7 @@ const snapshot = (state: State, preloads: Preloads, context: string, held: Held)
           for (const frame of frames) {
             apply(state, "browsingContext.contextCreated", { ...frame, children: null }, tree.received)
           }
-          addRealms(state, realms.map(({ result }) => result), tree.received)
+          addRealms(state, realms, tree.received)
           for (const event of held.events) {
             if ("run" in event) event.run()
             else if (event.received === undefined || event.received > tree.received) {
@@ -317,10 +359,7 @@ export const settle = (state: State, tree: BrowsingContext.GetTreeResult, receiv
   const tabs = new Set(tree.contexts.map((info) => info.context as string))
   for (const [context, held] of Array.from(preloads.held)) {
     if (tabs.has(context)) adopt(state, preloads, context)
-    else if (held.phase === "settling" && held.at < received) {
-      held.phase = "hidden"
-      held.events = []
-    }
+    else if (held.phase === "settling" && held.at < received) hide(held)
   }
 }
 
