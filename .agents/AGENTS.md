@@ -157,22 +157,26 @@ A dispatched run (not the nightly) also measures what the branch adds, with `scr
 request's base (or the `cost_base` input), and runs, `cost_runs` times (5 by default) in each Linux job that has any,
 the new files whole and the new and changed cases by their exact full names, a file at a time, reading the timing
 reporter's snapshots. A case is changed when the diff touches its `it`/`test` call (curried ones such as `it.skipIf(…)(…)`
-and `it.each(…)(…)` included), in its file or in a module the file imports directly or through others, such as a
-shared slice; the call's title and those of the suites around it select it, so a same-named case in another suite
-isn't. A touched call whose own title isn't a literal is listed as not measured. A deleted file's cases count as
+and `it.each(…)(…)` included), found in the file's TypeScript syntax tree, in its file or in a module the file imports
+directly or through others, such as a shared slice; the call's title and those of the suites it's registered in select
+it, so a same-named case in another suite isn't. A suite without a literal title may add any names, and so may the
+suites of a file that imports the module; placeholders match anything only in `each` and `for` titles. A touched call
+whose own title isn't a literal, or a file that can't be parsed, is listed as not measured. A deleted file's cases count as
 removed. It writes one comment on the pull request, marked `<!-- integration-cost -->`, which later runs edit (and
 reduce to one line once nothing changes), and the same report to the job summary. When the plan couldn't be made or
-read, or a job's cases couldn't be listed at both commits, the comment says the cost is unavailable and why, rather
-than that nothing changed. The table gives each case's or file's median
+read, or it found nothing to measure but couldn't list a job's cases at both commits or select every touched case, the
+comment says the cost is unavailable and why, rather than that nothing changed. The table gives each case's or file's median
 and range in seconds per job, how its runs ended (only passed runs are timed), and a changed case's time in the last
 scheduled nightly. The totals give what each job adds as minimum / median / maximum (a changed case counts its
 measured time less its nightly time; removed cases count their nightly time against it), the last scheduled nightly's
 elapsed time for the job and its aggregate file execution, and those plus the addition against 1200 s and 3300 s.
 "Partial" marks a sum that leaves out a case that wasn't measured or whose nightly time is unknown; such a sum, and a
-job whose nightly evidence is incomplete, get "no conclusion" instead of a comparison with the goal. The list at the
+job whose nightly evidence is incomplete, get "no conclusion" instead of a comparison with the goal, and so does every
+total when a job's cases couldn't be listed or a touched case couldn't be selected. The list at the
 end says what couldn't be measured or read. A case run alone can carry setup a full run spreads over others, so read a
 small case's time as an upper bound. It never fails the run. It costs a planning job of about two minutes, and per
-measured job an install and the browser's startup plus the cases' time, `cost_runs` times.
+measured job an install, then `cost_runs` times one Vitest start and browser startup for the new files together and
+one for each file with new or changed cases, plus the cases' time.
 Moving work between jobs must not conceal aggregate growth; preserve all coverage.
 
 Never run bare `pnpm test`: it starts watch mode. Report any check you couldn't run.
