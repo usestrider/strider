@@ -2198,7 +2198,7 @@ export interface Locator extends ReadonlyLocator {
    *   `drag` on the element, `dragenter` and `dragover` where the target's point is, then `drop` there if a
    *   `dragover` handler accepted it, or `dragleave`, and `dragend` on the element. A document without the native
    *   `DataTransfer` and `DragEvent` constructors fails with `Unsupported` before any event is sent.
-   * - The element and the target must be in one document.
+   * - With `html: "synthetic"`, the element and the target must be in one document.
    *
    * **Gotchas**
    *
