@@ -168,6 +168,59 @@ describe("CDP beforeunload refusal", () => {
         ["child", "Runtime.getIsolateId"]
       ])
     }).pipe(Effect.scoped))
+
+  it.effect("does not confirm a refused close through the parent after its iframe session ends", () =>
+    Effect.gen(function*() {
+      let childEnded = false
+      const commands: Array<readonly [string, string]> = []
+      const recordingSession = (key: string): ProtocolClient.Session =>
+        ({
+          ...session,
+          key,
+          send: (command: Protocol.Command<string, unknown, unknown>) =>
+            Effect.suspend(() => {
+              commands.push([key, command.method])
+              return key === "child" && childEnded
+                ? Effect.fail(new Protocol.ProtocolError({ reason: new Protocol.SessionEnded({ why: "detached" }) }))
+                : Effect.succeed(command.method === "Runtime.getIsolateId" ? { id: key } : {})
+            })
+        }) as unknown as ProtocolClient.Session
+      const mainSession = recordingSession("main")
+      const childSession = recordingSession("child")
+      const { state, target, page } = yield* withPage(mainSession)
+      Object.assign(target, { page })
+      const child = { ...target, session: childSession, targetId: "F2", kind: "iframe" as const }
+      const frame = Tree.newFrame({
+        frameId: "F2",
+        id: state.ids.navigable(),
+        page,
+        parent: state.frames.get("T1")!,
+        owner: child
+      })
+      Object.assign(child, { frame })
+      state.frames.set("F2", frame)
+      state.navigables.set(frame.id, frame)
+      state.targets.set(mainSession, target)
+      state.targets.set(childSession, child)
+      state.targetsById.set("F2", child)
+      const handlers = Obligations.register(Kit.handlers<State.Event>())
+      // Chromium reports every dialog on the top-level session; frameId identifies its source renderer.
+      handlers.apply("Page.javascriptDialogOpening", {
+        url: "http://other.test/form",
+        frameId: "F2",
+        type: "beforeunload",
+        message: "",
+        hasBrowserHandler: true
+      }, { state, target, received: 0 })
+      const obligation = Array.from(state.obligations.values())[0]!
+      // Session teardown can precede frame removal. It is not the renderer's beforeunload answer.
+      childEnded = true
+      Targets.ended(state, childSession, new Protocol.SessionEnded({ why: "detached" }))
+      assert.isFalse(frame.removed)
+      assert.strictEqual(frame.owner, target)
+      const result = yield* Effect.exit(Obligations.resolve(state, obligation.id, { _tag: "Dismiss" }))
+      assert.isTrue(Exit.isFailure(result), "a round trip to the parent cannot confirm the child's refusal")
+    }).pipe(Effect.scoped))
 })
 
 describe("CDP viewport diagnostics", () => {
