@@ -152,13 +152,15 @@ export interface Input {
   /**
    * Send the cookie over HTTPS only.
    *
-   * @default false
+   * @default true for a cookie scoped by an `https:` URL, false otherwise
    */
   readonly secure?: boolean | undefined
   /**
-   * Which cross-site requests send the cookie.
+   * Which cross-site requests send the cookie. Left out, the cookie has no SameSite, as one a page sets without
+   * saying, and the browser's own default applies, which differs by browser. `list` reports such a cookie with no
+   * `sameSite`, except on WebKit, which reports `"lax"`.
    *
-   * @default "lax"
+   * @default unset, so the browser's own default applies
    */
   readonly sameSite?: "strict" | "lax" | "none" | undefined
   /**

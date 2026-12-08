@@ -503,10 +503,11 @@ export interface LaunchOptions {
    */
   readonly profile?: LaunchProfile.LaunchProfile | undefined
   /**
-   * A profile directory you own, never deleted. Chromium and Firefox lock it while they run, so two browsers can't
-   * share one. On WebKit, it's the default context's only. Closing `Chromium.layer` or `Firefox.layer` closes the
-   * browser it launched cleanly to preserve recent writes to this profile, stopping it if it does not exit within
-   * five seconds.
+   * A profile directory you own, never deleted. A directory that isn't there is created, with its parents, before
+   * the browser starts, and a relative path is taken from the working directory. Chromium and Firefox lock it while
+   * they run, so two browsers can't share one. On WebKit, it's the default context's only. Closing `Chromium.layer`
+   * or `Firefox.layer` closes the browser it launched cleanly to preserve recent writes to this profile, stopping it
+   * if it does not exit within five seconds.
    *
    * **Gotchas**
    *
@@ -515,6 +516,20 @@ export interface LaunchOptions {
    * when headless, the pointer preferences
    * `ui.primaryPointerCapabilities` and `ui.allPointerCapabilities`, into this directory's `prefs.js`. A
    * later launch in the same directory keeps them, even one that doesn't write them, such as a launch with a window.
+   *
+   * **Example** (Keeping a profile in a directory beside the program)
+   *
+   * ```ts import.meta.vitest
+   * import { NodeServices } from "@effect/platform-node"
+   * import { Chromium } from "@usestrider/browser/chromium"
+   * import { Layer } from "effect"
+   *
+   * // Made at the first launch, with profiles/, if it isn't there
+   * const ChromiumLive = Chromium.layer({
+   *   executablePath: "/usr/bin/chromium",
+   *   userDataDir: "./profiles/ada"
+   * }).pipe(Layer.provide(NodeServices.layer))
+   * ```
    *
    * @default a temporary profile, deleted after the browser exits
    */
@@ -591,15 +606,16 @@ export interface LaunchOptions {
    */
   readonly coreDumps?: boolean | undefined
   /**
-   * Options for the browser's default context, the one its startup page opens in, as `newContext` takes them. They
-   * apply to the startup page and to every page opened in the default context later, for as long as the layer
-   * lasts.
+   * Options for the browser's default context, as `newContext` takes them. They apply to every page opened in the
+   * default context, for as long as the layer lasts, and to the browser's startup page where it has one: Firefox's
+   * and WebKit's first tab, and Chromium's with `startupWindow: true`. A Chromium launch has no startup page by
+   * default, so the options apply to the pages you open in the default context.
    *
    * **Details**
    *
    * The default context belongs to the browser, so closing the layer releases what these options set but never
-   * removes the context. Its startup page then works as a context's page does: dialogs no handler takes are
-   * dismissed, and downloads go to a temporary directory unless `downloads` says otherwise.
+   * removes the context. While it lasts, the default context's pages work as a context's pages do: dialogs no
+   * handler takes are dismissed, and downloads go to a temporary directory unless `downloads` says otherwise.
    *
    * **Gotchas**
    *
@@ -631,8 +647,8 @@ export interface LaunchOptions {
    * const program = Effect.scoped(Effect.gen(function*() {
    *   const browser = yield* Browser.Browser
    *   const context = yield* browser.defaultContext.control
-   *   const [page] = yield* context.pages.waitFor((pages) => pages.length > 0)
-   *   yield* page!.goto("https://intranet.example.com")
+   *   const page = yield* context.newPage
+   *   yield* page.goto("https://intranet.example.com")
    * })).pipe(Effect.provide(ChromiumLive))
    * ```
    *

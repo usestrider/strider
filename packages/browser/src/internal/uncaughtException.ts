@@ -17,6 +17,7 @@ export const { clearHistory, history, next, stream } = EventModule.make<
 >({
   name: "UncaughtException",
   noun: "an uncaught exception",
+  describe: (filter) => Filters.described([Filters.describeText("message", filter?.message)]),
   prepare: (target, filter) => {
     const message = Filters.text(filter?.message)
     return Effect.succeed({

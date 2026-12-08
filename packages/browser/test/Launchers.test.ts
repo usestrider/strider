@@ -25,6 +25,7 @@ import * as Socket from "effect/socket/Socket"
 import * as Stream from "effect/Stream"
 import * as TestClock from "effect/testing/TestClock"
 import { readFile } from "node:fs/promises"
+import { relative as relativePath } from "node:path"
 import { inspect } from "node:util"
 import { vi } from "vitest"
 import * as Adapter from "../src/internal/adapter.ts"
@@ -285,7 +286,12 @@ describe("Chromium launcher", () => {
             return yield* result
           })
         }
-        yield* ChromiumLauncher.launchWithPort({ executablePath, userDataDir: directory, timeout: "1 second" }).pipe(
+        yield* ChromiumLauncher.launchWithPort({
+          startupWindow: true,
+          executablePath,
+          userDataDir: directory,
+          timeout: "1 second"
+        }).pipe(
           Effect.scoped,
           Effect.provideService(FileSystem.FileSystem, publishing),
           Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
@@ -312,12 +318,14 @@ describe("Chromium launcher", () => {
           pathOrDescriptor: "/profile/DevToolsActivePort"
         })
         const failure = yield* ChromiumLauncher.launchWithPort({
+          startupWindow: true,
           executablePath: "/fake/chromium",
           userDataDir: "/profile"
         }).pipe(
           Effect.provideService(FileSystem.FileSystem, {
             ...fs,
             exists: () => Effect.succeed(true),
+            makeDirectory: () => Effect.void,
             readFileString: () => Effect.fail(error)
           }),
           Effect.provideService(
@@ -366,7 +374,9 @@ describe("Chromium launcher", () => {
 
     it.effect("fails with ExecutableNotFound for a path where nothing is, pointing to strider browsers", () =>
       Effect.gen(function*() {
-        const error = yield* ChromiumLauncher.launch({ executablePath: "/nowhere/chrome" }).pipe(Effect.flip)
+        const error = yield* ChromiumLauncher.launch({ startupWindow: true, executablePath: "/nowhere/chrome" }).pipe(
+          Effect.flip
+        )
         assert(error.reason._tag === "ExecutableNotFound")
         assert.deepStrictEqual(error.reason.searched, ["/nowhere/chrome"])
         assert.include(error.reason.hint, "strider browsers")
@@ -401,27 +411,48 @@ describe("Chromium launcher", () => {
 
     it.effect("passes the profile's arguments, then the caller's, then its own", () =>
       Effect.sync(() => {
-        const args = ChromiumLauncher.argsFor({ profile: "concurrent", args: ["--lang=de"] }, "/profile", "pipe")
+        const args = ChromiumLauncher.argsFor(
+          { startupWindow: true, profile: "concurrent", args: ["--lang=de"] },
+          "/profile",
+          "pipe"
+        )
         assert.include(args, "--disable-renderer-backgrounding")
         assert.isBelow(args.indexOf("--no-first-run"), args.indexOf("--lang=de"))
         assert.deepStrictEqual(args.slice(-3), ["--remote-debugging-pipe", "--user-data-dir=/profile", "about:blank"])
         assert.notInclude(
-          ChromiumLauncher.argsFor({ profile: "stock", headless: false }, "/p", "pipe"),
+          ChromiumLauncher.argsFor({ startupWindow: true, profile: "stock", headless: false }, "/p", "pipe"),
           "--no-first-run"
         )
       }))
 
-    it.effect("opens about:blank as the first tab unless an argument of the caller's is a page", () =>
+    it.effect("opens the startup window only when asked, removing it with Chromium's own switch otherwise", () =>
+      Effect.sync(() => {
+        const windowless = ChromiumLauncher.argsFor({ startupWindow: false }, "/p", "pipe")
+        assert.strictEqual(windowless.at(-1), "--no-startup-window")
+        assert.notInclude(windowless, "about:blank")
+        // The caller's own copy of the switch is harmless beside the launch's
+        const twice = ChromiumLauncher.argsFor({ startupWindow: false, args: ["--no-startup-window"] }, "/p", "pipe")
+        assert.strictEqual(twice.at(-1), "--no-startup-window")
+        const windowed = ChromiumLauncher.argsFor({ startupWindow: true }, "/p", "pipe")
+        assert.strictEqual(windowed.at(-1), "about:blank")
+        assert.notInclude(windowed, "--no-startup-window")
+      }))
+
+    it.effect("with the startup window, opens about:blank as the first tab unless an argument of the caller's is a page", () =>
       Effect.sync(() => {
         assert.strictEqual(
-          ChromiumLauncher.argsFor({ args: ["--window-size=800,600"] }, "/p", "pipe").at(-1),
+          ChromiumLauncher.argsFor({ startupWindow: true, args: ["--window-size=800,600"] }, "/p", "pipe").at(-1),
           "about:blank"
         )
-        const args = ChromiumLauncher.argsFor({ args: ["--lang=de", "http://127.0.0.1/"] }, "/p", "pipe")
+        const args = ChromiumLauncher.argsFor(
+          { startupWindow: true, args: ["--lang=de", "http://127.0.0.1/"] },
+          "/p",
+          "pipe"
+        )
         assert.notInclude(args, "about:blank")
         assert.strictEqual(args.at(-1), "--user-data-dir=/p")
         assert.notInclude(
-          ChromiumLauncher.argsFor({ profileArgs: ["file:///start.html"] }, "/p", "pipe"),
+          ChromiumLauncher.argsFor({ startupWindow: true, profileArgs: ["file:///start.html"] }, "/p", "pipe"),
           "about:blank"
         )
       }))
@@ -431,22 +462,29 @@ describe("Chromium launcher", () => {
         const [pointer] = ChromiumLauncher.headlessPointerArgs
         for (const profile of ["automation", "concurrent", "stock"] as const) {
           const args = ChromiumLauncher.argsFor(
-            { profile, args: ["--blink-settings=primaryHoverType=1"] },
+            { startupWindow: true, profile, args: ["--blink-settings=primaryHoverType=1"] },
             "/p",
             "pipe"
           )
           assert.strictEqual(args[args.indexOf("--headless") + 1], pointer, profile)
           assert.isBelow(args.indexOf(pointer!), args.indexOf("--blink-settings=primaryHoverType=1"), profile)
         }
-        assert.notInclude(ChromiumLauncher.argsFor({ headless: false }, "/p", "pipe"), pointer)
+        assert.notInclude(ChromiumLauncher.argsFor({ startupWindow: true, headless: false }, "/p", "pipe"), pointer)
       }))
 
     it.effect("hides infobars in the automation and concurrent profiles, not the stock one", () =>
       Effect.sync(() => {
         for (const profile of ["automation", "concurrent"] as const) {
-          assert.include(ChromiumLauncher.argsFor({ profile }, "/p", "pipe"), "--disable-infobars", profile)
+          assert.include(
+            ChromiumLauncher.argsFor({ startupWindow: true, profile }, "/p", "pipe"),
+            "--disable-infobars",
+            profile
+          )
         }
-        assert.notInclude(ChromiumLauncher.argsFor({ profile: "stock" }, "/p", "pipe"), "--disable-infobars")
+        assert.notInclude(
+          ChromiumLauncher.argsFor({ startupWindow: true, profile: "stock" }, "/p", "pipe"),
+          "--disable-infobars"
+        )
       }))
 
     it.effect("waits for the complete DevToolsActivePort endpoint before connecting", () =>
@@ -464,6 +502,7 @@ describe("Chromium launcher", () => {
         const partialWrites: FileSystem.FileSystem = {
           ...fs,
           exists: (path) => path === "/fake/chromium" ? Effect.succeed(true) : fs.exists(path),
+          makeDirectory: () => Effect.void,
           readFileString: (path, options) =>
             path === "/fake/profile/DevToolsActivePort"
               ? Effect.sync(() => {
@@ -489,6 +528,7 @@ describe("Chromium launcher", () => {
           }))
         )
         const result = yield* ChromiumLauncher.launchWithPort({
+          startupWindow: true,
           executablePath: "/fake/chromium",
           userDataDir: "/fake/profile",
           timeout: "5 seconds"
@@ -521,7 +561,8 @@ describe("Chromium launcher", () => {
         const noEndpoint: FileSystem.FileSystem = {
           ...fs,
           // Nothing is at /fake/profile, so DevToolsActivePort is never readable.
-          exists: (path) => path === "/fake/chromium" ? Effect.succeed(true) : fs.exists(path)
+          exists: (path) => path === "/fake/chromium" ? Effect.succeed(true) : fs.exists(path),
+          makeDirectory: () => Effect.void
         }
         const spawner = ChildProcessSpawner.make(() =>
           Effect.succeed(ChildProcessSpawner.makeHandle({
@@ -539,6 +580,7 @@ describe("Chromium launcher", () => {
           }))
         )
         const result = yield* ChromiumLauncher.launchWithPort({
+          startupWindow: true,
           executablePath: "/fake/chromium",
           userDataDir: "/fake/profile",
           timeout: "200 millis"
@@ -940,6 +982,7 @@ describe("Firefox launcher", () => {
                 Effect.provideService(FileSystem.FileSystem, {
                   ...fs,
                   exists: () => Effect.succeed(true),
+                  makeDirectory: () => Effect.void,
                   readFileString: () => Effect.succeed(""),
                   writeFileString: () => Effect.void
                 }),
@@ -2446,7 +2489,11 @@ describe("Launch profile location and environment", () => {
           ]
         ) {
           // An executable that exists, so the profile is what fails
-          const error = yield* ChromiumLauncher.launch({ executablePath: process.execPath, ...options }).pipe(
+          const error = yield* ChromiumLauncher.launch({
+            startupWindow: true,
+            executablePath: process.execPath,
+            ...options
+          }).pipe(
             Effect.flip
           )
           assert(error.reason._tag === "InvalidInput")
@@ -2468,8 +2515,26 @@ describe("Launch profile location and environment", () => {
           return profile
         }))
         assert.isFalse(yield* fs.exists(profile))
-        // A userDataDir is the caller's, and used as it is
-        assert.strictEqual(yield* Launch.profileDirectory({ userDataDir: "/kept" }, "strider-chromium-"), "/kept")
+        // A userDataDir is the caller's: made with its parents if it's missing, and kept after the scope closes
+        const kept = `${directory}/one/kept`
+        assert.strictEqual(
+          yield* Effect.scoped(Launch.profileDirectory({ userDataDir: kept }, "strider-chromium-")),
+          kept
+        )
+        assert.isTrue(yield* fs.exists(kept))
+        // A relative one is taken from the working directory
+        const relative = `${relativePath(process.cwd(), directory)}/two/kept`
+        assert.strictEqual(
+          yield* Effect.scoped(Launch.profileDirectory({ userDataDir: relative }, "strider-chromium-")),
+          yield* fs.realPath(`${directory}/two/kept`)
+        )
+        // One that can't be made fails before anything starts
+        yield* fs.writeFileString(`${directory}/file`, "")
+        const error = yield* Effect.scoped(
+          Launch.profileDirectory({ userDataDir: `${directory}/file/kept` }, "strider-chromium-")
+        ).pipe(Effect.flip)
+        assert(error.reason._tag === "ConnectionFailed")
+        assert.include(error.reason.hint, "Couldn't create the profile directory")
       }))
 
     const printEnvironment = ["-e", "process.stderr.write(`env ${JSON.stringify(process.env)}\\n`)"]
@@ -2527,17 +2592,26 @@ describe("Launch proxies", () => {
 
   it.effect("gives Chromium the proxy and its bypass list before the caller's arguments, and nothing without one", () =>
     Effect.sync(() => {
+      // Chromium's implicit rules lifted, so link-local goes through the proxy, and loopback listed to stay direct
+      const loopback = "<-loopback>;localhost;*.localhost;localhost.;*.localhost.;127.0.0.0/8;[::1]"
       assert.deepStrictEqual(ChromiumLauncher.proxyArgs(http), [
         "--proxy-server=http://proxy.test:8080",
-        "--proxy-bypass-list=skip.test;.internal"
+        `--proxy-bypass-list=${loopback};skip.test;.internal`
       ])
       assert.deepStrictEqual(ChromiumLauncher.proxyArgs({ ...http, bypass: [] }), [
-        "--proxy-server=http://proxy.test:8080"
+        "--proxy-server=http://proxy.test:8080",
+        `--proxy-bypass-list=${loopback}`
       ])
-      const args = ChromiumLauncher.argsFor({ proxy: http, args: ["--proxy-server=direct://"] }, "/p", "pipe")
+      const args = ChromiumLauncher.argsFor(
+        { startupWindow: true, proxy: http, args: ["--proxy-server=direct://"] },
+        "/p",
+        "pipe"
+      )
       // The caller's own switch comes later, so it wins
       assert.isBelow(args.indexOf("--proxy-server=http://proxy.test:8080"), args.indexOf("--proxy-server=direct://"))
-      assert.isFalse(ChromiumLauncher.argsFor({}, "/p", "pipe").some((arg) => arg.startsWith("--proxy-")))
+      assert.isFalse(
+        ChromiumLauncher.argsFor({ startupWindow: true }, "/p", "pipe").some((arg) => arg.startsWith("--proxy-"))
+      )
     }))
 
   it.effect("gives Firefox's session the proxy with loopback and the bypass list left direct", () =>

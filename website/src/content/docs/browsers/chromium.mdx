@@ -35,13 +35,14 @@ const LikeAUser = Chromium.layer({
 
 - Arguments, in order: the launch profile's switches, `--headless` and a `--blink-settings` for a fine pointer with
   hover (unless [`headless: false`](/docs/installation#backends)), your `args`,
-  `--remote-debugging-pipe`, `--user-data-dir` with a temporary profile, and `about:blank` unless a page is among
-  them. Strider talks over the pipe,
-  with no message size limit and no debugging port, which [the raw protocol](#the-raw-protocol) needs.
+  `--remote-debugging-pipe`, `--user-data-dir` with a temporary profile, and last `--no-startup-window`, so the
+  browser starts with no page. With [`startupWindow: true`](/docs/browsers/performance#chromiums-startup-window), the
+  last is `about:blank` instead, the startup window's first tab, unless a page is among your `args`. Strider talks
+  over the pipe, with no message size limit and no debugging port, which [the raw protocol](#the-raw-protocol) needs.
 - Headless Chromium has no pointing device, so the `--blink-settings` makes a page match `(hover: hover)` and
   `(pointer: fine)`, as it does with a mouse. A `--blink-settings` in your `args` replaces it.
-- A page in `args`, an argument that doesn't start with `-`, opens as the browser's first tab in place of
-  `about:blank`. A switch's value is joined to it with `=`, so it's never read as a page.
+- With `startupWindow: true`, a page in `args`, an argument that doesn't start with `-`, opens as the browser's
+  first tab in place of `about:blank`. A switch's value is joined to it with `=`, so it's never read as a page.
 - `LaunchProfile.automation`, the default, turns off first-run pages, sync, updates, and background networking,
   and enables `CDPScreenshotNewSurface` to request repaint on a new surface for captures. Capture can drive
   rendering and is not guaranteed to be unobservable to the page. It also hides infobars: Chrome for Testing adds an
@@ -123,7 +124,9 @@ const SharedChrome = Layer.unwrap(Effect.gen(function*() {
 })).pipe(Layer.provide(NodeSocket.layerWebSocketConstructor))
 ```
 
-- An HTTP endpoint is read for its WebSocket at `/json/version`. `headers` go with both requests.
+- An HTTP endpoint is read for its WebSocket at `/json/version`, added to the endpoint's path and keeping its
+  query, so `http://host/browser?token=…` is read at `/browser/json/version?token=…`. `headers` go with both
+  requests.
 - That lookup follows the environment's proxy: `HTTP_PROXY` for an `http:` endpoint, `HTTPS_PROXY` for an `https:`
   one through a `CONNECT` tunnel, and the lower-case names first. Hosts `NO_PROXY` lists are asked directly. The
   WebSocket itself is connected to directly.
