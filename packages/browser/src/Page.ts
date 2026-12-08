@@ -1048,7 +1048,8 @@ export interface ReadonlyPage extends ObservedPage, Locator.Queries<Locator.Read
    */
   readonly title: Effect.Effect<string, PageError | Target.TargetGone | Deadline.Timeout>
   /**
-   * The document's serialized HTML, its doctype first.
+   * The document's serialized HTML: each of its top-level nodes in order, such as the doctype, the `<html>` element,
+   * and any comment before or after it.
    *
    * **Details**
    *

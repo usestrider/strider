@@ -152,7 +152,7 @@ export interface Input {
   /**
    * Send the cookie over HTTPS only.
    *
-   * @default false
+   * @default true for a cookie scoped by an `https:` URL, false otherwise
    */
   readonly secure?: boolean | undefined
   /**
