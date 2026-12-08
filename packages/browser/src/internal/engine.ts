@@ -522,7 +522,8 @@ export type Request =
    */
   | { readonly op: "animationsResume"; readonly token: string }
   /**
-   * The document's doctype and HTML. With `includeShadow`, each open shadow root is serialized inside its host as
+   * The document's HTML: each of its child nodes in order, the doctype and any comment or processing instruction
+   * outside the document element included. With `includeShadow`, each open shadow root is serialized inside its host as
    * declarative shadow DOM, a `<template shadowrootmode="open">` before the host's children.
    */
   | { readonly op: "html"; readonly includeShadow?: boolean | undefined }
@@ -814,6 +815,8 @@ export function engine(render: (root: SnapNode) => string) {
     observe: method(IntersectionObserver.prototype, "observe"),
     disconnect: method(IntersectionObserver.prototype, "disconnect")
   }
+  // The element node type, read as the engine loads, so a page that replaces `Node` afterward changes nothing
+  const ELEMENT_NODE = Node.ELEMENT_NODE
   const dom = {
     nodeType: getter(Node.prototype, "nodeType"),
     nodeName: getter(Node.prototype, "nodeName"),
@@ -821,6 +824,8 @@ export function engine(render: (root: SnapNode) => string) {
     parentNode: getter(Node.prototype, "parentNode"),
     parentElement: getter(Node.prototype, "parentElement"),
     childNodes: getter(Node.prototype, "childNodes"),
+    firstChild: getter(Node.prototype, "firstChild"),
+    nextSibling: getter(Node.prototype, "nextSibling"),
     textContent: getter(Node.prototype, "textContent"),
     isConnected: getter(Node.prototype, "isConnected"),
     getRootNode: method(Node.prototype, "getRootNode"),
@@ -2597,7 +2602,7 @@ export function engine(render: (root: SnapNode) => string) {
     const found: Array<Element> = []
     for (let index = 0, length = dom.snapshotLength(result); index < length; index++) {
       const node = dom.snapshotItem(result, index)
-      if (node !== null && dom.nodeType(node) === Node.ELEMENT_NODE) found.push(node as Element)
+      if (node !== null && dom.nodeType(node) === ELEMENT_NODE) found.push(node as Element)
     }
     return found
   }
@@ -5166,14 +5171,25 @@ export function engine(render: (root: SnapNode) => string) {
     }
   }
 
+  /**
+   * The document's child nodes serialized in order: the doctype, and any comment or processing instruction before
+   * or after the document element, as they are, and the document element through `rootHtml`.
+   */
   const html = (includeShadow: boolean): Response => {
-    const type = dom.doctype(document)
-    const doctype = type === null ? "" : dom.serializeToString(xmlSerializer, type)
-    const root = dom.documentElement(document)
-    if (root === null) return { _tag: "Read", value: doctype }
-    if (includeShadow) return { _tag: "Read", value: doctype + withShadow(root) }
+    let value = ""
+    for (let node = dom.firstChild(document); node !== null; node = dom.nextSibling(node)) {
+      value += dom.nodeType(node) === ELEMENT_NODE
+        ? rootHtml(node as Element, includeShadow)
+        : dom.serializeToString(xmlSerializer, node)
+    }
+    return { _tag: "Read", value }
+  }
+
+  /** The document element's HTML, with its open shadow roots when `includeShadow`, and without the library's hosts. */
+  const rootHtml = (root: Element, includeShadow: boolean): string => {
+    if (includeShadow) return withShadow(root)
     const hosts = [overlayHost, maskHost].filter((host): host is Element => host !== null && dom.contains(root, host))
-    if (hosts.length === 0) return { _tag: "Read", value: doctype + dom.outerHTML(root) }
+    if (hosts.length === 0) return dom.outerHTML(root)
     // The library's hosts leave the page's HTML by node, wherever the page moved them: the document element is
     // copied into a document with no browsing context, where nothing upgrades, loads or observes, and each host's
     // copy, found by its path of child indices, is removed before serializing. The page's tree is never touched
@@ -5198,7 +5214,7 @@ export function engine(render: (root: SnapNode) => string) {
       return twin
     })
     for (const twin of twins) remove(twin)
-    return { _tag: "Read", value: doctype + dom.outerHTML(copy) }
+    return dom.outerHTML(copy)
   }
 
   /** Removes a node of a copy from its parent, if it has one. */
@@ -5225,7 +5241,7 @@ export function engine(render: (root: SnapNode) => string) {
         drawnTwins.push(twin)
         return
       }
-      if (dom.nodeType(node) === Node.ELEMENT_NODE) {
+      if (dom.nodeType(node) === ELEMENT_NODE) {
         const open = dom.shadowRoot(node as Element)
         if (open !== null) {
           // A clonable root was copied with its host; any other is attached to the copy and filled here
@@ -5238,7 +5254,9 @@ export function engine(render: (root: SnapNode) => string) {
               clonable: open.clonable,
               serializable: open.serializable
             })
-            for (const child of dom.childNodes(open)) dom.appendChild(twinRoot, dom.importNode(inert, child, true))
+            for (let child = dom.firstChild(open); child !== null; child = dom.nextSibling(child)) {
+              dom.appendChild(twinRoot, dom.importNode(inert, child, true))
+            }
           }
           roots.push(twinRoot)
           walk(open, twinRoot)
@@ -5251,9 +5269,11 @@ export function engine(render: (root: SnapNode) => string) {
           walk(dom.templateContent(node as HTMLTemplateElement), dom.templateContent(twin as HTMLTemplateElement))
         }
       }
-      const children = dom.childNodes(node)
-      const twins = dom.childNodes(twin)
-      for (let index = 0; index < children.length; index++) walk(children[index]!, twins[index]!)
+      for (
+        let child = dom.firstChild(node), childTwin = dom.firstChild(twin);
+        child !== null;
+        child = dom.nextSibling(child), childTwin = dom.nextSibling(childTwin!)
+      ) walk(child, childTwin!)
     }
     walk(root, copy)
     // Every copy is found before any is removed, so one's removal doesn't misalign the walk
