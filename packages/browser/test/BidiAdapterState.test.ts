@@ -291,17 +291,21 @@ describe("BidiAdapter state", () => {
       parent: null
     })
     /**
-     * A state with one page, C1, whose fold's handlers are applied by `event`, and whose `getTree` replies are given
-     * by `tree`, each with the receive sequence number it was received at.
+     * A state with one page, C1, whose fold's handlers are applied by `event`, whose `getTree` replies are given by
+     * `tree`, and whose `script.getRealms` replies by `realms`, each with the receive sequence number it was received at.
      */
     const preloads = Effect.fnUntraced(function*() {
-      const trees: Array<Deferred.Deferred<{ result: BrowsingContext.GetTreeResult; received: number }>> = []
+      const requests: Array<{
+        readonly method: string
+        readonly params: { readonly context?: string }
+        readonly reply: Deferred.Deferred<{ result: unknown; received: number }>
+      }> = []
       const root = {
         key: undefined,
-        sendSequenced: () =>
+        sendSequenced: (command: { readonly method: string; readonly params: { readonly context?: string } }) =>
           Effect.suspend(() => {
-            const reply = Deferred.makeUnsafe<{ result: BrowsingContext.GetTreeResult; received: number }>()
-            trees.push(reply)
+            const reply = Deferred.makeUnsafe<{ result: unknown; received: number }>()
+            requests.push({ method: command.method, params: command.params, reply })
             return Deferred.await(reply)
           }),
         drainObserved: Effect.void
@@ -322,8 +326,9 @@ describe("BidiAdapter state", () => {
         function*(contexts: ReadonlyArray<string | BrowsingContext.Info>, received: number) {
           // The settle the announcement started asks for its tree after the flush
           yield* Effect.yieldNow
-          const reply = trees.shift()
-          assert(reply !== undefined, "no tree was asked for")
+          const at = requests.findIndex((request) => request.method === "browsingContext.getTree")
+          assert(at !== -1, "no tree was asked for")
+          const reply = requests.splice(at, 1)[0]!.reply
           yield* Deferred.succeed(reply, {
             result: { contexts: contexts.map((each) => typeof each === "string" ? info(each) : each) },
             received
@@ -331,16 +336,31 @@ describe("BidiAdapter state", () => {
           yield* Effect.yieldNow
         }
       )
+      const realms = Effect.fnUntraced(
+        function*(byContext: Record<string, ReadonlyArray<Record<string, unknown>>>, received: number) {
+          yield* Effect.yieldNow
+          const asked = requests.filter((request) => request.method === "script.getRealms")
+          assert(asked.length > 0, "no realms were asked for")
+          for (const request of asked) {
+            requests.splice(requests.indexOf(request), 1)
+            yield* Deferred.succeed(request.reply, {
+              result: { realms: byContext[request.params.context!] ?? [] },
+              received
+            })
+          }
+          yield* Effect.yieldNow
+        }
+      )
       const pages = () =>
         world.facts.flatMap((fact) => fact._tag === "PageAdded" ? [fact.url] : []).filter((url) =>
           url !== "about:blank"
         )
-      return { ...world, event, tree, pages }
+      return { ...world, event, tree, realms, pages }
     })
 
     it.effect("hides a preload the tree doesn't list, and adds it once a later tree lists it as a tab", () =>
       Effect.gen(function*() {
-        const { event, pages, state, tree } = yield* preloads()
+        const { event, pages, realms, state, tree } = yield* preloads()
         yield* event("browsingContext.contextCreated", info("P1"), 1)
         assert.isFalse(state.navigables.has("P1"), "a possible preload entered the model before its tree")
         yield* tree(["C1"], 2)
@@ -349,14 +369,17 @@ describe("BidiAdapter state", () => {
         // Firefox's new-tab command makes P1 a tab without an event, and preloads the window's next browser
         yield* event("browsingContext.contextCreated", info("P2"), 4)
         yield* tree(["C1", "P1"], 5)
+        // Adopted from a snapshot of its own
+        yield* tree([info("P1")], 6)
+        yield* realms({}, 7)
         assert.isTrue(state.navigables.has("P1"), "the preload a tab took wasn't added")
         assert.isFalse(state.navigables.has("P2"))
         assert.deepStrictEqual(pages(), ["about:newtab"])
       }))
 
-    it.effect("asks for a tree when a hidden preload navigates away from its own page, and adds it with the navigation", () =>
+    it.effect("asks for a tree when a hidden preload navigates away from its own page, and adds it at its snapshot's document", () =>
       Effect.gen(function*() {
-        const { event, state, tree } = yield* preloads()
+        const { event, realms, state, tree } = yield* preloads()
         yield* event("browsingContext.contextCreated", info("P1"), 1)
         yield* tree(["C1"], 2)
         const navigation = { context: "P1", navigation: "N1", timestamp: 0, url: "https://example.com/" }
@@ -364,6 +387,8 @@ describe("BidiAdapter state", () => {
         assert.isFalse(state.navigables.has("P1"), "a navigation alone added the hidden preload")
         yield* event("browsingContext.navigationCommitted", navigation, 4)
         yield* tree(["C1", "P1"], 5)
+        yield* tree([info("P1", navigation.url)], 6)
+        yield* realms({}, 7)
         assert.strictEqual(state.navigables.get("P1")?.document?.url, navigation.url)
       }))
 
@@ -472,9 +497,9 @@ describe("BidiAdapter state", () => {
         assert.isFalse(state.realms.has("startup-realm"))
       }))
 
-    it.effect("keeps the main realm received while a preload was hidden when a tab takes it", () =>
+    it.effect("adopts the main realm a hidden preload's snapshot reports when a tab takes it", () =>
       Effect.gen(function*() {
-        const { event, state, tree } = yield* preloads()
+        const { event, realms, state, tree } = yield* preloads()
         yield* event("browsingContext.contextCreated", info("P1"), 1)
         yield* tree(["C1"], 2)
         yield* event("script.realmCreated", {
@@ -485,7 +510,43 @@ describe("BidiAdapter state", () => {
         }, 3)
         yield* event("browsingContext.contextCreated", info("P2"), 4)
         yield* tree(["C1", "P1"], 5)
+        yield* tree([info("P1")], 6)
+        // Announced while hidden, so dropped, and reported by the snapshot
+        yield* realms({ P1: [{ realm: "preload-realm", type: "window", context: "P1", origin: "null" }] }, 7)
         assert.isTrue(state.realms.has("preload-realm"), "the adopted tab lost its existing main realm")
+      }))
+
+    it.effect("drops a hidden preload's recording, and adopts it from a snapshot with its realms and later events", () =>
+      Effect.gen(function*() {
+        const { event, realms, state, tree } = yield* preloads()
+        yield* event("browsingContext.contextCreated", info("P1"), 1)
+        // Recorded while it settles, dropped once the tree hides it
+        yield* event("script.realmCreated", { realm: "recorded", type: "window", context: "P1", origin: "null" }, 2)
+        yield* tree(["C1"], 3)
+        yield* event("browsingContext.contextCreated", info("P2"), 4)
+        yield* tree(["C1", "P1"], 5)
+        assert.isFalse(state.navigables.has("P1"), "a hidden preload was adopted before its snapshot")
+        yield* tree([info("P1")], 6)
+        // Received after the snapshot's tree, while its realms are asked for
+        const navigation = { context: "P1", navigation: "N1", timestamp: 0, url: "https://example.com/" }
+        yield* event("browsingContext.navigationStarted", navigation, 7)
+        yield* event("browsingContext.navigationCommitted", navigation, 8)
+        assert.isFalse(state.navigables.has("P1"), "a context was adopted before its snapshot's realms")
+        yield* realms({ P1: [{ realm: "snapshot", type: "window", context: "P1", origin: "null" }] }, 9)
+        assert.isTrue(state.realms.has("snapshot"), "the snapshot's realm wasn't added")
+        assert.isFalse(state.realms.has("recorded"), "a hidden preload's recording was replayed")
+        assert.strictEqual(state.navigables.get("P1")?.document?.url, navigation.url)
+      }))
+
+    it.effect("adds a context first seen in a rebuild's tree with its realms", () =>
+      Effect.gen(function*() {
+        const { realms, state } = yield* preloads()
+        Tree.reconcile(state, { contexts: [info("C1", "about:blank"), info("T1", "https://example.com/")] })
+        yield* state.buffer.flush
+        yield* realms({
+          T1: [{ realm: "rebuilt", type: "window", context: "T1", origin: "https://example.com" }]
+        }, 1)
+        assert.strictEqual(state.realms.get("rebuilt")?.navigable, state.navigables.get("T1"))
       }))
 
     it.effect("does not revive a held frame destroyed after the settle tree was received", () =>
@@ -6103,7 +6164,7 @@ it.effect("delivers a held tab's host-bridge message when its realm is adopted",
     yield* browser.receive({ type: "event", method: "browsingContext.contextCreated", params: info })
     const tree = yield* browser.next
     assert.strictEqual(tree.method, "browsingContext.getTree")
-    yield* browser.receive({ type: "success", id: tree.id, result: { contexts: [] } })
+    // Its realm and message come while its tree is pending
     yield* browser.receive({
       type: "event",
       method: "script.realmCreated",
@@ -6131,15 +6192,13 @@ it.effect("delivers a held tab's host-bridge message when its realm is adopted",
       })
     }
     yield* Deferred.await(barrier)
-    yield* state.buffer.run(() =>
-      Tree.reconcile(state, {
-        contexts: [
-          { ...info, context: fixture.page.bidi } as BrowsingContext.Info,
-          info as BrowsingContext.Info
-        ]
-      })
-    )
-    yield* Effect.yieldNow
+    assert.notInclude(received, "held-message", "a held realm's message was delivered before a tab held it")
+    yield* browser.receive({
+      type: "success",
+      id: tree.id,
+      result: { contexts: [{ ...info, context: fixture.page.bidi }, info] }
+    })
+    for (let turn = 0; turn < 10 && !received.includes("held-message"); turn++) yield* Effect.yieldNow
     assert.include(received, "held-message", "the bridge discarded the message before the recorded realm was adopted")
   }))
 

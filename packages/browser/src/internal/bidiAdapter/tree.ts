@@ -486,12 +486,14 @@ export const addTree = (state: State, info: BrowsingContext.Info, adopted: boole
 /** Rebuilds from a fresh tree: contexts that are gone end, new ones are adopted. */
 export const reconcile = (state: State, tree: BrowsingContext.GetTreeResult) => {
   const seen = new Set<string>()
+  const added: Array<string> = []
   const visit = (info: BrowsingContext.Info) => {
     seen.add(info.context)
-    // A context held as a possible new-tab preload that the tree lists is a tab: its recorded events are folded
-    Preloads.listed(state, info.context)
+    // A context held as a possible new-tab preload that the tree lists is a tab, added from this tree
+    Preloads.forget(state, info.context)
     // A possible blank tab whose creation hasn't answered is held back, with its frames, as its creation event would be
     if (Windows.hold(state, info, true, true)) return
+    if (!state.navigables.has(info.context)) added.push(info.context)
     addNavigable(state, info, true)
     for (const child of info.children ?? []) visit(child)
   }
@@ -512,6 +514,8 @@ export const reconcile = (state: State, tree: BrowsingContext.GetTreeResult) => 
     visit(top)
   }
   for (const info of tree.contexts) visitTree(info)
+  // No event announces the realms of a context the tree adds: each is asked for its own
+  if (added.length > 0) state.buffer.later(Preloads.realmsOf(state, added))
   for (const navigable of Array.from(state.navigables.values())) {
     if (navigable.parent === undefined && !seen.has(navigable.bidi)) {
       removeNavigable(state, navigable, new L1Target.ModelUnavailable({}), "bidi:browsingContext.getTree")

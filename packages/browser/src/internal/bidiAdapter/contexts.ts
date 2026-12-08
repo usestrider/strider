@@ -52,22 +52,16 @@ const settlePreloads = (state: State) =>
     ({ received, result }) => state.buffer.run(() => Preloads.settle(state, result, received))
   )
 
-export const register = (handlers: Kit.Handlers<Event>) =>
-  handlers
+export const register = (handlers: Kit.Handlers<Event>) => {
+  Preloads.register((state, method, params, received) => handlers.apply(method, params, { state, received }))
+  return handlers
     // A context that may be Firefox's hidden new-tab preload is held, its events recorded, until a tree settles it,
     // as only the tree tells a preload from a tab (`preloads.ts`). Strider's own blank tabs are held first
     .guard((method, params, { received, state }) =>
       !(method === "browsingContext.contextCreated" &&
         Windows.hidden(state, (params as BrowsingContext.Info).context)) &&
       !(method === "browsingContext.contextCreated" && Windows.holds(state, params as BrowsingContext.Info)) &&
-      Preloads.claim(
-        state,
-        method,
-        params,
-        received,
-        (event) => handlers.apply(event.method, event.params, { state, received: event.received }),
-        () => state.buffer.later(settlePreloads(state))
-      )
+      Preloads.claim(state, method, params, received, () => state.buffer.later(settlePreloads(state)))
     )
     .on(BrowsingContext.contextCreated, (params, { state }) => {
       if (Windows.hidden(state, params.context)) return
@@ -162,6 +156,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         state.buffer.emit({ _tag: "DownloadEnded", download: download.id, outcome: { _tag: "Canceled" } })
       }
     })
+}
 
 /**
  * Ends a child frame whose window realm ended with no new one, if Firefox no longer lists it. This stands in for
