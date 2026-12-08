@@ -343,6 +343,23 @@ describe("strider start's launch flags", () => {
       assert.deepStrictEqual(spaced?.browserArgs, ["about:blank"])
     }))
 
+  it.effect("keeps the query when attaching to a bare BiDi endpoint", () =>
+    Effect.gen(function*() {
+      const { browser } = yield* Daemon.browserOf({
+        chromium: Option.none(),
+        firefox: Option.none(),
+        webkit: Option.none(),
+        attach: Option.some("ws://localhost:9222?token=t"),
+        browserArgs: [],
+        headed: false
+      })
+      assert.deepStrictEqual(browser, {
+        _tag: "Attach",
+        backend: "bidi",
+        endpoint: "ws://localhost:9222/session?token=t"
+      })
+    }))
+
   it.effect("launches with the arguments and window it was given, and adds nothing when none were", () =>
     Effect.gen(function*() {
       const none = { chromium: Option.none(), firefox: Option.none(), webkit: Option.none(), attach: Option.none() }

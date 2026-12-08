@@ -19,6 +19,7 @@ import * as FileSystem from "effect/FileSystem"
 import * as Layer from "effect/Layer"
 import * as Stream from "effect/Stream"
 import * as Tracer from "effect/Tracer"
+import * as path from "node:path"
 import * as Adapter from "../../src/internal/adapter.ts"
 import * as BidiAdapter from "../../src/internal/bidiAdapter.ts"
 import * as BidiWire from "../../src/internal/bidiWire.ts"
@@ -191,6 +192,21 @@ describe("Firefox over WebDriver BiDi", () => {
           assert.strictEqual(error.reason._tag, "Rejected")
           assert.strictEqual(Adapter.protocolError(error).reason._tag, "Protocol", error.message)
         }), timeout)
+
+      it.effect(
+        "creates a missing profile directory, nested and relative to the working directory",
+        () =>
+          Effect.gen(function*() {
+            const fs = yield* FileSystem.FileSystem
+            const parent = yield* fs.makeTempDirectoryScoped({ prefix: "strider-firefox-missing-" })
+            const profile = path.relative(process.cwd(), path.join(parent, "one", "two"))
+            const { transport } = yield* FirefoxLauncher.launch({ executablePath: executable, userDataDir: profile })
+            const bidi = yield* BidiConnection.make(transport)
+            yield* Session.new_({ capabilities: {} }).pipe(Protocol.on(bidi.session))
+            assert.isTrue(yield* fs.exists(path.join(parent, "one", "two", "user.js")))
+          }).pipe(Effect.scoped),
+        timeout
+      )
 
       it.effect("classifies Firefox's error replies with every row of BiDi's table", () =>
         Effect.gen(function*() {

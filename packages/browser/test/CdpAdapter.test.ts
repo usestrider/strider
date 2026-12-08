@@ -1593,7 +1593,8 @@ describe("CDP adapter redirect headers", () => {
 
 // A script a declaration installs, not the folder watch every page and frame target gets in the utility world
 const declaredScript = (command: Sent) =>
-  command.method === "Page.addScriptToEvaluateOnNewDocument" && command.params?.worldName !== "__strider_utility__"
+  command.method === "Page.addScriptToEvaluateOnNewDocument" &&
+  !String(command.params?.worldName).startsWith("__strider_utility__")
 
 const metrics = {
   cssLayoutViewport: { pageX: 0, pageY: 0, clientWidth: 800, clientHeight: 600 },
