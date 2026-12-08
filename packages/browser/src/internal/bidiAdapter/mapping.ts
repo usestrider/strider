@@ -26,16 +26,16 @@ const destinations: Readonly<Record<string, NetworkRequest.ResourceType>> = {
   manifest: "manifest"
 }
 
+const hasHeader = (request: Network.RequestData, name: string, value: string): boolean =>
+  request.headers.some((header) =>
+    header.name.toLowerCase() === name && header.value.type === "string" && header.value.value === value
+  )
+
 export const resourceType = (request: Network.RequestData): NetworkRequest.ResourceType => {
   const known = destinations[request.destination]
   if (known !== undefined) return known
   // A WebSocket's handshake has no destination or initiator type; Firefox names its fetch mode in this header
-  if (
-    request.headers.some((header) =>
-      header.name.toLowerCase() === "sec-fetch-mode" && header.value.type === "string" &&
-      header.value.value === "websocket"
-    )
-  ) return "webSocket"
+  if (hasHeader(request, "sec-fetch-mode", "websocket")) return "webSocket"
   switch (request.initiatorType) {
     case "fetch":
       return "fetch"
@@ -43,8 +43,10 @@ export const resourceType = (request: Network.RequestData): NetworkRequest.Resou
       return "xhr"
     case "beacon":
       return "ping"
+    // An EventSource's request has no destination or initiator type either; the browser sets this Accept header on
+    // it. A fetch() that sets the same header keeps its own initiator type, so it is classified above
     default:
-      return "other"
+      return hasHeader(request, "accept", "text/event-stream") ? "eventSource" : "other"
   }
 }
 
