@@ -1958,6 +1958,37 @@ export const declarations = (
           }))
         }), timeout)
 
+      it.effect("runs an init script in a same-origin iframe's loaded document, which reads its own URL", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            const ownRun = yield* fullySupports("initScripts.reusedWindow")
+            // Each run records the URL it read on the window, which a same-origin first document keeps from the
+            // frame's initial blank one, and marks the document it ran in, which is the loaded document's own
+            yield* page.addInitScript({
+              source: "(window.initRuns ??= []).push(document.URL); document.initRan = true"
+            })
+            const child =
+              `<script>parent.postMessage(JSON.stringify({ url: location.href, runs: window.initRuns ?? [], ran: document.initRan === true }), '*')</script>`
+            const [report] = (yield* run(
+              page,
+              origin,
+              `await new Promise((resolve) => { if (messages.length >= 1) return resolve(); addEventListener('message', () => resolve()) }); return window.messages`,
+              `<script>window.messages = []; addEventListener('message', (e) => messages.push(e.data))</script><iframe src="${
+                fixtureUrl(origin, child)
+              }"></iframe>`
+            )) as [string]
+            const { ran, runs, url } = JSON.parse(report) as { url: string; runs: Array<string>; ran: boolean }
+            assert.isNotEmpty(runs, "the script ran in the frame's window")
+            // Where the loaded document keeps its initial blank window and the backend runs the script only in a
+            // new one, the run it has is the blank document's
+            if (ownRun) {
+              assert.deepStrictEqual({ lastRun: runs.at(-1), ran }, { lastRun: url, ran: true }, JSON.stringify(runs))
+            }
+          }))
+        }), timeout)
+
       it.effect("stops a dependent once its dependency is removed, and refuses one already gone", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
