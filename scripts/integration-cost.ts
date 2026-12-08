@@ -26,6 +26,7 @@ import {
 import { tmpdir } from "node:os"
 import { dirname, join, relative, resolve } from "node:path"
 import { pathToFileURL } from "node:url"
+import { parseAst } from "rolldown/parseAst"
 import { fetchEvidence, jobs, type Snapshot, summarize } from "./integration-budget.ts"
 
 export type Job = typeof jobs[number]
@@ -85,107 +86,24 @@ export function changedLines(diff: string): Map<string, Array<[number, number]>>
   return result
 }
 
-// After these, a `/` starts a regular expression rather than dividing
-const beforeRegex =
-  /(?:^|[(,=:[!&|?{};+\-*%<>~^]|\b(?:return|typeof|case|do|else|in|of|new|delete|void|throw|yield|await))\s*$/
-
-/** The source with strings, templates, regular expressions and comments blanked, newlines kept, for matching brackets. */
-const blank = (source: string): string => {
-  const out = source.split("")
-  const braces: Array<number> = [] // brace depth at each open template substitution
-  let depth = 0
-  let i = 0
-  const clear = (from: number, to: number) => {
-    for (let k = from; k < to; k++) if (out[k] !== "\n") out[k] = " "
-  }
-  const template = () => {
-    const start = i++
-    while (i < source.length) {
-      if (source[i] === "\\") i += 2
-      else if (source[i] === "`") {
-        i++
-        clear(start, i)
-        return
-      } else if (source[i] === "$" && source[i + 1] === "{") {
-        clear(start, i + 2)
-        braces.push(depth++)
-        i += 2
-        return
-      } else i++
-    }
-    clear(start, i)
-  }
-  while (i < source.length) {
-    const c = source[i]!
-    if (c === "/" && source[i + 1] === "/") {
-      const end = source.indexOf("\n", i)
-      clear(i, end === -1 ? source.length : end)
-      i = end === -1 ? source.length : end
-    } else if (c === "/" && source[i + 1] === "*") {
-      const end = source.indexOf("*/", i + 2)
-      clear(i, end === -1 ? source.length : end + 2)
-      i = end === -1 ? source.length : end + 2
-    } else if (c === "/" && beforeRegex.test(out.slice(Math.max(0, i - 40), i).join(""))) {
-      const start = i++
-      let inClass = false
-      while (i < source.length && source[i] !== "\n" && (inClass || source[i] !== "/")) {
-        if (source[i] === "\\") i++
-        else if (source[i] === "[") inClass = true
-        else if (source[i] === "]") inClass = false
-        i++
-      }
-      i++
-      while (/\w/.test(source[i] ?? "")) i++
-      clear(start, i)
-    } else if (c === "\"" || c === "'") {
-      const start = i++
-      while (i < source.length && source[i] !== c && source[i] !== "\n") i += source[i] === "\\" ? 2 : 1
-      clear(start, ++i)
-    } else if (c === "`") template()
-    else if (c === "{") {
-      depth++
-      i++
-    } else if (c === "}") {
-      depth--
-      if (braces.length > 0 && braces.at(-1) === depth) {
-        braces.pop()
-        out[i] = " "
-        template() // the rest of the template literal, from this brace
-      } else i++
-    } else i++
-  }
-  return out.join("")
-}
-
 const escape = (text: string) => text.replaceAll(/[.*+?^${}()|[\]\\]/g, "\\$&")
 
-/**
- * A registration's title as a pattern source: its literal text, with `.+` for template substitutions and the
- * placeholders `each` fills (`%s`, `$name`).
- */
-const title = (source: string, at: number): string | undefined => {
-  const quote = source[at]
-  let i = at + 1
-  let text = ""
-  while (i < source.length && source[i] !== quote) {
-    if (source[i] === "\\") {
-      text += escape(source[i + 1] ?? "")
-      i += 2
-    } else if (quote === "`" && source[i] === "$" && source[i + 1] === "{") {
-      let depth = 0
-      for (i += 2; i < source.length && !(source[i] === "}" && depth === 0); i++) {
-        if (source[i] === "{") depth++
-        if (source[i] === "}") depth--
-      }
-      text += ".+"
-      i++
-    } else if (/^(?:%[sdifjoOp#]|\$\w+)/.test(source.slice(i))) {
-      const placeholder = /^(?:%[sdifjoOp#]|\$\w+)/.exec(source.slice(i))![0]
-      text += ".+"
-      i += placeholder.length
-    } else text += escape(source[i++]!)
+// The placeholders Vitest fills in an `each` or `for` title, each of which may render empty
+const placeholder = /%[sdifjoOp#$]|\$[\w.]+/g
+
+/** Literal title text as a pattern source, with `each`'s placeholders, when it fills them, matching anything. */
+const titleText = (text: string, interpolated: boolean): string =>
+  interpolated
+    ? text.split("%%").map((part) => part.split(placeholder).map(escape).join(".*")).join("%")
+    : escape(text)
+
+/** A registration's title as a pattern source, when it's a literal: a string, or a template with `.+` for each substitution. */
+const titleOf = (node: Node | undefined, interpolated: boolean): string | undefined => {
+  if (node?.type === "Literal" && typeof node.value === "string") return titleText(node.value, interpolated)
+  if (node?.type === "TemplateLiteral" && node.quasis.every((q) => q.value.cooked != null)) {
+    return node.quasis.map((q) => titleText(q.value.cooked!, interpolated)).join(".+")
   }
-  return i < source.length ? text : undefined
+  return undefined
 }
 
 /** A test or suite registration in a file: its lines, and its title as a pattern source when it's a literal. */
@@ -194,68 +112,127 @@ export interface TestCall {
   start: number
   end: number
   title: string | undefined
+  /** The suites the call is registered in, outermost first. */
+  suites: Array<TestCall>
+}
+
+type Node = ReturnType<typeof parseAst>["body"][number] | Expression
+type Expression = Extract<ReturnType<typeof parseAst>["body"][number], { type: "ExpressionStatement" }>["expression"]
+
+/**
+ * A call's registration, read from its callee: `it`, `test`, `describe`, `suite` or `layer`, with any members and
+ * curried calls (`it.effect`, `it.skipIf(…)(…)`, `it.each(…)(…)`, `layer(…)(…)`).
+ */
+const registration = (call: Expression & { type: "CallExpression" }) => {
+  const members: Array<string> = []
+  let callee: Expression = call.callee as Expression
+  for (;;) {
+    if (callee.type === "CallExpression") callee = callee.callee as Expression
+    else if (callee.type === "MemberExpression" && !callee.computed && callee.property.type === "Identifier") {
+      members.unshift(callee.property.name)
+      callee = callee.object as Expression
+    } else break
+  }
+  if (callee.type !== "Identifier" || !["it", "test", "describe", "suite", "layer"].includes(callee.name)) return
+  if (members.includes("extend") || members.includes("scoped")) return
+  const suite = ["describe", "suite", "layer"].includes(callee.name) || members.some((m) => m === "describe" || m === "layer")
+  return { suite, interpolated: members.some((m) => m === "each" || m === "for") }
 }
 
 /**
- * The registrations in a source file (`it`, `test`, `it.effect`, `describe`, `it.layer(…)`, and curried ones such as
- * `it.skipIf(…)(…)` or `it.each(…)(…)`), found by their callee and matched to their last closing parenthesis.
+ * The registrations in a source file, found in its syntax tree: each one's lines span its whole curried chain, and its
+ * suites are the registrations it's nested in.
  */
 export function testCalls(source: string): Array<TestCall> {
-  const code = blank(source)
-  const lineAt = (offset: number) => source.slice(0, offset).split("\n").length
-  const close = (open: number) => {
-    let depth = 0
-    for (let k = open; k < code.length; k++) {
-      if (code[k] === "(") depth++
-      else if (code[k] === ")" && --depth === 0) return k
+  const ast = parseAst(source, { lang: "ts" })
+  const starts = [0]
+  for (let i = source.indexOf("\n"); i !== -1; i = source.indexOf("\n", i + 1)) starts.push(i + 1)
+  const lineAt = (offset: number) => {
+    let low = 0
+    let high = starts.length - 1
+    while (low < high) {
+      const middle = (low + high + 1) >> 1
+      if (starts[middle]! <= offset) low = middle
+      else high = middle - 1
     }
-    return code.length
+    return low + 1
   }
   const calls: Array<TestCall> = []
-  for (const match of code.matchAll(/(?<![\w.$])(it|test|describe|suite|layer)((?:\.\w+)*)\s*\(/g)) {
-    // The arguments are the last call's of a curried chain: `it.skipIf(c)("title", …)`
-    let open = match.index + match[0].length - 1
-    let end = close(open)
-    for (let next = /^\s*\(/.exec(code.slice(end + 1)); next; next = /^\s*\(/.exec(code.slice(end + 1))) {
-      open = end + next[0].length
-      end = close(open)
+  const visit = (node: unknown, suites: Array<TestCall>, curried: boolean): void => {
+    if (Array.isArray(node)) {
+      for (const child of node) visit(child, suites, false)
+      return
     }
-    const first = /^\s*/.exec(source.slice(open + 1))![0].length + open + 1
-    const suite = ["describe", "suite", "layer"].includes(match[1]!) || /\.(?:describe|layer)\b/.test(match[2]!)
-    calls.push({
-      kind: suite ? "suite" : "test",
-      start: lineAt(match.index),
-      end: lineAt(end),
-      title: "\"'`".includes(source[first] ?? "") ? title(source, first) : undefined
-    })
+    if (node === null || typeof node !== "object" || typeof (node as { type?: unknown }).type !== "string") return
+    const n = node as Expression & { start: number; end: number }
+    let inner = suites
+    // Only the outermost call of a curried chain registers; its callee's calls are the chain
+    if (n.type === "CallExpression" && !curried) {
+      const found = registration(n)
+      if (found) {
+        const call: TestCall = {
+          kind: found.suite ? "suite" : "test",
+          start: lineAt(n.start),
+          end: lineAt(n.end - 1),
+          title: titleOf(n.arguments[0] as Node | undefined, found.interpolated),
+          suites
+        }
+        calls.push(call)
+        if (call.kind === "suite") inner = [...suites, call]
+      }
+    }
+    for (const [key, child] of Object.entries(n)) {
+      if (key === "callee" && n.type === "CallExpression") visit(child, suites, true)
+      else visit(child, key === "arguments" ? inner : suites, false)
+    }
   }
-  return calls
+  visit(ast.body, [], false)
+  return calls.sort((a, b) => a.start - b.start || b.end - a.end)
 }
 
-/** The relative imports of a module, resolved against its file. */
+/** The relative imports and re-exports of a module, resolved against its file. */
 export function imports(file: string, source: string): Array<string> {
-  const code = source.replaceAll(/\/\*[\s\S]*?\*\//g, "")
-  return Array.from(
-    code.matchAll(/(?:^|\n)\s*(?:import|export)\b[^"'`;]*?(?:from\s*)?["'](\.{1,2}\/[^"']+)["']/g),
-    (m) => join(dirname(file), m[1]!)
+  let ast: ReturnType<typeof parseAst>
+  try {
+    ast = parseAst(source, { lang: "ts" })
+  } catch {
+    return []
+  }
+  return ast.body.flatMap((statement) =>
+    (statement.type === "ImportDeclaration" || statement.type === "ExportAllDeclaration" ||
+        statement.type === "ExportNamedDeclaration") &&
+      typeof statement.source?.value === "string" && /^\.{1,2}\//.test(statement.source.value)
+      ? [join(dirname(file), statement.source.value)]
+      : []
   )
 }
 
+// Room for the suites of a file that imports the module, which the module can't see
+const outside = "^(?:.+ > )?"
+
 /**
- * Which test calls a diff touches in each changed file, as patterns of the cases' full names: the call's title after
- * the titles of the suites around it in the file, with room for suites outside it or without a literal title.
- * `untitled` are the touched calls whose own title isn't a literal.
+ * Which test calls a diff touches in each changed file, as patterns of the cases' full names: the titles of the suites
+ * it's registered in within the file, then its own, after any names of suites outside the file. A suite without a literal title (`layer(…)
+ * ((it) => …)`, `describe(name, …)`) may add any names, or none. `untitled` are the touched calls whose own title isn't
+ * a literal, and `unparsed` the changed files that couldn't be parsed.
  */
 export function touchedCalls(
   diff: Map<string, Array<[number, number]>>,
   read: (file: string) => string | undefined
-): { titles: Map<string, Array<RegExp>>; untitled: Array<string> } {
+): { titles: Map<string, Array<RegExp>>; untitled: Array<string>; unparsed: Array<string> } {
   const titles = new Map<string, Array<RegExp>>()
   const untitled: Array<string> = []
+  const unparsed: Array<string> = []
   for (const [file, ranges] of diff) {
     const source = read(file)
     if (source === undefined || !/\.[cm]?[jt]s$/.test(file)) continue
-    const calls = testCalls(source)
+    let calls: Array<TestCall>
+    try {
+      calls = testCalls(source)
+    } catch {
+      unparsed.push(file)
+      continue
+    }
     const within = (inner: TestCall, outer: TestCall) =>
       outer !== inner && outer.start <= inner.start && outer.end >= inner.end
     const touched = calls.filter((call) =>
@@ -267,20 +244,17 @@ export function touchedCalls(
         untitled.push(`${file}:${call.start}`)
         continue
       }
-      // A suite without a literal title (`layer(…)((it) => …)`, `describe(name, …)`) is left to the gap the pattern
-      // allows between the titles it knows
-      const chain = [...calls.filter((outer) => within(call, outer) && outer.title !== undefined), call]
-      const pattern = new RegExp(`(?:^| > )${chain.map((c) => c.title).join(" > (?:.+ > )?")}$`)
-      titles.set(file, [...(titles.get(file) ?? []), pattern])
+      const chain = call.suites.map((suite) => suite.title === undefined ? "(?:.+ > )?" : `${suite.title} > `)
+      titles.set(file, [...(titles.get(file) ?? []), new RegExp(`${outside}${chain.join("")}${call.title}$`)])
     }
   }
-  return { titles, untitled }
+  return { titles, untitled, unparsed }
 }
 
 /**
  * The plan's targets and removed cases: a file the base doesn't list is measured whole, a case it doesn't list is new,
  * and a case whose full name matches a touched test call in its own file, or in any module the file imports, directly
- * or through others, is changed.
+ * or through others, under the file's suites, is changed.
  */
 export function select(
   head: Array<Listed>,
@@ -299,7 +273,18 @@ export function select(
     if (!patterns.has(file)) {
       const seen = new Set([file])
       for (const module of seen) for (const next of importsOf(module)) seen.add(next)
-      patterns.set(file, Array.from(seen).flatMap((module) => touched.get(module) ?? []))
+      // Only a module the file imports can be registered in suites outside it, so the file's own patterns lose the
+      // names they allow before its suites
+      patterns.set(
+        file,
+        Array.from(seen).flatMap((module) =>
+          (touched.get(module) ?? []).map((pattern) =>
+            module === file && pattern.source.startsWith(outside)
+              ? new RegExp(`^${pattern.source.slice(outside.length)}`, pattern.flags)
+              : pattern
+          )
+        )
+      )
     }
     return patterns.get(file)!
   }

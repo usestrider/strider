@@ -208,6 +208,9 @@ importers:
       oxlint:
         specifier: ^1.89.0
         version: 1.89.0
+      rolldown:
+        specifier: 1.2.14
+        version: 1.2.14
       tstyche:
         specifier: ^7.2.5
         version: 7.2.5(typescript@7.0.2)
