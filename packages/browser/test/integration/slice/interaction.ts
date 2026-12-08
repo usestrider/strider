@@ -3479,7 +3479,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             )
             yield* Effect.scoped(Effect.gen(function*() {
               const page = yield* newPage
-              yield* page.goto(url)
+              yield* page.goto(url, { waitUntil: "load" })
               yield* page.locator("#other").fill("other")
               yield* page.locator("#target").fill("new")
               assert.deepStrictEqual({
@@ -3733,7 +3733,9 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           </script>`
             )
             const page = yield* newPage
-            yield* page.goto(fixtureUrl(origin, `<input id="other" value="safe"><iframe src="${child}"></iframe>`))
+            yield* page.goto(fixtureUrl(origin, `<input id="other" value="safe"><iframe src="${child}"></iframe>`), {
+              waitUntil: "load"
+            })
             const target = page.frame(page.locator("iframe")).locator("#target")
             const exit = yield* target.fill("new").pipe(Deadline.within("2 seconds"), Effect.exit)
             assert.strictEqual(yield* page.evaluateInMainWorld(() => document.body.dataset.beforeInput), "seen")
@@ -3751,7 +3753,9 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             const child = fixtureUrl(crossSite, `<p id="target">old</p><script>document.designMode="on";</script>`)
             yield* Effect.scoped(Effect.gen(function*() {
               const page = yield* newPage
-              yield* page.goto(fixtureUrl(origin, `<input id="other" value="other"><iframe src="${child}"></iframe>`))
+              yield* page.goto(fixtureUrl(origin, `<input id="other" value="other"><iframe src="${child}"></iframe>`), {
+                waitUntil: "load"
+              })
               yield* page.activate
               const target = page.frame(page.locator("iframe")).locator("#target")
               assert(target instanceof LocatorImpl)
@@ -3801,7 +3805,9 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             const child = fixtureUrl(origin, `<p id="target">old</p><script>document.designMode="on";</script>`)
             yield* Effect.scoped(Effect.gen(function*() {
               const page = yield* newPage
-              yield* page.goto(fixtureUrl(origin, `<input id="other" value="other"><iframe src="${child}"></iframe>`))
+              yield* page.goto(fixtureUrl(origin, `<input id="other" value="other"><iframe src="${child}"></iframe>`), {
+                waitUntil: "load"
+              })
               const target = page.frame(page.locator("iframe")).locator("#target")
               assert(target instanceof LocatorImpl)
               const adapter = target.owner.runtime.model.adapter
@@ -3883,7 +3889,9 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             const child = fixtureUrl(origin, `<p id="target">old</p><script>document.designMode="on";</script>`)
             yield* Effect.scoped(Effect.gen(function*() {
               const page = yield* newPage
-              yield* page.goto(fixtureUrl(origin, `<input id="other" value="other"><iframe src="${child}"></iframe>`))
+              yield* page.goto(fixtureUrl(origin, `<input id="other" value="other"><iframe src="${child}"></iframe>`), {
+                waitUntil: "load"
+              })
               const target = page.frame(page.locator("iframe")).locator("#target")
               assert(target instanceof LocatorImpl)
               const adapter = target.owner.runtime.model.adapter
@@ -3946,7 +3954,9 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             )
             yield* Effect.scoped(Effect.gen(function*() {
               const page = yield* newPage
-              yield* page.goto(fixtureUrl(origin, `<input id="other" value="other"><iframe src="${child}"></iframe>`))
+              yield* page.goto(fixtureUrl(origin, `<input id="other" value="other"><iframe src="${child}"></iframe>`), {
+                waitUntil: "load"
+              })
               yield* page.activate
               const frame = page.frame(page.locator("iframe"))
               const target = frame.locator("#target")
@@ -4041,7 +4051,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           )
           yield* Effect.scoped(Effect.gen(function*() {
             const page = yield* newPage
-            yield* page.goto(url)
+            yield* page.goto(url, { waitUntil: "load" })
             yield* page.activate
             const frame = page.frame(page.locator("iframe"))
             const result = yield* frame.locator("#target").fill("new").pipe(Deadline.within("2 seconds"), Effect.result)
@@ -4148,7 +4158,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           )
           yield* Effect.scoped(Effect.gen(function*() {
             const page = yield* newPage
-            yield* page.goto(url)
+            yield* page.goto(url, { waitUntil: "load" })
             yield* page.locator("#parent").fill("parent")
             const frame = page.frame(page.locator("iframe"))
             yield* frame.locator("#target").fill("new")
