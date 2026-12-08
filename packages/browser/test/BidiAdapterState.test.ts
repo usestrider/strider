@@ -311,6 +311,8 @@ describe("BidiAdapter state", () => {
       Contexts.register(handlers)
       Navigation.register(handlers)
       Evaluation.register(handlers)
+      Network.register(handlers)
+      Obligations.register(handlers)
       const event = (method: string, params: unknown, received: number) =>
         Effect.suspend(() => {
           handlers.apply(method, params, { state: world.state, received })
@@ -517,6 +519,99 @@ describe("BidiAdapter state", () => {
         yield* event("browsingContext.contextDestroyed", info("T1"), 3)
         yield* tree(["C1", "T1"], 2)
         assert.isFalse(state.navigables.has("T1"))
+      }))
+
+    it.effect("replays held network, console and prompt events exactly once", () =>
+      Effect.gen(function*() {
+        const { event, state, tree, facts } = yield* preloads()
+        yield* event("browsingContext.contextCreated", info("P1"), 1)
+        yield* event("script.realmCreated", {
+          realm: "held-main",
+          type: "window",
+          context: "P1",
+          origin: "null"
+        }, 2)
+        yield* event("network.beforeRequestSent", {
+          context: "P1",
+          navigation: null,
+          timestamp: 0,
+          redirectCount: 0,
+          isBlocked: false,
+          request: { request: "held-request", url: "https://example.com/", method: "GET", headers: [], bodySize: 0 }
+        }, 3)
+        yield* event("log.entryAdded", {
+          type: "console",
+          method: "log",
+          level: "info",
+          text: "held-log",
+          args: [],
+          timestamp: 0,
+          source: { context: "P1", realm: "held-main" }
+        }, 4)
+        yield* event("browsingContext.userPromptOpened", {
+          context: "P1",
+          type: "alert",
+          message: "held-prompt",
+          defaultValue: ""
+        }, 5)
+        const selected = () =>
+          facts.filter((fact) => ["RequestSent", "ConsoleMessage", "ObligationOpened"].includes(fact._tag))
+        assert.isEmpty(selected())
+        yield* tree(["C1", "P1"], 6)
+        assert.deepStrictEqual(selected().map((fact) => fact._tag), [
+          "RequestSent",
+          "ConsoleMessage",
+          "ObligationOpened"
+        ])
+        Tree.reconcile(state, { contexts: [info("C1", "about:blank"), info("P1")] })
+        assert.strictEqual(selected().length, 3)
+      }))
+
+    it.effect("holds a dedicated worker until its recorded owner is adopted", () =>
+      Effect.gen(function*() {
+        const { event, state, tree } = yield* preloads()
+        yield* event("browsingContext.contextCreated", info("P1"), 1)
+        yield* event("script.realmCreated", {
+          realm: "held-main",
+          type: "window",
+          context: "P1",
+          origin: "https://example.com"
+        }, 2)
+        yield* event("script.realmCreated", {
+          realm: "held-worker",
+          type: "dedicated-worker",
+          owners: ["held-main"],
+          origin: "https://example.com/worker.js"
+        }, 3)
+        assert.isFalse(state.realms.has("held-worker"), "the worker escaped before its page was adopted")
+        yield* tree(["C1", "P1"], 4)
+        const worker = state.realms.get("held-worker")!
+        assert.strictEqual(worker.owner, state.realms.get("held-main"))
+        assert.strictEqual(state.workerPages.get(worker), state.navigables.get("P1"))
+      }))
+
+    it.effect("records a held page's blank frame while an internal blank tab is being created", () =>
+      Effect.gen(function*() {
+        const { event, state, tree } = yield* preloads()
+        yield* event("browsingContext.contextCreated", info("P1"), 1)
+        Windows.of(state).pending = 1
+        yield* event("browsingContext.contextCreated", {
+          ...info("F1", "about:blank"),
+          parent: "P1"
+        }, 2)
+        Windows.of(state).pending = 0
+        yield* tree(["C1", "P1"], 3)
+        assert.isTrue(state.navigables.has("F1"), "the pending internal tab bypassed recording of the frame")
+      }))
+
+    it.effect("uses the resync tree's current document when adopting a recorded context", () =>
+      Effect.gen(function*() {
+        const { event, state, tree } = yield* preloads()
+        yield* event("browsingContext.contextCreated", info("P1"), 1)
+        yield* tree(["C1"], 2)
+        // A lost resync discards events through its snapshot; the snapshot has the later navigation.
+        Tree.reconcile(state, { contexts: [info("C1", "about:blank"), info("P1", "https://example.com/current")] })
+        assert.strictEqual(state.navigables.get("P1")!.document!.url, "https://example.com/current")
       }))
 
     it.effect("adds a hidden preload a rebuild from the tree lists", () =>
@@ -5949,6 +6044,103 @@ it.effect("keeps the browser's closing reason when Firefox rejects a pending cal
       assert.deepStrictEqual(error.reason.reason, new Target.BrowserClosed({}))
     }
     assert.deepStrictEqual(realm.endedWith, new Target.BrowserClosed({}))
+  }))
+
+it.effect("delivers a held tab's host-bridge message when its realm is adopted", () =>
+  Effect.gen(function*() {
+    const browser = yield* makeBrowser
+    const handlers = Evaluation.register(Contexts.register(Kit.handlers<State.Event>()))
+    let state: State.State
+    const client = yield* ProtocolClient.make(browser.transport, BidiWire.wire, {
+      fold: () => ({
+        events: handlers.events,
+        apply: (_session, method, params, received) =>
+          Effect.sync(() => handlers.apply(method, params, { state, received })).pipe(
+            Effect.andThen(Effect.suspend(() => state.buffer.flush))
+          ),
+        lost: () => Effect.void,
+        ended: () => Effect.void
+      })
+    })
+    const fixture = yield* withPage({}, {}, client.root)
+    state = fixture.state
+    const barrier = yield* Deferred.make<void>()
+    const received: Array<string> = []
+    const bridge: Adapter.HostBridge = {
+      name: "test-channel",
+      token: "test-token",
+      scope: yield* Effect.scope,
+      captured: () => Effect.void,
+      receive: (_realm, payload) => {
+        // The payloads below are Effect.succeed values, delivered through the normal subscriber.
+        state.buffer.start(Effect.flatMap(payload, (value) =>
+          Effect.sync(() => {
+            received.push(value)
+            if (value === "barrier") Deferred.doneUnsafe(barrier, Effect.void)
+          })))
+        return true
+      },
+      ended: () => {},
+      failed: () => {}
+    }
+    const preparing = yield* HostBridge.prepare(state, { _tag: "Browser" }, bridge).pipe(Effect.forkChild)
+    const command = yield* browser.next
+    yield* browser.receive({
+      type: "success",
+      id: command.id,
+      result: { type: "success", realm: fixture.realm.bidi, result: { type: "undefined" } }
+    })
+    yield* Fiber.join(preparing)
+    const info = {
+      context: "held-tab",
+      userContext: "default",
+      originalOpener: null,
+      parent: null,
+      children: null,
+      clientWindow: "window",
+      url: "about:blank"
+    }
+    yield* browser.receive({ type: "event", method: "browsingContext.contextCreated", params: info })
+    const tree = yield* browser.next
+    assert.strictEqual(tree.method, "browsingContext.getTree")
+    yield* browser.receive({ type: "success", id: tree.id, result: { contexts: [] } })
+    yield* browser.receive({
+      type: "event",
+      method: "script.realmCreated",
+      params: {
+        realm: "held-main",
+        type: "window",
+        context: "held-tab",
+        origin: "null"
+      }
+    })
+    for (
+      const [realm, context, value] of [
+        ["held-main", "held-tab", "held-message"],
+        [fixture.realm.bidi, fixture.page.bidi, "barrier"]
+      ]
+    ) {
+      yield* browser.receive({
+        type: "event",
+        method: "script.message",
+        params: {
+          channel: bridge.name,
+          data: { type: "string", value },
+          source: { realm, context }
+        }
+      })
+    }
+    yield* Deferred.await(barrier)
+    yield* state.buffer.run(() =>
+      Tree.reconcile(state, {
+        contexts: [
+          { ...info, context: fixture.page.bidi } as BrowsingContext.Info,
+          info as BrowsingContext.Info
+        ]
+      })
+    )
+    yield* Effect.yieldNow
+    assert.include(received, "held-message", "the bridge discarded the message before the recorded realm was adopted")
   }))
 
 it.effect("passes a closing page's reason to the WebSocket bridge after the realm is folded away", () =>
