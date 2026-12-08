@@ -2281,6 +2281,54 @@ describe("WebKit launcher", () => {
         assert.deepStrictEqual(result.stopped, [0])
       }))
 
+    it.effect("preserves a WebKit process exit when the launch deadline interrupts stderr collection", () =>
+      Effect.gen(function*() {
+        const result = yield* scriptedLaunch(
+          () => ({ held: false, exitsBeforePolling: true }),
+          Effect.void,
+          "10 seconds",
+          (start) =>
+            Effect.flatMap(Operation.record, (record) => Launch.bound(record, start)).pipe(
+              Operation.named("Browser.launch"),
+              Deadline.within("100 millis"),
+              Effect.exit
+            )
+        )
+        assert.deepStrictEqual(result.stopped, [0])
+        assert(result.exit._tag === "Success")
+        const exit = result.exit.value as Exit.Exit<unknown, Launch.LaunchError | Deadline.Timeout>
+        assert(Exit.isFailure(exit))
+        const error = Option.getOrThrow(Exit.findErrorOption(exit))
+        assert(!Deadline.isTimeout(error), "WebKit's known process exit became Timeout while draining stderr")
+        assert(error.reason._tag === "ProcessExited")
+        assert.deepStrictEqual(error.reason.code, Option.some(1))
+        assert.include(error.reason.stderrTail, "MiniBrowser startup failed")
+      }))
+
+    it.effect("preserves a WebKit procfs refusal when the launch deadline ends the exit wait", () =>
+      Effect.gen(function*() {
+        const result = yield* scriptedLaunch(
+          () => ({ held: false, missingProcfsAlive: true }),
+          Effect.void,
+          "10 seconds",
+          (start) =>
+            Effect.flatMap(Operation.record, (record) => Launch.bound(record, start)).pipe(
+              Operation.named("Browser.launch"),
+              Deadline.within("100 millis"),
+              Effect.exit
+            )
+        )
+        assert.deepStrictEqual(result.stopped, [0])
+        assert(result.exit._tag === "Success")
+        const exit = result.exit.value as Exit.Exit<unknown, Launch.LaunchError | Deadline.Timeout>
+        assert(Exit.isFailure(exit))
+        const error = Option.getOrThrow(Exit.findErrorOption(exit))
+        assert(!Deadline.isTimeout(error), "WebKit's known procfs refusal became Timeout while waiting for exit")
+        assert(error.reason._tag === "ConnectionFailed")
+        assert.strictEqual(error.reason.stage, "refused")
+        assert.include(error.reason.hint, "Cannot read Linux procfs")
+      }))
+
     it.effect("explains exec and attach for exits before ownership without diagnosing a fork", () =>
       Effect.gen(function*() {
         const result = yield* scriptedLaunch(() => ({ held: false, exitsBeforePolling: true }))

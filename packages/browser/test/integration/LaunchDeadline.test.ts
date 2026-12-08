@@ -5,7 +5,7 @@
 import * as NodeServices from "@effect/platform-node/NodeServices"
 import * as NodeSocket from "@effect/platform-node/NodeSocket"
 import { assert, describe, it } from "@effect/vitest"
-import { Browser, Deadline } from "@usestrider/browser"
+import { Browser, Deadline, Ledger } from "@usestrider/browser"
 import { Chromium } from "@usestrider/browser/chromium"
 import { Firefox } from "@usestrider/browser/firefox"
 import { WebKit } from "@usestrider/browser/webkit"
@@ -43,13 +43,29 @@ describe("launch deadline", () => {
     "WebKit: a new context gets its own deadline after the launch deadline has passed",
     () =>
       Effect.gen(function*() {
+        const processes: Array<number> = []
+        const ledger: Ledger.Ledger = {
+          add: (item) =>
+            Effect.sync(() => {
+              if (item._tag === "Browser") processes.push(item.pid)
+            }),
+          remove: () => Effect.void
+        }
+        const backend = backends[2]![1].pipe(Layer.provide(Layer.succeed(Ledger.CurrentLedger, ledger)))
         const [services, at] = yield* Effect.gen(function*() {
           const at = Option.getOrThrow(yield* Deadline.CurrentDeadline)
-          return [yield* Layer.build(backends[2]![1]), at] as const
+          return [yield* Layer.build(backend), at] as const
         }).pipe(Deadline.within("3 seconds"))
+        assert.isAbove(processes.length, 0, "the launch must record its processes")
+        const beforeContext = processes.length
         // Wait for the launch budget to end before beginning an independent operation.
         yield* BrowserClock.sleep(BrowserClock.millisLeft(BrowserClock.live, at))
         yield* Browser.newContext().pipe(Effect.provide(services), Deadline.within("5 seconds"))
+        assert.isAbove(
+          processes.length,
+          beforeContext,
+          "the new context must record its process in the launch layer's ledger"
+        )
       }).pipe(Effect.scoped),
     timeout
   )
