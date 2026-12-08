@@ -36,6 +36,7 @@ const framing: Record<string, number> = {
 const site = Effect.gen(function*() {
   let hits = 0
   let revalidated = 0
+  const sent: Array<readonly [string, number]> = []
   let release: (() => void) | undefined
   const server = http.createServer((request, response) => {
     if (request.url === "/redirect") {
@@ -66,12 +67,22 @@ const site = Effect.gen(function*() {
       response.end()
     } else if (request.url === "/revalidate-script") {
       if (request.headers["if-none-match"] === "\"v1\"") revalidated++
+      sent.push(["script", request.headers["if-none-match"] === "\"v1\"" ? 304 : 200])
       response.writeHead(request.headers["if-none-match"] === "\"v1\"" ? 304 : 200, {
         "content-type": "text/javascript",
         "cache-control": "no-cache",
         etag: "\"v1\""
       })
       response.end(request.headers["if-none-match"] === "\"v1\"" ? undefined : "globalThis.revalidated = true")
+    } else if (request.url === "/revalidate-page") {
+      if (request.headers["if-none-match"] === "\"p1\"") revalidated++
+      sent.push(["document", request.headers["if-none-match"] === "\"p1\"" ? 304 : 200])
+      response.writeHead(request.headers["if-none-match"] === "\"p1\"" ? 304 : 200, {
+        "content-type": "text/html",
+        "cache-control": "no-cache",
+        etag: "\"p1\""
+      })
+      response.end(request.headers["if-none-match"] === "\"p1\"" ? undefined : "<title>revalidated</title>")
     } else if (request.url === "/cache-script") {
       hits++
       response.writeHead(200, { "content-type": "text/javascript", "cache-control": "max-age=3600" })
@@ -91,6 +102,7 @@ const site = Effect.gen(function*() {
     origin: `http://127.0.0.1:${address.port}`,
     hits: () => hits,
     revalidated: () => revalidated,
+    sent: () => sent,
     release: () => {
       assert(release !== undefined)
       release()
@@ -105,10 +117,12 @@ const ended = (page: Page.ObservedPage, request: NetworkRequest.NetworkRequest) 
     Effect.timeout("5 seconds")
   )
 
-// Whether the backend counts a path's body: where it counts bodies only in part, as stock WebKit does, it has no
-// count of a content-coded one sent chunked or over HTTP/2 or HTTP/3, and these paths are HTTP/1.1
+// Whether the backend counts a path's body. Every backend counts these HTTP/1.1 bodies where they have no content
+// coding or no chunked framing; where it counts bodies only in part, it has no count of a content-coded one sent
+// chunked or over HTTP/2 or HTTP/3
 const bodyCounted = Effect.fnUntraced(function*(path: string) {
-  if (!(yield* supports("network.sizes.responseBody"))) return false
+  assert.isTrue(yield* supports("network.sizes.responseHeaders"), "network.sizes.responseHeaders")
+  assert.isTrue(yield* supports("network.sizes.responseBody"), "network.sizes.responseBody")
   return path !== "/chunked" || (yield* fullySupports("network.sizes.responseBody"))
 })
 
@@ -294,6 +308,13 @@ export const requestSizes = (name: string, backend: Layer.Layer<Browser.Browser,
             const error = yield* Effect.flip(read(99))
             assert(NetworkResponse.isResponseError(error), String(error))
             assert.deepInclude(error.reason, { _tag: "BodyUnavailable", why: "overLimit" })
+            // A gzip body is held to the limit as sent, 38 bytes, not as decoded, 4096
+            const gzipped = yield* NetworkResponse.next(page, {
+              url: `${served.origin}/fixed`,
+              body: (message) => message.text
+            }).pipe(NetworkResponse.withBodyLimit(1000))
+            yield* page.evaluateInMainWorld(() => fetch("/fixed").then((r) => r.text()))
+            assert.strictEqual((yield* gzipped).body, text)
           }).pipe(Effect.scoped),
         60_000
       )
@@ -461,6 +482,44 @@ export const requestSizes = (name: string, backend: Layer.Layer<Browser.Browser,
               }
             }
           }
+        }).pipe(Effect.scoped), 60_000)
+
+      it.effect("reports the status the server sent for a revalidated response", () =>
+        Effect.gen(function*() {
+          const served = yield* site
+          const context = yield* Browser.newContext()
+          const page = yield* context.newPage
+          const statuses: Array<readonly [string, number, NetworkResponse.ServedBy]> = []
+          // A document loaded, then reloaded
+          for (let i = 0; i < 2; i++) {
+            const arrived = yield* NetworkResponse.next(page, { url: served.origin + "/revalidate-page" })
+            if (i === 0) yield* page.goto(served.origin + "/revalidate-page", { waitUntil: "load" })
+            else yield* page.reload({ waitUntil: "load" })
+            const response = yield* arrived
+            statuses.push(["document", response.status, response.servedBy])
+          }
+          // A script loaded again, which the browser revalidates
+          for (let i = 0; i < 2; i++) {
+            const arrived = yield* NetworkResponse.next(page, { url: served.origin + "/revalidate-script" })
+            yield* page.evaluateInMainWorld(async () => {
+              await new Promise<void>((resolve, reject) => {
+                const script = document.createElement("script")
+                script.src = "/revalidate-script"
+                script.onload = () => resolve()
+                script.onerror = () => reject(new Error("script failed"))
+                document.head.append(script)
+              })
+            })
+            const response = yield* arrived
+            statuses.push(["script", response.status, response.servedBy])
+          }
+          // Chromium and Firefox revalidate the reloaded document; stock WebKit's reload fetches it again in full
+          assert.deepStrictEqual(
+            served.sent().slice(-1),
+            [["script", 304]],
+            "the server answered the script's conditional request with 304"
+          )
+          assert.deepStrictEqual(statuses, served.sent().map(([kind, status]) => [kind, status, "network"]))
         }).pipe(Effect.scoped), 60_000)
     })
   })

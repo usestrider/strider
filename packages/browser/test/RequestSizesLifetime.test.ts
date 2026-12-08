@@ -52,6 +52,7 @@ const setup = Effect.fnUntraced(function*(enabled = true) {
       hop: `${id}.0` as NetworkRequest.HopId,
       method: "GET",
       url: "https://example.com/" as Url.Url,
+      headerFields: [],
       headers: Headers.empty,
       resourceType: "fetch",
       cause: Option.none(),

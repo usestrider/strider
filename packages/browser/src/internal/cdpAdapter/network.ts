@@ -15,6 +15,7 @@ import * as NetworkRequest from "../../NetworkRequest.ts"
 import * as Protocol from "../../protocol/Protocol.ts"
 import * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
+import * as HeaderFields from "../headerFields.ts"
 import type * as ProtocolClient from "../protocolClient.ts"
 import * as Sizes from "../requestSizes.ts"
 import * as Timing from "../requestTiming.ts"
@@ -29,6 +30,7 @@ import {
   type ExtraInfo,
   type FrameEntry,
   frameOf,
+  type NavigationEntry,
   pendingAttributionOf,
   placementOf,
   type RequestEntry,
@@ -61,19 +63,28 @@ const sentBody = (state: State, target: TargetEntry, request: Network.Request) =
   }
 }
 
+/** The reason phrase of a raw HTTP/1 status line, as `HTTP/1.1 304 Not Modified`. */
+const reasonPhrase = (headersText: string | undefined) =>
+  headersText === undefined ? undefined : /^HTTP\/\S+ \d{3} ?([^\r\n]*)/.exec(headersText)?.[1]
+
 /** Reports headers the network sent or received for a hop; the current hop's received ones go with its response. */
 const deliver = (
   state: State,
   request: RequestEntry,
   hop: NetworkRequest.HopId,
-  { headers, phase, statusCode }: ExtraInfo
+  { headers, headersText, phase, statusCode, statusText }: ExtraInfo
 ) => {
+  // The record has a key per case a name was sent in, its repeats joined with a newline, and the keys sorted: over
+  // HTTP/1 the text, which has the same fields, gives their order
+  const fields = HeaderFields.ordered(HeaderFields.fieldsOf(headers), headersText)
   // A 304 says only here that the response is the cache's, revalidated
   if (statusCode === 304 && hop === request.hop) request.network = false
-  state.buffer.emit({ _tag: "HopHeaders", hop, phase, headers: Kit.headersOf(headers) })
+  state.buffer.emit({ _tag: "HopHeaders", hop, phase, fields })
   if (hop !== request.hop) return
   if (phase === "response") {
-    request.received = headers
+    request.received = fields
+    // A reloaded document's response event gives the cached 200 its revalidation answered; this, the server's 304
+    if (statusCode !== undefined) request.receivedStatus = { code: statusCode, text: statusText ?? "" }
     release(state, request)
   } else request.sentReported = true
 }
@@ -110,7 +121,7 @@ const noExtraInfo = (state: State, request: RequestEntry) => {
     _tag: "HopHeaders",
     hop: request.hop,
     phase: "request",
-    headers: Kit.headersOf(request.requestHeaders)
+    fields: HeaderFields.fieldsOf(request.requestHeaders)
   })
 }
 
@@ -184,6 +195,15 @@ const dropCarried = (state: State, networkId: string) => {
   state.buffer.later(carryIntercepts(state, carried.target).pipe(Effect.ignore))
 }
 
+/**
+ * Whether a navigation's document request failed after the site answered it with an error status and an empty body,
+ * which Chromium fails `net::ERR_HTTP_RESPONSE_CODE_FAILURE` and shows as an error page that is that response's
+ * document. A proxy that refuses the request's credentials answers 407 and fails it with the same error, but its
+ * answer is the proxy's, not the site's, so that navigation fails.
+ */
+export const emptyErrorStatus = (navigation: NavigationEntry) =>
+  navigation.failed === "net::ERR_HTTP_RESPONSE_CODE_FAILURE" && navigation.responded && navigation.status !== 407
+
 /** Ends a request as failed, as the browser's `Network.loadingFailed` reports it; a request already ended stays so. */
 const fail = (state: State, target: TargetEntry, requestId: string, errorText: string, canceled: boolean) => {
   dropCarried(state, requestId)
@@ -229,7 +249,9 @@ const fail = (state: State, target: TargetEntry, requestId: string, errorText: s
       status: navigation.status,
       response: Option.fromUndefinedOr(navigation.documentHop)
     }, "cdp:Network.loadingFailed")
-  } else if (errorText !== "net::ERR_ABORTED" || routed) {
+  } else if (
+    (errorText !== "net::ERR_ABORTED" || routed) && !emptyErrorStatus(navigation)
+  ) {
     // An error page may still commit under this loader; it is reported as the document it created
     navigation.frame.failed.set(navigation.loaderId, navigation)
     endNavigation(
@@ -240,7 +262,9 @@ const fail = (state: State, target: TargetEntry, requestId: string, errorText: s
     )
   }
   // An abort stays pending until a download, a new navigation, an error page or the frame's
-  // `Page.frameStoppedLoading` says what it was
+  // `Page.frameStoppedLoading` says what it was. So does the site's error status with no body, whose response
+  // was received: Chromium commits an error page for it under this loader, and the navigation commits that page as
+  // the response's document, as it would have committed the body
 }
 
 /**
@@ -290,6 +314,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         withdrawHop(state, request.attribution)
         request.servedFromCache = false
         request.received = undefined
+        request.receivedStatus = undefined
         request.requestHeaders = params.request.headers
         request.sentReported = false
         request.redirects++
@@ -319,6 +344,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           attribution: pending?.attribution ?? { target, fulfilled: false },
           resourceType: resourceTypes[params.type ?? "Other"] ?? "other",
           received: undefined,
+          receivedStatus: undefined,
           held: undefined,
           requestHeaders: params.request.headers,
           sentReported: false,
@@ -360,7 +386,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           hop: request.hop,
           method: Kit.methodOf(params.request.method),
           url: Urls.reported(params.request.url),
-          headers: Kit.headersOf(params.request.headers),
+          ...HeaderFields.of(HeaderFields.fieldsOf(params.request.headers)),
           resourceType: resourceTypes[params.type ?? "Other"] ?? "other",
           initiator: requestInitiator(state, target, request, undefined),
           cause: request.cause,
@@ -382,7 +408,9 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       rawHeaders(state, requestKey(target, params.requestId), {
         phase: "response",
         headers: params.headers,
-        statusCode: params.statusCode
+        headersText: params.headersText,
+        statusCode: params.statusCode,
+        statusText: reasonPhrase(params.headersText)
       })
     })
     .on(Network.requestServedFromCache, (params, { state, target }) => {
@@ -396,6 +424,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       const request = state.requests.get(requestKey(target, params.requestId))
       if (request === undefined) return
       request.network = servedBy(request, params.response) === "network" && params.response.status !== 304
+      request.framing = Sizes.cdpFraming(params.response)
       if (request.navigation !== undefined && request.requestId === request.navigation.loaderId) {
         request.navigation.responded = true
       }
@@ -407,7 +436,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       // too and get none, so only the network's waits; one that gets none was sent with the request event's
       // headers, if it was sent at all
       if (params.hasExtraInfo === true && servedBy(request, params.response) === "network") {
-        request.held = { response: params.response, after: [] }
+        request.held = { response: params.response, after: [], place: undefined }
+        state.held.add(request)
         return expectExtraInfo(state, request, ["request", "response"])
       }
       noExtraInfo(state, request)
@@ -459,18 +489,23 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           state.buffer.emit({
             _tag: "HopSizes",
             hop: request.hop,
-            sizes: Sizes.cdp(params.encodedDataLength, sizes.decoded)
+            sizes: Sizes.cdp(params.encodedDataLength, request.framing, sizes.decoded)
           })
         }
         state.buffer.emit({
           _tag: "RequestFinished",
           hop: request.hop,
-          ...(counted ? Sizes.transferred(Sizes.cdp(params.encodedDataLength, undefined)) : Sizes.unknown),
+          ...(counted
+            ? Sizes.transferred(Sizes.cdp(params.encodedDataLength, request.framing, sizes?.decoded))
+            : Sizes.unknown),
           at
         })
       }
       if (request.held !== undefined) request.held.after.push(finish)
       else finish()
+      // A document's commit waits for its response no longer than its load: an `ExtraInfo` that hasn't come by
+      // then may never come, and every fact after the commit waits with it
+      if (request.held?.place !== undefined) release(state, request)
       Deferred.doneUnsafe(request.finished, Effect.void)
       state.retire(requestKey(target, params.requestId))
     })

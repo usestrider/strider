@@ -94,6 +94,12 @@ export interface Options {
   /**
    * Full entries, or only what tools need to show a timeline.
    *
+   * **Details**
+   *
+   * With `"minimal"`, entries leave out headers, cookies, `postData`, timings, pages, the server's address and TLS
+   * details, and sizes: request and response `bodySize` are -1, and `_transferSize` and `content.compression` are
+   * left out.
+   *
    * @default "full"
    */
   readonly detail?: "full" | "minimal" | undefined
@@ -210,12 +216,14 @@ export interface Recording extends Declaration.Registration {
  * - The body each request sent is recorded whatever `content` says, and written as `postData` only when
  *   `include` names `"requestBodies"`. A text body that is valid UTF-8 is written as `text`, with a form's
  *   `params`; any other is base64 (marked with `_encoding`) or a file beside the HAR when bodies are attached. A
- *   request that sent no body has a `bodySize` of 0.
+ *   request's `bodySize` is its body's bytes, 0 for one that sent none, and -1 for every request with
+ *   `detail: "minimal"`.
  * - A response's `bodySize` is its body's bytes as transferred, `_transferSize` the whole response's, headers
  *   included, `content.compression` the bytes decoding saved, and each `headersSize` the request's or response's
  *   header block, each counted as `NetworkRequest.sizes` counts them. Each is -1, or left out, where the browser
- *   doesn't report it, as Chromium reports no body or header count, and for a response from a cache, a service
- *   worker or a route, or one a 304 revalidated.
+ *   doesn't report it, as Chromium reports no request header count, and for a response from a cache, a service
+ *   worker or a route, or one a 304 revalidated. With `detail: "minimal"`, both `bodySize`s and both
+ *   `headersSize`s are -1, and `_transferSize` and `content.compression` are left out.
  * - An entry's `serverIPAddress` and `_serverPort` are the address of the server that answered, and
  *   `_securityDetails` an HTTPS response's TLS `protocol`, `subjectName`, `issuer`, `validFrom`, and `validTo`, in
  *   seconds since the epoch. What the browser doesn't report is left out: Firefox reports none of them, and

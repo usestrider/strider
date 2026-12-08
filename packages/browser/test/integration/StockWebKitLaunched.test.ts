@@ -837,10 +837,13 @@ describe("Stock WebKit, launched in automation mode", () => {
           const made = yield* page.goto(`${origin}/made-up`)
           assert(made._tag === "Committed" && Option.isSome(made.response))
           assert.strictEqual(made.response.value.status, 201)
-          yield* page.goto(fixtureUrl(
-            origin,
-            `<title>Upload</title><input type=file id=f><p id=out></p><script>f.onchange = () => { out.textContent = [...f.files].map((file) => file.name + ':' + file.size).join(',') }</script>`
-          ))
+          yield* page.goto(
+            fixtureUrl(
+              origin,
+              `<title>Upload</title><input type=file id=f><p id=out></p><script>f.onchange = () => { out.textContent = [...f.files].map((file) => file.name + ':' + file.size).join(',') }</script>`
+            ),
+            { waitUntil: "load" }
+          )
           yield* page.locator("#f").setInputFiles(FileInput.local(`${dir}/note.txt`))
           yield* page.locator("#out").pipe(Expect.toHaveText("note.txt:3"))
         }))
