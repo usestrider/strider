@@ -424,8 +424,9 @@ const profileInbox = Effect.fn("profileInbox")(
 
 ## Configuring the default context at launch
 
-A launch's `defaultContext` takes the settings `Browser.newContext` takes and applies them to the default context,
-its first tab and every page opened in it later, for as long as the layer lasts. The context is then controlled
+A launch's `defaultContext` takes the settings `Browser.newContext` takes and applies them to the default context
+and every page in it, for as long as the layer lasts, including a first tab where the browser opens one (Chromium
+does only with `startupWindow: true`). The context is then controlled
 for that time, and closing the layer undoes the settings without removing the context:
 
 ```ts
@@ -446,8 +447,8 @@ const intranetHome = Effect.fn("intranetHome")(
   function*() {
     const browser = yield* Browser.Browser
     const context = yield* browser.defaultContext.control
-    const [firstTab] = yield* context.pages.waitFor((pages) => pages.length > 0)
-    yield* firstTab!.goto("https://intranet.example.com")
+    const page = yield* context.newPage
+    yield* page.goto("https://intranet.example.com")
   },
   Effect.scoped,
   Effect.provide(IntranetProfile)
@@ -506,8 +507,8 @@ const lastVisit = Effect.fn("lastVisit")(function*(page: Page.Page) {
 - A cookie's name may be empty (`name: ""`), and the browser sends it as its value alone. Firefox can't set one, so
   [`set`](/docs/api/browser/CookieJar#CookieJar) fails there with `Unsupported`, and so do `newContext` and
   `setStorageState` for a saved state that holds one, before they change anything.
-- A cookie with `sameSite: "none"` must be `secure: true`. Browsers refuse one that isn't, so `set` fails with
-  `InvalidInput` for it, and so do `newContext` and `setStorageState` for a saved state that holds one, before they
+- A cookie with `sameSite: "none"` must be Secure, as a cookie for an `https:` URL is unless it says
+  `secure: false`. Browsers refuse one that isn't, so `set` fails with `InvalidInput` for it, and so do `newContext` and `setStorageState` for a saved state that holds one, before they
   change anything.
 
 A cookie that cross-site requests send, such as an embedded widget's, sets both:

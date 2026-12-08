@@ -13,6 +13,7 @@ import { assertPinned, firefox } from "../browsers.ts"
 import { anyFrame } from "./anyFrame.ts"
 import { attaching, firefoxAttachable } from "./attaching.ts"
 import { baseUrl } from "./baseUrl.ts"
+import { childFrames } from "./childFrames.ts"
 import { clientCertificates } from "./clientCertificates.ts"
 import { contents } from "./contents.ts"
 import { deadlines } from "./deadlines.ts"
@@ -22,6 +23,7 @@ import { interaction } from "./interaction.ts"
 import { modules } from "./modules.ts"
 import { recordings } from "./recordings.ts"
 import { recycling } from "./recycledBrowser.ts"
+import { repeatedHeaders } from "./repeatedHeaders.ts"
 import { requestBodies } from "./requestBodies.ts"
 import { requestSizes } from "./requestSizes.ts"
 import { requestTiming } from "./requestTiming.ts"
@@ -79,6 +81,7 @@ requestTiming("Firefox", backend)
 
 storageReplacement("Firefox", backend)
 requestSizes("Firefox", backend)
+repeatedHeaders("Firefox", backend)
 responseStreams("Firefox", backend)
 sharedContextChecks("Firefox", backend)
 
@@ -92,3 +95,4 @@ responseSecurityCases("Firefox", backend)
 serviceWorkers("Firefox", backend)
 serviceWorkerBlocking("Firefox", backend)
 baseUrl("Firefox", backend)
+childFrames("Firefox", backend)
