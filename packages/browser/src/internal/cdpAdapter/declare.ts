@@ -31,7 +31,7 @@ import * as Operation from "../operation.ts"
 import * as ProtocolClient from "../protocolClient.ts"
 import * as TimeZone from "../timeZone.ts"
 import * as HostBridge from "./hostBridge.ts"
-import { contextLock, downloadDirectory, forgetRetiredFrames } from "./state.ts"
+import { contextLock, downloadDirectory, forgetRetiredFrames, rendererGone } from "./state.ts"
 import {
   type ContextEntry,
   type PageEntry,
@@ -957,13 +957,13 @@ const applyToWorker = (state: State, declaration: Adapter.Declaration, target: T
 const applyDeclaration = (state: State, declaration: Adapter.Declaration, scope: Adapter.DeclarationScope) =>
   Effect.forEach(targetsInScope(state, scope), (target) => {
     // A frame target whose renderer is gone answers nothing: it's written to once the browser has said its renderer
-    // is live, and its crash ends it before then (`snapshot` in targets.ts)
+    // is live, and not while it's gone, as after a crash (`snapshot` in targets.ts). The setup that follows its
+    // reload writes every declaration again.
     const read = target.kind === "iframe" ? (target.rendererChecked ??= Deferred.makeUnsafe()) : target.page?.treeRead
-    return read === undefined || Deferred.isDoneUnsafe(read)
-      ? applyToTarget(state, declaration, target)
-      : Deferred.await(read).pipe(
-        Effect.andThen(Effect.suspend(() => target.ended ? Effect.void : applyToTarget(state, declaration, target)))
-      )
+    const write = Effect.suspend(() =>
+      target.ended || rendererGone(target) ? Effect.void : applyToTarget(state, declaration, target)
+    )
+    return read === undefined || Deferred.isDoneUnsafe(read) ? write : Deferred.await(read).pipe(Effect.andThen(write))
   }, {
     concurrency: "unbounded",
     discard: true

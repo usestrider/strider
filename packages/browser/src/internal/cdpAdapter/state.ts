@@ -878,3 +878,7 @@ export const realmOf = (state: State, id: L1Target.RealmId): Effect.Effect<Realm
     () => Kit.gone({ _tag: "Realm", id }, new L1Target.RealmDestroyed({})),
     (realm) => !realm.ended
   )
+
+/** Whether the browser has reported a page or frame target's renderer gone, and not yet back. */
+export const rendererGone = (target: TargetEntry): boolean =>
+  target.gone !== undefined && Deferred.isDoneUnsafe(target.gone)

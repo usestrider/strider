@@ -43,6 +43,7 @@ import {
   type PageEntry,
   pageless,
   placement,
+  rendererGone,
   type State,
   type TargetEntry
 } from "./state.ts"
@@ -217,14 +218,45 @@ const interceptsWritten = (target: TargetEntry): void => {
 }
 
 /**
- * A target's renderer is gone. A page ends as crashed. An out-of-process frame's target ends alone, as if its
- * session had: its parent page is live, and nothing more is sent to it.
+ * A target's renderer is gone. A page ends as crashed. An out-of-process frame's target stays, since Chromium keeps
+ * its session attached and goes on sending its network and Fetch events, as when the frame is navigated again: only
+ * what its renderer held ends. Its realms are destroyed, its frame is its parent's again until the renderer is
+ * back (`reloaded`), and nothing waits on its replies. The target ends when its session does.
  */
 const crashed = (state: State, target: TargetEntry, evidence: string) => {
   if (target.kind !== "page" && target.kind !== "iframe") return
   Deferred.doneUnsafe(target.gone ??= Deferred.makeUnsafe(), Effect.void)
-  if (target.kind === "iframe") endTarget(state, target, new Protocol.SessionEnded({ why: "targetDestroyed" }))
+  if (target.kind === "iframe") rendererEnded(state, target)
   else if (target.page !== undefined) endPage(state, target.page, new L1Target.PageCrashed({}), evidence)
+}
+
+const rendererEnded = (state: State, target: TargetEntry) => {
+  if (target.rendererChecked !== undefined) Deferred.doneUnsafe(target.rendererChecked, Effect.void)
+  for (const realm of Array.from(state.realms.values())) {
+    if (realm.target === target) removeRealm(state, realm, state.browserEnd ?? new L1Target.RealmDestroyed({}))
+  }
+  const frame = target.frame
+  if (frame !== undefined && !frame.removed && frame.parent !== undefined && frame.owner === target) {
+    frame.owner = frame.parent.owner
+  }
+}
+
+/**
+ * A crashed frame target has a renderer again, after its frame was navigated: its model is rebuilt from a fresh
+ * frame tree. Chromium gives the new renderer the session's state, so its domains are enabled and its scripts and
+ * other declarations installed already (recorded on Chromium 155: its execution contexts, the page's isolated worlds
+ * among them, are reported before the tree's reply). Runtime is enabled again after the tree, so those contexts are
+ * reported once more, after it.
+ */
+const reloaded = (state: State, target: TargetEntry) => {
+  if (target.kind !== "iframe" || target.ended || target.page === undefined || !rendererGone(target)) return
+  target.gone = undefined
+  target.rendererChecked = undefined
+  state.control.sync(
+    target.session,
+    snapshot(state, target, target.page, false, false, false, Effect.void, false, true).pipe(Effect.scoped),
+    initialProgressOrCrash
+  )
 }
 
 /** A session ended: its target's realms end, and a page's session takes the page with it. */
@@ -367,7 +399,8 @@ const snapshot = Effect.fnUntraced(function*(
   configure: boolean,
   waiting = false,
   release = Effect.void,
-  paused = waiting
+  paused = waiting,
+  replay = false
 ): Effect.fn.Return<ProtocolClient.Synced, Protocol.ProtocolError, Scope.Scope> {
   const on = Protocol.on(target.session)
   // The folder watch goes in every document a page or frame target creates, before the page's scripts, and in the
@@ -482,6 +515,8 @@ const snapshot = Effect.fnUntraced(function*(
     ], { concurrency: "unbounded", discard: true })
     const tree = yield* target.session.sendSequenced(Page.getFrameTree())
     yield* read
+    // An enabled Runtime reports the contexts that exist only as it's enabled again
+    if (replay) yield* Runtime.disable().pipe(on)
     yield* Effect.all([Runtime.enable().pipe(on), Log.enable().pipe(on)], { concurrency: "unbounded", discard: true })
     yield* autoAttach.pipe(on)
     const failure = yield* (configure && page !== undefined ? configureTarget(state, target, page) : Effect.void)
@@ -497,8 +532,12 @@ const snapshot = Effect.fnUntraced(function*(
   return {
     through: received,
     apply: Effect.suspend(() => {
-      // A target whose renderer went during the sync has nothing to install, and its crash ended it
-      if (result === undefined || (target.kind === "page" && page?.ended)) return state.buffer.flush
+      // A target whose renderer went during the sync, or after it but before this is installed, has nothing to
+      // install: its crash ended the page, or dropped what the frame's renderer held
+      if (
+        result === undefined || target.ended || (gone !== undefined && Deferred.isDoneUnsafe(gone)) ||
+        (target.kind === "page" && page?.ended)
+      ) return state.buffer.flush
       installTree(state, target, result.frameTree, adopted)
       if (page !== undefined && target.kind === "page") {
         if (failure._tag === "Some") {
@@ -685,4 +724,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     })
     .on(Inspector.targetCrashed, (_params, { state, target }) => {
       if (target !== undefined) crashed(state, target, "cdp:Inspector.targetCrashed")
+    })
+    .on(Inspector.targetReloadedAfterCrash, (_params, { state, target }) => {
+      if (target !== undefined) reloaded(state, target)
     })

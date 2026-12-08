@@ -115,7 +115,7 @@ const withPage = Effect.fnUntraced(function*(protocolSession = session, requestT
 })
 
 describe("CDP iframe crash lifetime", () => {
-  it.effect("ends only the iframe on Target.targetCrashed and ignores its later detach", () =>
+  it.effect("keeps a crashed iframe's target until its detach, and ends only its renderer's realms", () =>
     Effect.gen(function*() {
       const { state, page, target: parent, facts } = yield* withPage()
       const handlers = Targets.register(Kit.handlers<State.Event>())
@@ -148,9 +148,10 @@ describe("CDP iframe crash lifetime", () => {
       yield* state.buffer.flush
       assert.isFalse(page.ended)
       assert.isTrue(state.pages.has(page.id))
-      assert.isTrue(child.ended)
-      assert.isFalse(state.targets.has(childSession))
-      assert.isFalse(state.targetsById.has("child"))
+      // The session stays attached, so the target keeps handling its events until Chromium detaches it
+      assert.isFalse(child.ended)
+      assert.strictEqual(state.targets.get(childSession), child)
+      assert.strictEqual(state.targetsById.get("child"), child)
       assert.strictEqual(frame.owner, parent)
       assert.isFalse(frame.removed)
       assert.isTrue(realm.ended)
@@ -158,12 +159,16 @@ describe("CDP iframe crash lifetime", () => {
       assert.isTrue(Deferred.isDoneUnsafe(child.rendererChecked!))
       const beforeDetach = facts.slice()
       Targets.ended(state, childSession, new Protocol.SessionEnded({ why: "targetDestroyed" }))
+      assert.isTrue(child.ended)
+      assert.isFalse(state.targets.has(childSession))
+      assert.isFalse(state.targetsById.has("child"))
       handlers.apply("Target.targetCrashed", { targetId: "child", status: "crashed", errorCode: 1 }, {
         state,
         target: undefined
       })
       yield* state.buffer.flush
       assert.deepStrictEqual(facts, beforeDetach)
+      assert.isFalse(page.ended)
     }).pipe(Effect.scoped))
 })
 
