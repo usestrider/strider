@@ -62,16 +62,20 @@ export interface Options extends Settings {
 }
 
 /**
- * The debugging port Firefox uses for arguments that set one, if any. Firefox reads the first
- * `--remote-debugging-port` or `-remote-debugging-port`: an `=N` or a separate `N` is that port, an empty `=` is `0`,
- * a port Firefox picks, and no value or one that isn't a number is 9222.
+ * The debugging port Firefox uses for arguments that set one, if any, read as Firefox 158's remote agent reads it
+ * (`#handleRemoteDebuggingPortFlag` in `RemoteAgent.sys.mjs`): the first `--remote-debugging-port` or
+ * `-remote-debugging-port`, whose value, after `=` or as the next argument unless that is a flag, is converted with
+ * `Number`, so `+12345`, `0x3039` and `1e4` are ports and an empty value is `0`, a port Firefox picks. Without a
+ * value, or with one `Number` can't read, Firefox keeps its default, 9222.
  */
 export const debuggingPort = (args: ReadonlyArray<string>): string | undefined => {
-  const index = args.findIndex((arg) => /^--?remote-debugging-port(=|$)/.test(arg))
+  const index = args.findIndex((arg) => /^--?remote-debugging-port(=|$)/i.test(arg))
   if (index === -1) return undefined
   const [, equals] = args[index]!.split(/=(.*)/s)
-  const value = equals ?? args[index + 1]
-  return equals === "" ? "0" : value !== undefined && /^\d+$/.test(value) ? String(Number(value)) : "9222"
+  const next = args[index + 1]
+  const value = equals ?? (next !== undefined && !next.startsWith("-") ? next : undefined)
+  const port = value === undefined ? Number.NaN : Number(value)
+  return Number.isNaN(port) ? "9222" : String(port)
 }
 
 /**
