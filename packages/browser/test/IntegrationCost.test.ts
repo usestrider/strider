@@ -2,6 +2,7 @@ import { assert, describe, it } from "@effect/vitest"
 import type { Snapshot } from "../../../scripts/integration-budget.ts"
 import {
   changedLines,
+  emptyReport,
   imports,
   type Listed,
   marker,
@@ -11,6 +12,7 @@ import {
   type Plan,
   renderReport,
   select,
+  selection,
   spread,
   testCalls,
   touchedCalls,
@@ -476,6 +478,18 @@ describe("integration cost", () => {
       assert.isString(row)
       assert.notInclude(row, "under goal")
       assert.include(row, "no conclusion")
+    })
+
+    it("reports a change whose only touched call has no literal title as unavailable, not as no changes", () => {
+      const source = ["it(name, () => {", "  changed()", "})"].join("\n")
+      const cases: Array<Listed> = [{ job: "firefox", file: "case.ts", name: "reads" }]
+      const selected = selection(new Map([["case.ts", [[2, 2]]]]), () => source, cases, cases)
+      assert.deepStrictEqual(selected.targets, [])
+      assert.isFalse(selected.complete)
+      const body = emptyReport({ ...plan, ...selected, removed: [] })
+      assert.notStrictEqual(body, noChanges(plan.head))
+      assert.include(body, "Unavailable")
+      assert.include(body, "`case.ts:1` has no literal title")
     })
 
     it("says when the nightly's totals are unavailable", () => {

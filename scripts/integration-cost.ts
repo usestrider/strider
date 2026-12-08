@@ -134,7 +134,8 @@ const registration = (call: Expression & { type: "CallExpression" }) => {
   }
   if (callee.type !== "Identifier" || !["it", "test", "describe", "suite", "layer"].includes(callee.name)) return
   if (members.includes("extend") || members.includes("scoped")) return
-  const suite = ["describe", "suite", "layer"].includes(callee.name) || members.some((m) => m === "describe" || m === "layer")
+  const suite = ["describe", "suite", "layer"].includes(callee.name) ||
+    members.some((m) => m === "describe" || m === "layer")
   return { suite, interpolated: members.some((m) => m === "each" || m === "for") }
 }
 
@@ -295,6 +296,26 @@ export function select(
     else if (patternsOf(c.file).some((pattern) => pattern.test(c.name))) targets.push({ ...c, kind: "changed" })
   }
   return { targets, removed: base.filter((c) => !headCases.has(key(c))) }
+}
+
+/**
+ * The plan's selection from the jobs' listings: its targets and removed cases, the notes on what it couldn't select,
+ * and whether it selected every touched case, which a touched call without a literal title or a file that couldn't be
+ * parsed prevents.
+ */
+export function selection(
+  diff: Map<string, Array<[number, number]>>,
+  read: (file: string) => string | undefined,
+  head: Array<Listed>,
+  base: Array<Listed>
+): Pick<Plan, "targets" | "removed" | "notes" | "complete"> {
+  const { titles, unparsed, untitled } = touchedCalls(diff, read)
+  const notes = [
+    ...untitled.map((at) => `A changed case at \`${at}\` has no literal title to select it by.`),
+    ...unparsed.map((file) => `\`${file}\` couldn't be parsed, so the cases it changes weren't selected.`)
+  ]
+  const { removed, targets } = select(head, base, titles, (file) => imports(file, read(file) ?? ""))
+  return { targets, removed, notes, complete: notes.length === 0 }
 }
 
 /** The `-t` pattern for cases: their full names exactly, as Vitest joins them (`suite > case`). */
@@ -510,7 +531,13 @@ export function renderReport({ plan, runs, measured, nightly, notes }: ReportInp
             high!,
             `${goals.job} s elapsed`,
             goals.job,
-            t.partial ? "partial sum" : nightly?.issues[job] ? "nightly job incomplete" : undefined
+            t.partial
+              ? "partial sum"
+              : !plan.complete
+              ? "selection incomplete"
+              : nightly?.issues[job]
+              ? "nightly job incomplete"
+              : undefined
           )
         } |`
       )
@@ -531,13 +558,15 @@ export function renderReport({ plan, runs, measured, nightly, notes }: ReportInp
           goals.aggregate,
           sum.partial
             ? "partial sum"
+            : !plan.complete
+            ? "selection incomplete"
             : Object.keys(nightly?.issues ?? {}).length > 0
             ? "nightly incomplete"
             : undefined
         )
       } |`,
       "",
-      "A job's nightly time is its GitHub elapsed time, setup included; the aggregate is file execution summed over the four jobs. A changed case adds its measured time less its nightly time. A sum marked partial leaves out a case that wasn't measured, or whose nightly time is unknown, so it isn't compared with the goal; nor is a job whose nightly evidence is incomplete.",
+      "A job's nightly time is its GitHub elapsed time, setup included; the aggregate is file execution summed over the four jobs. A changed case adds its measured time less its nightly time. A sum marked partial leaves out a case that wasn't measured, or whose nightly time is unknown, so it isn't compared with the goal; nor is a job whose nightly evidence is incomplete, nor any total when a job couldn't be listed or a changed case couldn't be selected.",
       ""
     )
   }
@@ -549,7 +578,6 @@ export function renderReport({ plan, runs, measured, nightly, notes }: ReportInp
 export const noChanges = (head: string) =>
   `${marker}\nIntegration cost: no integration cases added, changed or removed at \`${head.slice(0, 12)}\`.\n`
 
-/** Creates the marked comment, or edits it; with `body` undefined, only edits an existing one to the one line. */
 /** The report when the plan couldn't be made or read, with the reasons. */
 export const unavailable = (head: string, notes: Array<string>) =>
   `${marker}\n## Integration cost\n\nUnavailable at \`${
@@ -558,6 +586,14 @@ export const unavailable = (head: string, notes: Array<string>) =>
     notes.map((note) => `- ${note}`).join("\n")
   }\n`
 
+/**
+ * The report of a plan with nothing to measure or remove: "no changes" only when the plan is complete, and otherwise
+ * unavailable, with its notes.
+ */
+export const emptyReport = (plan: Plan): string =>
+  plan.complete ? noChanges(plan.head) : unavailable(plan.head, plan.notes)
+
+/** Creates the marked comment, or edits it; with `body` undefined, only edits an existing one to the one line. */
 export function upsertComment(
   gh: (args: Array<string>) => string,
   repo: string,
@@ -703,10 +739,11 @@ export function planCommand(args: Array<string>): Plan {
         existsSync(join(root, file)) && statSync(join(root, file)).isFile()
           ? readFileSync(join(root, file), "utf8")
           : undefined
-      const { titles, untitled } = touchedCalls(diff, read)
-      for (const at of untitled) plan.notes.push(`A changed case at \`${at}\` has no literal title to select it by.`)
-      Object.assign(plan, select(atHead, atBase, titles, (file) => imports(file, read(file) ?? "")))
-      plan.complete = listed === jobs.length
+      const selected = selection(diff, read, atHead, atBase)
+      Object.assign(plan, selected, {
+        notes: [...plan.notes, ...selected.notes],
+        complete: selected.complete && listed === jobs.length
+      })
     } finally {
       git("worktree", "remove", "--force", worktree)
     }
@@ -787,7 +824,7 @@ export function reportCommand(plan: Plan, measurements: string, runs: number) {
   const changes = plan.targets.length > 0 || plan.removed.length > 0
   if (!changes) {
     // An incomplete plan found nothing because it couldn't look, which isn't "no changes"
-    const body = plan.complete ? noChanges(plan.head) : unavailable(plan.head, plan.notes)
+    const body = emptyReport(plan)
     summary(body + (plan.complete ? plan.notes.map((note) => `\n- ${note}`).join("") : ""))
     if (plan.pr !== null) upsertComment(gh, repo, plan.pr, plan.complete ? undefined : body, plan.head)
     return
