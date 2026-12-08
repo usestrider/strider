@@ -310,7 +310,8 @@ export const attaching = (
                   fixtureUrl(
                     origin,
                     `<button>Edit</button><script>window.addEventListener("beforeunload", (e) => { e.preventDefault(); e.returnValue = "" })</script>`
-                  )
+                  ),
+                  { waitUntil: "load" }
                 )
                 yield* tab.activate
                 yield* tab.getByRole("button", { name: "Edit" }).click()

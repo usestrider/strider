@@ -388,7 +388,9 @@ export const contents = (
           const { origin, crossSite } = yield* site
           const child = fixtureUrl(crossSite, `<p id="target">old</p><script>document.designMode="on";</script>`)
           const page = yield* SharedContext.newPage
-          yield* page.goto(fixtureUrl(origin, `<input id="other" value="other"><iframe src="${child}"></iframe>`))
+          yield* page.goto(fixtureUrl(origin, `<input id="other" value="other"><iframe src="${child}"></iframe>`), {
+            waitUntil: "load"
+          })
           yield* page.activate
           const target = page.frame(page.locator("iframe")).locator("#target")
           assert(target instanceof LocatorImpl)
@@ -3481,7 +3483,8 @@ export const contents = (
               fixtureUrl(
                 origin,
                 `<button autofocus>Stay</button><label>Entry<input required></label><label>Disabled<input required disabled></label><label>Readonly<input required readonly></label><output>0</output><script>document.addEventListener("invalid", () => { document.querySelector("output").textContent = String(Number(document.querySelector("output").textContent) + 1) }, true)</script>`
-              )
+              ),
+              { waitUntil: "load" }
             )
             yield* page.getByRole("button", { name: "Stay" }).focus()
             yield* page.evaluateInMainWorld(() =>

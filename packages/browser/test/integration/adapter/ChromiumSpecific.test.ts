@@ -848,7 +848,7 @@ describe("Chromium adapter, CDP only", () => {
               const childUrl = `${served.crossSite}/fixture?html=${encodeURIComponent(child)}`
               const parent =
                 `<body style="margin:0"><script>window.events=[];addEventListener('message',e=>events.push(e.data))</script><iframe style="border:0;width:200px;height:150px" src="${childUrl}"></iframe><button id="next" onmouseup="events.push('parent up')">Next</button>`
-              yield* page.goto(`${served.origin}/fixture?html=${encodeURIComponent(parent)}`)
+              yield* page.goto(`${served.origin}/fixture?html=${encodeURIComponent(parent)}`, { waitUntil: "load" })
               const frame = page.frame(page.locator("iframe"))
               // A frame that paints nothing isn't in the page's hit-test data, but input on its own session reaches it
               yield* frame.locator("#target").click().pipe(Deadline.within("5 seconds"))
@@ -918,7 +918,8 @@ describe("Chromium adapter, CDP only", () => {
                 fixture(
                   served.origin,
                   `<body style="margin:0"><script>window.events=[];addEventListener('message',e=>events.push(e.data))</script><iframe style="border:0;width:200px;height:150px" src="${child}"></iframe><button id="next">Next</button>`
-                )
+                ),
+                { waitUntil: "load" }
               )
               const frame = page.frame(page.locator("iframe"))
               const error = yield* frame.locator("#target").click().pipe(Effect.flip)

@@ -852,7 +852,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             const context = yield* Browser.newContext()
             const page = yield* context.newPage
             const other = yield* newPage
-            yield* other.goto(url)
+            yield* other.goto(url, { waitUntil: "load" })
             yield* other.locator("#field").focus()
             yield* page.goto(url, { waitUntil: "load" })
             yield* page.locator("#field").focus()
@@ -2845,7 +2845,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
               `<span id="host"><span id="inner" style="pointer-events:none">Click target</span></span><output id="out"></output><script>host.attachShadow({mode:'open'}).innerHTML='<a href="#"><slot></slot></a>';host.shadowRoot.querySelector('a').onclick=()=>out.textContent='clicked'</script>`
             )
             const page = yield* newPage
-            yield* page.goto(url)
+            yield* page.goto(url, { waitUntil: "load" })
             yield* page.locator("#inner").click().pipe(Deadline.within("1 second"))
             assert.strictEqual(yield* page.locator("#out").readText, "clicked")
           })),
@@ -2942,7 +2942,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             `<div id="app" inert><button id="go">Pay</button></div><div id="host"></div><script>host.attachShadow({mode:'open'}).innerHTML='<div id="picker" role="dialog" aria-modal="true">Pick one</div>'</script>`
           )
           const page = yield* newPage
-          yield* page.goto(url)
+          yield* page.goto(url, { waitUntil: "load" })
           const error = yield* page.locator("#go").click().pipe(Deadline.within("1 second"), Effect.flip)
           assert(Deadline.isTimeout(error), String(error))
           assert.include(error.message, "a modal dialog, div#picker \"Pick one\", is open")
@@ -2956,7 +2956,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
               `<div id="app" inert><button id="go">Pay</button></div><div id="host"><div role="dialog" aria-modal="true">Pick one</div></div><script>host.attachShadow({mode:'open'}).innerHTML='<div inert><slot></slot></div>'</script>`
             )
             const page = yield* newPage
-            yield* page.goto(url)
+            yield* page.goto(url, { waitUntil: "load" })
             const error = yield* page.locator("#go").click().pipe(Deadline.within("1 second"), Effect.flip)
             assert(Deadline.isTimeout(error), String(error))
             assert.notInclude(error.message, "modal dialog")
@@ -3479,7 +3479,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             )
             yield* Effect.scoped(Effect.gen(function*() {
               const page = yield* newPage
-              yield* page.goto(url)
+              yield* page.goto(url, { waitUntil: "load" })
               yield* page.locator("#other").fill("other")
               yield* page.locator("#target").fill("new")
               assert.deepStrictEqual({
@@ -3733,7 +3733,9 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           </script>`
             )
             const page = yield* newPage
-            yield* page.goto(fixtureUrl(origin, `<input id="other" value="safe"><iframe src="${child}"></iframe>`))
+            yield* page.goto(fixtureUrl(origin, `<input id="other" value="safe"><iframe src="${child}"></iframe>`), {
+              waitUntil: "load"
+            })
             const target = page.frame(page.locator("iframe")).locator("#target")
             const exit = yield* target.fill("new").pipe(Deadline.within("2 seconds"), Effect.exit)
             assert.strictEqual(yield* page.evaluateInMainWorld(() => document.body.dataset.beforeInput), "seen")
@@ -3751,7 +3753,9 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             const child = fixtureUrl(crossSite, `<p id="target">old</p><script>document.designMode="on";</script>`)
             yield* Effect.scoped(Effect.gen(function*() {
               const page = yield* newPage
-              yield* page.goto(fixtureUrl(origin, `<input id="other" value="other"><iframe src="${child}"></iframe>`))
+              yield* page.goto(fixtureUrl(origin, `<input id="other" value="other"><iframe src="${child}"></iframe>`), {
+                waitUntil: "load"
+              })
               yield* page.activate
               const target = page.frame(page.locator("iframe")).locator("#target")
               assert(target instanceof LocatorImpl)
@@ -3801,7 +3805,9 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             const child = fixtureUrl(origin, `<p id="target">old</p><script>document.designMode="on";</script>`)
             yield* Effect.scoped(Effect.gen(function*() {
               const page = yield* newPage
-              yield* page.goto(fixtureUrl(origin, `<input id="other" value="other"><iframe src="${child}"></iframe>`))
+              yield* page.goto(fixtureUrl(origin, `<input id="other" value="other"><iframe src="${child}"></iframe>`), {
+                waitUntil: "load"
+              })
               const target = page.frame(page.locator("iframe")).locator("#target")
               assert(target instanceof LocatorImpl)
               const adapter = target.owner.runtime.model.adapter
@@ -3883,7 +3889,9 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             const child = fixtureUrl(origin, `<p id="target">old</p><script>document.designMode="on";</script>`)
             yield* Effect.scoped(Effect.gen(function*() {
               const page = yield* newPage
-              yield* page.goto(fixtureUrl(origin, `<input id="other" value="other"><iframe src="${child}"></iframe>`))
+              yield* page.goto(fixtureUrl(origin, `<input id="other" value="other"><iframe src="${child}"></iframe>`), {
+                waitUntil: "load"
+              })
               const target = page.frame(page.locator("iframe")).locator("#target")
               assert(target instanceof LocatorImpl)
               const adapter = target.owner.runtime.model.adapter
@@ -3946,7 +3954,9 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             )
             yield* Effect.scoped(Effect.gen(function*() {
               const page = yield* newPage
-              yield* page.goto(fixtureUrl(origin, `<input id="other" value="other"><iframe src="${child}"></iframe>`))
+              yield* page.goto(fixtureUrl(origin, `<input id="other" value="other"><iframe src="${child}"></iframe>`), {
+                waitUntil: "load"
+              })
               yield* page.activate
               const frame = page.frame(page.locator("iframe"))
               const target = frame.locator("#target")
@@ -4041,7 +4051,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           )
           yield* Effect.scoped(Effect.gen(function*() {
             const page = yield* newPage
-            yield* page.goto(url)
+            yield* page.goto(url, { waitUntil: "load" })
             yield* page.activate
             const frame = page.frame(page.locator("iframe"))
             const result = yield* frame.locator("#target").fill("new").pipe(Deadline.within("2 seconds"), Effect.result)
@@ -4091,7 +4101,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             )
             yield* Effect.scoped(Effect.gen(function*() {
               const page = yield* newPage
-              yield* page.goto(url)
+              yield* page.goto(url, { waitUntil: "load" })
               yield* page.activate
               yield* page.locator("#other").click()
               yield* page.locator("#other").fill("other")
@@ -4148,7 +4158,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           )
           yield* Effect.scoped(Effect.gen(function*() {
             const page = yield* newPage
-            yield* page.goto(url)
+            yield* page.goto(url, { waitUntil: "load" })
             yield* page.locator("#parent").fill("parent")
             const frame = page.frame(page.locator("iframe"))
             yield* frame.locator("#target").fill("new")
@@ -5034,7 +5044,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             )
             yield* Effect.scoped(Effect.gen(function*() {
               const page = yield* newPage
-              yield* page.goto(url)
+              yield* page.goto(url, { waitUntil: "load" })
               const result = yield* page.locator("#d").setInputFiles(FileInput.local(folder)).pipe(Effect.exit)
               const name = path.basename(folder)
               assert.deepStrictEqual(yield* page.evaluateInMainWorld(chosenFiles), [
@@ -5361,7 +5371,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                 )
                 yield* Effect.scoped(Effect.gen(function*() {
                   const page = yield* newPage
-                  yield* page.goto(url)
+                  yield* page.goto(url, { waitUntil: "load" })
                   const result = yield* page.locator(selector).uncheck({ trial }).pipe(Effect.exit)
                   assert.strictEqual(yield* page.locator("#radio").isChecked, checked)
                   assert.strictEqual(yield* page.locator("#clicks").readText, "0")
@@ -5676,7 +5686,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           )
           yield* Effect.scoped(Effect.gen(function*() {
             const page = yield* newPage
-            yield* page.goto(url)
+            yield* page.goto(url, { waitUntil: "load" })
             for (const role of roles) {
               const target = page.locator(`#${role}`)
               for (const action of [target.check(), target.uncheck()]) {
@@ -5742,7 +5752,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             )
             yield* Effect.scoped(Effect.gen(function*() {
               const page = yield* newPage
-              yield* page.goto(url)
+              yield* page.goto(url, { waitUntil: "load" })
               yield* page.locator("#target").check()
               assert.strictEqual(yield* page.locator("#box").isChecked, true)
             }))
@@ -6244,7 +6254,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           )
           yield* Effect.scoped(Effect.gen(function*() {
             const page = yield* newPage
-            yield* page.goto(url)
+            yield* page.goto(url, { waitUntil: "load" })
             for (const id of ["missing", "text", "plain"]) {
               const label = page.locator(`#${id}`)
               for (const action of [label.check(), label.uncheck()]) {
@@ -6449,7 +6459,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           )
           yield* Effect.scoped(Effect.gen(function*() {
             const page = yield* newPage
-            yield* page.goto(url)
+            yield* page.goto(url, { waitUntil: "load" })
             const back = page.locator("#b").click({ button: "back" })
             if (!(yield* supports("input.sideButtons"))) {
               const error = yield* Effect.flip(back)
@@ -6475,7 +6485,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           )
           yield* Effect.scoped(Effect.gen(function*() {
             const page = yield* newPage
-            yield* page.goto(url)
+            yield* page.goto(url, { waitUntil: "load" })
             yield* page.mouse.move({ x: 0, y: 0 })
             yield* page.locator("#b").click({ position: { x: 20, y: 20 }, steps: 4 })
             const events = yield* page.evaluateInMainWorld(() =>
@@ -6501,7 +6511,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             )
             yield* Effect.scoped(Effect.gen(function*() {
               const page = yield* newPage
-              yield* page.goto(url)
+              yield* page.goto(url, { waitUntil: "load" })
               yield* page.mouse.move({ x: 10, y: 10 })
               yield* Effect.scoped(Effect.gen(function*() {
                 yield* page.mouse.hold("left")
@@ -8415,7 +8425,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             Effect.scoped(Effect.gen(function*() {
               const { url } = yield* fixture(() => `<input id="field">${logsEvents}`)
               const page = yield* newPage
-              yield* page.goto(url)
+              yield* page.goto(url, { waitUntil: "load" })
               yield* page.locator("#field").focus()
               yield* page.keyboard.insertText("héllo 嗨")
               assert.strictEqual(yield* page.locator("#field").readValue, "héllo 嗨")
@@ -8433,7 +8443,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
               `<input id="field"><script>document.addEventListener("beforeinput",e=>e.preventDefault())</script>`
             )
             const page = yield* newPage
-            yield* page.goto(url)
+            yield* page.goto(url, { waitUntil: "load" })
             yield* page.locator("#field").focus()
             yield* page.keyboard.insertText("x")
             assert.strictEqual(yield* page.locator("#field").readValue, "")
@@ -8445,7 +8455,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
               `<input id="field"><script>document.addEventListener("keydown",e=>e.preventDefault())</script>`
             )
             const page = yield* newPage
-            yield* page.goto(url)
+            yield* page.goto(url, { waitUntil: "load" })
             yield* page.locator("#field").focus()
             yield* page.keyboard.insertText("嗨")
             yield* page.keyboard.insertText("a")
@@ -8460,7 +8470,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                 `<div id="editor" contenteditable></div><script>document.getElementById("editor").addEventListener("beforeinput",e=>{e.preventDefault();if(e.inputType==="insertText")e.target.textContent=e.data})</script>`
               )
               const page = yield* newPage
-              yield* page.goto(url)
+              yield* page.goto(url, { waitUntil: "load" })
               yield* page.locator("#editor").fill("Playwright")
               assert.strictEqual(yield* page.locator("#editor").readText, "Playwright")
             })),
@@ -8478,7 +8488,8 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                 fixtureUrl(
                   origin,
                   `<iframe src="${fixtureUrl(where === "same-site" ? origin : crossSite, inner)}"></iframe>`
-                )
+                ),
+                { waitUntil: "load" }
               )
               const frame = page.frame(page.locator("iframe"))
               yield* frame.locator("#field").click()
@@ -8504,7 +8515,9 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             </script>`
               )
               const page = yield* newPage
-              yield* page.goto(fixtureUrl(origin, `<input id="other" value="safe"><iframe src="${child}"></iframe>`))
+              yield* page.goto(fixtureUrl(origin, `<input id="other" value="safe"><iframe src="${child}"></iframe>`), {
+                waitUntil: "load"
+              })
               yield* page.frame(page.locator("iframe")).locator("#field").click()
               yield* page.keyboard.insertText("x").pipe(Deadline.within("2 seconds"), Effect.exit)
               assert.strictEqual(yield* page.locator("#other").readValue, "safe")
@@ -8588,7 +8601,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                 `<input id="field"><script>document.execCommand=function(){document.getElementById("field").value="replaced";return true}</script>`
               )
               const page = yield* newPage
-              yield* page.goto(url)
+              yield* page.goto(url, { waitUntil: "load" })
               yield* page.locator("#field").focus()
               yield* page.keyboard.insertText("x")
               assert.strictEqual(yield* page.locator("#field").readValue, "x")

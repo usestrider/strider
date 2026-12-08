@@ -2579,12 +2579,15 @@ export const declarations = (
               document.querySelector('#field').addEventListener('focus', () => focusEvents.push('focus'));
             </script>`
             const first = yield* context.newPage
-            yield* first.goto(fixtureUrl(
-              origin,
-              `${field}<a target="_blank" href="${fixtureUrl(origin, field)}">Open popup</a>`
-            ))
+            yield* first.goto(
+              fixtureUrl(
+                origin,
+                `${field}<a target="_blank" href="${fixtureUrl(origin, field)}">Open popup</a>`
+              ),
+              { waitUntil: "load" }
+            )
             const second = yield* context.newPage
-            yield* second.goto(fixtureUrl(origin, field))
+            yield* second.goto(fixtureUrl(origin, field), { waitUntil: "load" })
             // Found among the context's pages, since not every backend can say which page opened it
             yield* first.getByRole("link", { name: "Open popup" }).click()
             const pages = yield* context.pages.waitFor((pages) =>
@@ -2593,7 +2596,7 @@ export const declarations = (
             const popup = pages.find((page) =>
               page !== first && page !== second
             )!
-            yield* popup.locator("#field").pipe(Expect.toBeAttached)
+            yield* popup.pipe(Expect.toHaveURL(/\/fixture\?html=/, { waitUntil: "load" }))
             // Each page is focused whichever came last: its handler runs, and it matches :focus
             for (const page of [first, second, popup]) {
               assert.deepStrictEqual(
