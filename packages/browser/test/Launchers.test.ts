@@ -2404,51 +2404,27 @@ describe("Launch profile location and environment", () => {
           assert.strictEqual(error.reason._tag, "ExecutableNotFound")
         }))
 
-      for (const option of ["-pc", "--websettings-user-agent", "--gst-gst-debug"]) {
-        it.effect(`on WebKit, does not treat the value of ${option} as a profile switch`, () =>
-          Effect.gen(function*() {
-            const error = yield* Effect.scoped(WebKitAutomation.start({
-              executablePath: "/nowhere/MiniBrowser",
-              args: [option, "--profile-dir"]
-            })).pipe(
-              Effect.flip,
-              onPlatform("linux"),
-              Effect.provide(SocketConnector.layer(() => Effect.die(new Error("no socket in these tests"))))
-            )
-            assert.strictEqual(error.reason._tag, "ExecutableNotFound")
-          }))
-      }
-
-      it.effect("on WPE MiniBrowser, does not treat a config-file value as a profile switch", () =>
-        Effect.gen(function*() {
-          const error = yield* Effect.scoped(WebKitAutomation.start({
-            executablePath: "/nowhere/wpe/MiniBrowser",
-            args: ["--config-file", "--profile-dir"]
-          })).pipe(
-            Effect.flip,
-            onPlatform("linux"),
-            Effect.provide(SocketConnector.layer(() => Effect.die(new Error("no socket in these tests"))))
-          )
-          assert.strictEqual(error.reason._tag, "ExecutableNotFound")
-        }))
-
+      // Which options take the next argument as their value isn't read, so a value spelled as the switch is refused
       for (
-        const [name, args] of [
-          ["an argument after --", ["--", "--profile-dir=kept"]],
-          ["a cookies-file value", ["--cookies-file", "--profile-dir=kept"]]
+        const [executablePath, args] of [
+          ["/nowhere/MiniBrowser", ["--cookies-file", "--profile-dir=kept"]],
+          ["/nowhere/MiniBrowser", ["-c", "--profile-dir"]],
+          ["/nowhere/MiniBrowser", ["--user-agent", "--profile-dir"]],
+          ["/nowhere/MiniBrowser", ["-pc", "--profile-dir"]],
+          ["/nowhere/MiniBrowser", ["--websettings-user-agent", "--profile-dir"]],
+          ["/nowhere/MiniBrowser", ["--gst-gst-debug", "--profile-dir"]],
+          ["/nowhere/wpe/MiniBrowser", ["--config-file", "--profile-dir"]]
         ] as const
       ) {
-        it.effect(`on WebKit, does not treat ${name} as a profile switch`, () =>
+        it.effect(`on WebKit, refuses ${args.join(" ")}: an argument spelled as a profile switch, even as a value`, () =>
           Effect.gen(function*() {
-            const error = yield* Effect.scoped(WebKitAutomation.start({
-              executablePath: "/nowhere/MiniBrowser",
-              args
-            })).pipe(
+            const error = yield* Effect.scoped(WebKitAutomation.start({ executablePath, args })).pipe(
               Effect.flip,
               onPlatform("linux"),
               Effect.provide(SocketConnector.layer(() => Effect.die(new Error("no socket in these tests"))))
             )
-            assert.strictEqual(error.reason._tag, "ExecutableNotFound")
+            assert(error.reason._tag === "InvalidInput")
+            assert.strictEqual(error.reason.input, "args")
           }))
       }
 
@@ -2490,15 +2466,14 @@ describe("Launch profile location and environment", () => {
           refused: [
             ["--profile-dir=/kept"],
             ["--profile-dir", "/kept"],
-            // A value given with = leaves the next argument a switch, and a boolean setting takes its value only so
-            ["--cookies-file=/cookies", "--profile-dir=/kept"],
-            ["--enable-javascript", "--profile-dir=/kept"]
+            ["--cookies-file=/cookies", "--profile-dir=/kept"]
           ],
           accepted: [
             ["--private"],
             ["--profile-directory"],
-            ["-c", "--profile-dir"],
-            ["--user-agent", "--profile-dir"]
+            ["--", "--profile-dir=kept"],
+            // A value joined to its option with = is one argument
+            ["--cookies-file=--profile-dir"]
           ],
           launch: (args: ReadonlyArray<string>) =>
             Effect.scoped(WebKitAutomation.start({ executablePath: "/nowhere/MiniBrowser", args })).pipe(

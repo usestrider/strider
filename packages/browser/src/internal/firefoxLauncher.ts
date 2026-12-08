@@ -164,7 +164,6 @@ export const commandLine: Launch.CommandLine = {
   ignoreCase: true,
   trims: false,
   terminator: false,
-  valued: [],
   owned: [{ switches: ["-profile", "--profile", "-P", "--P"], sets: "the profile", option: "userDataDir" }]
 }
 

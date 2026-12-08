@@ -141,8 +141,6 @@ export interface CommandLine {
   readonly trims: boolean
   /** Whether `--` ends the switches, so every argument after it is an operand. */
   readonly terminator: boolean
-  /** The switches whose value is the next argument when not given with `=`, which is then never a switch itself. */
-  readonly valued: ReadonlyArray<string>
   readonly owned: ReadonlyArray<OwnedSwitches>
 }
 
@@ -155,24 +153,22 @@ export interface Arguments {
 const asciiWhitespace = /^[\t\n\v\f\r ]+|[\t\n\v\f\r ]+$/g
 
 /**
- * Checks the arguments a launch takes from its caller before anything starts, read in order as the browser reads
- * them, refusing a switch the launch manages itself, whether alone, with its value as the next argument, or as
- * `switch=value`. A switch's value, and every argument after a terminator, is an operand and not checked.
+ * Checks the arguments a launch takes from its caller before anything starts, in the order the launch passes them,
+ * refusing a switch the launch manages itself, whether alone, with its value as the next argument, or as
+ * `switch=value`. Every argument spelled as such a switch is refused, even where the browser would read it as the
+ * value of the option before it, such as a cookie file named `--profile-dir`: which options take the next argument
+ * as their value isn't read. Such a value passes joined to its option with `=` (`--cookies-file=--profile-dir`),
+ * which the browser reads as one argument. Every argument after a terminator is an operand and not checked.
  */
 export const checkArgs = (inputs: ReadonlyArray<Arguments>, commandLine: CommandLine) => {
   const same = (a: string, b: string) => commandLine.ignoreCase ? a.toLowerCase() === b.toLowerCase() : a === b
-  let value = false
   for (const { args, input } of inputs) {
     for (const raw of args ?? []) {
-      if (value) {
-        value = false
-        continue
-      }
       const arg = commandLine.trims ? raw.replace(asciiWhitespace, "") : raw
       if (commandLine.terminator && arg === "--") return Effect.void
-      const [name, ...rest] = arg.split("=")
+      const name = arg.split("=", 1)[0]!
       for (const { option, sets, switches } of commandLine.owned) {
-        if (switches.some((owned) => same(owned, name!))) {
+        if (switches.some((owned) => same(owned, name))) {
           return invalidInput({
             input,
             expected: `no ${switches.join(" or ")} switch: the launch manages ${sets}`,
@@ -180,7 +176,6 @@ export const checkArgs = (inputs: ReadonlyArray<Arguments>, commandLine: Command
           }, "check the arguments")
         }
       }
-      value = rest.length === 0 && commandLine.valued.some((valued) => same(valued, name!))
     }
   }
   return Effect.void
