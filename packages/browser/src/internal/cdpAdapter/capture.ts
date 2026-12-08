@@ -125,10 +125,12 @@ export const screenshot = Effect.fnUntraced(
       Effect.gen(function*() {
         yield* restore(lock.take(1))
         let released = false
+        // Done once the background is reset and the permit released, whoever released it
+        const freed = yield* Deferred.make<void>()
         const release = Effect.suspend(() => {
           if (released) return Effect.void
           released = true
-          return Effect.andThen(reset, lock.release(1))
+          return reset.pipe(Effect.andThen(lock.release(1)), Effect.ensuring(Deferred.done(freed, Exit.void)))
         }).pipe(Operation.detached)
         let registration: CaptureGuard | undefined
         const unregister = Effect.sync(() => {
@@ -215,7 +217,7 @@ export const screenshot = Effect.fnUntraced(
             yield* Deferred.done(settled, yield* Effect.exit(restore(capture)))
             yield* unregister
             yield* release
-            return settled
+            return { settled, freed }
           }
           state.buffer.start(capture.pipe(Effect.onExit((exit) => Deferred.done(settled, exit))))
           state.buffer.start(
@@ -224,11 +226,17 @@ export const screenshot = Effect.fnUntraced(
               Effect.ensuring(release)
             )
           )
-          return settled
+          return { settled, freed }
         }).pipe(Effect.onError(() => Effect.andThen(unregister, release)))
       })
     )
-    const { data } = yield* Kit.protocol(Deferred.await(native)).pipe(
+    // A capture that settles returns only once the page is as it found it: its background reset and the permit
+    // released. A caller interrupted or out of time leaves that to the fiber holding the permit.
+    const settled = Effect.exit(Deferred.await(native.settled)).pipe(
+      Effect.tap(() => Deferred.await(native.freed)),
+      Effect.flatten
+    )
+    const { data } = yield* Kit.protocol(settled).pipe(
       Effect.catch((error) => {
         const reason = error.reason
         // Only a native terminal reply participates: a lost session or an unanswered command retains its error.
