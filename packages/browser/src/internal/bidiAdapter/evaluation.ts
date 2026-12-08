@@ -470,7 +470,8 @@ const ownFrames = (
   frames: ReadonlyArray<Script.StackFrame>
 ): ReadonlyArray<Script.StackFrame> => {
   const last = frames.at(-1)
-  const commentLine = call.functionDeclaration.split("\n").length
+  // JavaScript ends a line at LF, CR, U+2028 or U+2029, and at CRLF once
+  const commentLine = call.functionDeclaration.split(/\r\n|[\n\r\u2028\u2029]/).length
   const own = last !== undefined && last.functionName === "" && last.url === evaluationUrl &&
     last.lineNumber === commentLine
   return (own ? frames.slice(0, -1) : frames).map(ownUrl)
