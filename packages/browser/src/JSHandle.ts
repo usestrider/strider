@@ -51,10 +51,11 @@ export interface NotSerializable<Message extends string> {
  * - Class instances arrive as plain objects with their data fields.
  * - DOM nodes are a compile error; use `evaluateHandle`.
  * - Built-in browser objects, such as a `URL` or a `PerformanceEntry`, keep their fields in getters the browser
- *   doesn't serialize, so they don't cross either. `Window`, `Performance`, `URL`, `URLSearchParams`,
- *   `PerformanceEntry`, `Blob`, `ImageBitmap`, `Headers`, `Request`, `Response`, `FormData`, and `DOMRectReadOnly`
- *   are a compile error. Any other built-in browser object compiles, typed by its fields, but reading it fails with
- *   `NotSerializable` at run time. Return the fields you need, or use `evaluateHandle`.
+ *   doesn't serialize, so they don't cross either. `Window`, `Performance`, `URL`, `URLSearchParams`, `Blob`,
+ *   `Headers`, `Request`, `Response`, and `FormData` are a compile error. Performance entries, `DOMRect`,
+ *   `ImageBitmap`, and other built-in browser objects whose shape a plain object could have compile, typed by their
+ *   fields, but reading one fails with `NotSerializable` at run time. Return the fields you need, or use
+ *   `evaluateHandle`.
  *
  * **Example** (Returning a URL's fields)
  *
@@ -88,20 +89,20 @@ export type Serialized<A> = A extends string | number | boolean | bigint | null 
   : A extends Function | symbol ? never
   : { [K in keyof A as A[K] extends Function | symbol ? never : K]: Serialized<A[K]> }
 
-/** The built-in browser objects `Serialized` refuses by type; the browser refuses every one at run time. */
+/**
+ * The built-in browser objects `Serialized` refuses by type: those whose shape a user's own type won't have by
+ * accident. The browser refuses every built-in object at run time.
+ */
 type PlatformObject =
   | Window
   | Performance
   | URL
   | URLSearchParams
-  | PerformanceEntry
   | Blob
-  | ImageBitmap
   | Headers
   | Request
   | Response
   | FormData
-  | DOMRectReadOnly
 
 const TypeId = "~@usestrider/browser/JSHandle"
 

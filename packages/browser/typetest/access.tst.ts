@@ -272,7 +272,16 @@ describe("evaluation results are what arrives", () => {
       "Built-in browser objects such as URL don't cross by value; return the fields you need, or use evaluateHandle"
     >
     expect<JSHandle.Serialized<{ readonly url: URL }>>().type.toBe<{ readonly url: Refused }>()
-    expect<JSHandle.Serialized<Array<PerformanceMeasure>>>().type.toBe<Array<Refused>>()
+    // A performance entry's shape is a plain object's, so it types as its fields; the browser refuses it
+    expect<JSHandle.Serialized<Array<PerformanceMeasure>>>().type.toBe<
+      Array<{
+        readonly detail: any
+        readonly duration: number
+        readonly entryType: string
+        readonly name: string
+        readonly startTime: number
+      }>
+    >()
     expect<JSHandle.Serialized<Performance>>().type.toBe<Refused>()
     expect<JSHandle.Serialized<URLSearchParams>>().type.toBe<Refused>()
   })
