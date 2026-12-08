@@ -1950,6 +1950,20 @@ export const conformance = (backend: Backend) =>
             )
           }), timeout)
 
+        it.effect("removes console Error frames whose source URL contains parentheses", () =>
+          Effect.gen(function*() {
+            const world = yield* setup(backend)
+            const { page } = yield* newPage(world)
+            yield* gotoLoaded(world, page, `${world.site.origin}/hello`)
+            yield* evaluate(
+              world,
+              page,
+              `() => console.log(new Function('return new Error("boom")\\n//# sourceURL=https://example.test/a(b).js')())`
+            )
+            const fact = yield* world.facts.when("ConsoleMessage")
+            assert.strictEqual(fact.message.text, "Error: boom")
+          }), timeout)
+
         it.effect("captures overridden viewports and full pages beyond the native view", () =>
           Effect.gen(function*() {
             const world = yield* setup(backend)

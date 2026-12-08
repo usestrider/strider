@@ -121,6 +121,25 @@ describe("ConsolePreview.remote", () => {
     )
   })
 
+  it("keeps a nested message cut inside an at-prefixed line that is not a frame", () => {
+    // Chromium's property preview for [new Error("boom\n    at " + "x".repeat(200))].
+    // The description is cut inside the message, before the repeated message or any stack frame.
+    const description = `Error: boom\n    at ${"x".repeat(80)}…`
+    assert.strictEqual(
+      ConsolePreview.remote({
+        type: "object",
+        subtype: "array",
+        description: "Array(1)",
+        preview: {
+          type: "object",
+          subtype: "array",
+          properties: [{ name: "0", type: "object", subtype: "error", value: description }]
+        }
+      }, "v8"),
+      `[${description}]`
+    )
+  })
+
   it("removes a frame V8 cut short in a nested description only when it has begun one", () => {
     const nested = (value: string) =>
       ConsolePreview.remote({
