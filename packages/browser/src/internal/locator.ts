@@ -2048,9 +2048,11 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
   }
 
   /**
-   * Removes the guard an action armed in a document: the element that stopped the gesture, if one did. Where the
-   * backend sends the guard's verdict as it decides (`Adapter.guardVerdicts`), that verdict answers as well, as the
-   * reply into a frame that is loading another document may come only once that navigation ends.
+   * Removes the guard an action armed in a document, and says what stopped the gesture: the element the guard
+   * reports, or `None`. Where the backend sends the guard's verdict as it decides (`Adapter.guardVerdicts`), the
+   * first of that verdict and the reply answers, as the reply into a frame that is loading another document may come
+   * only once that navigation ends. The reply's `None` covers a guard that accepted the gesture, and also one that
+   * never decided, as when the document is gone or its listeners were removed before the gesture's first event.
    */
   private disarm(
     document: Target.DocumentId,
@@ -2059,7 +2061,8 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
   ) {
     const reply = Runtime.sendToDocument(this.owner.runtime, this.owner.page, document, { op: "disarm" }, id).pipe(
       Effect.option,
-      // A document that went with the gesture took its guard with it: nothing stopped it
+      // No guard reported a block: none in the document, a document that is gone, or a failed request all read as
+      // `None`, as a guard that accepted the gesture does
       Effect.map((response) =>
         Option.isSome(response) && Option.isSome(response.value) && response.value.value._tag === "Guarded" &&
           response.value.value.blocked !== null
