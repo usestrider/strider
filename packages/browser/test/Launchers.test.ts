@@ -1019,14 +1019,11 @@ describe("Firefox launcher", () => {
         Effect.sync(() => {
           assert.notInclude(FirefoxLauncher.argsFor({ args: ["-width", "800"] }, "/p"), "about:blank")
           assert.deepStrictEqual(FirefoxLauncher.startupPrefsFor("", ""), FirefoxLauncher.startupPagePrefs)
-          // A profile's prefs.js or user.js lines keep what they set
-          assert.deepStrictEqual(
-            FirefoxLauncher.startupPrefsFor(`user_pref("browser.startup.page", 3);\n`, ""),
-            { "browser.startup.homepage": "about:blank" }
-          )
+          // A profile whose prefs.js or user.js lines set either one keeps Firefox's own startup, so neither is written
+          assert.deepStrictEqual(FirefoxLauncher.startupPrefsFor(`user_pref("browser.startup.page", 3);\n`, ""), {})
           assert.deepStrictEqual(
             FirefoxLauncher.startupPrefsFor("", `user_pref("browser.startup.homepage", "https://example.com/");`),
-            { "browser.startup.page": 0 }
+            {}
           )
           // A name that only starts with one of theirs is another preference
           assert.deepStrictEqual(

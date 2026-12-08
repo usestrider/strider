@@ -47,8 +47,8 @@ const AdasFirefox = Firefox.layer({
   [`page.pdf`](/docs/api/browser/Page#Page.pdf) asks for, and printing builds no accessibility tree for them.
 - A page among your `args` opens as the browser's first tab; Firefox reads its arguments itself, so the value of
   `-width 800` is never a page. With none, Firefox opens its startup page, which every launch makes `about:blank` by
-  writing `browser.startup.page` as `0` and `browser.startup.homepage` as `"about:blank"`, each unless the profile
-  directory sets it already, in its `prefs.js` or a line of your own in its `user.js`. A `userDataDir` that restores
+  writing `browser.startup.page` as `0` and `browser.startup.homepage` as `"about:blank"`, unless the profile
+  directory sets either one already, in its `prefs.js` or a line of your own in its `user.js`. A `userDataDir` that restores
   its last session or opens a home page keeps doing so; your [`prefs`](#preferences) set them over both.
 - No endpoint within 30 seconds fails the layer with [`ConnectionFailed`](/docs/api/browser/Browser#ConnectionFailed), or
   [`ProcessExited`](/docs/api/browser/Browser#ProcessExited) if Firefox exited.

@@ -453,13 +453,14 @@ export interface LaunchOptions {
    *
    * **Details**
    *
-   * A page among them opens as the browser's first tab, in place of `about:blank`. On Chromium, a page is an argument
-   * that doesn't start with `-`; a switch's value is joined to it with `=`, as in `--window-size=800,600`. Firefox
-   * reads its own arguments, so a value it takes apart, as in `-width 800`, is never a page; with none, it opens its
-   * startup page, which a launch makes `about:blank` by writing `browser.startup.page` `0` and
-   * `browser.startup.homepage` `"about:blank"`, each only where the profile directory's `prefs.js` or `user.js` doesn't
-   * set it already, so a kept profile's session restore or home page stays; the launch's `prefs` set them over both. WebKit's MiniBrowser reads its own arguments too, and opens `about:blank` when
-   * none is a page.
+   * A page among them opens as the browser's first tab, in place of `about:blank`. On Chromium, that is with
+   * `startupWindow: true`, and a page is an argument that doesn't start with `-`; a switch's value is joined to it
+   * with `=`, as in `--window-size=800,600`. Firefox reads its own arguments, so a value it takes apart, as in
+   * `-width 800`, is never a page; with none, it opens its startup page, which a launch makes `about:blank` by writing
+   * `browser.startup.page` `0` and `browser.startup.homepage` `"about:blank"`, unless the profile directory's
+   * `prefs.js` or `user.js` sets either one already, so a kept profile's session restore or home page stays; the
+   * launch's `prefs` set them over both. WebKit's MiniBrowser reads its own arguments too, and opens `about:blank`
+   * when none is a page.
    *
    * **Gotchas**
    *
@@ -512,10 +513,9 @@ export interface LaunchOptions {
    * **Gotchas**
    *
    * Firefox saves the preferences a launch writes, from its launch profile, the startup page's
-   * `browser.startup.page` `0` and `browser.startup.homepage` `"about:blank"` each where the directory doesn't set it, and,
-   * when headless, the pointer preferences
-   * `ui.primaryPointerCapabilities` and `ui.allPointerCapabilities`, into this directory's `prefs.js`. A
-   * later launch in the same directory keeps them, even one that doesn't write them, such as a launch with a window.
+   * `browser.startup.page` `0` and `browser.startup.homepage` `"about:blank"` when the directory sets neither, and,
+   * when headless, the pointer preferences `ui.primaryPointerCapabilities` and `ui.allPointerCapabilities`, into this
+   * directory's `prefs.js`. A later launch in the same directory keeps them, even one that doesn't write them, such as a launch with a window.
    *
    * **Example** (Keeping a profile in a directory beside the program)
    *

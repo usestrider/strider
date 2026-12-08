@@ -61,8 +61,8 @@ export interface Options extends Settings {
 
 /**
  * The arguments a launch passes. Firefox opens a page it's given among them as its first tab, and otherwise its startup
- * page, which `startupPagePrefs` makes `about:blank` unless the profile sets it; so Firefox, not Strider, reads which arguments are pages, and a
- * value such as `-width 800`'s is never taken for one.
+ * page, which `startupPagePrefs` makes `about:blank` unless the profile sets it; so Firefox, not Strider, reads
+ * which arguments are pages, and a value such as `-width 800`'s is never taken for one.
  */
 export const argsFor = (options: Settings, profile: string): ReadonlyArray<string> => [
   ...(options.headless ?? true ? ["--headless"] : []),
@@ -123,22 +123,35 @@ export const testUtilsPrefs: Prefs = { "dom.testing.testutils.enabled": true }
 
 /**
  * Makes the page Firefox starts with, when no argument names one, `about:blank` rather than its home page:
- * `browser.startup.page` `0` and `browser.startup.homepage` `"about:blank"`. A launch writes each only where the profile
- * doesn't set it already, in its `prefs.js` or its own `user.js` lines, so a profile directory of the caller's keeps
- * its home page and session restore; a temporary profile sets neither. Written before the caller's `user.js` lines,
- * so the launch's `prefs` sets them otherwise.
+ * `browser.startup.page` `0` and `browser.startup.homepage` `"about:blank"`. A launch writes both, or neither when the
+ * profile sets either already, in its `prefs.js` or its own `user.js` lines: the two decide together what Firefox
+ * opens, and a profile that keeps one of them, such as a home page whose mode is Firefox's default and so never saved,
+ * keeps what it opens. A temporary profile sets neither. Written before the caller's `user.js` lines, so the launch's
+ * `prefs` sets them otherwise.
  */
 export const startupPagePrefs: Prefs = { "browser.startup.page": 0, "browser.startup.homepage": "about:blank" }
 
-/** Whether a `prefs.js` or `user.js` sets a preference. */
-const setsPref = (text: string, name: string): boolean =>
-  new RegExp(`^\\s*user_pref\\(\\s*${JSON.stringify(name).replace(/[.]/g, "\\.")}\\s*,`, "m").test(text)
+/**
+ * The names of the preferences a `prefs.js` or `user.js` sets: each `user_pref` statement's, outside comments, which
+ * Firefox's preference parser skips: from `//` or `#` to the line's end, and block comments.
+ */
+const setPrefs = (text: string): ReadonlySet<string> => {
+  const code = text.replace(
+    /("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')|\/\*[\s\S]*?(?:\*\/|$)|(?:\/\/|#)[^\n]*/g,
+    (_, string: string | undefined) => string ?? " "
+  )
+  const names = new Set<string>()
+  for (const [, double, single] of code.matchAll(/\buser_pref\s*\(\s*(?:"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)')/g)) {
+    names.add(double ?? single ?? "")
+  }
+  return names
+}
 
 /** The startup page preferences a launch writes into a profile whose `prefs.js` and `user.js` lines are these. */
-export const startupPrefsFor = (saved: string, userLines: string): Prefs =>
-  Object.fromEntries(
-    Object.entries(startupPagePrefs).filter(([name]) => !setsPref(saved, name) && !setsPref(userLines, name))
-  )
+export const startupPrefsFor = (saved: string, userLines: string): Prefs => {
+  const set = new Set([...setPrefs(saved), ...setPrefs(userLines)])
+  return Object.keys(startupPagePrefs).some((name) => set.has(name)) ? {} : startupPagePrefs
+}
 
 /** A `user.js` that sets preferences. */
 export const userJs = (prefs: Prefs): string =>
