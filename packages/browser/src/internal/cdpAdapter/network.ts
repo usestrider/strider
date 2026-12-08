@@ -233,7 +233,7 @@ const fail = (state: State, target: TargetEntry, requestId: string, errorText: s
     _tag: "RequestFailed",
     hop: request.hop,
     error: errorText,
-    // Chromium reports no header block counts
+    // Chromium's sizes count a response's headers only as its load finishes, and never a request's
     ...Sizes.noHeaders,
     canceled,
     at: Adapter.now()

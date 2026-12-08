@@ -275,6 +275,10 @@ export const requestSizes = (name: string, backend: Layer.Layer<Browser.Browser,
                 Option.getOrElse(counted.responseHeadersSize, () => -1),
                 `${path} response`
               )
+              // Every backend counts a response's headers over this server's HTTP/1.1
+              if (yield* supports("network.sizes.responseHeaders")) {
+                assert.isAbove(entry.response.headersSize, 0, `${path} response`)
+              }
               // Stock WebKit keeps no content for an empty response, so the HAR has no body to measure
               if (entity[path]! === 0) assert.include([0, -1], content.size, path)
               else assert.strictEqual(content.size, text.length, path)
