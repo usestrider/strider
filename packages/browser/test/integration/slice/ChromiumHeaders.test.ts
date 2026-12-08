@@ -6,6 +6,7 @@ import { Chromium } from "@usestrider/browser/chromium"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Fiber from "effect/Fiber"
+import { HttpClientRequest } from "effect/http"
 import * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
 import { site } from "../adapter/harness.ts"
@@ -41,6 +42,28 @@ describe("Chromium sent-header waiting", () => {
         // Once the handler has allowed the response through, attribution can settle with the network headers.
         const sent = yield* NetworkRequest.headersSent(page, yield* request).pipe(Deadline.within("1 second"))
         assert.strictEqual(sent.host, new URL(origin).host)
+      })))
+
+    it.effect("reports the headers a route continued the request with, without one it removed", () =>
+      Effect.scoped(Effect.gen(function*() {
+        const { origin } = yield* site
+        const page = yield* Browser.newPage()
+        yield* page.goto(`${origin}/hello`)
+        const intercepted = yield* Deferred.make<NetworkRequest.NetworkRequest>()
+        yield* page.route(`${origin}/headers`, ({ request }) =>
+          Deferred.succeed(intercepted, request).pipe(
+            Effect.andThen(Route.continueWith(HttpClientRequest.removeHeader("foo")))
+          ))
+        const received = yield* page.evaluateInMainWorld(async () =>
+          (await fetch("/headers", { headers: { foo: "a", bar: "b" } })).json() as Promise<Record<string, string>>
+        )
+        assert.isUndefined(received["foo"])
+        assert.strictEqual(received["bar"], "b")
+        const sent = yield* NetworkRequest.headersSent(page, yield* Deferred.await(intercepted)).pipe(
+          Deadline.within("1 second")
+        )
+        assert.isUndefined(sent["foo"])
+        assert.strictEqual(sent["bar"], "b")
       })))
 
     it.effect("settles an outstanding headersSent when its page closes", () =>

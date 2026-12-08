@@ -28,7 +28,7 @@ const pausedRequest = (
   new NetworkRequest.NetworkRequest({
     hop,
     method: Kit.methodOf(request.method),
-    url: Urls.reported(request.url),
+    url: Urls.reportedSent(request.url),
     headers: Kit.headersOf(request.headers),
     resourceType: entry?.resourceType ?? "other",
     initiator: entry?.frame !== undefined
@@ -161,7 +161,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           response: Option.some(
             new NetworkResponse.NetworkResponse({
               hop,
-              url: Urls.reported(params.response.url),
+              url: Urls.reportedSent(params.response.url),
               status: Math.min(599, Math.max(100, params.response.status || 200)) as NetworkResponse.StatusCode,
               statusText: params.response.statusText,
               httpVersion: Option.none(),
@@ -216,8 +216,12 @@ export const resolve = Effect.fnUntraced(function*(
             const entry = state.requests.get(requestKey(obligation.target.session, obligation.requestId))
             if (entry !== undefined) entry.fulfilled = true
             const headers = decision.headers
-            const mimeType = Object.entries(headers).find(([name]) => name.toLowerCase() === "content-type")?.[1]
-              ?.split(";")[0] ?? ""
+            // WebKit takes `mimeType` verbatim as the response's type and writes it over its Content-Type, so it
+            // gets the type alone, without parameters or spaces; with none, `text/plain`, since it doesn't sniff a
+            // fulfilled body and an empty type fails the load
+            const essence = Object.entries(headers).find(([name]) => name.toLowerCase() === "content-type")?.[1]
+              ?.split(";")[0]?.trim()
+            const mimeType = essence === undefined || essence === "" ? "text/plain" : essence
             const response = {
               requestId,
               content: Kit.encodeBase64(decision.body),

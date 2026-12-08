@@ -1,15 +1,19 @@
 /**
  * HAR replay: a route handler that answers requests from a recorded HAR.
  *
- * - **Reading.** The file is read once, as the handler is made: a HAR, or the zip `content: "attach"` writes,
- *   told apart by the zip's signature, never by the file's extension. It is decoded with the schema an export
- *   writes with (`harLog.ts`), so one that isn't HAR 1.2 fails as the handler is made. Bodies come from an
- *   entry's `text`, base64 where its `encoding` (a response's) or `_encoding` (a request's) says so, or the file
- *   its `_file` names: in the zip, or for a plain HAR beside it, relative to its directory. A plain HAR's files
- *   are all read as the handler is made, and one outside its directory, or one that can't be read, fails it then.
- * - **Matching.** An entry matches a request by method and URL, and by body where both have one. Among those, the
- *   one whose recorded request headers the request sent most of wins (names in any case, values exact), and of
- *   those the latest, as a later recording of the same request is the newer answer.
+ * - **Reading.** The file is read once, as the handler is made: a HAR, or a zip such as `content: "attach"`
+ *   writes, told apart by the zip's signature, never by the file's extension. A zip's HAR is its one entry whose
+ *   name ends in `.har`, in any case, so another tool's zip reads too; one with none, or more than one, fails as
+ *   the handler is made. The HAR is decoded with the schema an export writes with (`harLog.ts`), so one that
+ *   isn't HAR 1.2 fails as the handler is made. Bodies come from an entry's `text`, base64 where its `encoding`
+ *   (a response's) or `_encoding` (a request's) says so, or the file its `_file` names: in the zip, or for a
+ *   plain HAR beside it, relative to its directory. A plain HAR's files are all read as the handler is made, and
+ *   one outside its directory, or one that can't be read, fails it then.
+ * - **Matching.** An entry matches a request by method and URL, and by body where both have one: byte for byte,
+ *   or, where both are `multipart/form-data`, with each one's own boundary delimiters removed, as a browser
+ *   picks a fresh boundary for each submission. Among those, the one whose recorded request headers the request
+ *   sent most of wins (names in any case, values exact), and of those the latest, as a later recording of the
+ *   same request is the newer answer.
  * - **Answering.** A matched entry's response is fulfilled as recorded: a redirect as a redirect, which the
  *   browser follows to the next request. A response's body is replayed decoded, so the headers that describe
  *   an encoding or a length go, and a `Set-Cookie` whose value an export redacted goes with them. An entry that
@@ -38,7 +42,8 @@ export interface Options {
   readonly notFound?: "abort" | "fallthrough" | undefined
 }
 
-const zipSignature = [0x50, 0x4b, 0x03, 0x04]
+/** A zip starts with its first entry's header, or, when it holds nothing, with its end-of-central-directory record. */
+const zipSignatures = [[0x50, 0x4b, 0x03, 0x04], [0x50, 0x4b, 0x05, 0x06]]
 
 /** The headers a decoded body can't be replayed with. */
 const describesEncoding = new Set(["content-encoding", "content-length", "transfer-encoding"])
@@ -49,22 +54,33 @@ const read = Effect.fnUntraced(function*(path: string) {
   const bytes = yield* fs.readFile(path)
   const files = new Map<string, Uint8Array>()
   let har = bytes
-  if (zipSignature.every((byte, at) => bytes[at] === byte)) {
+  if (zipSignatures.some((signature) => signature.every((byte, at) => bytes[at] === byte))) {
+    // The zip's HAR is its one entry named `*.har`, in any case: `har.har` in Strider's export, any such name in
+    // another tool's or one renamed by hand. None, or more than one, is refused rather than one picked. They are
+    // counted as the zip is read, since two entries of one name are one in `files`
+    const names: Array<string> = []
+    const hars: Array<Uint8Array> = []
     yield* Stream.make(bytes).pipe(
       Stream.pipeThroughChannel(Zip.decode()),
       Stream.runForEach((entry) =>
         Stream.mkUint8Array(entry.body).pipe(Effect.map((content) => {
+          names.push(entry.header.path)
+          if (entry.header.type === "File" && entry.header.path.toLowerCase().endsWith(".har")) hars.push(content)
           files.set(entry.header.path, content)
         }))
       )
     )
-    const found = files.get("har.har")
-    if (found === undefined) {
+    if (hars.length !== 1) {
+      const held = names.length === 0 ? "nothing" : names.join(", ")
       return yield* Effect.fail(
-        new Reason.InvalidInput({ input: "path", expected: "a HAR, or a zip holding har.har", hint: path })
+        new Reason.InvalidInput({
+          input: "path",
+          expected: "a HAR, or a zip holding one entry named *.har",
+          hint: `${path} holds ${held}`
+        })
       )
     }
-    har = found
+    har = hars[0]!
   }
   const log = yield* Schema.decodeUnknownEffect(HarLog.LogJson)(new TextDecoder().decode(har)).pipe(
     Effect.mapError((error) =>
@@ -110,6 +126,76 @@ const sharedHeaders = (entry: HarLog.Entry, sent: Readonly<Record<string, string
     const values = sent[name.toLowerCase()]
     return values !== undefined && values.split("\n").includes(value)
   }).length
+
+/** The boundary a `multipart/form-data` content type declares, as bytes, if it is one that declares it. */
+const multipartBoundary = (contentType: string | undefined): Uint8Array | undefined => {
+  if (contentType === undefined) return undefined
+  const [type = "", ...parameters] = contentType.split(";")
+  if (type.trim().toLowerCase() !== "multipart/form-data") return undefined
+  for (const parameter of parameters) {
+    const at = parameter.indexOf("=")
+    if (at === -1 || parameter.slice(0, at).trim().toLowerCase() !== "boundary") continue
+    const value = parameter.slice(at + 1).trim().replace(/^"(.*)"$/, "$1")
+    return value === "" ? undefined : new TextEncoder().encode(value)
+  }
+  return undefined
+}
+
+/**
+ * A multipart body with its boundary's delimiters removed: `--` and the boundary where they start the body or
+ * follow a CRLF. A part's content can't hold that sequence, so every byte of its fields and files is kept, the
+ * boundary's text inside a value included.
+ */
+const withoutDelimiters = (bytes: Uint8Array, boundary: Uint8Array): Uint8Array => {
+  const delimiter = new Uint8Array(boundary.length + 2)
+  delimiter.set([0x2d, 0x2d])
+  delimiter.set(boundary, 2)
+  const kept = new Uint8Array(bytes.length)
+  let length = 0
+  let from = 0
+  let at = 0
+  while (at + delimiter.length <= bytes.length) {
+    const starts = at === 0 || (bytes[at - 2] === 0x0d && bytes[at - 1] === 0x0a)
+    let offset = 0
+    while (starts && offset < delimiter.length && bytes[at + offset] === delimiter[offset]) offset++
+    if (starts && offset === delimiter.length) {
+      kept.set(bytes.subarray(from, at), length)
+      length += at - from
+      from = at + delimiter.length
+      at = from
+    } else {
+      // The next place a delimiter can start: just after the next CRLF
+      const lineFeed = bytes.indexOf(0x0a, at)
+      if (lineFeed === -1) break
+      at = lineFeed + 1
+    }
+  }
+  kept.set(bytes.subarray(from), length)
+  return kept.subarray(0, length + bytes.length - from)
+}
+
+/**
+ * Whether a recorded body and a sent one are the same: byte for byte, or, where both are `multipart/form-data`
+ * with a boundary, with each one's own boundary delimiters removed, since a browser picks a fresh boundary for each
+ * submission.
+ */
+const sameBody = (
+  recorded: Uint8Array,
+  recordedType: string | undefined,
+  sent: Uint8Array,
+  sentType: string | undefined
+) => {
+  if (Bytes.Equivalence(recorded, sent)) return true
+  const recordedBoundary = multipartBoundary(recordedType)
+  const sentBoundary = multipartBoundary(sentType)
+  if (recordedBoundary === undefined || sentBoundary === undefined) return false
+  return Bytes.Equivalence(withoutDelimiters(recorded, recordedBoundary), withoutDelimiters(sent, sentBoundary))
+}
+
+/** An entry's recorded request content type: its header, or else its body's MIME type. */
+const requestContentType = (entry: HarLog.Entry) =>
+  entry.request.headers.find(({ name }) => name.toLowerCase() === "content-type")?.value ??
+    entry.request.postData?.mimeType
 
 /** A body as an entry holds it: its text, decoded where it says it is base64, or the file it names. */
 const bodyOf = (
@@ -177,10 +263,11 @@ export const fromHar = (
         if (candidates.some((entry) => entry.request.postData !== undefined)) {
           const sent = yield* intercepted.requestBody.pipe(Effect.orElseSucceed(() => Option.none<Uint8Array>()))
           if (Option.isSome(sent)) {
+            const sentType = intercepted.request.headers["content-type"]?.split("\n")[0]
             matching = candidates.filter((entry) =>
               Option.match(bodyOf(entry.request.postData, entry.request.postData?._encoding === "base64", files), {
                 onNone: () => true,
-                onSome: (recorded) => Bytes.Equivalence(recorded, sent.value)
+                onSome: (recorded) => sameBody(recorded, requestContentType(entry), sent.value, sentType)
               })
             )
           }

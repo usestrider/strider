@@ -37,6 +37,14 @@ import * as Operation from "./operation.ts"
 import * as Sizes from "./requestSizes.ts"
 import * as Timing from "./requestTiming.ts"
 
+/** What a filter asks of a request, in words. */
+const describe = (filter: NetworkRequest.Filter | undefined) =>
+  Filters.described([
+    Filters.describeUrl(filter?.url),
+    Filters.describeAmong("with method", filter?.method),
+    Filters.describeAmong("of type", filter?.resourceType)
+  ])
+
 const plain = EventModule.make<
   Page.ObservedPage | UserContext.ObservedUserContext,
   NetworkRequest.Filter,
@@ -45,6 +53,7 @@ const plain = EventModule.make<
 >({
   name: "NetworkRequest",
   noun: "a request",
+  describe: (filter) => describe(filter),
   prepare: (target, filter, operation) => {
     const channel = Handles.target(target).behind.entry.events.request
     const method = Filters.among<string>(filter?.method)
@@ -300,10 +309,12 @@ const collect = (found: ReturnType<typeof Handles.target>, limit: number, operat
 }
 
 const kind = (
-  operation: string
+  operation: string,
+  filter: NetworkRequest.Filter | undefined
 ): Events.Kind<NetworkRequest.NetworkRequest, NetworkRequest.CapturedRequest<unknown>> => ({
   operation,
   noun: "a request",
+  waitingFor: Events.describe("a request", describe(filter)),
   deliver: (request) => new Captured(request, Option.none())
 })
 
@@ -327,7 +338,7 @@ export const next = (
             yield* Effect.context<unknown>()
           )
           return yield* Events.next(
-            kind("NetworkRequest.next"),
+            kind("NetworkRequest.next", filter),
             channel,
             accepts,
             where,
@@ -354,7 +365,7 @@ export const stream = (target: Target, filter?: BodyFilter, where?: Subscription
             yield* Effect.context<unknown>()
           )
           const stream = yield* Events.stream(
-            kind("NetworkRequest.stream"),
+            kind("NetworkRequest.stream", filter),
             channel,
             accepts,
             undefined,
