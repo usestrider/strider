@@ -1306,7 +1306,10 @@ export interface PointerOptions extends ActionOptions {
   /**
    * Where to point, from the top left of the element's padding box.
    * With `inViewport` enabled, the point itself is scrolled into view, in the page and in each scrolling ancestor,
-   * so a point far inside an element larger than the viewport is reached.
+   * so a point far inside an element larger than the viewport is reached. A point already in view, with the element
+   * painted there, scrolls nothing. Otherwise each ancestor with more content than fits is tried by scrolling it,
+   * and put back when that doesn't move the point, so its `scroll` listeners can run even when it ends where it
+   * started.
    * With no position, client rectangles are clipped by the viewport and all parent frames.
    * With `receivesPointer` enabled, the first centre hitting the target or a descendant and its iframe in every parent is selected
    * (for a target inside a `button`, `a`, or `role=button` or `role=link` element other than a form field or editable element,

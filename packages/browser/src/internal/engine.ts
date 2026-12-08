@@ -3204,19 +3204,23 @@ export function engine(render: (root: SnapNode) => string) {
   /** Paint-stack membership ignores overlays without mistaking their coverage for clipping. */
   const exposedFragment = (element: Element, clip?: Clip): boolean => {
     for (const rect of fragments(element, clip)) {
-      const x = fragmentCenter(rect.left, rect.right)
-      const y = fragmentCenter(rect.top, rect.bottom)
-      const roots: Array<Document | ShadowRoot> = [document]
-      const seen = new Set<Document | ShadowRoot>()
-      while (roots.length > 0) {
-        const root = roots.pop()!
-        if (seen.has(root)) continue
-        seen.add(root)
-        for (const hit of root instanceof Document ? dom.elementsFromPoint(root, x, y) : root.elementsFromPoint(x, y)) {
-          if (flatContains(element, hit)) return true
-          const shadow = dom.shadowRoot(hit)
-          if (shadow !== null) roots.push(shadow)
-        }
+      if (paintedAt(element, fragmentCenter(rect.left, rect.right), fragmentCenter(rect.top, rect.bottom))) return true
+    }
+    return false
+  }
+
+  /** Whether the browser's paint stack at a point, through open shadow roots, holds the element or a descendant. */
+  const paintedAt = (element: Element, x: number, y: number): boolean => {
+    const roots: Array<Document | ShadowRoot> = [document]
+    const seen = new Set<Document | ShadowRoot>()
+    while (roots.length > 0) {
+      const root = roots.pop()!
+      if (seen.has(root)) continue
+      seen.add(root)
+      for (const hit of root instanceof Document ? dom.elementsFromPoint(root, x, y) : root.elementsFromPoint(x, y)) {
+        if (flatContains(element, hit)) return true
+        const shadow = dom.shadowRoot(hit)
+        if (shadow !== null) roots.push(shadow)
       }
     }
     return false
@@ -3314,7 +3318,8 @@ export function engine(render: (root: SnapNode) => string) {
    * only when its scroll offset moves the point, and the move gives its scale. The point is placed in the part of
    * each scroller the viewport and the parent frames leave in view, or in all of it when none is. Without an
    * alignment, only a scroller the point lies outside is scrolled, to put it at the centre; with one, every scroller
-   * puts it at that edge or the centre. Answers whether a scroller that moves the point had it outside.
+   * puts it at that edge or the centre. Without an alignment, a point the browser already paints the element at
+   * is left where it is, and no ancestor is tried. Answers whether a scroller that moves the point had it outside.
    */
   const scrollToPoint = (
     element: Element,
@@ -3324,6 +3329,15 @@ export function engine(render: (root: SnapNode) => string) {
   ): boolean => {
     let outside = false
     const bounds = viewportBounds(inherited)
+    // A point already exposed, inside the viewport and the parent frames' clip with the element in the paint stack
+    // there, needs no scroll: nothing is tried, so no ancestor sees a scroll event
+    if (alignment === undefined) {
+      const point = positionPoint(element, position)
+      if (
+        point.x >= bounds.left && point.x < bounds.right && point.y >= bounds.top && point.y < bounds.bottom &&
+        paintedAt(element, point.x, point.y)
+      ) return false
+    }
     const offset = (point: number, low: number, high: number): number => {
       if (point >= low && point < high && alignment === undefined) return 0
       return point - (alignment === "start" ? low : alignment === "end" ? high - 1 : (low + high) / 2)
