@@ -14,8 +14,12 @@
  * - **Fields.** A `mimeType` is the `Content-Type` with its parameters; a body is text only where its type is
  *   textual and its bytes are valid UTF-8, and base64 otherwise. A request's `bodySize` is 0 where it sent no
  *   body and -1 where its body wasn't read. A `Set-Cookie`'s `Max-Age` gives its `expires`, ahead of `Expires`,
- *   and a cookie with no `=` has the name `""`. A response's `bodySize` and `_transferSize` are the hop's end's
- *   counts, by `requestSizes.ts`'s rules, and -1 where the backend has none; `compression` follows from the body's. The creator's version is the package's, generated into `version.ts`.
+ *   and a cookie with no `=` has the name `""`. A response's `bodySize` is its body as sent, content-coded,
+ *   without transfer framing, and `_transferSize` the whole response as received: the hop's end's counts, by
+ *   `requestSizes.ts`'s rules, and -1 where the backend has none; `compression` follows from the body's. The creator's version is the package's, generated into `version.ts`.
+ * - **Minimal detail** keeps what a timeline needs: it leaves out headers, cookies, `postData`, timings, pages,
+ *   the server's address and TLS details, and sizes: both `bodySize`s are -1, and neither `_transferSize` nor
+ *   `compression` is written. A body's `content.size` stays.
  * - **Files.** With `content: "attach"`, a body that isn't embedded, and a WebSocket's frames, one message a line
  *   of a `.jsonl` file, are files an entry names by `_file`: in the zip beside `har.har`, or in `resourcesDir`,
  *   named relative to the HAR's directory, `/`-separated.
@@ -532,7 +536,10 @@ export const entryOf = (
     mimeType
   }
   // HAR's `compression` is the bytes decoding saved, known where the body and its transferred size both are
-  if (Option.isSome(recorded.body) && Option.isSome(bodyBytes) && recorded.body.value.length >= bodyBytes.value) {
+  if (
+    !minimal && Option.isSome(recorded.body) && Option.isSome(bodyBytes) &&
+    recorded.body.value.length >= bodyBytes.value
+  ) {
     content.compression = recorded.body.value.length - bodyBytes.value
   }
   let file = Option.none<{ path: string; content: Uint8Array }>()
@@ -591,8 +598,8 @@ export const entryOf = (
       queryString: queryOf(request.url),
       ...(Option.isSome(sentBody) ? { postData: sentBody.value.postData } : {}),
       headersSize: -1,
-      // 0 for a request that sent no body, and -1 where its body wasn't read
-      bodySize: Option.match(recorded.requestBody, {
+      // 0 for a request that sent no body, and -1 where its body wasn't read or the HAR is minimal
+      bodySize: minimal ? -1 : Option.match(recorded.requestBody, {
         onNone: () => -1,
         onSome: (body) => Option.match(body, { onNone: () => 0, onSome: (body) => body.length })
       })
@@ -610,11 +617,13 @@ export const entryOf = (
       content,
       redirectURL: status >= 300 && status < 400 ? (responseHeaders.location ?? "") : "",
       headersSize: -1,
-      bodySize: Option.getOrElse(bodyBytes, () => -1),
-      _transferSize: Option.getOrElse(
-        Option.flatMap(finished, (end) => end.transferBytes),
-        () => -1
-      ),
+      bodySize: minimal ? -1 : Option.getOrElse(bodyBytes, () => -1),
+      ...(minimal ? {} : {
+        _transferSize: Option.getOrElse(
+          Option.flatMap(finished, (end) => end.transferBytes),
+          () => -1
+        )
+      }),
       ...(Option.isSome(end) && end.value._tag === "Failed" ? { _failureText: end.value.error } : {})
     },
     cache: {},

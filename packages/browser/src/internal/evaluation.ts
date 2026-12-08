@@ -4,7 +4,8 @@
  * is, as a handle the caller's scope owns.
  *
  * - **`page.evaluate`** calls in the isolated world for the caller's code, `__strider_isolated__`, which
- *   isolated init scripts share, in the page's current document. `evaluateInMainWorld` calls in the page's own
+ *   isolated init scripts share, in the page's current document. Each connection names it on the wire with a
+ *   suffix of its own (`worldNames.ts`), so two connections to one browser never share it. `evaluateInMainWorld` calls in the page's own
  *   world, with user activation inside `Page.withUserGesture`.
  * - **A document that ends before the call** is no failure: nothing ran, so the call goes to the new one. One
  *   that ends during it is `TargetGone`, since the function may have run partly, and nothing runs it again.

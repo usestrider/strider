@@ -31,6 +31,7 @@ import { makeBrowser } from "./utils/FakeBrowser.ts"
 /** A client's control whose `run` runs `before` first, as events received ahead of it would be folded. */
 const control = (before: () => void = () => {}): ProtocolClient.FoldControl => ({
   sync: () => {},
+  settled: () => Effect.void,
   session: () => undefined,
   received: () => undefined,
   run: (effect) =>
@@ -135,6 +136,29 @@ describe("AdapterKit", () => {
         yield* buffer.flush
         assert.strictEqual(removed, 1)
         assert.strictEqual(facts.length, 2)
+      }))
+
+    it.effect("delivers what a hold's release emits in the place it took, before the facts held behind it", () =>
+      Effect.gen(function*() {
+        const { buffer, facts } = yield* recording()
+        const ids = Kit.makeIds()
+        const fact = (): Adapter.Fact => ({ _tag: "PageReady", page: ids.navigable() })
+        const [before, first, after, inner, last] = [fact(), fact(), fact(), fact(), fact()]
+        buffer.emit(before)
+        const release = buffer.hold()
+        buffer.emit(after)
+        const nested = buffer.hold()
+        buffer.emit(last)
+        yield* buffer.flush
+        assert.deepStrictEqual(facts, [before])
+        nested(() => buffer.emit(inner))
+        yield* buffer.flush
+        assert.deepStrictEqual(facts, [before])
+        release(() => buffer.emit(first))
+        // A second release changes nothing
+        release(() => buffer.emit(fact()))
+        yield* buffer.flush
+        assert.deepStrictEqual(facts, [before, first, after, inner, last])
       }))
 
     it.effect("wakes a wait after the flush that satisfies it, with what it found", () =>

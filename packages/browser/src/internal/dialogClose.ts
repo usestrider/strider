@@ -39,6 +39,11 @@ export const { history, next, stream } = EventModule.make<
 >({
   name: "DialogClose",
   noun: "a dialog's close",
+  describe: (filter) =>
+    Filters.described([
+      Filters.describeAmong("of kind", filter?.kind),
+      Filters.describeAmong("decided by", filter?.decidedBy)
+    ]),
   // A backend that reports no dialogs, as attached stock WebKit's inspector doesn't, refuses to wait for one
   prepare: (target, filter, operation) => {
     const { behind } = Handles.target(target)

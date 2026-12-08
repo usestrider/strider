@@ -4,12 +4,12 @@
  * back as JavaScript values. Something that can't cross fails with the path to it, for `NotSerializable`.
  *
  * What crosses: `undefined`, `null`, strings, numbers (with `NaN`, `-0` and the infinities), booleans, bigints,
- * `Date`, `RegExp`, arrays, `Map`, `Set` and objects, by their own enumerable string keys. Functions and
- * symbols inside an object, a `Map` or a `Set` are left out, as `Serialized` leaves them out, and in an array
- * keep their place as `undefined`; anything else that
- * can't cross (a function or symbol on its own, a DOM node, a cycle, a value nested deeper than the browser
- * serializes) is an error. An argument's caller can have an object cross by reference instead, as a handle does,
- * wherever it is nested.
+ * `Date`, `RegExp`, arrays, `Map`, `Set` and objects, by their own enumerable string keys. In a result,
+ * functions and symbols inside an object, a `Map` or a `Set` are left out, as `Serialized` leaves them out, and
+ * in an array keep their place as `undefined`. In an argument, a function or symbol anywhere is an error at its
+ * path, as is anything else that can't cross (a function or symbol on its own, a DOM node, a cycle, a value
+ * nested deeper than the browser serializes). An argument's caller can have an object cross by reference
+ * instead, as a handle does, wherever it is nested.
  */
 import type * as Adapter from "./adapter.ts"
 
@@ -32,7 +32,9 @@ const number = (value: number): Adapter.RemoteValue => {
   return { type: "number", value }
 }
 
-const skipped = (value: unknown) => typeof value === "function" || typeof value === "symbol"
+/** Whether a result leaves out an item: a function or symbol. An argument has no such items, so refuses them. */
+const skipped = (value: unknown, replace: unknown) =>
+  replace !== undefined && (typeof value === "function" || typeof value === "symbol")
 
 /**
  * A value as a local value for an evaluation's argument. `reference` gives an object that crosses by reference, such
@@ -93,20 +95,14 @@ const encode = (
       return {
         type: "array",
         value: (replace === undefined ? object : Array.from(object)).map((item, index) =>
-          encode(
-            replace !== undefined && skipped(item) ? undefined : item,
-            `${path}[${index}]`,
-            seen,
-            replace,
-            reference
-          )
+          encode(skipped(item, replace) ? undefined : item, `${path}[${index}]`, seen, replace, reference)
         )
       }
     }
     if (object instanceof Set) {
       return {
         type: "set",
-        value: [...object].filter((item) => !skipped(item)).map((item, index) =>
+        value: [...object].filter((item) => !skipped(item, replace)).map((item, index) =>
           encode(item, `${path}.<set ${index}>`, seen, replace, reference)
         )
       }
@@ -114,7 +110,7 @@ const encode = (
     if (object instanceof Map) {
       return {
         type: "map",
-        value: [...object].filter(([, item]) => !skipped(item)).map(([key, item]) =>
+        value: [...object].filter(([, item]) => !skipped(item, replace)).map(([key, item]) =>
           [
             typeof key === "string" ? key : encode(key, `${path}.<key>`, seen, replace, reference),
             encode(item, `${path}.get(${String(key)})`, seen, replace, reference)
@@ -124,7 +120,7 @@ const encode = (
     }
     return {
       type: "object",
-      value: Object.entries(object).filter(([, item]) => !skipped(item)).map(([key, item]) =>
+      value: Object.entries(object).filter(([, item]) => !skipped(item, replace)).map(([key, item]) =>
         [key, encode(item, `${path}.${key}`, seen, replace, reference)] as const
       )
     }
