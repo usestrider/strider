@@ -1886,6 +1886,13 @@ export function engine(render: (root: SnapNode) => string) {
   }
 
   /**
+   * Whether an element inside a select is hidden: its styles up to the select hide it, or the select itself is hidden
+   * from accessibility.
+   */
+  const hiddenInSelect = (element: Element, select: Element): boolean =>
+    !displayedInSelect(element, select) || hiddenFromAccessibility(select)
+
+  /**
    * Excluded from the accessibility tree: `aria-hidden` on it or a flat-tree ancestor, inert, `display: none` on it or an
    * ancestor, its own `visibility: hidden`, or content an ancestor skips. A `display: contents` element keeps its
    * semantics, so what it holds doesn't decide it. An element inside a select, which has no box while the select is
@@ -1897,7 +1904,7 @@ export function engine(render: (root: SnapNode) => string) {
     }
     if (inert(element)) return true
     const select = selectOf(element)
-    if (select !== null) return !displayedInSelect(element, select) || hiddenFromAccessibility(select)
+    if (select !== null) return hiddenInSelect(element, select)
     if (getComputedStyle(element).display === "contents") return !contentsShown(element)
     return !dom.checkVisibility(element, { visibilityProperty: true })
   }
@@ -4911,12 +4918,13 @@ export function engine(render: (root: SnapNode) => string) {
       }
       const display = getComputedStyle(node).display
       if (display === "none") return
-      // Nothing inside a closed select has a box, so there the styles up to the select decide it, as they do in
-      // hiddenFromAccessibility; the walk came through the select, which it passed only if shown
+      // Nothing inside a closed select has a box, so there the styles up to the select and the select's own
+      // hiddenness decide it, as they do in hiddenFromAccessibility: a hidden select makes no node, yet the walk
+      // still enters it for descendants that set themselves visible, and this keeps them out
       const select = selectOf(node)
       if (select === null && display !== "contents" && !dom.checkVisibility(node)) return
       const shown = select !== null
-        ? displayedInSelect(node, select)
+        ? !hiddenInSelect(node, select)
         : display === "contents"
         ? contentsShown(node)
         : dom.checkVisibility(node, { visibilityProperty: true })
