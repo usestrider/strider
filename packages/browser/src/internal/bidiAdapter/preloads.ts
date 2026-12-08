@@ -33,6 +33,11 @@ interface Recorded {
   readonly received: number | undefined
 }
 
+/** Work another subscriber than the fold left for a held context, as a host bridge's message, run where it was left. */
+interface Deferred {
+  readonly run: () => void
+}
+
 interface Held {
   /** The receive sequence number of its announcement: a tree is the context's to settle once received after it. */
   readonly at: number
@@ -41,7 +46,7 @@ interface Held {
   /** The context, its frames, and their realms, by BiDi id. */
   readonly contexts: Set<string>
   readonly realms: Set<string>
-  readonly events: Array<Recorded>
+  readonly events: Array<Recorded | Deferred>
 }
 
 interface Preloads {
@@ -70,13 +75,21 @@ const announced = new Set(["about:blank", "about:newtab"])
 const field = (value: unknown, key: string): unknown =>
   typeof value === "object" && value !== null ? (value as Record<string, unknown>)[key] : undefined
 
-/** The held context an event is of, by its context, its source's, or its realm. */
+/**
+ * The held context an event is of, by its context, its source's, or its realm; a worker's realm, announced with no
+ * context, by the realms that own it.
+ */
 const owner = (preloads: Preloads, params: unknown): Held | undefined => {
   const context = field(params, "context") ?? field(field(params, "source"), "context")
   const realm = field(params, "realm") ?? field(field(params, "source"), "realm")
+  const owners = field(params, "owners")
   for (const held of preloads.held.values()) {
-    if (typeof context === "string" && held.contexts.has(context)) return held
-    if (typeof context !== "string" && typeof realm === "string" && held.realms.has(realm)) return held
+    if (typeof context === "string") {
+      if (held.contexts.has(context)) return held
+      continue
+    }
+    if (typeof realm === "string" && held.realms.has(realm)) return held
+    if (Array.isArray(owners) && owners.some((each) => typeof each === "string" && held.realms.has(each))) return held
   }
   return undefined
 }
@@ -145,7 +158,7 @@ const adopt = (preloads: Preloads, context: string) => {
   preloads.held.delete(context)
   preloads.folding = true
   try {
-    for (const event of held.events) preloads.fold(event)
+    for (const event of held.events) "run" in event ? event.run() : preloads.fold(event)
   } finally {
     preloads.folding = false
   }
@@ -164,6 +177,42 @@ export const settle = (state: State, tree: BrowsingContext.GetTreeResult, receiv
     if (tabs.has(context)) adopt(preloads, context)
     else if (held.at < received) held.hidden = true
   }
+}
+
+/**
+ * Leaves `run` for the held context that holds `realm`, to run where it was left among its recorded events once a tab
+ * holds it, and says whether it did: for a subscriber that isn't the fold's, as a host bridge's, of a realm the fold
+ * hasn't folded yet.
+ */
+export const defer = (state: State, realm: string, run: () => void): boolean => {
+  const preloads = all.get(state)
+  const held = preloads === undefined ? undefined : owner(preloads, { realm })
+  if (held === undefined) return false
+  held.events.push({ run })
+  return true
+}
+
+/**
+ * Holds a context the adapter held back while one of its blank tabs was being created, once that creation answered
+ * and the context wasn't the blank tab, when it may be a preload; `add` adds it, with its frames, if a tree lists it.
+ * Says whether it did.
+ */
+export const park = (state: State, info: BrowsingContext.Info, add: () => void, settle: () => void): boolean => {
+  const preloads = of(state)
+  if (
+    (info.parent !== null && info.parent !== undefined) || preloads.held.has(info.context) ||
+    info.originalOpener !== null || info.userContext !== "default" || !announced.has(info.url)
+  ) return false
+  const contexts = new Set<string>()
+  const visit = (each: BrowsingContext.Info) => {
+    contexts.add(each.context)
+    for (const child of each.children ?? []) visit(child)
+  }
+  visit(info)
+  // Announced before any tree still to come
+  preloads.held.set(info.context, { at: 0, hidden: false, contexts, realms: new Set(), events: [{ run: add }] })
+  settle()
+  return true
 }
 
 /** Whether any context is held, so a tree is worth asking for. */

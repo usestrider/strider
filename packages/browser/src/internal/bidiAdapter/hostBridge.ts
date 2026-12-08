@@ -7,6 +7,7 @@ import * as Stream from "effect/Stream"
 import * as Script from "../../bidi-protocol/Script.ts"
 import * as Adapter from "../adapter.ts"
 import * as Declarations from "../declarations.ts"
+import * as Preloads from "./preloads.ts"
 import { closingOf, placement, type RealmEntry, type State } from "./state.ts"
 
 export const channel = (bridge: Adapter.HostBridge): Script.ChannelValue => ({
@@ -18,30 +19,39 @@ export const prepare = Effect.fnUntraced(
     // The realm entries it learned, kept past their removal from the table: an ended one records why it ended
     const known = new Map<string, RealmEntry>()
     const messages = yield* state.root().subscribe(Script.message).pipe(Scope.provide(bridge.scope))
+    const deliver = (event: Script.MessageParameters): Effect.Effect<void> | undefined => {
+      const realm = state.realms.get(event.source.realm)
+      if (realm === undefined || realm.ended) {
+        // A realm of a context held as a possible preload: delivered where it came, if a tab holds the context
+        if (realm === undefined) {
+          Preloads.defer(state, event.source.realm, () => {
+            const captured = deliver(event)
+            if (captured !== undefined) state.buffer.later(captured)
+          })
+        }
+        return
+      }
+      known.set(event.source.realm, realm)
+      if (event.data.type === "object" && event.data.handle !== undefined) {
+        const handle = state.ids.handle()
+        state.handles.set(handle, { handle: event.data.handle, realm: realm.bidi })
+        return bridge.captured(realm.id, handle, () => !realm.ended)
+      }
+      if (event.data.type !== "string") return
+      bridge.receive(
+        realm.id,
+        Effect.succeed(event.data.value),
+        realm.navigable === undefined
+          ? { _tag: "Worker", realm: realm.id }
+          : { _tag: "Frame", page: realm.navigable.page.id, frame: realm.navigable.id },
+        { isAlive: () => !realm.ended }
+      )
+    }
     yield* messages.pipe(
       Stream.runForEach((event) =>
-        Effect.sync(() => {
-          if (event.channel !== bridge.name) return
-          const realm = state.realms.get(event.source.realm)
-          if (realm === undefined || realm.ended) {
-            return
-          }
-          known.set(event.source.realm, realm)
-          if (event.data.type === "object" && event.data.handle !== undefined) {
-            const handle = state.ids.handle()
-            state.handles.set(handle, { handle: event.data.handle, realm: realm.bidi })
-            return bridge.captured(realm.id, handle, () => !realm.ended)
-          }
-          if (event.data.type !== "string") return
-          bridge.receive(
-            realm.id,
-            Effect.succeed(event.data.value),
-            realm.navigable === undefined
-              ? { _tag: "Worker", realm: realm.id }
-              : { _tag: "Frame", page: realm.navigable.page.id, frame: realm.navigable.id },
-            { isAlive: () => !realm.ended }
-          )
-        }).pipe(Effect.flatMap((captured) => captured ?? Effect.void))
+        Effect.sync(() => event.channel === bridge.name ? deliver(event) : undefined).pipe(
+          Effect.flatMap((captured) => captured ?? Effect.void)
+        )
       ),
       Effect.onExit((exit) =>
         Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause) ? Effect.void : Effect.sync(() => {

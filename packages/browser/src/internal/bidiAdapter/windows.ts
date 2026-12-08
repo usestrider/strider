@@ -20,6 +20,8 @@ export const blankUserContext = "default"
 export interface Parked {
   readonly info: Held
   readonly adopted: boolean
+  /** Whether a tree has listed it, so it is a tab, not a preload a tree has yet to tell from one. */
+  listed: boolean
 }
 
 /** A held context and its frames, which grow as frames are created in it and shrink as they end. */
@@ -68,7 +70,7 @@ export interface Windows {
   pending: number
   /**
    * Contexts held back while a blank tab's creation was unanswered, folded once it answers if they aren't it, with
-   * whether a rebuild from the tree found them.
+   * whether a rebuild from the tree found them, and whether a tree listed them.
    */
   readonly parked: Array<Parked>
   /** The blank tabs, by BiDi context. */
@@ -113,6 +115,15 @@ const mayBeBlank = (state: State, info: BrowsingContext.Info): boolean =>
   of(state).pending > 0 && (info.parent === null || info.parent === undefined) && info.originalOpener === null &&
   info.userContext === blankUserContext && info.url === "about:blank"
 
+/** Whether `hold` would hold back a context: one held already, a frame of one, or one that may be a blank tab. */
+export const holds = (state: State, info: BrowsingContext.Info): boolean => {
+  if (state.navigables.has(info.context)) return false
+  const held = of(state).parked.map((parked) => parked.info)
+  return find(held, info.context) !== undefined ||
+    (info.parent !== null && info.parent !== undefined && find(held, info.parent) !== undefined) ||
+    mayBeBlank(state, info)
+}
+
 /**
  * Holds back a context the adapter learns of, by its creation event or a rebuild from the tree, when it could be a
  * blank tab whose creation hasn't answered, and says whether it did. It is held with the frames it was found with,
@@ -120,13 +131,15 @@ const mayBeBlank = (state: State, info: BrowsingContext.Info): boolean =>
  * creation event, is refreshed from the newer view, keeping the frames held since. The creation's reply settles it:
  * the blank tab is dropped, and any other context is folded then, with its frames.
  */
-export const hold = (state: State, info: BrowsingContext.Info, adopted: boolean): boolean => {
-  if (state.navigables.has(info.context)) return false
+export const hold = (state: State, info: BrowsingContext.Info, adopted: boolean, listed = false): boolean => {
+  if (!holds(state, info)) return false
   const windows = of(state)
   const held = windows.parked.map((parked) => parked.info)
   const known = find(held, info.context)
   if (known !== undefined) {
     refresh(known, info)
+    const parked = windows.parked.find((each) => each.info === known)
+    if (parked !== undefined && listed) parked.listed = true
     return true
   }
   const parent = info.parent === null || info.parent === undefined ? undefined : find(held, info.parent)
@@ -135,7 +148,7 @@ export const hold = (state: State, info: BrowsingContext.Info, adopted: boolean)
     return true
   }
   if (!mayBeBlank(state, info)) return false
-  windows.parked.push({ info: own(info), adopted })
+  windows.parked.push({ info: own(info), adopted, listed })
   return true
 }
 

@@ -491,7 +491,7 @@ export const reconcile = (state: State, tree: BrowsingContext.GetTreeResult) => 
     // A context held as a possible new-tab preload that the tree lists is a tab: its recorded events are folded
     Preloads.listed(state, info.context)
     // A possible blank tab whose creation hasn't answered is held back, with its frames, as its creation event would be
-    if (Windows.hold(state, info, true)) return
+    if (Windows.hold(state, info, true, true)) return
     addNavigable(state, info, true)
     for (const child of info.children ?? []) visit(child)
   }

@@ -59,8 +59,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     .guard((method, params, { received, state }) =>
       !(method === "browsingContext.contextCreated" &&
         Windows.hidden(state, (params as BrowsingContext.Info).context)) &&
-      !(method === "browsingContext.contextCreated" && Windows.of(state).pending > 0 &&
-        (params as BrowsingContext.Info).url === "about:blank") &&
+      !(method === "browsingContext.contextCreated" && Windows.holds(state, params as BrowsingContext.Info)) &&
       Preloads.claim(
         state,
         method,
@@ -477,10 +476,15 @@ const openBlank = (state: State, page: BrowsingContext.BrowsingContext) =>
         Deferred.doneUnsafe(answered, Effect.void)
         windows.pending--
         if (windows.pending > 0) return
-        for (const { adopted, info } of windows.parked.splice(0)) {
+        for (const { adopted, info, listed } of windows.parked.splice(0)) {
           if (windows.blanks.has(info.context)) continue
-          const navigable = addTree(state, info, adopted)
-          if (navigable !== undefined && navigable.parent === undefined) state.buffer.later(applyCache(state))
+          const add = () => {
+            const navigable = addTree(state, info, adopted)
+            if (navigable !== undefined && navigable.parent === undefined) state.buffer.later(applyCache(state))
+          }
+          // Not the blank tab, and listed by no tree, it may be a preload: a tree settles it, as one held by its own
+          // announcement is
+          if (listed || !Preloads.park(state, info, add, () => state.buffer.later(settlePreloads(state)))) add()
         }
       }))
     )
