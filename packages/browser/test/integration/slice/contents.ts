@@ -4125,20 +4125,97 @@ export const contents = (
           }))
         }), timeout)
 
+      it.effect("encloses an element after frame translation and before viewport clipping", () =>
+        Effect.gen(function*() {
+          const { origin, crossSite } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(
+              fixtureUrl(
+                origin,
+                `<!DOCTYPE html><body style="margin:0;overflow:hidden">
+                <iframe id="frame" style="position:absolute;left:10.75px;top:10.75px;border:0;width:200px;height:200px" src="${
+                  fixtureUrl(
+                    crossSite,
+                    "<body style=\"margin:0\"><div id=\"inner\" style=\"position:absolute;left:10.75px;top:10.75px;width:50.25px;height:21.25px;background:red\"></div></body>"
+                  )
+                }"></iframe>
+                <div id="cut" style="position:fixed;right:-10.25px;bottom:-10.25px;width:50.5px;height:21.5px;background:red"></div>
+                </body>`
+              ),
+              { waitUntil: "load" }
+            )
+            const ratio = yield* page.evaluateInMainWorld(() =>
+              devicePixelRatio
+            )
+            const inner = page.frame(page.locator("#frame")).locator("#inner")
+            yield* inner.pipe(Expect.toBeVisible)
+            // Translate first: the box starts at 21.5, not at each document's separately rounded origin.
+            assert.deepStrictEqual(pngSize(yield* page.screenshot({ area: { element: inner } })), {
+              width: 51 * ratio,
+              height: 22 * ratio
+            })
+            assert.deepStrictEqual(
+              pngSize(
+                yield* page.screenshot({
+                  area: { element: page.locator("#cut") },
+                  beyondViewport: false
+                })
+              ),
+              { width: 41 * ratio, height: 12 * ratio }
+            )
+          }))
+        }), timeout)
+
+      // Firefox quantizes this transformed box to zero before the capture reads it.
+      if (name !== "Firefox") {
+        it.effect("keeps a positive element box nonempty when applying the rounding tolerance", () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              yield* page.goto(
+                fixtureUrl(
+                  origin,
+                  `<!DOCTYPE html><div id="tiny" style="position:absolute;left:10px;top:10px;width:1px;height:1px;transform-origin:top left;transform:scale(0.0005);background:red"></div>`
+                ),
+                { waitUntil: "load" }
+              )
+              const { height, ratio, width } = yield* page.evaluateInMainWorld(() => {
+                const box = document.querySelector("#tiny")!.getBoundingClientRect()
+                return { width: box.width, height: box.height, ratio: devicePixelRatio }
+              })
+              assert.isAbove(width, 0)
+              assert.isAbove(height, 0)
+              assert.isBelow(width, 0.001)
+              assert.isBelow(height, 0.001)
+              const image = yield* page.screenshot({ area: { element: page.locator("#tiny") } })
+              assert.deepStrictEqual(pngSize(image), { width: ratio, height: ratio })
+            }))
+          }), timeout)
+      }
+
       it.effect("refuses to capture an element with no height", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
           yield* Effect.scoped(Effect.gen(function*() {
             const page = yield* SharedContext.newPage
             yield* page.goto(
-              fixtureUrl(origin, `<!DOCTYPE html><div id="flat" style="width:100px;height:0"></div>`),
+              fixtureUrl(
+                origin,
+                `<!DOCTYPE html><div id="flat" style="width:100px;height:0"></div>` +
+                  // At a fractional position, the empty box is refused before it is widened to whole pixels
+                  `<div id="fractional" style="position:absolute;left:300.25px;top:30.25px;width:40px;height:0"></div>`
+              ),
               { waitUntil: "load" }
             )
-            const exit = yield* Effect.exit(page.screenshot({ area: { element: page.locator("#flat") } }))
-            assert(Exit.isFailure(exit), "a capture of an element with no height succeeded")
-            const error = reasonOf(exit)
-            assert.strictEqual(error?._tag, "PageError", String(exit))
-            assert.strictEqual(error?.reason?._tag, "InvalidInput", String(exit))
+            for (const selector of ["#flat", "#fractional"]) {
+              const exit = yield* Effect.exit(page.screenshot({ area: { element: page.locator(selector) } }))
+              assert(Exit.isFailure(exit), `a capture of ${selector}, with no height, succeeded`)
+              const error = reasonOf(exit)
+              assert.strictEqual(error?._tag, "PageError", String(exit))
+              assert.strictEqual(error?.reason?._tag, "InvalidInput", String(exit))
+            }
           }))
         }), timeout)
 
@@ -4163,6 +4240,45 @@ export const contents = (
               assert.strictEqual(error.reason.expected, "an element with a positive width and height")
               assert.match(error.reason.hint, /is 0×100$/)
             }
+          }))
+        }), timeout)
+
+      it.effect("captures the whole-pixel rectangle enclosing an element's fractional box", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(
+              fixtureUrl(
+                origin,
+                `<!DOCTYPE html><body style="margin:0">` +
+                  // Edges 10.25 to 60.76 and 5.1 to 26.9: enclosed by 10 to 61 and 5 to 27
+                  `<div id="fraction" style="position:absolute;left:10.25px;top:5.1px;width:50.51px;height:21.8px;background:red"></div>` +
+                  // Edges 20.4 to 72.7 and 40.3 to 62.5: rounding each of left and width drops the right column
+                  `<div id="offset" style="position:absolute;left:20.4px;top:40.3px;width:52.3px;height:22.2px;background:green"></div>` +
+                  // A 100px square turned 200 degrees: its box is about 128.17px square, from 85.9 to 214.1
+                  `<div id="rotated" style="position:absolute;left:100px;top:100px;width:100px;height:100px;background:blue;transform:rotate(200deg)"></div>` +
+                  `</body>`
+              ),
+              { waitUntil: "load" }
+            )
+            const ratio = yield* page.evaluateInMainWorld(() =>
+              devicePixelRatio
+            )
+            const size = (selector: string) =>
+              Effect.map(page.screenshot({ area: { element: page.locator(selector) } }), pngSize)
+            assert.deepStrictEqual(
+              {
+                fraction: yield* size("#fraction"),
+                offset: yield* size("#offset"),
+                rotated: yield* size("#rotated")
+              },
+              {
+                fraction: { width: 51 * ratio, height: 22 * ratio },
+                offset: { width: 53 * ratio, height: 23 * ratio },
+                rotated: { width: 130 * ratio, height: 130 * ratio }
+              }
+            )
           }))
         }), timeout)
 

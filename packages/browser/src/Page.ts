@@ -253,10 +253,12 @@ export const FrameTree: Schema.Codec<FrameTree, FrameTreeEncoded> = Schema.Struc
 export type ScreenshotOptions = ScreenshotFormat & {
   /**
    * What to capture: `"viewport"`, `"fullPage"`, `{ clip }`, a rectangle of the page in CSS pixels, or
-   * `{ element }`, the one element a locator matches. A clip or an element is captured beyond the viewport if
-   * needed, unless `beyondViewport` is `false`, never by scrolling. A clip, or an element's box, without a positive
-   * width and height fails the capture with `InvalidInput`. Firefox can't capture an image wider or taller than
-   * 65535 pixels: a larger area fails the capture with `InvalidInput` naming `area`, with Firefox's message.
+   * `{ element }`, the one element a locator matches: the smallest rectangle of whole CSS pixels that holds its box
+   * to within a thousandth of a pixel, at least one pixel on each side, so an element with fractional edges keeps its
+   * last row and column. A clip is captured as given. A clip or an element is captured beyond the viewport if needed,
+   * unless `beyondViewport` is `false`, never by scrolling. A clip, or an element's box, without a positive width and
+   * height fails the capture with `InvalidInput`. Firefox can't capture an image wider or taller than 65535 pixels: a
+   * larger area fails the capture with `InvalidInput` naming `area`, with Firefox's message.
    *
    * @default "viewport"
    */
