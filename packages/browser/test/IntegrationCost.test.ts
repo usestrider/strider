@@ -352,7 +352,7 @@ describe("integration cost", () => {
       const measured = measure(plan, [
         { job: "firefox", kind: "cases", snapshot: caseRun("passed", 1000) },
         { job: "firefox", kind: "cases", snapshot: caseRun("failed", 1200) },
-        { job: "firefox", kind: "cases", snapshot: undefined },
+        { job: "firefox", kind: "cases", files: ["a.ts"], snapshot: undefined },
         { job: "firefox", kind: "files", snapshot: fileRun }
       ], nightly)
       assert.deepStrictEqual(measured.map((m) => [m.seconds, m.outcomes, m.nightly]), [

@@ -13,7 +13,6 @@
 import { execFileSync } from "node:child_process"
 import {
   appendFileSync,
-  copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -317,10 +316,14 @@ export const spread = (values: Array<number>): Spread | undefined => {
   return { min: sorted[0]!, median, max: sorted.at(-1)! }
 }
 
-/** One measured run of a job: whole files or named cases, and the reporter's snapshot, if it wrote one. */
+/**
+ * One Vitest invocation of a job's measurement: whole files or named cases, the files it ran, and the reporter's
+ * snapshot, if it wrote one. Without `files`, the snapshot's files are what it ran.
+ */
 export interface Run {
   job: Job
   kind: "files" | "cases"
+  files?: Array<string>
   snapshot: Snapshot | undefined
 }
 /** A target's measured seconds over the runs that passed it, and how the others ended. */
@@ -342,8 +345,17 @@ export function measure(plan: Plan, runs: Array<Run>, nightly: Partial<Record<Jo
     const seconds: Array<number> = []
     const outcomes: Record<string, number> = {}
     const count = (outcome: string) => outcomes[outcome] = (outcomes[outcome] ?? 0) + 1
-    for (const run of runs.filter((r) => r.job === target.job && r.kind === (target.name ? "cases" : "files"))) {
-      const file = run.snapshot?.files.find((f) => f.file === target.file)
+    // Only the invocations that ran the target's file, so a case is never counted as not run by another file's
+    const own = runs.filter((r) =>
+      r.job === target.job && r.kind === (target.name ? "cases" : "files") &&
+      (r.files ?? r.snapshot?.files.map((f) => f.file) ?? []).includes(target.file)
+    )
+    for (const run of own) {
+      if (run.snapshot === undefined) {
+        count("not run")
+        continue
+      }
+      const file = run.snapshot.files.find((f) => f.file === target.file)
       if (target.name === undefined) {
         if (file?.outcome === "passed" && file.executionMs !== null) {
           seconds.push(file.executionMs / 1000)
@@ -711,22 +723,24 @@ export function measureCommand(plan: Plan, job: Job, runs: number, out: string) 
   const cases = targets.filter((t) => t.name !== undefined)
   const timings = join(root, ".data/integration-timings/full", job, "timings.json")
   const base = ["--run", "--config", "vitest.integration.full.config.ts", "--no-file-parallelism"]
-  const kinds: Array<["files" | "cases", Array<string>]> = []
-  if (files.length > 0) kinds.push(["files", [...base, ...files]])
+  const kinds: Array<["files" | "cases", Array<string>, Array<string>]> = []
+  if (files.length > 0) kinds.push(["files", files, [...base, ...files]])
   // A file at a time, so a name selected in one file doesn't also run a same-named case in another
   for (const file of new Set(cases.map((t) => t.file))) {
     const names = cases.filter((t) => t.file === file).map((t) => t.name!)
-    kinds.push(["cases", [...base, file, "-t", namePattern(names)]])
+    kinds.push(["cases", [file], [...base, file, "-t", namePattern(names)]])
   }
   for (let i = 1; i <= runs; i++) {
-    for (const [index, [kind, args]] of kinds.entries()) {
+    for (const [index, [kind, files, args]] of kinds.entries()) {
       rmSync(timings, { force: true })
       try {
         integration(job, args)
       } catch {
         // A failing case is recorded by its outcome in the snapshot, not timed
       }
-      if (existsSync(timings)) copyFileSync(timings, join(out, job, `${kind}-${index}-${i}.json`))
+      // Each invocation is recorded, with the files it ran, even when it left no snapshot
+      const snapshot = existsSync(timings) ? JSON.parse(readFileSync(timings, "utf8")) as Snapshot : undefined
+      writeFileSync(join(out, job, `${kind}-${index}-${i}.json`), JSON.stringify({ job, kind, files, snapshot }))
     }
   }
 }
@@ -787,11 +801,7 @@ export function reportCommand(plan: Plan, measurements: string, runs: number) {
       continue
     }
     for (const name of readdirSync(dir).filter((n) => n.endsWith(".json"))) {
-      measured.push({
-        job,
-        kind: name.startsWith("files") ? "files" : "cases",
-        snapshot: JSON.parse(readFileSync(join(dir, name), "utf8"))
-      })
+      measured.push(JSON.parse(readFileSync(join(dir, name), "utf8")) as Run)
     }
   }
   let nightly: Nightly | undefined
