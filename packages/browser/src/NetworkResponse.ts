@@ -175,6 +175,7 @@ export class SecurityDetails extends Schema.Class<SecurityDetails>(
  *
  * **Details**
  *
+ * - `url` is the URL of the request it answers, without a fragment, which is never sent.
  * - `status` is the status the response came with: for one the network answered, the server's, so a revalidated
  *   response is the server's 304, not the cached response the page gets, and its `servedBy` is `network`; for a
  *   route's or a service worker's, the status they gave it. On Chromium, a page's response reported before the
