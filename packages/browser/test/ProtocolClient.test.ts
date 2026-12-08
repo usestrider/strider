@@ -33,6 +33,7 @@ import * as Operation from "../src/internal/operation.ts"
 import * as ProtocolClient from "../src/internal/protocolClient.ts"
 import * as WebKitWire from "../src/internal/webkitWire.ts"
 import type * as L1Target from "../src/Target.ts"
+import * as WebKitWorker from "../src/webkit-stock-protocol/Worker.ts"
 import { type FakeBrowser, makeBrowser } from "./utils/FakeBrowser.ts"
 
 interface Recorder {
@@ -864,6 +865,106 @@ describe("ProtocolClient", () => {
       assert.strictEqual(client.session(worker), undefined)
       yield* Deferred.await(ended)
       assert.deepStrictEqual(folded, ["1", "2", "targetDestroyed"])
+    }))
+
+  it.effect("folds a WebKit worker end before the replacing commit while its initialization reply is pending", () =>
+    Effect.gen(function*() {
+      const browser = yield* makeBrowser
+      const targetReady = yield* Deferred.make<void>()
+      const workerEnded = yield* Deferred.make<void>()
+      const committed = yield* Deferred.make<void>()
+      const order: Array<string> = []
+      const workerKey = WebKitWire.workerKey("5", "t", "w")
+      const targetKey = WebKitWire.targetKey("5", "t")
+      const event = (method: string) => ({ method, Params: undefined }) as unknown as Protocol.EventDef<string, any>
+      const client = yield* ProtocolClient.make(browser.transport, WebKitWire.wire, {
+        fold: (control) => ({
+          events: new Map([
+            "Envelope.pageProxyCreated",
+            "Target.targetCreated",
+            "Worker.workerCreated",
+            "Page.frameNavigated"
+          ].map((method) => [method, event(method)])),
+          apply: (_session, method) =>
+            Effect.sync(() => {
+              if (method === "Page.frameNavigated") {
+                order.push("commit")
+                Deferred.doneUnsafe(committed, Effect.void)
+                return
+              }
+              const key = method === "Envelope.pageProxyCreated" ?
+                WebKitWire.pageProxyKey("5")
+                : method === "Target.targetCreated"
+                ? targetKey
+                : workerKey
+              const session = control.session(key)!
+              if (method === "Worker.workerCreated") {
+                // The final phase of the real worker gate waits for Worker.initialized on the parent target.
+                control.sync(
+                  session,
+                  WebKitWorker.initialized({ workerId: "w" }).pipe(
+                    Protocol.on(control.session(targetKey)!),
+                    Effect.ignore,
+                    Effect.as({ through: 0, apply: Effect.void })
+                  )
+                )
+              } else {
+                control.sync(
+                  session,
+                  Effect.succeed({
+                    through: 0,
+                    apply: method === "Target.targetCreated" ? Deferred.succeed(targetReady, undefined) : Effect.void
+                  })
+                )
+              }
+            }),
+          lost: () => Effect.void,
+          ended: (session) =>
+            session.key !== workerKey ? Effect.void : Effect.sync(() => {
+              order.push("worker ended")
+              Deferred.doneUnsafe(workerEnded, Effect.void)
+            })
+        })
+      })
+      const fromTarget = (message: object) => ({
+        pageProxyId: "5",
+        method: "Target.dispatchMessageFromTarget",
+        params: { targetId: "t", message: JSON.stringify(message) }
+      })
+      yield* browser.receive({ method: "Envelope.pageProxyCreated", params: { pageProxyId: "5" } })
+      yield* browser.receive({
+        pageProxyId: "5",
+        method: "Target.targetCreated",
+        params: { targetInfo: { targetId: "t", type: "page" } }
+      })
+      yield* Deferred.await(targetReady)
+      yield* browser.receive(
+        fromTarget({ method: "Worker.workerCreated", params: { workerId: "w", url: "http://localhost/worker.js" } })
+      )
+      const initializing = yield* browser.next
+      const inner = JSON.parse(initializing.params!.message as string) as { id: number }
+      // Captured WebKitGTK 2.54.1 ordering: workerTerminated, frameNavigated, then the initialization error.
+      // The worker session ends before the commit is queued, but its gate is still waiting on the target reply.
+      yield* browser.receive(fromTarget({ method: "Worker.workerTerminated", params: { workerId: "w" } }))
+      yield* browser.receive(fromTarget({
+        method: "Page.frameNavigated",
+        params: {
+          frame: {
+            id: "main",
+            loaderId: "next",
+            url: "http://localhost/next",
+            securityOrigin: "http://localhost",
+            mimeType: "text/html"
+          }
+        }
+      }))
+      yield* browser.receive(
+        fromTarget({ id: inner.id, error: { code: -32000, message: "Missing worker for given workerId" } })
+      )
+      yield* Deferred.await(committed)
+      yield* Deferred.await(workerEnded)
+      assert.isUndefined(client.session(workerKey))
+      assert.deepStrictEqual(order, ["worker ended", "commit"])
     }))
 
   it.effect("releases a session from the fold lookup after its end notification", () =>
