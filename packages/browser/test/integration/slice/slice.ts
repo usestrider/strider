@@ -269,6 +269,47 @@ export const slice = (
           }))
         }), timeout)
 
+      it.effect("reloads past the cache for a frame the reloaded page creates after the reload has committed", () =>
+        Effect.gen(function*() {
+          const served = yield* site
+          const blocker = "/cached.js?reload-bypass-blocker"
+          const childScript = "/cached.js?reload-bypass-late"
+          const child = `/fixture?html=${encodeURIComponent(`<script src="${childScript}"></script>`)}`
+          const url = `${served.origin}/fixture?html=${
+            encodeURIComponent(
+              `<script src="${blocker}"></script><iframe src="${child.replaceAll("&", "&amp;")}"></iframe>`
+            )
+          }`
+          const sent = (path: string) =>
+            served.served.filter((request) =>
+              request.path === path
+            )
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            // The site holds the script before the frame, so the parser creates the frame only once the reload,
+            // waiting for no more than its commit, has returned; the page goes on loading the frame and its script
+            yield* Effect.scoped(Effect.gen(function*() {
+              const release = yield* served.hold(blocker)
+              const reloaded = yield* page.reload({ bypassCache: true, waitUntil: "commit" })
+              assert(reloaded._tag === "Committed", String(reloaded))
+              yield* release
+            }))
+            // The page's load waits for the frame's, which waits for its script
+            yield* Effect.suspend(() =>
+              page.evaluateInMainWorld(() =>
+                document.readyState
+              )
+            ).pipe(
+              Effect.repeat({ until: (state) => state === "complete", schedule: Schedule.spaced("10 millis") })
+            )
+            assert.strictEqual(sent(childScript).length, 2, "the cached child script is fetched again")
+            if (reloadAsksFramesForFresh[name as keyof typeof reloadAsksFramesForFresh] ?? true) {
+              assert.strictEqual(sent(childScript)[1]!.headers["cache-control"], "no-cache")
+            }
+          }))
+        }), timeout)
+
       it.effect("returns to the cache once a reload past it is interrupted", () =>
         Effect.gen(function*() {
           const served = yield* site
@@ -285,9 +326,7 @@ export const slice = (
             yield* Effect.scoped(Effect.gen(function*() {
               const release = yield* served.hold(doc)
               const reload = yield* Effect.forkChild(page.reload({ bypassCache: true, waitUntil: "load" }))
-              yield* Effect.suspend(() =>
-                sent().length < 2 ? Effect.fail("not yet") : Effect.void
-              ).pipe(
+              yield* Effect.suspend(() => sent().length < 2 ? Effect.fail("not yet") : Effect.void).pipe(
                 Effect.retry(Schedule.spaced("10 millis"))
               )
               yield* Fiber.interrupt(reload)

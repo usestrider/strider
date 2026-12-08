@@ -971,27 +971,33 @@ export class RequestError
  * **Details**
  *
  * Request fields count sent headers and body. `responseHeadersSize` counts received headers;
- * `responseBodySize` counts transferred body bytes, including HTTP framing where reported.
+ * `responseBodySize` counts the body as sent, content-coded, without its transfer framing (HTTP/1.1's chunks,
+ * HTTP/2's and HTTP/3's frames).
  * `responseBodyEncodedSize` counts content-encoded entity bytes without transfer framing;
  * `responseBodyDecodedSize` counts entity bytes after content decoding. `responseTransferSize`
- * counts the received HTTP response, excluding the request and TCP/TLS overhead. Native header
+ * counts the received HTTP response, transfer framing included, excluding the request and TCP/TLS overhead. Native header
  * accounting can differ between protocols. Zero is a known zero, never a replacement for missing data.
  *
  * | Field | Chromium | Firefox | Stock WebKit |
  * | --- | --- | --- | --- |
  * | Request headers/body | None | None | Native sent bytes |
- * | Response headers | None | Native headers | Native headers |
- * | Transferred response body | None | HTTP/1.1 total minus headers | Native body, including framing |
+ * | Response headers | Received headers over HTTP/1.x, with any interim 103 response's; else None | Native headers | Native headers |
+ * | Response body | Decoded size where not content-coded; total less headers where content-coded over HTTP/1.x unchunked; else None | Native encoded size | Decoded size where not content-coded; received body where content-coded over HTTP/1.x unchunked; else None |
  * | Encoded entity | None | Native encoded size | None |
  * | Decoded entity | Native chunks on completion | None | Native decoded size |
- * | Response total | Native total | Native total | Native headers plus body |
+ * | Response total | Native total | Native total | Native headers plus received body, framing included |
  *
- * Firefox decoded size is unavailable because the browser reports zero for nonempty bodies.
+ * Firefox decoded size is unavailable because the browser reports zero for nonempty bodies. Stock WebKit counts a
+ * received body only with its framing, so its response body is its decoded size where the response has no content
+ * coding, on any protocol; where it has one, the received count over HTTP/1.x without chunking, and `None` when
+ * chunked or over HTTP/2 or HTTP/3. Chromium counts a response's headers only over HTTP/1.x, and the rest of its
+ * total, framing included, is the body: so its response body follows the same rule, taking a content-coded body as
+ * the total less its headers. After an interim 103 response, Chromium's header count includes that response's
+ * header block too, so the body, the total less the headers, stays exact.
  * Sums and differences require valid counts from the same completed network hop. Cache,
  * revalidation, routed responses, and uncollected worker requests can leave every field unavailable.
- * Chromium returns `None` for every size field when `loadingFinished` arrives before
- * `responseReceivedExtraInfo`, which is common for images.
- * No sizes are estimated from header objects, Content-Length, or downloaded bodies.
+ * Chromium's and stock WebKit's received `Transfer-Encoding` and `Content-Encoding` headers and native protocol select
+ * which native count is the response body; no size is estimated from header objects, Content-Length, or downloaded bodies.
  *
  * @stability unstable
  * @category models
@@ -1016,8 +1022,7 @@ export class Sizes extends Schema.Class<Sizes>("@usestrider/browser/NetworkReque
  * This setting is independent of timings and body capture. Final body and transfer totals appear
  * only after successful completion. Failure preserves earlier evidence without inventing final totals.
  * Missing counts prove neither failure nor completion. Redirect hops never share size observations;
- * Chromium and stock WebKit redirect totals are unavailable. On Chromium, `loadingFinished` before
- * `responseReceivedExtraInfo` leaves all sizes `None`; this ordering is common for images.
+ * Chromium and stock WebKit redirect totals are unavailable.
  *
  * Reads require the original request instance in the bounded 1000-hop index and live page/context,
  * frame/worker, and browser owners. Copied, decoded, evicted, and foreign requests refuse with

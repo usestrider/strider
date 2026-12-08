@@ -179,6 +179,11 @@ const routes: Record<string, Route> = {
     response.writeHead(200, { "content-type": "text/javascript" })
     response.end(`console.log("from the worker"); postMessage("ready")`)
   },
+  // A dedicated worker that starts `/worker.js` as a dedicated worker of its own
+  "/nesting-worker.js": (_request, response) => {
+    response.writeHead(200, { "content-type": "text/javascript" })
+    response.end(`self.nested = new Worker("/worker.js")`)
+  },
   // A dedicated worker that fetches `/json?from=worker` as it starts
   "/fetching-worker.js": (_request, response) => {
     response.writeHead(200, { "content-type": "text/javascript" })

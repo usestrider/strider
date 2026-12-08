@@ -9,7 +9,9 @@
  * of `HttpClientRequest`. The page's routes are asked before its context's, the most recent first.
  * A route is in force for requests that start after its declaration returns. On Chromium, a request already
  * underway without response interception may miss a later response route. Existing response pauses select
- * the current routes by precedence.
+ * the current routes by precedence. On Chromium, a route added while a dialog is open, on a page with no route
+ * yet, can miss the request the page's script starts as that dialog returns, such as a `fetch` right after
+ * `alert`; requests that start later are routed.
  *
  * **Gotchas**
  *
@@ -423,6 +425,11 @@ export const continueWith: {
  *
  * Firefox can't fulfill at the `response` phase (`interception.responseFulfill`).
  *
+ * Stock WebKit takes a fulfilled response's type from `Content-Type` without its parameters, so a `charset` there is
+ * ignored and the body decodes in the page's default encoding unless it declares its own, as with `<meta charset>`
+ * (`interception.fulfillCharset`). A response with no `Content-Type` is `text/plain` there, so an HTML body shows as
+ * text, where Chromium and Firefox read the type from the body.
+ *
  * **Example** (Stubbing an API response)
  *
  * ```ts import.meta.vitest
@@ -602,8 +609,9 @@ export interface FromHarOptions {
  *
  * **Details**
  *
- * - `path` names a HAR, or the zip `Har.record` writes with `content: "attach"`, told apart by its contents, not
- *   its extension.
+ * - `path` names a HAR, or a zip such as `Har.record` writes with `content: "attach"`, told apart by its contents,
+ *   not its extension. A zip's HAR is its one entry whose name ends in `.har`, in any case, such as `har.har` or
+ *   `Recording.HAR`; a zip with no such entry, or more than one, fails with `InvalidInput`, naming what it holds.
  * - A plain HAR's bodies in files, which its entries name by `_file`, are read relative to its directory as the
  *   handler is made. One outside that directory, by its name or a symbolic link, fails with `InvalidInput`, and
  *   one that can't be read with `ReadFailed`, naming the file. They are checked as they are then, not guarded
@@ -651,8 +659,9 @@ export const fromHar: (
  * - An `auth` route fails with `Unsupported` on WebKit, which answers challenges only from credentials set in
  *   advance (`interception.auth`).
  * - Without an `auth` route, a challenge in a context Strider created gets the server's response, such as its `401`
- *   page, on Chromium and Firefox. On Chromium only a document's does: a `fetch`'s or an image's waits on the
- *   browser's prompt until it times out (`network.challenges`).
+ *   page, on Firefox. On Chromium a navigation fails with `net::ERR_INVALID_AUTH_CREDENTIALS` instead, unless the
+ *   context was created with `cancelChallenges: true`; then a document's challenge gets the server's response,
+ *   while a `fetch`'s or an image's waits on the browser's prompt until it times out (`network.challenges`).
  *
  * **Example** (Signing in to a page behind HTTP authentication)
  *

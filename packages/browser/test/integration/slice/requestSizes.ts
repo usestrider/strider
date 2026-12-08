@@ -9,15 +9,30 @@ import type * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
 import * as fs from "node:fs"
 import * as http from "node:http"
+import * as http2 from "node:http2"
 import * as os from "node:os"
 import * as path from "node:path"
 import { gzipSync } from "node:zlib"
 import * as Handles from "../../../src/internal/handles.ts"
-import { supports } from "./capabilities.ts"
+import { fullySupports, supports } from "./capabilities.ts"
 import * as SharedContext from "./sharedContext.ts"
 
 const text = "x".repeat(4096)
 const compressed = gzipSync(text)
+// What each path's body is without its transfer framing, and the bytes chunked framing adds to it on the wire:
+// the chunk's hex size line, its CRLF, and the `0\r\n\r\n` terminator
+const entity: Record<string, number> = {
+  "/fixed": compressed.length,
+  "/chunked": compressed.length,
+  "/empty": 0,
+  "/chunked-empty": 0
+}
+const framing: Record<string, number> = {
+  "/fixed": 0,
+  "/chunked": `${compressed.length.toString(16)}\r\n\r\n0\r\n\r\n`.length,
+  "/empty": 0,
+  "/chunked-empty": "0\r\n\r\n".length
+}
 const site = Effect.gen(function*() {
   let hits = 0
   let revalidated = 0
@@ -44,6 +59,10 @@ const site = Effect.gen(function*() {
       response.end("y".repeat(100))
     } else if (request.url === "/empty") {
       response.writeHead(200, { "content-length": 0, "cache-control": "no-store" })
+      response.end()
+    } else if (request.url === "/chunked-empty") {
+      // No Content-Length, so Node sends the empty body chunked: only the terminator
+      response.writeHead(200, { "cache-control": "no-store" })
       response.end()
     } else if (request.url === "/revalidate-script") {
       if (request.headers["if-none-match"] === "\"v1\"") revalidated++
@@ -86,10 +105,62 @@ const ended = (page: Page.ObservedPage, request: NetworkRequest.NetworkRequest) 
     Effect.timeout("5 seconds")
   )
 
+// Whether the backend counts a path's body. Every backend counts these HTTP/1.1 bodies where they have no content
+// coding or no chunked framing; where it counts bodies only in part, it has no count of a content-coded one sent
+// chunked or over HTTP/2 or HTTP/3
+const bodyCounted = Effect.fnUntraced(function*(path: string) {
+  assert.isTrue(yield* supports("network.sizes.responseHeaders"), "network.sizes.responseHeaders")
+  assert.isTrue(yield* supports("network.sizes.responseBody"), "network.sizes.responseBody")
+  return path !== "/chunked" || (yield* fullySupports("network.sizes.responseBody"))
+})
+
 export const requestSizes = (name: string, backend: Layer.Layer<Browser.Browser, unknown>) =>
   describe(`${name} request sizes`, () => {
     layer(SharedContext.layer(backend), { excludeTestServices: true, timeout: 60_000 })((suite) => {
       const it = SharedContext.guard(suite)
+      it.effect("counts an HTTP/2 compressed body without frame bytes", () =>
+        Effect.gen(function*() {
+          const fixture = (name: string) =>
+            fs.readFileSync(path.join(import.meta.dirname, "../../fixtures/client-certificates", name))
+          const server = http2.createSecureServer({ key: fixture("server-key.pem"), cert: fixture("server.pem") })
+          const sessions = new Set<http2.ServerHttp2Session>()
+          server.on("session", (session) => {
+            sessions.add(session)
+            session.on("close", () => sessions.delete(session))
+          })
+          server.on("stream", (stream: http2.ServerHttp2Stream) => {
+            stream.respond({
+              ":status": 200,
+              "content-type": "text/plain",
+              "content-encoding": "gzip",
+              "cache-control": "no-store"
+            })
+            stream.end(compressed)
+          })
+          yield* Effect.addFinalizer(() =>
+            Effect.sync(() => {
+              for (const session of sessions) session.destroy()
+              server.close()
+            })
+          )
+          yield* Effect.promise(() => new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve)))
+          const address = server.address()
+          assert(address !== null && typeof address !== "string")
+          const url = `https://127.0.0.1:${address.port}/`
+          const context = yield* Browser.newContext({ requestSizes: true, acceptInsecureCerts: true })
+          const page = yield* context.newPage
+          const sent = yield* NetworkRequest.next(page, { url })
+          yield* page.goto(url, { waitUntil: "load" })
+          const request = yield* sent
+          yield* ended(page, request)
+          const sizes = yield* NetworkRequest.sizes(page, request)
+          if (yield* supports("network.sizes.responseBody")) {
+            if (Option.isSome(sizes.responseBodySize)) {
+              assert.strictEqual(sizes.responseBodySize.value, compressed.length)
+            } else assert.isFalse(yield* fullySupports("network.sizes.responseBody"))
+          }
+        }).pipe(Effect.scoped), 60_000)
+
       it.effect(
         "distinguishes compressed entity, transferred and decoded bytes, including known empty bodies",
         () =>
@@ -98,7 +169,7 @@ export const requestSizes = (name: string, backend: Layer.Layer<Browser.Browser,
             const context = yield* Browser.newContext({ requestSizes: true })
             const page = yield* context.newPage
             yield* page.goto(served.origin, { waitUntil: "load" })
-            for (const path of ["/fixed", "/chunked", "/empty"]) {
+            for (const path of Object.keys(entity)) {
               const sent = yield* NetworkRequest.next(page, { url: served.origin + path })
               yield* page.evaluateInMainWorld((path) =>
                 fetch(path, path === "/fixed" ? { method: "POST", body: "€" } : undefined).then((r) => r.text()), path)
@@ -107,20 +178,26 @@ export const requestSizes = (name: string, backend: Layer.Layer<Browser.Browser,
               const sizes = yield* NetworkRequest.sizes(context, original)
               assert.isTrue(Option.isSome(sizes.responseTransferSize))
               if (yield* supports("network.sizes.decoded")) {
-                assert.deepStrictEqual(sizes.responseBodyDecodedSize, Option.some(path === "/empty" ? 0 : text.length))
+                assert.deepStrictEqual(
+                  sizes.responseBodyDecodedSize,
+                  Option.some(entity[path]! === 0 ? 0 : text.length)
+                )
               } else assert.deepStrictEqual(sizes.responseBodyDecodedSize, Option.none())
               if (yield* supports("network.sizes.encoded")) {
                 assert.deepStrictEqual(
                   sizes.responseBodyEncodedSize,
-                  Option.some(path === "/empty" ? 0 : compressed.length)
+                  Option.some(entity[path]!)
                 )
               } else assert.deepStrictEqual(sizes.responseBodyEncodedSize, Option.none())
-              if (yield* supports("network.sizes.responseBody")) {
+              if (yield* bodyCounted(path)) {
+                // The body's own length, content-coded, without the chunked framing it was sent in
                 const body = Option.getOrThrow(sizes.responseBodySize)
-                assert.strictEqual(body, path === "/empty" ? 0 : compressed.length + (path === "/chunked" ? 11 : 0))
+                assert.strictEqual(body, entity[path]!, path)
+                // The transfer counts every byte received, framing included
                 assert.strictEqual(
                   Option.getOrThrow(sizes.responseTransferSize),
-                  Option.getOrThrow(sizes.responseHeadersSize) + body
+                  Option.getOrThrow(sizes.responseHeadersSize) + body + framing[path]!,
+                  path
                 )
               } else assert.deepStrictEqual(sizes.responseBodySize, Option.none())
               if (yield* supports("network.sizes.request")) {
@@ -143,14 +220,14 @@ export const requestSizes = (name: string, backend: Layer.Layer<Browser.Browser,
             const sizes = new Map<string, NetworkRequest.Sizes>()
             yield* Effect.scoped(Effect.gen(function*() {
               const har = yield* Har.record(page, { content: "embed", inFlightAtStop: "wait" })
-              for (const path of ["/fixed", "/chunked", "/empty"]) {
+              for (const path of Object.keys(entity)) {
                 const sent = yield* NetworkRequest.next(page, { url: served.origin + path })
                 yield* page.evaluateInMainWorld((path) => fetch(path).then((r) => r.text()), path)
                 const original = yield* sent
                 yield* ended(page, original)
                 sizes.set(path, yield* NetworkRequest.sizes(context, original))
               }
-              yield* har.entries.waitFor((count) => count >= 3)
+              yield* har.entries.waitFor((count) => count >= Object.keys(entity).length)
               yield* har.exportHar(out)
             }))
             const entries: ReadonlyArray<{
@@ -165,11 +242,13 @@ export const requestSizes = (name: string, backend: Layer.Layer<Browser.Browser,
               const entry = entries.find((entry) => entry.request.url === served.origin + path)
               assert(entry !== undefined, path)
               const { bodySize, _transferSize, content } = entry.response
-              // -1 where the backend doesn't count it, as HAR has it
+              // The body's own length without its chunked framing, or -1 where the backend doesn't count it, as HAR
+              // has it
               assert.strictEqual(bodySize, Option.getOrElse(counted.responseBodySize, () => -1), path)
+              assert.strictEqual(bodySize, (yield* bodyCounted(path)) ? entity[path]! : -1, path)
               assert.strictEqual(_transferSize, Option.getOrElse(counted.responseTransferSize, () => -1), path)
               // Stock WebKit keeps no content for an empty response, so the HAR has no body to measure
-              if (path === "/empty") assert.include([0, -1], content.size, path)
+              if (entity[path]! === 0) assert.include([0, -1], content.size, path)
               else assert.strictEqual(content.size, text.length, path)
               assert.strictEqual(
                 content.compression,
@@ -201,6 +280,13 @@ export const requestSizes = (name: string, backend: Layer.Layer<Browser.Browser,
             const error = yield* Effect.flip(read(99))
             assert(NetworkResponse.isResponseError(error), String(error))
             assert.deepInclude(error.reason, { _tag: "BodyUnavailable", why: "overLimit" })
+            // A gzip body is held to the limit as sent, 38 bytes, not as decoded, 4096
+            const gzipped = yield* NetworkResponse.next(page, {
+              url: `${served.origin}/fixed`,
+              body: (message) => message.text
+            }).pipe(NetworkResponse.withBodyLimit(1000))
+            yield* page.evaluateInMainWorld(() => fetch("/fixed").then((r) => r.text()))
+            assert.strictEqual((yield* gzipped).body, text)
           }).pipe(Effect.scoped),
         60_000
       )

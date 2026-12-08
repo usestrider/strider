@@ -79,7 +79,9 @@ in a directory for the test file, attaching each to the test:
 
 A capture hides a focused field's blinking caret, so the caret never makes two captures differ. On a page you
 control, `page.screenshot` also takes `style`, CSS applied to every frame for the length of the capture, which hides
-what changes from run to run, and `caret: "initial"`, which keeps the caret:
+what changes from run to run, and `caret: "initial"`, which keeps the caret. On Chromium, a frame from another site
+shows as it last drew, which may not have the hidden caret, `style`, or masks yet, so what changes inside such a frame
+may still show in the capture:
 
 ```ts
 import { Page } from "@usestrider/browser"

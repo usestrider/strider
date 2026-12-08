@@ -16,6 +16,8 @@
  *   handler couldn't wait for (`later`). An operation that learns something from a reply reports it with `run`,
  *   in order with the events. A realm reported ahead of its document is held (`Pending`): what it logs
  *   meanwhile is held with it, and reported after it is announced; one that ends unannounced is never reported.
+ *   A fact that must come before ones already due, such as a response its headers delay, takes its place with
+ *   `hold`, and the facts after that place wait for it.
  * - **Fire and forget** (`later`, `start`). Commands the fold can't wait for, and work an operation leaves running,
  *   run in fibers of a `FiberSet` in the connection's scope, so they end with the connection rather than outliving
  *   it. Never `Effect.forkDetach`.
@@ -271,6 +273,11 @@ export interface FactBuffer {
   /** Reports a pending realm with its `RealmAdded`, then what it held. */
   readonly announce: (realm: Pending, added: Adapter.Fact) => void
   /**
+   * Takes a place among the facts, and holds there every fact emitted after it, until the returned function runs:
+   * what that emits goes in the place taken, before what was held. Facts emitted before it are delivered as usual.
+   */
+  readonly hold: () => (first: () => void) => void
+  /**
    * A command the fold can't wait for, started after the flush that follows, in the connection's scope: its
    * failure is ignored, and it ends with the connection.
    */
@@ -296,14 +303,31 @@ export interface FactBuffer {
 /** A fact buffer delivering to a sink, whose `later` fibers live in the scope. */
 export const makeFactBuffer = (sink: Adapter.Sink): Effect.Effect<FactBuffer, never, Scope.Scope> =>
   Effect.map(FiberSet.makeRuntime<never, unknown, unknown>(), (fork) => {
-    let out: Array<Adapter.Fact> = []
+    // A place `hold` took: `facts` is undefined until it is filled
+    interface Place {
+      facts: Array<Adapter.Fact | Place> | undefined
+    }
+    const out: Array<Adapter.Fact | Place> = []
+    // Where facts go: `out`, or a place being filled
+    let into = out
     let queued: Array<Effect.Effect<unknown, unknown>> = []
     const waiters = new Set<() => void>()
     let control: ProtocolClient.FoldControl | undefined
-    const emit = (fact: Adapter.Fact): void => void out.push(fact)
+    const emit = (fact: Adapter.Fact): void => void into.push(fact)
+    const isPlace = (entry: Adapter.Fact | Place): entry is Place => !("_tag" in entry)
+    // The facts ready to deliver, in order, up to the first place not filled yet, which stays with what follows it
+    const ready = (): Array<Adapter.Fact> => {
+      let index = 0
+      while (index < out.length) {
+        const entry = out[index]!
+        if (!isPlace(entry)) index++
+        else if (entry.facts === undefined) break
+        else out.splice(index, 1, ...entry.facts)
+      }
+      return out.splice(0, index) as Array<Adapter.Fact>
+    }
     const flush = Effect.suspend(() => {
-      const facts = out
-      out = []
+      const facts = ready()
       return Effect.forEach(facts, sink, { discard: true }).pipe(
         Effect.andThen(Effect.sync(() => {
           for (const waiter of Array.from(waiters)) waiter()
@@ -323,6 +347,22 @@ export const makeFactBuffer = (sink: Adapter.Sink): Effect.Effect<FactBuffer, ne
         realm.pending = false
         emit(added)
         for (const fact of realm.held.splice(0)) emit(fact)
+      },
+      hold: () => {
+        const place: Place = { facts: undefined }
+        into.push(place)
+        return (first) => {
+          if (place.facts !== undefined) return
+          const facts: Array<Adapter.Fact | Place> = []
+          const outer = into
+          into = facts
+          try {
+            first()
+          } finally {
+            into = outer
+          }
+          place.facts = facts
+        }
       },
       later: (effect) => void queued.push(effect),
       start: (effect) => void fork(Effect.ignore(effect)),

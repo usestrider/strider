@@ -7,6 +7,7 @@ import * as Effect from "effect/Effect"
 import * as http from "node:http"
 import * as https from "node:https"
 import * as net from "node:net"
+import { listening } from "./proxyPorts.ts"
 
 export const proxy = (
   credentials?: { readonly username: string; readonly password: string },
@@ -15,7 +16,7 @@ export const proxy = (
     readonly tls?: { readonly key: Buffer; readonly cert: Buffer } | undefined
   }
 ) =>
-  Effect.acquireRelease(
+  listening(
     Effect.callback<{
       readonly server: http.Server | https.Server
       readonly sockets: Set<net.Socket>
@@ -109,10 +110,5 @@ export const proxy = (
           handshakes,
           address: `127.0.0.1:${(server.address() as net.AddressInfo).port}`
         })))
-    }),
-    ({ server, sockets }) =>
-      Effect.callback<void>((resume) => {
-        for (const socket of sockets) socket.destroy()
-        server.close(() => resume(Effect.void))
-      })
+    })
   )
