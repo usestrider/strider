@@ -80,11 +80,12 @@ export const clearCookies = Effect.fnUntraced(function*(state: State, id: UserCo
  * permissions there: the name itself, `local-network` for private addresses and `loopback-network` for loopback
  * ones, which a request from a public page to `127.0.0.1` is checked against.
  */
-const chromiumNames: Readonly<Record<string, ReadonlyArray<string>>> = {
-  "local-network-access": ["local-network-access", "local-network", "loopback-network"]
-}
+const chromiumNames: ReadonlyMap<string, ReadonlyArray<string>> = new Map([
+  ["local-network-access", ["local-network-access", "local-network", "loopback-network"]]
+])
 
-export const permissionNames = (name: string): ReadonlyArray<string> => chromiumNames[name] ?? [name]
+/** Any other name is sent as itself, so one Chromium doesn't know comes back refused. */
+export const permissionNames = (name: string): ReadonlyArray<string> => chromiumNames.get(name) ?? [name]
 
 export const grantPermissions = Effect.fnUntraced(function*(
   state: State,

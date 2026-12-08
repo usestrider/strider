@@ -130,6 +130,13 @@ describe("overlapping permissions on Chromium", () => {
     )
   })
 
+  it("sends a name that isn't in the table as itself, even one every object inherits", () => {
+    for (const name of ["toString", "constructor", "__proto__", "hasOwnProperty"]) {
+      assert.deepStrictEqual(CdpStorage.permissionNames(name), [name])
+    }
+    assert.deepStrictEqual(onChromium([at(a, ["toString"], "granted")]), { [`${a} toString`]: "granted" })
+  })
+
   it("keeps the latest declaration for every origin over an origin's later own once replayed", () => {
     assert.deepStrictEqual(
       onChromium([
