@@ -189,6 +189,8 @@ export interface RequestEntry {
   readonly cause: Option.Option<NetworkRequest.Cause>
   /** Each hop's body, as `Network.requestWillBeSent` carried it, text (Q164; Q221). */
   readonly postData: Array<string | undefined>
+  /** The current hop's method, from its request event. */
+  method: string
   /** The current hop's headers as the request event gave them, which leave its cookies out (Q158). */
   requestHeaders: Network.Headers
   /**

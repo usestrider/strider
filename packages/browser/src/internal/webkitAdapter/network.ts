@@ -171,6 +171,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         request.hop = state.ids.hop(request.id, request.redirects)
         request.url = params.request.url
         request.postData[request.redirects] = params.request.postData
+        request.method = params.request.method
         request.requestHeaders = params.request.headers
         state.hops.set(request.hop, request)
       } else {
@@ -211,6 +212,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           resourceType: resourceTypes[params.type ?? "Other"] ?? "other",
           cause: Kit.requestCause(params.initiator, params.initiator.stackTrace?.callFrames, 1),
           postData: [params.request.postData],
+          method: params.request.method,
           requestHeaders: params.request.headers,
           kept: undefined
         }
@@ -327,6 +329,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         resourceType: resourceTypes[resource.type] ?? "other",
         cause: Kit.requestCause(params.initiator, params.initiator.stackTrace?.callFrames, 1),
         postData: [],
+        method: "GET",
         requestHeaders: resource.response?.requestHeaders ?? ({} as Network.Headers),
         kept: undefined
       }

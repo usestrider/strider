@@ -150,9 +150,15 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         obligation,
         subject: {
           _tag: "PausedRequest",
+          // The pause carries only the response: the request is as its request event gave it. One with no entry
+          // had no request event this adapter saw, so nothing says more than a GET with no headers
           request: pausedRequest(
             hop,
-            { url: params.response.url, method: "GET", headers: {} as Network.Headers },
+            {
+              url: params.response.url,
+              method: request?.method ?? "GET",
+              headers: request?.requestHeaders ?? ({} as Network.Headers)
+            },
             request,
             target
           ),
