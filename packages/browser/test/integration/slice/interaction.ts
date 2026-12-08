@@ -3977,6 +3977,21 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
         }), timeout)
 
       it.effect(
+        "fills a zero-size input that keeps focus with the visible check off",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<input id="field" value="old" style="width:0;height:0;border:0;padding:0">`
+            )
+            const page = yield* newPage
+            yield* page.goto(url)
+            yield* page.locator("#field").fill("new", { checks: { visible: false } })
+            assert.strictEqual(yield* page.locator("#field").readValue, "new")
+          })),
+        timeout
+      )
+
+      it.effect(
         "does not fill another field when an overridden target cannot take focus",
         () =>
           Effect.scoped(Effect.gen(function*() {

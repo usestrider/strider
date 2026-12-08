@@ -36,6 +36,28 @@ export const anyFrame = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer
       const it = SharedContext.guard(suite)
 
       it.effect(
+        "does not fill the parent when a child focus handler moves focus outside the frame",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { origin } = yield* site
+            const page = yield* newPage
+            const child =
+              `<div id="edit" contenteditable onfocus="parent.document.getElementById('other').focus()">old</div>`
+            yield* page.goto(fixtureUrl(origin, `<input id="other" value="keep">${frame(origin, child)}`))
+            const edit = page.frame(page.locator("iframe")).locator("#edit")
+            const result = yield* edit.fill("new").pipe(Effect.result)
+            assert.strictEqual(yield* page.locator("#other").readValue, "keep")
+            if (result._tag === "Success") {
+              assert.strictEqual(yield* edit.readText, "new")
+            } else {
+              assert(Locator.isLocatorError(result.failure) && result.failure.reason._tag === "WrongElement")
+              assert.strictEqual(yield* edit.readText, "old")
+            }
+          })),
+        timeout
+      )
+
+      it.effect(
         "acts in the main frame or the one child frame that matches",
         () =>
           Effect.scoped(Effect.gen(function*() {
