@@ -43,12 +43,15 @@ export type EvaluationReason =
   | Reason.BackendFailure
   | Reason.PromptBlocking
 
+/** The reasons a call in a realm, or finding the realm, fails with: a value that can't cross is the helpers'. */
+export type CallReason = Exclude<EvaluationReason, Reason.NotSerializable>
+
 /** Why an evaluation didn't produce a value. An adapter deadline retains its original timeout;
  * a local evaluation timer has no adapter timeout, so the consuming operation supplies its own.
  */
-export type Failure =
+export type Failure<R extends EvaluationReason = EvaluationReason> =
   | { readonly _tag: "Gone"; readonly error: Target.TargetGone }
-  | { readonly _tag: "Reason"; readonly reason: EvaluationReason }
+  | { readonly _tag: "Reason"; readonly reason: R }
   | { readonly _tag: "Deadline"; readonly error?: Deadline.Timeout | undefined }
 
 /** An adapter's failure, as an evaluation's: a call the browser didn't answer before the deadline is `Deadline`. */
@@ -56,7 +59,7 @@ const fromAdapter = (
   error: Adapter.AdapterError | Deadline.Timeout,
   id: Diagnostics.OperationId,
   backend: string
-): Failure => {
+): Failure<CallReason> => {
   const mapped = Operation.fromAdapter(error, id, backend)
   return mapped._tag === "Timeout" ? { _tag: "Deadline", error: mapped.error } : mapped
 }
@@ -232,7 +235,10 @@ export interface Call {
 }
 
 /** Calls a function in a realm, until the deadline: its result, or why there is none. */
-export const call = (runtime: Runtime.Runtime, options: Call): Effect.Effect<Adapter.RemoteValue, Failure> =>
+export const call = (
+  runtime: Runtime.Runtime,
+  options: Call
+): Effect.Effect<Adapter.RemoteValue, Failure<CallReason>> =>
   Effect.gen(function*() {
     if (options.dispatch !== undefined) options.dispatch.markSent()
     const call = runtime.model.adapter.evaluate(options.realm, {
@@ -248,7 +254,7 @@ export const call = (runtime: Runtime.Runtime, options: Call): Effect.Effect<Ada
       Effect.mapError((error) => fromAdapter(error, options.id, runtime.backend)),
       BrowserClock.until(options.at),
       Effect.flatMap(Option.match({
-        onNone: () => Effect.fail<Failure>({ _tag: "Deadline" }),
+        onNone: () => Effect.fail<Failure<CallReason>>({ _tag: "Deadline" }),
         onSome: Effect.succeed
       }))
     )
@@ -257,12 +263,14 @@ export const call = (runtime: Runtime.Runtime, options: Call): Effect.Effect<Ada
       onSome: (page) =>
         Effect.raceFirst(
           evaluated,
-          Effect.mapError(Runtime.promptBlocked(page), (failure): Failure =>
-            failure._tag === "Reason" ? failure : { _tag: "Deadline" })
+          Effect.mapError(
+            Runtime.promptBlocked(page),
+            (failure): Failure<CallReason> => failure._tag === "Reason" ? failure : { _tag: "Deadline" }
+          )
         )
     })
     if (result._tag === "Exception") {
-      return yield* Effect.fail<Failure>({
+      return yield* Effect.fail<Failure<CallReason>>({
         _tag: "Reason",
         reason: new Reason.EvaluationThrown({
           exception: exception(result),
@@ -314,7 +322,7 @@ export const documentRealm = (
   document: Target.DocumentId,
   world: Adapter.World,
   id: Diagnostics.OperationId
-): Effect.Effect<Target.RealmId, Failure> =>
+): Effect.Effect<Target.RealmId, Failure<CallReason>> =>
   runtime.model.adapter.realm(document, world).pipe(
     Effect.mapError((error) => fromAdapter(error, id, runtime.backend))
   )

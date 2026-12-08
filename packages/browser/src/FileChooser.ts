@@ -369,7 +369,6 @@ export const FileChooserErrorReason = Schema.Union([
   Reason.InvalidInput,
   Reason.Unsupported,
   Reason.EvaluationThrown,
-  Reason.NotSerializable,
   Reason.BackendFailure,
   Reason.PromptBlocking
 ])
