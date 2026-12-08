@@ -25,5 +25,7 @@ Some role queries, role expectations, and snapshots now match fewer elements, or
   `textbox` or `searchbox`.
 - `getByRole("banner")` or `getByRole("contentinfo")` on a `header` or `footer` inside an explicit `main`,
   `navigation`, `region`, `article`, or `complementary` role: query `generic`, or the landmark around it.
-- `getByRole("columnheader")` on a `th` without `scope` beside a data cell, or alone in a one-row table: query
-  `rowheader`, or set `scope="col"`; update snapshot expectations to the new roles.
+- `getByRole("columnheader")` on a `th` without `scope` beside a non-empty `td` in its row: query `rowheader`.
+- `getByRole("columnheader")` on a `th` alone in a table of one row, which now has no role: use another locator, or
+  set `scope="col"` if it heads a column.
+- Update snapshot expectations to the new roles.
