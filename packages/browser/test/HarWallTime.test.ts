@@ -13,6 +13,7 @@ for (const wallTime of [NaN, Infinity, -Infinity, 8.64e15 + 1, -8.64e15 - 1]) {
       method: "GET" as const,
       url: Url.Url.make("https://example.test/"),
       headers: Headers.empty,
+      headerFields: [],
       resourceType: "document" as const,
       cause: Option.none(),
       initiator: {
