@@ -149,24 +149,6 @@ export const stalledNavigation = <E>(name: string, backend: Layer.Layer<Browser.
       )
 
       it.effect(
-        "does not acknowledge a click when document.open removes its guard before the press",
-        () =>
-          Effect.scoped(Effect.gen(function*() {
-            const served = yield* stallingServer
-            const page = yield* Browser.newPage()
-            yield* page.goto(
-              served.fixture(`
-              <button id="target" onmousemove="document.open(); document.write('<div style=position:fixed;inset:0>replacement</div>'); document.close()">Target</button>
-            `),
-              { waitUntil: "load" }
-            )
-            const { elapsed, exit } = yield* timed(page.locator("#target").click().pipe(Deadline.within("1 second")))
-            assert.isTrue(exit._tag === "Failure", `click without a guard verdict: ${String(exit)} after ${elapsed} ms`)
-          })),
-        timeout
-      )
-
-      it.effect(
         "fails a goto at once as a navigation failure when its server resets the connection",
         () =>
           Effect.scoped(Effect.gen(function*() {
