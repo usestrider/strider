@@ -340,13 +340,15 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       if (target === undefined || page === undefined) return
       const prompt = state.ids.prompt()
       const obligation = state.ids.obligation()
+      const frame = frameOf(state, params.frameId)
       state.obligations.set(obligation, {
         _tag: "Prompt",
         id: obligation,
         prompt,
         target,
         beforeUnload: params.type === "beforeunload",
-        frame: frameOf(state, params.frameId)
+        frame,
+        renderer: frame?.owner
       })
       state.buffer.emit({
         _tag: "ObligationOpened",
@@ -575,17 +577,21 @@ export const resolve = Effect.fnUntraced(
         // Chromium closes a refused beforeunload prompt before its close or navigation attempt has ended: that ends
         // when the beforeunload answer of the frame that opened the prompt reaches the browser, and until then the
         // browser folds a new close or navigation into the attempt, so it never prompts and never happens. The
-        // frame's renderer sends that answer before it can run a command of the session that owns the frame, on the
-        // same ordered channel, so this command's reply comes back only once the refusal has ended the attempt. The
-        // prompt is answered on the page's session, which for a frame out of process is another renderer's.
+        // frame's renderer sends that answer before it can run a command of the session that owned the frame as the
+        // prompt opened, on the same ordered channel, so this command's reply comes back only once the refusal has
+        // ended the attempt. The prompt is answered on the page's session, which for a frame out of process is
+        // another renderer's.
         if (obligation.beforeUnload && decision._tag === "Dismiss") {
           const frame = obligation.frame
+          const renderer = obligation.renderer
           // A frame the adapter never saw has no session to order against
-          if (frame === undefined) return yield* Effect.fail(Kit.foreign(obligation.prompt))
+          if (frame === undefined || renderer === undefined) return yield* Effect.fail(Kit.foreign(obligation.prompt))
           // Chromium treats a frame removed before its answer as letting the close go on, which doesn't end the
-          // attempt the refusal was for, so a removed frame confirms nothing
-          if (frame.removed) return yield* Effect.fail(Kit.ended({ _tag: "Frame", id: frame.id }))
-          yield* Kit.protocol(Runtime.getIsolateId().pipe(Protocol.on(frame.owner.session)))
+          // attempt the refusal was for, so a removed frame confirms nothing. Neither does a renderer whose session
+          // has ended: the frame's owner now is another renderer, whose reply says nothing of this one's answer.
+          const gone = Kit.ended({ _tag: "Frame", id: frame.id })
+          if (frame.removed || renderer.ended) return yield* Effect.fail(gone)
+          yield* Kit.protocol(Runtime.getIsolateId().pipe(Protocol.on(renderer.session)))
         }
         return
       }

@@ -396,6 +396,11 @@ export type ObligationEntry =
      * page's session, but the frame's renderer, out of process or not, is the one that answers `beforeunload`.
      */
     readonly frame: FrameEntry | undefined
+    /**
+     * The target whose session owned `frame` as the prompt opened: the renderer that answers its `beforeunload`. A
+     * frame's owner can change after, as when an out-of-process frame's session ends and its parent takes it over.
+     */
+    readonly renderer: TargetEntry | undefined
   }
   | {
     readonly _tag: "FileChooser"
