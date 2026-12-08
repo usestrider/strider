@@ -458,6 +458,11 @@ export interface LaunchOptions {
    * Chromium launch profile's `args` are checked the same way. Name a profile directory of your own with
    * `userDataDir` instead.
    *
+   * An argument spelled as one of those switches is refused even where the browser would read it as the value of
+   * the option before it, as in `["--cookies-file", "--profile-dir"]`. Join such a value to its option with `=`
+   * (`--cookies-file=--profile-dir`), which the browser reads as one argument. On Chromium and WebKit, an argument
+   * after `--` isn't checked, since the browser doesn't read it as a switch.
+   *
    * **Example** (Keeping a profile directory with `userDataDir`, not `--user-data-dir`)
    *
    * ```ts import.meta.vitest
