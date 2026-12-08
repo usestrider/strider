@@ -62,9 +62,25 @@ const subscription = (target: Target, filter: AnyFilter | undefined, operation: 
 
 const deliverResponse = (event: Model.ResponseEvent): NetworkResponse.NetworkResponse => event.response
 
-const kind = (operation: string): Events.Kind<Model.ResponseEvent, NetworkResponse.NetworkResponse> => ({
+/** What a filter asks of a response, in words. */
+const describe = (filter: AnyFilter | undefined) =>
+  Filters.described([
+    Filters.describeUrl(filter?.url),
+    Filters.describeAmong("with method", filter?.method),
+    filter?.status === undefined
+      ? undefined
+      : typeof filter.status === "function"
+      ? "whose status a function accepts"
+      : `with status ${filter.status}`
+  ])
+
+const kind = (
+  operation: string,
+  filter: AnyFilter | undefined
+): Events.Kind<Model.ResponseEvent, NetworkResponse.NetworkResponse> => ({
   operation,
   noun: "a response",
+  waitingFor: Events.describe("a response", describe(filter)),
   deliver: deliverResponse
 })
 
@@ -72,6 +88,7 @@ const kind = (operation: string): Events.Kind<Model.ResponseEvent, NetworkRespon
 const plain = EventModule.make<Target, AnyFilter, Model.ResponseEvent, NetworkResponse.NetworkResponse>({
   name: "NetworkResponse",
   noun: "a response",
+  describe,
   prepare: (target, filter, operation) =>
     Effect.map(subscription(target, filter, operation), ({ accepts, channel }) => ({
       channel,
@@ -110,6 +127,7 @@ class Captured<B> extends Inspectable.Class
   readonly serverAddress: Option.Option<NetworkResponse.ServerAddress>
   readonly securityDetails: Option.Option<NetworkResponse.SecurityDetails>
   readonly headers: Headers.Headers
+  readonly headerFields: ReadonlyArray<NetworkRequest.HeaderField>
   readonly servedBy: NetworkResponse.ServedBy
   readonly at: MonotonicInstant.MonotonicInstant
   readonly remoteAddress = Option.none<string>()
@@ -131,6 +149,7 @@ class Captured<B> extends Inspectable.Class
     this.serverAddress = response.serverAddress
     this.securityDetails = response.securityDetails
     this.headers = response.headers
+    this.headerFields = response.headerFields
     this.servedBy = response.servedBy
     this.at = response.at
     const text = Effect.sync(() => charset(response.headers).decode(bytes))
@@ -150,7 +169,7 @@ class Captured<B> extends Inspectable.Class
   }
 
   [Redactable.symbolRedactable](context: Context.Context<never>): unknown {
-    return Redaction.withUrl("NetworkResponse", this, context)
+    return Redaction.withHeaderFields("NetworkResponse", this, context)
   }
 
   override toString(): string {
@@ -172,6 +191,7 @@ class Streamed extends Inspectable.Class implements NetworkResponse.StreamedResp
   readonly serverAddress: Option.Option<NetworkResponse.ServerAddress>
   readonly securityDetails: Option.Option<NetworkResponse.SecurityDetails>
   readonly headers: Headers.Headers
+  readonly headerFields: ReadonlyArray<NetworkRequest.HeaderField>
   readonly servedBy: NetworkResponse.ServedBy
   readonly at: MonotonicInstant.MonotonicInstant
   readonly body: Stream.Stream<Uint8Array, NetworkResponse.ResponseError>
@@ -190,12 +210,13 @@ class Streamed extends Inspectable.Class implements NetworkResponse.StreamedResp
     this.serverAddress = response.serverAddress
     this.securityDetails = response.securityDetails
     this.headers = response.headers
+    this.headerFields = response.headerFields
     this.servedBy = response.servedBy
     this.at = response.at
   }
 
   [Redactable.symbolRedactable](context: Context.Context<never>): unknown {
-    return Redaction.withUrl("NetworkResponse", this, context)
+    return Redaction.withHeaderFields("NetworkResponse", this, context)
   }
 
   override toString(): string {
@@ -418,7 +439,7 @@ export const next = (
           yield* Scope.addFinalizer(yield* Effect.scope, Deferred.succeed(released, undefined))
           const context = yield* Effect.context<unknown>()
           return yield* Events.next(
-            kind("NetworkResponse.next") as unknown as Events.Kind<
+            kind("NetworkResponse.next", filter) as unknown as Events.Kind<
               Model.ResponseEvent,
               NetworkResponse.CapturedResponse<unknown>
             >,
@@ -467,7 +488,7 @@ export const stream = (
           yield* Scope.addFinalizer(yield* Effect.scope, Deferred.succeed(released, undefined))
           const context = yield* Effect.context<unknown>()
           const events = yield* Events.stream(
-            kind("NetworkResponse.stream") as unknown as Events.Kind<
+            kind("NetworkResponse.stream", filter) as unknown as Events.Kind<
               Model.ResponseEvent,
               NetworkResponse.CapturedResponse<unknown>
             >,

@@ -47,7 +47,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         commit(
           state,
           frame,
-          { loaderId: loader, url: f.url, origin: f.securityOrigin },
+          { loaderId: loader, url: f.url, origin: f.securityOrigin, name: f.name },
           { _tag: "ErrorPage", navigation: failed },
           "webkit:Page.frameNavigated"
         )
@@ -61,7 +61,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       const document = commit(
         state,
         frame,
-        { loaderId: loader, url: f.url, origin: f.securityOrigin },
+        { loaderId: loader, url: f.url, origin: f.securityOrigin, name: f.name },
         { _tag: "Navigation", navigation: navigation.id },
         "webkit:Page.frameNavigated"
       )

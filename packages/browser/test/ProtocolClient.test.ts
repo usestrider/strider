@@ -803,7 +803,7 @@ describe("ProtocolClient", () => {
       const targetSynced = yield* Deferred.make<void>()
       const folded: Array<string> = []
       const event = (method: string) => ({ method, Params: undefined }) as unknown as Protocol.EventDef<string, any>
-      const worker = WebKitWire.workerKey("5", "t", "w")
+      const worker = WebKitWire.workerKey(WebKitWire.route(WebKitWire.targetKey("5", "t")), "w")!
       const client = yield* ProtocolClient.make(browser.transport, WebKitWire.wire, {
         fold: (control) => {
           // Each session is synced as its announcement folds, from the session the fold finds by its key
@@ -892,6 +892,105 @@ describe("ProtocolClient", () => {
       assert.strictEqual(control.received(key), undefined)
       assert.strictEqual(client.session(key), undefined)
     }))
+
+  it.effect("settled waits for a session's sync to be applied, or to fail", () =>
+    Effect.gen(function*() {
+      const browser = yield* makeBrowser
+      const snapshots = new Map<string, Deferred.Deferred<void, string>>()
+      const applied: Array<string> = []
+      let control!: ProtocolClient.FoldControl
+      const client = yield* ProtocolClient.make(browser.transport, CdpWire.wire, {
+        fold: (value) => {
+          control = value
+          return {
+            events: new Map([[Target.attachedToTarget.method, Target.attachedToTarget]]),
+            apply: (_parent, _method, params) =>
+              Effect.sync(() => {
+                const key = (params as Target.AttachedToTargetParams).sessionId as string
+                const snapshot = Deferred.makeUnsafe<void, string>()
+                snapshots.set(key, snapshot)
+                control.sync(
+                  control.session(key as Protocol.SessionKey)!,
+                  Deferred.await(snapshot).pipe(
+                    Effect.as({ through: 0, apply: Effect.sync(() => void applied.push(key)) })
+                  )
+                )
+              }),
+            lost: () => Effect.void,
+            ended: () => Effect.void
+          }
+        }
+      })
+      const applies = yield* attach(browser, client, "S1")
+      const fails = yield* attach(browser, client, "S2")
+      const first = yield* control.settled(applies).pipe(Effect.forkChild)
+      const second = yield* control.settled(fails).pipe(Effect.forkChild)
+      yield* Effect.yieldNow
+      assert.isUndefined(first.pollUnsafe())
+      yield* Deferred.succeed(snapshots.get("S1")!, undefined)
+      yield* Fiber.join(first)
+      assert.deepStrictEqual(applied, ["S1"])
+      assert.isUndefined(second.pollUnsafe())
+      yield* Deferred.fail(snapshots.get("S2")!, "refused")
+      yield* Fiber.join(second)
+      assert.deepStrictEqual(applied, ["S1"])
+      // With no sync pending, it returns at once
+      yield* control.settled(applies)
+    }))
+
+  for (const outcome of ["replies", "detaches"] as const) {
+    it.effect(`settled waits for overlapping syncs when the session ${outcome}`, () =>
+      Effect.gen(function*() {
+        const browser = yield* makeBrowser
+        let control!: ProtocolClient.FoldControl
+        const applied: Array<number> = []
+        const client = yield* ProtocolClient.make(browser.transport, CdpWire.wire, {
+          fold: (value) => {
+            control = value
+            return {
+              events: new Map([[Target.attachedToTarget.method, Target.attachedToTarget]]),
+              apply: (_parent, _method, params) =>
+                Effect.sync(() => {
+                  const key = (params as Target.AttachedToTargetParams).sessionId as string
+                  const session = control.session(key as Protocol.SessionKey)!
+                  control.sync(
+                    session,
+                    session.send(Page.enable()).pipe(
+                      Effect.as({ through: 0, apply: Effect.sync(() => void applied.push(1)) })
+                    )
+                  )
+                }),
+              lost: () => Effect.void,
+              ended: () => Effect.void
+            }
+          }
+        })
+        const session = yield* attach(browser, client, "S1")
+        const first = yield* browser.next
+        const waiter = yield* control.settled(session).pipe(Effect.forkChild)
+        yield* Effect.yieldNow
+        // A further sync starts while a caller is already waiting for the first.
+        control.sync(
+          session,
+          session.send(Page.enable()).pipe(
+            Effect.as({ through: 0, apply: Effect.sync(() => void applied.push(2)) })
+          )
+        )
+        const second = yield* browser.next
+        // Finish the newer sync first. The older one's reply is still outstanding.
+        yield* browser.receive({ id: second.id, sessionId: "S1", result: {} })
+        yield* control.run(Effect.void)
+        assert.isUndefined(waiter.pollUnsafe())
+        if (outcome === "replies") {
+          yield* browser.receive({ id: first.id, sessionId: "S1", result: {} })
+        } else {
+          yield* browser.receive({ method: "Target.detachedFromTarget", params: { sessionId: "S1", targetId: "T-S1" } })
+        }
+        yield* Fiber.join(waiter)
+        assert.deepStrictEqual(applied, outcome === "replies" ? [2, 1] : [2])
+        yield* control.settled(session)
+      }))
+  }
 
   it.effect("finds the new session for a reused key while the old session waits for its sync", () =>
     Effect.gen(function*() {
@@ -1496,6 +1595,29 @@ describe("ProtocolClient", () => {
       assert.sameMembers(recorder.ended, ["browser connectionLost", "S1 connectionLost"])
     }))
 
+  it.effect("quotes what ended the connection in the end of a command still waiting, and of a later one", () =>
+    Effect.gen(function*() {
+      const browser = yield* makeBrowser
+      const client = yield* ProtocolClient.make(browser.transport, CdpWire.wire)
+      const page = yield* attach(browser, client, "S1")
+      const fiber = yield* page.send(Page.enable()).pipe(Effect.forkChild)
+      yield* browser.next
+      yield* browser.lose("The WebSocket closed with code 4123: Oh my!")
+      const pending = reasonOf(yield* Fiber.await(fiber))
+      assert.deepInclude(pending, {
+        _tag: "SessionEnded",
+        why: "connectionLost",
+        description: "The WebSocket closed with code 4123: Oh my!"
+      })
+      assert.strictEqual(
+        pending.message,
+        "The session ended: connectionLost: The WebSocket closed with code 4123: Oh my!"
+      )
+      assert.strictEqual((yield* page.ended).description, "The WebSocket closed with code 4123: Oh my!")
+      const later = reasonOf(yield* client.root.send(Page.enable()).pipe(Effect.exit))
+      assert.include(later.message, "The WebSocket closed with code 4123: Oh my!")
+    }))
+
   it.effect("checks only what needs no transformation under trust", () =>
     Effect.sync(() => {
       assert.isTrue(ProtocolClient.checksOnly(Page.LoadEventFiredParams.ast))
@@ -1551,6 +1673,67 @@ describe("Wire.decode", () => {
         params: { timestamp: 1 }
       })
     )
+  })
+
+  it("routes a WebKit worker that a worker started through its starter, both ways", () => {
+    const target = WebKitWire.route(WebKitWire.targetKey("5", "t"))
+    const outer = WebKitWire.workerKey(target, "w1")!
+    const nested = WebKitWire.workerKey(WebKitWire.route(outer), "w2")!
+    const fromWorker = (workerId: string, message: string) =>
+      JSON.stringify({ method: "Worker.dispatchMessageFromWorker", params: { workerId, message } })
+    assert.deepStrictEqual(
+      WebKitWire.wire.decode(
+        fromTarget(fromWorker("w1", fromWorker("w2", JSON.stringify({ method: "Console.messageAdded", params: {} }))))
+      ),
+      Result.succeed<ProtocolClient.Incoming>({
+        _tag: "Event",
+        key: nested,
+        method: "Console.messageAdded",
+        params: {}
+      })
+    )
+    const toTarget = JSON.parse(WebKitWire.wire.encode(3, "Runtime.enable", {}, nested))
+    assert.deepStrictEqual([toTarget.pageProxyId, toTarget.method], ["5", "Target.sendMessageToTarget"])
+    const toOuter = JSON.parse(toTarget.params.message)
+    assert.deepStrictEqual([toOuter.method, toOuter.params.workerId], ["Worker.sendMessageToWorker", "w1"])
+    const toNested = JSON.parse(toOuter.params.message)
+    assert.deepStrictEqual([toNested.method, toNested.params.workerId], ["Worker.sendMessageToWorker", "w2"])
+    assert.deepStrictEqual(JSON.parse(toNested.params.message), { id: 3, method: "Runtime.enable", params: {} })
+  })
+})
+
+describe("BiDi errors", () => {
+  const bidi = (method: string, code: string, message: string) =>
+    new Protocol.ProtocolError({ reason: ProtocolClient.classify(BidiWire.errors, method, { code, message }) })
+
+  it("classifies Firefox's refusal of a too-wide or too-tall capture as a refused argument, with its message", () => {
+    for (const dimension of ["height", "width"]) {
+      const message = `70000 exceeds the maximum allowed screenshot ${dimension} of 65535 pixels`
+      const error = bidi("browsingContext.captureScreenshot", "unsupported operation", message)
+      assert.deepInclude(error.reason, {
+        _tag: "Rejected",
+        method: "browsingContext.captureScreenshot",
+        reason: "InvalidArgument",
+        code: "unsupported operation",
+        description: message
+      })
+      assert.deepStrictEqual(Adapter.protocolError(error).reason, { _tag: "Protocol", error })
+    }
+  })
+
+  it("gives an unsupported command's hint as the browser's description, where it gave one", () => {
+    const message = "Argument \"ignoreCache\" is not supported yet."
+    const error = bidi("browsingContext.reload", "unsupported operation", message)
+    assert.deepStrictEqual(Adapter.protocolError(error).reason, {
+      _tag: "Unsupported",
+      capability: "browsingContext.reload",
+      hint: message
+    })
+    assert.deepStrictEqual(Adapter.protocolError(bidi("Nope.nothing", "unknown command", "")).reason, {
+      _tag: "Unsupported",
+      capability: "Nope.nothing",
+      hint: "This browser doesn't implement it"
+    })
   })
 })
 

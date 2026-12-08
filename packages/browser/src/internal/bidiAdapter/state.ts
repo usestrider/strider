@@ -27,6 +27,7 @@ import * as Kit from "../adapterKit.ts"
 import * as Declarations from "../declarations.ts"
 import type * as ProtocolClient from "../protocolClient.ts"
 import * as Retired from "../retired.ts"
+import * as WorldNames from "../worldNames.ts"
 import * as Carry from "./carry.ts"
 import * as SystemAccess from "./systemAccess.ts"
 
@@ -108,6 +109,8 @@ export interface NavigableEntry extends Kit.NavigableNode<NavigableEntry> {
    * with the URLs of their hops: the navigation it starts takes them as its own.
    */
   readonly earlyDocumentRequests: Map<string, { readonly request: RequestEntry; readonly urls: Set<string> }>
+  /** Cross-document navigations started on it, counted, so an answer asked before one knows it may be stale. */
+  crossDocumentStarts: number
   /** The documents it had, by URL: what a restore from the back/forward cache restores. */
   readonly past: Map<string, L1Target.DocumentId>
   /**
@@ -137,6 +140,8 @@ export interface DocumentEntry {
   navigationStarts?: ReadonlyMap<string, number> | undefined
   readonly realms: Set<RealmEntry>
   hadMainRealm: boolean
+  /** Reported parsed, since it was committed or last opened again. */
+  interactive: boolean
   complete: boolean
 }
 
@@ -188,7 +193,10 @@ export interface RequestEntry {
   cause: Option.Option<NetworkRequest.Cause>
   /** The current hop's completion; a successor gets a fresh latch. */
   finished: Deferred.Deferred<void, string>
-  /** A route fulfilled it, which Firefox reports as an ordinary response. */
+  /**
+   * A route fulfilled the current hop, which Firefox reports as an ordinary response. A redirect it fulfilled is
+   * followed by a hop that goes to the network, so a successor starts unfulfilled.
+   */
   fulfilled: boolean
   /**
    * Each hop's request body size, `null` where Firefox doesn't say: a request's data is its first body, which a
@@ -266,6 +274,8 @@ export interface State extends Kit.Ending {
   readonly cleanupScope: Scope.Scope
   readonly options: Adapter.ConnectOptions
   readonly ids: Kit.Ids
+  /** The names this connection gives its sandboxes on the wire. */
+  readonly worlds: WorldNames.WorldNames
   readonly buffer: Kit.FactBuffer
   readonly control: ProtocolClient.FoldControl
   /** The connection's one session, once the client is made: the fold never needs it. */
@@ -392,6 +402,7 @@ export const make = (options: {
     cleanupScope: options.cleanupScope,
     options: options.connect,
     ids: options.ids,
+    worlds: WorldNames.make(),
     buffer: options.buffer,
     control: options.control,
     root: options.root,

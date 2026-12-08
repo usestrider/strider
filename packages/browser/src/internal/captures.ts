@@ -103,6 +103,23 @@ const elementBox = (
     return Option.some({ x: x + scroll.x, y: y + scroll.y, width: response.rect.width, height: response.rect.height })
   })
 
+/**
+ * The smallest rectangle of whole CSS pixels that holds a box, so an element with fractional edges is captured with
+ * its last row and column. Each edge is pulled in by a thousandth of a pixel first, so a box a rounding error past a
+ * whole pixel, as at 10.0000001, isn't widened by one. A side shorter than that would be pulled in to nothing, so a
+ * positive side keeps at least the one whole pixel its start is in.
+ */
+const enclosing = (box: Box): Box => {
+  const side = (start: number, length: number) => {
+    const from = Math.floor(start + 1e-3)
+    const to = Math.ceil(start + length - 1e-3)
+    return to > from ? { from, length: to - from } : { from: Math.floor(start), length: 1 }
+  }
+  const horizontal = side(box.x, box.width)
+  const vertical = side(box.y, box.height)
+  return { x: horizontal.from, y: vertical.from, width: horizontal.length, height: vertical.length }
+}
+
 /** The page's current documents, its frames' included, each with the frame it is the document of. */
 const documentsOf = (
   state: Model.PageState,
@@ -420,7 +437,22 @@ export const screenshot = (
             invalid(operation, id, "area", "an element in a frame that is there", "a frame on its way went")
           )
         }
-        return box
+        // An element with no width or height has nothing to capture, so it's refused here rather than left to each
+        // browser: Chromium and Firefox reject an empty clip, and WebKit captures 1 px
+        const { height, width } = box.value
+        if (!(width > 0 && height > 0)) {
+          return yield* Effect.fail(
+            invalid(
+              operation,
+              id,
+              "area",
+              "an element with a positive width and height",
+              `${locator.displayName} is ${width}×${height}`
+            )
+          )
+        }
+        // The element's measured box, unlike a caller's clip, which is captured as given
+        return Option.map(box, enclosing)
       }
       return Option.none<Box>()
     })
@@ -493,8 +525,10 @@ export const screenshot = (
       }
       record.markSent()
       return yield* runtime.model.adapter.screenshot(page.id, captureOptions).pipe(
+        // A capture the browser refuses, such as one taller than Firefox can take, names the area
         Effect.mapError((error) =>
-          error._tag === "AdapterError" && error.reason._tag === "CaptureInvalidated"
+          error._tag === "AdapterError" &&
+            (error.reason._tag === "CaptureInvalidated" || error.reason._tag === "InvalidInput")
             ? pageError(operation, error.reason, id)
             : failed(operation, record)(Runtime.fromAdapter(error, id, runtime.backend))
         ),
