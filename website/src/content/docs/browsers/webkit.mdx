@@ -222,8 +222,9 @@ be emulated.
 **Cookies.** [`context.cookies`](/docs/pages/contexts#cookies-and-storage) lists only the cookies its open pages are
 sent, and a host's cookie is set as its domain's.
 
-**Requests.** No `Cookie` header, in request events or
-[`headersSent`](/docs/events/network#sent-headers). Request bodies come as text. A request's
+**Requests.** No `Cookie` header in request events, nor in
+[`headersSent`](/docs/events/network#sent-headers) except for a request a route continued that finishes; a routed
+request that redirects or fails leaves it out too. Request bodies come as text. A request's
 [`cause`](/docs/events/request-origins#the-cause) is never `Preflight`, and a `Parser` cause has no column,
 since WebKit reports neither; a `Script` cause's stack starts with the native function the script called, such as
 `fetch`. The capability `requests.cause` is `partial` here.

@@ -537,8 +537,8 @@ export const toHttpClientRequest = (request: NetworkRequest): HttpClientRequest.
  * On Chromium, awaiting this before letting the same response proceed also waits until the deadline. Continue
  * the route first, then inspect sent headers outside its handler, or read `request.headers` immediately if its possible omissions are acceptable.
  *
- * WebKit leaves `Cookie` out of the headers sent, but for some requests a route paused (`network.headersSent` is
- * partial there).
+ * On WebKit, the headers sent include `Cookie` only for a request a route continued that finishes. Other requests,
+ * and a routed request that redirects or fails, leave it out (`network.headersSent` is partial there).
  *
  * **Example** (Checking that a request sent cookies)
  *

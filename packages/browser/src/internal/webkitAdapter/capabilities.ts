@@ -195,7 +195,7 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
       ]),
       entry("network.failure", "supported"),
       entry("network.headersSent", "partial", [
-        "without the Cookie header, which WebKitGTK's network process doesn't report",
+        "with the Cookie header only for a request a route continued that finishes, whose headers come from its load's metrics; other requests, and a routed request that redirects or fails, leave it out",
         "a request a route paused that redirects or fails gives the headers its continue sent, without what the network adds, such as Content-Length and Host"
       ]),
       entry("workers.shared", "unsupported", [
