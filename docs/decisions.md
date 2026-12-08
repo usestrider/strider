@@ -329,8 +329,9 @@ has ended, as everything has once the connection is lost, sends nothing and isn'
   no adapter reads, so a browser that never ended a page held the scope's close forever, silently. The wait belongs
   in L1 because only the end differs by backend, and each adapter already knows its own: Chromium may answer the
   dispose before its pages' sessions end, a stock WebKit context's pages end with its process's connection, and
-  Firefox answers `browser.removeUserContext` after the `contextDestroyed` events of its pages, which the adapter
-  folds before it reports the end. So each adapter reports the end as a fact, as it does a page's, and L1 has one wait
+  Firefox answers `browser.removeUserContext` once the context's tabs are gone, but before the `contextDestroyed` of
+  a page that takes its window with it, so the adapter ends the context's pages itself when the reply comes, before
+  it reports the end. So each adapter reports the end as a fact, as it does a page's, and L1 has one wait
   for both, with one set of warnings.
 - **Rejected:** bounding each adapter's wait in its own way, three mechanisms with three warnings and the dispose
   still in the finalizer's fiber; keeping the wait in the adapter and racing the whole call in L1, whose warning
@@ -1965,6 +1966,17 @@ into a space, as Playwright's role selector does. Snapshot names fold it too, as
 snapshot is text to read and diff, where a non-breaking space can't be seen. Rejected: recursing into every child,
 which gave names no browser reports, and exact matches that tell a non-breaking space from a space, which would make a
 name typed with an ordinary space miss a `&nbsp;` the page author chose for layout.
+
+## Native names are the ones Chromium computes where the specifications and Playwright disagree
+
+An element's name from its host language, such as an input's label or value or a table's caption, follows HTML-AAM
+and Playwright where they agree, and where they disagree it is the name the pinned Chromium computes. That is the name
+the browser exposes to assistive technology, which is what a role query stands for. So a submit, reset, button, or
+image input is named by its label before its value; a `value` attribute names the input whenever it is present, even
+blank, and its default `Submit` or `Reset` applies only without one; and a table's caption names it even when empty,
+with its `summary` attribute only where there's no caption. Rejected: the HTML-AAM draft as written, which leaves out
+names the browser gives, such as a table's summary and an image input's value; and Playwright's `roleUtils`, which
+reads no label on a submit, reset, or button input and names one with a blank value `Submit` or `Reset`.
 
 ## A timer that throws fails the page clock's operation
 

@@ -4653,6 +4653,118 @@ describe("BidiAdapter state", () => {
     }))
 })
 
+it.effect("does not reuse a blank tab missing with its page from a rebuilt tree", () =>
+  Effect.gen(function*() {
+    const { page, state } = yield* withPage()
+    const windows = Windows.of(state)
+    // A reused window was closed while events were lost. The fresh tree has neither tab.
+    windows.pages.set(page.bidi, "blank")
+    windows.blanks.add("blank")
+    Tree.reconcile(state, { contexts: [] })
+    assert.isTrue(page.removed)
+    assert.isUndefined(Windows.take(state), "the next page must not reference a blank tab absent from the tree")
+  }))
+
+it.effect("keeps reusing a blank tab a rebuilt tree lists, though its page is missing", () =>
+  Effect.gen(function*() {
+    const { page, state } = yield* withPage()
+    const windows = Windows.of(state)
+    windows.pages.set(page.bidi, "blank")
+    windows.blanks.add("blank")
+    Tree.reconcile(state, {
+      contexts: [{
+        context: "blank" as BrowsingContext.BrowsingContext,
+        userContext: "default" as BrowsingContext.Info["userContext"],
+        originalOpener: null,
+        clientWindow: "window" as BrowsingContext.Info["clientWindow"],
+        url: "about:blank",
+        children: [],
+        parent: null
+      }]
+    })
+    assert.isTrue(page.removed)
+    assert.isFalse(state.navigables.has("blank"), "the blank tab stays hidden")
+    assert.strictEqual(Windows.take(state), "blank", "the window it keeps is idle")
+  }))
+
+it.effect("keeps a blank tab whose creation answered after the rebuilt tree was asked for", () =>
+  Effect.gen(function*() {
+    const { state } = yield* withPage()
+    const windows = Windows.of(state)
+    windows.blanks.add("blank")
+    windows.idle.push("blank")
+    Tree.reconcile(state, { contexts: [] }, new Set())
+    assert.isTrue(windows.blanks.has("blank"))
+    assert.strictEqual(Windows.take(state), "blank")
+  }))
+
+it.effect("forgets a page's window when its context's removal answers before the page's contextDestroyed", () =>
+  Effect.gen(function*() {
+    let state!: State.State
+    const handlers = Contexts.register(Kit.handlers<State.Event>())
+    const info = {
+      context: "alone" as BrowsingContext.BrowsingContext,
+      userContext: "removed" as BrowsingContext.Info["userContext"],
+      originalOpener: null,
+      clientWindow: "window" as BrowsingContext.Info["clientWindow"],
+      url: "about:blank",
+      children: null,
+      parent: null
+    }
+    const world = yield* withPage({
+      "browser.createUserContext": { userContext: "removed" },
+      "browsingContext.create": Effect.sync(() => {
+        handlers.apply("browsingContext.contextCreated", info, { state })
+        return { context: "alone" }
+      }),
+      // Firefox 158 answers before the page alone in its window reports its end, about 40 ms later
+      "browser.removeUserContext": {}
+    })
+    state = world.state
+    const id = yield* Contexts.createUserContext(state, { proxy: Option.none(), acceptInsecureCerts: false })
+    yield* Contexts.createPage(state, id)
+    assert.isTrue(Windows.of(state).pages.has("alone"), "the page is alone in a window Strider opened")
+    yield* Contexts.removeUserContext(state, id)
+    handlers.apply("browsingContext.contextDestroyed", info, { state })
+    assert.isFalse(state.navigables.has("alone"))
+    assert.isFalse(Windows.of(state).pages.has("alone"), "the removed page's window is still recorded")
+  }))
+
+it.effect("idles a reused window's blank tab when its page's context removal answers before the page's contextDestroyed", () =>
+  Effect.gen(function*() {
+    let state!: State.State
+    const handlers = Contexts.register(Kit.handlers<State.Event>())
+    const info = {
+      context: "reusing" as BrowsingContext.BrowsingContext,
+      userContext: "removed" as BrowsingContext.Info["userContext"],
+      originalOpener: null,
+      clientWindow: "window" as BrowsingContext.Info["clientWindow"],
+      url: "about:blank",
+      children: null,
+      parent: null
+    }
+    const world = yield* withPage({
+      "browser.createUserContext": { userContext: "removed" },
+      "browsingContext.create": Effect.sync(() => {
+        handlers.apply("browsingContext.contextCreated", info, { state })
+        return { context: "reusing" }
+      }),
+      "browser.removeUserContext": {}
+    })
+    state = world.state
+    // An idle window, kept by its blank tab, which the page reuses
+    Windows.of(state).blanks.add("blank")
+    Windows.of(state).idle.push("blank")
+    const id = yield* Contexts.createUserContext(state, { proxy: Option.none(), acceptInsecureCerts: false })
+    yield* Contexts.createPage(state, id)
+    assert.strictEqual(Windows.of(state).pages.get("reusing"), "blank", "the page reuses the idle window")
+    assert.deepStrictEqual(Windows.of(state).idle, [])
+    yield* Contexts.removeUserContext(state, id)
+    handlers.apply("browsingContext.contextDestroyed", info, { state })
+    assert.isFalse(Windows.of(state).pages.has("reusing"))
+    assert.deepStrictEqual(Windows.of(state).idle, ["blank"], "the window is idle again")
+  }))
+
 it.effect("removes a context's proxy auth interceptor and attempts, retaining only the browser-cache binding", () =>
   Effect.gen(function*() {
     const { state, commands } = yield* withPage({
@@ -5113,6 +5225,7 @@ describe("BiDi request body identity", () => {
         hop: entry.hop,
         method: "POST",
         url: "http://site.test/send" as Request.NetworkRequest["url"],
+        headerFields: [],
         headers: Headers.empty,
         resourceType: "fetch",
         cause: Option.none(),

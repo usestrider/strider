@@ -19,6 +19,7 @@ import * as os from "node:os"
 import * as path from "node:path"
 import * as Har from "../src/internal/har.ts"
 import * as HarLog from "../src/internal/harLog.ts"
+import * as HeaderFields from "../src/internal/headerFields.ts"
 import type * as Model from "../src/internal/model.ts"
 import * as RouteDecision from "../src/internal/routeDecision.ts"
 import * as Routes from "../src/internal/routes.ts"
@@ -65,6 +66,7 @@ const request = (method: NetworkRequest.NetworkRequest["method"], url: string, h
     hop: "Q1.0" as NetworkRequest.HopId,
     method,
     url: url as NetworkRequest.NetworkRequest["url"],
+    headerFields: HeaderFields.fieldsOf(headers),
     headers: Headers.fromInput(headers),
     resourceType: "fetch",
     cause: Option.none(),
@@ -122,6 +124,7 @@ describe("NetworkResponse encoding", () => {
       httpVersion: Option.some("h2"),
       serverAddress,
       securityDetails,
+      headerFields: [],
       headers: Headers.empty,
       servedBy: "network",
       at: 0 as NetworkResponse.NetworkResponse["at"]
@@ -757,6 +760,7 @@ describe("A HAR an export writes", () => {
           httpVersion: Option.some("http/1.1"),
           serverAddress: Option.none(),
           securityDetails: Option.none(),
+          headerFields: HeaderFields.fieldsOf(response.headers),
           headers: Headers.fromInput(response.headers),
           servedBy: "network",
           at: at(2)

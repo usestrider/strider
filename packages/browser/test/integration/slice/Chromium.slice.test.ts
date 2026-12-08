@@ -21,6 +21,7 @@ import { events } from "./events.ts"
 import { interaction } from "./interaction.ts"
 import { modules } from "./modules.ts"
 import { recordings } from "./recordings.ts"
+import { repeatedHeaders } from "./repeatedHeaders.ts"
 import { requestBodies } from "./requestBodies.ts"
 import { requestSizes } from "./requestSizes.ts"
 import { requestTiming } from "./requestTiming.ts"
@@ -74,6 +75,7 @@ requestTiming("Chromium", backend)
 
 storageReplacement("Chromium", windowed)
 requestSizes("Chromium", backend)
+repeatedHeaders("Chromium", backend)
 responseStreams("Chromium", backend)
 sharedContextChecks("Chromium", backend)
 
