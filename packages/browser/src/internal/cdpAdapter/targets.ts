@@ -43,6 +43,7 @@ import {
   type PageEntry,
   pageless,
   placement,
+  settleUndecided,
   type State,
   type TargetEntry
 } from "./state.ts"
@@ -281,6 +282,8 @@ export const lost = (state: State, session: ProtocolClient.Session) => {
     const sizes = request.frame?.page.context.requestSizes?.get(request.hop)
     if (sizes !== undefined) sizes.decoded = undefined
   }
+  // A pause waiting for a request event that may have been discarded goes on as the page's request
+  settleUndecided(state, session)
   const target = state.targets.get(session)
   if (target?.kind === "page" && target.page !== undefined) {
     state.control.sync(session, snapshot(state, target, target.page, false, false).pipe(Effect.scoped))

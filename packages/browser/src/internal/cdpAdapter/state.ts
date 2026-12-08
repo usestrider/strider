@@ -501,7 +501,10 @@ export interface State extends Kit.Ending {
   /**
    * Pauses that came before their request's `Network` event, for a URL the browser may be asking for on its own
    * (`Urls.iconPath`), by the request key that event will have. A pause doesn't say whose request it is, so each waits
-   * for that event (`resumeUndecided`), and goes on as it says.
+   * for that event (`resumeUndecided`), and goes on as it says. When events on the session that would carry it are
+   * lost (`settleUndecided`), each pause waiting on that session, or held under its key for a dedicated worker attached
+   * through it, leaves the wait once and goes on as a pause whose request event is missing does: as the page's
+   * request, routed, since only the event's mark hides one.
    */
   readonly undecidedPauses: Map<string, { readonly target: TargetEntry; readonly resume: () => void }>
   /** Requests a route failed, by their `Network` key: an abort a route made has nothing after it to end it. */
@@ -749,6 +752,21 @@ export const resumeUndecided = (state: State, target: TargetEntry, networkId: st
   ) {
     const undecided = state.undecidedPauses.get(key)
     if (undecided === undefined) continue
+    state.undecidedPauses.delete(key)
+    undecided.resume()
+  }
+}
+
+/**
+ * Resumes, as undecided, every pause waiting for a `Network` event that events lost on `session` may have carried:
+ * those paused on it, and, when it is a dedicated worker's, those held under the key of the target it was attached
+ * through. Each goes on as the page's request, since no event says otherwise.
+ */
+export const settleUndecided = (state: State, session: ProtocolClient.Session) => {
+  const lost = state.targets.get(session)
+  const pausedOn = lost?.kind === "worker" ? lost.attachedBy ?? lost.page?.target : undefined
+  for (const [key, undecided] of state.undecidedPauses) {
+    if (undecided.target.session !== session && (pausedOn === undefined || undecided.target !== pausedOn)) continue
     state.undecidedPauses.delete(key)
     undecided.resume()
   }
