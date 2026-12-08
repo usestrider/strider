@@ -3,6 +3,8 @@
  * backend: its routes, network emulation, extra headers and user agent apply to their requests, and its network
  * events report them, a service worker's script load included.
  */
+import * as NodeServices from "@effect/platform-node/NodeServices"
+import * as NodeSocket from "@effect/platform-node/NodeSocket"
 import { assert, describe, layer } from "@effect/vitest"
 import {
   Browser,
@@ -13,15 +15,22 @@ import {
   Route,
   type UserContext
 } from "@usestrider/browser"
+import * as CdpServiceWorker from "@usestrider/browser/cdp/ServiceWorker"
+import * as Target from "@usestrider/browser/cdp/Target"
+import { Chromium } from "@usestrider/browser/chromium"
+import { CdpConnection, Protocol, Transport } from "@usestrider/browser/protocol"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Fiber from "effect/Fiber"
+import * as FileSystem from "effect/FileSystem"
 import * as HttpServerResponse from "effect/http/HttpServerResponse"
-import type * as Layer from "effect/Layer"
+import * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
 import * as Stream from "effect/Stream"
 import * as http from "node:http"
 import type * as net from "node:net"
+import * as DevToolsActivePort from "../../../src/internal/devToolsActivePort.ts"
+import { chromium } from "../browsers.ts"
 import { fullySupports, status, supports } from "./capabilities.ts"
 
 const timeout = 60_000
@@ -33,6 +42,11 @@ const timeout = 60_000
 const serviceWorker = `importScripts('/imported.js');
 self.addEventListener('install', () => self.skipWaiting());
 self.addEventListener('activate', (event) => event.waitUntil(self.clients.claim()));
+self.addEventListener('fetch', (event) => {
+  if (new URL(event.request.url).pathname === '/worker-304') {
+    event.respondWith(new Response(null, { status: 304, statusText: 'Not Modified' }));
+  }
+});
 self.addEventListener('message', (event) => {
   const { path, init } = event.data;
   if (path === "/console") console.log("worker arguments", { value: 42 });
@@ -127,6 +141,28 @@ const reachesWorkers = Effect.map(status("network.serviceWorkers"), (found) => f
 export const serviceWorkers = (name: string, backend: Layer.Layer<Browser.Browser, unknown>) =>
   describe(`${name} service and shared workers`, () => {
     layer(backend, { excludeTestServices: true, timeout })((it) => {
+      it.effect("attributes a service worker's synthetic 304 to the worker", () =>
+        Effect.gen(function*() {
+          const { origin, page } = yield* open()
+          yield* page.goto(origin, { waitUntil: "load" })
+          yield* register(page)
+          yield* page.evaluateInMainWorld(() =>
+            navigator.serviceWorker.controller !== null
+              ? Promise.resolve()
+              : new Promise<void>((resolve) =>
+                navigator.serviceWorker.addEventListener("controllerchange", () => resolve(), { once: true })
+              )
+          )
+          const response = yield* NetworkResponse.next(page, { url: origin + "/worker-304" })
+          assert.strictEqual(yield* page.evaluateInMainWorld(() => fetch("/worker-304").then((r) => r.status)), 304)
+          const observed = yield* response
+          assert.strictEqual(observed.status, 304)
+          assert.strictEqual(
+            observed.servedBy,
+            (yield* fullySupports("network.servedBy")) ? "serviceWorker" : "cacheOrServiceWorker"
+          )
+        }), timeout)
+
       it.effect("fulfills a service worker's fetch by its context's route", () =>
         Effect.gen(function*() {
           const { context, origin, page } = yield* open()
@@ -277,6 +313,85 @@ export const serviceWorkers = (name: string, backend: Layer.Layer<Browser.Browse
               const reply = yield* page.evaluateInMainWorld(() => Reflect.get(window, "reply") as Promise<string>)
               assert.strictEqual(reply, "ok:routed")
             }),
+          timeout
+        )
+
+        // A client of its own, on the browser's debugging port, stops the worker and starts it again: the restarted
+        // worker reaches `running`, answers the page through the context's route, and is the context's one worker
+        it.effect(
+          "runs a service worker that another CDP client stops and starts again",
+          () =>
+            Effect.gen(function*() {
+              const fs = yield* FileSystem.FileSystem
+              const userDataDir = yield* fs.makeTempDirectoryScoped({ prefix: "strider-sw-restart-" })
+              yield* Effect.gen(function*() {
+                const origin = yield* serve
+                const page = yield* Browser.newPage()
+                yield* page.goto(`${origin}/`, { waitUntil: "load" })
+                yield* register(page)
+
+                const { browserPath, port } = yield* DevToolsActivePort.read(userDataDir)
+                const cdp = yield* CdpConnection.make(
+                  yield* Transport.webSocket(`ws://127.0.0.1:${port}${browserPath}`)
+                )
+                const { targetInfos } = yield* Target.getTargets({}).pipe(Protocol.on(cdp.browser))
+                const pageTarget = targetInfos.find((info) => info.type === "page" && info.url === `${origin}/`)
+                assert.isDefined(pageTarget, "no page target shows the origin")
+                const { sessionId } = yield* Target.attachToTarget({ targetId: pageTarget!.targetId, flatten: true })
+                  .pipe(Protocol.on(cdp.browser))
+                const session = yield* cdp.session(sessionId)
+                const scopeURL = `${origin}/`
+                const reaches = (
+                  events: Stream.Stream<CdpServiceWorker.WorkerVersionUpdatedParams, unknown>,
+                  runningStatus: CdpServiceWorker.ServiceWorkerVersionRunningStatus
+                ) =>
+                  events.pipe(
+                    Stream.filter(({ versions }) =>
+                      versions.some((version) =>
+                        version.scriptURL === `${origin}/sw.js` && version.runningStatus === runningStatus
+                      )
+                    ),
+                    Stream.runHead,
+                    Effect.timeoutOption("10 seconds")
+                  )
+
+                const versions = yield* session.subscribe(CdpServiceWorker.workerVersionUpdated)
+                yield* CdpServiceWorker.enable().pipe(Protocol.on(session))
+                const version = yield* versions.pipe(
+                  Stream.flatMap(({ versions }) => Stream.fromIterable(versions)),
+                  Stream.filter((version) => version.scriptURL === `${origin}/sw.js`),
+                  Stream.runHead,
+                  Effect.map(Option.getOrThrow),
+                  Effect.timeout("10 seconds")
+                )
+                const versionId = version.versionId
+
+                yield* page.context.route(`${origin}/routed`, () => Route.fulfill(HttpServerResponse.text("routed")))
+                assert.strictEqual(yield* fromServiceWorker(page, "/routed"), "ok:routed")
+                const stopped = yield* session.subscribe(CdpServiceWorker.workerVersionUpdated)
+                yield* CdpServiceWorker.stopWorker({ versionId }).pipe(Protocol.on(session))
+                assert.isTrue(Option.isSome(yield* reaches(stopped, "stopped")), "the worker never stopped")
+
+                const running = yield* session.subscribe(CdpServiceWorker.workerVersionUpdated)
+                yield* CdpServiceWorker.startWorker({ scopeURL }).pipe(Protocol.on(session))
+                assert.isTrue(Option.isSome(yield* reaches(running, "running")), "the restarted worker never ran")
+                assert.strictEqual(yield* fromServiceWorker(page, "/data"), "ok:network")
+                assert.strictEqual(yield* fromServiceWorker(page, "/routed"), "ok:routed")
+                // The stopped worker's realm went with it, and the restarted one evaluates
+                const workers = yield* page.context.workers
+                assert.strictEqual(workers.length, 1)
+                assert.isTrue(yield* workers[0]!.evaluate(() => (self as unknown as { imported: boolean }).imported))
+              }).pipe(
+                Effect.provide(
+                  Chromium.layer({
+                    executablePath: chromium.executable,
+                    userDataDir,
+                    args: ["--remote-debugging-port=0"]
+                  }).pipe(Layer.provide(NodeServices.layer))
+                ),
+                Effect.scoped
+              )
+            }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeSocket.layerWebSocketConstructor))),
           timeout
         )
       }

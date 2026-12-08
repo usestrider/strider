@@ -35,8 +35,10 @@ const LikeAUser = Chromium.layer({
 
 - Arguments, in order: the launch profile's switches, `--headless` and a `--blink-settings` for a fine pointer with
   hover (unless [`headless: false`](/docs/installation#backends)), your `args`,
-  `--remote-debugging-pipe`, `--user-data-dir` with a temporary profile, `about:blank`. Strider talks over the pipe,
-  with no message size limit and no debugging port, which [the raw protocol](#the-raw-protocol) needs.
+  `--remote-debugging-pipe`, `--user-data-dir` with a temporary profile, and last `--no-startup-window`, so the
+  browser starts with no page. With [`startupWindow: true`](/docs/browsers/performance#chromiums-startup-window), the
+  last is `about:blank` instead, the startup window's first tab. Strider talks over the pipe, with no message size
+  limit and no debugging port, which [the raw protocol](#the-raw-protocol) needs.
 - Headless Chromium has no pointing device, so the `--blink-settings` makes a page match `(hover: hover)` and
   `(pointer: fine)`, as it does with a mouse. A `--blink-settings` in your `args` replaces it.
 - Don't put a URL in `args`: headless Chromium opens one page only.
@@ -121,7 +123,9 @@ const SharedChrome = Layer.unwrap(Effect.gen(function*() {
 })).pipe(Layer.provide(NodeSocket.layerWebSocketConstructor))
 ```
 
-- An HTTP endpoint is read for its WebSocket at `/json/version`. `headers` go with both requests.
+- An HTTP endpoint is read for its WebSocket at `/json/version`, added to the endpoint's path and keeping its
+  query, so `http://host/browser?token=…` is read at `/browser/json/version?token=…`. `headers` go with both
+  requests.
 - That lookup follows the environment's proxy: `HTTP_PROXY` for an `http:` endpoint, `HTTPS_PROXY` for an `https:`
   one through a `CONNECT` tunnel, and the lower-case names first. Hosts `NO_PROXY` lists are asked directly. The
   WebSocket itself is connected to directly.

@@ -127,8 +127,10 @@ const readiness = (
     // Loaded again after it was complete: `document.open()` replaced its tree (probe 17)
     document.generation++
     document.complete = false
+    document.interactive = false
     state.buffer.emit({ _tag: "DocumentOpened", document: document.id, generation: document.generation })
   }
+  if (readiness === "interactive") document.interactive = true
   if (readiness === "complete") {
     document.complete = true
     // A reload past the cache holds it until its document has loaded, with every frame the page created as it did
@@ -603,14 +605,16 @@ export const traverse = Effect.fnUntraced(function*(state: State, id: L1Target.N
   let replied = false
   // The reply comes once the traversal is done. One still in flight then, with a new main-world realm and
   // no commit, restored its document from the back/forward cache, which Firefox reports no other way. It may
-  // not even have started one (Firefox 158, leaving its JSON viewer): then the realm says where it is.
+  // not even have started one (Firefox 158, leaving its JSON viewer). Either way the realm's `location.href`
+  // says where it is: the URL Firefox announces a restore at is the history entry's original one, before any
+  // redirect, not the restored document's (Firefox 158.0).
   const evidence = "bidi:browsingContext.traverseHistory replied with a new realm and no commit"
-  const restore = (entry: NavigationEntry, realm: RealmEntry) => {
-    const from = navigable.past.get(entry.url)
+  const restore = (entry: NavigationEntry, realm: RealmEntry, url: string) => {
+    const from = navigable.past.get(url)
     const document = commit(
       state,
       navigable,
-      entry.url,
+      url,
       realm.origin,
       from === undefined
         ? { _tag: "Navigation", navigation: entry.id }
@@ -639,13 +643,6 @@ export const traverse = Effect.fnUntraced(function*(state: State, id: L1Target.N
     navigable.restoring === restoration && !navigable.removed && !realm.ended && pendingRealm() === realm
   const complete = Effect.fnUntraced(function*(realm: RealmEntry) {
     if (!valid(realm)) return
-    const entry = [...navigable.navigations.values()].find((pending) => pending.id === navigation)
-    if (entry !== undefined) {
-      yield* state.buffer.run(() => {
-        if (valid(realm) && !entry.ended) restore(entry, realm)
-      })
-      return
-    }
     const href = yield* state.send(Script.evaluate({
       expression: "location.href",
       target: { realm: realm.bidi },
@@ -662,14 +659,15 @@ export const traverse = Effect.fnUntraced(function*(state: State, id: L1Target.N
         cancelRestoration(navigable)
         return
       }
-      const index = navigable.expected.list.findIndex((expected) => expected.id === navigation)
-      if (index < 0) {
-        const announced = [...navigable.navigations.values()].find((pending) => pending.id === navigation)
-        if (announced !== undefined && !announced.ended) restore(announced, realm)
+      const announced = [...navigable.navigations.values()].find((pending) => pending.id === navigation)
+      if (announced !== undefined) {
+        if (!announced.ended) restore(announced, realm, href)
         return
       }
+      const index = navigable.expected.list.findIndex((expected) => expected.id === navigation)
+      if (index < 0) return
       const [taken] = navigable.expected.list.splice(index, 1)
-      restore(startNavigation(state, navigable, `restored:${navigation}`, href, "traversal", false, taken), realm)
+      restore(startNavigation(state, navigable, `restored:${navigation}`, href, "traversal", false, taken), realm, href)
     })
   })
   // Install before sending: newer commands and events can invalidate this record while the reply

@@ -57,6 +57,8 @@ const mouseCommand = (
     button: event.type === "move" ? heldButton(event.buttons) : event.button,
     buttons: event.buttons,
     clickCount: event.clickCount,
+    // A mouse has no pressure sensor, so its pointer events report 0.5 while a button is held and 0 otherwise
+    force: event.buttons !== 0 ? 0.5 : 0,
     modifiers: modifierBits(event.modifiers)
   })
 

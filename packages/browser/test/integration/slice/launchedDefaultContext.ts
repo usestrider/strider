@@ -7,7 +7,7 @@
  * shows the options for the browser's process: the environment it starts with, and where its temporary profile is.
  */
 import { assert, describe, it, layer } from "@effect/vitest"
-import { Browser, Download, Expect, type Page, Popup, UserContext } from "@usestrider/browser"
+import { Browser, Deadline, Download, Expect, type Page, Popup, UserContext } from "@usestrider/browser"
 import * as Context from "effect/Context"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
@@ -267,6 +267,12 @@ export const launchedDefaultContext = (
             const before = site.proxied.length
             assert.strictEqual(yield* load(each, "http://proxied.test/"), "proxied")
             assert.include(site.proxied.slice(before), "http://proxied.test/")
+            // A link-local address isn't loopback, so it goes through the proxy too
+            assert.strictEqual(
+              yield* load(each, "http://169.254.3.4/link-local").pipe(Deadline.within("5 seconds")),
+              "proxied"
+            )
+            assert.include(site.proxied.slice(before), "http://169.254.3.4/link-local")
             // A bypassed host and loopback go direct: the first has no address, and the second is the site
             assert.isUndefined(yield* load(each, "http://bypassed.test/"))
             assert.strictEqual(yield* load(each, `${site.origin}/`), "hello")

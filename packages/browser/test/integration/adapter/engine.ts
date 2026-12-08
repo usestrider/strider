@@ -3651,14 +3651,15 @@ document.getElementById("outer").attachShadow({ mode: "open" }).innerHTML =
           Effect.gen(function*() {
             const { send, adapter, page } = yield* open(
               backend,
-              `<label id="label" for="field">Date</label>
+              // aria-disabled disables only an element whose role supports it, so the label's part is a group
+              `<label for="field"><span id="part" role="group">Date</span></label>
 <input id="field" type="date" value="2026-01-01"
-  onfocus="document.getElementById('label').setAttribute('aria-disabled', 'true')">`
+  onfocus="document.getElementById('part').setAttribute('aria-disabled', 'true')">`
             )
             yield* adapter.activatePage(page)
             const response = yield* send({
               op: "act",
-              steps: [{ _tag: "Css", selector: "#label" }],
+              steps: [{ _tag: "Css", selector: "#part" }],
               checks: { ...all, editable: true, inViewport: false, stable: 0, receivesPointer: false },
               cap: 1000,
               action: { _tag: "Fill", value: "2026-02-02" },
@@ -3672,7 +3673,7 @@ document.getElementById("outer").attachShadow({ mode: "open" }).innerHTML =
             })
             const disabled = yield* send({
               op: "read",
-              steps: [{ _tag: "Css", selector: "#label" }],
+              steps: [{ _tag: "Css", selector: "#part" }],
               read: { _tag: "Attribute", name: "aria-disabled" }
             })
             assert.deepStrictEqual(disabled, { _tag: "Read", value: "true" })
