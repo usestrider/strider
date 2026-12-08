@@ -230,9 +230,52 @@ export const Method = Schema.Literals(
 )
 
 /**
+ * One header field as the browser reported it: its name, in the case reported, and its value.
+ *
+ * **Details**
+ *
+ * A request's or response's `headerFields` lists them in the order and grouping the browser reports, a value it
+ * joined with a newline split into a field per line. A browser can report a field sent more than once as one
+ * value already joined with `, `, which is then one `HeaderField`.
+ *
+ * **Example** (Listing the cookies a response set)
+ *
+ * ```ts import.meta.vitest
+ * import { NetworkResponse, Page } from "@usestrider/browser"
+ * import { Effect } from "effect"
+ *
+ * const cookiesSet = Effect.fn("cookiesSet")(function*(page: Page.Page) {
+ *   const document = yield* NetworkResponse.next(page, { url: "https://example.com/" })
+ *   yield* page.goto("https://example.com/")
+ *   const { headerFields } = yield* document
+ *   return headerFields.filter(({ name }) => name.toLowerCase() === "set-cookie").map((
+ *     { value }
+ *   ) => value)
+ * })
+ * ```
+ *
+ * @stability unstable
+ * @category models
+ * @since 0.1.0
+ */
+export class HeaderField extends Schema.Class<HeaderField>("@usestrider/browser/NetworkRequest/HeaderField")({
+  name: Schema.String,
+  value: Schema.String
+}) {}
+
+/**
  * One redirect hop of a request.
  *
  * **Details**
+ *
+ * `headerFields` lists the header fields in the order and grouping the browser reports, names in the case
+ * reported, a value the browser joined with a newline split into a field per line. Firefox and WebKit can report
+ * a field sent more than once as one value already joined with `, `, which stays one field. `headers` is the same
+ * fields as one value per lower-cased name: a name's values joined in order, with a newline for `Set-Cookie`,
+ * whose values can hold commas, and with `, ` otherwise.
+ *
+ * `url` is the URL the request was sent to, without a fragment, which is never sent: a navigation to
+ * `https://example.com/docs#intro` requests `https://example.com/docs`. The page's URL keeps the fragment.
  *
  * `initiator` is what made the request, and `cause` how it started, `None` where the browser reported nothing: a
  * request a route paused on Chromium before Chromium reported it has none.
@@ -272,6 +315,7 @@ export class NetworkRequest extends Schema.Class<NetworkRequest>("@usestrider/br
   method: Method,
   url: Url.Url,
   headers: Schema.Headers,
+  headerFields: Schema.Array(HeaderField),
   resourceType: ResourceType,
   initiator: Initiator,
   cause: Schema.Option(Cause),
@@ -282,7 +326,7 @@ export class NetworkRequest extends Schema.Class<NetworkRequest>("@usestrider/br
     const preset = Context.get(context, Diagnostics.CurrentPreset)
     const url = (value: Url.Url) => Redaction.url(value, preset)
     return {
-      ...Redaction.withUrl("NetworkRequest", this, context),
+      ...Redaction.withHeaderFields("NetworkRequest", this, context),
       // The document and scripts that started it carry URLs too
       cause: Option.map(this.cause, (cause): unknown =>
         cause._tag === "Parser"
@@ -543,7 +587,8 @@ export const toHttpClientRequest = (request: NetworkRequest): HttpClientRequest.
  * - A request's `headers` are the ones its event gives, which on Chromium and WebKit leave out what the network
  *   adds, such as `Cookie`. On Chromium this can wait for response or redirect information even after the extra
  *   headers arrive, so they cannot be confused with another redirect hop's headers. On WebKit it waits for the
- *   response. On Firefox it returns at once. The operation's deadline bounds the wait.
+ *   response. On Firefox, whose request event leaves out `Priority`, it waits for the response or the failure. The
+ *   operation's deadline bounds the wait.
  * - If the request finishes, fails, is canceled, is evicted from retention, or loses its frame, worker, context, page,
  *   or browser connection before its sent headers are known, this
  *   returns the available sent headers, or the request event's headers if none were reported. Those can omit
@@ -749,6 +794,12 @@ export class Failure extends Schema.Class<Failure>("@usestrider/browser/NetworkR
  *
  * `request` is the request as it was delivered, so `failure`, `timing`, `sizes`, and `response` accept it. Each
  * redirect hop finishes on its own.
+ *
+ * **Gotchas**
+ *
+ * On Chromium, a page's document request whose response has an error status and an empty body, such as a bare 404,
+ * doesn't finish: it fails with `net::ERR_HTTP_RESPONSE_CODE_FAILURE`, though the navigation commits with that
+ * response.
  *
  * **Example** (Reading where a finished request went)
  *
@@ -1002,8 +1053,8 @@ export class RequestError
  * | Field | Chromium | Firefox | Stock WebKit |
  * | --- | --- | --- | --- |
  * | Request headers/body | None | None | Native sent bytes |
- * | Response headers | None | Native headers | Native headers |
- * | Response body | None | Native encoded size | Decoded size where not content-coded; received body where content-coded over HTTP/1.x unchunked; else None |
+ * | Response headers | Received headers over HTTP/1.x, with any interim 103 response's; else None | Native headers | Native headers |
+ * | Response body | Decoded size where not content-coded; total less headers where content-coded over HTTP/1.x unchunked; else None | Native encoded size | Decoded size where not content-coded; received body where content-coded over HTTP/1.x unchunked; else None |
  * | Encoded entity | None | Native encoded size | None |
  * | Decoded entity | Native chunks on completion | None | Native decoded size |
  * | Response total | Native total | Native total | Native headers plus received body, framing included |
@@ -1011,12 +1062,13 @@ export class RequestError
  * Firefox decoded size is unavailable because the browser reports zero for nonempty bodies. Stock WebKit counts a
  * received body only with its framing, so its response body is its decoded size where the response has no content
  * coding, on any protocol; where it has one, the received count over HTTP/1.x without chunking, and `None` when
- * chunked or over HTTP/2 or HTTP/3.
+ * chunked or over HTTP/2 or HTTP/3. Chromium counts a response's headers only over HTTP/1.x, and the rest of its
+ * total, framing included, is the body: so its response body follows the same rule, taking a content-coded body as
+ * the total less its headers. After an interim 103 response, Chromium's header count includes that response's
+ * header block too, so the body, the total less the headers, stays exact.
  * Sums and differences require valid counts from the same completed network hop. Cache,
  * revalidation, routed responses, and uncollected worker requests can leave every field unavailable.
- * Chromium returns `None` for every size field when `loadingFinished` arrives before
- * `responseReceivedExtraInfo`, which is common for images.
- * Stock WebKit's received `Transfer-Encoding` and `Content-Encoding` headers and its native protocol select
+ * Chromium's and stock WebKit's received `Transfer-Encoding` and `Content-Encoding` headers and native protocol select
  * which native count is the response body; no size is estimated from header objects, Content-Length, or downloaded bodies.
  *
  * @stability unstable
@@ -1042,8 +1094,7 @@ export class Sizes extends Schema.Class<Sizes>("@usestrider/browser/NetworkReque
  * This setting is independent of timings and body capture. Final body and transfer totals appear
  * only after successful completion. Failure preserves earlier evidence without inventing final totals.
  * Missing counts prove neither failure nor completion. Redirect hops never share size observations;
- * Chromium and stock WebKit redirect totals are unavailable. On Chromium, `loadingFinished` before
- * `responseReceivedExtraInfo` leaves all sizes `None`; this ordering is common for images.
+ * Chromium and stock WebKit redirect totals are unavailable.
  *
  * Reads require the original request instance in the bounded 1000-hop index and live page/context,
  * frame/worker, and browser owners. Copied, decoded, evicted, and foreign requests refuse with
@@ -1243,7 +1294,9 @@ export const end = (
  * **Details**
  *
  * Returns `None` for a live request still in flight or one that finished successfully, including HTTP 404/503
- * responses and redirect hops. A failed transfer can have received response headers before failing.
+ * responses and redirect hops. On Chromium, a page's document request whose response has an error status and an
+ * empty body fails with `net::ERR_HTTP_RESPONSE_CODE_FAILURE`, though the navigation commits with that response. A
+ * failed transfer can have received response headers before failing.
  * `Some` preserves the failure text and cancellation evidence; it does not classify HTTP status codes.
  *
  * Pass the original request observation and its page or context. The bounded index keeps at most 1000 hops

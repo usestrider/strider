@@ -10,11 +10,12 @@ import * as NetworkRequest from "../../NetworkRequest.ts"
 import * as NetworkResponse from "../../NetworkResponse.ts"
 import * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
+import * as HeaderFields from "../headerFields.ts"
 import * as Sizes from "../requestSizes.ts"
 import * as Timing from "../requestTiming.ts"
 import * as Urls from "../urls.ts"
 import * as Carry from "./carry.ts"
-import { bytesOf, headersOf, resourceType } from "./mapping.ts"
+import { bytesOf, fieldsOf, headersOf, resourceType } from "./mapping.ts"
 import { continued, pause, requestSnapshot } from "./obligations.ts"
 import { type Event, navigableOf, placement, type RequestEntry, type State } from "./state.ts"
 import { endNavigation, startNavigation } from "./tree.ts"
@@ -36,6 +37,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         const previous = request.finished
         request.finished = Deferred.makeUnsafe()
         request.terminalRedirect = false
+        request.fulfilled = false
         request.redirects = params.redirectCount
         request.hop = state.ids.hop(request.id, request.redirects)
         request.wallTime = Kit.wallTime(params.timestamp)
@@ -101,8 +103,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       const snapshot = new NetworkRequest.NetworkRequest({
         hop: request.hop,
         method: Kit.methodOf(data.method),
-        url: Urls.reported(data.url),
-        headers: headersOf(data.headers),
+        url: Urls.reportedSent(data.url),
+        ...HeaderFields.of(fieldsOf(data.headers)),
         resourceType: resourceType(data),
         initiator: navigable === undefined
           ? { _tag: "Unattributed" }
@@ -115,8 +117,6 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       if (request.navigable?.context.requestTiming) {
         state.buffer.emit({ _tag: "HopTiming", hop: request.hop, timing: Timing.bidi(data.timings, false) })
       }
-      // The headers the request event gives are the ones sent, cookies included
-      state.buffer.emit({ _tag: "HopHeaders", hop: snapshot.hop, phase: "request", headers: snapshot.headers })
       if (params.isBlocked) pause(state, params, "request", snapshot, Option.none())
     })
     .on(Network.responseStarted, (params, { state }) => {
@@ -137,18 +137,19 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       if (request.navigable?.context.requestTiming) {
         state.buffer.emit({ _tag: "HopTiming", hop: request.hop, timing: Timing.bidi(params.request.timings, false) })
       }
+      sent(state, request, params)
       request.terminalRedirect = [301, 302, 303, 307, 308].includes(params.response.status) &&
         headersOf(params.response.headers)["location"] === undefined
       if (request.navigation !== undefined) request.navigation.status = params.response.status
       const response = new NetworkResponse.NetworkResponse({
         hop: request.hop,
-        url: Urls.reported(params.response.url),
+        url: Urls.reportedSent(params.response.url),
         status: Math.min(599, Math.max(100, params.response.status || 200)) as NetworkResponse.StatusCode,
         statusText: params.response.statusText,
         httpVersion: Option.fromUndefinedOr(params.response.protocol || undefined),
         serverAddress: Option.none(),
         securityDetails: Option.none(),
-        headers: headersOf(params.response.headers),
+        ...HeaderFields.of(fieldsOf(params.response.headers)),
         // BiDi says only whether the network served it: Firefox's fromCache is true for a service
         // worker's response too
         servedBy: request.fulfilled ? "route" : params.response.fromCache ? "cacheOrServiceWorker" : "network",
@@ -195,6 +196,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         ?.proxyAttempts?.delete(params.request.request)
       const request = state.requests.get(params.request.request)
       if (request === undefined) return
+      sent(state, request, params)
       state.buffer.emit({
         _tag: "RequestFailed",
         hop: request.hop,
@@ -230,6 +232,25 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         )
       }
     })
+
+/**
+ * The headers a hop sent, from a response's or a failure's event: Firefox's request event gives them before its
+ * HTTP layer adds `Priority`, and these later events carry the set it sent. A response a route fulfilled was never
+ * sent, so its hop ends without them and gives the request event's headers.
+ */
+const sent = (
+  state: State,
+  request: RequestEntry,
+  params: { readonly redirectCount: number; readonly request: Network.RequestData }
+) => {
+  if (request.fulfilled) return
+  state.buffer.emit({
+    _tag: "HopHeaders",
+    hop: state.ids.hop(request.id, params.redirectCount),
+    phase: "request",
+    fields: fieldsOf(params.request.headers)
+  })
+}
 
 // ── Bodies ────────────────────────────────────────────────────────────────────────────────────────────────
 

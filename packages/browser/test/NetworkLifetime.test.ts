@@ -21,6 +21,7 @@ const request = (id: number, initiator: NetworkRequest.Initiator) =>
     hop: `request-${id}.0` as NetworkRequest.HopId,
     method: "GET",
     url: "https://example.com/" as Url.Url,
+    headerFields: [],
     headers: Headers.fromInput({ "x-snapshot": "yes" }),
     resourceType: "fetch",
     cause: Option.none(),
@@ -171,6 +172,7 @@ const responseFixture = Effect.gen(function*() {
     httpVersion: Option.none(),
     serverAddress: Option.none(),
     securityDetails: Option.none(),
+    headerFields: [],
     headers: Headers.empty,
     servedBy: "network",
     at: sent.at

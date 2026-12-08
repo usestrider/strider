@@ -19,6 +19,9 @@
  *   and a cookie with no `=` has the name `""`. A response's `bodySize` is its body as sent, content-coded,
  *   without transfer framing, and `_transferSize` the whole response as received: the hop's end's counts, by
  *   `requestSizes.ts`'s rules, and -1 where the backend has none; `compression` follows from the body's. The creator's version is the package's, generated into `version.ts`.
+ * - **Minimal detail** keeps what a timeline needs: it leaves out headers, cookies, `postData`, timings, pages,
+ *   the server's address and TLS details, and sizes: both `bodySize`s are -1, and neither `_transferSize` nor
+ *   `compression` is written. A body's `content.size` stays.
  * - **Files.** With `content: "attach"`, a body that isn't embedded, and a WebSocket's frames, one message a line
  *   of a `.jsonl` file, are files an entry names by `_file`: in the zip beside `har.har`, or in `resourcesDir`,
  *   named relative to the HAR's directory, `/`-separated.
@@ -49,6 +52,7 @@ import * as BrowserClock from "./browserClock.ts"
 import * as Events from "./events.ts"
 import type * as Handles from "./handles.ts"
 import type * as HarLog from "./harLog.ts"
+import * as HeaderFields from "./headerFields.ts"
 import type * as Model from "./model.ts"
 import * as Operation from "./operation.ts"
 import * as Recordings from "./recordings.ts"
@@ -308,23 +312,24 @@ const nameAndValue = (pair: string): { readonly name: string; readonly value: st
   return at < 0 ? { name: "", value: pair } : { name: pair.slice(0, at), value: pair.slice(at + 1) }
 }
 
-/** Headers as HAR lists them, a repeated one once per value, with secrets redacted. */
+/** Header fields as HAR lists them, in order, names lower case, a repeated one once per value, secrets redacted. */
 const headersOf = (
-  headers: Readonly<Record<string, string | undefined>>,
+  fields: ReadonlyArray<HeaderFields.Field>,
   writing: Writing
 ): Array<typeof HarLog.NameValue.Type> =>
-  Object.entries(headers).flatMap(([name, joined]) =>
-    (joined ?? "").split("\n").map((value) => ({
-      name,
-      value: isAuthorization(name) && !writing.include.has("authorizationHeaders")
+  fields.map(({ name, value }) => {
+    const lower = name.toLowerCase()
+    return {
+      name: lower,
+      value: isAuthorization(lower) && !writing.include.has("authorizationHeaders")
         ? redacted
-        : name === "cookie"
+        : lower === "cookie"
         ? value.split(/;\s*/).map((pair) => cookiePair(pair, writing)).join("; ")
-        : name === "set-cookie"
+        : lower === "set-cookie"
         ? [cookiePair(value.split(";")[0]!, writing), ...value.split(";").slice(1)].join(";")
         : value
-    }))
-  )
+    }
+  })
 
 /** The cookies a request sent, from its `Cookie` header. */
 const requestCookies = (
@@ -347,11 +352,13 @@ const latestDate = 8.64e15
  * milliseconds, and wins over an `Expires`, as RFC 6265 has it; one of 0 or less is the earliest time there is.
  */
 const responseCookies = (
-  headers: Readonly<Record<string, string | undefined>>,
+  fields: ReadonlyArray<HeaderFields.Field>,
   writing: Writing,
   receivedAt: number
 ): Array<typeof HarLog.Cookie.Type> =>
-  (headers["set-cookie"] ?? "").split("\n").filter((line) => line.trim() !== "").map((line) => {
+  fields.filter((field) => field.name.toLowerCase() === "set-cookie" && field.value.trim() !== "").map(({
+    value: line
+  }) => {
     const [pair, ...attributes] = line.split(";").map((part) => part.trim())
     const { name, value } = nameAndValue(pair!)
     const cookie: Types.Mutable<typeof HarLog.Cookie.Type> = {
@@ -489,11 +496,13 @@ export const entryOf = (
   // The headers as the network sent and received them, where the backend reports them apart (CDP's ExtraInfo)
   const sent = Option.flatMap(received_, (state) => state.sent)
   const received = Option.flatMap(received_, (state) => state.received)
-  const requestHeaders = Option.getOrElse(sent, () => request.headers) as Readonly<Record<string, string>>
-  const responseHeaders: Readonly<Record<string, string | undefined>> = Option.match(response, {
-    onNone: () => ({}),
-    onSome: (response) => Option.getOrElse(received, () => response.headers) as Readonly<Record<string, string>>
+  const requestFields = Option.getOrElse(sent, () => request.headerFields)
+  const responseFields = Option.match(response, {
+    onNone: () => [],
+    onSome: (response) => Option.getOrElse(received, () => response.headerFields)
   })
+  const requestHeaders = HeaderFields.headersOf(requestFields) as Readonly<Record<string, string>>
+  const responseHeaders: Readonly<Record<string, string | undefined>> = HeaderFields.headersOf(responseFields)
   const finished = Option.flatMap(end, (end) => end._tag === "Finished" ? Option.some(end) : Option.none())
   const bodyBytes = Option.flatMap(finished, (end) => end.bodyBytes)
   const endedAt = Option.flatMap(end, (end) => end._tag === "Forgotten" ? Option.none() : Option.some(end.at))
@@ -535,7 +544,10 @@ export const entryOf = (
     mimeType
   }
   // HAR's `compression` is the bytes decoding saved, known where the body and its transferred size both are
-  if (Option.isSome(recorded.body) && Option.isSome(bodyBytes) && recorded.body.value.length >= bodyBytes.value) {
+  if (
+    !minimal && Option.isSome(recorded.body) && Option.isSome(bodyBytes) &&
+    recorded.body.value.length >= bodyBytes.value
+  ) {
     content.compression = recorded.body.value.length - bodyBytes.value
   }
   let file = Option.none<{ path: string; content: Uint8Array }>()
@@ -590,12 +602,12 @@ export const entryOf = (
       url: urlOf(request.url, writing),
       httpVersion,
       cookies: minimal ? [] : requestCookies(requestHeaders, writing),
-      headers: minimal ? [] : headersOf(requestHeaders, writing),
+      headers: minimal ? [] : headersOf(requestFields, writing),
       queryString: queryOf(request.url),
       ...(Option.isSome(sentBody) ? { postData: sentBody.value.postData } : {}),
       headersSize: -1,
-      // 0 for a request that sent no body, and -1 where its body wasn't read
-      bodySize: Option.match(recorded.requestBody, {
+      // 0 for a request that sent no body, and -1 where its body wasn't read or the HAR is minimal
+      bodySize: minimal ? -1 : Option.match(recorded.requestBody, {
         onNone: () => -1,
         onSome: (body) => Option.match(body, { onNone: () => 0, onSome: (body) => body.length })
       })
@@ -605,19 +617,21 @@ export const entryOf = (
       statusText: Option.match(response, { onNone: () => "", onSome: (response) => response.statusText }),
       httpVersion,
       cookies: minimal ? [] : responseCookies(
-        responseHeaders,
+        responseFields,
         writing,
         clock.wall + ((Option.isSome(response) ? response.value.at : request.at) - clock.monotonic) / 1e6
       ),
-      headers: minimal ? [] : headersOf(responseHeaders, writing),
+      headers: minimal ? [] : headersOf(responseFields, writing),
       content,
       redirectURL: status >= 300 && status < 400 ? (responseHeaders.location ?? "") : "",
       headersSize: -1,
-      bodySize: Option.getOrElse(bodyBytes, () => -1),
-      _transferSize: Option.getOrElse(
-        Option.flatMap(finished, (end) => end.transferBytes),
-        () => -1
-      ),
+      bodySize: minimal ? -1 : Option.getOrElse(bodyBytes, () => -1),
+      ...(minimal ? {} : {
+        _transferSize: Option.getOrElse(
+          Option.flatMap(finished, (end) => end.transferBytes),
+          () => -1
+        )
+      }),
       ...(Option.isSome(end) && end.value._tag === "Failed" ? { _failureText: end.value.error } : {})
     },
     cache: {},

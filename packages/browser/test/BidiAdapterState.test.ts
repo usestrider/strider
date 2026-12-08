@@ -39,6 +39,7 @@ import * as BidiWire from "../src/internal/bidiWire.ts"
 import * as BrowserClock from "../src/internal/browserClock.ts"
 import * as Fold from "../src/internal/fold.ts"
 import * as ProtocolClient from "../src/internal/protocolClient.ts"
+import * as WorldNames from "../src/internal/worldNames.ts"
 import type * as MonotonicInstant from "../src/MonotonicInstant.ts"
 import * as Request from "../src/NetworkRequest.ts"
 import type * as PageNavigation from "../src/PageNavigation.ts"
@@ -49,6 +50,7 @@ import { harness as webSocketHarness } from "./utils/WebSocketHostHarness.ts"
 
 const control: ProtocolClient.FoldControl = {
   sync: () => {},
+  settled: () => Effect.void,
   session: () => undefined,
   received: () => undefined,
   run: (effect) => effect
@@ -88,13 +90,27 @@ const withPage = Effect.fnUntraced(function*(
   const buffer = yield* Kit.makeFactBuffer((fact) => Effect.sync(() => void facts.push(fact)))
   buffer.connect(control)
   const { root, sent, commands } = session(replies, failures)
+  // The page's first document asks its readiness as it's added: answered here, still loading, before the case's
+  // own session takes the commands
+  const asked = yield* Deferred.make<void>()
+  const setup = {
+    key: undefined,
+    send: () =>
+      Effect.as(Deferred.succeed(asked, undefined), {
+        type: "success",
+        realm: "R0",
+        result: { type: "string", value: "loading" }
+      }),
+    drainObserved: Effect.void
+  } as unknown as ProtocolClient.Session
+  let setupDone = false
   const state = State.make({
     cleanupScope: yield* Effect.scope,
     connect: { sink: () => Effect.void, ownership: "launched" },
     ids: Kit.makeIds(),
     buffer,
     control,
-    root: () => protocolRoot ?? root
+    root: () => setupDone ? protocolRoot ?? root : setup
   })
   const page = Tree.addNavigable(state, {
     context: "C1" as BrowsingContext.BrowsingContext,
@@ -102,6 +118,9 @@ const withPage = Effect.fnUntraced(function*(
     originalOpener: null,
     url: "about:blank"
   }, false)!
+  yield* buffer.flush
+  yield* Deferred.await(asked)
+  setupDone = true
   const document = page.document!
   const realm: State.RealmEntry = {
     id: state.ids.realm(),
@@ -292,7 +311,11 @@ describe("BidiAdapter state", () => {
       })
       const { commands, state } = world
       Windows.of(state).pages.set("C1", undefined)
-      yield* Contexts.closePage(state, world.page.id, { runBeforeUnload: false })
+      // The close waits for the blank tab's creation, and then for its own reply
+      const page = yield* Effect.forkChild(
+        Contexts.closePage(state, world.page.id, { runBeforeUnload: false }),
+        { startImmediately: true }
+      )
       yield* Deferred.await(requested)
       const closing = yield* Effect.forkChild(Windows.closeAll(state))
       yield* Effect.yieldNow
@@ -304,7 +327,26 @@ describe("BidiAdapter state", () => {
       assert.notInclude(closed(), "blank")
       yield* Deferred.succeed(answer, undefined)
       yield* Fiber.join(closing)
+      yield* Fiber.join(page)
       assert.include(closed(), "blank", "the blank tab created during the disconnect must close")
+    }))
+
+  it.effect("returns from a close without the beforeunload prompt once the browser answers it", () =>
+    Effect.gen(function*() {
+      const requested = yield* Deferred.make<void>()
+      const answer = yield* Deferred.make<void>()
+      const world = yield* withPage({
+        "browsingContext.close": Deferred.succeed(requested, undefined).pipe(Effect.andThen(Deferred.await(answer)))
+      })
+      const closing = yield* Effect.forkChild(
+        Contexts.closePage(world.state, world.page.id, { runBeforeUnload: false }),
+        { startImmediately: true }
+      )
+      yield* Deferred.await(requested)
+      yield* Effect.yieldNow
+      assert.isUndefined(closing.pollUnsafe(), "the close returned before the browser answered it")
+      yield* Deferred.succeed(answer, undefined)
+      yield* Fiber.join(closing)
     }))
 
   it.effect("keeps the active document usable after prospective realms are destroyed without commit", () =>
@@ -900,13 +942,14 @@ describe("BidiAdapter state", () => {
       Effect.gen(function*() {
         const entered = yield* Deferred.make<void>()
         const release = yield* Deferred.make<void>()
+        const url = "http://past.example/"
         const { facts, page, realm, state, sent } = yield* withPage({
           "browsingContext.traverseHistory": Effect.andThen(
             Deferred.succeed(entered, undefined),
             Deferred.await(release)
-          )
+          ),
+          "script.evaluate": { type: "success", realm: "R2", result: { type: "string", value: url } }
         })
-        const url = "http://past.example/"
         const from = page.document!.id
         page.past.set(url, from)
         const handlers = Evaluation.register(Navigation.register(Kit.handlers<State.Event>()))
@@ -915,7 +958,8 @@ describe("BidiAdapter state", () => {
         handlers.apply("browsingContext.navigationStarted", {
           context: page.bidi,
           navigation: "announced",
-          url,
+          // Firefox 158 announces a restore at the history entry's original URL, before its redirect
+          url: "http://requested.example/",
           timestamp: 1
         }, { state })
         handlers.apply("script.realmDestroyed", { realm: realm.bidi }, { state })
@@ -953,7 +997,8 @@ describe("BidiAdapter state", () => {
           facts.filter((fact) => fact._tag === "NavigationStarted" && fact.navigation === navigation.value),
           1
         )
-        assert.isFalse(sent.includes("script.evaluate"))
+        assert.strictEqual(page.document!.url, url)
+        assert.isTrue(sent.includes("script.evaluate"))
       }))
   }
 
@@ -4608,6 +4653,118 @@ describe("BidiAdapter state", () => {
     }))
 })
 
+it.effect("does not reuse a blank tab missing with its page from a rebuilt tree", () =>
+  Effect.gen(function*() {
+    const { page, state } = yield* withPage()
+    const windows = Windows.of(state)
+    // A reused window was closed while events were lost. The fresh tree has neither tab.
+    windows.pages.set(page.bidi, "blank")
+    windows.blanks.add("blank")
+    Tree.reconcile(state, { contexts: [] })
+    assert.isTrue(page.removed)
+    assert.isUndefined(Windows.take(state), "the next page must not reference a blank tab absent from the tree")
+  }))
+
+it.effect("keeps reusing a blank tab a rebuilt tree lists, though its page is missing", () =>
+  Effect.gen(function*() {
+    const { page, state } = yield* withPage()
+    const windows = Windows.of(state)
+    windows.pages.set(page.bidi, "blank")
+    windows.blanks.add("blank")
+    Tree.reconcile(state, {
+      contexts: [{
+        context: "blank" as BrowsingContext.BrowsingContext,
+        userContext: "default" as BrowsingContext.Info["userContext"],
+        originalOpener: null,
+        clientWindow: "window" as BrowsingContext.Info["clientWindow"],
+        url: "about:blank",
+        children: [],
+        parent: null
+      }]
+    })
+    assert.isTrue(page.removed)
+    assert.isFalse(state.navigables.has("blank"), "the blank tab stays hidden")
+    assert.strictEqual(Windows.take(state), "blank", "the window it keeps is idle")
+  }))
+
+it.effect("keeps a blank tab whose creation answered after the rebuilt tree was asked for", () =>
+  Effect.gen(function*() {
+    const { state } = yield* withPage()
+    const windows = Windows.of(state)
+    windows.blanks.add("blank")
+    windows.idle.push("blank")
+    Tree.reconcile(state, { contexts: [] }, new Set())
+    assert.isTrue(windows.blanks.has("blank"))
+    assert.strictEqual(Windows.take(state), "blank")
+  }))
+
+it.effect("forgets a page's window when its context's removal answers before the page's contextDestroyed", () =>
+  Effect.gen(function*() {
+    let state!: State.State
+    const handlers = Contexts.register(Kit.handlers<State.Event>())
+    const info = {
+      context: "alone" as BrowsingContext.BrowsingContext,
+      userContext: "removed" as BrowsingContext.Info["userContext"],
+      originalOpener: null,
+      clientWindow: "window" as BrowsingContext.Info["clientWindow"],
+      url: "about:blank",
+      children: null,
+      parent: null
+    }
+    const world = yield* withPage({
+      "browser.createUserContext": { userContext: "removed" },
+      "browsingContext.create": Effect.sync(() => {
+        handlers.apply("browsingContext.contextCreated", info, { state })
+        return { context: "alone" }
+      }),
+      // Firefox 158 answers before the page alone in its window reports its end, about 40 ms later
+      "browser.removeUserContext": {}
+    })
+    state = world.state
+    const id = yield* Contexts.createUserContext(state, { proxy: Option.none(), acceptInsecureCerts: false })
+    yield* Contexts.createPage(state, id)
+    assert.isTrue(Windows.of(state).pages.has("alone"), "the page is alone in a window Strider opened")
+    yield* Contexts.removeUserContext(state, id)
+    handlers.apply("browsingContext.contextDestroyed", info, { state })
+    assert.isFalse(state.navigables.has("alone"))
+    assert.isFalse(Windows.of(state).pages.has("alone"), "the removed page's window is still recorded")
+  }))
+
+it.effect("idles a reused window's blank tab when its page's context removal answers before the page's contextDestroyed", () =>
+  Effect.gen(function*() {
+    let state!: State.State
+    const handlers = Contexts.register(Kit.handlers<State.Event>())
+    const info = {
+      context: "reusing" as BrowsingContext.BrowsingContext,
+      userContext: "removed" as BrowsingContext.Info["userContext"],
+      originalOpener: null,
+      clientWindow: "window" as BrowsingContext.Info["clientWindow"],
+      url: "about:blank",
+      children: null,
+      parent: null
+    }
+    const world = yield* withPage({
+      "browser.createUserContext": { userContext: "removed" },
+      "browsingContext.create": Effect.sync(() => {
+        handlers.apply("browsingContext.contextCreated", info, { state })
+        return { context: "reusing" }
+      }),
+      "browser.removeUserContext": {}
+    })
+    state = world.state
+    // An idle window, kept by its blank tab, which the page reuses
+    Windows.of(state).blanks.add("blank")
+    Windows.of(state).idle.push("blank")
+    const id = yield* Contexts.createUserContext(state, { proxy: Option.none(), acceptInsecureCerts: false })
+    yield* Contexts.createPage(state, id)
+    assert.strictEqual(Windows.of(state).pages.get("reusing"), "blank", "the page reuses the idle window")
+    assert.deepStrictEqual(Windows.of(state).idle, [])
+    yield* Contexts.removeUserContext(state, id)
+    handlers.apply("browsingContext.contextDestroyed", info, { state })
+    assert.isFalse(Windows.of(state).pages.has("reusing"))
+    assert.deepStrictEqual(Windows.of(state).idle, ["blank"], "the window is idle again")
+  }))
+
 it.effect("removes a context's proxy auth interceptor and attempts, retaining only the browser-cache binding", () =>
   Effect.gen(function*() {
     const { state, commands } = yield* withPage({
@@ -5068,6 +5225,7 @@ describe("BiDi request body identity", () => {
         hop: entry.hop,
         method: "POST",
         url: "http://site.test/send" as Request.NetworkRequest["url"],
+        headerFields: [],
         headers: Headers.empty,
         resourceType: "fetch",
         cause: Option.none(),
@@ -5805,6 +5963,62 @@ it.effect("does not retain a preload removed before its reply timed out", () =>
     assert.deepStrictEqual(state.unconfirmedPreloads, [])
   }).pipe(Effect.provideServiceEffect(BrowserClock.CurrentClock, Effect.map(Clock.Clock, BrowserClock.fromClock))))
 
+describe("BiDi readiness of a context's first document", () => {
+  const settle = Effect.forEach(Array.from({ length: 20 }), () => Effect.yieldNow, { discard: true })
+  const readyState = (value: string) => ({ type: "success", realm: "PR", result: { type: "string", value } })
+
+  // Firefox sends no navigation or load events for a popup's initial about:blank, so its readiness is asked
+  const openPopup = Effect.fnUntraced(function*(answer: Effect.Effect<unknown>) {
+    const setup = yield* withPage({ "script.evaluate": answer })
+    const popup = Tree.addNavigable(setup.state, {
+      context: "C2" as BrowsingContext.BrowsingContext,
+      userContext: "default",
+      originalOpener: "C1",
+      url: "about:blank"
+    }, false)!
+    const document = popup.document!
+    const readiness = () =>
+      setup.facts.flatMap((fact) =>
+        fact._tag === "DocumentReadiness" && fact.document === document.id ? [fact.readiness] : []
+      )
+    yield* setup.state.buffer.flush
+    yield* settle
+    return { ...setup, popup, document, readiness }
+  })
+
+  it.effect("reports the readiness the document answers", () =>
+    Effect.gen(function*() {
+      const { commands, readiness, state } = yield* openPopup(Effect.succeed(readyState("complete")))
+      assert.deepStrictEqual(commands.map((command) => command.params), [{
+        expression: "document.readyState",
+        target: { context: "C2", sandbox: WorldNames.wire(state.worlds, "__strider_utility__") },
+        awaitPromise: false,
+        resultOwnership: "none"
+      }])
+      assert.deepStrictEqual(readiness(), ["interactive", "complete"])
+    }))
+
+  it.effect("drops an answer when a navigation started after it was asked", () =>
+    Effect.gen(function*() {
+      const gate = yield* Deferred.make<void>()
+      const { document, popup, readiness, state } = yield* openPopup(
+        Effect.as(Deferred.await(gate), readyState("complete"))
+      )
+      const handlers = Navigation.register(Kit.handlers<State.Event>())
+      handlers.apply("browsingContext.navigationStarted", {
+        context: popup.bidi,
+        navigation: "N1",
+        url: "http://next.example/",
+        timestamp: 1
+      }, { state })
+      yield* state.buffer.flush
+      yield* Deferred.succeed(gate, undefined)
+      yield* settle
+      assert.strictEqual(popup.document, document)
+      assert.deepStrictEqual(readiness(), [])
+    }))
+})
+
 describe("BiDi frame removal without contextDestroyed", () => {
   const evaluated = { type: "success", realm: "PR", result: { type: "number", value: 0 } }
   const tree = (children: ReadonlyArray<string>) => ({
@@ -5852,8 +6066,12 @@ describe("BiDi frame removal without contextDestroyed", () => {
         sandbox
       }, { state: setup.state })
     created("FR")
-    created("FS", "__strider_utility__")
+    created("FS", WorldNames.wire(setup.state.worlds, "__strider_utility__"))
     yield* setup.state.buffer.flush
+    // The frame's first document asks its readiness as it's added, which isn't the probe
+    yield* settle
+    setup.commands.length = 0
+    setup.sent.length = 0
     const destroyRealms = Effect.fnUntraced(function*() {
       handlers.apply("script.realmDestroyed", { realm: "FR" }, { state: setup.state })
       handlers.apply("script.realmDestroyed", { realm: "FS" }, { state: setup.state })
@@ -5877,7 +6095,7 @@ describe("BiDi frame removal without contextDestroyed", () => {
       ])
       assert.deepStrictEqual(commands[0]!.params, {
         expression: "0",
-        target: { context: "C1", sandbox: "__strider_utility__" },
+        target: { context: "C1", sandbox: WorldNames.wire(state.worlds, "__strider_utility__") },
         awaitPromise: false,
         resultOwnership: "none"
       })

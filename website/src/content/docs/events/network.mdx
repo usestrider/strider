@@ -217,6 +217,34 @@ const certificateExpiry = Effect.fn("certificateExpiry")(function*(page: Page.Pa
 })
 ```
 
+## Header fields
+
+`headers` holds one value per name, so a field sent more than once has its values joined: `Set-Cookie`'s with a
+newline, since a cookie can hold a comma, and every other name's with `, `. `headerFields` lists the fields
+themselves, a `name` and `value` each, as the browser reports them:
+
+```ts
+import { NetworkResponse, Page } from "@usestrider/browser"
+import { Effect } from "effect"
+
+const cookiesSet = Effect.fn("cookiesSet")(function*(page: Page.Page) {
+  const login = yield* NetworkResponse.next(page, {
+    url: "https://shop.example.com/login",
+    method: "POST"
+  })
+  yield* page.getByRole("button", { name: "Sign in" }).click()
+  const { headerFields } = yield* login
+  return headerFields.filter(({ name }) => name.toLowerCase() === "set-cookie").map((
+    { value }
+  ) => value)
+})
+```
+
+The order and grouping are the browser's. Chromium groups a name's fields by the case they were sent in, and
+Strider reads the order they arrived in from the response's header text over HTTP/1 only. Firefox and WebKit can
+report a field sent more than once as one value already joined with `, `, which stays one field; WebKit's
+`Set-Cookie` is split back into a field per cookie.
+
 ## Sent headers
 
 A request event's headers are what the browser reported on sending. Chromium and WebKit leave out some the network

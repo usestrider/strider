@@ -36,6 +36,7 @@ it.effect("dispatches storage tracking only to its context using the existing re
         hop: `${sequence++}.0` as NetworkRequest.HopId,
         method: "GET",
         url: "https://example.com/" as Url.Url,
+        headerFields: [],
         headers: Headers.empty,
         resourceType: "fetch",
         cause: Option.none(),
@@ -65,6 +66,7 @@ it.effect("dispatches storage tracking only to its context using the existing re
         },
         url: "https://example.com/" as Url.Url,
         origin: "https://example.com",
+        name: Option.none(),
         createdBy: { _tag: "Adopted" },
         replaced: Option.none(),
         evidence: "test"
@@ -166,6 +168,7 @@ it.effect("drops navigable origin bookkeeping on frame and page removal without 
         navigable,
         url: "https://example.com/" as Url.Url,
         origin: "https://example.com",
+        name: Option.none(),
         createdBy: { _tag: "Adopted" },
         replaced: Option.none(),
         evidence: "test"

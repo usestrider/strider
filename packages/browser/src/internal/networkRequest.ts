@@ -33,9 +33,18 @@ import type * as UserContext from "../UserContext.ts"
 import * as EventModule from "./eventModule.ts"
 import * as Filters from "./filters.ts"
 import * as Handles from "./handles.ts"
+import * as HeaderFields from "./headerFields.ts"
 import * as Operation from "./operation.ts"
 import * as Sizes from "./requestSizes.ts"
 import * as Timing from "./requestTiming.ts"
+
+/** What a filter asks of a request, in words. */
+const describe = (filter: NetworkRequest.Filter | undefined) =>
+  Filters.described([
+    Filters.describeUrl(filter?.url),
+    Filters.describeAmong("with method", filter?.method),
+    Filters.describeAmong("of type", filter?.resourceType)
+  ])
 
 const plain = EventModule.make<
   Page.ObservedPage | UserContext.ObservedUserContext,
@@ -45,6 +54,7 @@ const plain = EventModule.make<
 >({
   name: "NetworkRequest",
   noun: "a request",
+  describe: (filter) => describe(filter),
   prepare: (target, filter, operation) => {
     const channel = Handles.target(target).behind.entry.events.request
     const method = Filters.among<string>(filter?.method)
@@ -90,7 +100,10 @@ export const headersSent = (
       () => Option.some("The browser hadn't said which headers it sent by the deadline"),
       "waitingForEvent"
     )
-    return Option.getOrElse((yield* hop.state.get).sent, () => request.headers)
+    return Option.match((yield* hop.state.get).sent, {
+      onNone: () => request.headers,
+      onSome: HeaderFields.headersOf
+    })
   }).pipe(Operation.named("NetworkRequest.headersSent", { attributes: { "browser.hop.id": request.hop } }))
 
 export const history = plain.history
@@ -116,6 +129,7 @@ class Message extends Inspectable.Class
   readonly [HttpIncomingMessage.TypeId] = HttpIncomingMessage.TypeId
   readonly remoteAddress = Option.none<string>()
   readonly headers: Headers.Headers
+  readonly headerFields: ReadonlyArray<NetworkRequest.HeaderField>
   readonly text: Effect.Effect<string>
   readonly json: HttpIncomingMessage.HttpIncomingMessage<NetworkRequest.RequestError>["json"]
   readonly urlParamsBody: Effect.Effect<UrlParams.UrlParams>
@@ -128,6 +142,7 @@ class Message extends Inspectable.Class
   ) {
     super()
     this.headers = request.headers
+    this.headerFields = request.headerFields
     const bytes = body._tag === "Bytes" ? body.bytes.slice() : undefined
     const unavailable = requestError(
       request,
@@ -172,6 +187,7 @@ class Captured<B> extends Inspectable.Class implements NetworkRequest.CapturedRe
   readonly method: NetworkRequest.NetworkRequest["method"]
   readonly url: NetworkRequest.NetworkRequest["url"]
   readonly headers: Headers.Headers
+  readonly headerFields: ReadonlyArray<NetworkRequest.HeaderField>
   readonly resourceType: NetworkRequest.ResourceType
   readonly initiator: NetworkRequest.Initiator
   readonly cause: Option.Option<NetworkRequest.Cause>
@@ -184,6 +200,7 @@ class Captured<B> extends Inspectable.Class implements NetworkRequest.CapturedRe
     this.method = request.method
     this.url = request.url
     this.headers = request.headers
+    this.headerFields = request.headerFields
     this.resourceType = request.resourceType
     this.initiator = request.initiator
     this.cause = request.cause
@@ -302,10 +319,12 @@ const collect = (found: ReturnType<typeof Handles.target>, limit: number, operat
 }
 
 const kind = (
-  operation: string
+  operation: string,
+  filter: NetworkRequest.Filter | undefined
 ): Events.Kind<NetworkRequest.NetworkRequest, NetworkRequest.CapturedRequest<unknown>> => ({
   operation,
   noun: "a request",
+  waitingFor: Events.describe("a request", describe(filter)),
   deliver: (request) => new Captured(request, Option.none())
 })
 
@@ -329,7 +348,7 @@ export const next = (
             yield* Effect.context<unknown>()
           )
           return yield* Events.next(
-            kind("NetworkRequest.next"),
+            kind("NetworkRequest.next", filter),
             channel,
             accepts,
             where,
@@ -356,7 +375,7 @@ export const stream = (target: Target, filter?: BodyFilter, where?: Subscription
             yield* Effect.context<unknown>()
           )
           const stream = yield* Events.stream(
-            kind("NetworkRequest.stream"),
+            kind("NetworkRequest.stream", filter),
             channel,
             accepts,
             undefined,

@@ -236,6 +236,18 @@ export const conformance = (backend: Backend) =>
             assert.strictEqual(yield* evaluate(world, page, "() => document.title"), "/hello")
           }), timeout)
 
+        it.effect("reports an EventSource's request with the eventSource resource type", () =>
+          Effect.gen(function*() {
+            const world = yield* setup(backend)
+            const { page } = yield* newPage(world)
+            yield* gotoLoaded(world, page, `${world.site.origin}/hello`)
+            const url = `${world.site.origin}/events?${crypto.randomUUID()}`
+            yield* evaluate(world, page, `() => { window.source = new EventSource(${JSON.stringify(url)}) }`)
+            const sent = yield* world.facts.when("RequestSent", (fact) => fact.request.url === url)
+            assert.strictEqual(sent.request.resourceType, "eventSource")
+            yield* evaluate(world, page, "() => window.source.close()")
+          }), timeout)
+
         it.effect("ends a document's request as aborted when the next commit cuts its load off", () =>
           Effect.gen(function*() {
             const world = yield* setup(backend)
