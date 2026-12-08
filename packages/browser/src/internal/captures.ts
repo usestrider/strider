@@ -437,14 +437,17 @@ export const screenshot = (
             invalid(operation, id, "area", "an element in a frame that is there", "a frame on its way went")
           )
         }
-        if (!(box.value.width > 0 && box.value.height > 0)) {
+        // An element with no width or height has nothing to capture, so it's refused here rather than left to each
+        // browser: Chromium and Firefox reject an empty clip, and WebKit captures 1 px
+        const { height, width } = box.value
+        if (!(width > 0 && height > 0)) {
           return yield* Effect.fail(
             invalid(
               operation,
               id,
               "area",
               "an element with a positive width and height",
-              `${locator.displayName} is ${box.value.width}×${box.value.height}`
+              `${locator.displayName} is ${width}×${height}`
             )
           )
         }
@@ -522,8 +525,10 @@ export const screenshot = (
       }
       record.markSent()
       return yield* runtime.model.adapter.screenshot(page.id, captureOptions).pipe(
+        // A capture the browser refuses, such as one taller than Firefox can take, names the area
         Effect.mapError((error) =>
-          error._tag === "AdapterError" && error.reason._tag === "CaptureInvalidated"
+          error._tag === "AdapterError" &&
+            (error.reason._tag === "CaptureInvalidated" || error.reason._tag === "InvalidInput")
             ? pageError(operation, error.reason, id)
             : failed(operation, record)(Runtime.fromAdapter(error, id, runtime.backend))
         ),

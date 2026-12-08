@@ -19,7 +19,7 @@ import { chromium } from "../browsers.ts"
 /** Chromium over a transport that notes the parameters of every `Target.createTarget` sent. */
 const recording = (created: Array<Record<string, unknown>>) =>
   BrowserImpl.layer(Effect.fnUntraced(function*(sink) {
-    const { transport } = yield* ChromiumLauncher.launch({ executablePath: chromium.executable })
+    const { transport } = yield* ChromiumLauncher.launch({ startupWindow: true, executablePath: chromium.executable })
     return yield* CdpAdapter.connect({
       ...transport,
       send: (message: string) => {
@@ -38,7 +38,10 @@ describe("Chromium page placement", () => {
         Effect.gen(function*() {
           const served = yield* site
           const facts = makeRecorder()
-          const { transport } = yield* ChromiumLauncher.launch({ executablePath: chromium.executable })
+          const { transport } = yield* ChromiumLauncher.launch({
+            startupWindow: true,
+            executablePath: chromium.executable
+          })
           const adapter = yield* CdpAdapter.connect(transport, { sink: facts.sink, ownership: "launched" })
           const context = yield* adapter.createUserContext({ proxy: Option.none(), acceptInsecureCerts: false })
           const focusScope = yield* Scope.make()
@@ -86,7 +89,10 @@ describe("Chromium page placement", () => {
         Effect.gen(function*() {
           const served = yield* site
           const facts = makeRecorder()
-          const { transport } = yield* ChromiumLauncher.launch({ executablePath: chromium.executable })
+          const { transport } = yield* ChromiumLauncher.launch({
+            startupWindow: true,
+            executablePath: chromium.executable
+          })
           const adapter = yield* CdpAdapter.connect(transport, { sink: facts.sink, ownership: "launched" })
           const context = yield* adapter.createUserContext({
             proxy: Option.none(),
