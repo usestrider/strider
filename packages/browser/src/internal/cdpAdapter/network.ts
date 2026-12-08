@@ -29,6 +29,7 @@ import {
   type ExtraInfo,
   type FrameEntry,
   frameOf,
+  type NavigationEntry,
   pendingAttributionOf,
   placementOf,
   type RequestEntry,
@@ -184,6 +185,15 @@ const dropCarried = (state: State, networkId: string) => {
   state.buffer.later(carryIntercepts(state, carried.target).pipe(Effect.ignore))
 }
 
+/**
+ * Whether a navigation's document request failed after the site answered it with an error status and an empty body,
+ * which Chromium fails `net::ERR_HTTP_RESPONSE_CODE_FAILURE` and shows as an error page that is that response's
+ * document. A proxy that refuses the request's credentials answers 407 and fails it with the same error, but its
+ * answer is the proxy's, not the site's, so that navigation fails.
+ */
+export const emptyErrorStatus = (navigation: NavigationEntry) =>
+  navigation.failed === "net::ERR_HTTP_RESPONSE_CODE_FAILURE" && navigation.responded && navigation.status !== 407
+
 /** Ends a request as failed, as the browser's `Network.loadingFailed` reports it; a request already ended stays so. */
 const fail = (state: State, target: TargetEntry, requestId: string, errorText: string, canceled: boolean) => {
   dropCarried(state, requestId)
@@ -227,7 +237,9 @@ const fail = (state: State, target: TargetEntry, requestId: string, errorText: s
       status: navigation.status,
       response: Option.fromUndefinedOr(navigation.documentHop)
     }, "cdp:Network.loadingFailed")
-  } else if (errorText !== "net::ERR_ABORTED" || routed) {
+  } else if (
+    (errorText !== "net::ERR_ABORTED" || routed) && !emptyErrorStatus(navigation)
+  ) {
     // An error page may still commit under this loader; it is reported as the document it created
     navigation.frame.failed.set(navigation.loaderId, navigation)
     endNavigation(
@@ -238,7 +250,9 @@ const fail = (state: State, target: TargetEntry, requestId: string, errorText: s
     )
   }
   // An abort stays pending until a download, a new navigation, an error page or the frame's
-  // `Page.frameStoppedLoading` says what it was
+  // `Page.frameStoppedLoading` says what it was. So does the site's error status with no body, whose response
+  // was received: Chromium commits an error page for it under this loader, and the navigation commits that page as
+  // the response's document, as it would have committed the body
 }
 
 /**
