@@ -308,6 +308,11 @@ export interface State extends Kit.Ending {
   readonly realmsById: Map<L1Target.RealmId, RealmEntry>
   /** The page of each dedicated worker, from its owner. */
   readonly workerPages: Map<RealmEntry, NavigableEntry>
+  /**
+   * What follows each realm the adapter ends, however it ends, with the reason it ended: a host bridge's
+   * consumers, which Firefox doesn't always tell with `script.realmDestroyed`.
+   */
+  readonly realmEnds: Set<(realm: RealmEntry, reason: L1Target.CloseReason) => void>
   readonly navigations: Map<string, NavigationEntry>
   readonly requests: Map<string, RequestEntry>
   readonly hops: Map<NetworkRequest.HopId, RequestEntry>
@@ -411,6 +416,7 @@ export const make = (options: {
     realms: new Map(),
     realmsById: new Map(),
     workerPages: new Map(),
+    realmEnds: new Set(),
     navigations: new Map(),
     requests,
     hops,
