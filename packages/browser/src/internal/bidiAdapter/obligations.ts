@@ -135,18 +135,32 @@ export const pause = (
   return true
 }
 
-/** Reports the response a route's continue was sent with, once the browser has taken it. */
-export const answered = (state: State, entry: RequestEntry) => {
+/**
+ * Reports a route's continue that its request's last event settled before the command's reply: completion reports
+ * the response with the status and headers Firefox delivered, and a failure reports none. The reply then reports
+ * nothing more.
+ */
+export const settled = (
+  state: State,
+  entry: RequestEntry,
+  delivered: Pick<NetworkResponse.NetworkResponse, "status" | "headers"> | undefined
+) => {
   const response = entry.answering
   if (response === undefined) return
   entry.answering = undefined
-  state.buffer.emit({ _tag: "ResponseReceived", response })
+  if (delivered !== undefined) {
+    state.buffer.emit({
+      _tag: "ResponseReceived",
+      response: new NetworkResponse.NetworkResponse({ ...response, ...delivered })
+    })
+  }
 }
 
 /**
  * Continues a paused response, reported as the page gets it, with the status and headers the route continued it
- * with. It is reported when the browser accepts the command, or its request goes on before the reply says so; a
- * refused one reports nothing, and the response stays paused for the default.
+ * with. It is reported when the browser accepts the command; a refused one reports nothing, and the response stays
+ * paused for the default. Completion before the reply reports what Firefox delivered instead, and a failure or the
+ * end of the request's page reports nothing.
  */
 const responded = <A, E>(
   state: State,
@@ -171,7 +185,15 @@ const responded = <A, E>(
           if (entry.answering === response) entry.answering = undefined
         })
       ),
-      Effect.tap(() => state.buffer.run(() => answered(state, entry)))
+      // The request spans its redirect hops: a reply reports only the answer its own command carried, if nothing
+      // has settled or replaced it since
+      Effect.tap(() =>
+        state.buffer.run(() => {
+          if (entry.answering !== response) return
+          entry.answering = undefined
+          state.buffer.emit({ _tag: "ResponseReceived", response })
+        })
+      )
     )
   })
 

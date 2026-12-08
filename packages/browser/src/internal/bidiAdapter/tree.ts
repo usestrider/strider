@@ -201,7 +201,10 @@ export const removeNavigable = (
     state.cache.reloads.delete(navigable.bidi)
     if (navigable.page === navigable) Carry.dropPage(state, navigable.bidi)
     for (const [key, request] of state.requests) {
-      if (request.navigable === navigable) navigable.context.proxyAttempts?.delete(key)
+      if (request.navigable !== navigable) continue
+      navigable.context.proxyAttempts?.delete(key)
+      // A continue still unanswered when its page ends reports nothing: no page gets its response
+      request.answering = undefined
     }
     navigable.traversalCommands.clear()
     navigable.navigationCommands.clear()
