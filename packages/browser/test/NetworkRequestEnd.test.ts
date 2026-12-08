@@ -153,6 +153,28 @@ describe("NetworkRequestEnd", () => {
 })
 
 describe("NetworkRequest.end", () => {
+  for (const waitingFor of ["response", "end"] as const) {
+    it.effect(`does not claim an evicted request never reached its ${waitingFor}`, () =>
+      Effect.gen(function*() {
+        const { page, send, respond, finish } = yield* setup()
+        const request = yield* send("completed")
+        yield* respond(request, 200)
+        yield* finish(request)
+        for (let i = 0; i < Fold.maxHops; i++) yield* send(`later-${i}`)
+        const acquire = waitingFor === "response"
+          ? NetworkRequest.response(page, request).pipe(Effect.asVoid)
+          : NetworkRequest.end(page, request).pipe(Effect.asVoid)
+        const error = yield* Effect.flip(acquire)
+        assert.strictEqual(error._tag, "RequestError")
+        if (error._tag !== "RequestError") return
+        assert.strictEqual(error.reason._tag, "ResponseUnavailable")
+        if (error.reason._tag !== "ResponseUnavailable") return
+        assert.strictEqual(error.reason.why, "evicted")
+        assert.notInclude(error.reason.hint, "before it had a response")
+        assert.notInclude(error.reason.hint, "before it ended")
+      }).pipe(Effect.scoped))
+  }
+
   it.effect("does not say a received response never arrived when the connection closes before the end", () =>
     Effect.gen(function*() {
       const { fold, page, send, respond } = yield* setup()

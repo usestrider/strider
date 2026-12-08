@@ -187,6 +187,21 @@ const surfaces = (error: unknown) => {
 }
 
 describe("the error-surface assertions cover identifying fields", () => {
+  it.effect("requires an explicit policy for a set instead of treating it as an Option", () =>
+    Effect.gen(function*() {
+      class WithSet extends Schema.Error<WithSet>("WithSet")({
+        _tag: Schema.tag("WithSet"),
+        seen: Schema.ReadonlySet(Schema.String),
+        hint: Schema.String
+      }) {
+        override get message(): string {
+          return this.hint
+        }
+      }
+      const { unlisted } = yield* reasonOf("TestError", WithSet as ReasonClass)
+      assert.deepStrictEqual(unlisted, ["WithSet.seen"])
+    }))
+
   it.effect("checks StrictViolation's numeric match count", () =>
     Effect.gen(function*() {
       const { expected } = yield* reasonOf("LocatorError", Strider.Locator.StrictViolation as ReasonClass)
