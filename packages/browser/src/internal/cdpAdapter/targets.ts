@@ -322,7 +322,12 @@ const installTree = (state: State, target: TargetEntry, tree: Page.FrameTree, ad
       const document = commit(
         state,
         frame,
-        { loaderId: node.frame.loaderId, url: frameUrl(node.frame), origin: node.frame.securityOrigin },
+        {
+          loaderId: node.frame.loaderId,
+          url: frameUrl(node.frame),
+          origin: node.frame.securityOrigin,
+          name: node.frame.name
+        },
         (navigation) =>
           navigation !== undefined
             ? { _tag: "Navigation", navigation: navigation.id }

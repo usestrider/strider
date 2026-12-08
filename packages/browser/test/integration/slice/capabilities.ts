@@ -159,6 +159,27 @@ export const requestCausesInPart: Readonly<Record<string, "other" | "noColumn">>
 }
 
 /**
+ * Where a frame's name in the frame tree comes from: Chromium reports the frame's `window.name` at each of its
+ * navigations, starting from its element's `name`, or its `id` where it has none; stock WebKit reports the element's
+ * `name`, or its `id`, and not a `window.name` set since; Firefox reports no frame's name.
+ */
+export const frameNameSource: Readonly<Record<"Chromium" | "Firefox" | "WebKit", "window" | "element" | "none">> = {
+  Chromium: "window",
+  Firefox: "none",
+  WebKit: "element"
+}
+
+/**
+ * Whether a cross-site iframe with an `id` and no `name` is named by its `id`: Chromium runs such a frame in a process
+ * of its own, which reports only the frame's `window.name`.
+ */
+export const crossSiteFrameNamedById: Readonly<Record<"Chromium" | "Firefox" | "WebKit", boolean>> = {
+  Chromium: false,
+  Firefox: false,
+  WebKit: true
+}
+
+/**
  * Whether a reload past the cache asks for a fresh copy (`cache-control: no-cache`) of what a frame of the page
  * loads: stock WebKit fetches it again without that header.
  */

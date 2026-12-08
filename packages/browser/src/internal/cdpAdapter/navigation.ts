@@ -97,7 +97,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         commit(
           state,
           frame,
-          { loaderId: f.loaderId, url, origin: f.securityOrigin },
+          { loaderId: f.loaderId, url, origin: f.securityOrigin, name: f.name },
           () => ({ _tag: "ErrorPage", navigation: failed.id }),
           failed,
           "cdp:Page.frameNavigated"
@@ -119,7 +119,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       const document = commit(
         state,
         frame,
-        { loaderId: f.loaderId, url, origin: f.securityOrigin },
+        { loaderId: f.loaderId, url, origin: f.securityOrigin, name: f.name },
         (navigation) =>
           restored && previous !== undefined
             ? { _tag: "Restored", navigation: navigation!.id, from: previous.id }

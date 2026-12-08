@@ -45,7 +45,14 @@ import * as Protocol from "../../../src/protocol/Protocol.ts"
 import { pngRegion } from "../../pngRegion.ts"
 import { site, tlsSite } from "../adapter/harness.ts"
 import { animations } from "./animations.ts"
-import { consoleMethodReads, fullySupports, status, supports } from "./capabilities.ts"
+import {
+  consoleMethodReads,
+  crossSiteFrameNamedById,
+  frameNameSource,
+  fullySupports,
+  status,
+  supports
+} from "./capabilities.ts"
 import { consoleCalls } from "./consoleCalls.ts"
 import { garbage } from "./garbage.ts"
 import { overlays } from "./overlays.ts"
@@ -6143,11 +6150,65 @@ document.getElementById("form").addEventListener("submit", (event) => {
             )
             assert.strictEqual(tree.id, page.id)
             assert.include(tree.url, origin)
-            assert.isTrue(Option.isNone(tree.children[0]!.name))
+            // A cross-site iframe with an id and no name is named by its id where the backend reports it so
+            assert.deepStrictEqual(
+              tree.children[0]!.name,
+              crossSiteFrameNamedById[name] ? Option.some("a") : Option.none()
+            )
             yield* page.evaluateInMainWorld(() =>
               document.getElementById("a")!.remove()
             )
             yield* page.frames.waitFor((tree) => tree.children.length === 0)
+          }))
+        }), timeout)
+
+      it.effect("shows each frame's name in the frame tree, as the backend reports it", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            // The page's own window.name, which survives a same-origin navigation, is no backend's to report
+            yield* page.goto(fixtureUrl(origin, `<p>first</p>`))
+            yield* page.locator("p").pipe(Expect.toHaveText("first"))
+            yield* page.evaluateInMainWorld(() => {
+              window.name = "top"
+            })
+            const named = fixtureUrl(origin, `<p>uno</p>`)
+            const unnamed = fixtureUrl(origin, `<p>dos</p>`)
+            const identified = fixtureUrl(origin, `<p>tres</p>`)
+            yield* page.goto(
+              fixtureUrl(
+                origin,
+                `<iframe name="uno" src="${named}"></iframe><iframe src="${unnamed}"></iframe>` +
+                  `<iframe id="tres" src="${identified}"></iframe>`
+              )
+            )
+            const unnamedFrame = page.frame(page.locator("iframe:not([name]):not([id])"))
+            yield* unnamedFrame.locator("p").pipe(Expect.toHaveText("dos"))
+            const before = yield* page.frames.waitFor((tree) =>
+              tree.children.length === 3 && tree.children.every((frame) => frame.url !== "about:blank")
+            )
+            // A frame's window.name, set by its own script, before its next navigation
+            const frame = yield* unnamedFrame.resolve
+            yield* frame.evaluateInMainWorld(() => {
+              window.name = "dos"
+            })
+            const next = fixtureUrl(origin, `<p>next</p>`)
+            yield* frame.goto(next)
+            const after = yield* page.frames.waitFor((tree) => tree.children[1]?.url === next)
+            // An iframe is named by its element's name, or its id where it has none; Chromium follows its
+            // window.name at each navigation, stock WebKit doesn't, and Firefox reports no names
+            const source = frameNameSource[name]
+            const reported = (value: string) => source === "none" ? Option.none() : Option.some(value)
+            assert.deepStrictEqual({
+              page: after.name,
+              before: before.children.map((frame) => frame.name),
+              after: after.children.map((frame) => frame.name)
+            }, {
+              page: Option.none(),
+              before: [reported("uno"), Option.none(), reported("tres")],
+              after: [reported("uno"), source === "window" ? Option.some("dos") : Option.none(), reported("tres")]
+            })
           }))
         }), timeout)
 
