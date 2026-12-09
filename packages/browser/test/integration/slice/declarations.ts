@@ -362,7 +362,8 @@ export const declarations = (
                 `<button onclick="window.open('${url}', 'existing', 'width=450,height=350')">First</button>
               <button onclick="window.open('${url}', 'existing', 'width=550,height=450')">Reuse</button>
               <button onclick="window.open('${url}', '_blank', '${features}')">Next</button>`
-              )
+              ),
+              { waitUntil: "load" }
             )
             if (kind === "blocked call") {
               const blocked = yield* page.evaluateInMainWorld((url) =>
@@ -385,14 +386,7 @@ export const declarations = (
               yield* context.emulate({ viewport: { width: 700, height: 700 } })
             }
             const actual = yield* size(popup)
-            if (kind === "blocked call") {
-              assert(
-                actual[0] === 600 && actual[1] === 300 || actual[0] === 700 && actual[1] === 700,
-                `a mismatched record must use the context viewport, got ${actual}`
-              )
-            } else {
-              assert.deepStrictEqual(actual, [600, 300])
-            }
+            assert.deepStrictEqual(actual, [600, 300])
           }), timeout)
       }
 
@@ -416,7 +410,9 @@ export const declarations = (
           const popup = yield* opened
           yield* popup.getByRole("heading").pipe(Expect.toHaveText("Popup"))
           assert.deepStrictEqual(
-            yield* popup.evaluateInMainWorld(() => [innerWidth, innerHeight, devicePixelRatio] as const),
+            yield* popup.evaluateInMainWorld(() =>
+              [innerWidth, innerHeight, devicePixelRatio] as const
+            ),
             [700, 700, 2]
           )
         }), timeout)
