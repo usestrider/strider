@@ -96,7 +96,7 @@ export const capabilities = (
         "a loopback proxy per context, which forwards plain HTTP unchanged; needs a launched Firefox; not with proxy"
       ]),
       entry("userContexts.proxy", "supported", [
-        "http, socks5 and socks4 endpoints for HTTP, HTTPS and WebSocket destinations; .domain bypass matches subdomains only; loopback stays direct"
+        "http, socks5 and socks4 endpoints for HTTP, HTTPS and WebSocket destinations; .domain bypass matches subdomains only; loopback stays direct, link-local goes through the proxy"
       ]),
       entry("userContexts.proxy.socks4", "supported", ["names are resolved at the proxy (SOCKS4a)"]),
       entry("userContexts.proxy.https", "unsupported", ["BiDi proxy settings have no TLS connection to the proxy"]),
@@ -114,6 +114,11 @@ export const capabilities = (
       ]),
       entry("pauseOnStart.workers", "unsupported", ["preload scripts don't run in workers"]),
       entry("initScripts.workers", "unsupported", ["WebDriver BiDi's preload scripts run in documents only"]),
+      entry("initScripts.reusedWindow", "partial", [
+        "a same-origin iframe's or popup's first document keeps its initial `about:blank` window, and WebDriver " +
+        "BiDi runs preload scripts only in a new window, so a script runs once, in the blank document: what it put " +
+        "on `window` carries over, but the loaded document gets no run of its own"
+      ]),
       entry("network.serviceWorkers", "unsupported", ["service and shared workers aren't attached"]),
       entry("pauseOnStart.popups", "supported", [
         "nothing is paused: WebDriver BiDi applies the context's scripts and settings to each new popup itself"
@@ -179,6 +184,9 @@ export const capabilities = (
       entry("popups.opener", "supported"),
       entry("network.responseBody.terminalRedirect", "unsupported", [
         "Firefox does not answer network.getData for a terminal response with status 301, 302, 303, 307, or 308 without a Location header"
+      ]),
+      entry("network.responseBody.textBytes", "unsupported", [
+        "Firefox sends a textual response's body as text, a body that is not valid UTF-8 as Latin-1 text, and can drop final bytes that look like an unfinished UTF-8 character"
       ]),
       entry("network.requestBody.redirects", "unsupported", ["redirected hops cannot be addressed independently"]),
       entry("network.requestBody.absence", "partial", ["zero body size conflates empty payload with absence"]),
@@ -270,6 +278,7 @@ export const capabilities = (
       entry("interception.responseFulfill", "unsupported", [
         "Firefox refuses network.provideResponse's body and status there as an unsupported operation"
       ]),
+      entry("interception.fulfillCharset", "supported"),
       entry("interception.responseHeaders", "supported"),
       entry("interception.continueUrl", "partial", [Obligations.continueUrlLimit]),
       entry("interception.abortReason", "unsupported", ["WebDriver BiDi has one failure for every reason"]),
@@ -382,12 +391,18 @@ Evaluation.register(handlers)
 Network.register(handlers)
 Obligations.register(handlers)
 
-/** A fresh tree of the browsing contexts, and how far the session's events had come when it was taken. */
+/**
+ * A fresh tree of the browsing contexts, how far the session's events had come when it was taken, and the blank tabs
+ * whose creation had answered when it was asked for, which it lists unless they have closed.
+ */
 const snapshot = (state: State.State) =>
-  Effect.map(
-    state.root().sendSequenced(BrowsingContext.getTree({})),
-    ({ received, result }) => ({ tree: result, received })
-  )
+  Effect.suspend(() => {
+    const blanks = new Set(Windows.of(state).blanks)
+    return Effect.map(
+      state.root().sendSequenced(BrowsingContext.getTree({})),
+      ({ received, result }) => ({ tree: result, received, blanks })
+    )
+  })
 
 const fold = (state: State.State): ProtocolClient.Fold => ({
   events: handlers.events,
@@ -401,10 +416,10 @@ const fold = (state: State.State): ProtocolClient.Fold => ({
       // Rebuild from a fresh tree: contexts that are gone end, new ones are adopted
       state.control.sync(
         session,
-        Effect.map(snapshot(state), ({ received, tree }) => ({
+        Effect.map(snapshot(state), ({ blanks, received, tree }) => ({
           through: received,
           apply: Effect.suspend(() => {
-            Tree.reconcile(state, tree)
+            Tree.reconcile(state, tree, blanks)
             return state.buffer.flush
           })
         }))
@@ -517,7 +532,7 @@ export const connect: (
     }
     // An attached browser's contexts, empty ones too, are asked for alongside its tree: no event announces them, and
     // a launched browser's fresh profile has none
-    const [{ tree }, userContexts] = yield* Effect.all([
+    const [{ blanks, tree }, userContexts] = yield* Effect.all([
       snapshot(state),
       options.ownership === "launched"
         ? Effect.succeed(Option.none())
@@ -527,7 +542,7 @@ export const connect: (
       if (Option.isSome(userContexts)) {
         for (const { userContext } of userContexts.value.userContexts) Tree.contextFor(state, userContext)
       }
-      Tree.reconcile(state, tree)
+      Tree.reconcile(state, tree, blanks)
       state.adopting = false
     })
     if (options.ownership === "launched" && options.allowSystemAccess === true) {

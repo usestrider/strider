@@ -151,6 +151,24 @@ export type Status = typeof Status.Type
 /**
  * A snapshot of a page's frame tree.
  *
+ * **Example** (Reading frame names)
+ *
+ * ```ts import.meta.vitest
+ * import { Page } from "@usestrider/browser"
+ * import { Effect, Option } from "effect"
+ *
+ * const frameNames = (tree: Page.FrameTree): ReadonlyArray<string> =>
+ *   tree.children.flatMap((frame) => [
+ *     ...Option.toArray(frame.name),
+ *     ...frameNames(frame)
+ *   ])
+ *
+ * const listFrameNames = Effect.fn("listFrameNames")(function*(page: Page.ObservedPage) {
+ *   const tree = yield* page.frames
+ *   return frameNames(tree)
+ * })
+ * ```
+ *
  * @stability unstable
  * @category models
  * @since 0.1.0
@@ -158,6 +176,13 @@ export type Status = typeof Status.Type
 export interface FrameTree {
   readonly id: Target.NavigableId
   readonly url: Url.Url
+  /**
+   * The frame's name, as the browser reports it each time the frame navigates: its `<iframe>` element's `name`
+   * attribute, or its `id` where it has no `name`. Chromium reports the frame's `window.name` instead once the frame
+   * has set it and navigated, and gives a cross-site frame no `id` fallback; stock WebKit keeps the element's name.
+   * `None` for a frame the browser reports no name for, for the page itself on every browser, and for every frame on
+   * Firefox, which reports no frame's name.
+   */
   readonly name: Option.Option<string>
   readonly children: ReadonlyArray<FrameTree>
 }
@@ -253,8 +278,12 @@ export const FrameTree: Schema.Codec<FrameTree, FrameTreeEncoded> = Schema.Struc
 export type ScreenshotOptions = ScreenshotFormat & {
   /**
    * What to capture: `"viewport"`, `"fullPage"`, `{ clip }`, a rectangle of the page in CSS pixels, or
-   * `{ element }`, the one element a locator matches. A clip or an element is captured beyond the viewport if
-   * needed, unless `beyondViewport` is `false`, never by scrolling.
+   * `{ element }`, the one element a locator matches: the smallest rectangle of whole CSS pixels that holds its box
+   * to within a thousandth of a pixel, at least one pixel on each side, so an element with fractional edges keeps its
+   * last row and column. A clip is captured as given. A clip or an element is captured beyond the viewport if needed,
+   * unless `beyondViewport` is `false`, never by scrolling. A clip, or an element's box, without a positive width and
+   * height fails the capture with `InvalidInput`. Firefox can't capture an image wider or taller than 65535 pixels: a
+   * larger area fails the capture with `InvalidInput` naming `area`, with Firefox's message.
    *
    * @default "viewport"
    */
@@ -863,7 +892,7 @@ export interface ObservedPage extends Pipeable.Pipeable, Equal.Equal, Inspectabl
    */
   readonly frames: Watchable.Watchable<FrameTree>
   /**
-   * The page's dedicated workers.
+   * The page's dedicated workers, including those its dedicated workers start.
    *
    * **Example** (Listing the page's workers)
    *
@@ -1046,7 +1075,8 @@ export interface ReadonlyPage extends ObservedPage, Locator.Queries<Locator.Read
    */
   readonly title: Effect.Effect<string, PageError | Target.TargetGone | Deadline.Timeout>
   /**
-   * The document's serialized HTML, its doctype first.
+   * The document's serialized HTML: each of its top-level nodes in order, such as the doctype, the `<html>` element,
+   * and any comment before or after it.
    *
    * **Details**
    *
@@ -1215,9 +1245,12 @@ export interface ReadonlyPage extends ObservedPage, Locator.Queries<Locator.Read
    *
    * Arguments cross by value: undefined, null, strings, numbers (including NaN, -0, and infinities), booleans,
    * bigints, Date, RegExp, Map, and Set retain their types recursively inside arrays and objects. Objects copy
-   * their own enumerable string keys, except that Firefox currently drops an own `__proto__` key.
-   * Handles passed as arguments refer to their existing values in the same realm. These argument rules are
-   * separate from `JSHandle.Serialized`, which describes the returned value.
+   * their own enumerable string keys, except that Firefox currently drops an own `__proto__` key. A function or
+   * symbol anywhere in an argument fails with `NotSerializable` at its path, such as `args[0].cb`.
+   * A handle, whether it is an argument or nested anywhere inside one (in an array, an object, a `Map`, or a `Set`),
+   * refers to its existing value, in its own realm only; one from another realm fails with `NotSerializable`, naming
+   * its path. These argument rules are separate from `JSHandle.Serialized`, which describes the returned value and
+   * leaves functions out.
    *
    * **Gotchas**
    *
@@ -1507,9 +1540,12 @@ export interface Page extends ReadonlyPage {
    *
    * Arguments cross by value: undefined, null, strings, numbers (including NaN, -0, and infinities), booleans,
    * bigints, Date, RegExp, Map, and Set retain their types recursively inside arrays and objects. Objects copy
-   * their own enumerable string keys, except that Firefox currently drops an own `__proto__` key.
-   * Handles passed as arguments refer to their existing values in the same realm. These argument rules are
-   * separate from `JSHandle.Serialized`, which describes the returned value.
+   * their own enumerable string keys, except that Firefox currently drops an own `__proto__` key. A function or
+   * symbol anywhere in an argument fails with `NotSerializable` at its path, such as `args[0].cb`.
+   * A handle, whether it is an argument or nested anywhere inside one (in an array, an object, a `Map`, or a `Set`),
+   * refers to its existing value, in its own realm only; one from another realm fails with `NotSerializable`, naming
+   * its path. These argument rules are separate from `JSHandle.Serialized`, which describes the returned value and
+   * leaves functions out.
    *
    * **Gotchas**
    *
@@ -1627,8 +1663,11 @@ export interface Page extends ReadonlyPage {
    * route, even before its headers arrive. A response that does pause selects the current routes by precedence.
    *
    * On Chromium, the cache setting is confirmed before this returns, except while a navigation is under way in
-   * the page or a dialog is open on it: then it is sent before this returns, and the page has it from the new
-   * document's commit or the dialog's close. On Firefox, a dedicated worker's requests still use the cache.
+   * the page or a dialog is open on it: then it is sent before this returns, and the page has it from the dialog's
+   * close, or shortly after the new document commits. A route added while the page is navigating may not keep that
+   * new document's earliest requests out of the HTTP cache, so one its first script sends can still be answered
+   * from the cache; add the route before navigating to be sure. On Firefox, a dedicated worker's requests still use
+   * the cache.
    *
    * On Chromium, a route added while a dialog is open, on a page with no route yet, can miss the request the
    * page's script starts as that dialog returns, such as a `fetch` right after `alert`. Requests that start later
@@ -1636,6 +1675,10 @@ export interface Page extends ReadonlyPage {
    *
    * On Chromium, a route that matches a cross-origin request also sees its CORS preflight, an `OPTIONS`
    * request, which Firefox and WebKit don't show. WebKit pauses only a redirect's first hop.
+   *
+   * On stock WebKit, a route doesn't see a synchronous XHR: the request goes to the network unrouted. A route
+   * whose pattern matches the URL of a `<link rel=preload>` stops the preload from loading at all, and no
+   * request, response, or failure is reported for it.
    *
    * The phase defaults to `"request"`. Response-only handlers require `{ phase: "response" }`, and
    * authentication handlers require `{ phase: "auth" }`. When options may omit the phase, the handler must
@@ -1803,7 +1846,14 @@ export interface Page extends ReadonlyPage {
     options?: {
       /** Maximum invocations, a positive safe integer. @default unlimited */
       readonly times?: number | undefined
-      /** Skip waiting for the trigger to become hidden after the callback. @default false */
+      /**
+       * Skip waiting for the trigger to become hidden after the callback. Such a handler runs at most once per
+       * action attempt, and once per assertion check. An action's later checks don't run it again while its trigger
+       * stays visible; the action runs it again when it tries again, after its last check before input found the
+       * target not ready or its input guard stopped the gesture before the page saw it. An assertion's check after
+       * the callback runs without it, and a later check runs it again if its trigger is visible.
+       * @default false
+       */
       readonly noWaitAfter?: boolean | undefined
     } | undefined
   ): Effect.Effect<Declaration.Registration, PageError | Target.TargetGone | Deadline.Timeout, Scope.Scope | R>

@@ -4,6 +4,7 @@
  * the preset in the current fiber's context.
  */
 import * as Context from "effect/Context"
+import * as Headers from "effect/http/Headers"
 import * as Diagnostics from "../Diagnostics.ts"
 
 /**
@@ -34,3 +35,30 @@ export const withUrl = <A extends { readonly url: string }>(
   ...value,
   url: url(value.url, Context.get(context, Diagnostics.CurrentPreset))
 })
+
+/** A value with a URL and header fields, as `withUrl` gives it, its header fields redacted too. */
+export const withHeaderFields = <
+  A extends {
+    readonly url: string
+    readonly headerFields: ReadonlyArray<{ readonly name: string; readonly value: string }>
+  }
+>(
+  id: string,
+  value: A,
+  context: Context.Context<never>
+): Record<string, unknown> => ({
+  ...withUrl(id, value, context),
+  headerFields: headerFields(value.headerFields, context)
+})
+
+/** Fields with the values of the names `Headers` redacts in `context` redacted, as `Headers` redacts its own. */
+export const headerFields = (
+  fields: ReadonlyArray<{ readonly name: string; readonly value: string }>,
+  context: Context.Context<never>
+): Array<unknown> => {
+  const names = Context.get(context, Headers.CurrentRedactedNames)
+  return fields.map(({ name, value }) => ({
+    name,
+    value: Headers.redact(Headers.fromInput({ [name]: value }), names)[name.toLowerCase()]
+  }))
+}

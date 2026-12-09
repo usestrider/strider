@@ -45,6 +45,9 @@ const purchaseTracked = Effect.fn("purchaseTracked")(function*(page: Page.Page) 
 - A function crosses into the page, so it must be self-contained.
 - On Firefox a `{ source }` or `{ path }` script runs inside a function, so its top-level `var` and function
   declarations aren't globals: assign to `window`, as the recorder does.
+- On Firefox a same-origin iframe's or popup's first document keeps the window of its blank `about:blank` start,
+  so a script runs only in that blank document: what it put on `window` carries over, but the loaded document gets
+  no run of its own (the capability `initScripts.reusedWindow` is `partial`).
 - The context's scripts run before the page's, each in the order added.
 - With `after`, a script runs only if each script it names ran in that document without throwing.
 - A script that throws is reported as an [`UncaughtException`](/docs/events/events#history).

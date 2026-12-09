@@ -327,15 +327,21 @@ export interface UserContext extends ObservedUserContext {
    * are routed.
    *
    * On Chromium, the cache setting is confirmed before this returns, except on a page a navigation is under way
-   * in or a dialog is open on: there it is sent before this returns, and the page has it from the new document's
-   * commit or the dialog's close. On Firefox, a
-   * dedicated worker's requests still use the cache, and a popup another context opens while this route is in
-   * force may send its first requests past the cache too, before it gets its own context's setting.
+   * in or a dialog is open on: there it is sent before this returns, and the page has it from the dialog's close,
+   * or shortly after the new document commits. A route added while a page is navigating may not keep that new
+   * document's earliest requests out of the HTTP cache, so one its first script sends can still be answered from
+   * the cache; add the route before navigating to be sure. On Firefox, a dedicated worker's requests still use the
+   * cache, and a popup another context opens while this route is in force may send its first requests past the
+   * cache too, before it gets its own context's setting.
    *
    * On Chromium the route also sees the requests of the context's service and shared workers, except a new
    * service worker's script load, which the browser makes before the worker starts. Firefox and stock WebKit
    * don't attach service or shared workers, so their requests pass every context route
    * (`network.serviceWorkers`).
+   *
+   * On stock WebKit, a route doesn't see a synchronous XHR: the request goes to the network unrouted. A route
+   * whose pattern matches the URL of a `<link rel=preload>` stops the preload from loading at all, and no
+   * request, response, or failure is reported for it.
    *
    * The phase defaults to `"request"`. Response-only handlers require `{ phase: "response" }`, and
    * authentication handlers require `{ phase: "auth" }`. When options may omit the phase, the handler must
@@ -772,7 +778,8 @@ export interface Options {
    * `bypass` lists hostnames or IP addresses to connect to directly, without URLs, ports, wildcards, or CIDR.
    * A hostname matches that host; `.example.com` matches the subdomains of `example.com`, not `example.com`
    * itself. Launched stock WebKit refuses the leading-dot form, and also bypasses a hostname's subdomains. Loopback
-   * destinations (`localhost`, `127.0.0.1`, and `::1`) remain direct on every backend.
+   * destinations (`localhost`, `127.0.0.1`, and `::1`) remain direct on every backend; link-local ones, such as
+   * `169.254.0.0/16`, go through the proxy.
    * Credentials answer proxy challenges once per request; website authentication still uses auth routes.
    * Stock WebKit supports proxies only when launched, and refuses credentials with `Unsupported`.
    * A launch's `defaultContext` takes a proxy for the browser's default context; a context created without one then

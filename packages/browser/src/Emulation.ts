@@ -127,6 +127,12 @@ export type TimeZoneId = typeof TimeZoneId.Type
  *
  * **Details**
  *
+ * On Chromium, the page's screen takes the viewport's size too: `screen.width`, `screen.height`, `availWidth`, and
+ * `availHeight` read the viewport's width and height. A mobile viewport also turns the screen by its shape, landscape
+ * at 90 degrees when it is wider than tall and portrait at 0 otherwise, which `screen.orientation` and
+ * `window.orientation` report, and a change of viewport that turns it fires `orientationchange`. Firefox and stock
+ * WebKit leave the screen at the real one's size.
+ *
  * Launched stock WebKit sizes a native window and confirms the page dimensions immediately and on resize
  * events for up to five seconds, capped by the operation deadline. A final measurement at that limit can still
  * succeed; otherwise `Reason.ViewportMismatch` records requested and measured sizes. A confirmation is an
@@ -172,7 +178,8 @@ export interface Viewport {
    */
   readonly deviceScaleFactor?: number | undefined
   /**
-   * Whether the page is told it is on a mobile device, which changes viewport meta handling.
+   * Whether the page is told it is on a mobile device, which changes viewport meta handling and, on Chromium, gives
+   * the screen an orientation that follows the viewport's shape.
    *
    * @default false
    */

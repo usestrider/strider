@@ -18,7 +18,7 @@ import * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import * as Urls from "../urls.ts"
 import { frameUrl, initiatedAs, isSameDocument } from "./mapping.ts"
-import { endLeftDocument } from "./network.ts"
+import { emptyErrorStatus, endLeftDocument } from "./network.ts"
 import { type Event, frameById, frameOf, pageOf, placement, type State } from "./state.ts"
 import { addFrame, commit, endNavigation, removeFrame, startNavigation } from "./tree.ts"
 
@@ -62,9 +62,11 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       if (frame === undefined) return
       // A frame stops loading once no navigation request is left on it, so one a newer navigation replaced has
       // already ended. A document request aborted before any response, as for a URL whose scheme the browser
-      // won't load, then ended its navigation. A download is decided from a response, so it isn't one of these
+      // won't load, then ended its navigation. A download is decided from a response, so it isn't one of these.
+      // An error status with no body whose error page never committed ended its navigation too
       for (const navigation of [...frame.navigations.values()]) {
-        if (navigation.sameDocument || navigation.failed !== "net::ERR_ABORTED" || navigation.responded) continue
+        if (navigation.sameDocument || navigation.failed === undefined) continue
+        if (navigation.failed === "net::ERR_ABORTED" && navigation.responded) continue
         endNavigation(
           state,
           navigation,
@@ -95,7 +97,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         commit(
           state,
           frame,
-          { loaderId: f.loaderId, url, origin: f.securityOrigin },
+          { loaderId: f.loaderId, url, origin: f.securityOrigin, name: f.name },
           () => ({ _tag: "ErrorPage", navigation: failed.id }),
           failed,
           "cdp:Page.frameNavigated"
@@ -110,14 +112,18 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         (restored ? [...frame.navigations.values()].find((pending) => pending.traversal) : undefined) ??
         startNavigation(state, frame, f.loaderId, url, "crossDocument", false, false)
       const previous = state.documentsByLoader.get(f.loaderId)
+      // Chromium shows an error status with no body as an error page, where Firefox and WebKit commit the empty
+      // body: it is the response's document. It keeps the error page's URL, whose opaque origin is the one the
+      // document has, so nothing reads the response's origin's storage in it
+      const emptyStatus = errorPage && emptyErrorStatus(navigation)
       const document = commit(
         state,
         frame,
-        { loaderId: f.loaderId, url, origin: f.securityOrigin },
+        { loaderId: f.loaderId, url, origin: f.securityOrigin, name: f.name },
         (navigation) =>
           restored && previous !== undefined
             ? { _tag: "Restored", navigation: navigation!.id, from: previous.id }
-            : errorPage
+            : errorPage && !emptyStatus
             ? { _tag: "ErrorPage", navigation: navigation!.id }
             : { _tag: "Navigation", navigation: navigation!.id },
         navigation,
@@ -126,7 +132,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       endNavigation(
         state,
         navigation,
-        errorPage
+        errorPage && !emptyStatus
           ? { _tag: "Failed", error: navigation.failed ?? "error page", errorDocument: Option.some(document.id) }
           : restored
           ? { _tag: "Restored", document: document.id }

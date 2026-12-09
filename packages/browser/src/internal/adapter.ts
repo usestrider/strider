@@ -16,7 +16,6 @@
  */
 import * as Data from "effect/Data"
 import type * as Effect from "effect/Effect"
-import type * as Headers from "effect/http/Headers"
 import * as Option from "effect/Option"
 import * as Redacted from "effect/Redacted"
 import type * as Scope from "effect/Scope"
@@ -279,6 +278,10 @@ export type Fact =
     readonly navigable: Target.NavigableId
     readonly url: Url.Url
     readonly origin: string
+    /**
+     * The frame's name as the backend reports it with the document: `None` when it reports none, or an empty one.
+     */
+    readonly name: Option.Option<string>
     readonly createdBy: DocumentCreatedBy
     /** The document it replaced, which ended with `DocumentReplaced`. */
     readonly replaced: Option.Option<Target.DocumentId>
@@ -338,7 +341,15 @@ export type Fact =
     readonly document: Target.DocumentId
     readonly navigation: PageNavigation.Id
   }
-  | { readonly _tag: "RequestSent"; readonly request: NetworkRequest.NetworkRequest }
+  | {
+    readonly _tag: "RequestSent"
+    readonly request: NetworkRequest.NetworkRequest
+    /**
+     * The context of a request whose initiator names no frame or realm but that the backend knows to be the
+     * context's, as stock WebKit's download of a service worker's script: its events reach the context alone.
+     */
+    readonly context?: UserContext.Id | undefined
+  }
   /**
    * A hop named before its request event, as when a Fetch pause comes before it: the hop's `RequestSent` follows,
    * or its `HopWithdrawn` if the request event never comes.
@@ -375,7 +386,8 @@ export type Fact =
     readonly _tag: "HopHeaders"
     readonly hop: NetworkRequest.HopId
     readonly phase: "request" | "response"
-    readonly headers: Headers.Headers
+    /** The header fields in order, a name sent more than once once for each time. */
+    readonly fields: ReadonlyArray<NetworkRequest.HeaderField>
   }
   | {
     readonly _tag: "RequestFailed"
@@ -540,7 +552,8 @@ export const describedNode = (
 
 /**
  * An argument for an evaluation: a value to serialize, a handle the caller holds, or a node by its binding,
- * resolved in the realm called, whichever world it came from.
+ * resolved in the realm called, whichever world it came from. A remote value nested in a value that carries a
+ * handle crosses as that handle, as BiDi's `script.LocalValue` takes a remote reference at any depth.
  */
 export type LocalValue =
   | { readonly _tag: "Value"; readonly value: RemoteValue }
@@ -956,6 +969,11 @@ export interface UserContextOptions {
   /** The loopback port of the context's client certificate proxy, which its HTTPS traffic must go through. */
   readonly certificateProxy?: Option.Option<number> | undefined
   readonly acceptInsecureCerts: boolean
+  /**
+   * A `Downloads` declaration for the context follows its creation, before any page can open in it, so the backend
+   * need not set the context's download behavior as it creates it.
+   */
+  readonly downloadsDeclared?: boolean | undefined
 }
 
 // ── Capabilities ──────────────────────────────────────────────────────────────────────────────────────────
@@ -1060,8 +1078,8 @@ export const unsent = (error: AdapterError): AdapterError => new AdapterError({ 
 
 /**
  * An adapter error for a protocol failure. A command the browser doesn't implement is `Unsupported`, named by
- * its method, as every missing capability is; a time zone the browser refuses is `InvalidInput` naming
- * `timezone`; anything else is `Protocol`.
+ * its method, as every missing capability is, with the browser's own description as its hint where it gave one;
+ * a time zone the browser refuses is `InvalidInput` naming `timezone`; anything else is `Protocol`.
  */
 export const protocolError = (error: Protocol.ProtocolError): AdapterError =>
   new AdapterError({
@@ -1069,7 +1087,9 @@ export const protocolError = (error: Protocol.ProtocolError): AdapterError =>
       ? {
         _tag: "Unsupported",
         capability: error.reason.method,
-        hint: "This browser doesn't implement it"
+        hint: error.reason.description === undefined || error.reason.description === ""
+          ? "This browser doesn't implement it"
+          : error.reason.description
       }
       : refusedTimeZone(error.reason)
       ? new Reason.InvalidInput({
@@ -1201,8 +1221,8 @@ export interface AdapterConnection {
   /** Creates a page and waits until it is ready: initialized, with the declarations in force. */
   readonly createPage: (context: UserContext.Id) => Effect.Effect<Target.NavigableId, AdapterError>
   /**
-   * Closes a page, returning once the browser has answered, or once the command is sent where the reply waits on a
-   * beforeunload prompt; its end is the page's fact, which L1 waits for.
+   * Closes a page, returning once the browser has answered; with `runBeforeUnload`, a backend whose reply waits on
+   * the beforeunload prompt returns once the command is sent. Its end is the page's fact, which L1 waits for.
    */
   readonly closePage: (page: Target.NavigableId, options: ClosePage) => Effect.Effect<void, AdapterError>
   /** Reads the viewport declaration in force, without measuring the browser window. */

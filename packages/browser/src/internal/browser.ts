@@ -881,7 +881,8 @@ export const make = Effect.fnUntraced(function*(model: Model.Model) {
               ? undefined
               : options.emulation.viewport.deviceScaleFactor ?? 1,
             requestTiming: options?.requestTiming,
-            requestSizes: options?.requestSizes
+            requestSizes: options?.requestSizes,
+            downloadsDeclared: asked === "deny" || Option.isSome(downloads)
           })).pipe(
             Effect.catch(failed),
             Effect.flatMap((id) =>
