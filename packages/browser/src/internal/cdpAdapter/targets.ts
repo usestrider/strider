@@ -109,7 +109,6 @@ const attached = (state: State, parent: TargetEntry | undefined, params: Target.
     case "page": {
       const context = contextFor(state, info.browserContextId)
       const target = newTarget(state, kind, info, session, undefined, undefined)
-      if (info.openerId !== undefined) target.sizeAsked = state.targetsById.get(info.openerId)?.windowOpens?.shift()
       const reserved = state.reservedIds.get(info.targetId)
       state.reservedIds.delete(info.targetId)
       const id = reserved?.id ?? state.ids.navigable()
@@ -594,9 +593,10 @@ export const installHostBridgeGates = Effect.fnUntraced(
 
 /**
  * The width and height a `window.open` call's features ask for, as `width` or `innerWidth` and `height` or
- * `innerHeight`, 0 for one they leave out or don't give as a positive number.
+ * `innerHeight`, or undefined unless they give both as positive numbers: a window asked for one side only is
+ * left at its default size.
  */
-const askedSize = (features: ReadonlyArray<string>): WindowSize => {
+const askedSize = (features: ReadonlyArray<string>): WindowSize | undefined => {
   let width = 0
   let height = 0
   for (const feature of features) {
@@ -606,16 +606,17 @@ const askedSize = (features: ReadonlyArray<string>): WindowSize => {
     if (match[1]!.toLowerCase() === "width") width = value
     else height = value
   }
-  return { width, height }
+  return width > 0 && height > 0 ? { width, height } : undefined
 }
 
 export const register = (handlers: Kit.Handlers<Event>) =>
   handlers
     .on(Target.attachedToTarget, (params, { state, target }) => attached(state, target, params))
-    // Arrives on the opener before its popup attaches
+    // Arrives on the opener before its popup attaches, and for a call the browser blocks, which opens nothing
     .on(Page.windowOpen, (params, { target }) => {
       if (target?.kind !== "page") return
-      ;(target.windowOpens ??= []).push(askedSize(params.windowFeatures))
+      const size = askedSize(params.windowFeatures)
+      if (size !== undefined) (target.windowOpens ??= []).push(size)
     })
     // The session's own end, delivered by `ended`, carries everything
     .on(Target.detachedFromTarget, () => {})

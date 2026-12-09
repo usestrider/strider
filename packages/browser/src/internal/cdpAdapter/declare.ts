@@ -122,9 +122,9 @@ const dimensions = Effect.fnUntraced(function*(target: TargetEntry) {
 })
 
 /**
- * The size a viewport override gives a page: the override's, or for a popup in a window of its own that its opener
- * asked a size for, that size, which its context's viewport doesn't change (a `width` or `height` of 0 leaves that
- * dimension to its window). A viewport declared on the popup itself sizes it.
+ * The size a viewport override gives a page: the override's, or for a popup whose window confirmed the size its
+ * opener asked for, that size, which its context's viewport doesn't change. A viewport declared on the popup itself
+ * sizes it.
  */
 const overrideSize = (state: State, target: TargetEntry, override: Adapter.Override & { readonly _tag: "Viewport" }) =>
   target.windowSize !== undefined && target.page !== undefined &&
@@ -758,16 +758,32 @@ const popupBaseline = Effect.fnUntraced(function*(
 })
 
 /**
- * Whether a popup is in a window of its own, not its opener's: Chromium opens a popup its opener asked a size for
- * in a new window, and one in its opener's window is a tab, which a size asked for doesn't fit, as it doesn't fit a
- * record matched to the wrong popup. A window that can't be read, or an opener Strider doesn't track, reads as not.
+ * How much taller than its page Chromium makes a popup's window: measured on headless Chromium 155 by
+ * `Browser.getWindowForTarget` at a popup's gate, whose window was 34 px taller than the height `window.open` asked
+ * for, and as wide as asked, for sizes within the screen.
  */
-const inOwnWindow = Effect.fnUntraced(function*(state: State, target: TargetEntry, page: PageEntry) {
+const popupWindowFrame = 34
+
+/**
+ * The size a popup's opener asked `window.open` for, confirmed by the popup's window: the oldest of the opener's
+ * requests whose width is the window's and whose height is the window's less its frame. Requests before it opened
+ * no popup, as a call the browser blocked, or one this popup's window doesn't fit, and are dropped. A popup whose
+ * window fits none, as one the browser clamped to the screen, or whose window can't be read, has none.
+ */
+const confirmedSize = Effect.fnUntraced(function*(state: State, target: TargetEntry, page: PageEntry) {
   const opener = page.openerId === undefined ? undefined : state.targetsById.get(page.openerId)
-  if (opener === undefined || opener.ended) return false
-  const own = yield* windowOf(state, target).pipe(Effect.option)
-  const theirs = yield* windowOf(state, opener).pipe(Effect.option)
-  return Option.isSome(own) && Option.isSome(theirs) && own.value !== theirs.value
+  if (opener?.windowOpens === undefined || opener.windowOpens.length === 0) return undefined
+  const window = yield* BrowserCdp.getWindowForTarget({ targetId: target.targetId as Target.TargetID }).pipe(
+    Protocol.on(state.root()),
+    Effect.option
+  )
+  if (Option.isNone(window)) return undefined
+  target.windowId = window.value.windowId
+  const { width, height } = window.value.bounds
+  const queue = opener.windowOpens
+  const index = queue.findIndex((asked) => asked.width === width && asked.height + popupWindowFrame === height)
+  if (index === -1) return undefined
+  return queue.splice(0, index + 1)[index]
 })
 
 /** What a new page or frame gets before its scripts run: the declarations in force for its page. */
@@ -897,15 +913,11 @@ export const configureTarget = Effect.fnUntraced(
         }),
         Effect.gen(function*() {
           yield* (target.viewportLock ??= Semaphore.makeUnsafe(1)).takeScoped(1)
+          // Kept whether or not the context has a viewport now, so one it declares later keeps this size too
+          target.windowSize = yield* confirmedSize(state, target, page)
           const override = state.registry.overrides(placement(page)).get("Viewport")
           if (override?._tag !== "Viewport") {
             return
-          }
-          const asked = target.sizeAsked
-          if (
-            asked !== undefined && (asked.width > 0 || asked.height > 0) && (yield* inOwnWindow(state, target, page))
-          ) {
-            target.windowSize = asked
           }
           const size = overrideSize(state, target, override)
           const baseline = yield* popupBaseline(state, target, page)

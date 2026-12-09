@@ -162,16 +162,14 @@ export interface TargetEntry {
   /** For a page: the browser window that holds it, once read. */
   windowId?: number | undefined
   /**
-   * For a page: the width and height each `window.open` it called asked for, oldest first, until its popup
-   * attaches, 0 for one it left out. Chromium names no popup in `Page.windowOpen`, so a popup takes its opener's
-   * oldest.
+   * For a page: the width and height each `window.open` it called asked for with both given, oldest first.
+   * Chromium names no popup in `Page.windowOpen`, and sends it for a call it blocks too, so a popup takes the oldest
+   * its window's size confirms, dropping those before it.
    */
   windowOpens?: Array<WindowSize> | undefined
-  /** For a popup: the size the `window.open` that opened it asked for, as its opener recorded it. */
-  sizeAsked?: WindowSize | undefined
   /**
-   * For a popup in a window of its own that its opener asked a width or height for: that size, which its context's
-   * viewport doesn't change. Decided at its gate.
+   * For a popup: the size its opener's `window.open` asked for, as its window confirmed it at its gate, which its
+   * context's viewport doesn't change.
    */
   windowSize?: WindowSize | undefined
   overrideLock?: Semaphore.Semaphore | undefined
@@ -179,7 +177,7 @@ export interface TargetEntry {
   scriptLock?: Semaphore.Semaphore | undefined
 }
 
-/** A size `window.open` asked for, 0 in a dimension it left out, which the popup's window decides. */
+/** A width and height `window.open` asked for. */
 export interface WindowSize {
   readonly width: number
   readonly height: number
