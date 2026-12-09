@@ -304,8 +304,11 @@ describe("evaluation results are what arrives", () => {
     >()
   })
 
-  it("data typed with an optional cause beside name and message is taken for an Error", () => {
+  it("data with an optional stack beside name and message is taken for an Error; an optional cause is not", () => {
     expect<JSHandle.Serialized<{ name: string; message: string; cause?: unknown }>>().type.toBe<
+      { name: string; message: string; cause?: unknown }
+    >()
+    expect<JSHandle.Serialized<{ name: string; message: string; stack?: string }>>().type.toBe<
       JSHandle.NotSerializable<
         "Errors don't cross by value; return { name, message, stack } yourself, or use evaluateHandle"
       >
