@@ -85,13 +85,14 @@ const element = (name: string, id: string | undefined, classes: string | undefin
 export type Engine = "v8" | "webkit"
 
 /**
- * Where a V8 stack frame ends: `url:line:col`, `<anonymous>` for a script with no URL, `native`, or `index n` for an
- * element of `Promise.all`. An `eval` frame names its origin first (`eval at f (url:1:2), <anonymous>:1:1`).
+ * How a V8 stack frame's location ends: `:line:col` after its URL, `<anonymous>` for a script with no URL, `native`,
+ * or `index n` for an element of `Promise.all`. A URL may hold any character but a newline, parentheses included, so
+ * a frame is known by its end, not its URL's characters.
  */
-const location = String.raw`(?:[^\s()]+:\d+:\d+|<anonymous>|native|index \d+)`
+const location = String.raw`(?::\d+:\d+|<anonymous>|native|index \d+)`
 
-/** One line of V8's stack syntax: `    at f (location)` or `    at location`. */
-const frame = String.raw`\n {4}at (?:[^\n]* \()?(?:[^\n]*, )?${location}\)?`
+/** One line of V8's stack syntax: `    at f (location)`, `    at location`, or an `eval` frame's line. */
+const frame = String.raw`\n {4}at [^\n]*${location}\)?`
 
 /** Frames at the end of a description, and a description's tail that is frames alone. */
 const frames = new RegExp(String.raw`(?:${frame})+$`)
