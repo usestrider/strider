@@ -15,6 +15,7 @@ import * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import * as BidiWire from "../bidiWire.ts"
 import * as WorldNames from "../worldNames.ts"
+import * as CaptureGuard from "./captureGuard.ts"
 import { navigableById, type State } from "./state.ts"
 
 export const screenshot = Effect.fnUntraced(
@@ -83,7 +84,7 @@ export const screenshot = Effect.fnUntraced(
       },
       ...(box === undefined ? {} : { clip: { type: "box", ...box } }),
       ...(imageSize === undefined ? {} : { imageSize })
-    })).pipe(Effect.mapError(captureError))
+    })).pipe(CaptureGuard.native, Effect.mapError(captureError))
     return yield* Kit.decodeBase64(data, "browsingContext.captureScreenshot")
   }
 )

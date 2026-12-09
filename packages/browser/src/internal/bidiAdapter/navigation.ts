@@ -22,6 +22,7 @@ import { applyCache } from "./declare.ts"
 import { errorPage, errorText, intended, originOf } from "./mapping.ts"
 import {
   type CacheHold,
+  type DocumentEntry,
   type Event,
   navigableById,
   type NavigableEntry,
@@ -139,12 +140,25 @@ const readiness = (
   state.buffer.emit({ _tag: "DocumentReadiness", document: document.id, readiness })
 }
 
+/**
+ * Whether the browser has replaced a navigable's current document: a main realm has come for the navigable since the
+ * document took its own (Firefox creates it before the commit), or the document's main realm was destroyed.
+ */
+const replaced = (document: DocumentEntry) =>
+  document.navigable.pendingRealms.some((realm) => !realm.ended && realm.world._tag === "Main") ||
+  (document.hadMainRealm &&
+    !Array.from(document.realms).some((realm) => !realm.ended && realm.world._tag === "Main"))
+
 const committed = (state: State, navigable: NavigableEntry, params: BrowsingContext.NavigationInfo) => {
   const url = params.url ?? ""
   const bidi = params.navigation ?? `committed:${navigable.bidi}:${url}`
   // A duplicate commit for the current document is not another document or outcome; the same identity committing
-  // another URL is (see the earlier error page below).
-  if (navigable.document?.navigation === bidi && navigable.document.url === url) return
+  // another URL is (see the earlier error page below). Firefox 158 commits each of a page's own same-URL
+  // navigations (`location.href = location.href`) under the identity of the navigation before it, with no start,
+  // and stamps commits with the clock, so only a replacement main realm tells such a commit from a repeat.
+  if (
+    navigable.document?.navigation === bidi && navigable.document.url === url && !replaced(navigable.document)
+  ) return
   const isError = errorPage(url)
   const known = state.navigations.get(bidi)
   const bound = navigable.commandNavigations.has(bidi)
