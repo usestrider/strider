@@ -466,7 +466,7 @@ export const setInputFiles = Effect.fnUntraced(
 /**
  * `input.setFiles`'s failure for the files it was given. Firefox builds each file from its path, and refuses one it
  * can't as an unsupported operation naming the path and the platform's error (Firefox 158.0): a folder, which it has
- * no branch for, and a path with no file.
+ * no branch for, and a path with no file, named as given. A refusal that names no path stays a protocol failure.
  */
 export const setFilesError =
   (files: ReadonlyArray<string>) => (error: Protocol.ProtocolError): Adapter.AdapterError => {
@@ -475,10 +475,15 @@ export const setFilesError =
       return Kit.unsupported("upload.folders", "WebDriver BiDi's input.setFiles takes files only")
     }
     if (description.includes("NS_ERROR_FILE_NOT_FOUND")) {
-      const path = files.find((file) => description.includes(file)) ?? files[0] ?? ""
-      return new Adapter.AdapterError({
-        reason: { _tag: "FileUnreadable", path, hint: "The browser found no file at that path" }
-      })
+      // "Failed to add file <path> ([Exception… NS_ERROR_FILE_NOT_FOUND …])": the given path it names exactly, since
+      // one path can begin with another
+      const path = files.find((file) => description.startsWith(`Failed to add file ${file} (`)) ??
+        /^Failed to add file (.+?) \(\[Exception/s.exec(description)?.[1]
+      if (path !== undefined) {
+        return new Adapter.AdapterError({
+          reason: { _tag: "FileUnreadable", path, hint: "The browser found no file at that path" }
+        })
+      }
     }
     return Kit.protocolError(error)
   }
