@@ -1192,6 +1192,9 @@ export interface ReadonlyLocator
  *
  * **Gotchas**
  *
+ * Text directly in a `display: contents` element may not be scrolled into reach inside a container that is skewed
+ * and scrolls on one axis only, so an action on such an element can wait until its deadline.
+ *
  * On Chromium, pointer input into a cross-site frame goes to that frame without the browser hit-testing the pages
  * around it, so `receivesPointer` is what stops it at an element of a parent page drawn over the frame. With
  * `receivesPointer` disabled, a click there reaches the frame's element even where the parent covers it.
@@ -1959,6 +1962,11 @@ export interface Locator extends ReadonlyLocator {
   clear(options?: ActionOptions | undefined): ActionEffect
   /**
    * Scrolls the one match into view, from an isolated world of Strider's. Checks: visible, stable.
+   *
+   * **Gotchas**
+   *
+   * Text directly in a `display: contents` element may not be scrolled into reach inside a container that is skewed
+   * and scrolls on one axis only.
    *
    * **Example** (Scrolling to the footer)
    *

@@ -144,6 +144,14 @@ export const toBeVisible: Matcher<Locator.ReadonlyLocator> = (locator) => Expect
  * waits for the condition's inverse, and also passes when nothing matches. Multiple matches never pass.
  * Observation belongs to this expectation and is released when it ends; it does not scroll the element.
  *
+ * **Gotchas**
+ *
+ * Text directly in a `display: contents` element is measured through the nearest element with a box that holds it,
+ * so its ratio can be wrong in three cases. Text that overflows that element's box isn't clipped by its ancestors.
+ * That element's own overflow clip is approximate when it is rotated or skewed. With a `clip-path` on it, whether
+ * the text is shown is decided by a hit test at the centre of each line, so `pointer-events: none` on it hides the
+ * text, and a line the `clip-path` cuts through counts as wholly shown or wholly hidden.
+ *
  * **Example** (Waiting for half a card)
  *
  * ```ts import.meta.vitest
