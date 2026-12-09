@@ -1,4 +1,8 @@
 import { assert, describe, it } from "@effect/vitest"
+import { spawnSync } from "node:child_process"
+import { copyFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import type { Snapshot } from "../../../scripts/integration-budget.ts"
 import {
   changedLines,
@@ -265,6 +269,20 @@ describe("integration cost", () => {
       assert.isTrue(titles.get("case.ts")?.some((pattern) => pattern.test("reads ")) ?? false)
     })
 
+    it("selects a changed template title whose substitution renders empty", () => {
+      const source = "it(`reads ${\"\"}`, () => changed())"
+      const cases: Array<Listed> = [{ job: "firefox", file: "case.ts", name: "reads " }]
+      const selected = selection(new Map([["case.ts", [[1, 1]]]]), () => source, cases, cases)
+      assert.deepStrictEqual(selected.targets, [{ ...cases[0]!, kind: "changed" }])
+    })
+
+    it("selects a changed case through a member after a curried call", () => {
+      const source = "it.runIf(true).each([1])(\"counts %s\", () => changed())"
+      const cases: Array<Listed> = [{ job: "firefox", file: "case.ts", name: "counts 1" }]
+      const selected = selection(new Map([["case.ts", [[1, 1]]]]), () => source, cases, cases)
+      assert.deepStrictEqual(selected.targets, [{ ...cases[0]!, kind: "changed" }])
+    })
+
     it("selects an each registration's cases by its placeholders", () => {
       const source = ["it.each([1, 2])(\"counts %s\", (n) => {", "  expect(n).toBe(n)", "})"].join("\n")
       const { titles } = touchedCalls(new Map([["case.ts", [[2, 2]]]]), () => source)
@@ -492,6 +510,18 @@ describe("integration cost", () => {
       assert.include(body, "`case.ts:1` has no literal title")
     })
 
+    it("withholds goal verdicts when expected measurement invocations are missing", () => {
+      const report = renderReport({
+        plan: { ...plan, targets: [plan.targets[0]!], removed: [], notes: [] },
+        runs: 3,
+        measured: [{ target: plan.targets[0]!, seconds: [1], outcomes: { passed: 1 }, nightly: undefined }],
+        nightly: { ...nightly, issues: {} },
+        notes: []
+      })
+      assert.notInclude(report, "under goal")
+      assert.include(report, "no conclusion")
+    })
+
     it("says when the nightly's totals are unavailable", () => {
       const report = renderReport({
         plan,
@@ -504,6 +534,27 @@ describe("integration cost", () => {
       assert.include(report, "- No measurements came back from the webkit job.")
       assert.include(report, "last scheduled nightly's totals were unavailable")
     })
+  })
+
+  it("loads the report entry point without dependencies as its workflow job does", () => {
+    const checkout = mkdtempSync(join(tmpdir(), "integration-cost-report-"))
+    try {
+      writeFileSync(join(checkout, "package.json"), JSON.stringify({ type: "module" }))
+      for (const file of ["integration-cost.ts", "integration-budget.ts"]) {
+        copyFileSync(new URL(`../../../scripts/${file}`, import.meta.url), join(checkout, file))
+      }
+      const result = spawnSync(
+        process.execPath,
+        ["--input-type=module", "--eval", "import \"./integration-cost.ts\""],
+        {
+          cwd: checkout,
+          encoding: "utf8"
+        }
+      )
+      assert.strictEqual(result.status, 0, result.stderr)
+    } finally {
+      rmSync(checkout, { recursive: true, force: true })
+    }
   })
 
   describe("the comment", () => {
