@@ -119,6 +119,8 @@ export interface TargetEntry {
    * it. Its realm then ends when Chromium destroys its target, not when its session ends (`releasedWorkers`).
    */
   released?: boolean | undefined
+  /** For a service worker: set once its redundancy watch is installed (`watchRedundant`). */
+  watched?: boolean | undefined
   /** The intercept patterns last applied, so a change is applied once. */
   intercepts: string
   /**

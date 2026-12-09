@@ -535,11 +535,12 @@ const workerGate = Effect.fnUntraced(function*(state: State, target: TargetEntry
     Runtime.enable().pipe(on),
     Log.enable().pipe(on),
     Network.enable({}).pipe(on),
-    // A service worker reports its version turning redundant through a binding (`watchRedundant`). One waiting for
-    // the debugger pauses before its script, where the watch is installed ahead of the script's own listeners.
-    ...(service ? [Runtime.addBinding({ name: redundantBinding }).pipe(on)] : []),
-    ...(service && waiting
+    // A service worker reports its version turning redundant through a binding (`watchRedundant`). It pauses before
+    // its script, where the watch is installed ahead of the script's own listeners. One attached without waiting for
+    // the debugger pauses there too when its script hasn't run yet (recorded on Chromium 155).
+    ...(service
       ? [
+        Runtime.addBinding({ name: redundantBinding }).pipe(on),
         Debugger.enable({}).pipe(on),
         Debugger.setInstrumentationBreakpoint({ instrumentation: "beforeScriptExecution" }).pipe(on)
       ]
@@ -552,8 +553,12 @@ const workerGate = Effect.fnUntraced(function*(state: State, target: TargetEntry
     concurrency: "unbounded",
     discard: true
   }).pipe(Effect.ensuring(written), Effect.ignore)
-  // A worker already running when attached has run its script: the watch goes in after the script's listeners
-  if (service && !waiting) yield* Runtime.evaluate({ expression: watchRedundant }).pipe(on, Effect.ignore)
+  // A worker already running when attached has run its script: the watch goes in after the script's listeners. The
+  // evaluation itself pauses at the breakpoint, where the watch goes in, unless the worker's script paused first. One
+  // whose global has no version yet hasn't started its script, and keeps the breakpoint until it does.
+  if (service && !waiting && (yield* watch(target))) {
+    yield* Debugger.disable().pipe(on, Effect.ignore)
+  }
   return { through: 0, apply: Effect.void } satisfies ProtocolClient.Synced
 })
 
@@ -566,11 +571,49 @@ const workerGate = Effect.fnUntraced(function*(state: State, target: TargetEntry
 const redundantBinding = "__striderServiceWorkerRedundant"
 
 // Installed before the worker's script where it can be, so the script's own listeners, which may stop the event's
-// propagation, come after it. The binding's global is removed once the listener holds it.
-const watchRedundant = `(() => { const report = self.${redundantBinding}; delete self.${redundantBinding}; ` +
-  "const version = self.serviceWorker; const check = () => { if (version.state !== 'redundant') return; " +
-  "version.removeEventListener('statechange', check); report(''); }; " +
-  "version.addEventListener('statechange', check); check(); })()"
+// propagation, come after it. Everything it calls once installed is taken then, before the script can replace it,
+// and the report comes before the listener's removal, so a removal that fails can't stop it. The binding's global is
+// removed once the listener holds it. It answers `pending` while the worker's global has no version yet, which it
+// gets just before its script runs, and `absent` once the watch is in.
+const watchRedundant = `(() => { const report = self.${redundantBinding}; if (typeof report !== 'function') ` +
+  "return 'absent'; const version = self.serviceWorker; if (version === null) return 'pending'; " +
+  "const apply = Reflect.apply; " +
+  "const state = Object.getOwnPropertyDescriptor(ServiceWorker.prototype, 'state').get; " +
+  "const add = EventTarget.prototype.addEventListener; const remove = EventTarget.prototype.removeEventListener; " +
+  "const check = () => { if (apply(state, version, []) !== 'redundant') return; report(''); " +
+  "try { apply(remove, version, ['statechange', check]); } catch {} }; " +
+  `apply(add, version, ['statechange', check]); delete self.${redundantBinding}; check(); return 'installed'; })()`
+
+// Installs a service worker's redundancy watch: false while the worker's global has no version yet. A watch that
+// can't be installed is logged, since Strider won't then let go of the worker when it's unregistered.
+const watch = (target: TargetEntry): Effect.Effect<boolean> =>
+  Runtime.evaluate({ expression: watchRedundant, returnByValue: true }).pipe(
+    Protocol.on(target.session),
+    Effect.flatMap((reply) => {
+      const details = reply.exceptionDetails
+      if (details !== undefined) {
+        return Effect.logWarning(
+          `The service worker ${target.targetId} has no redundancy watch: ${
+            details.exception?.description ?? details.text
+          }`
+        ).pipe(Effect.as(true))
+      }
+      if (reply.result.value === "installed") target.watched = true
+      else if (reply.result.value === "absent" && target.watched !== true) {
+        return Effect.logWarning(`The service worker ${target.targetId} has no redundancy binding`).pipe(
+          Effect.as(true)
+        )
+      }
+      return Effect.succeed(reply.result.value !== "pending")
+    }),
+    Effect.catch((error) =>
+      target.ended
+        ? Effect.succeed(true)
+        : Effect.logWarning(`The service worker ${target.targetId} has no redundancy watch`, error).pipe(
+          Effect.as(true)
+        )
+    )
+  )
 
 /** A service worker's version turned redundant: Strider detaches from it so Chromium can end it. */
 const releaseRedundant = (state: State, target: TargetEntry) => {
@@ -668,17 +711,22 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     .on(Debugger.paused, (params, { state, target }) => {
       if (target === undefined || params.reason !== "instrumentation") return
       const on = Protocol.on(target.session)
+      // The worker always goes on, and the breakpoint stays only while its global has no version yet
       if (target.kind === "service_worker") {
         state.buffer.later(
-          Effect.all([
-            Runtime.evaluate({ expression: watchRedundant }).pipe(on, Effect.ignore),
-            Debugger.resume({}).pipe(on),
-            Debugger.disable().pipe(on)
-          ], { discard: true })
+          watch(target).pipe(Effect.flatMap((done) =>
+            Debugger.resume({}).pipe(
+              on,
+              Effect.ignore,
+              Effect.andThen(done ? Debugger.disable().pipe(on) : Effect.void)
+            )
+          ))
         )
         return
       }
-      if (target.kind !== "worker") return
+      if (target.kind !== "worker") {
+        return
+      }
       const bundle = target.page === undefined
         ? Option.none<string>()
         : state.registry.workerBundle(placement(target.page))
