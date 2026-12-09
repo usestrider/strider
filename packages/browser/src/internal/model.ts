@@ -321,6 +321,8 @@ export interface ConnectionEntry {
   readonly page: PageEntry
   /** The frame whose document opened it, where its reporter says: a page script's window does. */
   readonly frame?: Target.NavigableId | undefined
+  /** The hop of a WebSocket's handshake, where its reporter knows it: the browser's protocol does. */
+  readonly handshake?: NetworkRequest.HopId | undefined
   /** Who reported it: the browser's protocol, or a page script that watches the page's sockets. */
   readonly observedBy: "browser" | "script"
   readonly frames: Events.Channel<NetworkConnection.Frame>

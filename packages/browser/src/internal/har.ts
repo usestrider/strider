@@ -42,6 +42,7 @@ import type * as NetworkConnection from "../NetworkConnection.ts"
 import * as NetworkRequest from "../NetworkRequest.ts"
 import * as NetworkResponse from "../NetworkResponse.ts"
 import * as Reason from "../Reason.ts"
+import type * as Target from "../Target.ts"
 import type * as Adapter from "./adapter.ts"
 import * as BrowserClock from "./browserClock.ts"
 import * as Events from "./events.ts"
@@ -128,6 +129,16 @@ export const collect = (
 /** Whether a response has a body to read: not a redirect, and not one of the statuses that have none. */
 const hasBody = (status: number) =>
   !(status >= 300 && status < 400) && status !== 204 && status !== 205 && status !== 101
+
+/**
+ * The page a recorded hop's entry belongs to: its frame where the browser names one, else the page the model folded
+ * the hop under, as a Chromium or WebKit WebSocket handshake's, whose frame is unknown.
+ */
+const pageOf = (recorded: Recorded): Option.Option<Target.NavigableId> =>
+  Option.orElse(
+    NetworkRequest.frame(recorded.request),
+    () => Option.map(Option.flatMap(recorded.hop, (hop) => hop.page), (page) => page.id)
+  )
 
 /** A WebSocket's URL with the scheme its handshake request would have, so either form compares equal. */
 const socketUrl = (url: string): string => url.replace(/^ws(s?):/, "http$1:")
@@ -220,6 +231,8 @@ export const start = (
           if (claimed.has(each) || each.request.resourceType !== "webSocket" || socketUrl(each.request.url) !== url) {
             return false
           }
+          // The browser's own connection names its handshake
+          if (connection.handshake !== undefined) return each.request.hop === connection.handshake
           const frame = NetworkRequest.frame(each.request)
           const sameFrame = connection.frame !== undefined && Option.contains(frame, connection.frame)
           if (connection.frame !== undefined && Option.isSome(frame) && !sameFrame) return false
@@ -596,7 +609,7 @@ export const entryOf = (
     })
   }
   const entry: HarLog.Entry = {
-    ...Option.match(frame, { onNone: () => ({}), onSome: (frame) => ({ pageref: frame }) }),
+    ...Option.match(pageOf(recorded), { onNone: () => ({}), onSome: (page) => ({ pageref: page }) }),
     startedDateTime: Recordings.wallTime(clock, request.at),
     time,
     request: {
@@ -673,14 +686,14 @@ export const logOf = (
     files.push(...named)
     return entry
   })
-  const pages = [...new Set(entries.flatMap((recorded) => Option.toArray(NetworkRequest.frame(recorded.request))))]
+  const pages = [...new Set(entries.flatMap((recorded) => Option.toArray(pageOf(recorded))))]
   const log: HarLog.Log = {
     log: {
       version: "1.2",
       creator: { name: "Strider", version: Version.version },
       browser,
       pages: writing.detail === "minimal" ? [] : pages.map((id) => {
-        const first = entries.find((recorded) => Option.contains(NetworkRequest.frame(recorded.request), id))!
+        const first = entries.find((recorded) => Option.contains(pageOf(recorded), id))!
         return {
           startedDateTime: Recordings.wallTime(clock, first.request.at),
           id,

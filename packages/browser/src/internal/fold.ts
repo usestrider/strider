@@ -438,7 +438,12 @@ export const make = Effect.fnUntraced(function*(options: {
   /** Adds a connection a page's browser or script reported, and publishes it to its page and context. */
   const openConnection = Effect.fnUntraced(function*(
     page: Model.PageEntry,
-    fact: { readonly connection: NetworkConnection.Id; readonly kind: NetworkConnection.Kind; readonly url: Url.Url },
+    fact: {
+      readonly connection: NetworkConnection.Id
+      readonly kind: NetworkConnection.Kind
+      readonly url: Url.Url
+      readonly handshake?: NetworkRequest.HopId | undefined
+    },
     observedBy: Model.ConnectionEntry["observedBy"],
     frame?: Target.NavigableId
   ) {
@@ -459,6 +464,7 @@ export const make = Effect.fnUntraced(function*(options: {
       openedAt: DateTime.nowUnsafe(),
       page,
       frame,
+      handshake: fact.handshake,
       observedBy,
       frames: Events.make({ _tag: "Page", id: page.id }, () => context.state.getUnsafe().settings.eventLog),
       closed: yield* Deferred.make<Target.CloseReason>()

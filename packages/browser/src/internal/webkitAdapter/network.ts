@@ -427,23 +427,27 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       const id = state.ids.connection()
       state.connections.set(requestKey(session, params.requestId), id)
       // Its handshake's request event names no URL
-      state.webSocketUrls.set(requestKey(session, params.requestId), params.url)
+      // and its connection names the hop its handshake will be, so each is matched to its own
+      const request = state.ids.request()
+      state.webSocketUrls.set(requestKey(session, params.requestId), { url: params.url, request })
       state.buffer.emit({
         _tag: "ConnectionOpened",
         connection: id,
         kind: "webSocket",
         url: Urls.reported(params.url),
+        handshake: state.ids.hop(request, 0),
         navigable: Option.fromUndefinedOr(page?.id)
       })
     })
     .on(Network.webSocketWillSendHandshakeRequest, (params, { state, page, session, worker }) => {
       const key = requestKey(session, params.requestId)
-      const url = state.webSocketUrls.get(key)
-      if (url === undefined || state.requests.has(key)) return
+      const created = state.webSocketUrls.get(key)
+      if (created === undefined || state.requests.has(key)) return
+      const { url } = created
       state.webSocketUrls.delete(key)
       // The handshake's events name no frame, and a page's socket could be any of its frames, so the request names
       // only its page
-      const id = state.ids.request()
+      const id = created.request
       const request: RequestEntry = {
         id,
         session,

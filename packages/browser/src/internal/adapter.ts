@@ -398,6 +398,8 @@ export type Fact =
     readonly kind: NetworkConnection.Kind
     readonly url: Url.Url
     readonly navigable: Option.Option<Target.NavigableId>
+    /** A WebSocket's handshake hop, which the backend reports after the socket, with the same request id. */
+    readonly handshake?: NetworkRequest.HopId | undefined
   }
   | {
     readonly _tag: "ConnectionFrame"

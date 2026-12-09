@@ -492,25 +492,29 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       const id = state.ids.connection()
       state.connections.set(requestKey(target, params.requestId), id)
       // Its handshake's request event names no URL
-      state.webSocketUrls.set(requestKey(target, params.requestId), params.url)
+      // and its connection names the hop its handshake will be, so each is matched to its own
+      const request = state.ids.request()
+      state.webSocketUrls.set(requestKey(target, params.requestId), { url: params.url, request })
       state.buffer.emit({
         _tag: "ConnectionOpened",
         connection: id,
         kind: "webSocket",
         url: Urls.reported(params.url),
+        handshake: state.ids.hop(request, 0),
         navigable: Option.fromUndefinedOr(target.page?.id)
       })
     })
     .on(Network.webSocketWillSendHandshakeRequest, (params, { state, target }) => {
       if (target === undefined) return
       const key = requestKey(target, params.requestId)
-      const url = state.webSocketUrls.get(key)
-      if (url === undefined || state.requests.has(key)) return
+      const created = state.webSocketUrls.get(key)
+      if (created === undefined || state.requests.has(key)) return
+      const { url } = created
       state.webSocketUrls.delete(key)
       // The handshake's events name no frame: an out-of-process frame's socket is its own, and a page's could be any
       // frame of the page's process, so its frame is unknown and the request names only its page
       const frame = target.frame
-      const id = state.ids.request()
+      const id = created.request
       const request: RequestEntry = {
         id,
         target,
