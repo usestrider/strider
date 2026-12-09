@@ -91,14 +91,22 @@ describe("LaunchProfile", () => {
       "--disable-features=CDPScreenshotNewSurface",
       "--enable-features=Final"
     ] as const
-    const args = Chromium.argsFor({ profile: "automation", args: [...caller] }, "/tmp/profile", "pipe")
+    const args = Chromium.argsFor(
+      { startupWindow: true, profile: "automation", args: [...caller] },
+      "/tmp/profile",
+      "pipe"
+    )
     const index = args.indexOf(caller[0])
     assert.deepStrictEqual(args.slice(index, index + caller.length), [...caller])
     assert.isBelow(args.indexOf("--enable-features=CDPScreenshotNewSurface"), index)
   })
 
   it("launches with a profile value's own arguments, in place of its name's", () => {
-    const args = Chromium.argsFor({ profile: "automation", profileArgs: ["--custom"] }, "/tmp/profile", "pipe")
+    const args = Chromium.argsFor(
+      { startupWindow: true, profile: "automation", profileArgs: ["--custom"] },
+      "/tmp/profile",
+      "pipe"
+    )
     assert.strictEqual(args[0], "--custom")
     assert.notInclude(args, LaunchProfile.automation.args[0])
     assert.notInclude(args, "--enable-features=CDPScreenshotNewSurface")

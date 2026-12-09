@@ -202,6 +202,29 @@ describe("Evaluation argument reconstruction", () => {
     assert.deepStrictEqual(Array.from(result), ["page:kinds", "page:args", "page:helper", "page:fn", "page:arguments"])
   })
 
+  it("puts the handles passed after the arguments in place in a value, at any depth", () => {
+    const call = new Function(`return (${Argument.call("(value, node) => [value, node]")})`)()
+    const [first, second, node] = [{}, {}, {}]
+    const [value, passed] = call(
+      ["v", "h"],
+      {
+        type: "object",
+        value: [
+          ["foo", { type: "handle", index: 0 }],
+          ["list", { type: "array", value: [{ type: "handle", index: 1 }] }],
+          ["set", { type: "set", value: [{ type: "handle", index: 0 }] }]
+        ]
+      },
+      node,
+      first,
+      second
+    )
+    assert.strictEqual(passed, node)
+    assert.strictEqual(value.foo, first)
+    assert.strictEqual(value.list[0], second)
+    assert.isTrue(value.set.has(first))
+  })
+
   it("copies own __proto__ keys as data without changing the object prototype", () => {
     const call = new Function(`return (${Argument.call("value => value")})`)()
     const value = call(["v"], {
@@ -211,6 +234,61 @@ describe("Evaluation argument reconstruction", () => {
     assert.strictEqual(Object.getPrototypeOf(value), Object.prototype)
     assert.strictEqual(Object.prototype.hasOwnProperty.call(value, "__proto__"), true)
     assert.strictEqual(value["__proto__"], "data")
+  })
+})
+
+describe("Evaluation.toLocal", () => {
+  const realm = "R1" as Target.RealmId
+  const other = "R2" as Target.RealmId
+  const id = "H1" as Adapter.HandleId
+  const object: Adapter.RemoteValue = { type: "object", handle: id }
+  const handle = (value: Adapter.RemoteValue = object, inRealm = realm) =>
+    new Evaluation.HandleImpl(runtime(() => Effect.die("unused")), inRealm, value, Option.none())
+  const failure = (args: ReadonlyArray<unknown>) => Effect.runSync(Effect.flip(Evaluation.toLocal(args, realm)))
+
+  it("passes a handle nested at any depth, in a Map or a Set too, as the remote value it holds", () => {
+    const h = handle()
+    const local = Effect.runSync(Evaluation.toLocal([h, { foo: h }, [h], { a1: { foo: h } }, new Map([[h, h]])], realm))
+    assert.deepStrictEqual(local, [
+      { _tag: "Handle", handle: id },
+      { _tag: "Value", value: { type: "object", value: [["foo", object]] } },
+      { _tag: "Value", value: { type: "array", value: [object] } },
+      {
+        _tag: "Value",
+        value: { type: "object", value: [["a1", { type: "object", value: [["foo", object]] }]] }
+      },
+      { _tag: "Value", value: { type: "map", value: [[object, object]] } }
+    ])
+  })
+
+  it("passes a nested handle that holds a primitive as its value", () => {
+    const local = Effect.runSync(Evaluation.toLocal([{ foo: handle({ type: "number", value: 5 }) }], realm))
+    assert.deepStrictEqual(local, [{
+      _tag: "Value",
+      value: { type: "object", value: [["foo", { type: "number", value: 5 }]] }
+    }])
+  })
+
+  it("refuses a nested handle from another realm at its own path", () => {
+    const error = failure([1, { foo: handle(object, other) }])
+    assert(error._tag === "Reason" && error.reason._tag === "NotSerializable")
+    assert.strictEqual(error.reason.path, "args[1].foo")
+    assert.include(error.reason.hint, "A handle crosses only into its own realm")
+  })
+
+  it("refuses a nested handle whose value has no by-value form at its own path", () => {
+    const error = failure([[handle({ type: "function" })]])
+    assert(error._tag === "Reason" && error.reason._tag === "NotSerializable")
+    assert.strictEqual(error.reason.path, "args[0][0]")
+    assert.include(error.reason.hint, "A function has no by-value form")
+  })
+
+  it("dies on a released nested handle", () => {
+    const h = handle({ type: "number", value: 1 })
+    Effect.runSync(h.release)
+    const exit = Effect.runSyncExit(Evaluation.toLocal([{ foo: h }], realm))
+    assert(exit._tag === "Failure")
+    expect(String(exit.cause)).toContain("A JSHandle was used after it was released")
   })
 })
 

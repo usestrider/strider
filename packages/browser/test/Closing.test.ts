@@ -91,6 +91,28 @@ describe("Page.close", () => {
       }))))
     }))
 
+  it.effect("says in its Timeout that the browser answered the close, when the page never ends", () =>
+    Effect.gen(function*() {
+      let calls = 0
+      yield* Effect.scoped(Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        const closing = yield* page.close().pipe(Effect.flip, Effect.forkChild({ startImmediately: true }))
+        yield* TestClock.adjust("30 seconds")
+        const error = yield* Fiber.join(closing)
+        assert(Deadline.isTimeout(error), String(error))
+        assert.strictEqual(error.operation, "Page.close")
+        assert.notStrictEqual(
+          Option.getOrUndefined(error.hint),
+          "The browser was asked to close the page, and hadn't confirmed it by the deadline",
+          "a close the browser answered gets the hint of one it never answered"
+        )
+        assert.strictEqual((yield* page.status)._tag, "Open")
+      })).pipe(Effect.provide(layer((fake) => ({
+        // The browser answers the first close, but the page doesn't end; the scope's release closes it
+        closePage: (page, options) => calls++ === 0 ? Effect.void : fake.closePage(page, options)
+      }))))
+    }))
+
   it.effect("fails at once, with the page open, when the browser refuses the close", () =>
     Effect.gen(function*() {
       let calls = 0
