@@ -2857,6 +2857,10 @@ it.effect("releases a worker credential attempt when its target ends while the p
       method: "Fetch.continueWithAuth",
       params: { requestId: "F1", authChallengeResponse: { response: "CancelAuth" } }
     }, "a repeat challenge is cancelled once the worker's request has had its attempt")
+    // Expiring the auth route rewrites interception while the worker's chain is still open.
+    yield* Declare.carryIntercepts(state, parent)
+    assert.isTrue(calls.some((command) => command.method === "Fetch.enable"))
+    calls.length = 0
     state.targets.set(worker.session, worker)
     Targets.ended(state, worker.session, new Protocol.SessionEnded({ why: "targetDestroyed" }))
     assert.isFalse(page.ended)
@@ -2865,6 +2869,10 @@ it.effect("releases a worker credential attempt when its target ends while the p
       "a destroyed worker cannot report loadingFinished or loadingFailed; its attempt must end with it"
     )
     yield* state.buffer.flush
+    assert.isTrue(
+      calls.some((command) => command.method === "Fetch.disable"),
+      "the surviving parent must stop intercepting every request after its worker's last credentialed chain ends"
+    )
   }))
 
 describe("CDP proxy and website challenge separation", () => {
