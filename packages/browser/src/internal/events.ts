@@ -336,6 +336,11 @@ export interface Kind<A, B> {
   readonly operation: string
   /** What one event is called in a hint: `"a popup"`. */
   readonly noun: string
+  /**
+   * What a `next` waits for, as its hint names it: the noun and what its filter asks of the event,
+   * `'a request whose URL matches "**\/foo.css"'`. The noun when not given.
+   */
+  readonly waitingFor?: string | undefined
   /** The event a caller sees, made as it is delivered, and as `history` reads it. */
   readonly deliver: (value: A) => B
 }
@@ -348,6 +353,10 @@ export interface Delivery<A, B, DE> {
   readonly deliver: (value: A) => Effect.Effect<B, DE>
   readonly unfinished: (value: A) => string
 }
+
+/** An event as a hint names it: its noun, then what a filter asks of it, `"whose URL matches …"`. */
+export const describe = (noun: string, clauses: ReadonlyArray<string>): string =>
+  clauses.length === 0 ? noun : `${noun} ${clauses.join(", ")}`
 
 const immediate = <A, B>(kind: Kind<A, B>): Delivery<A, B, never> => ({
   deliver: (value) => Effect.succeed(kind.deliver(value)),
@@ -438,15 +447,27 @@ export const next = <A, B, PE, PR, DE = never>(
         }
       }
     )
+    const waited = `waited for ${kind.waitingFor ?? kind.noun}${
+      where === undefined ? "" : ", which a predicate also had to accept"
+    }`
+    // What it waited for, then why it may not have seen it: an event it missed, or one still being delivered
     const missed = (): Option.Option<string> => {
       if (Option.isSome(delivering)) {
-        return Option.some(delivery.unfinished(delivering.value))
+        const unfinished = delivery.unfinished(delivering.value)
+        return Option.some(
+          unfinished === "" ? waited : `${waited}; ${unfinished.charAt(0).toLowerCase()}${unfinished.slice(1)}`
+        )
       }
       const late = channel.entries.filter((entry) => entry.sequence < since && accepts(entry)).at(-1)
-      return late === undefined ? Option.none() : Option.some(
-        `${kind.noun} came ${
-          Math.round((subscribed - late.at) / 1e6)
-        } ms before ${kind.operation} subscribed; call ${kind.operation} before the action that causes it`
+      if (late === undefined) return Option.some(waited)
+      const before = `${Math.round((subscribed - late.at) / 1e6)} ms before ${kind.operation} subscribed`
+      // The predicate never saw an event from before the wait, and running it at the deadline could take effects or
+      // time of its own, so the hint claims only what the filter accepted
+      return Option.some(
+        where === undefined
+          ? `${waited}; ${kind.noun} came ${before}; call ${kind.operation} before the action that causes it`
+          : `${waited}; ${kind.noun} the filter accepted, which the predicate wasn't checked against, came ${before}; ` +
+            `if it was the one waited for, call ${kind.operation} before the action that causes it`
       )
     }
     const work = take.pipe(

@@ -492,7 +492,7 @@ export const start = Effect.fnUntraced(function*(
 
   const recorder: Recorders.Recorder = {
     covers,
-    begin: Effect.fnUntraced(function*(started) {
+    begin: (started) => {
       const callId = `c${++calls}`
       let parentId: Option.Option<string>
       if (started.own && Option.isSome(started.span)) {
@@ -520,38 +520,40 @@ export const start = Effect.fnUntraced(function*(
       const screenshot = action || started.name.startsWith("Expect.")
       // The target is resolved as the action starts, where it is now, and again after it, if it wasn't there yet
       let target = Option.none<Capture.CaptureTarget>()
-      if (settings.domSnapshots && action && Option.isSome(page)) {
-        yield* snapshot(callId, "before", page.value, Option.none())
-        if (Option.isSome(started.subject)) {
-          target = yield* targetOf(page.value, started.subject.value)
+      const before = Effect.gen(function*() {
+        if (settings.domSnapshots && action && Option.isSome(page)) {
+          yield* snapshot(callId, "before", page.value, Option.none())
+          if (Option.isSome(started.subject)) {
+            target = yield* targetOf(page.value, started.subject.value)
+          }
         }
-      }
-      return (exit) =>
-        Effect.gen(function*() {
-          step.end = Option.some(Adapter.now())
-          step.error = errorOf(exit, started.name)
-          if (Option.isNone(page)) {
-            return
+      })
+      const end = Effect.fnUntraced(function*(exit: Exit.Exit<unknown, unknown>) {
+        step.end = Option.some(Adapter.now())
+        step.error = errorOf(exit, started.name)
+        if (Option.isNone(page)) {
+          return
+        }
+        if (settings.domSnapshots && action) {
+          if (Option.isNone(target) && Option.isSome(started.subject)) {
+            target = yield* targetOf(page.value, started.subject.value)
           }
-          if (settings.domSnapshots && action) {
-            if (Option.isNone(target) && Option.isSome(started.subject)) {
-              target = yield* targetOf(page.value, started.subject.value)
-            }
-            yield* snapshot(callId, "after", page.value, target)
-          }
-          if (settings.screenshots !== "perAction" || !screenshot) {
-            return
-          }
-          // Completion can follow the enclosing deadline; capture has a bounded budget of its own.
-          const shot = yield* runtime.model.adapter.screenshot(page.value.id, png).pipe(
-            Operation.apart("Trace.screenshot", Duration.millis(1000)),
-            Effect.option
-          )
-          if (Option.isSome(shot)) {
-            shots.push({ callId, page: page.value.id, at: Adapter.now(), png: shot.value })
-          }
-        })
-    })
+          yield* snapshot(callId, "after", page.value, target)
+        }
+        if (settings.screenshots !== "perAction" || !screenshot) {
+          return
+        }
+        // Completion can follow the enclosing deadline; capture has a bounded budget of its own.
+        const shot = yield* runtime.model.adapter.screenshot(page.value.id, png).pipe(
+          Operation.apart("Trace.screenshot", Duration.millis(1000)),
+          Effect.option
+        )
+        if (Option.isSome(shot)) {
+          shots.push({ callId, page: page.value.id, at: Adapter.now(), png: shot.value })
+        }
+      })
+      return { before, end }
+    }
   }
   yield* Recorders.register(recorder).pipe(Scope.provide(own))
 

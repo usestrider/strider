@@ -427,6 +427,11 @@ export const continueWith: {
  *
  * Firefox can't fulfill at the `response` phase (`interception.responseFulfill`).
  *
+ * Stock WebKit takes a fulfilled response's type from `Content-Type` without its parameters, so a `charset` there is
+ * ignored and the body decodes in the page's default encoding unless it declares its own, as with `<meta charset>`
+ * (`interception.fulfillCharset`). A response with no `Content-Type` is `text/plain` there, so an HTML body shows as
+ * text, where Chromium and Firefox read the type from the body.
+ *
  * **Example** (Stubbing an API response)
  *
  * ```ts import.meta.vitest
@@ -608,13 +613,18 @@ export interface FromHarOptions {
  *
  * **Details**
  *
- * - `path` names a HAR, or the zip `Har.record` writes with `content: "attach"`, told apart by its contents, not
- *   its extension.
+ * - `path` names a HAR, or a zip such as `Har.record` writes with `content: "attach"`, told apart by its contents,
+ *   not its extension. A zip's HAR is its one entry whose name ends in `.har`, in any case, such as `har.har` or
+ *   `Recording.HAR`; a zip with no such entry, or more than one, fails with `InvalidInput`, naming what it holds.
  * - A plain HAR's bodies in files, which its entries name by `_file`, are read relative to its directory as the
  *   handler is made. One outside that directory, by its name or a symbolic link, fails with `InvalidInput`, and
  *   one that can't be read with `ReadFailed`, naming the file. They are checked as they are then, not guarded
  *   against a change to the directory while they are read.
- * - An entry matches a request by method and URL, and by body where both have one. Among those, the one whose
+ * - An entry matches a request by method and URL, and by body where both have one. Bodies match byte for byte,
+ *   except that two `multipart/form-data` bodies are compared with each one's own boundary delimiters removed,
+ *   as a browser picks a new boundary each time it submits a form. Every byte of their fields and files still
+ *   matches exactly. The recorded boundary is read from the entry's
+ *   `Content-Type` request header, or else its body's MIME type. Among the entries that match, the one whose
  *   recorded request headers the request sent most of wins, names compared in any case and values exactly, and
  *   of those the latest.
  * - Its response is fulfilled as recorded, a redirect as a redirect. The body is replayed decoded, so the headers

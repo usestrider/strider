@@ -3039,6 +3039,80 @@ export const engine = (backend: Backend) =>
             assert.deepStrictEqual(namesOf(yield* send(marked)), ["Label More"])
           }), timeout)
 
+        it.effect("an image input is named by its label, then alt, value and title, then Submit", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<label for="flag">States</label><input data-t id="flag" type="image" alt="Flag">
+<input data-t type="image" alt="Go" value="Send" title="Tip">
+<input data-t type="image" value="Send" title="Tip">
+<input data-t type="image" title="Tip">
+<input data-t type="image">
+<input data-t type="submit" title="Tip">`
+            )
+            assert.deepStrictEqual(namesOf(yield* send(marked)), ["States", "Go", "Send", "Tip", "Submit", "Submit"])
+          }), timeout)
+
+        it.effect("button-like inputs use their associated label before their value or default", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<label for="send">Send form</label><input data-t id="send" type="submit" value="Go">
+<label for="clear">Clear form</label><input data-t id="clear" type="reset">
+<label for="run">Run action</label><input data-t id="run" type="button" value="Go">`
+            )
+            assert.deepStrictEqual(namesOf(yield* send(marked)), ["Send form", "Clear form", "Run action"])
+          }), timeout)
+
+        it.effect("an image input ignores placeholder when falling back to its default name", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(backend, `<input data-t type="image" placeholder="Wrong">`)
+            assert.deepStrictEqual(namesOf(yield* send(marked)), ["Submit"])
+          }), timeout)
+
+        it.effect("button-like inputs with an explicit blank value are named by it, not a default or title", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<input data-t type="submit" value=" " title="Send form">
+<input data-t type="reset" value="" title="Clear form">
+<input data-t type="image" value="" title="Search">`
+            )
+            assert.deepStrictEqual(namesOf(yield* send(marked)), ["", "", ""])
+          }), timeout)
+
+        it.effect("a summary is named by its content, then its title", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<details><summary data-t title="Show shipping">Shipping</summary>Free</details>
+<details><summary data-t title="Show returns"></summary>Free</details>`
+            )
+            assert.deepStrictEqual(namesOf(yield* send(marked)), ["Shipping", "Show returns"])
+          }), timeout)
+
+        it.effect("a table's caption, even empty, precedes its summary; an empty figcaption is skipped", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<table data-t summary="Totals" title="Tip"><caption>Sales</caption><tr><td>1</td></tr></table>
+<table data-t summary="Totals" title="Tip"><caption></caption><tr><td>1</td></tr></table>
+<table data-t summary="Totals" title="Tip"><tr><td>1</td></tr></table>
+<figure data-t title="Tip"><figcaption></figcaption>Chart</figure>
+<figure data-t title="Tip">Chart</figure>`
+            )
+            assert.deepStrictEqual(namesOf(yield* send(marked)), ["Sales", "", "Totals", "Tip", "Tip"])
+          }), timeout)
+
+        it.effect("an SVG element is named by its title child, and an SVG link by xlink:title", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<svg><g data-t><title>Chart</title><circle r="1"></circle></g><a data-t href="#" xlink:title="Home"><text>x</text></a></svg>`
+            )
+            assert.deepStrictEqual(namesOf(yield* send(marked)), ["Chart", "Home"])
+          }), timeout)
+
         it.effect("names from content follow aria-owns after the children", () =>
           Effect.gen(function*() {
             const { send } = yield* open(
