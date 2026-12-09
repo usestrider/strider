@@ -390,7 +390,6 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       // `Uncaught TypeError: …`, or with no exception object, as for a timer an evaluation set, `Uncaught a string`
       const text = details.text.replace(/^Uncaught (\(in promise\) )?/, "")
       const thrown = exceptionParts(exception, text)
-      const at = Adapter.now()
       const stackTrace = Kit.stackFrames(details.stackTrace?.callFrames, 0)
       // A script that doesn't parse has no frames, and the details name its script and where it failed, 0-based
       const location = stackTrace.length > 0
@@ -401,13 +400,13 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           column: details.columnNumber + 1,
           scriptId: details.scriptId === undefined ? Option.none() : Option.some(details.scriptId as string)
         }))
-      const fact = (name: string, message: string): Adapter.Fact => ({
+      const fact: Adapter.Fact = {
         _tag: "UncaughtException",
         realm: Option.fromUndefinedOr(realm?.id),
         exception: new UncaughtException.UncaughtException({
           kind: details.text.startsWith("Uncaught (in promise)") ? "unhandledRejection" : "thrown",
-          name,
-          message,
+          name: thrown.name,
+          message: thrown.message,
           stack: thrown.stack,
           stackTrace,
           location,
@@ -416,60 +415,25 @@ export const register = (handlers: Kit.Handlers<Event>) =>
             : realm !== undefined
             ? { _tag: "Worker", realm: realm.id }
             : { _tag: "Page", page: target.page?.id ?? ("" as L1Target.NavigableId) },
-          at
+          at: Adapter.now()
         })
-      })
-      const fallback = fact(thrown.name, thrown.message)
-      const objectId = exception?.objectId
-      const on = Protocol.on(target.session)
-      if (realm === undefined || objectId === undefined) {
-        if (objectId !== undefined) state.buffer.later(Runtime.releaseObject({ objectId }).pipe(on, Effect.ignore))
-        if (realm === undefined) state.buffer.emit(fallback)
-        else state.buffer.emitFrom(realm, fallback)
-        return
       }
-      // The thrown object's own `name` and `message`, read in the page, hold the realm's later facts until they come
-      const error = exception!.subtype === "error"
-      state.buffer.emitFromRead(
-        realm,
-        Runtime.callFunctionOn({
-          objectId,
-          functionDeclaration: error ? readError : readValue,
-          returnByValue: true,
-          // A getter of the page's own that writes anything fails the read, which then takes the description
-          throwOnSideEffect: true
-        }).pipe(
-          on,
-          Effect.map(({ exceptionDetails, result }) => {
-            const value: unknown = result.value
-            if (exceptionDetails !== undefined) return fallback
-            if (!error) return typeof value === "string" ? fact("Error", value) : fallback
-            return Array.isArray(value) && typeof value[0] === "string" && typeof value[1] === "string"
-              ? fact(value[0], value[1])
-              : fallback
-          }),
-          Effect.ensuring(Runtime.releaseObject({ objectId }).pipe(on, Effect.ignore))
-        ),
-        fallback
-      )
+      // Read from the event alone: a read in the page would wait while it shows a dialog or runs a busy loop
+      const objectId = exception?.objectId
+      if (objectId !== undefined) {
+        state.buffer.later(Runtime.releaseObject({ objectId }).pipe(Protocol.on(target.session), Effect.ignore))
+      }
+      if (realm === undefined) state.buffer.emit(fact)
+      else state.buffer.emitFrom(realm, fact)
     })
 
-/** Reads a thrown Error's `name` and `message` as the page does, each `null` where reading it throws. */
-const readError = `function() {
-  const read = (key) => { try { return String(this[key]) } catch { return null } }
-  return [read("name"), read("message")]
-}`
-
-/** Reads a thrown object that isn't an Error as text, as the page would print it, or `null` where that throws. */
-const readValue = `function() { try { return String(this) } catch { return null } }`
-
 /**
- * The name, message and stack of an uncaught exception as its text reads: where it is an Error, the description's
- * `name: message`, up to its first frame line, or with no exception object, as for one thrown by evaluated code, the
- * event's text read the same way. The description can be the page's own `stack` text, and V8 puts the constructor's
- * name in it for an Error whose name is inherited or empty, so this is the fallback for an Error whose `name` and
- * `message` can't be read in the page. A thrown value that isn't an Error, such as a string, `undefined` or a plain
- * object, reads as an Error whose message is the value.
+ * The name, message and stack of an uncaught exception, from the event alone. For an Error, `name` and `message` are
+ * the preview's own properties where it has them whole. Otherwise they come from the description, whose first line
+ * V8 makes `name: message` from the error's current `name`, inherited or its own, whatever its `stack` reads, or from
+ * its class's name where that `name` is empty, not a string, or the `Error` a subclass inherits. With no exception
+ * object, as for one thrown by evaluated code, the event's text is read the same way. A thrown value that isn't an
+ * Error, such as a string, `undefined` or a plain object, reads as an Error whose message is the value.
  */
 const exceptionParts = (exception: Runtime.RemoteObject | undefined, text: string): {
   readonly name: string
@@ -489,16 +453,60 @@ const exceptionParts = (exception: Runtime.RemoteObject | undefined, text: strin
     return { name: "Error", message: exception.description ?? "", stack: Option.none() }
   }
   const description = exception?.description ?? text
+  const own = (key: string): string | undefined => {
+    const property = exception?.preview?.properties.find((each) => each.name === key)
+    return property !== undefined && property.type !== "object" && property.type !== "function"
+      ? property.value
+      : undefined
+  }
+  const ownName = own("name")
+  const name = ownName !== undefined && !shortened(ownName) ? ownName : undefined
+  const ownMessage = own("message")
+  const message = ownMessage === undefined ? undefined : messageAt(description, ownMessage)
+  if (message !== undefined) {
+    return {
+      name: name ?? description.slice(0, message.start - 2),
+      message: description.slice(message.start, message.end),
+      stack: description.startsWith(frameLine, message.end) ? Option.some(description) : Option.none()
+    }
+  }
   // The frames start at the first `    at ` line
-  const frames = description.indexOf("\n    at ")
+  const frames = description.indexOf(frameLine)
   const head = frames < 0 ? description : description.slice(0, frames)
   const colon = head.indexOf(": ")
   // An Error with no message renders as its bare name; text with no `name: ` is a thrown value's own
   return {
-    name: colon >= 0 ? head.slice(0, colon) : exception !== undefined ? head : "Error",
+    name: name ?? (colon >= 0 ? head.slice(0, colon) : exception !== undefined ? head : "Error"),
     message: colon >= 0 ? head.slice(colon + 2) : exception !== undefined ? "" : head,
     stack: frames >= 0 ? Option.some(description) : Option.none()
   }
+}
+
+const frameLine = "\n    at "
+
+/** Whether V8 shortened a preview's string, which it does past 100 characters: its first 50, `…`, and its last 49. */
+const shortened = (value: string): boolean => value.length === 100 && value[50] === "…"
+
+/**
+ * Where an Error's message is in its description, after `name: `, from the preview's message, whole or shortened: it
+ * ends where the frames start, or at the end, so a message line that looks like a frame stays in it.
+ */
+const messageAt = (
+  description: string,
+  message: string
+): { readonly start: number; readonly end: number } | undefined => {
+  // An empty message leaves nothing to find; the description is then the bare name
+  if (message === "") return undefined
+  const [prefix, suffix] = shortened(message) ? [message.slice(0, 50), message.slice(51)] : [message, undefined]
+  const found = description.indexOf(`: ${prefix}`)
+  if (found < 0) return undefined
+  const start = found + 2
+  if (suffix === undefined) return { start, end: start + prefix.length }
+  for (let at = description.indexOf(suffix, start + prefix.length); at >= 0; at = description.indexOf(suffix, at + 1)) {
+    const end = at + suffix.length
+    if (end === description.length || description.startsWith(frameLine, end)) return { start, end }
+  }
+  return undefined
 }
 
 // ── Operations ────────────────────────────────────────────────────────────────────────────────────────────
