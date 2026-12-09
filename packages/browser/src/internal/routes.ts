@@ -30,12 +30,14 @@ import type * as Adapter from "./adapter.ts"
 import * as BaseUrl from "./baseUrl.ts"
 import * as BrowserClock from "./browserClock.ts"
 import * as Handlers from "./handlers.ts"
+import * as HeaderFields from "./headerFields.ts"
 import type * as Model from "./model.ts"
 import * as Operation from "./operation.ts"
 import * as RouteDecision from "./routeDecision.ts"
 import type * as Runtime from "./runtime.ts"
 import * as Spans from "./spans.ts"
 import * as UrlPattern from "./urlPattern.ts"
+import * as Urls from "./urls.ts"
 import * as Watchable from "./watchable.ts"
 
 /** Where a route is registered: a page or a context. */
@@ -141,8 +143,10 @@ const changedTo = (
       Effect.map(HttpClientRequest.toWeb(request), (web) => web.url).pipe(
         Effect.mapError((error) => new Undecidable({ message: `its URL doesn't parse: ${error.message}` }))
       )
-    const before = yield* url(original)
-    const after = yield* url(request)
+    // A fragment is never sent: the routes below see the URL without it, and one that changes only the fragment
+    // changes nothing the browser is sent
+    const before = Urls.sent(yield* url(original))
+    const after = Urls.sent(yield* url(request))
     const headers = sameHeaders(request.headers, original.headers) ? undefined : plain(request.headers)
     let body: Uint8Array | undefined
     if (request.body !== base.body) {
@@ -173,7 +177,7 @@ const changedTo = (
         ...paused.request,
         method: request.method as typeof paused.request.method,
         url: after as Url.Url,
-        headers: request.headers
+        ...HeaderFields.of(HeaderFields.fieldsOf(request.headers))
       }),
       body: Option.fromUndefinedOr(body),
       decision: {
@@ -212,7 +216,7 @@ const toAdapter = (
           headers = {}
           for (const [name, value] of Object.entries(plain(data.headers))) {
             // Several cookies in one record, a line each, as a fulfilled response's are
-            headers[name] = name === "set-cookie" ? value.split(/\r?\n|, (?=[^;=]+=)/).join("\n") : value
+            headers[name] = name === "set-cookie" ? HeaderFields.splitCookies(value).join("\n") : value
           }
         }
         return {

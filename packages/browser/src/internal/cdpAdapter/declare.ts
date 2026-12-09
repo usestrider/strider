@@ -30,6 +30,7 @@ import * as Declarations from "../declarations.ts"
 import * as Operation from "../operation.ts"
 import * as ProtocolClient from "../protocolClient.ts"
 import * as TimeZone from "../timeZone.ts"
+import * as WorldNames from "../worldNames.ts"
 import * as HostBridge from "./hostBridge.ts"
 import { contextLock, downloadDirectory, forgetRetiredFrames } from "./state.ts"
 import {
@@ -59,7 +60,7 @@ export interface Setup {
 
 type Send = <M extends string, P, A>(command: Protocol.Command<M, P, A>) => Effect.Effect<void, Protocol.ProtocolError>
 
-/** A URL pattern no request matches: a scheme nothing uses. */
+/** A URL pattern no request matches: a scheme nothing uses, which keeps a worker's interceptor installed. */
 const nothing = "strider-intercepts-nothing:"
 
 // Requests fail offline, and `navigator.onLine` says so. Throttling is the same command, so the two are applied
@@ -86,11 +87,11 @@ const networkCommands = (
 
 const network = (...args: Parameters<typeof networkCommands>) => Effect.all(networkCommands(...args), { discard: true })
 
-const dimensions = Effect.fnUntraced(function*(target: TargetEntry) {
+const dimensions = Effect.fnUntraced(function*(state: State, target: TargetEntry) {
   const on = Protocol.on(target.session)
   const { executionContextId } = yield* Page.createIsolatedWorld({
     frameId: (target.frame?.frameId ?? target.targetId) as Page.FrameId,
-    worldName: "__strider_viewport"
+    worldName: WorldNames.wire(state.worlds, "__strider_viewport")
   }).pipe(on)
   if (!Number.isFinite(executionContextId)) {
     return yield* Effect.fail(
@@ -121,6 +122,25 @@ const dimensions = Effect.fnUntraced(function*(target: TargetEntry) {
   return { width: value[0], height: value[1] }
 })
 
+// The screen takes the viewport's size, and a mobile viewport's orientation follows its shape: without them, Chromium
+// keeps the real window's screen, so `screen`, `screen.orientation` and `window.orientation` ignore the viewport and
+// no `orientationchange` fires when it turns. Clearing the override restores the screen with the rest.
+const deviceMetrics = (override: Extract<Adapter.Override, { readonly _tag: "Viewport" }>) => ({
+  width: override.width,
+  height: override.height,
+  deviceScaleFactor: override.deviceScaleFactor,
+  mobile: override.mobile,
+  screenWidth: override.width,
+  screenHeight: override.height,
+  ...(override.mobile
+    ? {
+      screenOrientation: override.width > override.height
+        ? { type: "landscapePrimary" as const, angle: 90 }
+        : { type: "portraitPrimary" as const, angle: 0 }
+    }
+    : {})
+})
+
 const viewport = (
   state: State,
   target: TargetEntry,
@@ -138,16 +158,11 @@ const viewport = (
     if (override?._tag === "Viewport") {
       return Effect.gen(function*() {
         if (target.viewport === undefined) {
-          target.viewport = yield* dimensions(target).pipe(
+          target.viewport = yield* dimensions(state, target).pipe(
             Effect.match({ onFailure: () => null, onSuccess: (value) => value })
           )
         }
-        yield* Emulation.setDeviceMetricsOverride({
-          width: override.width,
-          height: override.height,
-          deviceScaleFactor: override.deviceScaleFactor,
-          mobile: override.mobile
-        }).pipe(Protocol.on(target.session))
+        yield* Emulation.setDeviceMetricsOverride(deviceMetrics(override)).pipe(Protocol.on(target.session))
       })
     }
     return Effect.gen(function*() {
@@ -167,7 +182,7 @@ const viewport = (
       }
       yield* Stream.concat(Stream.succeed(undefined), resized).pipe(
         Stream.mapEffect(() =>
-          dimensions(target).pipe(Effect.tap((value) =>
+          dimensions(state, target).pipe(Effect.tap((value) =>
             Effect.sync(() => {
               if (Option.isSome(operation)) operation.value.observe(value)
             })
@@ -324,6 +339,10 @@ const sendCache = (target: TargetEntry, disabled: boolean, on: Send) =>
     return Network.setCacheDisabled({ cacheDisabled: disabled }).pipe(on)
   })
 
+/** Whether a dialog is open on the target: Chromium answers no command the target's renderer answers until it closes. */
+const dialogOpen = (state: State, target: TargetEntry) =>
+  [...state.obligations.values()].some((obligation) => obligation._tag === "Prompt" && obligation.target === target)
+
 /** Whether a cross-document navigation is under way in a frame the target owns, or about to be. */
 const navigationPending = (state: State, target: TargetEntry) =>
   [...state.frames.values()].some((frame) =>
@@ -333,20 +352,24 @@ const navigationPending = (state: State, target: TargetEntry) =>
 
 /**
  * The cache setting a declaration or its release changes, sent to a live target and confirmed, except while a
- * navigation is under way in it. The renderer answers the command, and Chromium holds the reply while a
- * cross-process navigation is under way, until the new document commits: a route declared while the navigation
- * waits on its server, which may wait on the caller, would never return. So the wait for the reply ends once a
- * navigation is pending in the target; the command, written before, reaches the new document at its commit. The
+ * navigation is under way in it or a dialog is open on it. The renderer answers the command, and Chromium holds the
+ * reply while a cross-document navigation is under way, same-origin or not, until the new document commits, and
+ * while a dialog is open, until it closes: a route declared while the navigation waits on its server, or the dialog
+ * on a handler, either of which may wait on the caller, would never return. So the wait for the reply ends once a
+ * navigation is pending in the target or a dialog is open on it. The command, written before, takes effect at the
+ * close of a dialog, but for a navigation only once the browser has handled the commit: by then the new document's
+ * first script may have issued requests under the old setting, so a route declared mid-navigation may not keep that
+ * document's earliest requests out of the HTTP cache. The
  * reply is awaited apart from the declaration, under the connection's own deadline for a command: one that fails
  * or never comes leaves the setting unknown, so the next change sends it again. A declaration that wants the value
  * a command still unanswered sent waits for that reply, by the same rule, rather than sending it again.
  */
 const applyCache = (state: State, target: TargetEntry) => {
-  // Until the navigation is pending in the target, or the reply comes
+  // Until the navigation is pending in the target, a dialog is open on it, or the reply comes
   const until = (confirmed: Fiber.Fiber<void, Protocol.ProtocolError>) =>
     Effect.raceFirst(
       Fiber.join(confirmed),
-      state.buffer.waitFor(() => navigationPending(state, target) || undefined)
+      state.buffer.waitFor(() => navigationPending(state, target) || dialogOpen(state, target) || undefined)
     )
   return withOverrides(
     target,
@@ -480,7 +503,7 @@ const writeScripts = Effect.fnUntraced(function*(state: State, target: TargetEnt
     if (previous !== undefined) yield* removeScript(target, previous, key)
     const command = Page.addScriptToEvaluateOnNewDocument({
       source: bundle.source,
-      ...(bundle.world._tag === "Isolated" ? { worldName: bundle.world.name } : {})
+      ...(bundle.world._tag === "Isolated" ? { worldName: WorldNames.wire(state.worlds, bundle.world.name) } : {})
     })
     if (setup === undefined) {
       const { identifier } = yield* command.pipe(Protocol.on(target.session))
@@ -491,19 +514,63 @@ const writeScripts = Effect.fnUntraced(function*(state: State, target: TargetEnt
   }
 })
 
+/**
+ * Enables the interceptor on a page or frame target that had none, and waits until the target's documents have it:
+ * until the target answers a command sent after the reply, which travels behind the interceptor's loaders, or until
+ * the model has a navigation or a dialog that holds that answer back. A navigation in flight gets the loaders without
+ * the answer. A dialog's script resumes before them, so a route added while a dialog is open, on a page with no route
+ * yet, can miss the request the page's script starts as that dialog returns.
+ *
+ * The browser gives the interceptor to the documents it has taken in. A document a frame has committed, but the
+ * browser hasn't yet taken in, keeps the loaders its commit carried, and the answer doesn't tell. The browser says it
+ * took a document in with `Network.policyUpdated`, ordered with the reply on the session: one after the reply means
+ * a document may have gone without, so the target gets the same command again, until a pass sees none.
+ */
+const interceptorInstalled = Effect.fnUntraced(function*(
+  state: State,
+  target: TargetEntry,
+  enable: ReturnType<typeof Fetch.enable>
+) {
+  const held = () =>
+    dialogOpen(state, target) ||
+    [...state.navigations.values()].some((navigation) => !navigation.sameDocument && navigation.frame.owner === target)
+  while (true) {
+    const { received } = yield* target.session.sendSequenced(enable)
+    if (held()) return
+    const answered = yield* Effect.raceFirst(
+      target.session.sendSequenced(Runtime.evaluate({ expression: "0" })).pipe(Effect.as(true)),
+      state.buffer.waitFor(() => held() || undefined).pipe(Effect.as(false))
+    )
+    // Every event received before the answer has been folded by the time it returns
+    if (!answered || (target.policyUpdated ?? -1) <= received) return
+  }
+})
+
+/** The targets whose `Fetch` domain is enabled. */
+const fetchEnabled = new WeakSet<TargetEntry>()
+
 const applyIntercepts = (
   state: State,
   target: TargetEntry,
   page: PageEntry,
-  on: Send = (command) => command.pipe(Protocol.on(target.session), Effect.asVoid)
-) => writeIntercepts(state, target, placement(page), page.context, on)
+  on?: Send
+) =>
+  writeIntercepts(
+    state,
+    target,
+    placement(page),
+    page.context,
+    on ?? ((command) => command.pipe(Protocol.on(target.session), Effect.asVoid)),
+    on === undefined
+  )
 
 const writeIntercepts = Effect.fnUntraced(function*(
   state: State,
   target: TargetEntry,
   where: Declarations.Placement,
   context: ContextEntry,
-  on: Send
+  on: Send,
+  live = false
 ) {
   const intercepts = state.registry.intercepts(where)
   const proxyAuth = context.proxy?.credentials !== undefined
@@ -540,38 +607,55 @@ const writeIntercepts = Effect.fnUntraced(function*(
       : []),
     ...intercepts.response.map((urlPattern) => ({ urlPattern, requestStage: "Response" as const }))
   ]
-  // Enabled from the target's start and never disabled, with a pattern no request matches while nothing
-  // intercepts. Enabled with no patterns, a page's first request after a route's Fetch.enable replied could go
-  // past the route, about once in forty under load, apparently while the interceptor was installed again; with
-  // the pattern kept, never in 160 (QUIRKS.md, Q46 and Q103). A request paused still has its decision to come.
-  const effective = patterns.length > 0 ? patterns : [{ urlPattern: nothing, requestStage: "Request" as const }]
+  // Enabled only while a pattern needs it, since Chromium slows every request while its interceptor is installed,
+  // whatever it pauses. Enabled from disabled, the reply comes before the page has the interceptor: Chromium sends
+  // the frame its new loaders one way, so a request the page starts meanwhile goes past. A command the page answers
+  // after the reply travels behind those loaders, so a live target's declaration waits for one, and enables again
+  // when the browser took in a committed document after the reply, which kept its own loaders. A worker's
+  // loaders come by another route that no command is known to follow, so a worker keeps its interceptor
+  // installed from its start, with a pattern no request matches (QUIRKS.md, Q46 and Q103). Holding a worker's
+  // script needs a request intercept, so its pattern is never what a disabled target would have kept
+  const worker = target.kind !== "page" && target.kind !== "iframe"
   // An `Other` pause can come from the added pattern as soon as the command is sent, before its reply. Writes can
-  // overlap, as a declaration's and a gate's or a carried header's do, so each is tracked by the order it was sent
+  // overlap, as a declaration's and a gate's or a carried header's do, so each is tracked by the order it was sent;
+  // a `Fetch.disable` is a write that drops the pattern
   const writes = target.workerScriptWrites ??= {
     sent: 0,
     acknowledged: 0,
     acknowledgedHolds: false,
     inFlight: new Set()
   }
-  const write = ++writes.sent
-  if (holdsWorkerScripts) writes.inFlight.add(write)
-  target.holdsWorkerScripts = writes.acknowledgedHolds || writes.inFlight.size > 0
-  yield* Fetch.enable({
-    patterns: effective,
-    handleAuthRequests: intercepts.auth.length > 0 || challenges || proxyAuth
-  }).pipe(
-    on,
-    Effect.onExit((exit) =>
-      Effect.sync(() => {
-        writes.inFlight.delete(write)
-        if (Exit.isSuccess(exit) && write > writes.acknowledged) {
-          writes.acknowledged = write
-          writes.acknowledgedHolds = holdsWorkerScripts
-        }
-        target.holdsWorkerScripts = writes.acknowledgedHolds || writes.inFlight.size > 0
-      })
+  const tracked = <A, E, R>(command: Effect.Effect<A, E, R>) => {
+    const write = ++writes.sent
+    if (holdsWorkerScripts) writes.inFlight.add(write)
+    target.holdsWorkerScripts = writes.acknowledgedHolds || writes.inFlight.size > 0
+    return command.pipe(
+      Effect.onExit((exit) =>
+        Effect.sync(() => {
+          writes.inFlight.delete(write)
+          if (Exit.isSuccess(exit) && write > writes.acknowledged) {
+            writes.acknowledged = write
+            writes.acknowledgedHolds = holdsWorkerScripts
+          }
+          target.holdsWorkerScripts = writes.acknowledgedHolds || writes.inFlight.size > 0
+        })
+      )
     )
-  )
+  }
+  if (patterns.length === 0 && !worker) {
+    if (fetchEnabled.has(target)) {
+      yield* tracked(Fetch.disable().pipe(on))
+      fetchEnabled.delete(target)
+    }
+  } else {
+    const enable = Fetch.enable({
+      patterns: patterns.length > 0 ? patterns : [{ urlPattern: nothing, requestStage: "Request" as const }],
+      handleAuthRequests: intercepts.auth.length > 0 || challenges || proxyAuth
+    })
+    if (live && !worker && !fetchEnabled.has(target)) yield* tracked(interceptorInstalled(state, target, enable))
+    else yield* tracked(enable.pipe(on))
+    fetchEnabled.add(target)
+  }
   target.intercepts = key
 })
 
@@ -831,9 +915,9 @@ export const configureTarget = Effect.fnUntraced(
             // `innerWidth` and `innerHeight`: the layout viewport's client size leaves out a scrollbar, and at a
             // fractional device scale rounds 1 px away. It reads the main world, where no page script has run before
             // the page resumes. A renderer that answers only after the override applies, as the headless shell does,
-            // shows the override in its size or its screen: a desktop override sets the size, and a mobile one lays
-            // the page out at another size but reports the override as the screen. Either can't be told from a page
-            // of that size or screen, so either, and any reading that isn't four sizes, leaves the dimensions unknown.
+            // shows the override in its size or its screen: the override sets the screen, a desktop one sets the size
+            // too, and a mobile one may lay the page out at another size. Either can't be told from a page of that
+            // size or screen, so either, and any reading that isn't four sizes, leaves the dimensions unknown.
             target.viewport = null
             yield* setup.read(
               Runtime.evaluate({
@@ -851,12 +935,7 @@ export const configureTarget = Effect.fnUntraced(
               }
             )
           }
-          yield* setup.send(Emulation.setDeviceMetricsOverride({
-            width: override.width,
-            height: override.height,
-            deviceScaleFactor: override.deviceScaleFactor,
-            mobile: override.mobile
-          }))
+          yield* setup.send(Emulation.setDeviceMetricsOverride(deviceMetrics(override)))
         })
       ], { concurrency: "unbounded", discard: true })
     }
@@ -867,12 +946,16 @@ export const configureTarget = Effect.fnUntraced(
     }
     yield* applyIntercepts(state, target, page, setup?.send)
     yield* keepBodies(state, target, placement(page), setup?.send)
-    if (state.registry.fileChooser(placement(page)) && target.kind === "page") {
+    // An out-of-process frame's chooser opens in its own target, which intercepts it as a page's does
+    if (state.registry.fileChooser(placement(page)) && choosesFiles(target)) {
       const command = Page.setInterceptFileChooserDialog({ enabled: true })
       yield* setup === undefined ? command.pipe(Protocol.on(target.session)) : setup.send(command)
     }
   }
 )
+
+/** A target whose documents open file choosers: a page, or an out-of-process frame. */
+const choosesFiles = (target: TargetEntry) => target.kind === "page" || target.kind === "iframe"
 
 const targetsInScope = (state: State, scope: Adapter.DeclarationScope) =>
   [...state.targets.values()].filter((target) => {
@@ -923,7 +1006,7 @@ const applyToTarget = (state: State, declaration: Adapter.Declaration, target: T
         )
       )
     case "FileChooser":
-      return target.kind === "page"
+      return choosesFiles(target)
         ? Page.setInterceptFileChooserDialog({ enabled: state.registry.fileChooser(placement(page)) }).pipe(
           Protocol.on(target.session)
         ) :
@@ -1050,7 +1133,7 @@ export const restoreContext = (state: State, context: ContextEntry) => {
             ? workerIntercepts(state, target).pipe(releaseErrors)
             : applyIntercepts(state, target, target.page!).pipe(releaseErrors),
           applyCache(state, target).pipe(releaseErrors),
-          target.kind === "page"
+          choosesFiles(target)
             ? Page.setInterceptFileChooserDialog({
               enabled: state.registry.fileChooser(placement(target.page!))
             }).pipe(Protocol.on(target.session), releaseErrors)

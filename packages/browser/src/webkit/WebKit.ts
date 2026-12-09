@@ -134,11 +134,18 @@ export interface ConnectOptions extends Browser.ConnectOptions {
  *   cookie.
  * - Each new context starts a browser process, which takes about 0.6 seconds.
  * - History traversal, the locale, the time zone, the user agent, a mobile viewport, touch, keyboard layouts,
- *   permissions, downloads, file choosers (`setInputFiles` works), screencasts, PDFs, and JPEG screenshots fail
- *   with `Unsupported`. `Browser.capabilities` lists what it offers.
+ *   permissions, downloads, screencasts, PDFs, and JPEG screenshots fail with `Unsupported`.
+ *   `Browser.capabilities` lists what it offers.
+ * - File choosers are reported, but the browser cancels each as it opens, so the input gets a `cancel` event
+ *   before any decision; the files a handler chooses arrive after it. A chooser opened by an input inside a closed
+ *   shadow root, other than by a script's `click` or `showPicker`, is reported without its input, and files for it
+ *   are refused (`fileChooser`).
  * - Linux only: WebKitGTK and WPE are the stock WebKit ports with an automation mode.
  * - A MiniBrowser from Nix needs `glib-networking`'s modules on `GIO_EXTRA_MODULES` for HTTPS, which otherwise
  *   fails with "TLS support is not available"; other distributions install them where GIO looks.
+ * - A MiniBrowser from Nix also needs `shared-mime-info`'s `share` directory on `XDG_DATA_DIRS`: WebKitGTK reads a
+ *   local file's type from its name's extension there, and without it a file `setInputFiles` sets from a path has
+ *   an empty `type`. Other distributions install it in `/usr/share`, where WebKitGTK looks by default.
  *
  * **Example** (Enabling polled video)
  *

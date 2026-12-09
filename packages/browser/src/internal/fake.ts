@@ -150,6 +150,7 @@ export const capabilities: ReadonlyArray<Browser.CapabilityEntry> = [
   entry("console.frame", "unsupported", ["the timeline has no console messages"]),
   entry("requests.cause", "unsupported", ["the timeline's requests have no cause"]),
   entry("fileChooser", "unsupported", [noDom]),
+  entry("fileChooser.detachedInput", "unsupported", [noDom]),
   entry("downloads", "unsupported", ["the timeline has no downloads"]),
   entry("screenshot", "unsupported", ["nothing is painted"]),
   entry("pdf", "unsupported", ["nothing is painted"]),
@@ -217,6 +218,7 @@ export const connect = (
             navigable: page.id,
             url: Urls.reported(page.url),
             origin: "null",
+            name: Option.none(),
             createdBy: { _tag: "InitialBlank" },
             replaced: Option.none(),
             evidence: "fake: the page's initial document"
@@ -243,6 +245,7 @@ export const connect = (
             navigable: page.id,
             url: Urls.reported(url),
             origin,
+            name: Option.none(),
             createdBy: { _tag: "Navigation", navigation },
             replaced: Option.some(replaced),
             evidence: "fake: commit"
@@ -299,6 +302,7 @@ export const connect = (
                     method: "GET",
                     url,
                     headers: Headers.empty,
+                    headerFields: [],
                     resourceType: "fetch",
                     cause: Option.none(),
                     initiator: { _tag: "Document", navigable: page.id, navigation: Option.none() },
@@ -316,6 +320,7 @@ export const connect = (
                     serverAddress: Option.none(),
                     securityDetails: Option.none(),
                     headers: Headers.empty,
+                    headerFields: [],
                     servedBy: "network",
                     at: Adapter.now()
                   })

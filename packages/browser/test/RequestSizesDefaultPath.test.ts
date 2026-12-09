@@ -31,7 +31,7 @@ const setup = Effect.fnUntraced(function*() {
     end: () => {
       throw new Error("Unexpected session loss")
     },
-    lost: () => false,
+    lost: () => undefined,
     decoder: (codec, method) => (params) =>
       Effect.sync(() => {
         decodes.push(method)
@@ -61,7 +61,7 @@ const setup = Effect.fnUntraced(function*() {
         apply: (session, method, params) =>
           Effect.sync(() => {
             dispatches.push(session.key!)
-            handlers.apply(method, params, { state, target: state.targets.get(session) })
+            handlers.apply(method, params, { state, target: state.targets.get(session), received: 0 })
           }),
         lost: (_session, failure) =>
           Effect.sync(() => {
@@ -125,7 +125,7 @@ describe("Request sizes ingestion isolation", () => {
       assert.deepStrictEqual(world.dispatches, ["on", "on"])
       assert.strictEqual(on.context.requestSizes!.get(on.hop)!.decoded, 4124)
       assert.deepStrictEqual(
-        Sizes.cdp(262, on.context.requestSizes!.get(on.hop)!.decoded).responseBodyDecodedSize,
+        Sizes.cdp(262, undefined, on.context.requestSizes!.get(on.hop)!.decoded).responseBodyDecodedSize,
         Option.some(4124)
       )
       assert.strictEqual(off.ingest.queuedEvents, 0)

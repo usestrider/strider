@@ -71,8 +71,12 @@ export const capabilities = (
       ]),
       entry("network.sizes.request", "unsupported", ["no proven native sent-byte counts"]),
       entry("browser.close", "supported"),
-      entry("network.sizes.responseHeaders", "unsupported"),
-      entry("network.sizes.responseBody", "unsupported"),
+      entry("network.sizes.responseHeaders", "supported", [
+        "unavailable over HTTP/2 and HTTP/3: Chromium counts their headers only as compressed frames"
+      ]),
+      entry("network.sizes.responseBody", "partial", [
+        "unavailable for a content-coded body sent chunked or over HTTP/2 or HTTP/3: Chromium counts it only with its framing"
+      ]),
       entry("network.sizes.encoded", "unsupported"),
       entry("network.sizes.decoded", "supported"),
       entry("network.bodyChunks", "partial", [
@@ -96,7 +100,7 @@ export const capabilities = (
         "a loopback proxy per context for HTTPS and WebSocket over TLS; not with proxy or a reclaimable context"
       ]),
       entry("userContexts.proxy", "supported", [
-        "http, https and socks5 endpoints for HTTP, HTTPS and WebSocket destinations; .domain bypass matches subdomains only; loopback stays direct"
+        "http, https and socks5 endpoints for HTTP, HTTPS and WebSocket destinations; .domain bypass matches subdomains only; loopback stays direct, link-local goes through the proxy"
       ]),
       entry("userContexts.proxy.socks4", "unsupported", ["Chromium's SOCKS4 resolves names locally, not at the proxy"]),
       entry("userContexts.proxy.https", "supported", ["the proxy's certificate must be one the browser trusts"]),
@@ -113,6 +117,7 @@ export const capabilities = (
       entry("input.mediaKeys", "supported"),
       entry("input.modifierSides", "supported"),
       entry("initScripts.workers", "supported", ["dedicated workers started after the script was declared"]),
+      entry("initScripts.reusedWindow", "supported"),
       entry("network.serviceWorkers", "partial", [
         "a new service worker's script load isn't reported: Chromium fetches it before the worker starts"
       ]),
@@ -187,6 +192,7 @@ export const capabilities = (
       entry("input.touch", "supported"),
       entry("close.runBeforeUnload", "supported"),
       entry("fileChooser", "supported"),
+      entry("fileChooser.detachedInput", "supported"),
       entry("downloads", "supported"),
       entry("downloads.progress", "supported"),
       entry("downloads.cancel", "supported"),
@@ -222,6 +228,7 @@ export const capabilities = (
       entry("permissions.anyOrigin", "supported"),
       entry("interception.responseBody", "supported"),
       entry("interception.responseFulfill", "supported"),
+      entry("interception.fulfillCharset", "supported"),
       entry("interception.responseHeaders", "supported"),
       entry("interception.continueUrl", "supported"),
       entry("interception.abortReason", "supported"),
@@ -252,6 +259,9 @@ export const capabilities = (
       entry("emulation.touch", "supported", ["touch event handlers appear at the next document"]),
       entry("emulation.focus", "supported"),
       entry("bypassCSP", "supported"),
+      entry("screenshot.crossSiteFrames", "partial", [
+        "a frame from another site draws in a renderer process of its own, and a capture shows the frame it last drew, which may not have the capture's masks, style or hidden caret yet"
+      ]),
       entry("screenshot.cssScale", "supported"),
       entry("screenshot.clipScale", "supported"),
       entry("screenshot.omitBackground", "supported"),
@@ -300,6 +310,7 @@ const fold = (state: State.State): ProtocolClient.Fold => ({
     Effect.suspend(() => {
       const target = session.key === undefined ? undefined : state.targets.get(session)
       const event = target === undefined ? State.dispatchContext(state, undefined) : target.event
+      event.received = received
       event.handlers.apply(method, params, event)
       for (const guard of state.captures) {
         const document = state.navigables.get(guard.page)?.document
@@ -419,6 +430,12 @@ export const connect: (
     // Targets that existed before are attached by now; from here on, new pages were created
     yield* root.drainObserved
     state.attachedAtConnect = false
+    // A worker is listed once its first sync is done; a connection lists the workers the browser already has.
+    // Each sync ends with its replies, or with the worker's end; a failed one ends the worker.
+    yield* Effect.forEach(state.connectWorkers.splice(0), (session) => state.control.settled(session), {
+      concurrency: "unbounded",
+      discard: true
+    })
     const writer = yield* Effect.serviceOption(VideoWriter.VideoWriter)
     const capabilitySet = yield* SubscriptionRef.make(
       capabilities(info, options.ownership, version.userAgent.includes("HeadlessChrome"), Option.isSome(writer))

@@ -159,12 +159,23 @@ export const requestCausesInPart: Readonly<Record<string, "other" | "noColumn">>
 }
 
 /**
- * Whether a capture shows what was changed in a cross-site frame just before it, such as the capture's own style:
- * Chromium draws such a frame in a process of its own and captures what that process last drew.
+ * Where a frame's name in the frame tree comes from: Chromium reports the frame's `window.name` at each of its
+ * navigations, starting from its element's `name`, or its `id` where it has none; stock WebKit reports the element's
+ * `name`, or its `id`, and not a `window.name` set since; Firefox reports no frame's name.
  */
-export const crossSiteFrameCaptured: Readonly<Record<"Chromium" | "Firefox" | "WebKit", boolean>> = {
+export const frameNameSource: Readonly<Record<"Chromium" | "Firefox" | "WebKit", "window" | "element" | "none">> = {
+  Chromium: "window",
+  Firefox: "none",
+  WebKit: "element"
+}
+
+/**
+ * Whether a cross-site iframe with an `id` and no `name` is named by its `id`: Chromium runs such a frame in a process
+ * of its own, which reports only the frame's `window.name`.
+ */
+export const crossSiteFrameNamedById: Readonly<Record<"Chromium" | "Firefox" | "WebKit", boolean>> = {
   Chromium: false,
-  Firefox: true,
+  Firefox: false,
   WebKit: true
 }
 
@@ -175,5 +186,15 @@ export const crossSiteFrameCaptured: Readonly<Record<"Chromium" | "Firefox" | "W
 export const reloadAsksFramesForFresh: Readonly<Record<"Chromium" | "Firefox" | "WebKit", boolean>> = {
   Chromium: true,
   Firefox: true,
+  WebKit: false
+}
+
+/**
+ * Whether a declared viewport gives `window.screen` its size: Firefox and stock WebKit leave the screen at the real
+ * window's.
+ */
+export const screenFollowsViewport: Readonly<Record<"Chromium" | "Firefox" | "WebKit", boolean>> = {
+  Chromium: true,
+  Firefox: false,
   WebKit: false
 }

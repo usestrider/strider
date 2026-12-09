@@ -218,17 +218,18 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         state.frames.set(target.mainFrameId, page.main)
       }
     })
-    .on(Worker.workerCreated, (params, { state, target }) => {
-      if (target === undefined) return
-      const session = state.control.session(
-        WebKitWire.workerKey(target.page.pageProxyId, target.targetId, params.workerId)
-      )
+    // A target announces the workers its documents start, and a worker the workers it starts
+    .on(Worker.workerCreated, (params, { state, session: on, target, worker: starter }) => {
+      if (target === undefined || on.key === undefined) return
+      const key = WebKitWire.workerKey(WebKitWire.route(on.key), params.workerId)
+      const session = key === undefined ? undefined : state.control.session(key)
       if (session === undefined) return
       const worker: WorkerEntry = {
         event: undefined as unknown as Event,
         workerId: params.workerId,
         session,
         target,
+        starter,
         url: params.url,
         realm: undefined,
         lastConsole: undefined
@@ -254,7 +255,10 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         origin: originOf(params.url),
         kind: {
           _tag: "Worker",
-          worker: { _tag: "Dedicated", owner: Option.fromUndefinedOr(mainRealmOf(target)?.id) },
+          worker: {
+            _tag: "Dedicated",
+            owner: Option.fromUndefinedOr(starter === undefined ? mainRealmOf(target)?.id : starter.realm?.id)
+          },
           url: Urls.reported(params.url),
           page: Option.some(target.page.id),
           context: Option.some(target.page.context.id)
@@ -293,7 +297,8 @@ const installTree = (state: State, target: TargetEntry, tree: Page.FrameResource
         {
           loaderId: loader,
           url: node.frame.url === "" ? "about:blank" : node.frame.url,
-          origin: node.frame.securityOrigin
+          origin: node.frame.securityOrigin,
+          name: node.frame.name
         },
         navigation !== undefined
           ? { _tag: "Navigation", navigation: navigation.id }
@@ -415,7 +420,8 @@ const gate = (state: State, target: TargetEntry, first: boolean, paused: boolean
 const workerGate = (state: State, worker: WorkerEntry) =>
   Effect.gen(function*() {
     const on = Protocol.on(worker.session)
-    yield* Effect.all([Runtime.enable().pipe(on), Console.enable().pipe(on)], {
+    // `Worker` reports the workers this one starts, which then wait for their own gate as this one does
+    yield* Effect.all([Runtime.enable().pipe(on), Console.enable().pipe(on), Worker.enable().pipe(on)], {
       concurrency: "unbounded",
       discard: true
     }).pipe(Effect.ignore)
@@ -425,7 +431,10 @@ const workerGate = (state: State, worker: WorkerEntry) =>
     return { through: 0, apply: Effect.void } satisfies ProtocolClient.Synced
   }).pipe(
     Effect.ensuring(
-      Worker.initialized({ workerId: worker.workerId }).pipe(Protocol.on(worker.target.session), Effect.ignore)
+      Worker.initialized({ workerId: worker.workerId }).pipe(
+        Protocol.on(worker.starter?.session ?? worker.target.session),
+        Effect.ignore
+      )
     )
   )
 
