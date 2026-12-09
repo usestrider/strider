@@ -306,7 +306,7 @@ describe("evaluation results are what arrives", () => {
 
   it("data with an optional stack beside name and message is taken for an Error; an optional cause is not", () => {
     expect<JSHandle.Serialized<{ name: string; message: string; cause?: unknown }>>().type.toBe<
-      { name: string; message: string; cause?: unknown }
+      { name: string; message: string; cause?: JSHandle.Serialized<unknown> }
     >()
     expect<JSHandle.Serialized<{ name: string; message: string; stack?: string }>>().type.toBe<
       JSHandle.NotSerializable<
