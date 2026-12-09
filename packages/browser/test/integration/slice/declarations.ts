@@ -396,6 +396,31 @@ export const declarations = (
           }), timeout)
       }
 
+      it.effect("gives a popup opened with a width alone its context's viewport and scale", () =>
+        Effect.gen(function*() {
+          if (name !== "Chromium") {
+            return
+          }
+          const { origin } = yield* site
+          const context = yield* Browser.newContext({
+            emulation: { viewport: { width: 700, height: 700, deviceScaleFactor: 2 } }
+          })
+          const page = yield* context.newPage
+          const url = fixtureUrl(origin, "<h1>Popup</h1>")
+          yield* page.goto(fixtureUrl(
+            origin,
+            `<button onclick="window.open('${url}', '_blank', 'width=600')">Open popup</button>`
+          ))
+          const opened = yield* Popup.next(page)
+          yield* page.getByRole("button", { name: "Open popup" }).click()
+          const popup = yield* opened
+          yield* popup.getByRole("heading").pipe(Expect.toHaveText("Popup"))
+          assert.deepStrictEqual(
+            yield* popup.evaluateInMainWorld(() => [innerWidth, innerHeight, devicePixelRatio] as const),
+            [700, 700, 2]
+          )
+        }), timeout)
+
       // ── Viewport releases with a popup open ──
 
       it.effect("releases a page's own context's viewport promptly after it opened a popup", () =>
