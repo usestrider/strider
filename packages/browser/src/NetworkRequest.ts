@@ -453,7 +453,9 @@ export const history = (
  *
  * **Details**
  *
- * - `None` for a shared or service worker's request, and for one the browser attributed to nothing.
+ * - `None` for a shared or service worker's request, and for one the browser attributed to no frame. Such a
+ *   request can still belong to a page: Chromium's and WebKit's WebSocket handshakes name no frame, but their events
+ *   reach the page that opened the socket, and a HAR names that page as the entry's `pageref`.
  * - The frame is the main frame for a page's own requests, so its id is the page's.
  *
  * **Example** (Telling a frame's requests from its page's)
