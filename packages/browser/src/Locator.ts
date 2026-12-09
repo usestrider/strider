@@ -1586,9 +1586,10 @@ export interface Locator extends ReadonlyLocator {
    *
    * The constructor is explicit: `Event` by default, regardless of the event name. Choose `MouseEvent` for
    * mouse fields, or `CustomEvent` for `detail`. Bubbles, cancelable, and composed default to true; `init`
-   * can override them. Initialization crosses by value using the evaluation serialization rules; nested
-   * handles and DOM nodes cannot cross. The target document constructs the event in an isolated world where
-   * supported, otherwise in its main world.
+   * can override them. Initialization crosses by value using the evaluation serialization rules, except that a
+   * handle from the realm the event is constructed in, a handle to a DOM node included, crosses as itself
+   * anywhere in `init`; a DOM node itself can't cross. The target document constructs the event in an isolated
+   * world where supported, otherwise in its main world.
    *
    * A missing constructor fails with `Unsupported`; rejected initialization fails with `InvalidInput`.
    * No trusted input, focus, or scrolling is sent. Cancellation by a listener still succeeds. Dispatch is
@@ -2208,10 +2209,15 @@ export interface Locator extends ReadonlyLocator {
    *   `drag` on the element, `dragenter` and `dragover` where the target's point is, then `drop` there if a
    *   `dragover` handler accepted it, or `dragleave`, and `dragend` on the element. A document without the native
    *   `DataTransfer` and `DragEvent` constructors fails with `Unsupported` before any event is sent.
-   * - The element and the target must be in one document.
+   * - With `html: "synthetic"`, the element and the target must be in one document.
    *
    * **Gotchas**
    *
+   * - On Chromium, a native HTML drag between a page and a cross-site iframe is incomplete. The document it leaves
+   *   fires no `dragleave` or `dragend`. From the page into the iframe, the drag doesn't start with one move (the
+   *   default `steps`), and with more the iframe fires no `dragenter`, `dragover`, or `drop`. From the iframe onto
+   *   the page, one move drops, but with more the page fires none of the three. Pointer events, and HTML drags
+   *   within one document, are unaffected.
    * - In a synthetic drag, only Firefox lets `dragend` see the `dropEffect` the target set: Chromium and WebKit
    *   ignore a `dropEffect` set on a `DataTransfer` that a script made, so `dragend` sees `"none"` there.
    * - A `target` from another page is a mistake in the program, so it throws at once instead of failing as an

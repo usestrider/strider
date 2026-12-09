@@ -71,6 +71,11 @@ const addToCart = Effect.fn("addToCart")(function*(page: Page.Page) {
 ```
 
 - The body is copied out of the browser, so it outlives the page.
+- On Firefox and WebKit, a textual response's body, such as JavaScript or HTML, is the text the browser decoded, so
+  bytes that aren't valid text in its encoding aren't returned exactly: Firefox gives a body that isn't valid UTF-8
+  as Latin-1 text, and can drop a body's final bytes when they look like an unfinished UTF-8 character, and WebKit
+  replaces invalid bytes and drops a byte-order mark. Chromium returns the bytes as sent.
+  [`capabilities.has("network.responseBody.textBytes")`](/docs/browsers/choosing#checking-capabilities) says which.
 - Collection ends with the subscription's scope or when borrowed inspect access is released; a subscription started with an expired grant fails with `TargetGone`.
 - A body that can't be read fails the wait with a `ResponseError`, whose reason is one of:
   - `BodyUnavailable`: there's no body to read. Its `why` says which: a redirect, over the limit, released by the

@@ -213,6 +213,9 @@ export interface Recording extends Declaration.Registration {
  *   unless `include` names their class.
  * - A response's body, where it is embedded, is `text` when its MIME type is textual and its bytes are valid UTF-8,
  *   and base64 otherwise. A `mimeType` is the `Content-Type` as sent, with parameters such as its charset.
+ * - On Firefox and WebKit, a textual response body, embedded or attached, is the text the browser decoded, so bytes
+ *   that aren't valid text in its encoding aren't recorded exactly, and an embedded one is written as `text`
+ *   (`NetworkResponse.CapturedResponse`, `network.responseBody.textBytes`).
  * - The body each request sent is recorded whatever `content` says, and written as `postData` only when
  *   `include` names `"requestBodies"`. A text body that is valid UTF-8 is written as `text`, with a form's
  *   `params`; any other is base64 (marked with `_encoding`) or a file beside the HAR when bodies are attached. A

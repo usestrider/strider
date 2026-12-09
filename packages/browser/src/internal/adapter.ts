@@ -341,7 +341,15 @@ export type Fact =
     readonly document: Target.DocumentId
     readonly navigation: PageNavigation.Id
   }
-  | { readonly _tag: "RequestSent"; readonly request: NetworkRequest.NetworkRequest }
+  | {
+    readonly _tag: "RequestSent"
+    readonly request: NetworkRequest.NetworkRequest
+    /**
+     * The context of a request whose initiator names no frame or realm but that the backend knows to be the
+     * context's, as stock WebKit's download of a service worker's script: its events reach the context alone.
+     */
+    readonly context?: UserContext.Id | undefined
+  }
   /**
    * A hop named before its request event, as when a Fetch pause comes before it: the hop's `RequestSent` follows,
    * or its `HopWithdrawn` if the request event never comes.
@@ -544,7 +552,8 @@ export const describedNode = (
 
 /**
  * An argument for an evaluation: a value to serialize, a handle the caller holds, or a node by its binding,
- * resolved in the realm called, whichever world it came from.
+ * resolved in the realm called, whichever world it came from. A remote value nested in a value that carries a
+ * handle crosses as that handle, as BiDi's `script.LocalValue` takes a remote reference at any depth.
  */
 export type LocalValue =
   | { readonly _tag: "Value"; readonly value: RemoteValue }
