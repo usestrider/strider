@@ -229,6 +229,23 @@ export const serviceWorkers = (name: string, backend: Layer.Layer<Browser.Browse
         timeout
       )
 
+      it.effect(
+        "keeps a service worker's script load out of the page that registers it, and frameless in its context",
+        () =>
+          Effect.gen(function*() {
+            const { context, origin, page } = yield* open()
+            yield* page.goto(`${origin}/`, { waitUntil: "load" })
+            yield* register(page)
+            const script = (request: NetworkRequest.NetworkRequest) => request.url === `${origin}/sw.js`
+            assert.deepStrictEqual((yield* NetworkRequest.history(page)).entries.filter(script), [])
+            // Where the backend reports the script load at all, it is the context's, from no frame
+            for (const request of (yield* NetworkRequest.history(context)).entries.filter(script)) {
+              assert.deepStrictEqual(NetworkRequest.frame(request), Option.none())
+            }
+          }),
+        timeout
+      )
+
       it.effect("reads a service worker's POST body through a body decoder", () =>
         Effect.gen(function*() {
           const { context, origin, page } = yield* open()

@@ -33,7 +33,7 @@ import {
   placement,
   type State
 } from "./state.ts"
-import { withoutFragment } from "./tree.ts"
+import { releaseContextRequests, withoutFragment } from "./tree.ts"
 import * as Viewport from "./viewport.ts"
 
 // ── Processes and pages ───────────────────────────────────────────────────────────────────────────────────
@@ -487,6 +487,7 @@ export const removeUserContextLaunched = Effect.fnUntraced(function*(state: Stat
   // under a budget of its own (`Model.remove`)
   state.buffer.start(Effect.gen(function*() {
     yield* Effect.forEach(inContext, (page) => page.session.ended, { discard: true })
+    releaseContextRequests(state, (request) => request.context === context)
     state.contexts.delete(id)
     if (context.browserContextId !== undefined) state.contextsByWk.delete(context.browserContextId)
     yield* state.buffer.run(() => state.buffer.emit({ _tag: "UserContextRemoved", context: id }))
