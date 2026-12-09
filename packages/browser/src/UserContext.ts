@@ -530,6 +530,15 @@ export interface UserContext extends ObservedUserContext {
   /**
    * Overrides the given settings for every page while the registration lives.
    *
+   * **Gotchas**
+   *
+   * - On Chromium, a shared or service worker's `navigator.userAgent` stays the browser's own under an emulated
+   *   `userAgent`, though its requests send the emulated one (`emulation.userAgent.sharedWorkers`).
+   * - On Firefox, a dedicated worker's requests send the browser's own `user-agent` header, though its
+   *   `navigator.userAgent` is emulated (`emulation.userAgent.dedicatedWorkerRequests`).
+   * - A dedicated worker that's already running keeps the `navigator.userAgent` it started with; its languages and
+   *   request headers follow a new or removed declaration.
+   *
    * **Example** (Dark mode for every page)
    *
    * ```ts import.meta.vitest

@@ -30,7 +30,7 @@ import * as Kit from "../adapterKit.ts"
 import type * as ProtocolClient from "../protocolClient.ts"
 import * as Urls from "../urls.ts"
 import * as WorldNames from "../worldNames.ts"
-import { configureTarget, configureWorker, type Setup, workerCache } from "./declare.ts"
+import { configureDedicatedWorker, configureTarget, configureWorker, type Setup } from "./declare.ts"
 import * as HostBridge from "./hostBridge.ts"
 import * as Input from "./input.ts"
 import { frameUrl, targetKind } from "./mapping.ts"
@@ -555,7 +555,7 @@ const workerGate = Effect.fnUntraced(function*(state: State, target: TargetEntry
     ...(target.kind === "worker" ? [autoAttach.pipe(on)] : []),
     ...(pageless(target)
       ? configureWorker(state, target, (command) => command.pipe(on, Effect.asVoid), written)
-      : [workerCache(state, target, (command) => command.pipe(on, Effect.asVoid))]),
+      : configureDedicatedWorker(state, target, (command) => command.pipe(on, Effect.asVoid))),
     resume(target.session, waiting)
   ], {
     concurrency: "unbounded",

@@ -290,6 +290,11 @@ export const capabilities = (
       ]),
       entry("emulation.viewport.deviceScaleFactor", "supported"),
       entry("emulation.userAgent", "supported"),
+      entry("emulation.userAgent.sharedWorkers", "unsupported", ["service and shared workers aren't attached"]),
+      entry("emulation.userAgent.dedicatedWorkerRequests", "unsupported", [
+        "a dedicated worker's requests send the browser's own user-agent header; its navigator.userAgent is emulated " +
+        "as the worker starts"
+      ]),
       entry("emulation.locale", "supported"),
       entry("emulation.timezone", "supported"),
       entry("emulation.geolocation", "supported"),
