@@ -413,7 +413,7 @@ Adapter responsibilities:
     A committed document retains the correlated start bounds for readiness until it is replaced; the retained completed failure keeps its identities
     until error-document attribution is settled.
 - **The initialization gate** (a `Latch`). Configure a target before its scripts run, then publish it as Ready:
-  - **CDP:** `setAutoAttach{flatten, waitForDebuggerOnStart}`, applied recursively. For paused pages, write domain enablement, the frame snapshot, Runtime replay, recursive attachment, and required declarations before `runIfWaitingForDebugger`, then collect their replies. Network events, navigation starts, and Fetch decisions run during this initial sync so a first routed request can produce the renderer; frame and realm events wait for the snapshot. Resume also runs on failure, without a second resume after success. Iframe targets and unpaused pages retain snapshot-first initialization.
+  - **CDP:** `setAutoAttach{flatten, waitForDebuggerOnStart}`, applied recursively. For paused pages, write domain enablement, the frame snapshot, Runtime replay, recursive attachment, and required declarations before `runIfWaitingForDebugger`, then collect their replies. Network events, navigation starts, and Fetch decisions run during this initial sync so a first routed request can produce the renderer; frame and realm events wait for the snapshot. Dialogs run during every page's initial sync, paused or not, since a dialog holds back the renderer's replies until it closes. Resume also runs on failure, without a second resume after success. Iframe targets and unpaused pages retain snapshot-first initialization.
   - **WebKit:** `Target.resume`.
   - **BiDi:** native scoped declarations.
 

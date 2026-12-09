@@ -119,11 +119,13 @@ target, deadlocks until a timeout. Targets Strider doesn't control that attach p
 
 **Paused CDP pages write their declarations before resume without waiting for renderer replies.** A page in a new
 browsing context group may need its first response before Chromium creates the renderer. Its initial sync therefore
-folds network events, navigation starts, and Fetch decisions while frame and realm events wait for the sequenced
-snapshot; events folded early are never replayed. Required declaration replies must finish before Ready, including
+folds network events, navigation starts, Fetch decisions, and dialogs while frame and realm events wait for the
+sequenced snapshot; events folded early are never replayed. A dialog blocks its renderer, and Chromium leaves a reply
+the renderer owes unanswered until the dialog closes, so every page's sync, paused or not, folds its dialogs early, and
+the dialog policy answers them through the browser. Required declaration replies must finish before Ready, including
 successful script identifiers needed for cleanup when another declaration fails. Rejected: resuming before writing
 declarations, which loses first-request routing and first-script initialization; waiting for renderer replies before
-resume, or withholding Fetch decisions until the snapshot, both of which can deadlock initialization.
+resume, or withholding Fetch decisions or dialogs until the snapshot, all of which can deadlock initialization.
 
 
 **`PageAdded` comes before `PageReady`.** L1 needs a page's id while its gate runs, for declarations scoped to the
