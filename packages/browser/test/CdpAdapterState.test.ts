@@ -872,6 +872,73 @@ describe("CDP CORS preflight attribution", () => {
       assert.strictEqual(response.response.status, 204)
     }).pipe(Effect.scoped))
 
+  it.effect("publishes a held preflight before its buffered response and finish", () =>
+    Effect.gen(function*() {
+      const { state, target, page, facts } = yield* withPage()
+      const handlers = Network.register(Kit.handlers<State.Event>())
+      const event = { state, target }
+      handlers.apply("Network.requestWillBeSent", preflight, event)
+      handlers.apply("Network.requestWillBeSentExtraInfo", { ...sentAs({}), requestId: "P1" }, event)
+      handlers.apply("Network.responseReceivedExtraInfo", { ...received(204, {}), requestId: "P1" }, event)
+      handlers.apply("Network.responseReceived", answered, event)
+      handlers.apply("Network.loadingFinished", { requestId: "P1", timestamp: 1, encodedDataLength: 0 }, event)
+      yield* state.buffer.flush
+      assert.lengthOf(facts, 0, "no preflight facts escape before its initiator is known")
+      handlers.apply("Network.requestWillBeSent", fetch, event)
+      yield* state.buffer.flush
+      const [request] = preflightSent(facts)
+      assert.isDefined(request)
+      assert.deepStrictEqual(request.initiator, {
+        _tag: "Document",
+        navigable: page.id,
+        navigation: Option.none()
+      })
+      assert.deepStrictEqual(facts.flatMap((fact) => {
+        if (fact._tag === "RequestSent" && fact.request.hop === request.hop) return [fact._tag]
+        if (fact._tag === "ResponseReceived" && fact.response.hop === request.hop) return [fact._tag]
+        if (fact._tag === "RequestFinished" && fact.hop === request.hop) return [fact._tag]
+        return []
+      }), ["RequestSent", "ResponseReceived", "RequestFinished"])
+      assert.strictEqual(state.awaitingInitiator.size, 0)
+      assert.strictEqual(state.earlyHeaders.size, 0)
+    }).pipe(Effect.scoped))
+
+  for (const end of ["target", "page"] as const) {
+    it.effect(`drops a worker preflight whose fetch never arrives when its ${end} closes`, () =>
+      Effect.gen(function*() {
+        const { state, target, page, facts } = yield* withPage()
+        const worker: State.TargetEntry = {
+          ...target,
+          page,
+          kind: "worker",
+          session: { ...session, key: "worker" as Protocol.SessionKey }
+        }
+        state.targets.set(worker.session, worker)
+        const handlers = Network.register(Kit.handlers<State.Event>())
+        const event = { state, target: worker }
+        handlers.apply("Network.requestWillBeSent", preflight, event)
+        handlers.apply("Network.requestWillBeSentExtraInfo", { ...sentAs({}), requestId: "P1" }, event)
+        handlers.apply("Network.responseReceivedExtraInfo", { ...received(204, {}), requestId: "P1" }, event)
+        handlers.apply("Network.responseReceived", answered, event)
+        handlers.apply("Network.loadingFinished", { requestId: "P1", timestamp: 1, encodedDataLength: 0 }, event)
+        yield* state.buffer.flush
+        assert.lengthOf(facts, 0, "the request, response and finish remain unpublished")
+        assert.strictEqual(state.awaitingInitiator.size, 1)
+        assert.strictEqual(state.earlyHeaders.size, 1)
+        assert.strictEqual(state.requests.size, 0)
+        if (end === "target") {
+          Targets.ended(state, worker.session, new Protocol.SessionEnded({ why: "targetDestroyed" }))
+        } else {
+          Tree.endPage(state, page, new Target.PageClosed({ by: "command" }), "test")
+        }
+        yield* state.buffer.flush
+        assert.strictEqual(state.awaitingInitiator.size, 0)
+        assert.strictEqual(state.earlyHeaders.size, 0)
+        assert.strictEqual(state.requests.size, 0)
+        assert.lengthOf(preflightSent(facts), 0, "closure does not publish the orphaned preflight")
+      }).pipe(Effect.scoped))
+  }
+
   it.effect("keeps a dedicated worker's preflight the worker's", () =>
     Effect.gen(function*() {
       const { state, target, page, facts } = yield* withPage()
