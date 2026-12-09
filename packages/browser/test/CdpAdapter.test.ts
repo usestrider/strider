@@ -2441,6 +2441,28 @@ const replyCapture = (browser: Effect.Success<typeof makeBrowser>, command: Sent
   browser.receive({ id: command.id, sessionId: command.sessionId, result: { data: "AA==" } })
 
 describe("Chromium capture document replacement", () => {
+  it.effect("returns capture invalidation only after its background is reset", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const h = yield* sentHeaders()
+        const page = yield* h.page.control
+        const pending = yield* Effect.forkScoped(
+          page.screenshot({ caret: "initial", omitBackground: true }).pipe(Effect.flip)
+        )
+        yield* Queue.take(h.captures)
+        yield* h.browser.receive(replacementEvent())
+        yield* h.barrier
+        let reset = yield* Queue.take(h.preparation)
+        while (reset.method !== "Emulation.setDefaultBackgroundColorOverride") reset = yield* Queue.take(h.preparation)
+        yield* drain
+        assert.isUndefined(pending.pollUnsafe(), "invalidation returns after the background reset")
+        yield* h.browser.receive({ id: reset.id, sessionId: reset.sessionId, result: {} })
+        const error = yield* Fiber.join(pending)
+        assert.strictEqual(error._tag, "PageError")
+        if (error._tag === "PageError") assert.strictEqual(error.reason._tag, "CaptureInvalidated")
+      })
+    ).pipe(onTestClock))
+
   it.effect("does not let an unanswered polled trace capture block replacement screenshots", () =>
     withProtocolScheduler((drain) =>
       Effect.gen(function*() {
