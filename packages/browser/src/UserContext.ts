@@ -246,7 +246,8 @@ export interface UserContext extends ObservedUserContext {
    * (`storageState.opfs`), where the browser has none (stock WebKit), and for an origin that can't be a secure
    * context: one that isn't HTTPS or HTTP on a loopback host such as `localhost` or `127.0.0.1`, or, for a
    * partitioned origin, whose top-level origin isn't. A cookie with an empty name refuses before mutation, with
-   * `Unsupported` (`cookies.nameless`), where the browser can't set one (Firefox).
+   * `Unsupported` (`cookies.nameless`), where the browser can't set one (Firefox). A `SameSite=None` cookie that
+   * isn't `Secure`, which browsers refuse, refuses before mutation with `InvalidInput`, on every browser.
    * Existing-page sessionStorage, HTTP cache, and service-worker registrations are unchanged.
    *
    * **Gotchas**
@@ -840,7 +841,8 @@ export interface Options {
    * **Gotchas**
    *
    * A cookie with an empty name fails the context with `Unsupported` (`cookies.nameless`) before it is created,
-   * where the browser can't set one (Firefox).
+   * where the browser can't set one (Firefox). A `SameSite=None` cookie that isn't `Secure`, which browsers refuse,
+   * fails it with `InvalidInput` before it is created, on every browser.
    *
    * @default empty storage
    */
