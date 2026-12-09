@@ -198,3 +198,15 @@ export const screenFollowsViewport: Readonly<Record<"Chromium" | "Firefox" | "We
   Firefox: false,
   WebKit: false
 }
+
+/**
+ * Whether the dialog policy answers an alert a script raises in a popup it has just opened, which shares the
+ * opener's process: stock WebKit's inspector answers nothing for a process whose alert is open, so the popup is
+ * never set up or paired with its Automation window, the only place its dialogs can be seen, and the alert stays
+ * open while the opener's script waits on it.
+ */
+export const answersAlertInSameProcessPopup: Readonly<Record<"Chromium" | "Firefox" | "WebKit", boolean>> = {
+  Chromium: true,
+  Firefox: true,
+  WebKit: false
+}
