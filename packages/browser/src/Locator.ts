@@ -1586,9 +1586,10 @@ export interface Locator extends ReadonlyLocator {
    *
    * The constructor is explicit: `Event` by default, regardless of the event name. Choose `MouseEvent` for
    * mouse fields, or `CustomEvent` for `detail`. Bubbles, cancelable, and composed default to true; `init`
-   * can override them. Initialization crosses by value using the evaluation serialization rules; nested
-   * handles and DOM nodes cannot cross. The target document constructs the event in an isolated world where
-   * supported, otherwise in its main world.
+   * can override them. Initialization crosses by value using the evaluation serialization rules, except that a
+   * handle from the realm the event is constructed in, a handle to a DOM node included, crosses as itself
+   * anywhere in `init`; a DOM node itself can't cross. The target document constructs the event in an isolated
+   * world where supported, otherwise in its main world.
    *
    * A missing constructor fails with `Unsupported`; rejected initialization fails with `InvalidInput`.
    * No trusted input, focus, or scrolling is sent. Cancellation by a listener still succeeds. Dispatch is

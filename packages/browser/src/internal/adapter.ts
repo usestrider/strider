@@ -544,7 +544,8 @@ export const describedNode = (
 
 /**
  * An argument for an evaluation: a value to serialize, a handle the caller holds, or a node by its binding,
- * resolved in the realm called, whichever world it came from.
+ * resolved in the realm called, whichever world it came from. A remote value nested in a value that carries a
+ * handle crosses as that handle, as BiDi's `script.LocalValue` takes a remote reference at any depth.
  */
 export type LocalValue =
   | { readonly _tag: "Value"; readonly value: RemoteValue }
