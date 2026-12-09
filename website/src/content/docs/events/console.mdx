@@ -155,7 +155,9 @@ A message's `text` is the call's arguments with their format specifiers applied,
 value, as the browser's developer tools print it: `console.log([1, 2, 3], {a: 1}, window)` reads
 `[1, 2, 3] {a: 1} Window` on every browser. An `Error` reads as its name and its whole message, without its stack:
 `console.log(new Error("boom"))` reads `Error: boom`. Inside a preview, an `Error` reads as its class on Firefox
-(`[Error]`), and Chromium shortens it to 100 characters. A function, a symbol, a date, or an instance of a class can
+(`[Error]`), and Chromium and stock WebKit shorten it to its first 100 characters, ending it with `…`. On Chromium, a
+line of the message that starts with `at` can be lost: when the message's own last lines are stack frames, as when it
+quotes another error's stack, and when a preview shortens the error partway through that line. A function, a symbol, a date, or an instance of a class can
 read differently from one browser to another, so match a message on the text the page wrote rather than on how such
 a value reads.
 
