@@ -518,14 +518,15 @@ declare const withUserGesture: <A, E, R>(self: Effect<A, E, R>) => Effect<A, E, 
 declare const UserGesture: Context.Reference<boolean>
 
 // JSHandle
+type IsError<A> =                                      // an Error, told from data with its fields by declaring `stack` optional, as Error and its subclasses do
+  A extends Error ? "stack" extends keyof A ? {} extends Pick<A, "stack" & keyof A> ? true : false : false : false
 type Serialized<A> =                                   // what actually arrives: defined once, next to our serializer, the same on every backend
   A extends string | number | boolean | bigint | null | undefined | Date | RegExp ? A
   : A extends ReadonlyMap<infer K, infer V> ? Map<Serialized<K>, Serialized<V>>
   : A extends ReadonlySet<infer T> ? Set<Serialized<T>>
   : A extends ReadonlyArray<infer T> ? Array<Serialized<T>>
   : A extends Node ? NotSerializable<"DOM nodes don't cross by value; use evaluateHandle">
-  : A extends Error ? "cause" extends keyof A ? {} extends Pick<A, "cause"> ? NotSerializable<"Errors don't cross by value; return { name, message, stack } yourself, or use evaluateHandle">   // the browser sends an Error with no data
-    : { [K in keyof A as A[K] extends Function | symbol ? never : K]: Serialized<A[K]> }   // data with an Error's fields, told apart by not declaring `cause` optional
+  : IsError<A> extends true ? NotSerializable<"Errors don't cross by value; return { name, message, stack } yourself, or use evaluateHandle">   // the browser sends an Error with no data
   : A extends Function | symbol ? never
   : { [K in keyof A as A[K] extends Function | symbol ? never : K]: Serialized<A[K]> }   // class instances arrive as their data
 

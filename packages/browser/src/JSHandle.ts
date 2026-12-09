@@ -39,11 +39,11 @@ export interface NotSerializable<Message extends string> {
   readonly [NotSerializableTypeId]: Message
 }
 
-// An Error is told from data with its fields by an optional `cause`, which every Error and subclass declares
-// (ES2022 and later) and an object literal never does: a literal's `cause` is required. Data typed with an optional
-// `cause` beside `name` and `message` is taken for an Error, and an Error typed through an interface without
-// `cause`, or under a lib before ES2022, is taken for data, though it fails at run time.
-type IsError<A> = A extends Error ? "cause" extends keyof A ? {} extends Pick<A, "cause" & keyof A> ? true : false
+// An Error is told from data with its fields by an optional `stack`: `Error` declares `stack?: string`, every subclass
+// inherits it that way, and an object literal never has one optional, only absent or required. Data typed with an
+// optional `stack` beside `name` and `message` is taken for an Error, and an Error subclass that redeclares `stack`
+// as required is taken for data, though it fails at run time.
+type IsError<A> = A extends Error ? "stack" extends keyof A ? {} extends Pick<A, "stack" & keyof A> ? true : false
   : false
   : false
 
@@ -63,10 +63,10 @@ type IsError<A> = A extends Error ? "cause" extends keyof A ? {} extends Pick<A,
  *
  * **Gotchas**
  *
- * - A type is taken for an Error when it has Error's fields and declares `cause` optional, as `Error` and its
- *   subclasses do. Data typed that way is refused too, while an object literal with `name`, `message`, and `cause`
- *   arrives as data, since its `cause` is required. Under a TypeScript lib before ES2022, whose `Error` has no
- *   `cause`, Errors are typed as data, though they still fail at run time.
+ * - A type is taken for an Error when it has Error's fields and declares `stack` optional, as `Error` and its
+ *   subclasses do; an object literal's `stack` is absent or required, so it arrives as data. Data typed with an
+ *   optional `stack` beside `name` and `message` is refused too, and an Error subclass that redeclares `stack` as
+ *   required is typed as data, though it still fails at run time.
  *
  * **Example** (Returning an Error's fields)
  *
