@@ -51,7 +51,14 @@ import * as os from "node:os"
 import * as path from "node:path"
 import * as Handles from "../../../src/internal/handles.ts"
 import { site } from "../adapter/harness.ts"
-import { emptyErrorNameReads, fullySupports, requestCausesInPart, status, supports } from "./capabilities.ts"
+import {
+  emptyErrorNameReads,
+  fullySupports,
+  inheritedErrorNameReads,
+  requestCausesInPart,
+  status,
+  supports
+} from "./capabilities.ts"
 import { navigationFailure } from "./navigationFailure.ts"
 import * as SharedContext from "./sharedContext.ts"
 
@@ -677,7 +684,11 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
             [`const e = new Error("unnamed"); e.name = ""; throw e`, ...emptyErrorNameReads[name]],
             [`const e = new Error("hyphenated"); e.name = "my-name"; throw e`, "my-name", "hyphenated"],
             [`throw new Error("line1\\nline2")`, "Error", "line1\nline2"],
-            [`class ValidationError extends Error {}; throw new ValidationError("v")`, "Error", "v"],
+            [
+              `class ValidationError extends Error {}; throw new ValidationError("v")`,
+              inheritedErrorNameReads[name],
+              "v"
+            ],
             [`throw undefined`, "Error", "undefined"]
           ]
           // Thrown from the page's own script: Chromium sends no exception object for one thrown from evaluated code

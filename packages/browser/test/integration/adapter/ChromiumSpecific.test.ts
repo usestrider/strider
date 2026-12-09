@@ -599,46 +599,30 @@ describe("Chromium adapter, CDP only", () => {
         )
       }
 
-      it.effect(
-        "releases remote errors created when reading an uncaught exception is refused",
-        () =>
-          Effect.gen(function*() {
-            const served = yield* site
-            const log: Array<{ readonly sent: boolean; readonly wire: any }> = []
-            yield* Effect.scoped(Effect.gen(function*() {
-              const page = yield* Browser.newPage()
-              const thrown = yield* UncaughtException.next(page)
-              const html =
-                `<script>const e = new Error("refused-read"); Object.defineProperty(e, "name", {get() { globalThis.changed = true; return "Changed" }}); throw e</script>`
-              yield* page.goto(`${served.origin}/fixture?html=${encodeURIComponent(html)}`, { waitUntil: "load" })
-              yield* thrown
-              yield* page.evaluateInMainWorld(() => undefined)
-              const read = log.find(({ sent, wire }) =>
-                sent && wire.method === "Runtime.callFunctionOn" && wire.params.throwOnSideEffect
-              )
-              assert.isDefined(read)
-              const reply = log.find(({ sent, wire }) => !sent && wire.id === read!.wire.id)
-              const rejected = [
-                reply?.wire.result?.result?.objectId,
-                reply?.wire.result?.exceptionDetails?.exception?.objectId
-              ]
-              assert.isTrue(
-                rejected.every((id) => typeof id === "string"),
-                "the refused read returns both error handles"
-              )
-              assert.deepStrictEqual(
-                rejected.map((id) =>
-                  log.some(({ sent, wire }) =>
-                    sent && wire.method === "Runtime.releaseObject" && wire.params.objectId === id
-                  )
-                ),
-                [true, true],
-                "both the result and exceptionDetails remote errors must be released"
-              )
-            })).pipe(Effect.provide(loggedBackend(log)))
-          }),
-        timeout
-      )
+      it.effect("reads an uncaught exception without running code in the page", () =>
+        Effect.gen(function*() {
+          const served = yield* site
+          const log: Array<{ readonly sent: boolean; readonly wire: any }> = []
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* Browser.newPage()
+            const thrown = yield* UncaughtException.next(page)
+            const html = `<script>const e = new Error("unread"); e.name = "Unread"; throw e</script>`
+            yield* page.goto(`${served.origin}/fixture?html=${encodeURIComponent(html)}`, { waitUntil: "load" })
+            const error = yield* thrown
+            assert.deepStrictEqual([error.name, error.message], ["Unread", "unread"])
+            const event = log.find(({ sent, wire }) =>
+              !sent && wire.method === "Runtime.exceptionThrown" && wire.params.exceptionDetails.exception?.objectId
+            )
+            assert.isDefined(event)
+            const objectId = event!.wire.params.exceptionDetails.exception.objectId
+            assert.isFalse(
+              log.some(({ sent, wire }) =>
+                sent && wire.method === "Runtime.callFunctionOn" && wire.params.objectId === objectId
+              ),
+              "no code runs on the thrown error"
+            )
+          })).pipe(Effect.provide(loggedBackend(log)))
+        }), timeout)
 
       it.effect("reads and releases an uncaught exception in a dedicated worker", () =>
         Effect.gen(function*() {

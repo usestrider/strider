@@ -56,6 +56,16 @@ export const emptyErrorNameReads: Readonly<Record<"Chromium" | "Firefox" | "WebK
   WebKit: ["Error", "unnamed"]
 }
 
+/**
+ * The name each backend reports for an uncaught `ValidationError`, a subclass of `Error` that sets no `name` of its
+ * own: Chromium sends only its class's name for it, without reading the page.
+ */
+export const inheritedErrorNameReads: Readonly<Record<"Chromium" | "Firefox" | "WebKit", string>> = {
+  Chromium: "ValidationError",
+  Firefox: "Error",
+  WebKit: "Error"
+}
+
 /** Native upload metadata supplied by the pinned browsers, independently of transferred File construction. */
 export const nativeFileModificationTime: Readonly<Record<string, "disk" | "creation">> = {
   Chromium: "disk",
