@@ -185,6 +185,9 @@ export const capabilities = (
       entry("network.responseBody.terminalRedirect", "unsupported", [
         "Firefox does not answer network.getData for a terminal response with status 301, 302, 303, 307, or 308 without a Location header"
       ]),
+      entry("network.responseBody.textBytes", "unsupported", [
+        "Firefox sends a textual response's body as text, a body that is not valid UTF-8 as Latin-1 text, and can drop final bytes that look like an unfinished UTF-8 character"
+      ]),
       entry("network.requestBody.redirects", "unsupported", ["redirected hops cannot be addressed independently"]),
       entry("network.requestBody.absence", "partial", ["zero body size conflates empty payload with absence"]),
       entry("network.requestBody.empty", "unsupported", ["empty payload and no payload both report zero body size"]),

@@ -194,6 +194,9 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
         "a script or stylesheet reused from the memory cache within one document produces no request"
       ]),
       entry("network.responseBody.terminalRedirect", "supported"),
+      entry("network.responseBody.textBytes", "unsupported", [
+        "stock WebKit sends a textual response's body as text decoded in its encoding, with invalid bytes replaced and a byte-order mark dropped"
+      ]),
       entry("network.requestBody.redirects", "supported", []),
       entry("network.requestBody.absence", "unsupported", [
         "empty or missing native text cannot establish absence or completeness"
