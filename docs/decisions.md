@@ -1230,9 +1230,13 @@ and visibility filters count the element as hidden. Opacity alone does not make 
 
 A connection records only whether Strider launched or attached to the browser. Launched `FileInput.local`
 retains native path upload, including absolute paths without caller services, relative paths resolved through
-captured `Path`, and mixtures with Remote paths. Locator existence checks remain conditional on captured
-`FileSystem`; chooser native paths keep their backend failure contract. Launch ownership is a practical storage
-assumption, not proof: container or wrapper launches with a different filesystem must use `FileInput.bytes`.
+captured `Path`, and mixtures with Remote paths. A Local path with no file is `FileUnreadable` naming it, through
+`Locator.setInputFiles` and a file chooser's decision alike, checked through captured `FileSystem` before the
+browser is asked, so every browser follows one rule; without `FileSystem` the browser decides, and Firefox's
+refusal is mapped to the same `FileUnreadable`. Leaving a chooser's native paths to the browser was rejected
+because Chromium and stock WebKit put a missing file on the input while Firefox refused it. Launch ownership is a
+practical storage assumption, not proof: container or wrapper launches with a different filesystem must use
+`FileInput.bytes`.
 An attached browser may be local, but always transferring there makes remote files work without further
 connection classification. Copying every launched upload was rejected because it adds many commands and browser
 storage to the common native-path case.
