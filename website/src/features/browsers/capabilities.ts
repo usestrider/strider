@@ -114,6 +114,7 @@ export const groups: ReadonlyArray<{ readonly label: string; readonly names: Rea
       "network.serviceWorkers": "Context routes, emulation, and network events in service and shared workers",
       "interception.responseBody": "Reading a paused response's body",
       "interception.responseFulfill": "Fulfilling at the response phase",
+      "interception.fulfillCharset": "The charset a fulfilled response's `Content-Type` names",
       "interception.responseHeaders": "Changing a response's status and headers",
       "interception.continueUrl": "Sending a request on to a new URL",
       "interception.abortReason": "Abort reasons other than `\"failed\"`",
@@ -152,6 +153,7 @@ export const groups: ReadonlyArray<{ readonly label: string; readonly names: Rea
     label: "Scripts and captures",
     names: {
       "initScripts.workers": "Init scripts in workers",
+      "initScripts.reusedWindow": "Init scripts in a frame's or popup's first document",
       screenshot: "Screenshots",
       "screenshot.format": "Screenshot formats: PNG and JPEG",
       "screenshot.cssScale": "Screenshots in CSS pixels",
