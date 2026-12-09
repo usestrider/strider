@@ -143,7 +143,7 @@ console, and evaluation. So the adapter keeps it while the worker can still be u
 own `statechange` reports it redundant (unregistered with no page left to control, or replaced by a newer version);
 Chromium then ends it, and `closed` follows its `Target.targetDestroyed`. Chromium sends no protocol event for the
 change, and its `ServiceWorker` domain exists only on page sessions, so the worker reports it through a binding, from
-a listener installed before its script where the worker attaches paused. Rejected: detaching from every service worker
+a listener installed before its script wherever the script hasn't run at attach. Rejected: detaching from every service worker
 on discovery, as Puppeteer does, which gives up routing and events for them; watching from page sessions, which
 costs every page and misses a context with none left; a pending evaluation, which a command timeout ends.
 
