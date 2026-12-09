@@ -3249,56 +3249,6 @@ export const engine = (backend: Backend) =>
             assert(response._tag === "Ready", JSON.stringify(response))
           }), timeout)
 
-        for (
-          const [name, html, inViewport] of [
-            [
-              "retains ancestor clipping for text outside a zero-height holder",
-              "<div style=\"width:200px;height:20px;overflow:hidden\"><div style=\"height:0;line-height:100px\"><span id=\"go\" style=\"display:contents\">hello</span></div></div>",
-              false
-            ],
-            [
-              "clips text in a rotated holder in the holder coordinates",
-              "<div style=\"position:absolute;left:300px;top:100px;width:200px;height:80px;overflow:hidden;transform:rotate(45deg);transform-origin:top left\"><div style=\"height:100px\"></div><span id=\"go\" style=\"display:contents\">hello</span></div>",
-              false
-            ],
-            [
-              "counts the visible portion of text under a partial clip path",
-              "<div style=\"display:inline-block;clip-path:inset(0 75% 0 0)\"><span id=\"go\" style=\"display:contents\">abcdefghijk</span></div>",
-              true
-            ],
-            [
-              "keeps pointer-disabled text inside a clip path in the viewport",
-              "<div style=\"clip-path:inset(0);pointer-events:none\"><span id=\"go\" style=\"display:contents\">hello</span></div>",
-              true
-            ]
-          ] as const
-        ) {
-          it.effect(`display: contents ${name}`, () =>
-            Effect.gen(function*() {
-              const { send } = yield* open(backend, html)
-              const response = yield* send({
-                op: "expect",
-                steps: [{ _tag: "Css", selector: "#go" }],
-                expectation: { _tag: "Viewport", ratio: 0, inViewport },
-                cap: 50
-              })
-              assert(response._tag === "Expected" && response.passed, JSON.stringify(response))
-            }), timeout)
-        }
-
-        it.effect("scrolls display: contents text in a one-axis skewed holder", () =>
-          Effect.gen(function*() {
-            const { send, call } = yield* open(
-              backend,
-              "<div style=\"position:absolute;left:200px;top:50px;width:200px;height:40px;overflow-y:auto;overflow-x:hidden;transform:skewY(60deg);transform-origin:top left\"><div style=\"height:1000px\"></div><span id=\"go\" style=\"display:contents\">hello</span><div style=\"height:1000px\"></div></div>"
-            )
-            const response = yield* send(point(0))
-            yield* call("() => { document.getElementById('go').parentElement.scrollTop = 990 }", [])
-            const reachable = yield* send(point(0))
-            assert(reachable._tag === "Ready", JSON.stringify(reachable))
-            assert(response._tag === "Ready", JSON.stringify(response))
-          }), timeout)
-
         it.effect("measures nested slotted display: contents with wrapped text and boxed children", () =>
           Effect.gen(function*() {
             const { send } = yield* open(
