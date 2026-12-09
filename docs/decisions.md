@@ -678,22 +678,26 @@ the original size; keeping a popup's first measurement when it's alone in its wi
 new window breaks; comparing that measurement with the configured viewport to detect an inherited size, which mobile
 emulation breaks by laying the page out at another size; telling a popup window from a tab by window bounds, whose
 platform chrome differs; reading the window's type from `Page.windowOpen`'s features alone, which aren't tied to the
-target they open, so a mismatch would take a tab for a popup window (the next paragraph matches them, and checks the
-window); and skipping a removed context's restore, which would leave a released `context.emulate` waiting on the
+target they open (the next paragraph confirms them by the popup's window); and skipping a removed context's restore, which would leave a released `context.emulate` waiting on the
 same popup.
 
-A popup whose opener asked `window.open` for a size gets that size, not its context's viewport: Chromium sizes the
-popup's window from the call's `width` and `height` (or `innerWidth` and `innerHeight`), and its override is set to
-them, with the context's scale and `mobile`; a dimension they leave out is left to the window (0 in
-`Emulation.setDeviceMetricsOverride`). `Page.windowOpen` reports the features on the opener before the popup
-attaches but names no target, so each opener keeps its calls' sizes in order and a popup takes the oldest when it
-attaches. The size applies only to a popup in a window other than its opener's, read at its gate, since a popup that
-`window.open` opens with a size never shares its opener's window: a record matched to the wrong popup, or a popup
-whose window or opener can't be read, takes the context's viewport, as before. A viewport declared on the popup
-itself still sizes it. Firefox keeps the context's viewport for such a popup, since WebDriver BiDi reports no
-features. Rejected: leaving the popup's size to its window alone, which comes out a pixel short of the asked height
-on Chromium and far from it in headless Firefox; and telling a sized popup on Firefox by its hidden location bar,
-which also hides for a popup opened with features but no size, and whose window's own size is wrong anyway.
+A popup whose opener asked `window.open` for a width and a height gets that size, not its context's viewport:
+Chromium sizes the popup's window from the call's `width` and `height` (or `innerWidth` and `innerHeight`), and its
+override is set to them, with the context's scale and `mobile`. A call naming one side only leaves the window at its
+default size, so it counts for nothing, as Playwright applies features only when both are given. `Page.windowOpen`
+reports the features on the opener before the popup attaches but names no target, and arrives for a call the
+browser blocks too, so each opener keeps its calls' sizes in order, and at its gate a popup takes the oldest that
+its window's bounds confirm (`Browser.getWindowForTarget`: the asked width, and the asked height plus the window's
+34 px frame, measured on headless Chromium 155), dropping the older ones. A popup whose window confirms none, as one
+the browser clamped to the screen or a headed window with another frame, or whose window can't be read, takes the
+context's viewport. The confirmed size is kept on the popup whether or not its context has a viewport at its gate,
+so a viewport the context declares later leaves it too. A viewport declared on the popup itself still sizes it.
+Firefox keeps the context's viewport for such a popup, since WebDriver BiDi reports no features. Rejected: taking
+the opener's oldest call by order alone, which a blocked call shifts onto the next popup; checking only that the
+popup has a window of its own, which can't tell two popup windows apart; leaving the popup's size to its window
+alone, which comes out a pixel short of the asked height on Chromium and far from it in headless Firefox; and
+telling a sized popup on Firefox by its hidden location bar, which also hides for a popup opened with features but
+no size, and whose window's own size is wrong anyway.
 
 Apart from that queued reading, which runs in the main world before any page script can, measure in the named
 `__strider_viewport` isolated world for the target's main frame, as the restore and a page already running do,

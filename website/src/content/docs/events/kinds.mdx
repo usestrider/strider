@@ -104,6 +104,9 @@ On Chromium, a popup's opener stops rendering, and actions on it time out with a
 names no opener, so `Popup.next` fails there with `Unsupported`:
 [wait for the context's new page](/docs/browsers/webkit#differences) instead.
 
+A popup's size follows its context's viewport, or on Chromium the width and height its opener asked for:
+[Settings for a context's life](/docs/pages/contexts#settings-for-a-contexts-life) says when.
+
 `Popup.opener` goes the other way, from a page to the page that opened it. It gives `Option.none()` for a page no
 page opened, and once the opener closed:
 

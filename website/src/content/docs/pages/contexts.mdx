@@ -117,6 +117,10 @@ const berlinPhone = Effect.fn("berlinPhone")(function*() {
 It follows page, context, and browser declaration precedence, and release restores the next setting.
 It does not measure the window or document layout, and is available with inspect access.
 
+A popup takes its context's viewport, unless on Chromium its opener asked `window.open` for both a width and a
+height and the popup's window has that size: then the popup keeps it, with the viewport's scale and `mobile`. A
+viewport declared on the popup itself sizes it. On Firefox a popup always takes its context's viewport.
+
 | Option           | Sets                                                                               |
 | ---------------- | ---------------------------------------------------------------------------------- |
 | `emulation`      | viewport, user agent, locale, time zone, position, media features, network, CPU     |

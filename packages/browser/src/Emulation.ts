@@ -138,6 +138,12 @@ export type TimeZoneId = typeof TimeZoneId.Type
  * final second for measurement within the same five-second budget. Creation defaults are confirmed when a
  * page is created by an operation. Popup defaults are attempted but unconfirmed until explicitly emulated.
  *
+ * A popup gets its context's viewport. On Chromium, a popup whose opener gave `window.open` both a `width` and a
+ * `height` (or `innerWidth` and `innerHeight`), and whose window has that size, keeps that size instead, with the
+ * viewport's `deviceScaleFactor` and `mobile`; a call naming one side only, or a size the browser clamped, gives it
+ * the context's viewport. A viewport declared on the popup itself sizes it. On Firefox a popup always gets its
+ * context's viewport.
+ *
  * **Example** (A phone-sized page)
  *
  * ```ts import.meta.vitest
