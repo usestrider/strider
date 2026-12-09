@@ -394,14 +394,26 @@ const spawnProcess = Effect.fnUntraced(function*(
       startup.pid = Number(launched.handle.pid)
       startup.mark("spawned")
       let unavailable: string | undefined
+      const unverified = (reason: string) =>
+        `${reason} No child exit was observed before the launch deadline. ${ownershipGuidance}`
+      // Ownership that can't be verified is known once seen: the launch then waits only for the child's exit, and
+      // fails with the refusal if its deadline passes first
+      const unverifiable = (reason: string) =>
+        Effect.suspend(() => {
+          unavailable = reason
+          return Launch.decide(Effect.sync(() =>
+            startup.failure(
+              Launch.failure(new Browser.ConnectionFailed({ stage: "refused", hint: unverified(reason) }), "connect")
+            )
+          ))
+        })
       const listener = inspectorListener(Number(launched.handle.pid), port).pipe(
         Effect.tapError((error) =>
-          Effect.sync(() => {
-            if (error._tag === "ProcfsReadFailed") {
-              unavailable =
-                `Cannot read Linux procfs to verify WebKit child PID ${launched.handle.pid}: ${error.cause.message}.`
-            }
-          })
+          error._tag === "ProcfsReadFailed"
+            ? unverifiable(
+              `Cannot read Linux procfs to verify WebKit child PID ${launched.handle.pid}: ${error.cause.message}.`
+            )
+            : Effect.void
         )
       )
       const outcome = yield* Effect.raceAllFirst([
@@ -415,8 +427,9 @@ const spawnProcess = Effect.fnUntraced(function*(
             startup.mark("connected")
             const after = yield* listener
             if (after === undefined) {
-              unavailable =
+              yield* unverifiable(
                 `WebKit child PID ${launched.handle.pid} no longer holds its inspector listener after connecting.`
+              )
               yield* Scope.close(connecting, Exit.void)
               return yield* Effect.never
             }
@@ -459,24 +472,27 @@ const spawnProcess = Effect.fnUntraced(function*(
         case "Taken":
           return yield* Effect.fail(new PortTaken())
         case "Exited": {
+          const exited = Effect.map(launched.stderrTail, (stderrTail) =>
+            Launch.failure(
+              new Browser.ProcessExited({
+                code: Exit.isSuccess(outcome.exit) ? Option.some(Number(outcome.exit.value)) : Option.none(),
+                stderrTail,
+                hint:
+                  `The spawned process exited before inspector ownership was verified; its stderr is in stderrTail. ${ownershipGuidance}`
+              }),
+              "connect"
+            ))
+          // The exit is known: if the launch's deadline passes while stderr drains, the launch fails with it
+          yield* Launch.decide(Effect.map(exited, (error) => startup.failure(error)))
           // Drain stderr if it closes, but descendants can keep it open. Neither case extends the launch deadline.
           yield* launched.stderrLine(/(?!)/).pipe(byDeadline(deadline), BrowserClock.onLive)
-          const stderrTail = yield* launched.stderrTail
-          return yield* Launch.fail(
-            new Browser.ProcessExited({
-              code: Exit.isSuccess(outcome.exit) ? Option.some(Number(outcome.exit.value)) : Option.none(),
-              stderrTail,
-              hint:
-                `The spawned process exited before inspector ownership was verified; its stderr is in stderrTail. ${ownershipGuidance}`
-            }),
-            "connect"
-          )
+          return yield* Effect.flatMap(exited, Effect.fail)
         }
         default: {
-          const description = `${
+          const description = unverified(
             unavailable ??
               `Its inspector server on port ${port} never answered with verifiable ownership by spawned PID ${launched.handle.pid}.`
-          } No child exit was observed before the launch deadline. ${ownershipGuidance}`
+          )
           return yield* unavailable !== undefined ? Launch.refused(description) : Launch.unanswered(description)
         }
       }

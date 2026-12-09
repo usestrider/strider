@@ -54,9 +54,12 @@ export const diagnostics = (step: string): Diagnostics.Diagnostics =>
 /** What a launch fails with. */
 export type LaunchError = Browser.BrowserError
 
+/** What a launch fails with for a reason. */
+export const failure = (reason: Browser.BrowserErrorReason, step: string): LaunchError =>
+  new Browser.BrowserError({ reason, diagnostics: diagnostics(step) })
+
 /** Fails a launch with a reason. */
-export const fail = (reason: Browser.BrowserErrorReason, step: string) =>
-  Effect.fail(new Browser.BrowserError({ reason, diagnostics: diagnostics(step) }))
+export const fail = (reason: Browser.BrowserErrorReason, step: string) => Effect.fail(failure(reason, step))
 
 /** Fails a launch whose browser refused the connection. */
 export const refused = (hint: string) => fail(new Browser.ConnectionFailed({ stage: "refused", hint }), "connect")
@@ -391,6 +394,16 @@ export const spawn = Effect.fnUntraced(function*(
 /** A launch's known outcome, by its operation: the failure its deadline gives way to, such as a browser's exit. */
 const decided = new WeakMap<Operation.Record, Effect.Effect<LaunchError>>()
 
+/**
+ * Notes on the launch operation, if any, the failure it already knows, such as its browser's exit: if the operation's
+ * deadline passes before the launch fails with it, as while it collects the browser's stderr, `bound` fails with this
+ * in place of the `Timeout`. A later note replaces an earlier one.
+ */
+export const decide = (known: Effect.Effect<LaunchError>): Effect.Effect<void> =>
+  Effect.map(Operation.current, (record) => {
+    if (Option.isSome(record)) decided.set(record.value, known)
+  })
+
 /** What each launch operation waits for now. */
 const waits = new WeakMap<Operation.Record, string>()
 
@@ -467,17 +480,16 @@ export const notReady = Effect.fnUntraced(function*(
   if (running) return yield* unanswered(description)
   const code = yield* launched.handle.exitCode.pipe(Effect.option)
   const exited = Effect.map(launched.stderrTail, (stderrTail) =>
-    new Browser.BrowserError({
-      reason: new Browser.ProcessExited({
+    failure(
+      new Browser.ProcessExited({
         code: Option.map(code, (code) => code as number),
         stderrTail,
         hint: `The browser exited before it was ready; its stderr is in stderrTail. ${description}`
       }),
-      diagnostics: diagnostics("connect")
-    }))
+      "connect"
+    ))
   // The exit is known: if the operation's deadline passes while stderr drains, the launch fails with it
-  const record = yield* Operation.current
-  if (Option.isSome(record)) decided.set(record.value, exited)
+  yield* decide(exited)
   // Exit can precede pipe EOF, but descendants can keep stderr open indefinitely. Drain only within the
   // readiness budget that remains; an expired budget takes the collected tail immediately, with no grace delay.
   // Timing out or interrupting this wait leaves collection owned by the launch scope.
