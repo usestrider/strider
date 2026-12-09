@@ -53,6 +53,10 @@ export const { history, next, stream } = EventModule.make<
 >({
   name: "FileChooser",
   noun: "a file chooser",
+  describe: (filter) =>
+    Filters.described([
+      filter?.multiple === undefined ? undefined : filter.multiple ? "that takes multiple files" : "that takes one file"
+    ]),
   prepare: (target, filter, operation) => {
     const behind = Handles.page(target)
     return Filters.requires(behind.runtime, operation, "fileChooser").pipe(Effect.as({

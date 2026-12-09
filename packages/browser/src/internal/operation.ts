@@ -233,6 +233,8 @@ export class Record implements Operation.Operation {
   private unanswered: { readonly hint: string; readonly at: MonotonicInstant.MonotonicInstant } | undefined
 
   cleanup: Diagnostics.CleanupState = { _tag: "NotNeeded" }
+  /** The locator handler trigger whose wait to be hidden the operation's deadline ended, if one's did. */
+  handlerWait: string | undefined = undefined
   readonly history: Array<Diagnostics.ObservedValue> = []
   readonly progress: Array<Diagnostics.StepEvidence> = []
   readonly name: string
