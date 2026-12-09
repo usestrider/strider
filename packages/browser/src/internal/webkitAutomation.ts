@@ -28,9 +28,11 @@ import * as Option from "effect/Option"
 import type * as PlatformError from "effect/PlatformError"
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner"
 import * as Random from "effect/Random"
+import * as References from "effect/References"
 import * as Schedule from "effect/Schedule"
 import * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
+import * as Tracer from "effect/Tracer"
 import * as Browser from "../Browser.ts"
 import * as Deadline from "../Deadline.ts"
 import type * as MonotonicInstant from "../MonotonicInstant.ts"
@@ -45,6 +47,7 @@ import * as BrowserClock from "./browserClock.ts"
 import * as Launch from "./launch.ts"
 import * as Link from "./link.ts"
 import * as Operation from "./operation.ts"
+import * as OperationKey from "./operationKey.ts"
 import * as ProtocolClient from "./protocolClient.ts"
 import * as Proxy from "./proxy.ts"
 import * as Envelope from "./webkitEnvelope.ts"
@@ -710,12 +713,15 @@ export const start: (
     }, "check the options")
   }
   const scope = yield* Effect.scope
-  // Only the platform's services, for every process started later: a process starts under the operation that starts
-  // it, such as `newContext`, never the launch's, whose deadline has passed by then
-  const context = Context.pick(
-    FileSystem.FileSystem,
-    ChildProcessSpawner.ChildProcessSpawner,
-    SocketConnector.SocketConnector
+  // What the layer runs in, such as its ledger, tracer and protocol settings, for every process started later, without
+  // the launch's operation, deadlines, span or frame: a later process starts under the operation that starts it, such
+  // as `newContext`, never the launch's, whose deadline has passed by then
+  const context = Context.omit(
+    Context.Service<never, unknown>(OperationKey.CurrentKey),
+    Deadline.CurrentDeadline,
+    ProtocolClient.CommandDeadline,
+    Tracer.ParentSpan,
+    References.CurrentStackFrame
   )(
     yield* Effect.context<
       FileSystem.FileSystem | ChildProcessSpawner.ChildProcessSpawner | SocketConnector.SocketConnector
