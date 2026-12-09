@@ -9,6 +9,12 @@ import * as Adapter from "../adapter.ts"
 // ── Capabilities ──────────────────────────────────────────────────────────────────────────────────────────
 
 /**
+ * Why stock WebKit refuses permission grants and resets.
+ */
+export const noPermissions =
+  "neither stock WebKit's inspector nor its Automation protocol grants permissions, apart from a camera and microphone switch for the whole context"
+
+/**
  * Stock WebKit's, attached: what its remote inspector serves. It has no `Input`, `Dialog`,
  * `Emulation` or `Screencast` domain, no navigate command, no worlds of its own and no `DOM.describeNode`, and no
  * events for a frame's attachment, a same-document navigation, a file chooser or a download.
@@ -65,11 +71,15 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
       ]),
       entry("pauseOnStart.frames", "supported", ["frames run in their page's process, which is paused"]),
       entry("pauseOnStart.workers", "supported"),
-      entry("network.serviceWorkers", "unsupported", ["service and shared workers aren't attached"]),
+      entry("network.serviceWorkers", "unsupported", [
+        "service and shared workers aren't attached",
+        "a service worker's script download is reported in its context alone, with no frame"
+      ]),
       entry("pauseOnStart.popups", "unsupported", [
         "a page the browser opens is found by reading the inspector's list"
       ]),
       entry("initScripts.workers", "supported", ["dedicated workers started after the script was declared"]),
+      entry("initScripts.reusedWindow", "supported"),
       entry("input.native", "unsupported", [noInput]),
       entry("input.keyboardLayout", "unsupported", [noInput]),
       entry("input.mediaKeys", "unsupported", [noInput]),
@@ -95,6 +105,11 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
         "WebKit's Network.getResponseBody has no content for a response paused there"
       ]),
       entry("interception.responseFulfill", "supported"),
+      entry("interception.fulfillCharset", "partial", [
+        "a fulfilled response's text decodes in the page's default encoding unless the body declares its own, as " +
+        "with <meta charset>: WebKit's interception takes a MIME type with no parameters and ignores the charset in " +
+        "Content-Type"
+      ]),
       entry("interception.responseHeaders", "unsupported", [
         "WebKit's Network.getResponseBody has no content for a response paused there, so it can't send it on with " +
         "new headers"
@@ -153,6 +168,7 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
         "a frame's load is reported for the page's main frame only"
       ]),
       entry("fileChooser", "unsupported", ["stock WebKit's inspector reports no file chooser"]),
+      entry("fileChooser.detachedInput", "unsupported", ["stock WebKit's inspector reports no file chooser"]),
       entry("downloads", "unsupported", [`${noDownloads}: a navigation that becomes one ends as BecameDownload`]),
       entry("downloads.progress", "unsupported", [noDownloads]),
       entry("downloads.cancel", "unsupported", [noDownloads]),
@@ -178,6 +194,9 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
         "a script or stylesheet reused from the memory cache within one document produces no request"
       ]),
       entry("network.responseBody.terminalRedirect", "supported"),
+      entry("network.responseBody.textBytes", "unsupported", [
+        "stock WebKit sends a textual response's body as text decoded in its encoding, with invalid bytes replaced and a byte-order mark dropped"
+      ]),
       entry("network.requestBody.redirects", "supported", []),
       entry("network.requestBody.absence", "unsupported", [
         "empty or missing native text cannot establish absence or completeness"
@@ -224,8 +243,8 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
       entry("storageState.partitioned", "supported", [
         "stock WebKit keys a frame's storage by its top-level origin, port included: a state saved without one is restored at its site's default port"
       ]),
-      entry("permissions", "unsupported", [noEmulation]),
-      entry("permissions.anyOrigin", "unsupported", [noEmulation]),
+      entry("permissions", "unsupported", [noPermissions]),
+      entry("permissions.anyOrigin", "unsupported", [noPermissions]),
       ...[
         "emulation.viewport",
         "emulation.viewport.mobile",
@@ -332,7 +351,7 @@ export const launchedCapabilities = (info: Browser.Info, video = false) => {
     acceptInsecureCerts: ["supported", ["native capability in the context-owned process"]],
     userContexts: ["supported", ["each context is a browser process of its own"]],
     "userContexts.proxy": ["supported", [
-      "isolated process environment; http, socks5 and socks4 endpoints; loopback stays direct"
+      "isolated process environment; http, socks5 and socks4 endpoints; loopback stays direct, link-local goes through the proxy"
     ]],
     "userContexts.proxy.socks4": ["supported", ["names are resolved at the proxy (SOCKS4a)"]],
     "pauseOnStart.popups": ["unsupported", [
@@ -375,8 +394,12 @@ export const launchedCapabilities = (info: Browser.Info, video = false) => {
     "navigation.referrerPolicy": ["unsupported", [
       "stock WebKit's Automation navigates with no policy of the caller's"
     ]],
-    fileChooser: ["unsupported", [
-      "a chooser a click opens is cancelled by the browser, unreported; a file input's files are set (setInputFiles)"
+    fileChooser: ["partial", [
+      "the input gets a cancel event as the chooser opens, before any decision, and chosen files arrive after it",
+      "the input isn't reported for one inside a closed shadow root unless a script opens it with click or showPicker, and files for its chooser are refused"
+    ]],
+    "fileChooser.detachedInput": ["unsupported", [
+      "files given by path can't be set on an input that isn't in the document: stock WebKit's Automation makes no node handle for a disconnected element"
     ]],
     "emulation.viewport": ["partial", [
       "the window is sized to it; no mobile viewport, and a device scale factor only as the context was created with"

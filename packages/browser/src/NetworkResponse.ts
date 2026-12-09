@@ -62,7 +62,7 @@ export type StatusCode = typeof StatusCode.Type
  *
  * **Details**
  *
- * - `network`: the server, over the network.
+ * - `network`: the server, over the network, including a 304 that revalidated a cached response.
  * - `cache`: the browser's HTTP cache, in memory or on disk.
  * - `serviceWorker`: a service worker's `respondWith`, whether the worker made the response or fetched it.
  * - `cacheOrServiceWorker`: not the network, and the browser doesn't say which. Firefox reports both the same
@@ -175,6 +175,20 @@ export class SecurityDetails extends Schema.Class<SecurityDetails>(
  *
  * **Details**
  *
+ * - `url` is the URL of the request it answers, without a fragment, which is never sent.
+ * - `status` is the status the response came with: for one the network answered, the server's, so a revalidated
+ *   response is the server's 304, not the cached response the page gets, and its `servedBy` is `network`; for a
+ *   route's or a service worker's, the status they gave it. On Chromium, a page's response reported before the
+ *   server's status arrives keeps the status the browser gave it, which for a revalidated page is the cached one.
+ * - `headerFields` lists the header fields in the order and grouping the browser reports, names in the case
+ *   reported, a value the browser joined with a newline split into a field per line. `headers` is the same fields
+ *   as one value per lower-cased name: a name's values joined in order, with a newline for `Set-Cookie`, whose
+ *   values can hold commas, and with `, ` otherwise.
+ * - Chromium groups a name's fields by the case they were sent in and sorts the names: over HTTP/1 the order
+ *   they were received in is read back from the response's header text, and over HTTP/2 and later it stays
+ *   Chromium's.
+ * - Firefox and WebKit can report a field sent more than once as one value already joined with `, `, which stays
+ *   one field. WebKit's `Set-Cookie` is split back into a field per cookie, at each `, ` a `name=` follows.
  * - `servedBy` says what answered: the network, a cache, a service worker, or a route.
  * - `statusText` is the status line's reason phrase as the browser reports it, empty for HTTP/2 and later.
  * - `httpVersion` is the protocol as the browser names it, such as `http/1.1` or `h2`. It's `None` where the
@@ -187,8 +201,8 @@ export class SecurityDetails extends Schema.Class<SecurityDetails>(
  *
  * **Gotchas**
  *
- * - Code that builds or decodes a `NetworkResponse` itself supplies every field, `serverAddress` and
- *   `securityDetails` included, as `Option.none()` where they aren't known.
+ * - Code that builds or decodes a `NetworkResponse` itself supplies every field: `headerFields`, and
+ *   `serverAddress` and `securityDetails` as `Option.none()` where they aren't known.
  *
  * **Example** (Checking that a page came over TLS 1.3)
  *
@@ -220,11 +234,12 @@ export class NetworkResponse extends Schema.Class<NetworkResponse>("@usestrider/
   serverAddress: Schema.Option(ServerAddress),
   securityDetails: Schema.Option(SecurityDetails),
   headers: Schema.Headers,
+  headerFields: Schema.Array(NetworkRequest.HeaderField),
   servedBy: ServedBy,
   at: MonotonicInstant.MonotonicInstant
 }) {
   [Redactable.symbolRedactable](context: Context.Context<never>): unknown {
-    return Redaction.withUrl("NetworkResponse", this, context)
+    return Redaction.withHeaderFields("NetworkResponse", this, context)
   }
 }
 
@@ -235,6 +250,38 @@ export class NetworkResponse extends Schema.Class<NetworkResponse>("@usestrider/
  *
  * `body` is what the subscription's decoder produced. It's also an `HttpIncomingMessage`, so Effect's decoders
  * can read its bytes again.
+ *
+ * **Gotchas**
+ *
+ * On Firefox and WebKit, a textual response's body, such as JavaScript or HTML, is the text the browser decoded, so
+ * bytes that aren't valid text in its encoding aren't returned exactly: Firefox gives a body that isn't valid UTF-8
+ * as Latin-1 text, and can drop a body's final bytes when they look like an unfinished UTF-8 character, and WebKit
+ * replaces invalid bytes and drops a byte-order mark (`Browser.capabilities`, `network.responseBody.textBytes`).
+ * Chromium returns the bytes as sent.
+ *
+ * **Example** (Hashing a script's bytes where the browser gives them exactly)
+ *
+ * ```ts import.meta.vitest
+ * import { Browser, NetworkResponse, Page } from "@usestrider/browser"
+ * import { Effect, Option } from "effect"
+ * import { createHash } from "node:crypto"
+ *
+ * const scriptHash = Effect.fn("scriptHash")(function*(page: Page.Page) {
+ *   const browser = yield* Browser.Browser
+ *   const exact = (yield* browser.capabilities).has("network.responseBody.textBytes")
+ *   const loaded = yield* NetworkResponse.next(page, {
+ *     url: "https://shop.example.com/app.js",
+ *     body: (message) => message.arrayBuffer
+ *   })
+ *   yield* page.goto("https://shop.example.com")
+ *   const response = yield* loaded
+ *   return exact
+ *     ? Option.some(
+ *       createHash("sha256").update(new Uint8Array(response.body)).digest("hex")
+ *     )
+ *     : Option.none()
+ * })
+ * ```
  *
  * @stability unstable
  * @category models
@@ -260,6 +307,12 @@ export interface CapturedResponse<B> extends NetworkResponse, HttpIncomingMessag
  * **Gotchas**
  *
  * The body is readable while the subscription's scope is open; it isn't kept once that scope closes.
+ *
+ * On Firefox and WebKit, a textual response's body, such as JavaScript or HTML, is the text the browser decoded, so
+ * bytes that aren't valid text in its encoding aren't returned exactly: Firefox gives a body that isn't valid UTF-8
+ * as Latin-1 text, and can drop a body's final bytes when they look like an unfinished UTF-8 character, and WebKit
+ * replaces invalid bytes and drops a byte-order mark (`Browser.capabilities`, `network.responseBody.textBytes`).
+ * Chromium returns the bytes as sent.
  *
  * **Example** (Counting a feed's bytes as they arrive)
  *
@@ -290,6 +343,11 @@ export interface StreamedResponse extends NetworkResponse {
 /**
  * A function that reads a collected body, such as Effect's `HttpIncomingMessage.schemaBodyJson(schema)` or one
  * reading `.text` or `.arrayBuffer`.
+ *
+ * **Gotchas**
+ *
+ * On Firefox and WebKit, a textual body is the text the browser decoded, not always the bytes the server sent (see
+ * `CapturedResponse`, `network.responseBody.textBytes`).
  *
  * @stability unstable
  * @category models
@@ -335,9 +393,9 @@ export interface Filter {
  * It's read when a subscription with a `body` starts, and declared to the browser with it; `Har.record` and
  * `Trace.record` with `network` read it too. A larger body fails with `BodyUnavailable`, `why: "overLimit"`. The size
  * compared is the body as sent, content-coded, without its headers or transfer framing, where the browser counts
- * it (Firefox, and WebKit unless the body is content-coded and sent chunked or over HTTP/2 or HTTP/3), and the
- * body as read otherwise (Chromium, and those WebKit bodies), which is decoded: a 38-byte gzip body that decodes
- * to 4096 bytes is held to the limit as 38 on Firefox and, chunked, as 4096 on WebKit.
+ * it (Firefox, and Chromium and WebKit unless the body is content-coded and sent chunked or over HTTP/2 or
+ * HTTP/3), and the body as read otherwise, which is decoded: a 38-byte gzip body that decodes to 4096 bytes is
+ * held to the limit as 38 on Firefox and, chunked, as 4096 on Chromium and WebKit.
  * Effect's `HttpIncomingMessage.MaxBodySize` bounds what this program reads, and is a separate setting.
  *
  * @stability unstable
@@ -400,6 +458,9 @@ export const withBodyLimit: {
  * collection immediately with `Unsupported`, capability `"network.responseBody.terminalRedirect"`: Firefox does
  * not answer the native body command for it. Other statuses remain readable, and Chromium and WebKit can collect
  * these terminal responses' bodies.
+ *
+ * On Firefox and WebKit, a textual body is the text the browser decoded, not always the bytes the server sent (see
+ * `CapturedResponse`, `network.responseBody.textBytes`).
  *
  * On WebKit, response-body collection makes navigation and reload wait for the responded, committed main
  * document to finish loading and for document body reads already started on the page to settle. Unresponded or
@@ -491,6 +552,9 @@ export const next: {
  * Firefox terminal responses with status 301, 302, 303, 307, or 308 without a `Location` header fail body collection
  * immediately with `Unsupported`, capability `"network.responseBody.terminalRedirect"`, because Firefox does not
  * answer the native body command for them. Other statuses remain readable.
+ *
+ * On Firefox and WebKit, a textual body is the text the browser decoded, not always the bytes the server sent (see
+ * `CapturedResponse`, `network.responseBody.textBytes`).
  *
  * **Example** (Logging server errors)
  *

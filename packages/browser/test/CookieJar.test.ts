@@ -11,7 +11,7 @@ const sentOver = (host: string) =>
     const context = yield* Browser.newContext()
     const jar = context.cookies
     yield* jar.set({ name: "secure", value: "1", scope: { url: `https://${host}/` }, secure: true })
-    yield* jar.set({ name: "plain", value: "1", scope: { url: `https://${host}/` } })
+    yield* jar.set({ name: "plain", value: "1", scope: { url: `https://${host}/` }, secure: false })
     const sent = yield* jar.listFor(`http://${host}:8080/`)
     return sent.map((cookie) => cookie.name).sort()
   })).pipe(Effect.provide(Browser.layerTest("")))
@@ -33,6 +33,17 @@ describe("CookieJar.listFor", () => {
         assert.deepStrictEqual(yield* sentOver(host), ["plain"])
       }))
   }
+})
+
+describe("CookieJar.set", () => {
+  it.effect("makes a cookie scoped by an https URL Secure when it doesn't say", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const { cookies } = yield* Browser.newContext()
+      yield* cookies.set({ name: "session", value: "1", scope: { url: "https://example.test/" } })
+      const [cookie] = yield* cookies.list
+      assert.isDefined(cookie)
+      assert.isTrue(cookie.secure)
+    })).pipe(Effect.provide(Browser.layerTest(""))))
 })
 
 /** The names left after `remove(match)`, from a jar of cookies on two hosts, two paths and two partitions. */
@@ -240,6 +251,19 @@ describe("CookieJar filter isolation", () => {
     })).pipe(Effect.provide(Browser.layerTest(""))))
 })
 
+describe("CookieJar.set sameSite", () => {
+  it.effect("leaves SameSite unset when sameSite is omitted, and sets what it names", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const { cookies } = yield* Browser.newContext()
+      yield* cookies.set({ name: "unset", value: "1", scope: { url: "https://example.test/" } })
+      yield* cookies.set({ name: "lax", value: "1", scope: { url: "https://example.test/" }, sameSite: "lax" })
+      const listed = (yield* cookies.list).map((cookie) =>
+        `${cookie.name}: ${Option.getOrElse(cookie.sameSite, () => "unset")}`
+      ).sort()
+      assert.deepStrictEqual(listed, ["lax: lax", "unset: unset"])
+    })).pipe(Effect.provide(Browser.layerTest(""))))
+})
+
 describe("CookieJar nameless cookies", () => {
   it.effect("sets, lists and removes a cookie with an empty name, leaving a named one", () =>
     Effect.scoped(Effect.gen(function*() {
@@ -258,6 +282,27 @@ describe("CookieJar nameless cookies", () => {
       const error = yield* Effect.flip(cookies.set({ name: "", value: "", scope: { url: "https://example.test/" } }))
       if (error._tag !== "CookieJarError") return yield* Effect.die(error)
       assert.strictEqual(error.reason._tag, "InvalidInput")
+      assert.deepStrictEqual(yield* cookies.list, [])
+    })).pipe(Effect.provide(Browser.layerTest(""))))
+})
+
+describe("CookieJar SameSite=None", () => {
+  it.effect("refuses a SameSite=None cookie that isn't Secure, which no browser stores", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const { cookies } = yield* Browser.newContext()
+      const set = yield* Effect.result(
+        cookies.set({
+          name: "cross",
+          value: "1",
+          scope: { url: "https://example.test/" },
+          sameSite: "none",
+          secure: false
+        })
+      )
+      assert(Result.isFailure(set), "set succeeded")
+      const error = set.failure
+      assert(error._tag === "CookieJarError" && error.reason._tag === "InvalidInput", String(error))
+      assert.include(["sameSite", "secure"], error.reason.input)
       assert.deepStrictEqual(yield* cookies.list, [])
     })).pipe(Effect.provide(Browser.layerTest(""))))
 })

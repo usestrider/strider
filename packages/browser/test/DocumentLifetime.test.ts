@@ -27,6 +27,7 @@ it.effect("ends a frame document when its page closes before the frame removal a
       navigable: frame,
       url: "https://example.test/child" as Url.Url,
       origin: "https://example.test",
+      name: Option.none(),
       createdBy: { _tag: "Adopted" },
       replaced: Option.none(),
       evidence: "test"
@@ -77,6 +78,7 @@ it.effect("keeps a document replacement's reason while the browser is closing", 
       navigable: page,
       url: "https://example.test/" as Url.Url,
       origin: "https://example.test",
+      name: Option.none(),
       createdBy: { _tag: "Adopted" as const },
       replaced,
       evidence: "navigation commit"

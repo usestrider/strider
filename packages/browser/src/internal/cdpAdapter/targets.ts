@@ -29,10 +29,12 @@ import * as L1Target from "../../Target.ts"
 import * as Kit from "../adapterKit.ts"
 import type * as ProtocolClient from "../protocolClient.ts"
 import * as Urls from "../urls.ts"
+import * as WorldNames from "../worldNames.ts"
 import { configureTarget, configureWorker, type Setup, workerCache } from "./declare.ts"
 import * as HostBridge from "./hostBridge.ts"
 import * as Input from "./input.ts"
 import { frameUrl, targetKind } from "./mapping.ts"
+import { releaseHeld } from "./responses.ts"
 import {
   closingReason,
   ContextEntry,
@@ -162,8 +164,17 @@ const attached = (state: State, parent: TargetEntry | undefined, params: Target.
       return
     }
     case "iframe": {
-      const frame = state.frames.get(info.targetId)
-      const target = newTarget(state, kind, info, session, frame?.page ?? parentPage, frame)
+      const known = state.frames.get(info.targetId)
+      // Chromium leaves an out-of-process frame out of its parent's frame tree, so a client that attached after
+      // the frame was added has seen no event for it: the frame is added under the parent its target names
+      const parentFrame = known === undefined && info.parentFrameId !== undefined
+        ? state.frames.get(info.parentFrameId)
+        : undefined
+      const created = newTarget(state, kind, info, session, known?.page ?? parentFrame?.page ?? parentPage, known)
+      const frame = known ??
+        (parentFrame === undefined ? undefined : addFrame(state, info.targetId, parentFrame, created))
+      const target = frame === known ? created : { ...created, frame }
+      target.event.target = target
       state.targets.set(session, target)
       state.targetsById.set(info.targetId, target)
       if (frame !== undefined) frame.owner = target
@@ -183,6 +194,8 @@ const attached = (state: State, parent: TargetEntry | undefined, params: Target.
       if (kind === "shared_worker") target.interceptsWritten = Deferred.makeUnsafe<void>()
       state.targets.set(session, target)
       state.targetsById.set(info.targetId, target)
+      // A worker is listed once its sync is done, so the connect waits for those of the workers it finds
+      if (state.attachedAtConnect && kind !== "worker") state.connectWorkers.push(session)
       const context = target.page?.context ?? (info.browserContextId === undefined
         ? undefined
         : state.contextsByCdp.get(info.browserContextId))
@@ -222,6 +235,8 @@ export const ended = (state: State, session: ProtocolClient.Session, reason: Pro
   const target = state.targets.get(session)
   if (target === undefined || target.ended) return
   target.ended = true
+  // Its requests' `ExtraInfo` and ends can't come now: their held responses go with the headers they have
+  releaseHeld(state, (request) => request.target === target)
   release(target)
   interceptsWritten(target)
   target.proxyAuth?.clear()
@@ -285,6 +300,8 @@ export const lost = (state: State, session: ProtocolClient.Session) => {
     const sizes = request.frame?.page.context.requestSizes?.get(request.hop)
     if (sizes !== undefined) sizes.decoded = undefined
   }
+  // Nor can it say whether a held response's `ExtraInfo` or end was among what it discarded, so they go now
+  releaseHeld(state, (request) => request.target.session === session)
   const target = state.targets.get(session)
   if (target?.kind === "page" && target.page !== undefined) {
     state.control.sync(session, snapshot(state, target, target.page, false, false).pipe(Effect.scoped))
@@ -312,11 +329,17 @@ const installTree = (state: State, target: TargetEntry, tree: Page.FrameTree, ad
       const document = commit(
         state,
         frame,
-        { loaderId: node.frame.loaderId, url: frameUrl(node.frame), origin: node.frame.securityOrigin },
+        {
+          loaderId: node.frame.loaderId,
+          url: frameUrl(node.frame),
+          origin: node.frame.securityOrigin,
+          name: node.frame.name
+        },
         (navigation) =>
           navigation !== undefined
             ? { _tag: "Navigation", navigation: navigation.id }
-            : adopted || node.frame.url !== "about:blank"
+            // A page `window.open` opened lists its initial empty document with no URL until its first commit
+            : adopted || (node.frame.url !== "about:blank" && node.frame.url !== "")
             ? { _tag: "Adopted" }
             : { _tag: "InitialBlank" },
         navigation,
@@ -342,6 +365,18 @@ interface InitialSnapshot {
   readonly failure: Option.Option<Protocol.ProtocolError>
 }
 
+/**
+ * What a page, frame or dedicated worker asks to be told of: the frames and dedicated workers it starts, each held
+ * until its gate resumes it. Service and shared workers belong to the context, and are attached from the browser's
+ * session. A dedicated worker reports the workers it starts only if asked on its own session.
+ */
+const autoAttach = Target.setAutoAttach({
+  autoAttach: true,
+  waitForDebuggerOnStart: true,
+  flatten: true,
+  filter: [{ type: "service_worker", exclude: true }, { type: "shared_worker", exclude: true }, {}]
+})
+
 const snapshot = Effect.fnUntraced(function*(
   state: State,
   target: TargetEntry,
@@ -360,18 +395,12 @@ const snapshot = Effect.fnUntraced(function*(
   const watch = configure && page !== undefined && (target.kind === "page" || target.kind === "iframe")
     ? Option.some(Page.addScriptToEvaluateOnNewDocument({
       source: Input.folderWatchScript,
-      worldName: Input.utilityWorld.name,
+      worldName: WorldNames.wire(state.worlds, Input.utilityWorld.name),
       ...(paused ? {} : { runImmediately: true })
     }))
     : Option.none()
   const read = Effect.sync(() => {
     if (page !== undefined && target.kind === "page") Deferred.doneUnsafe(page.treeRead, Effect.void)
-  })
-  const autoAttach = Target.setAutoAttach({
-    autoAttach: true,
-    waitForDebuggerOnStart: true,
-    flatten: true,
-    filter: [{ type: "service_worker", exclude: true }, { type: "shared_worker", exclude: true }, {}]
   })
   const initialized = waiting
     ? Effect.gen(function*(): Effect.fn.Return<InitialSnapshot, Protocol.ProtocolError, Scope.Scope> {
@@ -490,7 +519,9 @@ const gate = Effect.fnUntraced(
 )
 
 // A service worker waiting for the debugger hasn't started, and answers `Runtime.enable` only once it has
-// (recorded): the domains are enabled and the worker resumed in one go, in that order, before any reply.
+// (recorded): the domains are enabled and the worker resumed in one go, in that order, before any reply. A service
+// worker started again on its session is resumed by `Inspector.targetReloadedAfterCrash` (`register`), without
+// this gate, whose setup the session keeps.
 const workerGate = Effect.fnUntraced(function*(state: State, target: TargetEntry, waiting: boolean) {
   const on = Protocol.on(target.session)
   // A dedicated worker that gets init scripts pauses before its first script, where its global is whole: one
@@ -520,6 +551,8 @@ const workerGate = Effect.fnUntraced(function*(state: State, target: TargetEntry
     Runtime.enable().pipe(on),
     Log.enable().pipe(on),
     Network.enable({}).pipe(on),
+    // Sent before the resume, so a worker this one starts at once is held for its own gate
+    ...(target.kind === "worker" ? [autoAttach.pipe(on)] : []),
     ...(pageless(target)
       ? configureWorker(state, target, (command) => command.pipe(on, Effect.asVoid), written)
       : [workerCache(state, target, (command) => command.pipe(on, Effect.asVoid))]),
@@ -631,4 +664,16 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       if (target?.kind === "page" && target.page !== undefined) {
         endPage(state, target.page, new L1Target.PageCrashed({}), "cdp:Inspector.targetCrashed")
       }
+    })
+    // A service worker that stopped, as `ServiceWorker.stopWorker` stops one, starts again on the session that
+    // holds it, with no new attach: `Inspector.targetCrashed`, then this event, then its old realm cleared and a new
+    // one created. It waits for the debugger as a new worker does, so it is resumed here. The rest of its gate's
+    // setup holds across the restart: the session's domains stay enabled, its interception and overrides stay
+    // written (recorded on Chromium 155). A shared worker that ends detaches, and one started again is a new target
+    .on(Inspector.targetReloadedAfterCrash, (_params, { state, target }) => {
+      if (target?.kind !== "service_worker") return
+      state.control.sync(
+        target.session,
+        resume(target.session, true).pipe(Effect.as({ through: 0, apply: Effect.void } satisfies ProtocolClient.Synced))
+      )
     })

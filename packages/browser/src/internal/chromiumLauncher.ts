@@ -46,6 +46,11 @@ export interface Settings {
   readonly coreDumps?: boolean | undefined
   /** The whole browser's proxy, which the default context uses. */
   readonly proxy?: Adapter.ProxyOptions | undefined
+  /**
+   * Open Chromium's startup window, with its first tab at `about:blank`; without it, `--no-startup-window`. Every
+   * launch states it: `Chromium.layer` passes its own default, `false`.
+   */
+  readonly startupWindow: boolean
 }
 
 /** A launch: the executable it names, as an absolute path, and its settings. */
@@ -73,18 +78,34 @@ export const refuseProxy = (proxy: Adapter.ProxyOptions): Reason.Unsupported | u
     : undefined
 
 /**
- * The browser's proxy as switches. Chromium bypasses loopback unless the list says `<-loopback>`, so loopback stays
- * direct as it does for a context's proxy.
+ * The bypass list Chromium gets for a proxy. `<-loopback>` lifts Chromium's implicit direct rules, which cover
+ * link-local addresses (169.254.0.0/16 and fe80::/10) as well as loopback, so link-local destinations go through the
+ * proxy. Loopback is then listed as those rules had it, so it stays direct: `localhost` and its subdomains, each with
+ * or without a trailing dot, 127.0.0.0/8 (which also covers IPv4-mapped IPv6 such as `[::ffff:127.0.0.1]`), and
+ * `[::1]`.
  */
+export const proxyBypass = (proxy: Adapter.ProxyOptions): ReadonlyArray<string> => [
+  "<-loopback>",
+  "localhost",
+  "*.localhost",
+  "localhost.",
+  "*.localhost.",
+  "127.0.0.0/8",
+  "[::1]",
+  ...proxy.bypass
+]
+
+/** The browser's proxy as switches, with the same bypass list as a context's proxy. */
 export const proxyArgs = (proxy: Adapter.ProxyOptions | undefined): ReadonlyArray<string> =>
   proxy === undefined ? [] : [
     `--proxy-server=${Proxy.endpoint(proxy)}`,
-    ...(proxy.bypass.length === 0 ? [] : [`--proxy-bypass-list=${proxy.bypass.join(";")}`])
+    `--proxy-bypass-list=${proxyBypass(proxy).join(";")}`
   ]
 
 /**
  * The arguments a launch passes, in order: the profile's, headless with its pointer, the proxy's, the caller's, then
- * ours. A caller's own `--blink-settings` comes later, so it wins.
+ * ours: the first tab's `about:blank` with the startup window, `--no-startup-window` without it. A caller's own
+ * `--blink-settings` comes later, so it wins.
  */
 export const argsFor = (options: Settings, userDataDir: string, debugging: "pipe" | "port"): ReadonlyArray<string> => [
   ...(options.profileArgs ?? profileArgs[options.profile ?? "automation"]),
@@ -93,8 +114,21 @@ export const argsFor = (options: Settings, userDataDir: string, debugging: "pipe
   ...(options.args ?? []),
   debugging === "pipe" ? "--remote-debugging-pipe" : "--remote-debugging-port=0",
   `--user-data-dir=${userDataDir}`,
-  "about:blank"
+  options.startupWindow ? "about:blank" : "--no-startup-window"
 ]
+
+/**
+ * A launch that asks for the startup window and passes the switch that removes it, refused before the browser
+ * starts: Chromium would open no window, and the launch would claim one.
+ */
+const refuseConflict = (options: Settings) =>
+  options.startupWindow && options.args?.includes("--no-startup-window") === true
+    ? Launch.invalidInput({
+      input: "args",
+      expected: "no --no-startup-window when startupWindow is true",
+      hint: "--no-startup-window removes the startup window that startupWindow: true asks for; set one of them"
+    }, "check the options")
+    : Effect.void
 
 /** Launches over the pipe. */
 export const launch: (
@@ -104,6 +138,7 @@ export const launch: (
   Browser.BrowserError,
   Scope.Scope | FileSystem.FileSystem | ChildProcessSpawner.ChildProcessSpawner
 > = Effect.fnUntraced(function*(options: Options) {
+  yield* refuseConflict(options)
   const path = yield* Launch.executable(options.executablePath)
   const userDataDir = yield* Launch.profileDirectory(options, "strider-chromium-")
   const args = argsFor(options, userDataDir, "pipe")
@@ -124,6 +159,7 @@ export const launch: (
 export const launchWithPort = Effect.fnUntraced(function*(
   options: Options & { readonly timeout?: Duration.Input | undefined }
 ) {
+  yield* refuseConflict(options)
   const path = yield* Launch.executable(options.executablePath)
   const userDataDir = yield* Launch.profileDirectory(options, "strider-chromium-")
   const previous = yield* DevToolsActivePort.snapshot(userDataDir).pipe(

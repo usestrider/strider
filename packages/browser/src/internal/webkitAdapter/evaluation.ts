@@ -368,15 +368,22 @@ export const evaluate = Effect.fnUntraced(function*(
         inRealm(state, realm, Protocol.on(command, realm.session).pipe(Effect.mapError(realmGone)))
       // A node crosses as its binding: stock WebKit has one world, the page's, whose object the binding already is,
       // and its `DOM.resolveNode` takes only a node id (QUIRKS.md, Q229)
+      const handle = (handle: Adapter.HandleId): Runtime.CallArgument | undefined => {
+        const entry = state.handles.get(handle)
+        return entry === undefined ? undefined : { objectId: entry.objectId as Runtime.RemoteObjectId }
+      }
+      // The handles nested in values, passed after the arguments
+      const references: Array<Runtime.CallArgument> = []
       const args = yield* Effect.forEach(call.arguments, (local) =>
         Kit.argument<Runtime.CallArgument>(local, {
           ids: state.ids,
           realm: id,
-          value: (value) => ({ value }),
-          handle: (handle) => {
-            const entry = state.handles.get(handle)
-            return entry === undefined ? undefined : { objectId: entry.objectId as Runtime.RemoteObjectId }
+          value: (value) => {
+            const decoded = Kit.withReferences(value, references.length)
+            for (const nested of decoded.handles) references.push(handle(nested) ?? {})
+            return { value: decoded.value }
           },
+          handle,
           node: (node) => ({ objectId: node.binding as Runtime.RemoteObjectId })
         }))
       // A declaration too large for one inspector message is staged in the helper in parts, then compiled there
@@ -395,7 +402,8 @@ export const evaluate = Effect.fnUntraced(function*(
             ...(anchor === undefined ? [] : [{ objectId: helper as Runtime.RemoteObjectId }]),
             ...(key === undefined ? [] : [{ value: key }]),
             { value: call.arguments.map((argument) => argument._tag === "Value" ? "v" : "h") },
-            ...args
+            ...args,
+            ...references
           ],
           awaitPromise: call.awaitPromise,
           returnByValue: false,
