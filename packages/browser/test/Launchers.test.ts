@@ -2404,6 +2404,20 @@ describe("Launch profile location and environment", () => {
           assert.strictEqual(error.reason._tag, "ExecutableNotFound")
         }))
 
+      it.effect("on WebKit, refuses a profile switch after -- consumed as an option value", () =>
+        Effect.gen(function*() {
+          const error = yield* Effect.scoped(WebKitAutomation.start({
+            executablePath: "/nowhere/MiniBrowser",
+            args: ["--user-agent", "--", "--profile-dir=/kept"]
+          })).pipe(
+            Effect.flip,
+            onPlatform("linux"),
+            Effect.provide(SocketConnector.layer(() => Effect.die(new Error("no socket in these tests"))))
+          )
+          assert(error.reason._tag === "InvalidInput")
+          assert.strictEqual(error.reason.input, "args")
+        }))
+
       // Which options take the next argument as their value isn't read, so a value spelled as the switch is refused
       for (
         const [executablePath, args] of [
