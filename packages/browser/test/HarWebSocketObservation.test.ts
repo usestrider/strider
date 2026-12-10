@@ -115,6 +115,7 @@ for (const boundary of ["stops", "exports"] as const) {
               url: Url.Url.make("http://example.com/socket"),
               resourceType: "webSocket",
               headers: Headers.empty,
+              headerFields: [],
               cause: Option.none(),
               initiator: { _tag: "Document", navigable: page, navigation: Option.none() },
               at: 0 as NetworkRequest.NetworkRequest["at"]

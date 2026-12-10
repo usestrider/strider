@@ -35,6 +35,7 @@ describe("A HAR recording", () => {
         url: Url.Url.make("http://example.com/"),
         resourceType: "document",
         headers: Headers.empty,
+        headerFields: [],
         cause: Option.none(),
         initiator: { _tag: "Document", navigable: page, navigation: Option.none() },
         at: 0 as NetworkRequest.NetworkRequest["at"]
