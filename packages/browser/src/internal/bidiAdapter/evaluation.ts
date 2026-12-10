@@ -1,7 +1,8 @@
 /**
  * Realms and evaluation on BiDi: the `script` domain's realms, what they log and throw (`log.entryAdded`), and
  * calls in them. Firefox creates a new document's main-world realm before the document commits: one created for
- * a context whose document already has one is held with its sandboxes for the next commit. Values cross in BiDi's own
+ * a context whose document already has one is held with its sandboxes for the next commit, unless nothing could
+ * commit another document, when it is the same document's window under a new id. Values cross in BiDi's own
  * serialization, which L1's `RemoteValue` follows.
  */
 import * as Effect from "effect/Effect"
@@ -25,6 +26,7 @@ import {
   documentOf,
   type Event,
   navigableById,
+  type NavigableEntry,
   navigableOf,
   placement,
   type RealmEntry,
@@ -189,6 +191,27 @@ const frameOf = (state: State, realm: RealmEntry): Option.Option<L1Target.Naviga
     ? Option.none()
     : Option.some(realm.navigable.id)
 
+/**
+ * Whether a main realm created for a navigable whose document already has one is that document's window under a new
+ * id, rather than the next document's. After a link on a page written into its initial about:blank navigates to a
+ * download, Firefox reports a new main realm for the same document and window, with no navigation committed and the
+ * old realms never reported destroyed, though they no longer answer. Only a realm that arrives with nothing that could
+ * commit another document is taken as that: no navigation in flight or expected, no traversal or failed navigation
+ * that may still commit one, nothing held for the next document, and the old main realm's origin.
+ */
+const regained = (navigable: NavigableEntry, realm: RealmEntry): boolean => {
+  const document = navigable.document
+  if (document === undefined) return false
+  const main = Array.from(document.realms).find((current) => current.world._tag === "Main" && !current.ended)
+  return main !== undefined && main.origin === realm.origin &&
+    navigable.pendingRealms.length === 0 &&
+    navigable.restoring === undefined && !navigable.restorationAmbiguous &&
+    navigable.traversalCommands.size === 0 && navigable.navigationCommands.size === 0 &&
+    navigable.expected.list.length === 0 && navigable.pendingTerminals.length === 0 &&
+    navigable.failedNavigation === undefined &&
+    ![...navigable.navigations.values()].some((navigation) => !navigation.ended)
+}
+
 /** The suffix Firefox gives the URL of code run by `eval`, `Function`, or the like. */
 const introduced = / line \d+ > \w+$/
 
@@ -215,13 +238,23 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         state.realms.set(realm.bidi, realm)
         state.realmsById.set(realm.id, realm)
         const document = navigable.document
+        if (
+          document !== undefined && realm.world._tag === "Main" && document.hadMainRealm && regained(navigable, realm)
+        ) {
+          // The same window under a new realm id: its document's realms, main and sandboxes, are gone
+          for (const current of Array.from(document.realms)) {
+            removeRealm(state, current, new L1Target.RealmDestroyed({}))
+          }
+          addWindowRealm(state, realm, document)
+          return
+        }
         // A replacement main realm and its sandboxes belong to the next document. A duplicate sandbox
         // also proves replacement of that world, even if it arrives before the main realm.
         if (
           document === undefined || (realm.world._tag === "Main" && document.hadMainRealm) ||
           navigable.pendingRealms.length > 0 ||
           (realm.world._tag === "Isolated" && Array.from(document.realms).some((current) =>
-            current.world._tag === "Isolated" && realm.world._tag === "Isolated" &&
+            !current.ended && current.world._tag === "Isolated" && realm.world._tag === "Isolated" &&
             current.world.name === realm.world.name
           ))
         ) {
