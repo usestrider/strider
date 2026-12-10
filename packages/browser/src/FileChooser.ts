@@ -8,10 +8,15 @@
  *
  * **Gotchas**
  *
- * - On Firefox the input gets a `cancel` event as the chooser opens, before any decision; the files a handler
- *   chooses still arrive after it, with `input` and `change` (`fileChooser`).
- * - On a backend without the `fileChooser` capability, such as WebKit, no chooser is reported: `next`, `stream`,
- *   `history`, and `handle` fail with `Unsupported`, and the browser cancels the chooser itself.
+ * - On Firefox and launched stock WebKit the input gets a `cancel` event as the chooser opens, before any
+ *   decision; the files a handler chooses still arrive after it, with `input` and `change` (`fileChooser`).
+ * - On a backend without the `fileChooser` capability, such as attached stock WebKit, no chooser is reported:
+ *   `next`, `stream`, `history`, and `handle` fail with `Unsupported`, and the chooser is left to the browser.
+ * - On launched stock WebKit, files given by path to an input that isn't in the document are refused
+ *   (`fileChooser.detachedInput`), and the chooser is canceled and reported as an `AutoResolution`.
+ * - On launched stock WebKit, a chooser whose input wasn't identified, one inside a closed shadow root that no
+ *   script opens with `click` or `showPicker`, is reported without its input, and files for it are refused
+ *   (`fileChooser`): the chooser is canceled and reported as an `AutoResolution`.
  *
  * @stability unstable
  * @since 0.1.0
@@ -123,7 +128,7 @@ export interface Filter {
  *
  * **Gotchas**
  *
- * On a backend without the `fileChooser` capability, such as WebKit, it fails at once with `SubscriptionError`,
+ * On a backend without the `fileChooser` capability, such as attached stock WebKit, it fails at once with `SubscriptionError`,
  * reason `Unsupported`.
  *
  * **Example** (Checking that a picker takes several files)
@@ -159,7 +164,7 @@ export const next = <PE = never, PR = never>(
  *
  * **Gotchas**
  *
- * On a backend without the `fileChooser` capability, such as WebKit, it fails at once with `SubscriptionError`,
+ * On a backend without the `fileChooser` capability, such as attached stock WebKit, it fails at once with `SubscriptionError`,
  * reason `Unsupported`.
  *
  * **Example** (Logging every chooser a page opens)
@@ -203,7 +208,7 @@ export const stream = <PE = never, PR = never>(
  *
  * **Gotchas**
  *
- * On a backend without the `fileChooser` capability, such as WebKit, it fails with `SubscriptionError`, reason
+ * On a backend without the `fileChooser` capability, such as attached stock WebKit, it fails with `SubscriptionError`, reason
  * `Unsupported`.
  *
  * **Example** (Whether a page has opened a picker)
@@ -248,7 +253,7 @@ export const history = (
  *
  * - A handler that fails, is interrupted, or runs out of time leaves the chooser canceled, reported as an
  *   `AutoResolution`, and its failure is logged at Effect's `References.UnhandledLogLevel`.
- * - On a backend without the `fileChooser` capability, such as WebKit, it fails at once with `DeclarationError`,
+ * - On a backend without the `fileChooser` capability, such as attached stock WebKit, it fails at once with `DeclarationError`,
  *   reason `Unsupported`: no chooser would reach the handler.
  *
  * **Example** (Uploading through the page's own picker)

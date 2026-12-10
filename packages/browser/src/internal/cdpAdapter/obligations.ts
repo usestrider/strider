@@ -4,7 +4,6 @@
  */
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
-import * as Headers from "effect/http/Headers"
 import * as Option from "effect/Option"
 import * as Redacted from "effect/Redacted"
 import * as Fetch from "../../cdp/Fetch.ts"
@@ -16,6 +15,7 @@ import * as Protocol from "../../protocol/Protocol.ts"
 import * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import * as Declarations from "../declarations.ts"
+import * as HeaderFields from "../headerFields.ts"
 import * as Proxy from "../proxy.ts"
 import * as StatusPhrases from "../statusPhrases.ts"
 import * as Urls from "../urls.ts"
@@ -53,9 +53,9 @@ const pausedRequest = (
     hop,
     method: Kit.methodOf(request.method),
     url: Urls.reported(request.url),
-    headers: Kit.headersOf(
+    ...HeaderFields.of(HeaderFields.fieldsOf(
       carried === undefined ? request.headers : Kit.applyHeaderChange(carried, Kit.headersOf(request.headers))
-    ),
+    )),
     resourceType: entry?.resourceType ?? resourceTypes[resourceType] ?? "other",
     // A pause can come before the Network event that names the frame: the frame the pause names, else its page's
     initiator: requestInitiator(state, target, entry, frameOf(state, frameId) ?? target.page),
@@ -236,9 +236,7 @@ const paused = (state: State, target: TargetEntry, params: Fetch.RequestPausedPa
             httpVersion: Option.none(),
             serverAddress: Option.none(),
             securityDetails: Option.none(),
-            headers: Headers.fromInput(
-              Object.fromEntries((params.responseHeaders ?? []).map((header) => [header.name, header.value]))
-            ),
+            ...HeaderFields.of(HeaderFields.fieldsOfList(params.responseHeaders ?? [])),
             servedBy: request?.servedFromCache === true ? "cache" : "network",
             at: Adapter.now()
           })
