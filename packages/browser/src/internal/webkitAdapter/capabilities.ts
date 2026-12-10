@@ -264,6 +264,7 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
         "emulation.javaScript.disabled",
         "emulation.extraHTTPHeaders",
         "emulation.touch",
+        "emulation.clientHints",
         "emulation.focus",
         "emulation.serviceWorkers",
         "emulation.serviceWorkers.existing"
@@ -408,6 +409,7 @@ export const launchedCapabilities = (info: Browser.Info, video = false) => {
     ]],
     "emulation.viewport.mobile": ["unsupported", ["stock WebKit has no setting for a mobile viewport"]],
     "emulation.touch": ["unsupported", ["stock WebKit has no setting for touch"]],
+    "emulation.clientHints": ["unsupported", ["stock WebKit doesn't implement user-agent client hints"]],
     "emulation.viewport.deviceScaleFactor": ["partial", [
       "a whole number, set as the context is created: each context's MiniBrowser takes its scale at launch",
       "a declaration of another scale is refused where it would take effect; removing a viewport can't be refused, so a broader one at another scale can come back into force while the context keeps its launch scale"

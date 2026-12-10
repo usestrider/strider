@@ -196,7 +196,7 @@ holds for a service worker's requests to an untrusted site under `acceptInsecure
 ## Emulating a device
 
 `Device.descriptors` holds named phones, tablets, and laptops, each with its viewport size, device scale, mobile
-flag, user agent, and touch. A descriptor is an `emulation` value, so a page takes it as it is, or spread with
+flag, user agent, client hints, and touch. A descriptor is an `emulation` value, so a page takes it as it is, or spread with
 other settings:
 
 ```ts
@@ -216,7 +216,9 @@ The names are the ones Chrome DevTools' device toolbar shows, such as `"iPhone S
 `"Galaxy Z Fold 5"`, each with a `" landscape"` entry for the device turned on its side. The three laptops and
 `"Nest Hub Max"`, which DevTools lists in one orientation, have one entry under their plain name. Playwright's
 names, such as `"iPhone 6"`, aren't in the table, and a name that isn't fails to compile. Android user agents carry
-the Chrome version Strider is tested with, in the reduced form `Chrome/155.0.0.0`.
+the Chrome version Strider is tested with, in the reduced form `Chrome/155.0.0.0`. On Chromium, a device's
+`clientHints` make its requests' `Sec-CH-UA-*` headers and the page's `navigator.userAgentData` describe it, such as
+an Android phone for `"Pixel 7"`.
 
 Phones and tablets are mobile and have touch, which only Chromium emulates: Firefox and WebKit refuse them with
 `Unsupported`. WebKit sets a device scale only as a context is created, in whole numbers, so `"Laptop with HiDPI

@@ -2291,7 +2291,14 @@ export const declarations = (
             const page = yield* SharedContext.newPage
             const emulated = page.emulate(device)
             // A device's fields are declared in this order, and the first the backend can't apply is named
-            for (const capability of ["emulation.viewport.mobile", "emulation.userAgent", "emulation.touch"]) {
+            for (
+              const capability of [
+                "emulation.viewport.mobile",
+                "emulation.userAgent",
+                "emulation.touch",
+                "emulation.clientHints"
+              ]
+            ) {
               if (yield* supports(capability)) {
                 continue
               }
@@ -2309,6 +2316,37 @@ export const declarations = (
                 "<meta name='viewport' content='width=device-width,initial-scale=1'>"
               ),
               [device.viewport.width, device.viewport.deviceScaleFactor, device.userAgent, 5]
+            )
+          }))
+        }), timeout)
+
+      it.effect("reports a user agent's client hints in navigator.userAgentData, or refuses them", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            const emulated = page.emulate({
+              userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Strider/1.0",
+              clientHints: { platform: "Windows", platformVersion: "15.0.0", model: "", mobile: false }
+            })
+            for (const capability of ["emulation.userAgent", "emulation.clientHints"]) {
+              if (yield* supports(capability)) {
+                continue
+              }
+              const error = yield* Effect.flip(emulated)
+              assert(Declaration.isDeclarationError(error) && error.reason._tag === "Unsupported", String(error))
+              assert.strictEqual((error.reason as { capability: string }).capability, capability)
+              return
+            }
+            yield* emulated
+            assert.deepStrictEqual(
+              yield* run(
+                page,
+                origin,
+                "const data = navigator.userAgentData; return [data.platform, data.mobile, " +
+                  "(await data.getHighEntropyValues(['platformVersion'])).platformVersion]"
+              ),
+              ["Windows", false, "15.0.0"]
             )
           }))
         }), timeout)

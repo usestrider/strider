@@ -583,7 +583,6 @@ export interface State extends Kit.Ending {
   attachedAtConnect: boolean
   /** The service and shared workers attached at connect, whose first syncs the connect waits for. */
   readonly connectWorkers: Array<ProtocolClient.Session>
-  defaultUserAgent: string
   /** Whether a launch gave the whole browser a proxy, which a context created without one must not take. */
   launchProxy: boolean
 }
@@ -665,7 +664,6 @@ export const make = (options: {
     workerContexts: new Map(),
     attachedAtConnect: true,
     connectWorkers: [],
-    defaultUserAgent: "",
     launchProxy: false
   }
   return state

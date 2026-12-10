@@ -295,6 +295,7 @@ export const capabilities = (
         "a dedicated worker's requests send the browser's own user-agent header; its navigator.userAgent is emulated " +
         "as the worker starts"
       ]),
+      entry("emulation.clientHints", "unsupported", ["Firefox doesn't implement user-agent client hints"]),
       entry("emulation.locale", "supported"),
       entry("emulation.timezone", "supported"),
       entry("emulation.geolocation", "supported"),

@@ -1,5 +1,6 @@
 /**
- * Named devices, such as phones and tablets, each with the viewport, scale, user agent, and touch to emulate them.
+ * Named devices, such as phones and tablets, each with the viewport, scale, user agent, client hints, and touch to
+ * emulate them.
  *
  * The table is Chrome DevTools' list of emulated devices, so names are the ones its device toolbar shows, such as
  * `"iPhone SE"` and `"Pixel 7"`, with `"iPhone SE landscape"` for a device turned on its side. A device DevTools
@@ -13,14 +14,17 @@ import type * as Emulation from "./Emulation.ts"
 import * as Generated from "./internal/deviceDescriptors.ts"
 
 /**
- * A device's emulated settings: its viewport with scale and mobile flag, its user agent, and touch.
+ * A device's emulated settings: its viewport with scale and mobile flag, its user agent and client hints, and touch.
  *
  * **Details**
  *
  * `userAgent` is absent for a laptop, which keeps the browser's own, and `touch` is present only for a device that
  * has a touch screen. Chrome's user agents carry the version of the Chromium Strider is tested with, in its reduced
- * form (`Chrome/155.0.0.0`). DevTools' screen size, user-agent client hints, safe-area insets, and a dual-screen
- * device's spanned mode aren't part of a descriptor.
+ * form (`Chrome/155.0.0.0`). `clientHints` is present for each device DevTools gives user-agent client hints, which
+ * only Chromium applies: Firefox and WebKit refuse such a descriptor, as they already refuse its mobile viewport or
+ * touch, and still refuse it, naming `emulation.clientHints`, when its touch and viewport are overridden; leave
+ * `clientHints` out to apply the rest there. DevTools' screen size, safe-area insets, and a dual-screen device's
+ * spanned mode aren't part of a descriptor.
  *
  * **Example** (Reading a device's size)
  *
@@ -43,6 +47,7 @@ export interface Descriptor extends Emulation.Emulation {
     readonly mobile: boolean
   }
   readonly userAgent?: string | undefined
+  readonly clientHints?: Emulation.ClientHints | undefined
   readonly touch?: true | undefined
 }
 
