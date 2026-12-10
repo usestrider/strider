@@ -1037,6 +1037,11 @@ describe("Firefox launcher", () => {
           assert.strictEqual(FirefoxLauncher.debuggingPort(["--remote-debugging-port", ""]), "0")
         }))
 
+      it.effect("reports Firefox's default port when an equals value starts with a minus", () =>
+        Effect.sync(() => {
+          assert.strictEqual(FirefoxLauncher.debuggingPort(["--remote-debugging-port=-0"]), "9222")
+        }))
+
       it.effect("allows system access only when the launch asks for it", () =>
         Effect.sync(() => {
           assert.notInclude(FirefoxLauncher.argsFor({}, "/p"), "--remote-allow-system-access")
