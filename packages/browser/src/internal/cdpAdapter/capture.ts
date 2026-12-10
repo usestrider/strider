@@ -38,6 +38,8 @@ import { type CaptureGuard, downloadDirectory, pageOf, type State, type TargetEn
 interface Guard {
   readonly check: Effect.Effect<void, Adapter.AdapterError>
   readonly reply: (received: number) => void
+  /** Once the native capture is sent: done when its background is reset and the page's permit released */
+  readonly sent: (freed: Effect.Effect<void>) => void
 }
 const CurrentGuard = Context.Reference<Guard | undefined>("strider/internal/captureGuard", {
   defaultValue: () => undefined
@@ -54,6 +56,7 @@ export const guard = <A, E, R>(
     const invalidated = yield* Deferred.make<never, Adapter.AdapterError>()
     let reply: number | undefined
     let failure: Adapter.AdapterError | undefined
+    let freed: Effect.Effect<void> | undefined
     let registration!: CaptureGuard
     const acquire = state.control.run(Effect.sync(() => {
       registration = {
@@ -80,6 +83,9 @@ export const guard = <A, E, R>(
       check: Effect.suspend(() => failure === undefined ? Effect.void : Effect.fail(failure)),
       reply: (received) => {
         reply = received
+      },
+      sent: (done) => {
+        freed = done
       }
     }
     return yield* Effect.acquireUseRelease(
@@ -87,7 +93,12 @@ export const guard = <A, E, R>(
       () =>
         effect.pipe(
           Effect.provideService(CurrentGuard, current),
-          Effect.raceFirst(Deferred.await(invalidated))
+          Effect.raceFirst(Deferred.await(invalidated)),
+          // An invalidation that interrupts a sent capture returns, like the capture, only once the page is as the
+          // capture found it
+          Effect.catch((error) =>
+            error === failure && freed !== undefined ? Effect.andThen(freed, Effect.fail(error)) : Effect.fail(error)
+          )
         ),
       () =>
         Effect.sync(() => {
@@ -220,6 +231,7 @@ export const screenshot = Effect.fnUntraced(
             return { settled, freed }
           }
           state.buffer.start(capture.pipe(Effect.onExit((exit) => Deferred.done(settled, exit))))
+          guard?.sent(Deferred.await(freed))
           state.buffer.start(
             Effect.raceFirst(Effect.exit(Deferred.await(settled)), Deferred.await(replaced)).pipe(
               Effect.ensuring(unregister),

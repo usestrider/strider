@@ -1130,7 +1130,9 @@ export interface ReadonlyPage extends ObservedPage, Locator.Queries<Locator.Read
    * `CaptureInvalidated`, naming both documents, including a same-URL reload. Preparation belongs to the
    * original document too. Same-document changes and canceled navigations do not invalidate capture. The
    * first received native reply keeps its result across a later replacement, even while decoding.
-   * This does not cancel Chromium's pending command, restore its temporary settings, or retry. A caller
+   * Once the capture was sent, the error returns only after an `omitBackground` capture's background is reset
+   * and the next screenshot of the page may start, as a screenshot that succeeds does. This does not cancel
+   * Chromium's pending command or retry. A caller
    * may explicitly capture again. In a controlled overlap on Chromium 155.0.8059.79, an immediate second
    * capture returned replacement-document pixels at the requested viewport dimensions. Completion and
    * unchanged dimensions are not guaranteed for every invalidation.
@@ -2228,8 +2230,8 @@ export class CloseCanceled extends Schema.Error<CloseCanceled>("@usestrider/brow
  *
  * **Details**
  *
- * The capture is not retried. Chromium's outstanding command cannot be canceled, and its temporary capture
- * settings may remain changed. A caller may explicitly capture the replacement document, but this error does
+ * The capture is not retried, and Chromium's outstanding command cannot be canceled. A capture already sent
+ * returns this error only after its transparent background, if it asked for one, is reset. A caller may explicitly capture the replacement document, but this error does
  * not guarantee that a subsequent capture will complete. An immediate explicit replacement capture completed
  * with the expected pixels and viewport dimensions in a controlled Chromium 155.0.8059.79 overlap.
  * Other backends retain their existing behavior.
