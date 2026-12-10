@@ -48,6 +48,7 @@ it.effect("matches same-URL script connections to handshakes from their own page
             method: "GET",
             url: Url.Url.make("http://example.com/socket"),
             resourceType: "webSocket",
+            headerFields: [],
             headers: Headers.empty,
             cause: Option.none(),
             initiator: { _tag: "Document", navigable: Target.NavigableId.make(id), navigation: Option.none() },

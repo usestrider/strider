@@ -15,9 +15,9 @@ import type * as DateTime from "effect/DateTime"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import type * as Fiber from "effect/Fiber"
-import type * as Headers from "effect/http/Headers"
 import type * as HttpClientRequest from "effect/http/HttpClientRequest"
 import * as Option from "effect/Option"
+import type * as Result from "effect/Result"
 import * as Scope from "effect/Scope"
 import type * as Semaphore from "effect/Semaphore"
 import type * as BrowserWorker from "../BrowserWorker.ts"
@@ -154,8 +154,11 @@ export interface ChangedRequest {
   readonly seen: NetworkRequest.NetworkRequest
   /** Its body, when a change set one: empty when a change cleared it. */
   readonly body: Option.Option<Uint8Array>
-  /** Continuing it: only what changed from the request the browser paused. */
-  readonly decision: Adapter.Decision
+  /**
+   * Continuing it: only what changed from the request the browser paused, or why it can't be continued with these
+   * changes, so it continues unchanged.
+   */
+  readonly decision: Result.Result<Adapter.Decision, string>
 }
 
 /** What a route said about a paused request. */
@@ -188,6 +191,12 @@ export interface RouteEntry {
   ) => Effect.Effect<RouteAnswer>
 }
 
+/**
+ * How a navigation ended, as the navigation channel reports it: what the browser reported, or the removal of the
+ * frame it ran in, which ends a navigation the browser reports no end for.
+ */
+export type NavigationOutcome = Adapter.NavigationOutcome | { readonly _tag: "FrameRemoved" }
+
 /** A navigation of a page, when it ended. */
 export interface NavigationEvent {
   readonly navigation: PageNavigation.Id
@@ -197,7 +206,7 @@ export interface NavigationEvent {
   readonly frame: Target.NavigableId
   /** Where it ended: the committed document's URL, or the one a same-document navigation set; else where it was going. */
   readonly url: Url.Url
-  readonly outcome: Adapter.NavigationOutcome
+  readonly outcome: NavigationOutcome
 }
 
 /** How a request hop ended. */
@@ -232,9 +241,9 @@ export type HopEnd =
 export interface HopState {
   readonly response: Option.Option<NetworkResponse.NetworkResponse>
   /** The headers as the network sent them, where the backend reports them apart (`HopHeaders`). */
-  readonly sent: Option.Option<Headers.Headers>
+  readonly sent: Option.Option<ReadonlyArray<NetworkRequest.HeaderField>>
   /** The headers as the network received them, likewise. */
-  readonly received: Option.Option<Headers.Headers>
+  readonly received: Option.Option<ReadonlyArray<NetworkRequest.HeaderField>>
 }
 
 /** One redirect hop of a request, kept until it ends and then while there is room (`maxHops`). */
@@ -386,6 +395,8 @@ export interface FrameEntry {
   readonly parent: Target.NavigableId
   readonly document: Option.Option<Target.DocumentId>
   readonly url: Url.Url
+  /** Its name, as the backend reported it with its current document. */
+  readonly name: Option.Option<string>
 }
 
 /** Everything about a page that changes: what the browser says of it, and the caller's settings for it. */

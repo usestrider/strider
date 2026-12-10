@@ -32,6 +32,7 @@ import * as Cleanup from "../src/internal/declarationCleanup.ts"
 import * as Fold from "../src/internal/fold.ts"
 import * as Handles from "../src/internal/handles.ts"
 import * as Har from "../src/internal/har.ts"
+import * as HeaderFields from "../src/internal/headerFields.ts"
 import * as ProtocolClient from "../src/internal/protocolClient.ts"
 import * as Readable from "../src/internal/readable.ts"
 import * as Protocol from "../src/protocol/Protocol.ts"
@@ -1522,17 +1523,20 @@ describe("CDP adapter redirect headers", () => {
           )
           assert.strictEqual(requests.length, 2)
           if (ordering === "ambiguous prefix") {
-            assert.deepStrictEqual(headers.map((fact) => ({ hop: fact.hop, cookie: fact.headers.cookie })), [
-              { hop: requests[0]!.request.hop, cookie: undefined },
-              { hop: requests[1]!.request.hop, cookie: "flavor=oat" }
-            ])
+            assert.deepStrictEqual(
+              headers.map((fact) => ({ hop: fact.hop, cookie: HeaderFields.headersOf(fact.fields).cookie })),
+              [
+                { hop: requests[0]!.request.hop, cookie: undefined },
+                { hop: requests[1]!.request.hop, cookie: "flavor=oat" }
+              ]
+            )
           }
           if (assertion === "per-hop headers") {
             const received = facts.filter((fact): fact is Extract<Adapter.Fact, { _tag: "HopHeaders" }> =>
               fact._tag === "HopHeaders" && fact.phase === "response"
             )
             assert.deepStrictEqual(
-              received.map((fact) => ({ hop: fact.hop, value: fact.headers["x-hop"] })),
+              received.map((fact) => ({ hop: fact.hop, value: HeaderFields.headersOf(fact.fields)["x-hop"] })),
               (ordering === "first without ExtraInfo" || ordering === "ambiguous prefix") ?
                 [{ hop: requests[1]!.request.hop, value: "last" }]
                 : ordering === "last without ExtraInfo" ?
@@ -1540,7 +1544,10 @@ describe("CDP adapter redirect headers", () => {
                 : [{ hop: requests[0]!.request.hop, value: "first" }, { hop: requests[1]!.request.hop, value: "last" }]
             )
             assert.deepStrictEqual(
-              headers.map((fact) => ({ hop: fact.hop, contentType: fact.headers["content-type"] })),
+              headers.map((fact) => ({
+                hop: fact.hop,
+                contentType: HeaderFields.headersOf(fact.fields)["content-type"]
+              })),
               [
                 { hop: requests[0]!.request.hop, contentType: "application/json" },
                 { hop: requests[1]!.request.hop, contentType: "application/json" }
@@ -1559,7 +1566,7 @@ describe("CDP adapter redirect headers", () => {
                       yield* SubscriptionRef.make({
                         response: Option.none(),
                         received: Option.none(),
-                        sent: Option.fromUndefinedOr(headers.findLast((fact) => fact.hop === request.hop)?.headers)
+                        sent: Option.fromUndefinedOr(headers.findLast((fact) => fact.hop === request.hop)?.fields)
                       })
                     ),
                     sentKnown: Deferred.makeUnsafe(),
@@ -1593,7 +1600,8 @@ describe("CDP adapter redirect headers", () => {
 
 // A script a declaration installs, not the folder watch every page and frame target gets in the utility world
 const declaredScript = (command: Sent) =>
-  command.method === "Page.addScriptToEvaluateOnNewDocument" && command.params?.worldName !== "__strider_utility__"
+  command.method === "Page.addScriptToEvaluateOnNewDocument" &&
+  !String(command.params?.worldName).startsWith("__strider_utility__")
 
 const metrics = {
   cssLayoutViewport: { pageX: 0, pageY: 0, clientWidth: 800, clientHeight: 600 },
@@ -1994,7 +2002,10 @@ describe("Chromium public sent-header waiting", () => {
         { detail: "full", include: new Set(), bodies: { _tag: "Embed" } }
       )
       const retained = Option.getOrThrow(hop)
-      assert.strictEqual(Option.getOrThrow(retained.state.getUnsafe().sent).cookie, "flavor=oat")
+      assert.strictEqual(
+        HeaderFields.headersOf(Option.getOrThrow(retained.state.getUnsafe().sent)).cookie,
+        "flavor=oat"
+      )
       assert.deepStrictEqual(yield* Fiber.join(waiting), request.headers)
       const recorded = entry.request
       assert.deepStrictEqual({

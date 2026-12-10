@@ -14,7 +14,7 @@ const executablePath = process.env["STRIDER_CHROMIUM"]
 assert.equal(process.env["STRIDER_ENVIRONMENT"], "nix-integration")
 assert.ok(executablePath)
 const layer = BrowserImpl.layer(Effect.fnUntraced(function*(sink) {
-  const { transport } = yield* ChromiumLauncher.launch({ executablePath })
+  const { transport } = yield* ChromiumLauncher.launch({ startupWindow: true, executablePath })
   return yield* CdpAdapter.connect(transport, { sink, ownership: "launched" })
 })).pipe(Layer.provideMerge(NodeServices.layer))
 const augmented = await import("../../browser/src/internal/operation.ts")

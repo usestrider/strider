@@ -147,6 +147,20 @@ export const unpark = (state: State, context: string) => {
   else windows.parked.some((parked) => remove(parked.info.children, context))
 }
 
+/**
+ * Forgets a page that ended, by whichever path ended it first: its own end event, or the removal of its user context,
+ * which Firefox answers before the end event of a page that takes its window with it. A window kept by its blank tab
+ * is idle; the browser keeps at most `maxIdle`, and the blank tabs of the windows beyond them are returned to close.
+ */
+export const pageEnded = (state: State, page: string): ReadonlyArray<string> => {
+  const windows = of(state)
+  if (!windows.pages.has(page)) return []
+  const blank = windows.pages.get(page)
+  windows.pages.delete(page)
+  windows.added.delete(page)
+  return blank !== undefined && windows.blanks.has(blank) ? idle(state, blank) : []
+}
+
 /** Closes a blank tab, and with it its window, when nothing else is in it. A failure leaves it for the browser's end. */
 export const close = (state: State, blank: string) =>
   Effect.ignore(state.send(BrowsingContext.close({ context: blank as BrowsingContext.BrowsingContext })))

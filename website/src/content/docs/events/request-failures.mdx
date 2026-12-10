@@ -5,7 +5,8 @@ order: 4
 ---
 
 `NetworkRequest.failure` reads whether a request's transfer has failed so far, with the browser's reason, without
-waiting for the request to end. An HTTP error, such as a 404, isn't a failure but a response.
+waiting for the request to end. An HTTP error, such as a 404, isn't a failure but a response, apart from one case on
+Chromium, below.
 
 ```ts
 import { NetworkRequest, Page } from "@usestrider/browser"
@@ -20,7 +21,8 @@ const inspectNavigation = Effect.fn("inspectNavigation")(function*(page: Page.Pa
 ```
 
 The result is an `Option`: `None` means the request is still in flight or finished successfully, including an
-HTTP 404 or 503 and a completed redirect hop. `Some` contains the browser's `errorText`, even when response
+HTTP 404 or 503 and a completed redirect hop. On Chromium, a page's document request whose error status has an empty
+body is `Some` with `net::ERR_HTTP_RESPONSE_CODE_FAILURE`, though `goto` commits with that response. `Some` contains the browser's `errorText`, even when response
 headers arrived before the transfer failed. This immediate read does not subscribe to future failure events; to wait for a request to fail, use
 [`NetworkRequestEnd`](/docs/events/request-ends).
 
