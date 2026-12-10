@@ -11,6 +11,7 @@ import type * as Cache from "effect/Cache"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Option from "effect/Option"
+import type * as Scope from "effect/Scope"
 import * as Semaphore from "effect/Semaphore"
 import type * as SubscriptionRef from "effect/SubscriptionRef"
 import type * as Browser from "../../Browser.ts"
@@ -105,6 +106,8 @@ export interface WorkerEntry {
   readonly workerId: string
   readonly session: ProtocolClient.Session
   readonly target: TargetEntry
+  /** The worker that started it, or none for one its target's document started. */
+  readonly starter: WorkerEntry | undefined
   readonly url: string
   realm: RealmEntry | undefined
   lastConsole: Console.ConsoleMessage | undefined
@@ -175,8 +178,15 @@ export interface RequestEntry {
   hop: NetworkRequest.HopId
   /** The last hop a response was reported for: WebKit can report one twice. */
   responded: NetworkRequest.HopId | undefined
+  /** The current hop's response headers as received, which say how its body was framed and coded. */
+  responseHeaders: Network.Headers | undefined
   url: string
   readonly frame: FrameEntry | undefined
+  /**
+   * The context its sizes and timing are kept in: its frame's, or for a service worker's script download, which
+   * has no frame, the registering page's.
+   */
+  readonly context: ContextEntry | undefined
   readonly navigation: NavigationEntry | undefined
   readonly worker: WorkerEntry | undefined
   /** Completes when the last hop finishes loading, or fails with the browser's error text. */
@@ -215,6 +225,13 @@ export type ObligationEntry =
     readonly page: PageEntry
     /** The answer sent, reported when the dialog closes; cleared when Automation rejects it. */
     answer: { readonly accepted: boolean; readonly userText: Option.Option<string> } | undefined
+  }
+  | {
+    readonly _tag: "FileChooser"
+    readonly id: Adapter.ObligationId
+    readonly page: PageEntry
+    /** The input that opened it, where its frame recorded one. */
+    readonly element: Adapter.NodeBinding | undefined
   }
 
 export interface HandleEntry {
@@ -296,6 +313,8 @@ export interface State extends Kit.Ending {
   readonly wheelStates: Map<string, { width: number; height: number }>
   /** Each frame's Automation handle, once found. */
   readonly frameHandles: WeakMap<FrameEntry, Automation.FrameHandle>
+  /** The connection's scope, where each launched process's file choosers are watched; set as it connects. */
+  scope: Scope.Scope | undefined
 }
 
 /** A connection's empty state. */
@@ -371,7 +390,8 @@ export const make = (options: {
     naturalViewports: new WeakMap(),
     naturalWindows: new WeakMap(),
     wheelStates: new Map(),
-    frameHandles: new WeakMap()
+    frameHandles: new WeakMap(),
+    scope: undefined
   }
 }
 

@@ -10,11 +10,16 @@ import * as Option from "effect/Option"
 import * as Stream from "effect/Stream"
 import * as http from "node:http"
 import { site as frames } from "../adapter/harness.ts"
-import { supports } from "./capabilities.ts"
+import { fullySupports, status, supports } from "./capabilities.ts"
 import * as SharedContext from "./sharedContext.ts"
 
 const timeout = 60_000
 const documentPrefix = `<!doctype html><!--${" ".repeat(4096)}--><p>first</p>`
+/** Text bodies whose bytes don't survive a decode to a string and back as UTF-8. */
+const textBodies = {
+  "/invalid-utf8": { type: "text/plain", bytes: [0x61, 0xff, 0xfe, 0x80, 0x62] },
+  "/windows-1252": { type: "text/plain; charset=windows-1252", bytes: [0x63, 0x61, 0x66, 0xe9] }
+} as const
 const site = Effect.gen(function*() {
   const releases = new Map<string, () => void>()
   const writes = new Map<string, (text: string) => void>()
@@ -47,6 +52,10 @@ const site = Effect.gen(function*() {
         response.write(text)
       })
       releases.set(request.url, request.url === "/broken" ? () => response.destroy() : () => response.end("last"))
+    } else if (request.url !== undefined && request.url in textBodies) {
+      const body = textBodies[request.url as keyof typeof textBodies]
+      response.writeHead(200, { "content-type": body.type, "cache-control": "no-store" })
+      response.end(Buffer.from(body.bytes))
     } else if (request.url === "/whole") {
       response.writeHead(200, { "content-type": "text/plain", "cache-control": "no-store" })
       response.end("whole body")
@@ -119,6 +128,32 @@ export const responseStreams = (name: string, backend: Layer.Layer<Browser.Brows
           }),
         timeout
       )
+
+      for (const [path, served] of Object.entries(textBodies)) {
+        it.effect(
+          `reads a text body as the bytes served: ${path}`,
+          () =>
+            Effect.gen(function*() {
+              // Where the browser hands over a textual body as decoded text, the bytes are gone before Strider sees them.
+              if (!(yield* fullySupports("network.responseBody.textBytes"))) {
+                assert.strictEqual(yield* status("network.responseBody.textBytes"), "unsupported")
+                return
+              }
+              const { page } = yield* open()
+              const whole = yield* NetworkResponse.next(page, {
+                url: `**${path}`,
+                body: (message) => message.arrayBuffer
+              })
+              const streamed = yield* NetworkResponse.next(page, { url: `**${path}`, body: "stream" })
+              yield* request(page, path)
+              yield* read(page)
+              assert.deepStrictEqual([...new Uint8Array((yield* whole).body)], [...served.bytes])
+              const chunks = yield* Stream.runCollect((yield* streamed).body)
+              assert.deepStrictEqual(chunks.flatMap((chunk) => [...chunk]), [...served.bytes])
+            }),
+          timeout
+        )
+      }
 
       it.effect(
         "delivers on arrival, and gives chunks before the response ends where the browser reports them",

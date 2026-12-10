@@ -167,6 +167,10 @@ const apiFixture = Effect.fn("apiFixture")(function*(page: Page.Page) {
 | `"attach"` | the export is one zip of `har.har` and the bodies it names, which `Route.fromHar` reads; with `resourcesDir`, a plain `.har` and each body a file in that directory |
 | `"omit"`   | left out                                                               |
 
+On Firefox and WebKit, a textual response body, embedded or attached, is the text the browser decoded, so bytes
+that aren't valid text in its encoding aren't recorded exactly, and an embedded one is written as text rather than
+base64 ([response bodies](/docs/events/network#decoding-bodies)).
+
 `include` keeps a [class of secret](#redaction) the export would otherwise redact; `Route.fromHar` matches on
 request bodies, so a fixture for it includes them.
 
@@ -197,6 +201,10 @@ const cartFixture = Effect.fn("cartFixture")(function*(page: Page.Page) {
   rather than for a count, which any call the page load made satisfies.
 - `exportHar` writes what's recorded so far. With `inFlightAtStop: "wait"`, it first waits for the requests in
   flight; otherwise they're marked incomplete. The recording stops when its scope closes.
+- `exportHar` writes the HAR a piece at a time, so a failed or interrupted export removes the file it was writing
+  and doesn't restore one that was there before. Body files it wrote into `resourcesDir` stay. A zip
+  (`content: "attach"` without `resourcesDir`) is built in memory first, so a HAR that can't be encoded leaves a
+  file already at the path as it was.
 
 ## Redaction
 

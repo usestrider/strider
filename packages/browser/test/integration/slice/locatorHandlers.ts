@@ -3,6 +3,7 @@ import { assert, describe, layer } from "@effect/vitest"
 import { Browser, Deadline, Expect, FileInput, Route } from "@usestrider/browser"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
+import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import * as HttpServerResponse from "effect/http/HttpServerResponse"
 import type * as Layer from "effect/Layer"
@@ -151,6 +152,123 @@ export const locatorHandlers = (name: string, backend: Layer.Layer<Browser.Brows
           yield* registration.remove
           yield* page.locator("#target").focus()
           assert.strictEqual(calls, 2)
+        }).pipe(Effect.scoped))
+
+      it.effect("runs a noWaitAfter handler whose trigger stays visible once for an action that takes several rounds", () =>
+        Effect.gen(function*() {
+          const served = yield* site
+          const page = yield* newPage
+          yield* page.goto(
+            `${served.origin}/fixture?html=${
+              encodeURIComponent(
+                "<button id=\"target\" hidden onclick=\"this.textContent='clicked'\">target</button><script>setTimeout(() => document.querySelector(\"#target\").hidden=false,300)</script>"
+              )
+            }`
+          )
+          let calls = 0
+          yield* page.addLocatorHandler(page.locator("body"), () =>
+            Effect.sync(() => {
+              calls++
+            }), { noWaitAfter: true })
+          const clicked = yield* page.locator("#target").click().pipe(Deadline.within("3 seconds"), Effect.exit)
+          assert.isTrue(Exit.isSuccess(clicked), `click failed after ${calls} handler calls: ${String(clicked)}`)
+          assert.strictEqual(calls, 1)
+          assert.strictEqual(
+            yield* page.evaluateInMainWorld(() => document.querySelector("#target")!.textContent),
+            "clicked"
+          )
+        }).pipe(Effect.scoped))
+
+      it.effect("shares the noWaitAfter attempt with a drag destination check", () =>
+        Effect.gen(function*() {
+          const served = yield* site
+          const page = yield* newPage
+          yield* page.goto(
+            `${served.origin}/fixture?html=${
+              encodeURIComponent(
+                "<div id=\"start\" style=\"width:50px;height:50px\">start</div><div id=\"end\" style=\"width:50px;height:50px;margin-top:100px\">end</div>"
+              )
+            }`
+          )
+          let calls = 0
+          yield* page.addLocatorHandler(page.locator("body"), () =>
+            Effect.sync(() => {
+              calls++
+            }), { noWaitAfter: true })
+          const result = yield* page.locator("#start").dragTo(page.locator("#end")).pipe(
+            Deadline.within("1 second"),
+            Effect.exit
+          )
+          assert.isTrue(Exit.isSuccess(result), `drag failed after ${calls} handler calls: ${String(result)}`)
+          assert.strictEqual(calls, 1)
+        }).pipe(Effect.scoped))
+
+      it.effect("handles a noWaitAfter overlay that returns during the same assertion", () =>
+        Effect.gen(function*() {
+          const served = yield* site
+          const page = yield* newPage
+          yield* page.goto(
+            `${served.origin}/fixture?html=${
+              encodeURIComponent("<div id=\"overlay\">Overlay</div><span>waiting</span>")
+            }`
+          )
+          let calls = 0
+          yield* page.addLocatorHandler(page.locator("#overlay"), () =>
+            Effect.gen(function*() {
+              calls++
+              yield* page.evaluateInMainWorld((first) => {
+                document.querySelector<HTMLElement>("#overlay")!.hidden = true
+                if (first) {
+                  setTimeout(() => {
+                    document.querySelector<HTMLElement>("#overlay")!.hidden = false
+                  }, 100)
+                } else {
+                  document.querySelector("span")!.textContent = "done"
+                }
+              }, calls === 1)
+            }), { noWaitAfter: true })
+          const result = yield* Expect.toHaveText(page.locator("span"), "done").pipe(
+            Deadline.within("1 second"),
+            Effect.exit
+          )
+          assert.isTrue(Exit.isSuccess(result), `assertion failed after ${calls} handler calls: ${String(result)}`)
+          assert.strictEqual(calls, 2)
+        }).pipe(Effect.scoped))
+
+      it.effect("keeps the hidden-wait diagnostic after the last handler exhausts its invocation limit", () =>
+        Effect.gen(function*() {
+          const served = yield* site
+          const page = yield* newPage
+          yield* page.goto(`${served.origin}/fixture?html=${encodeURIComponent("<div>Overlay</div><span>text</span>")}`)
+          yield* page.addLocatorHandler(page.locator("div"), () => Effect.void, { times: 1 })
+          const failure = yield* Expect.toHaveText(page.locator("span"), "other").pipe(
+            Deadline.within("1 second"),
+            Effect.flip
+          )
+          assert(Expect.isExpectationFailed(failure), String(failure))
+          assert.strictEqual(failure.handlerTrigger, "page.locator(\"div\")")
+        }).pipe(Effect.scoped))
+
+      it.effect("fails an expectation as ExpectationFailed when a handler leaves its trigger visible", () =>
+        Effect.gen(function*() {
+          const served = yield* site
+          const page = yield* newPage
+          yield* page.goto(
+            `${served.origin}/fixture?html=${encodeURIComponent("<div>Overlay</div><span>text</span>")}`
+          )
+          let calls = 0
+          yield* page.addLocatorHandler(page.locator("div"), () =>
+            Effect.sync(() => {
+              calls++
+            }))
+          const failure = yield* Expect.toHaveText(page.locator("span"), "other").pipe(
+            Deadline.within("1 second"),
+            Effect.flip
+          )
+          assert(Expect.isExpectationFailed(failure), `after ${calls} handler calls: ${String(failure)}`)
+          assert.strictEqual(calls, 1)
+          assert.include(failure.message, "locator handler")
+          assert.strictEqual(failure.handlerTrigger, "page.locator(\"div\")")
         }).pipe(Effect.scoped))
 
       it.effect("dismisses an overlay before resolving a file input for upload", () =>
