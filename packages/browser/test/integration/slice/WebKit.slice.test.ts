@@ -16,6 +16,7 @@ import { useXvfb } from "../stockWebKit.ts"
 import { anyFrame } from "./anyFrame.ts"
 import { attaching } from "./attaching.ts"
 import { baseUrl } from "./baseUrl.ts"
+import { childFrames } from "./childFrames.ts"
 import { clientCertificates } from "./clientCertificates.ts"
 import { contents } from "./contents.ts"
 import { deadlines } from "./deadlines.ts"
@@ -24,6 +25,7 @@ import { events } from "./events.ts"
 import { interaction } from "./interaction.ts"
 import { modules } from "./modules.ts"
 import { recordings } from "./recordings.ts"
+import { repeatedHeaders } from "./repeatedHeaders.ts"
 import { requestBodies } from "./requestBodies.ts"
 import { requestSizes } from "./requestSizes.ts"
 import { requestTiming } from "./requestTiming.ts"
@@ -73,6 +75,7 @@ requestTiming("WebKit", backend)
 
 storageReplacement("WebKit", backend)
 requestSizes("WebKit", backend)
+repeatedHeaders("WebKit", backend)
 responseStreams("WebKit", backend)
 styleTags("WebKit", backend)
 
@@ -84,3 +87,4 @@ responseSecurityCases("WebKit", backend)
 serviceWorkers("WebKit", backend)
 serviceWorkerBlocking("WebKit", backend)
 baseUrl("WebKit", backend)
+childFrames("WebKit", backend)

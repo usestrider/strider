@@ -58,6 +58,7 @@ import type * as SocketConnector from "../../protocol/SocketConnector.ts"
 import * as StorageState from "../../StorageState.ts"
 import type * as UserContext from "../../UserContext.ts"
 import * as WebKit from "../../webkit/WebKit.ts"
+import * as EndpointUrl from "../endpointUrl.ts"
 import * as Handles from "../handles.ts"
 import * as OperationImpl from "../operation.ts"
 import * as ProxyHttpClient from "../proxyHttpClient.ts"
@@ -1503,7 +1504,7 @@ const protocolTelling = (written: (request: Request) => void, disconnected: (cli
 const bidiEndpoint = (endpoint: string): string => {
   const url = URL.parse(endpoint)
   return url !== null && /^wss?:$/.test(url.protocol) && (url.pathname === "" || url.pathname === "/")
-    ? new URL("/session", url).href
+    ? EndpointUrl.under(url, "session").href
     : endpoint
 }
 
@@ -1606,7 +1607,8 @@ const layerOf = (
   }
   switch (browser.backend) {
     case "chromium":
-      return Chromium.layer(options)
+      // The session keeps Chromium's first tab, which `tabs` lists, unless its arguments remove the window
+      return Chromium.layer({ ...options, startupWindow: browser.args?.includes("--no-startup-window") !== true })
     case "firefox":
       return Firefox.layer(options)
     case "webkit":

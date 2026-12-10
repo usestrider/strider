@@ -160,7 +160,9 @@ export interface Recording extends Declaration.Registration {
  *   (`Capability.Screencast`), or polled screenshots.
  * - `network` adds the requests a `Har` would record, with their bodies, and each WebSocket's messages: as the
  *   browser reports them, or on Firefox, whose WebDriver BiDi reports none, as a page script reports them while
- *   `observeWebSockets` is in place, where the handshake's entry carries `_observedBy: "script"`.
+ *   `observeWebSockets` is in place, where the handshake's entry carries `_observedBy: "script"`. On Firefox and
+ *   WebKit, a textual response body is the text the browser decoded, not always the bytes the server sent, as in
+ *   a `Har` (`network.responseBody.textBytes`).
  * - `domSnapshots` adds a snapshot of each frame of the page before and after each action and navigation, which
  *   the viewer renders with the recorded network and the action's target highlighted.
  * - Times come from Strider's clock, never Effect's, so a trace made under `TestClock` still has a timeline.

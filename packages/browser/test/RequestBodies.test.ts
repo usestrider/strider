@@ -21,6 +21,7 @@ const sent = (headers: Record<string, string> = {}) =>
     hop: "request.0" as NetworkRequest.HopId,
     method: "POST",
     url: "https://example.test/send" as Url.Url,
+    headerFields: [],
     headers: Headers.fromInput(headers),
     resourceType: "fetch",
     cause: Option.none(),
@@ -278,4 +279,42 @@ describe("Request body subscriptions", () => {
       assert.strictEqual(error._tag, "TargetGone")
       assert.strictEqual(world.declarations.length, 1)
     })))
+})
+
+describe("Request wait hints", () => {
+  const hintOf = <A, E, R>(wait: Effect.Effect<Effect.Effect<A, R>, E, Scope.Scope>) =>
+    Effect.scoped(Effect.gen(function*() {
+      const error = yield* Effect.flatten(wait.pipe(Deadline.within("20 millis"))).pipe(Effect.flip)
+      assert(Deadline.isTimeout(error))
+      assert.strictEqual(error.phase, "waitingForEvent")
+      return Option.getOrUndefined(error.hint)
+    }))
+
+  it.live("names the URL pattern and method a timed-out wait was for", () =>
+    Effect.gen(function*() {
+      const world = setup(bytes("unused"))
+      assert.strictEqual(
+        yield* hintOf(NetworkRequest.next(world.page, { url: "**/send", method: "POST" })),
+        "waited for a request whose URL matches \"**/send\", with method POST"
+      )
+      assert.strictEqual(
+        yield* hintOf(NetworkRequest.next(world.page, { url: "**/send" }, () => Effect.succeed(true))),
+        "waited for a request whose URL matches \"**/send\", which a predicate also had to accept"
+      )
+      assert.strictEqual(
+        yield* hintOf(NetworkRequest.next(world.page, { url: "**/send", body: (message) => message.text })),
+        "waited for a request whose URL matches \"**/send\""
+      )
+    }))
+
+  it.live("follows what it waited for with a matching request that came before it subscribed", () =>
+    Effect.gen(function*() {
+      const world = setup(bytes("unused"))
+      Events.publish(world.channel, sent())
+      const hint = yield* hintOf(NetworkRequest.next(world.page, { url: "**/send" }))
+      assert.match(
+        hint ?? "",
+        /^waited for a request whose URL matches "\*\*\/send"; a request came \d+ ms before NetworkRequest\.next subscribed/
+      )
+    }))
 })

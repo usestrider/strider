@@ -65,7 +65,9 @@ export const chromiumAttachable = (
     // Headless Chromium takes one URL on its command line (QUIRKS.md): the second tab is opened through its endpoint
     yield* Launch.spawn(
       chromium.executable,
-      ChromiumLauncher.argsFor({ args: [first] }, dir, "port").filter((arg) => arg !== "about:blank"),
+      ChromiumLauncher.argsFor({ startupWindow: true, args: [first] }, dir, "port").filter((arg) =>
+        arg !== "about:blank"
+      ),
       dir,
       {}
     )
@@ -308,7 +310,8 @@ export const attaching = (
                   fixtureUrl(
                     origin,
                     `<button>Edit</button><script>window.addEventListener("beforeunload", (e) => { e.preventDefault(); e.returnValue = "" })</script>`
-                  )
+                  ),
+                  { waitUntil: "load" }
                 )
                 yield* tab.activate
                 yield* tab.getByRole("button", { name: "Edit" }).click()
@@ -546,6 +549,34 @@ export const attaching = (
                 assert.isDefined(seen)
                 assert.isFalse("newPage" in seen!)
                 assert.notStrictEqual(seen, created)
+              })).pipe(Effect.provide(attached))
+            }), timeout)
+        }
+
+        if (name === "Chromium") {
+          it.effect("keeps one connection's page.evaluate globals from another connected beside it", () =>
+            Effect.gen(function*() {
+              const { origin } = yield* site
+              const { layer: attached } = yield* start(tabUrl(origin, "First"), tabUrl(origin, "Second"))
+              yield* Effect.scoped(Effect.gen(function*() {
+                const tab = yield* (yield* byHeading(yield* Browser.Browser, "First")).control
+                yield* tab.evaluate(() => {
+                  ;(globalThis as { foo?: number }).foo = 42
+                })
+                assert.strictEqual(
+                  yield* tab.evaluate(() =>
+                    (globalThis as { foo?: number }).foo
+                  ),
+                  42
+                )
+                // A second connection of its own, beside the first, on the same page
+                const seen = yield* Effect.scoped(Effect.gen(function*() {
+                  const reader = yield* (yield* byHeading(yield* Browser.Browser, "First")).inspect
+                  return yield* reader.evaluate(() =>
+                    (globalThis as { foo?: number }).foo
+                  )
+                })).pipe(Effect.provide(Layer.fresh(attached)))
+                assert.strictEqual(seen, undefined)
               })).pipe(Effect.provide(attached))
             }), timeout)
         }

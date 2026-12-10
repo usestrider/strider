@@ -9,6 +9,12 @@ import * as Adapter from "../adapter.ts"
 // ── Capabilities ──────────────────────────────────────────────────────────────────────────────────────────
 
 /**
+ * Why stock WebKit refuses permission grants and resets.
+ */
+export const noPermissions =
+  "neither stock WebKit's inspector nor its Automation protocol grants permissions, apart from a camera and microphone switch for the whole context"
+
+/**
  * Stock WebKit's, attached: what its remote inspector serves. It has no `Input`, `Dialog`,
  * `Emulation` or `Screencast` domain, no navigate command, no worlds of its own and no `DOM.describeNode`, and no
  * events for a frame's attachment, a same-document navigation, a file chooser or a download.
@@ -65,11 +71,15 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
       ]),
       entry("pauseOnStart.frames", "supported", ["frames run in their page's process, which is paused"]),
       entry("pauseOnStart.workers", "supported"),
-      entry("network.serviceWorkers", "unsupported", ["service and shared workers aren't attached"]),
+      entry("network.serviceWorkers", "unsupported", [
+        "service and shared workers aren't attached",
+        "a service worker's script download is reported in its context alone, with no frame"
+      ]),
       entry("pauseOnStart.popups", "unsupported", [
         "a page the browser opens is found by reading the inspector's list"
       ]),
       entry("initScripts.workers", "supported", ["dedicated workers started after the script was declared"]),
+      entry("initScripts.reusedWindow", "supported"),
       entry("input.native", "unsupported", [noInput]),
       entry("input.keyboardLayout", "unsupported", [noInput]),
       entry("input.mediaKeys", "unsupported", [noInput]),
@@ -95,6 +105,11 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
         "WebKit's Network.getResponseBody has no content for a response paused there"
       ]),
       entry("interception.responseFulfill", "supported"),
+      entry("interception.fulfillCharset", "partial", [
+        "a fulfilled response's text decodes in the page's default encoding unless the body declares its own, as " +
+        "with <meta charset>: WebKit's interception takes a MIME type with no parameters and ignores the charset in " +
+        "Content-Type"
+      ]),
       entry("interception.responseHeaders", "unsupported", [
         "WebKit's Network.getResponseBody has no content for a response paused there, so it can't send it on with " +
         "new headers"
@@ -179,6 +194,9 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
         "a script or stylesheet reused from the memory cache within one document produces no request"
       ]),
       entry("network.responseBody.terminalRedirect", "supported"),
+      entry("network.responseBody.textBytes", "unsupported", [
+        "stock WebKit sends a textual response's body as text decoded in its encoding, with invalid bytes replaced and a byte-order mark dropped"
+      ]),
       entry("network.requestBody.redirects", "supported", []),
       entry("network.requestBody.absence", "unsupported", [
         "empty or missing native text cannot establish absence or completeness"
@@ -226,13 +244,15 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
       entry("storageState.partitioned", "supported", [
         "stock WebKit keys a frame's storage by its top-level origin, port included: a state saved without one is restored at its site's default port"
       ]),
-      entry("permissions", "unsupported", [noEmulation]),
-      entry("permissions.anyOrigin", "unsupported", [noEmulation]),
+      entry("permissions", "unsupported", [noPermissions]),
+      entry("permissions.anyOrigin", "unsupported", [noPermissions]),
       ...[
         "emulation.viewport",
         "emulation.viewport.mobile",
         "emulation.viewport.deviceScaleFactor",
         "emulation.userAgent",
+        "emulation.userAgent.sharedWorkers",
+        "emulation.userAgent.dedicatedWorkerRequests",
         "emulation.locale",
         "emulation.timezone",
         "emulation.geolocation",
@@ -334,7 +354,7 @@ export const launchedCapabilities = (info: Browser.Info, video = false) => {
     acceptInsecureCerts: ["supported", ["native capability in the context-owned process"]],
     userContexts: ["supported", ["each context is a browser process of its own"]],
     "userContexts.proxy": ["supported", [
-      "isolated process environment; http, socks5 and socks4 endpoints; loopback stays direct"
+      "isolated process environment; http, socks5 and socks4 endpoints; loopback stays direct, link-local goes through the proxy"
     ]],
     "userContexts.proxy.socks4": ["supported", ["names are resolved at the proxy (SOCKS4a)"]],
     "pauseOnStart.popups": ["unsupported", [

@@ -10,6 +10,7 @@ import * as Exit from "effect/Exit"
 import * as Option from "effect/Option"
 import * as Queue from "effect/Queue"
 import * as References from "effect/References"
+import * as Result from "effect/Result"
 import * as Diagnostics from "../Diagnostics.ts"
 import * as Adapter from "./adapter.ts"
 import type * as Fold from "./fold.ts"
@@ -257,8 +258,9 @@ const decideByRoutes = Effect.fnUntraced(function*(
     at: Adapter.now()
   })
   if (changed !== undefined) {
-    const sent = yield* Effect.exit(adapter.resolve(obligation, changed.decision))
-    const why = refused(sent)
+    const why = Result.isFailure(changed.decision)
+      ? Option.some(changed.decision.failure)
+      : refused(yield* Effect.exit(adapter.resolve(obligation, changed.decision.success)))
     if (Option.isNone(why)) return
     yield* logUnhandled(
       `The changes routes made to ${shown} couldn't be applied, so it continues unchanged: ${why.value}`
