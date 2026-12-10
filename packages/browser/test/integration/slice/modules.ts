@@ -1646,6 +1646,28 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
         timeout
       )
 
+      it.effect(
+        "does not invent a redirect for a worker script's 300 response",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { origin, url } = yield* fixture(() =>
+              button(
+                "Work",
+                "const worker = new Worker('/worker-choices.js'); worker.onerror = () => document.title = 'blocked'"
+              )
+            )
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url)
+            yield* page.getByText("Work").click()
+            yield* page.pipe(Expect.toHaveTitle("blocked"))
+            const responses = yield* NetworkResponse.history(page, { url: `${origin}/worker-choices.js` })
+            assert.deepStrictEqual(responses.entries.map((response) => response.status), [300])
+            const requests = yield* NetworkRequest.history(page, { url: `${origin}/worker-choices.js` })
+            assert.strictEqual(requests.entries.length, 1)
+          })),
+        timeout
+      )
+
       // Stock WebKit reports no response for the redirect a blocked worker script took
       if (name !== "WebKit") {
         it.effect(

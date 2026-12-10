@@ -174,6 +174,10 @@ const routes: Record<string, Route> = {
     response.writeHead(200, { "content-type": "text/javascript" })
     response.end(`console.log("from the worker"); postMessage("ready")`)
   },
+  "/worker-choices.js": (_request, response) => {
+    response.writeHead(300, { "content-type": "text/javascript", location: "/worker-choices.js" })
+    response.end("postMessage(\"ready\")")
+  },
   "/redirect-worker-repeat.js": (request, response) => {
     if (!(request.headers.cookie ?? "").includes("workerRedirected=1")) {
       response.writeHead(302, {
