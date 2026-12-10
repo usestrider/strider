@@ -1687,6 +1687,32 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
         )
       }
 
+      it.effect(
+        "scrolls an explicit position inside a reflected scrollport",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<!doctype html><style>body{margin:0}</style><div id="s" style="width:200px;height:200px;overflow:auto;transform:scaleX(-1)"><button id="go" style="display:block;width:6000px;height:100px;border:0;padding:0">Go</button></div><output id="out"></output>${recordsClick}`
+            )
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            // Prove the requested viewport offset can be exposed by this scroller, then restore the initial state.
+            const reachable = yield* page.evaluateInMainWorld(() => {
+              const scroller = document.getElementById("s")!
+              const target = document.getElementById("go")!
+              scroller.scrollLeft = 4000
+              const rect = target.getBoundingClientRect()
+              const exposed = document.elementFromPoint(rect.left + 1900, rect.top + 10) === target
+              scroller.scrollLeft = 0
+              return exposed
+            })
+            assert.strictEqual(reachable, true)
+            yield* page.locator("#go").click({ position: { x: 1900, y: 10 } }).pipe(Deadline.within("1 second"))
+            assert.strictEqual(JSON.parse(yield* page.locator("#out").readText).target, "go")
+          })),
+        timeout
+      )
+
       for (const behavior of ["scroll-behavior:smooth", "scroll-snap-type:both mandatory"] as const) {
         it.effect(`scrolls an explicit position with ${behavior}`, () =>
           Effect.scoped(Effect.gen(function*() {
