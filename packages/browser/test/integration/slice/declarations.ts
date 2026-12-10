@@ -1199,6 +1199,27 @@ export const declarations = (
           }))
         }), timeout)
 
+      // A changed status is sent with its own phrase and the response's headers, which Chromium needs both of
+      it.effect("continues a response with only an unassigned status where the backend can", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const changes = yield* supports("interception.responseHeaders")
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.route(`${origin}/json*`, () =>
+              Route.continueWith({ status: 430 }), { phase: "response" })
+            const result = yield* run(
+              page,
+              origin,
+              `return fetch('/json').then(async (r) => [r.status, r.statusText, r.headers.get('x-test'), await r.text()])`
+            )
+            assert.deepStrictEqual(
+              result,
+              changes ? [430, "Unknown", "yes", `{"hello":"world"}`] : [200, "OK", "yes", `{"hello":"world"}`]
+            )
+          }))
+        }), timeout)
+
       // A fulfilled document's type and charset come from its Content-Type, as a served one's do
       const fulfilledDocument = Effect.fnUntraced(function*(body: string, headers: Record<string, string>) {
         const { origin } = yield* site
@@ -1253,6 +1274,56 @@ export const declarations = (
             assert.strictEqual(yield* page.title, "routed")
             assert.strictEqual(yield* route.hits, 1)
           }))
+        }), timeout)
+
+      // What a fulfilled fetch's page reads: its status, its status text and its body
+      const fulfilled = Effect.fnUntraced(function*(response: HttpServerResponse.HttpServerResponse) {
+        const { origin } = yield* site
+        return yield* Effect.scoped(Effect.gen(function*() {
+          const page = yield* SharedContext.newPage
+          yield* page.route(`${origin}/json`, () =>
+            Route.fulfill(response))
+          return yield* run(
+            page,
+            origin,
+            `return fetch('/json').then(async (r) => [r.status, r.statusText, await r.text()])`
+          )
+        }))
+      })
+
+      it.effect("fulfills with the response's status text", () =>
+        Effect.gen(function*() {
+          const result = yield* fulfilled(HttpServerResponse.text("custom", { status: 422, statusText: "Custom Text" }))
+          assert.deepStrictEqual(result, [422, "Custom Text", "custom"])
+        }), timeout)
+
+      it.effect("fulfills a raw web response with its own status", () =>
+        Effect.gen(function*() {
+          const result = yield* fulfilled(HttpServerResponse.raw(
+            new Response("raw", {
+              status: 422,
+              statusText: "Raw Text"
+            })
+          ))
+          assert.deepStrictEqual(result, [422, "Raw Text", "raw"])
+        }), timeout)
+
+      it.effect("fulfills a status without a status text with its standard phrase", () =>
+        Effect.gen(function*() {
+          const result = yield* fulfilled(HttpServerResponse.text("standard", { status: 422 }))
+          assert.deepStrictEqual(result, [422, "Unprocessable Content", "standard"])
+        }), timeout)
+
+      it.effect("fulfills an unassigned status, with the status text Unknown", () =>
+        Effect.gen(function*() {
+          const result = yield* fulfilled(HttpServerResponse.text("unassigned", { status: 430 }))
+          assert.deepStrictEqual(result, [430, "Unknown", "unassigned"])
+        }), timeout)
+
+      it.effect("fulfills an informational status", () =>
+        Effect.gen(function*() {
+          const result = yield* fulfilled(HttpServerResponse.text("informational", { status: 100 }))
+          assert.deepStrictEqual((result as ReadonlyArray<unknown>)[2], "informational")
         }), timeout)
 
       it.effect("matches a URLPattern route, pausing only the URLs under its fixed prefix", () =>
