@@ -81,6 +81,66 @@ it.effect("matches same-URL script connections to handshakes from their own page
     })
   ))
 
+it.effect("keeps a large frame backlog when its handshake is reported later", () =>
+  harness(() =>
+    Effect.gen(function*() {
+      const context = yield* Browser.newContext()
+      const found = Handles.target(context)
+      const target = found.behind.entry as Model.ContextEntry
+      const { recorder } = yield* Har.start(found.behind.runtime, target, {
+        content: "omit",
+        requestBodies: false,
+        matches: () => true,
+        webSocketFrames: "script",
+        inFlightAtStop: "markIncomplete"
+      }, yield* Effect.scope)
+      const page = Target.NavigableId.make("page")
+      const connection: Model.ConnectionEntry = {
+        id: NetworkConnection.Id.make("socket"),
+        kind: "webSocket",
+        url: Url.Url.make("ws://example.com/socket"),
+        observedBy: "script",
+        openedAt: DateTime.nowUnsafe(),
+        page: { id: page } as Model.PageEntry,
+        frames: Events.make({ _tag: "Page", id: page }, () => 0),
+        closed: yield* Deferred.make<Target.CloseReason>()
+      }
+      Events.publish(target.events.connection, connection)
+      yield* Effect.yieldNow
+      // Script frames and the browser's handshake arrive through separate sources.
+      const length = 150_000
+      for (let index = 0; index < length; index++) {
+        Events.publish(
+          connection.frames,
+          new NetworkConnection.Frame({
+            direction: "sent",
+            payload: { _tag: "Text", text: String(index) },
+            at: 0 as NetworkConnection.Frame["at"]
+          })
+        )
+      }
+      Events.publish(
+        target.events.request,
+        new NetworkRequest.NetworkRequest({
+          hop: NetworkRequest.HopId.make("socket"),
+          method: "GET",
+          url: Url.Url.make("http://example.com/socket"),
+          resourceType: "webSocket",
+          headers: Headers.empty,
+          headerFields: [],
+          cause: Option.none(),
+          initiator: { _tag: "Document", navigable: page, navigation: Option.none() },
+          at: 0 as NetworkRequest.NetworkRequest["at"]
+        })
+      )
+      yield* recorder.flush
+      assert.deepStrictEqual(
+        recorder.entries[0]!.frames.map((frame) => frame.payload),
+        Array.from({ length }, (_, index) => ({ _tag: "Text" as const, text: String(index) }))
+      )
+    })
+  ))
+
 for (const boundary of ["stops", "exports"] as const) {
   for (const pending of ["connection", "frames"] as const) {
     it.effect(`keeps a queued WebSocket ${pending} event when a recording ${boundary}`, () =>
