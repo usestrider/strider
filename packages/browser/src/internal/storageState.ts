@@ -736,6 +736,32 @@ export const refuseNamelessCookies = (
     ))
   })
 
+/**
+ * Fails with `InvalidInput` where the state has a `SameSite=None` cookie that isn't `Secure`, which every browser
+ * refuses. Checked before anything is created or changed, so nothing is applied partly.
+ */
+export const refuseInsecureSameSiteNone = (
+  state: StorageState.StorageState,
+  id: Diagnostics.OperationId,
+  operation: string
+) => {
+  const insecure = state.cookies.filter((cookie) =>
+    !cookie.secure && Option.isSome(cookie.sameSite) && cookie.sameSite.value === "none"
+  )
+  if (insecure.length === 0) return Effect.void
+  return Effect.fail(contextError(
+    new Reason.InvalidInput({
+      input: "storageState",
+      expected: "Secure on each SameSite=None cookie",
+      hint: `Browsers refuse a SameSite=None cookie that isn't Secure: ${
+        [...new Set(insecure.map((cookie) => `${cookie.name} at ${cookie.domain}${cookie.path}`))].join(", ")
+      }`
+    }),
+    id,
+    operation
+  ))
+}
+
 /** The data `writeOrigin` takes, from a saved origin. */
 const toRead = (origin: typeof StorageState.OriginState.Type): Read => ({
   local: origin.localStorage.map(([key, value]) => [key, Redacted.value(value)] as const),
@@ -1085,6 +1111,7 @@ export const replaceState = (
           }
           yield* refuseUnsupportedOpfs(runtime, state, id, operation)
           yield* refuseNamelessCookies(runtime, state, id, operation)
+          yield* refuseInsecureSameSiteNone(state, id, operation)
           const partitions = yield* unsupportedPartitions(runtime, state)
           if (partitions.length > 0) {
             return yield* Effect.fail(

@@ -19,6 +19,7 @@ import * as ConsolePreview from "../consolePreview.ts"
 import * as EpochTime from "../epochTime.ts"
 import * as Operation from "../operation.ts"
 import * as Urls from "../urls.ts"
+import * as WorldNames from "../worldNames.ts"
 import { confirmFrameRemoval } from "./contexts.ts"
 import {
   closingOf,
@@ -113,8 +114,16 @@ export const toRemote = (
   }
 }
 
-/** A value as an argument, as `script.callFunction` takes one. */
-export const localValue = (value: Adapter.RemoteValue): Script.LocalValue => {
+/**
+ * A value as an argument, as `script.callFunction` takes one. A remote value nested in it that carries a handle is
+ * that handle's reference, as `reference` gives it.
+ */
+export const localValue = (
+  value: Adapter.RemoteValue,
+  reference: (handle: Adapter.HandleId) => Script.LocalValue
+): Script.LocalValue => {
+  if ("handle" in value && value.handle !== undefined) return reference(value.handle)
+  const nested = (item: Adapter.RemoteValue) => localValue(item, reference)
   switch (value.type) {
     case "undefined":
     case "null":
@@ -135,13 +144,13 @@ export const localValue = (value: Adapter.RemoteValue): Script.LocalValue => {
     case "set":
     case "nodelist":
     case "htmlcollection":
-      return { type: value.type === "set" ? "set" : "array", value: (value.value ?? []).map(localValue) }
+      return { type: value.type === "set" ? "set" : "array", value: (value.value ?? []).map(nested) }
     case "object":
     case "map":
       return {
         type: value.type,
         value: (value.value ?? []).map(([key, item]) =>
-          [typeof key === "string" ? key : localValue(key), localValue(item)] as const
+          [typeof key === "string" ? key : nested(key), nested(item)] as const
         )
       }
     case "node":
@@ -213,11 +222,14 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       if (params.type === "window") {
         const navigable = navigableOf(state, params.context)
         if (navigable === undefined) return
+        // Another connection's sandbox is its own, not this one's
+        const sandbox = params.sandbox === undefined ? undefined : WorldNames.logical(state.worlds, params.sandbox)
+        if (params.sandbox !== undefined && sandbox === undefined) return
         const realm: RealmEntry = {
           id: state.ids.realm(),
           bidi: params.realm,
           navigable,
-          world: params.sandbox === undefined ? { _tag: "Main" } : { _tag: "Isolated", name: params.sandbox },
+          world: sandbox === undefined ? { _tag: "Main" } : { _tag: "Isolated", name: sandbox },
           origin: params.origin,
           ended: false,
           pending: false,
@@ -407,7 +419,7 @@ export const realm = Effect.fnUntraced(function*(state: State, id: L1Target.Docu
   // Evaluating in a sandbox creates its realm
   const result = yield* Kit.protocol(state.send(Script.evaluate({
     expression: "0",
-    target: { context: document.navigable.bidi, sandbox: world.name },
+    target: { context: document.navigable.bidi, sandbox: WorldNames.wire(state.worlds, world.name) },
     awaitPromise: false
   })))
   yield* state.root().drainObserved
@@ -423,15 +435,16 @@ export const realm = Effect.fnUntraced(function*(state: State, id: L1Target.Docu
 export const evaluate = Effect.fnUntraced(function*(state: State, id: L1Target.RealmId, call: Adapter.EvaluationCall) {
   const realm = yield* realmOf(state, id)
   const keep = call.result === "handle"
+  const reference = (handle: Adapter.HandleId): Script.RemoteReference | undefined => {
+    const entry = state.handles.get(handle)
+    return entry === undefined ? undefined : { handle: entry.handle }
+  }
   const args = yield* Effect.forEach(call.arguments, (local) =>
     Kit.argument<Script.LocalValue>(local, {
       ids: state.ids,
       realm: id,
-      value: localValue,
-      handle: (handle) => {
-        const entry = state.handles.get(handle)
-        return entry === undefined ? undefined : { handle: entry.handle }
-      },
+      value: (value) => localValue(value, (handle) => reference(handle) ?? { type: "undefined" }),
+      handle: reference,
       // A shared id names a node in every realm of its document
       node: (node) => ({ sharedId: node.binding as Script.SharedId })
     }))

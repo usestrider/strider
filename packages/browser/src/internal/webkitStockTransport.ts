@@ -24,6 +24,7 @@ import * as Socket from "effect/socket/Socket"
 import * as Stream from "effect/Stream"
 import * as Transport from "../protocol/Transport.ts"
 import * as BrowserClock from "./browserClock.ts"
+import * as EndpointUrl from "./endpointUrl.ts"
 import * as Envelope from "./webkitEnvelope.ts"
 
 /**
@@ -63,14 +64,16 @@ export const connect: (endpoint: URL, options: Options) => Effect.Effect<
   const constructor = yield* Socket.WebSocketConstructor
   const http = (yield* HttpClient.HttpClient).pipe(HttpClient.filterStatusOk)
   const list = http.execute(
-    HttpClientRequest.get(new URL("/", endpoint).href).pipe(HttpClientRequest.setHeaders(options.headers ?? {}))
+    HttpClientRequest.get(EndpointUrl.under(endpoint, "").href).pipe(
+      HttpClientRequest.setHeaders(options.headers ?? {})
+    )
   ).pipe(Effect.flatMap((response) => response.text), Effect.map(pagesOf))
 
   // A page's WebSocket: its messages in the envelope, then its end
   const attach = Effect.fnUntraced(function*(path: string) {
     const pageProxyId = pageProxyIdOf(path)
     const own = yield* Scope.fork(scope)
-    const url = new URL(`/${path}`, endpoint)
+    const url = EndpointUrl.under(endpoint, path)
     url.protocol = url.protocol === "https:" ? "wss:" : "ws:"
     const page = yield* Transport.webSocket(url.href, options.headers === undefined ? {} : { headers: options.headers })
       .pipe(Scope.provide(own), Effect.provideService(Socket.WebSocketConstructor, constructor), Effect.option)
