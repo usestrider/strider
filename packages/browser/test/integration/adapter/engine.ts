@@ -3607,6 +3607,33 @@ document.getElementById("list").attachShadow({ mode: "open" }).innerHTML = '<ul>
             } else assert.strictEqual(count(actual), native.value.value)
           }), timeout)
 
+        it.effect("ends a CSS bad string at a newline inside a forgiving pseudo-class", () =>
+          Effect.gen(function*() {
+            const { call, send } = yield* open(
+              backend,
+              `<div id="host"></div>
+<script>document.getElementById("host").attachShadow({ mode: "open" }).innerHTML = '<p></p>'</script>`
+            )
+            const selector = ":is(div, \"\n) > p"
+            const native = yield* call(
+              `(selector) => {
+              const box = document.createElement('section');
+              box.innerHTML = '<div><p></p></div>';
+              try { return box.querySelectorAll(selector).length }
+              catch { return -1 }
+            }`,
+              [string(selector)]
+            )
+            assert(native._tag === "Value" && native.value.type === "number")
+            const actual = yield* send({ op: "count", steps: [{ _tag: "Css", selector }] })
+            if (native.value.value === -1) {
+              assert.strictEqual(actual._tag, "InvalidSelector")
+            } else {
+              assert.strictEqual(native.value.value, 1)
+              assert.strictEqual(count(actual), 1)
+            }
+          }), timeout)
+
         it.effect("crosses an open shadow boundary with a CSS combinator, from the host to its shadow tree", () =>
           Effect.gen(function*() {
             const { send } = yield* open(
