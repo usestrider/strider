@@ -56,7 +56,9 @@ in `install(mode)`, not `setFixedTime` beside `install({ mode: "fixed" })`.
 
 **Outcomes come from evidence, never from a guess or a timer.** An adapter reports what the protocol showed. Firefox
 reports an unhandled rejection exactly as it reports a throw, so its exceptions are `kind: "unknown"`, not guessed
-from a missing stack, since a throw can lack one too. Nothing waits for a settling window after an action. Something
+from a missing stack, since a throw can lack one too. Where the browser doesn't send what was thrown, an exception
+keeps the frames it reports as its `stack`, so a real Error's stack isn't lost, rather than guessing from the text
+whether a string was thrown, or pausing the debugger or adding a listener in the page to learn the value. Nothing waits for a settling window after an action. Something
 would have to decide how long to keep watching: Playwright's MCP server waits 500 ms, and Chrome DevTools MCP waits
 for the DOM to stay quiet. The agent digest's boundaries are calls, not time, and it claims no causation. Whether the
 DOM changed is an explicit `snapshot.diff`. Evidence supports recovery, but it never proves the business action

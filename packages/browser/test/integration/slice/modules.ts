@@ -630,11 +630,12 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
         }), timeout)
 
       // Whether the browser sends an uncaught exception's thrown value, which tells an Error from a string: partly
-      // means for a script of the page's own origin, not one from another origin served without CORS
-      const thrownValueSent = (crossOrigin: boolean) =>
+      // means for a script of the page's own origin, not one from another origin served without CORS, nor a timer an
+      // evaluation started
+      const thrownValueSent = (withheld: boolean) =>
         Effect.map(
           status("exceptions.thrownValue"),
-          (found) => found === "supported" || (found === "partial" && !crossOrigin)
+          (found) => found === "supported" || (found === "partial" && !withheld)
         )
 
       it.effect(
@@ -708,7 +709,7 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
                 yield* evaluate
                 const error = yield* thrown
                 assert.isNotEmpty(error.stackTrace, "the browser reports the timer's throw frames")
-                if (yield* thrownValueSent(false)) {
+                if (yield* thrownValueSent(true)) {
                   assert.isTrue(Option.isNone(error.stack), "a thrown string has no stack where its value is sent")
                 } else {
                   assert.match(Option.getOrElse(error.stack, () => ""), /^timer string\n {4}at /)

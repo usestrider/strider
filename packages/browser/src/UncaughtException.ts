@@ -35,8 +35,9 @@ import type * as UserContext from "./UserContext.ts"
  * - A thrown value that isn't an `Error`, such as a string, reads as an `Error` whose `message` is the value.
  * - `stack` is the error's stack in the format Chromium writes `error.stack` in, on every browser: the error's text,
  *   such as `TypeError: message`, then a line for each frame, `    at fn (url:line:column)`, or `    at url:line:column`
- *   for a script's top level. Chromium's is the page's own; elsewhere, and on Chromium for a script from another
- *   origin, it is written from `stackTrace`, so its lines and columns are that browser's. A thrown value that isn't an
+ *   for a script's top level. Chromium's is the page's own where it sends what was thrown; elsewhere, and on Chromium
+ *   for a script from another origin or a timer that evaluated code started, it is written from `stackTrace`, so its
+ *   lines and columns are that browser's. A thrown value that isn't an
  *   `Error`, such as a string, has none, except where the browser doesn't say what was thrown (Gotchas).
  * - `stackTrace` is the stack it was thrown from, the innermost frame first, and empty where the browser sent none.
  * - `location` is where it was thrown: the top frame's, or where there are no frames, as for a script that doesn't
@@ -45,11 +46,13 @@ import type * as UserContext from "./UserContext.ts"
  *
  * **Gotchas**
  *
- * - Stock WebKit never sends the value a script threw, and Chromium doesn't for a script from another origin that was
- *   loaded without CORS: both send only the exception's text and its frames. There nothing tells an `Error` from a
- *   thrown string, number, or other value, so every such exception with frames has a `stack`, written from its frames
- *   under its text, and a thrown string such as `"oops"` reads `oops` followed by its frames. Firefox, and Chromium for
- *   the page's own scripts, give a value that isn't an `Error` no `stack` (`exceptions.thrownValue`).
+ * - Stock WebKit never sends the value a script threw. Chromium doesn't for a script from another origin that was
+ *   loaded without CORS, or for a timer started by code that `page.evaluate` or `page.evaluateInMainWorld` ran, such
+ *   as `setTimeout(() => { throw "oops" })`: it sends only the exception's text and its frames. There nothing tells an
+ *   `Error` from a thrown string, number, or other value, so every such exception with frames has a `stack`, written
+ *   from its frames under its text, and a thrown string such as `"oops"` reads `oops` followed by its frames. Firefox
+ *   always, and Chromium where it sends the value, give a value that isn't an `Error` no `stack`
+ *   (`exceptions.thrownValue`).
  *
  * **Example** (Where a page's script failed to parse)
  *

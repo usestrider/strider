@@ -215,8 +215,9 @@ export const capabilities = (
       entry("exceptions.kind", "supported"),
       entry("exceptions.location", "supported"),
       entry("exceptions.thrownValue", "partial", [
-        "a script from another origin served without CORS has its exception sent without the thrown value, so a " +
-        "thrown value that isn't an Error, such as a string, has a stack written from its frames"
+        "a script from another origin served without CORS, and a timer started by code that page.evaluate or " +
+        "page.evaluateInMainWorld ran, have their exceptions sent without the thrown value, so a thrown value that " +
+        "isn't an Error, such as a string, has a stack written from its frames"
       ]),
       entry("network.servedBy", "supported", [
         "a script or stylesheet reused from the memory cache within one document produces no request"
