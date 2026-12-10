@@ -56,6 +56,9 @@ const asTestAccount = Effect.fn("asTestAccount")(function*(page: Page.Page) {
 - A pattern is a glob, a URL, or a `URLPattern` string, or a `RegExp` or `URLPattern` object ([patterns](#patterns)).
 - A `data:` or `blob:` URL can't be routed: the browser answers it without the network, so no route sees it.
 - A handler runs in the request phase, before the request is sent, unless given a `phase`.
+- A fulfilled response can have any status from 100 to 599, an informational one such as 100 included. The page
+  reads its `statusText`, or without one the status's standard phrase (`Unprocessable Content` for 422), or
+  `Unknown` for a status with none, such as 430.
 - On Chromium, a request already underway without response interception may miss a later response route, even
   before its headers arrive. Existing response pauses select the current routes by precedence.
 - On Chromium, a route also sees a cross-origin request's CORS preflight, an `OPTIONS` request, which Firefox and
@@ -74,10 +77,12 @@ const asTestAccount = Effect.fn("asTestAccount")(function*(page: Page.Page) {
   redirect with a `Location` that a `redirect: "manual"` fetch doesn't follow keeps that up until the page closes
   or Strider lets the request go. WebKit pauses only a redirect's first hop, so there the change reaches only that
   hop.
-- A handler that fails, is interrupted, or times out lets the request continue. So does a decision the browser
+- A handler that fails, is interrupted, or times out lets the request continue. So does a continue to a new URL
+  with another scheme than the request's, such as `http:` to `https:` or `file:`, which Strider refuses on every browser; a
+  route below a `fallthroughWith` still sees the new URL and can fulfill or abort it. So does a decision the browser
   can't apply, which fails with `Unsupported`: a `continueWith` to a new URL on Firefox, for anything but a
-  navigation that keeps its scheme and host, or an `abort` reason other than `"failed"` anywhere but Chromium. The
-  failure is logged and reported as an [`AutoResolution`](/docs/events/events#event-modules) event.
+  navigation that keeps its host, or an `abort` reason other than `"failed"` anywhere but Chromium. The failure is
+  logged and reported as an [`AutoResolution`](/docs/events/events#event-modules) event.
 
 Each decision is an Effect, so a handler returns it directly. After other work in a generator, use
 `return yield*` to return its decision, as in the response handler below.

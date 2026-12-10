@@ -17,6 +17,7 @@ import * as Kit from "../adapterKit.ts"
 import * as Declarations from "../declarations.ts"
 import * as HeaderFields from "../headerFields.ts"
 import * as Proxy from "../proxy.ts"
+import * as StatusPhrases from "../statusPhrases.ts"
 import * as Urls from "../urls.ts"
 import { carryIntercepts } from "./declare.ts"
 import * as Input from "./input.ts"
@@ -196,7 +197,14 @@ const paused = (state: State, target: TargetEntry, params: Fetch.RequestPausedPa
     networkId: params.networkId,
     hasBody: params.request.hasPostData === true,
     headers: Kit.headersOf(params.request.headers),
-    carried
+    carried,
+    response: params.responseStatusCode === undefined
+      ? undefined
+      : {
+        status: params.responseStatusCode,
+        statusText: params.responseStatusText ?? "",
+        headers: params.responseHeaders ?? []
+      }
   })
   // A pause can come before its request's Network event; the hop it names is the one that event takes
   const hop = request?.hop ??
@@ -310,7 +318,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         networkId: undefined,
         hasBody: params.request.hasPostData === true,
         headers: Kit.headersOf(params.request.headers),
-        carried: undefined
+        carried: undefined,
+        response: undefined
       })
       // The challenge names the Fetch id an earlier pause of the same hop had, which its request kept
       const request = requestPausedAs(state, target, params.requestId)
@@ -476,18 +485,42 @@ const decide = (
         Effect.andThen(send)
       )
     }
-    case "ContinueResponse":
+    case "ContinueResponse": {
+      // Chromium takes a status and headers together or not at all, and refuses a status it has no phrase for
+      const paused = obligation.response
+      const status = Option.getOrUndefined(decision.status)
+      const changed = status !== undefined || Option.isSome(decision.headers)
+      // A pause for a network error has no response to change, nor its status or headers to send beside a change
+      if (changed && paused === undefined) {
+        return Effect.fail(
+          new Protocol.ProtocolError({
+            reason: new Protocol.Unsupported({
+              method: "Fetch.continueResponse",
+              description: "The response failed with a network error, so it has no status or headers to change"
+            })
+          })
+        )
+      }
       return Fetch.continueResponse({
         requestId,
-        ...(Option.isSome(decision.status) ? { responseCode: decision.status.value } : {}),
-        ...(Option.isSome(decision.headers) ? { responseHeaders: fetchHeaders(decision.headers.value) } : {})
+        ...(paused === undefined || !changed
+          ? {}
+          : {
+            responseCode: status ?? paused.status,
+            responsePhrase: status === undefined
+              ? StatusPhrases.orStandard(paused.status, paused.statusText)
+              : StatusPhrases.of(status),
+            responseHeaders: Option.isSome(decision.headers) ? fetchHeaders(decision.headers.value) : paused.headers
+          })
       }).pipe(on)
+    }
     case "Fulfill":
       // The browser reports what a route made as an ordinary response
       if (obligation.attribution !== undefined) obligation.attribution.fulfilled = true
       return Fetch.fulfillRequest({
         requestId,
         responseCode: decision.status,
+        responsePhrase: StatusPhrases.orStandard(decision.status, decision.statusText),
         responseHeaders: fetchHeaders(decision.headers),
         body: Kit.encodeBase64(decision.body)
       }).pipe(on)

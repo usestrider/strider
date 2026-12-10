@@ -133,6 +133,8 @@ export const groups: ReadonlyArray<{ readonly label: string; readonly names: Rea
       "emulation.viewport": "Viewport",
       "emulation.viewport.mobile": "Mobile viewport",
       "emulation.userAgent": "User agent",
+      "emulation.userAgent.sharedWorkers": "User agent in shared and service workers",
+      "emulation.userAgent.dedicatedWorkerRequests": "User agent on a dedicated worker's requests",
       "emulation.locale": "Locale",
       "emulation.timezone": "Time zone",
       "emulation.geolocation": "Geolocation",

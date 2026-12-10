@@ -25,6 +25,7 @@ import * as Deadline from "../src/Deadline.ts"
 import type * as Adapter from "../src/internal/adapter.ts"
 import * as Kit from "../src/internal/adapterKit.ts"
 import * as Capture from "../src/internal/bidiAdapter/capture.ts"
+import * as CaptureGuard from "../src/internal/bidiAdapter/captureGuard.ts"
 import * as Contexts from "../src/internal/bidiAdapter/contexts.ts"
 import * as Declare from "../src/internal/bidiAdapter/declare.ts"
 import * as Evaluation from "../src/internal/bidiAdapter/evaluation.ts"
@@ -6739,3 +6740,152 @@ it.effect("keeps a reload whose start is folded after its null navigation reply"
     assert.strictEqual(ended[0].outcome._tag, "Committed")
     assert.isEmpty(state.cache.reloads)
   }))
+
+describe("Firefox capture document replacement", () => {
+  for (const errorPage of [false, true]) {
+    it.effect(
+      errorPage
+        ? "records a replacement realm's commit after an error document without committedAt"
+        : "records a replacement realm's commit even when the timestamp matches",
+      () =>
+        Effect.gen(function*() {
+          const { page, state } = yield* withPage()
+          const handlers = Evaluation.register(Navigation.register(Kit.handlers<State.Event>()))
+          const url = errorPage
+            ? "about:neterror?e=connectionFailure&u=http%3A%2F%2Flocalhost%3A1%2F"
+            : "http://loop.example/"
+          const info = { context: page.bidi, navigation: "N1", url, timestamp: 1 }
+          const realm = (id: string) =>
+            handlers.apply("script.realmCreated", {
+              context: page.bidi,
+              realm: id,
+              type: "window",
+              origin: "null"
+            }, { state })
+          realm("first")
+          handlers.apply("browsingContext.navigationCommitted", info, { state })
+          const first = page.document!
+          assert.strictEqual(first.committedAt, errorPage ? undefined : 1)
+          // Replaying the same notification without a replacement realm is still a duplicate.
+          handlers.apply("browsingContext.navigationCommitted", info, { state })
+          assert.strictEqual(page.document, first)
+          handlers.apply("script.realmDestroyed", { realm: "first" }, { state })
+          realm("second")
+          // Firefox stamps commits with Date.now(), not a unique document identifier. A new main realm
+          // proves replacement even if the timestamp collides, or the previous document has no timestamp.
+          handlers.apply("browsingContext.navigationCommitted", {
+            ...info,
+            timestamp: errorPage ? 2 : 1
+          }, { state })
+          yield* state.buffer.flush
+          assert.notStrictEqual(page.document!.id, first.id)
+          assert.strictEqual(
+            yield* Evaluation.realm(state, page.document!.id, { _tag: "Main" }),
+            state.realms.get("second")!.id
+          )
+        })
+    )
+  }
+
+  const options: Adapter.ScreenshotOptions = {
+    format: "png",
+    quality: Option.none(),
+    clip: Option.none(),
+    fullPage: false,
+    scale: "device",
+    clipScale: 1,
+    omitBackground: false
+  }
+  const rejected = () =>
+    new Protocol.ProtocolError({
+      reason: new Protocol.Rejected({
+        method: "browsingContext.captureScreenshot",
+        code: "unknown error",
+        reason: "Unrecognized",
+        description: "Unable to capture screenshot: "
+      })
+    })
+
+  /**
+   * A page whose capture replies with sequence 10, and whose event worker folds a main-document commit received at
+   * `received` only after the reply wakes the command, as the protocol client may.
+   */
+  const capturing = Effect.fnUntraced(function*(received: number, outcome: "image" | "rejection") {
+    let fold: (() => void) | undefined
+    const root = {
+      send: (command: Protocol.Command<string, unknown, unknown>) =>
+        Effect.flatMap(ProtocolClient.ReplyReceived, (reply) =>
+          Effect.suspend(() => {
+            if (command.method !== "browsingContext.captureScreenshot") return Effect.succeed({})
+            reply?.(10)
+            fold?.()
+            return outcome === "image" ? Effect.succeed({ data: "AA==" }) : Effect.fail(rejected())
+          })),
+      drainObserved: Effect.void
+    } as unknown as ProtocolClient.Session
+    const { document, page, state } = yield* withPage({}, {}, root)
+    let replacement: Target.DocumentId | undefined
+    fold = () => {
+      replacement = Tree.commit(state, page, "about:blank", "null", { _tag: "InitialBlank" }, undefined, "test").id
+      CaptureGuard.observe(state, received)
+    }
+    const exit = yield* Effect.exit(CaptureGuard.guard(state, page.id, Capture.screenshot(state, page.id, options)))
+    assert.strictEqual(state.captures.size, 0)
+    return { exit, document: document.id, replacement }
+  })
+
+  for (const outcome of ["image", "rejection"] as const) {
+    it.effect(`fails a capture whose ${outcome} reply follows a replacement still queued in the worker`, () =>
+      Effect.gen(function*() {
+        const { document, exit, replacement } = yield* capturing(9, outcome)
+        assert(Exit.isFailure(exit))
+        const error = Option.getOrThrow(Exit.findErrorOption(exit))
+        assert(error.reason._tag === "CaptureInvalidated")
+        assert.deepStrictEqual([error.reason.document, error.reason.replacement], [document, replacement])
+      }))
+  }
+
+  it.effect("keeps a reply received before the replacement", () =>
+    Effect.gen(function*() {
+      const { exit } = yield* capturing(11, "image")
+      assert(Exit.isSuccess(exit))
+      assert.deepStrictEqual(Array.from(exit.value), [0])
+    }))
+
+  it.effect("fails a capture whose document is replaced during its preparation", () =>
+    Effect.gen(function*() {
+      const { document, page, state } = yield* withPage({
+        "script.evaluate": Effect.sync(() => {
+          Tree.commit(state, page, "about:blank", "null", { _tag: "InitialBlank" }, undefined, "test")
+          CaptureGuard.observe(state, 3)
+          return { type: "success", realm: "R1", result: { type: "string", value: "[0,0,500,500,1,500,500]" } }
+        }),
+        "browsingContext.captureScreenshot": { data: "AA==" }
+      })
+      const error = yield* Effect.flip(
+        CaptureGuard.guard(state, page.id, Capture.screenshot(state, page.id, { ...options, scale: "css" }))
+      )
+      assert(error.reason._tag === "CaptureInvalidated")
+      assert.strictEqual(error.reason.document, document.id)
+    }))
+
+  it.effect("leaves a capture alone when only a frame's document is replaced", () =>
+    Effect.gen(function*() {
+      const { page, state } = yield* withPage({
+        "browsingContext.captureScreenshot": Effect.sync(() => {
+          Tree.commit(state, frame, "about:blank", "null", { _tag: "InitialBlank" }, undefined, "test")
+          CaptureGuard.observe(state, 3)
+          return { data: "AA==" }
+        })
+      })
+      const frame = Tree.addNavigable(state, {
+        context: "F1" as BrowsingContext.BrowsingContext,
+        parent: page.bidi,
+        userContext: "default",
+        originalOpener: null,
+        url: "about:blank"
+      }, false)!
+      const bytes = yield* CaptureGuard.guard(state, page.id, Capture.screenshot(state, page.id, options))
+      assert.deepStrictEqual(Array.from(bytes), [0])
+    }))
+})
