@@ -40,7 +40,7 @@ import * as os from "node:os"
 import * as path from "node:path"
 import { LocatorImpl } from "../../../src/internal/locator.ts"
 import { site } from "../adapter/harness.ts"
-import { fullySupports, keepsCutOffDocumentBody, supports } from "./capabilities.ts"
+import { fullySupports, keepsCutOffDocumentBody, status, supports } from "./capabilities.ts"
 import { navigationFailure } from "./navigationFailure.ts"
 import * as SharedContext from "./sharedContext.ts"
 
@@ -129,9 +129,15 @@ const fetcher = `<button>Fetch</button><p id="out">waiting</p>
 </script>`
 
 interface HarEntry {
-  readonly request: { readonly url: string; readonly headers: ReadonlyArray<{ name: string; value: string }> }
+  readonly request: {
+    readonly url: string
+    readonly headers: ReadonlyArray<{ name: string; value: string }>
+    readonly bodySize: number
+  }
   readonly response: {
     readonly status: number
+    readonly bodySize: number
+    readonly _transferSize?: number
     readonly statusText: string
     readonly httpVersion: string
     readonly cookies: ReadonlyArray<{ name: string; value: string; path?: string }>
@@ -141,6 +147,7 @@ interface HarEntry {
       readonly text?: string
       readonly _file?: string
       readonly size: number
+      readonly compression?: number
     }
   }
   readonly timings: Record<string, number>
@@ -649,9 +656,48 @@ export const recordings = (name: string, backend: Layer.Layer<Browser.Browser, u
             const [entry] = entries
             assert.deepStrictEqual(entry!.request.headers, [])
             assert.deepStrictEqual(entry!.timings, { send: -1, wait: -1, receive: -1 })
+            // Minimal leaves sizes out: body sizes are -1, and the transfer size and compression aren't written
+            assert.strictEqual(entry!.request.bodySize, -1)
+            assert.strictEqual(entry!.response.bodySize, -1)
+            assert.notProperty(entry!.response, "_transferSize")
+            assert.notProperty(entry!.response.content, "compression")
             const file = entry!.response.content._file!
             assert.isString(file)
             assert.strictEqual(text(files.get(file)), `{"hello":"world"}`)
+          }),
+        timeout
+      )
+
+      it.effect(
+        "reads a textual body's bytes exactly, and embeds them in a HAR as base64 when they aren't UTF-8",
+        () =>
+          Effect.gen(function*() {
+            // Where the browser hands over a textual body as decoded text, the bytes are gone before Strider sees them.
+            if (!(yield* fullySupports("network.responseBody.textBytes"))) {
+              assert.strictEqual(yield* status("network.responseBody.textBytes"), "unsupported")
+              return
+            }
+            const served = yield* site
+            const out = path.join(directory(), "binary.har")
+            const bytes = [0xff, 0xfe, 0x00, 0x80]
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              const har = yield* Har.record(page, { content: "embed", url: "**/binary.js", inFlightAtStop: "wait" })
+              yield* page.goto(`${served.origin}/fixture?html=${encodeURIComponent("<title>binary</title>")}`)
+              const fetched = yield* NetworkResponse.next(page, {
+                url: "**/binary.js",
+                body: (message) => message.arrayBuffer
+              })
+              yield* page.evaluateInMainWorld(() =>
+                fetch("/binary.js").then((response) => response.arrayBuffer()).then((body) => body.byteLength)
+              )
+              assert.deepStrictEqual([...new Uint8Array((yield* fetched).body)], bytes)
+              yield* har.entries.waitFor((count) => count === 1)
+              yield* har.exportHar(out)
+            }))
+            const [entry] = JSON.parse(fs.readFileSync(out, "utf8")).log.entries
+            assert.strictEqual(entry.response.content.encoding, "base64")
+            assert.deepStrictEqual([...Buffer.from(entry.response.content.text, "base64")], bytes)
           }),
         timeout
       )
@@ -773,10 +819,12 @@ export const recordings = (name: string, backend: Layer.Layer<Browser.Browser, u
         () =>
           Effect.gen(function*() {
             const served = yield* site
-            const file = path.join(directory(), "replay.har")
+            const file = path.join(directory(), "replay.zip")
             yield* Effect.scoped(Effect.gen(function*() {
-              const page = yield* Browser.newPage()
-              const har = yield* Har.record(page, { content: "embed", url: "**/*echo", inFlightAtStop: "wait" })
+              // The whole context, its bodies as files beside the HAR in the zip
+              const context = yield* Browser.newContext()
+              const page = yield* context.newPage
+              const har = yield* Har.record(context, { content: "attach", url: "**/*echo", inFlightAtStop: "wait" })
               yield* page.goto(`${served.origin}/cookie`, { waitUntil: "load" })
               yield* page.evaluateInMainWorld(async () => {
                 await fetch("/echo", { method: "POST", body: "shoes" })
@@ -787,16 +835,39 @@ export const recordings = (name: string, backend: Layer.Layer<Browser.Browser, u
               yield* har.entries.waitFor((count) => count >= 4)
               yield* har.exportHar(file, { include: ["requestBodies"] })
             }))
-            // The recording's answers, told apart from the site's
-            const log = JSON.parse(fs.readFileSync(file, "utf8"))
-            for (const entry of log.log.entries) {
-              if (entry.response.status === 200) entry.response.content.text = `recorded ${entry.request.postData.text}`
+            // The recording's answers, told apart from the site's: each attached response body is rewritten
+            const files = yield* unzip(file)
+            interface Recorded {
+              readonly request: { readonly postData?: { readonly text?: string; readonly _file?: string } }
+              readonly response: { readonly status: number; readonly content: { readonly _file?: string } }
             }
-            fs.writeFileSync(file, JSON.stringify(log))
+            const entries: ReadonlyArray<Recorded> = JSON.parse(text(files.get("har.har"))).log.entries
+            const bodyOf = (postData: Recorded["request"]["postData"]) =>
+              postData?._file === undefined ? postData?.text : text(files.get(postData._file))
+            assert.deepStrictEqual(
+              entries.map((entry) => `${bodyOf(entry.request.postData)} ${entry.response.status}`),
+              ["shoes 200", "hats 200", "boots 307", "boots 200"]
+            )
+            for (const entry of entries) {
+              if (entry.response.status === 200 && entry.response.content._file !== undefined) {
+                files.set(
+                  entry.response.content._file,
+                  new TextEncoder().encode(`recorded ${bodyOf(entry.request.postData)}`)
+                )
+              }
+            }
+            const zipped = yield* Stream.fromIterable(Array.from(files, ([name, bytes]) => Zip.file(name, bytes))).pipe(
+              Stream.pipeThroughChannel(Zip.encode()),
+              Stream.runCollect
+            )
+            fs.writeFileSync(file, Buffer.concat(Array.from(zipped)))
             yield* Effect.scoped(Effect.gen(function*() {
               const page = yield* Browser.newPage()
               yield* page.goto(`${served.origin}/cookie`)
-              yield* page.route("**/*echo", yield* Route.fromHar(file).pipe(Effect.provide(NodeFileSystem.layer)))
+              yield* page.route(
+                "**/*echo",
+                yield* Route.fromHar(file, { notFound: "abort" }).pipe(Effect.provide(NodeFileSystem.layer))
+              )
               const answers = yield* page.evaluateInMainWorld(async () => {
                 const post = (url: string, body: string) =>
                   fetch(url, { method: "POST", body }).then((response) => response.text(), () => "failed")
@@ -1323,6 +1394,30 @@ export const recordings = (name: string, backend: Layer.Layer<Browser.Browser, u
             )
             assert.isUndefined(ends[0].error)
             assert.strictEqual(ends[1].error?.message, "no answer")
+          })),
+        timeout
+      )
+
+      it.effect(
+        "exports an action that has started as a step in flight, in every recording of its page",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(yield* fixture("<button>Click</button>"))
+            // Two recordings with snapshots cover the page, as a test runner's own trace and a test's do
+            yield* Trace.record(page, { domSnapshots: true, network: true })
+            const trace = yield* Trace.record(page, { domSnapshots: true, network: true })
+            // Its element never appears, so the click is still waiting when the trace is exported
+            const click = yield* page.getByText("Missing", { exact: true }).click().pipe(
+              Effect.ignore,
+              Effect.forkChild({ startImmediately: true })
+            )
+            const out = path.join(directory(), "in-flight.zip")
+            yield* trace.exportTrace(out)
+            yield* Fiber.interrupt(click)
+            const titles = lines((yield* unzip(out)).get("trace.trace"))
+              .filter((event) => event.type === "before").map((event) => event.title)
+            assert.include(titles, "Locator.click")
           })),
         timeout
       )

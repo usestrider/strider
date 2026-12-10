@@ -66,6 +66,7 @@ const routed = (
           hop: "Q1.0" as NetworkRequest.HopId,
           method: "GET",
           url: "https://example.com/original" as NetworkRequest.NetworkRequest["url"],
+          headerFields: [],
           headers: Headers.fromInput(headers),
           resourceType: "fetch",
           cause: Option.none(),
@@ -155,6 +156,46 @@ describe("decision Effects", () => {
     })
   }
 
+  const toFile = HttpClientRequest.setUrl("file:///tmp/foo")
+  for (
+    const [label, routes] of [
+      ["continueWith", [Route.continueWith(toFile)]],
+      ["continue after fallthroughWith", [Route.continue, Route.fallthroughWith(toFile)]],
+      ["the default after fallthroughWith", [Route.fallthroughWith(toFile)]]
+    ] as const
+  ) {
+    it.effect(`continues the request unchanged when ${label} changes its URL's scheme`, () => {
+      const fixture = routed()
+      return Effect.scoped(Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        let asked = 0
+        for (const decision of routes) {
+          yield* page.route("**", () => {
+            asked++
+            return decision
+          })
+        }
+        const calls = yield* fixture.pause(page)
+        assert.strictEqual(asked, routes.length)
+        assert.deepStrictEqual(calls, [{ _tag: "Continue", overrides: Option.none() }])
+      })).pipe(Effect.provide(fixture.connection))
+    })
+  }
+
+  it.effect("lets a route below fulfill a URL of another scheme that fallthroughWith set", () => {
+    const fixture = routed()
+    return Effect.scoped(Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      yield* page.route("file:///tmp/**", ({ request }) => {
+        assert.strictEqual(request.url, "file:///tmp/foo")
+        return Route.fulfill(HttpServerResponse.text("ok"))
+      })
+      yield* page.route("https://example.com/**", () => Route.fallthroughWith(toFile))
+      const calls = yield* fixture.pause(page)
+      assert.deepStrictEqual(calls.map((decision) => decision._tag), ["Fulfill"])
+    })).pipe(Effect.provide(fixture.connection))
+  })
+
   for (
     const [name, decide] of [["continueWith", Route.continueWith], ["fallthroughWith", Route.fallthroughWith]] as const
   ) {
@@ -173,6 +214,22 @@ describe("decision Effects", () => {
       })).pipe(Effect.provide(fixture.connection))
     })
   }
+
+  it.effect("matches later routes after a fragment-only rewrite without sending a URL override", () => {
+    const fixture = routed()
+    return Effect.scoped(Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      const url = "https://example.com/original"
+      const seen: Array<string> = []
+      yield* page.route(url, ({ request }) => {
+        seen.push(request.url)
+        return Route.continueWith(HttpClientRequest.setUrl(`${url}#last`))
+      })
+      yield* page.route(url, () => Route.fallthroughWith(HttpClientRequest.setUrl(`${url}#first`)))
+      assert.deepStrictEqual(yield* fixture.pause(page), [{ _tag: "Continue", overrides: Option.some({}) }])
+      assert.deepStrictEqual(seen, [url])
+    })).pipe(Effect.provide(fixture.connection))
+  })
 
   for (const pendingRefused of [false, true]) {
     it.effect(`preserves pending changes after a refusal, with pending changes refused: ${pendingRefused}`, () => {
