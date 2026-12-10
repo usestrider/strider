@@ -3570,6 +3570,43 @@ document.getElementById("list").attachShadow({ mode: "open" }).innerHTML = '<ul>
             assert.strictEqual(invalid._tag, "InvalidSelector")
           }), timeout)
 
+        it.effect("keeps a CSS URL token in a forgiving pseudo-class from changing attribute boundaries", () =>
+          Effect.gen(function*() {
+            const { call, send } = yield* open(backend, "<div><p data-a=\"b c\"></p></div>")
+            const selector = ":is(div, url(])) > [data-a~=b]"
+            const native = yield* call("(selector) => document.querySelectorAll(selector).length", [string(selector)])
+            assert.deepStrictEqual(native, { _tag: "Value", value: { type: "number", value: 1 } })
+            assert.strictEqual(count(yield* send({ op: "count", steps: [{ _tag: "Css", selector }] })), 1)
+          }), timeout)
+
+        it.effect("preserves CSS scope after a URL token in a forgiving pseudo-class", () =>
+          Effect.gen(function*() {
+            const { call, send } = yield* open(backend, "<div><p></p></div>")
+            const selector = ":is(div, url(])):scope > p"
+            const native = yield* call("(selector) => document.querySelectorAll(selector).length", [string(selector)])
+            assert.deepStrictEqual(native, { _tag: "Value", value: { type: "number", value: 0 } })
+            assert.strictEqual(count(yield* send({ op: "count", steps: [{ _tag: "Css", selector }] })), 0)
+          }), timeout)
+
+        it.effect("keeps CSS block contents inside a forgiving pseudo-class", () =>
+          Effect.gen(function*() {
+            const { call, send } = yield* open(backend, "<div><p></p><p></p></div>")
+            const selector = ":is(div, {) > p"
+            // Some browsers reject this syntax; those that accept it consume the unclosed block through EOF.
+            const native = yield* call(
+              `(selector) => {
+              try { return document.querySelectorAll(selector).length }
+              catch { return -1 }
+            }`,
+              [string(selector)]
+            )
+            assert(native._tag === "Value" && native.value.type === "number")
+            const actual = yield* send({ op: "count", steps: [{ _tag: "Css", selector }] })
+            if (native.value.value === -1) {
+              assert.strictEqual(actual._tag, "InvalidSelector")
+            } else assert.strictEqual(count(actual), native.value.value)
+          }), timeout)
+
         it.effect("crosses an open shadow boundary with a CSS combinator, from the host to its shadow tree", () =>
           Effect.gen(function*() {
             const { send } = yield* open(
