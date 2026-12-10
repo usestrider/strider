@@ -17,6 +17,7 @@ import * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import * as Declarations from "../declarations.ts"
 import * as HeaderFields from "../headerFields.ts"
+import * as StatusPhrases from "../statusPhrases.ts"
 import * as Urls from "../urls.ts"
 import * as Carry from "./carry.ts"
 import { bidiHeaders, bytesOf, bytesText, fieldsOf, headersOf, originOf, resourceType } from "./mapping.ts"
@@ -379,7 +380,9 @@ const decide = (
     case "ContinueResponse":
       return state.send(Network.continueResponse({
         request,
-        ...(Option.isSome(decision.status) ? { statusCode: decision.status.value } : {}),
+        ...(Option.isSome(decision.status)
+          ? { statusCode: decision.status.value, reasonPhrase: StatusPhrases.of(decision.status.value) }
+          : {}),
         ...(Option.isSome(decision.headers) ? { headers: bidiHeaders(decision.headers.value) } : {})
       }))
     case "Fulfill": {
@@ -391,6 +394,7 @@ const decide = (
       return state.send(Network.provideResponse({
         request,
         statusCode: decision.status,
+        reasonPhrase: StatusPhrases.orStandard(decision.status, decision.statusText),
         headers: bidiHeaders(decision.headers),
         body: { type: "base64", value: Kit.encodeBase64(decision.body) }
       }))

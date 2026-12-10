@@ -475,6 +475,33 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
       )
 
       it.effect(
+        "dispatchEvent passes a handle in its initialization as itself",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() => `<button id="target">Target</button>${out}`)
+            const page = yield* newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            // The handle and the listener that compares it live in the realm the event is constructed in
+            const listen = () => {
+              const value = {}
+              document.addEventListener("sample", (event) => {
+                document.querySelector("#out")!.textContent = String((event as CustomEvent).detail === value)
+              })
+              return value
+            }
+            const handle = (yield* supports("isolatedWorlds"))
+              ? yield* page.evaluateHandle(listen)
+              : yield* page.evaluateHandleInMainWorld(listen)
+            yield* page.locator("#target").dispatchEvent("sample", {
+              eventClass: "CustomEvent",
+              init: { detail: handle }
+            })
+            assert.strictEqual(yield* page.locator("#out").readText, "true")
+          })),
+        timeout
+      )
+
+      it.effect(
         "dispatchEvent uses a frame's constructors and explicit event flags",
         () =>
           Effect.scoped(Effect.gen(function*() {

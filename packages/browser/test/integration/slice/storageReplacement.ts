@@ -3,7 +3,7 @@
  * name, each in a context of its own.
  */
 import { assert, describe, layer } from "@effect/vitest"
-import { Browser, Capability, Expect, Route, StorageState, Url, type UserContext } from "@usestrider/browser"
+import { Browser, Capability, CookieJar, Expect, Route, StorageState, Url, type UserContext } from "@usestrider/browser"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
@@ -296,6 +296,66 @@ export const storageReplacement = (name: string, backend: Layer.Layer<Browser.Br
             yield* context.cookies.remove({ name: "" })
             assert.deepStrictEqual((yield* context.cookies.list).map((cookie) => cookie.name), ["named"])
             assert.strictEqual(yield* page.evaluateInMainWorld(() => document.cookie), "named=1")
+          })),
+        60000
+      )
+      it.effect(
+        "refuses a SameSite=None cookie that isn't Secure, which no browser stores, and lists nothing",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { origin } = yield* site
+            const context = yield* Browser.newContext()
+            const set = yield* Effect.exit(
+              context.cookies.set({
+                name: "cross",
+                value: "1",
+                scope: { url: origin },
+                sameSite: "none",
+                secure: false
+              })
+            )
+            assert(Exit.isFailure(set), "set succeeded")
+            const error = Exit.findErrorOption(set)
+            assert(
+              Option.isSome(error) && error.value._tag === "CookieJarError" &&
+                error.value.reason._tag === "InvalidInput",
+              String(set)
+            )
+            assert.include(["sameSite", "secure"], error.value.reason.input)
+            assert.lengthOf(yield* context.cookies.list, 0)
+          })),
+        60000
+      )
+      it.effect(
+        "refuses a state with a SameSite=None cookie that isn't Secure before changing the context",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { origin } = yield* site
+            const context = yield* tracked()
+            yield* context.cookies.set({ name: "kept", value: "1", scope: { url: origin } })
+            const state = new StorageState.StorageState({
+              cookies: [
+                new CookieJar.Cookie({
+                  name: CookieJar.Name.make("cross"),
+                  value: Redacted.make("1"),
+                  domain: CookieJar.Domain.make(new URL(origin).hostname),
+                  path: "/",
+                  expires: Option.none(),
+                  httpOnly: false,
+                  secure: false,
+                  sameSite: Option.some("none"),
+                  partitionKey: { _tag: "Unpartitioned" },
+                  priority: Option.none()
+                })
+              ],
+              origins: []
+            })
+            const error = yield* Effect.flip(replace(context, state))
+            assert(error._tag === "UserContextError" && error.reason._tag === "InvalidInput", String(error))
+            // WebKit lists only the cookies its open pages were sent
+            const page = yield* context.newPage
+            yield* page.goto(origin, { waitUntil: "load" })
+            assert.deepStrictEqual((yield* context.cookies.list).map((cookie) => cookie.name), ["kept"])
           })),
         60000
       )

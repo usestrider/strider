@@ -47,7 +47,16 @@ import {
   type TargetEntry,
   type WorkerEntry
 } from "./state.ts"
-import { addFrame, commit, contextFor, endNavigation, endPage, originOf, removeRealm } from "./tree.ts"
+import {
+  addFrame,
+  commit,
+  contextFor,
+  endNavigation,
+  endPage,
+  originOf,
+  releaseContextRequests,
+  removeRealm
+} from "./tree.ts"
 
 // ── Arriving and ending ───────────────────────────────────────────────────────────────────────────────────
 
@@ -161,6 +170,7 @@ export const endedEvent = (
     for (const request of state.requests.values()) {
       if (request.session === session) Deferred.doneUnsafe(request.finished, Effect.fail("Target ended"))
     }
+    releaseContextRequests(state, (request) => request.session === session)
     state.targets.delete(session)
     state.pausedRequests.delete(target)
     const page = target.page

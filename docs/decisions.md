@@ -119,11 +119,13 @@ target, deadlocks until a timeout. Targets Strider doesn't control that attach p
 
 **Paused CDP pages write their declarations before resume without waiting for renderer replies.** A page in a new
 browsing context group may need its first response before Chromium creates the renderer. Its initial sync therefore
-folds network events, navigation starts, and Fetch decisions while frame and realm events wait for the sequenced
-snapshot; events folded early are never replayed. Required declaration replies must finish before Ready, including
+folds network events, navigation starts, Fetch decisions, and dialogs while frame and realm events wait for the
+sequenced snapshot; events folded early are never replayed. A dialog blocks its renderer, and Chromium leaves a reply
+the renderer owes unanswered until the dialog closes, so every page's sync, paused or not, folds its dialogs early, and
+the dialog policy answers them through the browser. Required declaration replies must finish before Ready, including
 successful script identifiers needed for cleanup when another declaration fails. Rejected: resuming before writing
 declarations, which loses first-request routing and first-script initialization; waiting for renderer replies before
-resume, or withholding Fetch decisions until the snapshot, both of which can deadlock initialization.
+resume, or withholding Fetch decisions or dialogs until the snapshot, all of which can deadlock initialization.
 
 
 **`PageAdded` comes before `PageReady`.** L1 needs a page's id while its gate runs, for declarations scoped to the
@@ -832,15 +834,17 @@ and stop at release, covering page events and workers attributable to that page.
 remain appropriate for sessions with their own context. Filtering the context stream only when draining it could
 admit events queued before control or after release; page scopes enforce the same lifetime as control.
 
-## Chromium capture invalidation on document replacement
+## Capture invalidation on document replacement
 
 Chromium 155.0.8059.79 left every forced capture/navigation overlap unanswered in the recorded fixture: 11 raw CDP and 16 Playwright captures, with all eight no-navigation controls completing. The destination committed within about 4–7 ms. Source inspection supports an originating-widget callback lifetime gap, but does not dynamically prove the exact lost callback. The unrecorded October 29 sightings have no traffic establishing this cause.
 
-Bind Chromium `page.screenshot` to the current main document before L1 geometry preparation, register without a subscription gap, and recheck before native dispatch. A committed replacement before a terminal native capture reply fails with `Page.CaptureInvalidated`, carrying old and replacement document IDs. Reply receipt, rather than completion of decoding, decides precedence against replacement; receive sequence accounts for document events still queued in the event worker. Same-URL reload qualifies; same-document navigation and canceled provisional navigation do not. Preserve already terminal closure/crash and deadline failures and remove the binding on every exit.
+Firefox 158.0 rejects `browsingContext.captureScreenshot` with `unknown error` ("Unable to capture screenshot", or its own rect code finding `documentElement` null) when the page commits a document after the command is sent: in 8 rejections over 10 runs of a page navigating to itself, each had a `navigationCommitted` and a new realm on that context before the reply, with the document and viewport origins alike. Captures that returned an image in those runs had commits land during them too, so an image says nothing of which document Firefox painted. Firefox sends no `navigationStarted` for a page's own same-URL navigations, so the binding follows the committed document, not navigation ids.
 
-The policy applies to `page.screenshot`; trace screenshot collection is outside this contract. This policy cannot cancel Chromium's pending command or prove temporary capture settings were restored. The pinned Chromium 155.0.8059.79 regression explicitly captures again immediately after invalidation and observes replacement pixels at 1100×1000, without waiting for load, repair, or retry. That successful observation is no general repair or completion guarantee. Keep other backends unchanged; a subframe-only change or a hang without a committed main-document replacement remains bounded by the existing deadline.
+Bind Chromium and Firefox `page.screenshot` to the current main document before L1 geometry preparation, register without a subscription gap, and recheck before native dispatch. A committed replacement before a terminal native capture reply fails with `Page.CaptureInvalidated`, carrying old and replacement document IDs. Reply receipt, rather than completion of decoding, decides precedence against replacement; receive sequence accounts for document events still queued in the event worker. Same-URL reload qualifies; same-document navigation and canceled provisional navigation do not. Preserve already terminal closure/crash and deadline failures and remove the binding on every exit.
 
-Rejected: retaining a 30-second wait for this observed race; retrying or returning replacement-document pixels; waiting for destination load; increasing deadlines; silently restoring viewport or browser state without evidence that this repairs the pending native work; reusing `NavigationSuperseded`, which describes a navigation operation; and generalizing the workaround to browsers not covered by the Chromium evidence. The upstream report remains independent of the workaround and is not posted externally.
+The policy applies to `page.screenshot`; trace screenshot collection is outside this contract. This policy cannot cancel the browser's pending command or prove temporary capture settings were restored. The pinned Chromium 155.0.8059.79 regression explicitly captures again immediately after invalidation and observes replacement pixels at 1100×1000, without waiting for load, repair, or retry. That successful observation is no general repair or completion guarantee. Keep stock WebKit unchanged; a subframe-only change or a hang without a committed main-document replacement remains bounded by the existing deadline.
+
+Rejected: retaining a 30-second wait for this observed race; retrying or returning replacement-document pixels; waiting for destination load; increasing deadlines; silently restoring viewport or browser state without evidence that this repairs the pending native work; reusing `NavigationSuperseded`, which describes a navigation operation; and, on Firefox, replacing only its rejections while returning whatever image it sends. The upstream report remains independent of the workaround and is not posted externally.
 
 ## Screenshot animations restore on a best-effort bound
 
@@ -2313,6 +2317,15 @@ Chromium and stock WebKit report the error just before the close, so the error i
 reason on the handle can't be missed by a caller who waits after it happened. Rejected: a separate stream of socket
 errors, as Playwright's `socketerror` event, which would report the end twice and lose an error that arrived before
 its subscription.
+
+## A response's default status text is the registry's phrase
+
+A fulfilled or changed response without a status text is sent with its status's reason phrase from the IANA HTTP
+Status Code Registry, so 422 is `Unprocessable Content`, and with `Unknown` for a status the registry doesn't assign.
+Every backend sends it, so the page reads the same text on each: Firefox and WebKit would report an empty one, and
+Chromium refuses a status it has no phrase for. Rejected: Playwright's older table, whose `Unprocessable Entity` for
+422 the current standard replaced and Chromium no longer uses; and leaving the text to each browser, which differs
+between them and makes some statuses unfulfillable on Chromium.
 
 ## Chromium's request interception is enabled only while something needs it
 

@@ -97,6 +97,7 @@ export const groups: ReadonlyArray<{ readonly label: string; readonly names: Rea
     names: {
       bodies: "Response bodies",
       "network.responseBody.terminalRedirect": "Bodies of terminal 301/302/303/307/308 responses without Location",
+      "network.responseBody.textBytes": "Exact bytes of textual response bodies",
       "network.requestBody.bytes": "Collected request bytes",
       "network.requestBody.text": "Collected request text",
       "network.requestBody.absence": "Reporting absent request bodies",
@@ -132,6 +133,8 @@ export const groups: ReadonlyArray<{ readonly label: string; readonly names: Rea
       "emulation.viewport": "Viewport",
       "emulation.viewport.mobile": "Mobile viewport",
       "emulation.userAgent": "User agent",
+      "emulation.userAgent.sharedWorkers": "User agent in shared and service workers",
+      "emulation.userAgent.dedicatedWorkerRequests": "User agent on a dedicated worker's requests",
       "emulation.locale": "Locale",
       "emulation.timezone": "Time zone",
       "emulation.geolocation": "Geolocation",

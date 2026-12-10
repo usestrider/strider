@@ -171,6 +171,7 @@ export const capabilities = (
       entry("storageState.partitioned", "supported"),
       entry("popups.opener", "supported"),
       entry("network.responseBody.terminalRedirect", "supported"),
+      entry("network.responseBody.textBytes", "supported"),
       entry("network.requestBody.redirects", "partial", ["earlier hops require complete event-carried data"]),
       entry("network.requestBody.absence", "supported", [
         "native hasPostData reports body presence; empty fallback reports are refused"
@@ -237,6 +238,10 @@ export const capabilities = (
       entry("emulation.viewport.mobile", "supported"),
       entry("emulation.viewport.deviceScaleFactor", "supported"),
       entry("emulation.userAgent", "supported"),
+      entry("emulation.userAgent.sharedWorkers", "partial", [
+        "a shared or service worker's navigator.userAgent is the browser's own; its requests send the emulated one"
+      ]),
+      entry("emulation.userAgent.dedicatedWorkerRequests", "supported"),
       entry("emulation.locale", "supported"),
       entry("emulation.timezone", "supported"),
       entry("emulation.geolocation", "supported"),

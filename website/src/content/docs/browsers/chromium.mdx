@@ -212,7 +212,7 @@ deadline.
 
 **A failed navigation's document is Chromium's error page,** not a navigation of its own.
 
-**Native HTML drag and drop works.** [`html: "synthetic"`](/docs/pages/actions#dragging) works too, but Chromium ignores a script's `dropEffect`.
+**Native HTML drag and drop works,** except [between a page and a cross-site iframe](/docs/pages/actions#dragging), where only a one-move drag from the iframe onto the page drops, and the iframe fires no `dragleave` or `dragend`. [`html: "synthetic"`](/docs/pages/actions#dragging) works too, but Chromium ignores a script's `dropEffect`.
 
 **[Video](/docs/tools/video) takes a writer.** `Capability.Video` needs a
 [`VideoWriter`](/docs/api/browser/VideoWriter) on Chromium's layer, such as `VideoWriter.layerFfmpeg`; without

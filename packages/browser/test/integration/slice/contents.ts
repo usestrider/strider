@@ -2109,6 +2109,89 @@ export const contents = (
           }))
         }), timeout)
 
+      it.effect("a handle inside an object argument crosses as itself", () =>
+        Effect.gen(function*() {
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            const handle = yield* page.evaluateHandleInMainWorld(() => {
+              const x = { y: 1 }
+              Reflect.set(window, "x", x)
+              return x
+            })
+            assert.isTrue(
+              yield* page.evaluateInMainWorld(
+                (arg: { readonly foo: unknown }) =>
+                  arg.foo === Reflect.get(window, "x"),
+                { foo: handle }
+              )
+            )
+          }))
+        }), timeout)
+
+      it.effect("a handle inside an array argument crosses as itself", () =>
+        Effect.gen(function*() {
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            const handle = yield* page.evaluateHandleInMainWorld(() => {
+              const x = { y: 1 }
+              Reflect.set(window, "x", x)
+              return x
+            })
+            assert.isTrue(
+              yield* page.evaluateInMainWorld(
+                (arg: ReadonlyArray<unknown>) =>
+                  arg[0] === Reflect.get(window, "x"),
+                [handle]
+              )
+            )
+          }))
+        }), timeout)
+
+      it.effect("a handle two levels inside an argument crosses as itself", () =>
+        Effect.gen(function*() {
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            const handle = yield* page.evaluateHandleInMainWorld(() => {
+              const x = { y: 1 }
+              Reflect.set(window, "x", x)
+              return x
+            })
+            assert.isTrue(
+              yield* page.evaluateInMainWorld(
+                (arg: { readonly a1: { readonly foo: unknown } }) =>
+                  arg.a1.foo === Reflect.get(window, "x"),
+                { a1: { foo: handle } }
+              )
+            )
+          }))
+        }), timeout)
+
+      it.effect("a handle from another realm inside an argument fails at its own path", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            const inner = fixtureUrl(origin, "<p>inner</p>")
+            yield* page.goto(fixtureUrl(origin, `<iframe src="${inner}"></iframe>`), { waitUntil: "load" })
+            const tree = yield* page.frames.waitFor((tree) =>
+              tree.children.length === 1 && tree.children[0]!.url === inner
+            )
+            const frame = yield* page.frameById(tree.children[0]!.id)
+            const handle = yield* page.evaluateHandleInMainWorld(() => ({ y: 1 }))
+            const failure = reasonOf(
+              yield* Effect.exit(frame.evaluateInMainWorld((arg: { readonly foo: unknown }) =>
+                arg.foo !== undefined, {
+                foo: handle
+              }))
+            ) as unknown as Page.PageError
+            assert.deepInclude(failure.reason, {
+              _tag: "NotSerializable",
+              path: "args[0].foo",
+              hint: "A handle crosses only into its own realm; read its value, or evaluate in the handle's realm"
+            })
+          }))
+        }), timeout)
+
       it.effect("fails with a thrown value that isn't an Error as an Error whose message is the value", () =>
         Effect.gen(function*() {
           yield* Effect.scoped(Effect.gen(function*() {
@@ -2389,9 +2472,7 @@ export const contents = (
               ),
               [1, 0]
             )
-            const primitive = yield* page.evaluateHandleInMainWorld(() =>
-              7
-            )
+            const primitive = yield* page.evaluateHandleInMainWorld(() => 7)
             assert.strictEqual((yield* primitive.properties).size, 0)
             yield* data.release
             const released = yield* Effect.exit(Effect.scoped(data.properties))
@@ -2438,9 +2519,7 @@ export const contents = (
             // Without isolated worlds the call itself is refused before its arguments are
             assert.strictEqual(crossed?.reason?._tag, worlds ? "NotSerializable" : "Unsupported")
             // The preview comes from the call that made the handle
-            const number = yield* page.evaluateHandleInMainWorld(() =>
-              42
-            )
+            const number = yield* page.evaluateHandleInMainWorld(() => 42)
             assert.strictEqual(String(number), `JSHandle(${number.realm} 42)`)
             const text = yield* page.evaluateHandleInMainWorld(() => "hi")
             assert.strictEqual(String(text), `JSHandle(${text.realm} "hi")`)

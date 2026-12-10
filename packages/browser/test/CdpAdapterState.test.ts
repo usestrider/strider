@@ -123,6 +123,28 @@ const withPage = Effect.fnUntraced(function*(protocolSession = session, requestT
   return { state, page, target, facts }
 })
 
+it.effect("refuses a status-only response change when the response pause has only a network error", () =>
+  Effect.gen(function*() {
+    const { state, target } = yield* withPage()
+    const handlers = Obligations.register(Kit.handlers<State.Event>())
+    handlers.apply("Fetch.requestPaused", {
+      requestId: "F1",
+      networkId: "R1",
+      frameId: "T1",
+      resourceType: "Fetch",
+      request: sent(`${origin}/failed`).request,
+      responseErrorReason: "ConnectionRefused"
+    }, { state, target, received: 0 })
+    const obligation = [...state.obligations.values()][0]!
+    assert.strictEqual(obligation._tag, "PausedRequest")
+    const result = yield* Obligations.resolve(state, obligation.id, {
+      _tag: "ContinueResponse",
+      status: Option.some(430),
+      headers: Option.none()
+    }).pipe(Effect.exit)
+    assert.isTrue(Exit.isFailure(result), "a requested change must not silently resolve as an unchanged response")
+  }))
+
 describe("CDP adopted out-of-process frames", () => {
   it.effect("keeps the adopted frame through target detach and re-attach", () =>
     Effect.gen(function*() {

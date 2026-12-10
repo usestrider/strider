@@ -737,6 +737,7 @@ export const make = Effect.fnUntraced(function*(model: Model.Model) {
       if (options?.storageState !== undefined) {
         yield* StorageStates.refuseUnsupportedOpfs(runtime, options.storageState, id, operation)
         yield* StorageStates.refuseNamelessCookies(runtime, options.storageState, id, operation)
+        yield* StorageStates.refuseInsecureSameSiteNone(options.storageState, id, operation)
         const partitions = yield* StorageStates.unsupportedPartitions(runtime, options.storageState)
         if (partitions.length > 0) {
           return yield* Effect.fail(contextError(

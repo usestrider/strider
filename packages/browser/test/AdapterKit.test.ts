@@ -382,6 +382,52 @@ describe("AdapterKit", () => {
         assert.strictEqual(yield* resolve({ _tag: "Value", value: { type: "null" } }), "value")
       }))
 
+    it.effect("fails a value whose nested handle it can't resolve as Gone", () =>
+      Effect.gen(function*() {
+        const ids = Kit.makeIds()
+        const realm = ids.realm()
+        const held = ids.handle()
+        const resolve = (local: Adapter.LocalValue) =>
+          Kit.argument(local, {
+            ids,
+            realm,
+            value: () => "value",
+            handle: (handle) => handle === held ? "held" : undefined,
+            node: () => undefined
+          })
+        const nested = (handle: Adapter.HandleId): Adapter.LocalValue => ({
+          _tag: "Value",
+          value: { type: "object", value: [["foo", { type: "object", handle }]] }
+        })
+        assert.strictEqual(yield* resolve(nested(held)), "value")
+        const released = yield* resolve(nested(ids.handle())).pipe(Effect.flip)
+        assert.deepStrictEqual(released.reason, {
+          _tag: "Gone",
+          target: { _tag: "Realm", id: realm },
+          reason: new Target.RealmDestroyed({})
+        })
+      }))
+
+    it("numbers the handles nested in a value from where the call's last argument left off", () => {
+      const a = "H1" as Adapter.HandleId
+      const b = "H2" as Adapter.HandleId
+      const { handles, value } = Kit.withReferences({
+        type: "array",
+        value: [
+          { type: "object", handle: a },
+          { type: "map", value: [[{ type: "node", handle: b }, { type: "string", value: "x" }]] }
+        ]
+      }, 2)
+      assert.deepStrictEqual(handles, [a, b])
+      assert.deepStrictEqual(value, {
+        type: "array",
+        value: [
+          { type: "handle", index: 2 },
+          { type: "map", value: [[{ type: "handle", index: 3 }, { type: "string", value: "x" }]] }
+        ]
+      })
+    })
+
     it("matches an intercept's glob over the whole URL, `/` included, and gives its source escaped as text", () => {
       const pattern = "https://*.example.com/api/*?q=(1)"
       assert.isTrue(Declarations.glob(pattern).test("https://a.example.com/api/v1/users?q=(1)"))

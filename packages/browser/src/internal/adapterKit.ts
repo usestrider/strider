@@ -852,10 +852,51 @@ export const plain = (value: Adapter.RemoteValue): unknown => {
   }
 }
 
+/** Whether a remote value stands for a handle, as one nested in an argument's value does. */
+const referenceOf = (value: Adapter.RemoteValue): Adapter.HandleId | undefined =>
+  "handle" in value ? value.handle : undefined
+
 /**
- * An evaluation's argument, as the protocol takes it: a value, a handle the connection holds, or a node by its
- * binding. A handle it doesn't hold any more, or a node its realm can't resolve, fails as `Gone`; one another
- * connection minted, `Foreign`. Nothing is sent with an empty reference.
+ * A value for the argument decoder (`evaluationArgument.ts`), and the handles nested in it: each becomes
+ * `{ type: "handle", index }`, its index among every argument's handles, counted from `start`, which the call
+ * passes after the arguments.
+ */
+export const withReferences = (
+  value: Adapter.RemoteValue,
+  start = 0
+): { readonly value: unknown; readonly handles: ReadonlyArray<Adapter.HandleId> } => {
+  const handles: Array<Adapter.HandleId> = []
+  const walk = (value: Adapter.RemoteValue): unknown => {
+    const handle = referenceOf(value)
+    if (handle !== undefined) {
+      handles.push(handle)
+      return { type: "handle", index: start + handles.length - 1 }
+    }
+    switch (value.type) {
+      case "array":
+      case "set":
+      case "nodelist":
+      case "htmlcollection":
+        return value.value === undefined ? value : { ...value, value: value.value.map(walk) }
+      case "object":
+      case "map":
+        return value.value === undefined
+          ? value
+          : {
+            ...value,
+            value: value.value.map(([key, item]) => [typeof key === "string" ? key : walk(key), walk(item)])
+          }
+      default:
+        return value
+    }
+  }
+  return { value: walk(value), handles }
+}
+
+/**
+ * An evaluation's argument, as the protocol takes it: a value, with any handles nested in it, a handle the
+ * connection holds, or a node by its binding. A handle it doesn't hold any more, nested or not, or a node its realm
+ * can't resolve, fails as `Gone`; one another connection minted, `Foreign`. Nothing is sent with an empty reference.
  */
 export const argument = <A>(
   local: Adapter.LocalValue,
@@ -870,15 +911,29 @@ export const argument = <A>(
 ): Effect.Effect<A, Adapter.AdapterError> =>
   Effect.suspend(() => {
     switch (local._tag) {
-      case "Value":
-        return Effect.succeed(options.value(local.value))
+      case "Value": {
+        // A handle nested in the value must be one the connection holds, as an argument's must
+        const unheld = withReferences(local.value).handles.find((handle) => options.handle(handle) === undefined)
+        return unheld === undefined
+          ? Effect.succeed(options.value(local.value))
+          : Effect.fail(
+            missing(
+              options.ids,
+              unheld,
+              () => gone({ _tag: "Realm", id: options.realm }, new Target.RealmDestroyed({}))
+            )
+          )
+      }
       case "Handle": {
         const resolved = options.handle(local.handle)
         return resolved !== undefined
           ? Effect.succeed(resolved)
           : Effect.fail(
-            missing(options.ids, local.handle, () =>
-              gone({ _tag: "Realm", id: options.realm }, new Target.RealmDestroyed({})))
+            missing(
+              options.ids,
+              local.handle,
+              () => gone({ _tag: "Realm", id: options.realm }, new Target.RealmDestroyed({}))
+            )
           )
       }
       case "Node": {
@@ -889,8 +944,7 @@ export const argument = <A>(
             missing(
               options.ids,
               local.node.document,
-              () =>
-                gone({ _tag: "Document", id: local.node.document }, new Target.DocumentReplaced({}))
+              () => gone({ _tag: "Document", id: local.node.document }, new Target.DocumentReplaced({}))
             )
           )
       }

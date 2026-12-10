@@ -182,6 +182,11 @@ export interface RequestEntry {
   responseHeaders: Network.Headers | undefined
   url: string
   readonly frame: FrameEntry | undefined
+  /**
+   * The context its sizes and timing are kept in: its frame's, or for a service worker's script download, which
+   * has no frame, the registering page's.
+   */
+  readonly context: ContextEntry | undefined
   readonly navigation: NavigationEntry | undefined
   readonly worker: WorkerEntry | undefined
   /** Completes when the last hop finishes loading, or fails with the browser's error text. */

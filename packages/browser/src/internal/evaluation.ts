@@ -103,7 +103,7 @@ const notSerializable = (error: Serialization.Unserializable): Failure => ({
 })
 
 /** What a handle stands for in a call: its remote object, or the primitive it holds. */
-export const localOf = (handle: HandleImpl<unknown>): Adapter.LocalValue =>
+const localOf = (handle: HandleImpl<unknown>): Adapter.LocalValue =>
   handle.value.type !== "undefined" && "handle" in handle.value && handle.value.handle !== undefined
     ? { _tag: "Handle", handle: handle.value.handle }
     : { _tag: "Value", value: handle.value }
@@ -124,24 +124,32 @@ const byReferenceOnly: ReadonlySet<Adapter.RemoteValue["type"]> = new Set([
 ])
 
 /**
- * Why a handle can't be an argument at `path`, if it can't. One that holds its value rather than a remote object, as
- * a console argument may, can't when the value has no by-value form, such as a function, which would otherwise
- * cross as `undefined`. Only the top level is checked: what such a value holds is left out as it is when read.
+ * What a handle at `path` of the arguments crosses as, or why it can't. It crosses only into its own realm, and one
+ * that holds its value rather than a remote object, as a console argument may, can't when the value has no by-value
+ * form, such as a function, which would otherwise cross as `undefined`. Only the value itself is checked: what such a
+ * value holds is left out as it is when read. A released handle is a defect.
  */
-const refusal = (handle: HandleImpl<unknown>, path: string): Failure | undefined => {
+const admit = (handle: HandleImpl<unknown>, path: string, realm: Target.RealmId): Adapter.LocalValue => {
+  if (handle.realm !== realm) {
+    throw new Serialization.Unserializable(
+      path,
+      "A handle crosses only into its own realm; read its value, or evaluate in the handle's realm"
+    )
+  }
+  if (handle.released) throw new Error("A JSHandle was used after it was released")
   const local = localOf(handle)
-  if (local._tag !== "Value" || !byReferenceOnly.has(local.value.type)) return undefined
-  return notSerializable(
-    new Serialization.Unserializable(
+  if (local._tag === "Value" && byReferenceOnly.has(local.value.type)) {
+    throw new Serialization.Unserializable(
       path,
       `A ${local.value.type} has no by-value form, and this handle holds no reference to it`
     )
-  )
+  }
+  return local
 }
 
 /**
- * The arguments as local values. A handle crosses as itself into its own realm; anything else crosses by value,
- * and the first that can't fails with the path to it.
+ * The arguments as local values. A handle crosses as itself into its own realm, whether it is an argument or nested
+ * anywhere inside one; anything else crosses by value, and the first that can't fails with the path to it.
  */
 export const toLocal = (
   args: ReadonlyArray<unknown>,
@@ -149,33 +157,23 @@ export const toLocal = (
   offset = 0
 ): Effect.Effect<ReadonlyArray<Adapter.LocalValue>, Failure> =>
   Effect.suspend(() => {
-    const values: Array<Adapter.LocalValue> = []
-    for (const [index, arg] of args.entries()) {
-      const path = `args[${index + offset}]`
-      if (arg instanceof HandleImpl) {
-        if (arg.realm !== realm) {
-          return Effect.fail<Failure>({
-            _tag: "Reason",
-            reason: new Reason.NotSerializable({
-              path,
-              hint: "A handle crosses only into its own realm; read its value, or evaluate in the handle's realm"
-            })
-          })
-        }
-        if (arg.released) return Effect.die(new Error("A JSHandle was used after it was released"))
-        const refused = refusal(arg, path)
-        if (refused !== undefined) return Effect.fail(refused)
-        values.push(localOf(arg))
-        continue
-      }
-      try {
-        values.push({ _tag: "Value", value: Serialization.toRemote(arg, path) })
-      } catch (error) {
-        if (!(error instanceof Serialization.Unserializable)) throw error
-        return Effect.fail(notSerializable(error))
-      }
+    // A nested handle stands as the remote value it holds, which carries its handle when it has a remote object
+    const nested = (value: object, path: string) => {
+      if (!(value instanceof HandleImpl)) return undefined
+      admit(value, path, realm)
+      return value.value
     }
-    return Effect.succeed(values)
+    try {
+      return Effect.succeed(args.map((arg, index): Adapter.LocalValue => {
+        const path = `args[${index + offset}]`
+        return arg instanceof HandleImpl
+          ? admit(arg, path, realm)
+          : { _tag: "Value", value: Serialization.toRemote(arg, path, nested) }
+      }))
+    } catch (error) {
+      if (!(error instanceof Serialization.Unserializable)) throw error
+      return Effect.fail(notSerializable(error))
+    }
   })
 
 /** A result by value, as a JavaScript value. */
@@ -424,15 +422,14 @@ export class HandleImpl<A> implements JSHandle.JSHandle<A> {
       const budget = record.budget
       const group = yield* groupFor(this.runtime, this.realm, result)
       return yield* Effect.gen({ self: this }, function*() {
-        const refused = refusal(this as HandleImpl<unknown>, "args[0]")
-        if (refused !== undefined) return yield* Effect.fail(refused)
-        const rest = yield* toLocal(args, this.realm, 1)
+        // The handle is the function's first argument, under the rules of any other
+        const local = yield* toLocal([this, ...args], this.realm)
         // The call is on its way: a deadline after it can't say the function didn't run
         const value = yield* call(this.runtime, {
           dispatch: record,
           realm: this.realm,
           functionDeclaration: FunctionSource.declaration(fn),
-          arguments: [localOf(this as HandleImpl<unknown>), ...rest],
+          arguments: local,
           result,
           awaitPromise,
           group,

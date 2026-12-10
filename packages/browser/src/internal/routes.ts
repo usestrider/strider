@@ -19,6 +19,7 @@ import * as HttpClientRequest from "effect/http/HttpClientRequest"
 import * as HttpServerResponse from "effect/http/HttpServerResponse"
 import * as Option from "effect/Option"
 import * as Redacted from "effect/Redacted"
+import * as Result from "effect/Result"
 import * as Scope from "effect/Scope"
 import * as SubscriptionRef from "effect/SubscriptionRef"
 import * as Deadline from "../Deadline.ts"
@@ -156,6 +157,8 @@ const keepingBrowserOwned = (
  * A paused request, changed by `change` on top of the changes before it: what the routes below see, and what
  * continuing it sends, which is only what differs from the request the browser paused, so a header added doesn't
  * resend the body. A body a change set, an empty one included, is read once, and reused while later changes keep it.
+ * A new URL with another scheme than the paused request's is never continued to, so the request continues unchanged;
+ * the routes below still see it, and one of them may fulfill it.
  * The browser's own headers stay as it paused them, and a continue leaves out `Cookie`, so the browser sends its
  * store's cookies as they are when the request goes.
  */
@@ -214,17 +217,25 @@ const changedTo = (
         ...HeaderFields.of(HeaderFields.fieldsOf(request.headers))
       }),
       body: Option.fromUndefinedOr(body),
-      decision: {
-        _tag: "Continue",
-        overrides: Option.some({
-          ...(after === before ? {} : { url: after }),
-          ...(request.method === original.method ? {} : { method: request.method }),
-          ...(withType === undefined ? {} : { headers: withType }),
-          ...(body === undefined ? {} : { body })
+      decision: new URL(after).protocol !== new URL(before).protocol
+        ? Result.fail(`its new URL, ${after}, has another scheme than the request's, ${before}`)
+        : Result.succeed({
+          _tag: "Continue",
+          overrides: Option.some({
+            ...(after === before ? {} : { url: after }),
+            ...(request.method === original.method ? {} : { method: request.method }),
+            ...(withType === undefined ? {} : { headers: withType }),
+            ...(body === undefined ? {} : { body })
+          })
         })
-      }
     }
   })
+
+/** Continuing a changed request, unless it can't be continued with its changes. */
+const continued = (changed: Model.ChangedRequest): Effect.Effect<Adapter.Decision, Undecidable> =>
+  Result.isSuccess(changed.decision)
+    ? Effect.succeed(changed.decision.success)
+    : Effect.fail(new Undecidable({ message: changed.decision.failure }))
 
 /**
  * The adapter's decision for a route's, about the request as the routes before it changed it. `continue` sends
@@ -240,9 +251,11 @@ const toAdapter = (
       case "Continue":
         return paused.phase === "auth"
           ? { _tag: "CancelAuth" }
-          : changed?.decision ?? { _tag: "Continue", overrides: Option.none() }
+          : changed === undefined
+          ? { _tag: "Continue", overrides: Option.none() }
+          : yield* continued(changed)
       case "ContinueWith": {
-        return (yield* changedTo(paused, data.change, changed)).decision
+        return yield* continued(yield* changedTo(paused, data.change, changed))
       }
       case "ContinueResponse": {
         let headers: Record<string, string> | undefined
@@ -261,7 +274,16 @@ const toAdapter = (
       }
       case "Fulfill": {
         const context = yield* Effect.context<never>()
-        const web = HttpServerResponse.toWeb(data.response, { context })
+        // A web Response can't hold a status below 200, which a browser fulfills: such a response is converted
+        // as a 200 for its headers and body, and keeps its own status and text. Any other takes the converted
+        // one's, which a raw web Response sets
+        const informational = data.response.status < 200
+        const web = HttpServerResponse.toWeb(
+          informational ? HttpServerResponse.setStatus(data.response, 200) : data.response,
+          { context }
+        )
+        const status = informational ? data.response.status : web.status
+        const statusText = informational ? data.response.statusText : web.statusText
         const headers: Record<string, string> = {}
         web.headers.forEach((value, name) => {
           if (name !== "set-cookie") headers[name] = value
@@ -269,7 +291,7 @@ const toAdapter = (
         // Several cookies in one record, a line each, which the adapters send as separate headers
         const cookies = web.headers.getSetCookie()
         if (cookies.length > 0) headers["set-cookie"] = cookies.join("\n")
-        return { _tag: "Fulfill", status: web.status, headers, body: yield* bytesOf(web) }
+        return { _tag: "Fulfill", status, statusText, headers, body: yield* bytesOf(web) }
       }
       case "Abort":
         return { _tag: "Fail", error: data.reason }

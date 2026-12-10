@@ -358,8 +358,10 @@ export interface ResponseChange {
  *
  * **Gotchas**
  *
- * A change the backend can't apply fails the decision with `Unsupported`, and the default applies: Firefox sends a new
- * URL only for a navigation that keeps its scheme and host (`interception.continueUrl`), and WebKit can't change a response it paused
+ * A new URL with another scheme than the request's, such as `file:` for an `http:` request, isn't sent: the decision
+ * fails, is logged, and the request continues unchanged, on every backend. A change the backend can't apply fails the
+ * decision with `Unsupported`, and the default applies: Firefox sends a new URL only for a navigation that keeps its
+ * scheme and host (`interception.continueUrl`), and WebKit can't change a response it paused
  * (`interception.responseHeaders`). WebKit pauses only a redirect's first hop, so a header change reaches only that hop
  * (`interception.redirects`). On Firefox, a 301, 302, 303, 307 or 308 with a `Location` that a `redirect: "manual"`
  * fetch doesn't follow looks like one it follows, so after a header change on such a request the page keeps pausing
@@ -430,6 +432,10 @@ export const continueWith: {
  *
  * The response is read whole, with its cookies as `Set-Cookie` headers. A fulfilled cross-origin response
  * needs CORS headers, as the server's would.
+ *
+ * The page reads the response's status text as given. Without one, it reads the status's standard reason phrase
+ * (`Unprocessable Content` for 422), or `Unknown` for a status with none, such as 430. Any status from 100 to
+ * 599 can be fulfilled, an informational one such as 100 included.
  *
  * **Gotchas**
  *
@@ -559,8 +565,10 @@ export const fallthrough: Effect.Effect<Decision<Phase>> = Effect.succeed(RouteD
  *
  * **Gotchas**
  *
- * A change the backend can't send makes the request continue unchanged: Firefox sends a new URL only for a navigation
- * that keeps its scheme and host (`interception.continueUrl`).
+ * A new URL with another scheme than the request's, such as `file:` for an `http:` request, reaches the routes below,
+ * and one of them can fulfill or abort it, but it is never continued to: `Route.continue` and the default send the
+ * request on unchanged, on every backend. A change the backend can't send makes the request continue unchanged too:
+ * Firefox sends a new URL only for a navigation that keeps its scheme and host (`interception.continueUrl`).
  *
  * **Example** (Tagging requests for the routes below)
  *
