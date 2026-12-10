@@ -22,8 +22,9 @@ import * as Generated from "./internal/deviceDescriptors.ts"
  * has a touch screen. Chrome's user agents carry the version of the Chromium Strider is tested with, in its reduced
  * form (`Chrome/155.0.0.0`). `clientHints` is present for each device DevTools gives user-agent client hints, which
  * only Chromium applies: Firefox and WebKit refuse such a descriptor, as they already refuse its mobile viewport or
- * touch. DevTools' screen size, safe-area insets, and a dual-screen device's spanned mode aren't part of a
- * descriptor.
+ * touch, and still refuse it, naming `emulation.clientHints`, when its touch and viewport are overridden; leave
+ * `clientHints` out to apply the rest there. DevTools' screen size, safe-area insets, and a dual-screen device's
+ * spanned mode aren't part of a descriptor.
  *
  * **Example** (Reading a device's size)
  *

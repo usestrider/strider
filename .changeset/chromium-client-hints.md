@@ -1,5 +1,5 @@
 ---
-"@usestrider/browser": patch
+"@usestrider/browser": minor
 ---
 
 `Emulation.clientHints` sets the user-agent client hints that describe an emulated `userAgent`: platform, platform
@@ -17,3 +17,9 @@ A `userAgent` alone still sends no client hints on Chromium: none are derived fr
 On Chromium, a context with a locale and no user agent, or one whose last user-agent override was removed, sent no
 client hints: Strider sent Chromium's default user agent as an override, which drops them. It now clears the
 user-agent override instead, so Chromium's own user agent and client hints apply, with the locale's `Accept-Language`.
+
+This breaks a call on Firefox and stock WebKit that spreads a device descriptor that now carries `clientHints` and
+overrides its touch and viewport, such as
+`emulate({ ...Device.descriptors["Pixel 7"], touch: false, viewport: { width: 412, height: 915 } })`: it was
+accepted, and is now refused with `Unsupported` (`emulation.clientHints`). To keep applying the rest there, leave
+`clientHints` out: `const { clientHints, ...rest } = Device.descriptors["Pixel 7"]`, then `emulate({ ...rest, … })`.
