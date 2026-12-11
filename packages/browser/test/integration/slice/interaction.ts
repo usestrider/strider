@@ -44,7 +44,7 @@ import * as InternalOperation from "../../../src/internal/operation.ts"
 import * as Reason from "../../../src/Reason.ts"
 import { site } from "../adapter/harness.ts"
 import { type LinkGeometry, wrappedLinkHtml, wrappedLinks } from "../wrappedLinks.ts"
-import { fullySupports, pointerQuantization, supports } from "./capabilities.ts"
+import { fullySupports, listboxOptionsVisible, pointerQuantization, supports } from "./capabilities.ts"
 import * as SharedContext from "./sharedContext.ts"
 import { newPage } from "./sharedContext.ts"
 
@@ -4372,13 +4372,17 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
       }
 
       // Option and treeitem are checkable with no aria-checked: check clicks, then requires aria-checked="true"
-      for (const kind of ["option", "treeitem"] as const) {
+      for (const kind of ["option", "treeitem", "native option"] as const) {
         it.effect(
           `clicks ${kind} for check and fails StateUnchanged when only its selection changes`,
           () =>
             Effect.gen(function*() {
               const { url } = yield* fixture(() =>
-                `<div id="target" role="${kind}" aria-selected="false" onclick="this.setAttribute('aria-selected', 'true')">Item</div><script>document.body.dataset.events = '0';
+                `${
+                  kind === "native option"
+                    ? `<select id="selection" size="2"><option value="a" selected>First</option><option id="target" value="b">Second</option></select>`
+                    : `<div id="target" role="${kind}" aria-selected="false" onclick="this.setAttribute('aria-selected', 'true')">Item</div>`
+                }<script>document.body.dataset.events = '0';
                   document.addEventListener('click', () => { document.body.dataset.events = String(Number(document.body.dataset.events) + 1) }, true)</script>`
               )
               yield* Effect.scoped(Effect.gen(function*() {
@@ -4390,9 +4394,15 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
                 // Already unchecked, so uncheck sends no input
                 yield* target.uncheck()
                 assert.deepStrictEqual(yield* page.locator("body").readAttribute("data-events"), Option.some("0"))
+                const native = kind === "native option"
+                if (native) assert.strictEqual(yield* page.locator("#selection").readValue, "a")
+                // An option in a listbox select has no box of its own in stock WebKit, so check can't reach its click
+                if (native && !listboxOptionsVisible[name]) return
                 const failure = yield* target.check().pipe(Deadline.within("1 second"), Effect.flip)
                 assert(Locator.isLocatorError(failure) && failure.reason._tag === "StateUnchanged", String(failure))
                 assert.deepStrictEqual(yield* page.locator("body").readAttribute("data-events"), Option.some("1"))
+                // The click selects a native option before check finds it still unchecked
+                if (native) assert.strictEqual(yield* page.locator("#selection").readValue, "b")
               }))
             }),
           timeout
