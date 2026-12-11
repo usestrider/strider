@@ -2033,7 +2033,7 @@ export interface Locator extends ReadonlyLocator {
    * **Details**
    *
    * A key is a UI Events `key` value (`"Enter"`, `"a"`, `"ArrowDown"`), one character, or a key's UI Events `code`
-   * (`"ControlRight"`, `"Numpad1"`, `"KeyW"`), as `Keyboard.Key` describes; anything else fails with `InvalidInput`. `modifiers` are exactly the press's, replacing the modifiers held for it, and Shift turns `"a"` into `"A"`.
+   * (`"ControlRight"`, `"Numpad1"`, `"KeyW"`), as `Keyboard.Key` describes; anything else fails with `InvalidInput`. `modifiers` are exactly the press's, replacing the modifiers held for it, though a character its layout types with Shift, such as `"A"`, still gets Shift; Shift turns `"a"` into `"A"`.
    *
    * **Example** (Submitting a search with Enter)
    *

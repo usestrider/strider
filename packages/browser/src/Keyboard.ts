@@ -134,7 +134,8 @@ export type Layout = "us" | "uk" | "de" | "fr" | "es" | "it"
 export interface PressOptions {
   /**
    * The modifiers the press has: exactly these, replacing the ones held, which are released before it and pressed
-   * again after. Leave it out to carry the modifiers held; `[]` has none, even while Shift is held.
+   * again after. Leave it out to carry the modifiers held; `[]` has none, even while Shift is held. A character its
+   * layout types with Shift, such as `"A"`, still gets Shift.
    *
    * @default the modifiers held
    */

@@ -2376,9 +2376,11 @@ https URL's cookie open to http requests and loses `SameSite=None` cookies diffe
 An action's `modifiers` are exactly its gesture's modifiers: the held modifier keys the list leaves out are released
 before the gesture and pressed again after, by the side held, and the listed ones not held are pressed and released
 around it. Leaving `modifiers` out carries what is held, so a click while Shift is held is still a Shift-click, but
-`click({ modifiers: [] })` is a plain one. This matches Playwright, and it is the only way to make a plain gesture
-during a hold without releasing the hold. A dispatch that fails presses the lifted keys again before the next gesture,
-or leaves the page's input state unknown, as a failed release does. It applies to every action that takes
+`click({ modifiers: [] })` is a plain one; a character its layout types with Shift still gets Shift. This matches
+Playwright, and it is the only way to make a plain gesture during a hold without releasing the hold. A dispatch that
+fails, or whose deadline passes, starts pressing the lifted keys again at once, apart from its deadline, and the next
+gesture waits for that; if it can't, the page's input state is unknown, as after a failed release. Unlike
+Playwright's, the restore runs on failure too. It applies to every action that takes
 `modifiers`, presses and hovers included, so the option means one thing everywhere. Rejected: additive modifiers,
 where a list only adds to what is held and `[]` means the same as leaving it out, which keeps a hold's key events to
 the ones asked for but leaves no plain gesture during a hold.
