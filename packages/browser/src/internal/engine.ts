@@ -1591,14 +1591,18 @@ export function engine(render: (root: SnapNode) => string) {
   ])
   const presentationConflict = (element: Element, implicit: string | null): boolean => {
     if (focusable(element)) return true
+    // An implicit generic role is HTML-AAM's fallback for an element with no role of its own, so the naming
+    // exceptions, which are for the role, don't apply to it.
+    const role = implicit === "generic" ? "" : implicit ?? ""
     // One attribute snapshot avoids probing every possible global property on every presentation candidate.
     for (const attribute of dom.getAttributeNames(element)) {
       if (GLOBAL_ARIA.has(attribute)) return true
       if (
         (attribute === "aria-label" || attribute === "aria-labelledby") &&
-        !PRESENTATION_NAME_PROHIBITED.has(implicit ?? "")
+        !PRESENTATION_NAME_PROHIBITED.has(role)
       ) return true
-      if (attribute === "aria-roledescription" && implicit !== "generic") return true
+      // Only an explicit generic role prohibits aria-roledescription, and a presentation candidate has none.
+      if (attribute === "aria-roledescription") return true
     }
     return false
   }
@@ -1792,15 +1796,18 @@ export function engine(render: (root: SnapNode) => string) {
   }
 
   const roleCache = new Map<Element, string | null>()
+  /** The first role token of the `role` attribute that is a known role. */
+  const explicitRole = (element: Element): string | null => {
+    for (const token of (dom.getAttribute(element, "role") ?? "").split(/\s+/)) {
+      if (KNOWN_ROLES.has(token)) return token
+    }
+    return null
+  }
+
   /** Shared role computation, including ARIA presentation conflict resolution and required-child inheritance. */
   const roleOf = (element: Element): string | null => {
     if (roleCache.has(element)) return roleCache.get(element)!
-    let explicit: string | null = null
-    for (const token of (dom.getAttribute(element, "role") ?? "").split(/\s+/)) {
-      if (!KNOWN_ROLES.has(token)) continue
-      explicit = token
-      break
-    }
+    const explicit = explicitRole(element)
     let role = explicit
     if (explicit === null || explicit === "none" || explicit === "presentation") {
       const implicit = implicitRole(element)
@@ -2395,6 +2402,14 @@ export function engine(render: (root: SnapNode) => string) {
   const hiddenNameCache = new Map<Element, string>()
   const descriptionCache = new Map<Element, string>()
   const hiddenDescriptionCache = new Map<Element, string>()
+  /**
+   * Whether an element's role prohibits it a name of its own. Only an explicit `generic` does: the implicit one is
+   * HTML-AAM's fallback for an element with no role, such as a bare `a`, a `div` or an unknown role token, whose
+   * `aria-label`, `aria-labelledby` and `title` the browsers keep.
+   */
+  const prohibitsName = (element: Element, role: string | null): boolean =>
+    role !== null && NAME_PROHIBITED.has(role) && (role !== "generic" || explicitRole(element) === "generic")
+
   /** An element's accessible name, as a flat string. With `includeHidden`, hidden descendants count too. */
   const accessibleName = (element: Element, includeHidden: boolean): string => {
     const cache = includeHidden ? hiddenNameCache : nameCache
@@ -2407,7 +2422,7 @@ export function engine(render: (root: SnapNode) => string) {
     let name: string
     try {
       // This restriction is on the root, not on descendants or references contributing to another element's name.
-      name = role !== null && NAME_PROHIBITED.has(role) ? "" : flatString(
+      name = prohibitsName(element, role) ? "" : flatString(
         nameOfElement(element, {
           visited: new Set(),
           labelledBy: false,
