@@ -442,8 +442,9 @@ export const evaluate = Effect.fnUntraced(function*(
       if (reply.wasThrown === true) {
         const thrown = reply.result
         const text = thrown.description ?? Kit.textOf(thrown)
-        // The reply has no frames: an Error's stack is its own `stack` property, read only on a throw. A failed read
-        // leaves the stack out, not the error
+        // The reply has no frames: an Error's stack is its own `stack` property, read only on a throw. A read the
+        // browser refused, or whose realm went, leaves the stack out, not the error; one that got no reply, as when
+        // the operation's deadline passed, fails the evaluation
         const jscStack = thrown.subtype === "error" && thrown.objectId !== undefined
           ? yield* Runtime.callFunctionOn({
             objectId: thrown.objectId,
@@ -455,7 +456,10 @@ export const evaluate = Effect.fnUntraced(function*(
             Effect.map((read) =>
               read.wasThrown !== true && typeof read.result.value === "string" ? read.result.value : undefined
             ),
-            Effect.orElseSucceed(() => undefined)
+            Effect.catchIf(
+              (error) => !(error.reason._tag === "Protocol" && error.reason.error.reason._tag === "NoReply"),
+              () => Effect.succeed(undefined)
+            )
           )
           : undefined
         const frames = jscStack === undefined ? [] : ownFrames(jscStack)
