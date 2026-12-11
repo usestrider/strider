@@ -68,7 +68,10 @@ describe("native trace video", () => {
         const errors = events.filter((event) => event.type === "console" && event.messageType === "error")
         assert.strictEqual(errors.length, 1)
         assert.include(errors[0].text, "failed during stop")
-        assert.include(errors[0].text, "The recording ended before receiving a frame; no writer was started")
+        assert.include(
+          errors[0].text,
+          "The recording ended before receiving a frame, and none arrived within 20ms; no writer was started"
+        )
       }
     })))
 
