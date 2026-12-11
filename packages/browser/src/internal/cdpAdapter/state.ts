@@ -431,7 +431,7 @@ export type ObligationEntry =
     readonly id: Adapter.ObligationId
     readonly target: TargetEntry
     readonly document: DocumentEntry | undefined
-    readonly backendNodeId: number | undefined
+    readonly backendNodeId: number
   }
 
 export interface DownloadEntry {
