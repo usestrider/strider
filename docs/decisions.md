@@ -1654,9 +1654,15 @@ redirect hops was rejected because attribution must remain correct.
 
 ## Context proxy routing and authentication
 
-Route a context through an HTTP proxy at its creation, leaving omitted proxy settings unchanged and keeping
-loopback destinations direct. Link-local destinations go through the proxy like any other: Chromium, whose
-implicit direct rules cover them too, gets `<-loopback>` and an explicit loopback list. A launch's default context takes its proxy as the whole browser's (Chromium's command
+Route a context through an HTTP proxy at its creation, leaving omitted proxy settings unchanged. Loopback
+(`localhost`, `*.localhost`, `127.0.0.1`, and `::1`) and link-local destinations go through the proxy like any
+other, and only the context's `bypass` entries go direct, because a bypass the caller didn't write puts local test
+traffic outside the capture and egress control a test relies on a proxy for. Chromium gets `<-loopback>`, which
+lifts its implicit direct rules; a launched Firefox's profile lets a proxy carry loopback; stock WebKit's process
+environment lists only the bypass entries and its own inspector address, which the browser reaches through the same
+resolver. An attached Firefox carries loopback only if its own profile allows it, which a connection can't change.
+Rejected: keeping loopback direct, as each browser does by default, and a `bypassLoopback` flag, which would be a
+second way to say what a `bypass` entry already says. A launch's default context takes its proxy as the whole browser's (Chromium's command
 line, the Firefox session's capability, stock WebKit's first process), because the default context exists before any
 context option could reach it; Chromium and Firefox would give that proxy to every later context, so a context
 created without one is set explicitly to go direct rather than inherit a setting it never asked for. Rejected: a
