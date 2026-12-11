@@ -1192,7 +1192,8 @@ export interface ReadonlyLocator
  * `display: contents` has no box, so it needs a visible child element or visible text instead. Pointer actions
  * also check that the point receives input. Non-pointer actions do not hit-test: `fill` and `clear` check enabled,
  * editable, and not inert; `focus`, `press`, and `pressSequentially` check not inert; `blur` has no checks by default; `selectOption` checks enabled;
- * `selectText` checks only visibility; `scrollIntoView` checks stability. `setInputFiles` runs no readiness checks.
+ * `selectText` checks only visibility; `scrollIntoView` checks stability, and waits for the element to have a box.
+ * `setInputFiles` runs no readiness checks.
  *
  * **Gotchas**
  *
@@ -1895,7 +1896,12 @@ export interface Locator extends ReadonlyLocator {
    */
   uncheck(options?: PointerOptions | undefined): ActionEffect
   /**
-   * Focuses the one match, from an isolated world of Strider's. Checks: visible, notInert.
+   * Focuses the one match, from an isolated world of Strider's. Checks: notInert.
+   *
+   * **Details**
+   *
+   * An element with no size, such as an empty `tabindex` element, is focused too; pass `checks: { visible: true }`
+   * to wait until it can be seen.
    *
    * **Example** (Focusing the search field)
    *
@@ -1960,7 +1966,13 @@ export interface Locator extends ReadonlyLocator {
    */
   clear(options?: ActionOptions | undefined): ActionEffect
   /**
-   * Scrolls the one match into view, from an isolated world of Strider's. Checks: visible, stable.
+   * Scrolls the one match into view, from an isolated world of Strider's. Checks: stable.
+   *
+   * **Details**
+   *
+   * An element with `visibility: hidden` or no height is scrolled to. One with no box at all, such as one under
+   * `display: none`, has nowhere to scroll to, so the action waits for it to get one, whatever its `checks`, and
+   * times out with "The element isn't visible".
    *
    * **Example** (Scrolling to the footer)
    *
@@ -2025,7 +2037,7 @@ export interface Locator extends ReadonlyLocator {
    */
   fill(value: string | Redacted.Redacted<string>, options?: ActionOptions | undefined): ActionEffect
   /**
-   * Focuses the one match and presses one key. Checks: visible, notInert.
+   * Focuses the one match and presses one key. Checks: notInert.
    *
    * **Details**
    *
@@ -2048,7 +2060,7 @@ export interface Locator extends ReadonlyLocator {
    */
   press(key: Keyboard.Key | string, options?: PressOptions | undefined): ActionEffect
   /**
-   * Focuses the one match and types text one key at a time. Checks: visible, notInert.
+   * Focuses the one match and types text one key at a time. Checks: notInert.
    *
    * **Details**
    *
