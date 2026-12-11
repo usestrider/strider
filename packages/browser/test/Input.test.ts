@@ -708,3 +708,23 @@ it("does not restore a released modifier through another pending key's flags", (
   // What is owed is built into events when sent, from the keys held then
   assert.isTrue(Input.owedEvents(state, remaining).every((event) => !("modifiers" in event) || !event.modifiers.shift))
 })
+
+for (const remainingCode of ["ShiftRight", "ShiftLeft"] as const) {
+  it.effect(`keeps ${remainingCode} held when retrying another hold's failed release`, () =>
+    Effect.gen(function*() {
+      const state = Input.make()
+      const released = Keys.definition("ShiftLeft")!
+      const remaining = Keys.definition(remainingCode)!
+      state.keys.push(released, remaining)
+      const attempted = Input.keyUp(state, released)
+      assert(attempted._tag === "Key" && attempted.modifiers.shift)
+      // A held release forgets only its own acquisition before sending the keyup.
+      state.keys.splice(0, 1)
+      Input.owe(state, "failed ShiftLeft release", Input.owing([attempted]))
+      const sent: Array<ReadonlyArray<Adapter.InputEvent>> = []
+      const unknown = yield* Input.recover(state, (events) => Effect.sync(() => void sent.push(events)))
+      assert.isTrue(Option.isNone(unknown))
+      assert.deepStrictEqual(sent, [[attempted]])
+      assert.deepStrictEqual(state.keys, [remaining])
+    }))
+}
