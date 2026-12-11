@@ -1193,6 +1193,8 @@ export const make = Effect.fnUntraced(function*(options: {
             _tag: "Finished",
             transferBytes: fact.transferBytes,
             bodyBytes: fact.bodyBytes,
+            requestHeadersBytes: fact.requestHeadersBytes,
+            responseHeadersBytes: fact.responseHeadersBytes,
             at: fact.at,
             httpVersion: Option.fromUndefinedOr(fact.httpVersion),
             serverAddress: Option.fromUndefinedOr(fact.serverAddress),
@@ -1201,7 +1203,14 @@ export const make = Effect.fnUntraced(function*(options: {
           return
         }
         case "RequestFailed": {
-          endHop(fact.hop, { _tag: "Failed", error: fact.error, canceled: fact.canceled, at: fact.at })
+          endHop(fact.hop, {
+            _tag: "Failed",
+            error: fact.error,
+            requestHeadersBytes: fact.requestHeadersBytes,
+            responseHeadersBytes: fact.responseHeadersBytes,
+            canceled: fact.canceled,
+            at: fact.at
+          })
           return
         }
         case "ConsoleMessage": {
@@ -1401,6 +1410,8 @@ export const make = Effect.fnUntraced(function*(options: {
         Effect.succeed({
           _tag: "Failed",
           error: "connection lost",
+          requestHeadersBytes: Option.none(),
+          responseHeadersBytes: Option.none(),
           connectionLost: true,
           canceled: false,
           at: Adapter.now()

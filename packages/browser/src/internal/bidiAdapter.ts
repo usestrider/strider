@@ -74,7 +74,7 @@ export const capabilities = (
       entry("network.sizes", "partial", [
         "context opt-in; native counts only; ambiguous cache and redirect evidence unavailable"
       ]),
-      entry("network.sizes.request", "unsupported", ["no proven native sent-byte counts"]),
+      entry("network.sizes.request", "partial", ["sent header bytes only; no proven native sent body counts"]),
       entry("browser.close", "supported"),
       entry("network.sizes.responseHeaders", "supported"),
       entry("network.sizes.responseBody", "supported"),
@@ -97,7 +97,7 @@ export const capabilities = (
         "a loopback proxy per context, which forwards plain HTTP unchanged; needs a launched Firefox; not with proxy"
       ]),
       entry("userContexts.proxy", "supported", [
-        "http, socks5 and socks4 endpoints for HTTP, HTTPS and WebSocket destinations; .domain bypass matches subdomains only; loopback stays direct, link-local goes through the proxy"
+        "http, socks5 and socks4 endpoints for HTTP, HTTPS and WebSocket destinations; .domain bypass matches subdomains only; loopback and link-local go through the proxy, except loopback on an attached Firefox whose profile doesn't set network.proxy.allow_hijacking_localhost"
       ]),
       entry("userContexts.proxy.socks4", "supported", ["names are resolved at the proxy (SOCKS4a)"]),
       entry("userContexts.proxy.https", "unsupported", ["BiDi proxy settings have no TLS connection to the proxy"]),

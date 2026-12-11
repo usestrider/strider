@@ -37,6 +37,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         const previous = request.finished
         request.finished = Deferred.makeUnsafe()
         request.terminalRedirect = false
+        request.headerBytes = Sizes.noHeaders
         request.fulfilled = false
         request.redirects = params.redirectCount
         request.hop = state.ids.hop(request.id, request.redirects)
@@ -76,6 +77,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           finished: Deferred.makeUnsafe(),
           terminalRedirect: false,
           fulfilled: false,
+          headerBytes: Sizes.noHeaders,
           bodySizes: []
         }
         request.bodySizes[params.redirectCount] = data.bodySize
@@ -124,12 +126,11 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         }
         return
       }
+      const started = Sizes.bidi(params.response, params.request.headersSize, false)
+      // Kept whether or not the context collects sizes, for a HAR's entry should the hop fail
+      request.headerBytes = request.fulfilled ? Sizes.noHeaders : Sizes.headerBytes(started)
       if (request.navigable?.context.requestSizes && !request.fulfilled) {
-        state.buffer.emit({
-          _tag: "HopSizes",
-          hop: state.ids.hop(request.id, params.redirectCount),
-          sizes: Sizes.bidi(params.response, false)
-        })
+        state.buffer.emit({ _tag: "HopSizes", hop: state.ids.hop(request.id, params.redirectCount), sizes: started })
       }
       if (request.navigable?.context.requestTiming) {
         state.buffer.emit({ _tag: "HopTiming", hop: request.hop, timing: Timing.bidi(params.request.timings, false) })
@@ -166,7 +167,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         state.buffer.emit({
           _tag: "HopSizes",
           hop: state.ids.hop(request.id, params.redirectCount),
-          sizes: Sizes.bidi(params.response, true)
+          sizes: Sizes.bidi(params.response, params.request.headersSize, true)
         })
       }
       if (request.navigable?.context.requestTiming) {
@@ -176,7 +177,9 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         _tag: "RequestFinished",
         hop: request.hop,
         // A response a route fulfilled has no transfer to count
-        ...(request.fulfilled ? Sizes.unknown : Sizes.transferred(Sizes.bidi(params.response, true))),
+        ...(request.fulfilled
+          ? Sizes.unknown
+          : Sizes.transferred(Sizes.bidi(params.response, params.request.headersSize, true))),
         at: Adapter.now()
       })
       // Completion belongs to this hop, including a terminal 3xx without a followed redirect.
@@ -198,6 +201,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         _tag: "RequestFailed",
         hop: request.hop,
         error: params.errorText,
+        ...request.headerBytes,
         canceled: params.errorText.includes("ABORTED"),
         at: Adapter.now()
       })

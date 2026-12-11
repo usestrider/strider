@@ -3020,6 +3020,28 @@ export const engine = (backend: Backend) =>
             assert.deepStrictEqual(namesOf(yield* send(marked)), ["Go"])
           }), timeout)
 
+        it.effect("an implicit generic role takes an author's name, and an explicit one doesn't", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<span id="label">Labelled</span><a data-t aria-label="Label"></a><a data-t title="Title"></a><a data-t aria-labelledby="label"></a>
+<div data-t role="associationlist" aria-label="Unknown"></div><div data-t role="generic" aria-label="Explicit"></div><div data-t>text</div>
+<div data-t role="none" aria-label="Conflict"></div><div data-t role="none" aria-roledescription="thing"></div>`
+            )
+            const response = yield* send(marked)
+            assert(response._tag === "Roles", JSON.stringify(response))
+            assert.deepStrictEqual(response.roles.map((each) => [each.role, each.name]), [
+              ["generic", "Label"],
+              ["generic", "Title"],
+              ["generic", "Labelled"],
+              ["generic", "Unknown"],
+              ["generic", ""],
+              ["generic", ""],
+              ["generic", "Conflict"],
+              ["generic", ""]
+            ])
+          }), timeout)
+
         it.effect("an element that lists itself in aria-labelledby gives its own label there", () =>
           Effect.gen(function*() {
             const { send } = yield* open(
