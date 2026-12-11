@@ -284,8 +284,8 @@ export const Screencast: Capability<ScreencastControl> = make("Screencast")
  * for a started writer to finish, for up to `Deadline.DefaultBudget` (30 seconds unless set) on the browser
  * clock, as read when the capability is acquired: wrap the acquisition in `Deadline.withDefaultBudget` to give a
  * slow encoder longer. A recording closed before its first image, as of a static page, still writes a file: it
- * takes the page's picture within the same budget, and fails with `BackendFailure` only when none arrives in time or
- * the page closed first.
+ * takes the page's picture within the same budget, shown from start to stop. It fails with `BackendFailure` when
+ * none arrives in time or the page closed first, and a capture that fails keeps its error.
  *
  * **Gotchas**
  *

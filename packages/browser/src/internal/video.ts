@@ -26,8 +26,11 @@ export interface Source {
   readonly frames: Stream.Stream<Delivery, Adapter.AdapterError>
   /** Observed independently of pulls, including when a writer blocks. */
   readonly ended: Effect.Effect<void, Adapter.AdapterError>
-  /** A picture of the page now, for a recording that ends before `frames` sent one; without it, `frames` is awaited. */
-  readonly still?: Effect.Effect<VideoWriter.Frame, Adapter.AdapterError> | undefined
+  /**
+   * A picture of the page now, for a recording that ends before `frames` sent one, or `undefined` when the source
+   * has ended; without it, `frames` is awaited.
+   */
+  readonly still?: Effect.Effect<VideoWriter.Frame | undefined, Adapter.AdapterError> | undefined
 }
 
 export const record = Effect.fnUntraced(function*(
@@ -74,7 +77,10 @@ export const record = Effect.fnUntraced(function*(
   let latest: VideoWriter.Frame | undefined
   const deliver = Effect.fnUntraced(function*(delivery: Delivery) {
     const accepted = Deferred.makeUnsafe<void>()
-    latest = { ...delivery.frame, at: Math.max(latest?.at ?? 0, delivery.frame.at - started) }
+    const at = Math.max(latest?.at ?? 0, delivery.frame.at - started)
+    // An image obtained after the recording stopped, while waiting for its first, shows the page at stop: the
+    // capture's latency is not recording time.
+    latest = { ...delivery.frame, at: stopping ? Math.min(at, stopped - started) : at }
     yield* Queue.offer(input, {
       frame: latest,
       accept: delivery.take.pipe(Effect.andThen(Deferred.succeed(accepted, undefined)), Effect.asVoid)
@@ -185,7 +191,13 @@ export const record = Effect.fnUntraced(function*(
       if (still !== undefined && latest === undefined) {
         yield* still.pipe(
           Effect.flatMap((frame) =>
-            Effect.suspend(() => latest === undefined ? deliver({ frame, take: Effect.void }) : Effect.void)
+            Effect.suspend(() =>
+              frame === undefined
+                ? Effect.sync(() => Deferred.doneUnsafe(first, Effect.succeed(undefined)))
+                : latest === undefined
+                ? deliver({ frame, take: Effect.void })
+                : Effect.void
+            )
           ),
           Effect.catch((error) => Effect.sync(() => Deferred.doneUnsafe(first, Effect.fail(error)))),
           Operation.detached,

@@ -686,13 +686,17 @@ export const video = Effect.fnUntraced(
           ended: Deferred.await(owners.termination),
           // A page that has painted and is static sends no screencast frame until it repaints: its viewport now.
           still: Effect.gen(function*() {
-            const current = yield* pageOf(state, id)
             const clock = yield* BrowserClock.CurrentClock
-            const { data } = yield* Kit.protocol(
+            const reply = yield* Kit.protocol(
               Page.captureScreenshot({ format: "jpeg", quality: 90, fromSurface: true }).pipe(
-                Protocol.on(current.target.session)
+                Protocol.on(page.target.session)
               )
+            ).pipe(
+              // A page that closes during the capture ends the source, as it ends the frames
+              Effect.catch((error) => normalSourceEnd(error) ? Effect.succeed(undefined) : Effect.fail(error))
             )
+            if (reply === undefined) return undefined
+            const { data } = reply
             const jpeg = yield* Kit.decodeBase64(data, "Page.captureScreenshot")
             return { at: clock.now(), format: "jpeg" as const, data: jpeg, ...Adapter.jpegSize(jpeg) }
           })
