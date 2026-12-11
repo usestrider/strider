@@ -34,6 +34,7 @@ const setup = Effect.fnUntraced(function*() {
       hop: hop as NetworkRequest.HopId,
       method: "GET",
       url: "https://example.com/repeated" as Url.Url,
+      headerFields: [],
       headers: Headers.empty,
       resourceType: "document",
       cause: Option.none(),
@@ -83,6 +84,7 @@ describe("Scoped redirect evidence", () => {
           httpVersion: Option.none(),
           serverAddress: Option.none(),
           securityDetails: Option.none(),
+          headerFields: [],
           headers: Headers.empty,
           servedBy: "network",
           at: request.at
@@ -172,6 +174,7 @@ describe("Scoped redirect evidence", () => {
           httpVersion: Option.none(),
           serverAddress: Option.none(),
           securityDetails: Option.none(),
+          headerFields: [],
           headers: Headers.fromInput({ location: "/next" }),
           servedBy: "network",
           at: first.at
@@ -221,6 +224,7 @@ describe("Scoped redirect evidence", () => {
             httpVersion: Option.none(),
             serverAddress: Option.none(),
             securityDetails: Option.none(),
+            headerFields: [],
             headers: Headers.empty,
             servedBy: "network",
             at: first.at
@@ -281,6 +285,7 @@ describe("Scoped redirect evidence", () => {
           httpVersion: Option.none(),
           serverAddress: Option.none(),
           securityDetails: Option.none(),
+          headerFields: [],
           headers: Headers.empty,
           servedBy: "network",
           at: request.at

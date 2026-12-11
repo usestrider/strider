@@ -24,8 +24,8 @@ const exportCsv = Effect.fn("exportCsv")(function*(page: Page.Page) {
 })
 ```
 
-Subscribing after the click is a race. If the download came first, the wait times out with a hint: "a download
-came 12 ms before Download.next subscribed; call Download.next before the action that causes it".
+Subscribing after the click is a race. If the download came first, the wait times out with a hint: "waited for a
+download; a download came 12 ms before Download.next subscribed; call Download.next before the action that causes it".
 
 ## Next, stream, and history
 

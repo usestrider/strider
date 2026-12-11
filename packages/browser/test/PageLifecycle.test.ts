@@ -27,6 +27,7 @@ const setup = Effect.fnUntraced(function*() {
       document: document as Target.DocumentId,
       navigable: navigable as Target.NavigableId,
       url: `https://example.com/${document}` as Url.Url,
+      name: Option.none(),
       replaced: Option.none()
     } as never)
     yield* fold.sink({ _tag: "DocumentReadiness", document: document as Target.DocumentId, readiness: "interactive" })

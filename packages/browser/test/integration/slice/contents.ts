@@ -43,9 +43,16 @@ import { LocatorImpl } from "../../../src/internal/locator.ts"
 import * as Runtime from "../../../src/internal/runtime.ts"
 import * as Protocol from "../../../src/protocol/Protocol.ts"
 import { pngRegion } from "../../pngRegion.ts"
-import { site } from "../adapter/harness.ts"
+import { site, tlsSite } from "../adapter/harness.ts"
 import { animations } from "./animations.ts"
-import { consoleMethodReads, crossSiteFrameCaptured, fullySupports, status, supports } from "./capabilities.ts"
+import {
+  consoleMethodReads,
+  crossSiteFrameNamedById,
+  frameNameSource,
+  fullySupports,
+  status,
+  supports
+} from "./capabilities.ts"
 import { consoleCalls } from "./consoleCalls.ts"
 import { garbage } from "./garbage.ts"
 import { overlays } from "./overlays.ts"
@@ -381,7 +388,9 @@ export const contents = (
           const { origin, crossSite } = yield* site
           const child = fixtureUrl(crossSite, `<p id="target">old</p><script>document.designMode="on";</script>`)
           const page = yield* SharedContext.newPage
-          yield* page.goto(fixtureUrl(origin, `<input id="other" value="other"><iframe src="${child}"></iframe>`))
+          yield* page.goto(fixtureUrl(origin, `<input id="other" value="other"><iframe src="${child}"></iframe>`), {
+            waitUntil: "load"
+          })
           yield* page.activate
           const target = page.frame(page.locator("iframe")).locator("#target")
           assert(target instanceof LocatorImpl)
@@ -2078,15 +2087,18 @@ export const contents = (
               ))
             )
             assert.strictEqual((rejected as unknown as Page.PageError).reason._tag, "EvaluationThrown")
+            // A function inside an object argument is refused, not left out
             const argument = reasonOf(
-              yield* Effect.exit(evaluate((value: unknown) =>
-                value, {
-                fn: () =>
-                  1,
-                nested: [Symbol("s")]
+              yield* Effect.exit(evaluate((value: { readonly cb: () => number }) =>
+                value.cb(), {
+                cb: () =>
+                  1
               }))
             )
-            assert.deepInclude((argument as unknown as Page.PageError).reason, { _tag: "NotSerializable" })
+            assert.deepInclude((argument as unknown as Page.PageError).reason, {
+              _tag: "NotSerializable",
+              path: "args[0].cb"
+            })
             const node = reasonOf(
               yield* Effect.exit(evaluate(() =>
                 document.body as unknown
@@ -2094,6 +2106,89 @@ export const contents = (
             )
             const nodeReason = (node as unknown as Page.PageError).reason
             assert.strictEqual(nodeReason._tag, "NotSerializable")
+          }))
+        }), timeout)
+
+      it.effect("a handle inside an object argument crosses as itself", () =>
+        Effect.gen(function*() {
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            const handle = yield* page.evaluateHandleInMainWorld(() => {
+              const x = { y: 1 }
+              Reflect.set(window, "x", x)
+              return x
+            })
+            assert.isTrue(
+              yield* page.evaluateInMainWorld(
+                (arg: { readonly foo: unknown }) =>
+                  arg.foo === Reflect.get(window, "x"),
+                { foo: handle }
+              )
+            )
+          }))
+        }), timeout)
+
+      it.effect("a handle inside an array argument crosses as itself", () =>
+        Effect.gen(function*() {
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            const handle = yield* page.evaluateHandleInMainWorld(() => {
+              const x = { y: 1 }
+              Reflect.set(window, "x", x)
+              return x
+            })
+            assert.isTrue(
+              yield* page.evaluateInMainWorld(
+                (arg: ReadonlyArray<unknown>) =>
+                  arg[0] === Reflect.get(window, "x"),
+                [handle]
+              )
+            )
+          }))
+        }), timeout)
+
+      it.effect("a handle two levels inside an argument crosses as itself", () =>
+        Effect.gen(function*() {
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            const handle = yield* page.evaluateHandleInMainWorld(() => {
+              const x = { y: 1 }
+              Reflect.set(window, "x", x)
+              return x
+            })
+            assert.isTrue(
+              yield* page.evaluateInMainWorld(
+                (arg: { readonly a1: { readonly foo: unknown } }) =>
+                  arg.a1.foo === Reflect.get(window, "x"),
+                { a1: { foo: handle } }
+              )
+            )
+          }))
+        }), timeout)
+
+      it.effect("a handle from another realm inside an argument fails at its own path", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            const inner = fixtureUrl(origin, "<p>inner</p>")
+            yield* page.goto(fixtureUrl(origin, `<iframe src="${inner}"></iframe>`), { waitUntil: "load" })
+            const tree = yield* page.frames.waitFor((tree) =>
+              tree.children.length === 1 && tree.children[0]!.url === inner
+            )
+            const frame = yield* page.frameById(tree.children[0]!.id)
+            const handle = yield* page.evaluateHandleInMainWorld(() => ({ y: 1 }))
+            const failure = reasonOf(
+              yield* Effect.exit(frame.evaluateInMainWorld((arg: { readonly foo: unknown }) =>
+                arg.foo !== undefined, {
+                foo: handle
+              }))
+            ) as unknown as Page.PageError
+            assert.deepInclude(failure.reason, {
+              _tag: "NotSerializable",
+              path: "args[0].foo",
+              hint: "A handle crosses only into its own realm; read its value, or evaluate in the handle's realm"
+            })
           }))
         }), timeout)
 
@@ -2377,9 +2472,7 @@ export const contents = (
               ),
               [1, 0]
             )
-            const primitive = yield* page.evaluateHandleInMainWorld(() =>
-              7
-            )
+            const primitive = yield* page.evaluateHandleInMainWorld(() => 7)
             assert.strictEqual((yield* primitive.properties).size, 0)
             yield* data.release
             const released = yield* Effect.exit(Effect.scoped(data.properties))
@@ -2426,9 +2519,7 @@ export const contents = (
             // Without isolated worlds the call itself is refused before its arguments are
             assert.strictEqual(crossed?.reason?._tag, worlds ? "NotSerializable" : "Unsupported")
             // The preview comes from the call that made the handle
-            const number = yield* page.evaluateHandleInMainWorld(() =>
-              42
-            )
+            const number = yield* page.evaluateHandleInMainWorld(() => 42)
             assert.strictEqual(String(number), `JSHandle(${number.realm} 42)`)
             const text = yield* page.evaluateHandleInMainWorld(() => "hi")
             assert.strictEqual(String(text), `JSHandle(${text.realm} "hi")`)
@@ -3471,7 +3562,8 @@ export const contents = (
               fixtureUrl(
                 origin,
                 `<button autofocus>Stay</button><label>Entry<input required></label><label>Disabled<input required disabled></label><label>Readonly<input required readonly></label><output>0</output><script>document.addEventListener("invalid", () => { document.querySelector("output").textContent = String(Number(document.querySelector("output").textContent) + 1) }, true)</script>`
-              )
+              ),
+              { waitUntil: "load" }
             )
             yield* page.getByRole("button", { name: "Stay" }).focus()
             yield* page.evaluateInMainWorld(() =>
@@ -4122,6 +4214,163 @@ export const contents = (
           }))
         }), timeout)
 
+      it.effect("encloses an element after frame translation and before viewport clipping", () =>
+        Effect.gen(function*() {
+          const { origin, crossSite } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(
+              fixtureUrl(
+                origin,
+                `<!DOCTYPE html><body style="margin:0;overflow:hidden">
+                <iframe id="frame" style="position:absolute;left:10.75px;top:10.75px;border:0;width:200px;height:200px" src="${
+                  fixtureUrl(
+                    crossSite,
+                    "<body style=\"margin:0\"><div id=\"inner\" style=\"position:absolute;left:10.75px;top:10.75px;width:50.25px;height:21.25px;background:red\"></div></body>"
+                  )
+                }"></iframe>
+                <div id="cut" style="position:fixed;right:-10.25px;bottom:-10.25px;width:50.5px;height:21.5px;background:red"></div>
+                </body>`
+              ),
+              { waitUntil: "load" }
+            )
+            const ratio = yield* page.evaluateInMainWorld(() =>
+              devicePixelRatio
+            )
+            const inner = page.frame(page.locator("#frame")).locator("#inner")
+            yield* inner.pipe(Expect.toBeVisible)
+            // Translate first: the box starts at 21.5, not at each document's separately rounded origin.
+            assert.deepStrictEqual(pngSize(yield* page.screenshot({ area: { element: inner } })), {
+              width: 51 * ratio,
+              height: 22 * ratio
+            })
+            assert.deepStrictEqual(
+              pngSize(
+                yield* page.screenshot({
+                  area: { element: page.locator("#cut") },
+                  beyondViewport: false
+                })
+              ),
+              { width: 41 * ratio, height: 12 * ratio }
+            )
+          }))
+        }), timeout)
+
+      // Firefox quantizes this transformed box to zero before the capture reads it.
+      if (name !== "Firefox") {
+        it.effect("keeps a positive element box nonempty when applying the rounding tolerance", () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              yield* page.goto(
+                fixtureUrl(
+                  origin,
+                  `<!DOCTYPE html><div id="tiny" style="position:absolute;left:10px;top:10px;width:1px;height:1px;transform-origin:top left;transform:scale(0.0005);background:red"></div>`
+                ),
+                { waitUntil: "load" }
+              )
+              const { height, ratio, width } = yield* page.evaluateInMainWorld(() => {
+                const box = document.querySelector("#tiny")!.getBoundingClientRect()
+                return { width: box.width, height: box.height, ratio: devicePixelRatio }
+              })
+              assert.isAbove(width, 0)
+              assert.isAbove(height, 0)
+              assert.isBelow(width, 0.001)
+              assert.isBelow(height, 0.001)
+              const image = yield* page.screenshot({ area: { element: page.locator("#tiny") } })
+              assert.deepStrictEqual(pngSize(image), { width: ratio, height: ratio })
+            }))
+          }), timeout)
+      }
+
+      it.effect("refuses to capture an element with no height", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(
+              fixtureUrl(
+                origin,
+                `<!DOCTYPE html><div id="flat" style="width:100px;height:0"></div>` +
+                  // At a fractional position, the empty box is refused before it is widened to whole pixels
+                  `<div id="fractional" style="position:absolute;left:300.25px;top:30.25px;width:40px;height:0"></div>`
+              ),
+              { waitUntil: "load" }
+            )
+            for (const selector of ["#flat", "#fractional"]) {
+              const exit = yield* Effect.exit(page.screenshot({ area: { element: page.locator(selector) } }))
+              assert(Exit.isFailure(exit), `a capture of ${selector}, with no height, succeeded`)
+              const error = reasonOf(exit)
+              assert.strictEqual(error?._tag, "PageError", String(exit))
+              assert.strictEqual(error?.reason?._tag, "InvalidInput", String(exit))
+            }
+          }))
+        }), timeout)
+
+      it.effect("refuses a zero-width element before cutting its capture to the viewport", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(
+              fixtureUrl(origin, `<!DOCTYPE html><div id="thin" style="width:0;height:100px"></div>`),
+              { waitUntil: "load" }
+            )
+            const element = page.locator("#thin")
+            for (const beyondViewport of [false, true]) {
+              const exit = yield* Effect.exit(page.screenshot({ area: { element }, beyondViewport }))
+              assert(Exit.isFailure(exit), "a capture of a zero-width element succeeded")
+              const error = reasonOf(exit)
+              if (!Page.isPageError(error) || error.reason._tag !== "InvalidInput") {
+                return assert.fail(String(exit))
+              }
+              assert.strictEqual(error.reason.input, "area")
+              assert.strictEqual(error.reason.expected, "an element with a positive width and height")
+              assert.match(error.reason.hint, /is 0×100$/)
+            }
+          }))
+        }), timeout)
+
+      it.effect("captures the whole-pixel rectangle enclosing an element's fractional box", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(
+              fixtureUrl(
+                origin,
+                `<!DOCTYPE html><body style="margin:0">` +
+                  // Edges 10.25 to 60.76 and 5.1 to 26.9: enclosed by 10 to 61 and 5 to 27
+                  `<div id="fraction" style="position:absolute;left:10.25px;top:5.1px;width:50.51px;height:21.8px;background:red"></div>` +
+                  // Edges 20.4 to 72.7 and 40.3 to 62.5: rounding each of left and width drops the right column
+                  `<div id="offset" style="position:absolute;left:20.4px;top:40.3px;width:52.3px;height:22.2px;background:green"></div>` +
+                  // A 100px square turned 200 degrees: its box is about 128.17px square, from 85.9 to 214.1
+                  `<div id="rotated" style="position:absolute;left:100px;top:100px;width:100px;height:100px;background:blue;transform:rotate(200deg)"></div>` +
+                  `</body>`
+              ),
+              { waitUntil: "load" }
+            )
+            const ratio = yield* page.evaluateInMainWorld(() =>
+              devicePixelRatio
+            )
+            const size = (selector: string) =>
+              Effect.map(page.screenshot({ area: { element: page.locator(selector) } }), pngSize)
+            assert.deepStrictEqual(
+              {
+                fraction: yield* size("#fraction"),
+                offset: yield* size("#offset"),
+                rotated: yield* size("#rotated")
+              },
+              {
+                fraction: { width: 51 * ratio, height: 22 * ratio },
+                offset: { width: 53 * ratio, height: 23 * ratio },
+                rotated: { width: 130 * ratio, height: 130 * ratio }
+              }
+            )
+          }))
+        }), timeout)
+
       it.effect("captures in CSS pixels and without a background where the backend can", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
@@ -4386,6 +4635,31 @@ export const contents = (
           }))
         }), timeout)
 
+      it.effect("captures a full page taller than 65535 rows, or refuses it with the browser's reason", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(
+              fixtureUrl(origin, `<!DOCTYPE html><body style="margin:0"><div style="height:70000px"></div></body>`),
+              { waitUntil: "load" }
+            )
+            const ratio = yield* page.evaluateInMainWorld(() =>
+              devicePixelRatio
+            )
+            const full = yield* Effect.exit(page.screenshot({ area: "fullPage" }))
+            // A browser that captures it gives every row; one that caps a capture's height (Firefox, at 65535)
+            // refuses it with its own reason: the command itself is implemented
+            if (Exit.isSuccess(full)) {
+              assert.strictEqual(pngSize(full.value).height, 70000 * ratio)
+            } else {
+              const reason = (reasonOf(full) as unknown as Page.PageError).reason
+              assert.notStrictEqual(reason._tag, "Unsupported", JSON.stringify(reason))
+              assert.include(JSON.stringify(reason), "exceeds the maximum allowed screenshot height of 65535 pixels")
+            }
+          }))
+        }), timeout)
+
       it.effect("scales a clip's image where the backend can, and refuses a scale that isn't positive", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
@@ -4602,7 +4876,10 @@ export const contents = (
             const inner = page.frame(page.locator("#frame")).locator("#inner")
             yield* inner.pipe(Expect.toBeVisible)
             const framed = yield* page.screenshot({ mask: [inner] })
-            assert.deepStrictEqual(at(framed, 30, 30), [255, 0, 255, 255])
+            // Where a cross-site frame shows as its renderer last drew it, the mask's pixels inside it aren't guaranteed
+            if (yield* fullySupports("screenshot.crossSiteFrames")) {
+              assert.deepStrictEqual(at(framed, 30, 30), [255, 0, 255, 255])
+            }
             assert.deepStrictEqual(at(framed, 100, 30), [255, 255, 255, 255])
             const full = yield* page.screenshot({ area: "fullPage", mask: [page.locator("#price")] })
             assert.deepStrictEqual(at(full, 30, 2130), [255, 0, 255, 255])
@@ -4613,6 +4890,100 @@ export const contents = (
             })
             assert.deepStrictEqual(at(card, 30, 30), [255, 0, 255, 255])
             assert.deepStrictEqual(at(card, 5, 5), [30, 170, 90, 255])
+          }))
+        }), timeout)
+
+      it.effect(
+        "masks an element in a cross-site iframe whose document is busy when the mask is drawn and removed",
+        () =>
+          Effect.gen(function*() {
+            const { crossSite, origin } = yield* site
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              // The iframe's document keeps its main thread busy for a second from the task after anything is added
+              // to its root, as the mask's host is: the mask is in its DOM when the engine answers, but the iframe's
+              // renderer can't paint a frame with it until that task ends
+              const busy = `<script>new MutationObserver(() => { const channel = new MessageChannel(); ` +
+                `channel.port1.onmessage = () => { const end = performance.now() + 1000; ` +
+                `while (performance.now() < end); }; channel.port2.postMessage(0) })` +
+                `.observe(document.documentElement, { childList: true })</script>`
+              yield* page.goto(
+                fixtureUrl(
+                  origin,
+                  `<!DOCTYPE html><body style="margin:0;background:white"><iframe id="frame" style="display:block;border:0;width:200px;height:100px" src="${
+                    fixtureUrl(
+                      crossSite,
+                      `<!DOCTYPE html><body style="margin:0;background:white"><div id="inner" style="margin:20px;width:40px;height:40px;background:blue"></div>${busy}</body>`
+                    )
+                  }"></iframe></body>`
+                ),
+                { waitUntil: "load" }
+              )
+              const ratio = yield* page.evaluateInMainWorld(() =>
+                devicePixelRatio
+              )
+              const inner = page.frame(page.locator("#frame")).locator("#inner")
+              yield* inner.pipe(Expect.toBeVisible)
+              // Where a cross-site frame shows as its renderer last drew it, the capture returns without waiting for
+              // the busy renderer, and its pixels there aren't guaranteed
+              const drawn = yield* fullySupports("screenshot.crossSiteFrames")
+              const framed = yield* page.screenshot({ mask: [inner] })
+              if (!drawn) {
+                return assert.isAbove(framed.length, 0)
+              }
+              assert.deepStrictEqual(pngRegion(framed, { x: 30 * ratio, y: 30 * ratio, width: 1, height: 1 })[0], [
+                255,
+                0,
+                255,
+                255
+              ])
+              // Removing the mask keeps the iframe busy again, and a capture after the masked one, which draws nothing,
+              // shows it gone
+              const after = yield* page.screenshot({ caret: "initial" })
+              assert.deepStrictEqual(pngRegion(after, { x: 30 * ratio, y: 30 * ratio, width: 1, height: 1 })[0], [
+                0,
+                0,
+                255,
+                255
+              ])
+            }))
+          }),
+        timeout
+      )
+
+      it.effect("checks the viewport after the page replaces IntersectionObserver", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            // The button is inside the viewport but scrolled out of its scroller, so the click's viewport check
+            // observes it with the scroller's clipping expanded before scrolling it into view
+            yield* page.goto(
+              fixtureUrl(
+                origin,
+                `<style>body{margin:0}#s{position:absolute;left:20px;top:100px;width:240px;height:60px;overflow:auto}` +
+                  `#go{display:block;width:100px;height:24px;margin-top:120px}#tail{height:160px}</style>` +
+                  `<p id="seen">seen</p><div id="s"><button id="go">Go</button><div id="tail"></div></div>` +
+                  `<output id="out"></output><script>document.querySelector("#go").addEventListener("click", () => ` +
+                  `{ document.querySelector("#out").textContent = "clicked" })</script>`
+              ),
+              { waitUntil: "load" }
+            )
+            // The engine is in the page before the page replaces the constructor
+            yield* page.locator("#seen").count
+            yield* page.evaluateInMainWorld(() => {
+              Object.defineProperty(globalThis, "IntersectionObserver", {
+                value: class {
+                  constructor() {
+                    throw new Error("page observer replacement")
+                  }
+                },
+                configurable: true
+              })
+            })
+            yield* page.locator("#seen").pipe(Expect.toBeInViewport(), Deadline.within("5 seconds"))
+            yield* page.locator("#go").click().pipe(Deadline.within("5 seconds"))
+            assert.strictEqual(yield* page.locator("#out").readText, "clicked")
           }))
         }), timeout)
 
@@ -4960,7 +5331,7 @@ export const contents = (
             assert.deepStrictEqual(at(styled, 150, 20), [0, 255, 0, 255])
             // Chromium draws a cross-site frame in a process of its own and captures what that process last drew,
             // which may not have the style yet
-            const crossSiteDrawn = crossSiteFrameCaptured[name]
+            const crossSiteDrawn = yield* fullySupports("screenshot.crossSiteFrames")
             if (crossSiteDrawn) assert.deepStrictEqual(at(styled, 150, 140), [0, 255, 0, 255])
             const after = yield* page.screenshot()
             assert.deepStrictEqual(at(after, 150, 20), [255, 255, 255, 255])
@@ -5143,6 +5514,55 @@ export const contents = (
             )
           }))
         }), timeout)
+
+      it.effect("readHtml keeps the comments outside the document element, in order", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const page = yield* SharedContext.newPage
+          const html = `<!--a--><!DOCTYPE html><!--b--><html><head></head><body><div>hello</div></body></html><!--c-->`
+          yield* page.goto(fixtureUrl(origin, html), { waitUntil: "load" })
+          assert.strictEqual(yield* page.readHtml(), html)
+          assert.strictEqual(yield* page.readHtml({ includeShadow: true }), html)
+        }), timeout)
+
+      for (const patch of ["Node", "NodeList iterator"] as const) {
+        it.effect(`readHtml ignores page patches to ${patch}`, () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            const page = yield* SharedContext.newPage
+            yield* page.goto(fixtureUrl(origin, `<div>hello</div>`), { waitUntil: "load" })
+            const expected = yield* page.readHtml()
+            const expectedShadow = yield* page.readHtml({ includeShadow: true })
+            yield* page.evaluateInMainWorld((patch) => {
+              const target = patch === "Node" ? globalThis : NodeList.prototype
+              const key = patch === "Node" ? "Node" : Symbol.iterator
+              const descriptor = Object.getOwnPropertyDescriptor(target, key)!
+              Object.defineProperty(globalThis, "restoreHtmlTraversal", {
+                configurable: true,
+                value: () => {
+                  Object.defineProperty(target, key, descriptor)
+                  Reflect.deleteProperty(globalThis, "restoreHtmlTraversal")
+                }
+              })
+              Object.defineProperty(target, key, {
+                ...descriptor,
+                value: patch === "Node" ? { ELEMENT_NODE: -1 } : function*() {}
+              })
+            }, patch)
+            const [result, resultShadow] = yield* Effect.all([
+              page.readHtml(),
+              page.readHtml({ includeShadow: true })
+            ]).pipe(
+              Effect.ensuring(
+                page.evaluateInMainWorld(() => {
+                  ;(globalThis as unknown as { restoreHtmlTraversal: () => void }).restoreHtmlTraversal()
+                }).pipe(Effect.orDie)
+              )
+            )
+            assert.strictEqual(result, expected)
+            assert.strictEqual(resultShadow, expectedShadow)
+          }), timeout)
+      }
 
       it.effect("readHtml includes open roots in template contents and cloned shadow trees", () =>
         Effect.gen(function*() {
@@ -5373,7 +5793,8 @@ export const contents = (
             )!
             assert.strictEqual(Redacted.value(token.value), "secret")
             assert.strictEqual(token.path, "/app")
-            assert.deepStrictEqual(token.sameSite, Option.some("lax"))
+            // Set without a SameSite, as the page's own: WebKit reports Lax, the others nothing (QUIRKS.md)
+            assert.deepStrictEqual(token.sameSite, name === "WebKit" ? Option.some("lax") : Option.none())
             assert.deepStrictEqual(token.partitionKey, { _tag: "Unpartitioned" })
             const converted = CookieJar.toCookie(token)
             assert(Result.isSuccess(converted))
@@ -5437,6 +5858,56 @@ export const contents = (
               yield* Effect.exit(jar.set({ name: "a b", value: "1", scope: { url: origin } }))
             )
             assert.strictEqual((invalid as unknown as CookieJar.CookieJarError).reason._tag, "InvalidInput")
+          }))
+        }), timeout)
+
+      it.effect("sets back the cookies it lists unchanged, a SameSite the page left unset too", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* Browser.newPage()
+            yield* page.goto(
+              fixtureUrl(
+                origin,
+                `<script>document.cookie = "plain=1; path=/"; ` +
+                  `document.cookie = "strict=2; path=/; SameSite=Strict"</script><p>hi</p>`
+              ),
+              { waitUntil: "load" }
+            )
+            const jar = page.context.cookies
+            const fields = Effect.map(jar.list, (cookies) =>
+              cookies.map((cookie) => ({
+                name: cookie.name,
+                value: Redacted.value(cookie.value),
+                domain: cookie.domain,
+                path: cookie.path,
+                expires: cookie.expires,
+                httpOnly: cookie.httpOnly,
+                secure: cookie.secure,
+                sameSite: cookie.sameSite
+              })).sort((a, b) =>
+                a.name.localeCompare(b.name)
+              ))
+            const listed = yield* jar.list
+            const before = yield* fields
+            assert.deepStrictEqual(
+              before.map((cookie) =>
+                cookie.name
+              ),
+              ["plain", "strict"]
+            )
+            yield* jar.clear
+            for (const cookie of listed) {
+              yield* jar.set({
+                name: cookie.name,
+                value: cookie.value,
+                scope: { domain: cookie.domain, path: cookie.path },
+                httpOnly: cookie.httpOnly,
+                secure: cookie.secure,
+                sameSite: Option.getOrUndefined(cookie.sameSite)
+              })
+            }
+            assert.deepStrictEqual(yield* fields, before)
           }))
         }), timeout)
 
@@ -5525,6 +5996,23 @@ export const contents = (
           }))
         }), timeout)
 
+      it.effect("sets a SameSite=None cookie scoped by an https URL Secure when it doesn't say", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const secure = yield* tlsSite
+          const page = yield* Browser.newPage({ acceptInsecureCerts: true })
+          const jar = page.context.cookies
+          // Browsers refuse SameSite=None without Secure, so the cookie is kept only if the https scope makes it Secure
+          yield* jar.set({ name: "embed", value: "1", scope: { url: `${secure.origin}/` }, sameSite: "none" })
+          // Where a context lists only the cookies its pages are sent (QUIRKS.md, Q225), a page at the origin shows it
+          yield* page.goto(secure.origin, { waitUntil: "load" })
+          const cookie = (yield* jar.list).find((each) =>
+            each.name === "embed"
+          )
+          assert.isDefined(cookie)
+          assert.isTrue(cookie.secure)
+          assert.deepStrictEqual(cookie.sameSite, Option.some("none"))
+        })), timeout)
+
       it.effect("restores a partitioned cookie to its top-level site's frames alone", () =>
         Effect.gen(function*() {
           const { crossSite, origin } = yield* site
@@ -5583,7 +6071,9 @@ export const contents = (
             assert.deepStrictEqual(yield* page.localStorage.get("missing"), Option.none())
             yield* page.localStorage.set("b", Redacted.make("2"))
             assert.strictEqual(
-              yield* page.evaluateInMainWorld(() => localStorage.getItem("b")),
+              yield* page.evaluateInMainWorld(() =>
+                localStorage.getItem("b")
+              ),
               "2"
             )
             assert.deepStrictEqual(
@@ -5742,11 +6232,65 @@ document.getElementById("form").addEventListener("submit", (event) => {
             )
             assert.strictEqual(tree.id, page.id)
             assert.include(tree.url, origin)
-            assert.isTrue(Option.isNone(tree.children[0]!.name))
+            // A cross-site iframe with an id and no name is named by its id where the backend reports it so
+            assert.deepStrictEqual(
+              tree.children[0]!.name,
+              crossSiteFrameNamedById[name] ? Option.some("a") : Option.none()
+            )
             yield* page.evaluateInMainWorld(() =>
               document.getElementById("a")!.remove()
             )
             yield* page.frames.waitFor((tree) => tree.children.length === 0)
+          }))
+        }), timeout)
+
+      it.effect("shows each frame's name in the frame tree, as the backend reports it", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            // The page's own window.name, which survives a same-origin navigation, is no backend's to report
+            yield* page.goto(fixtureUrl(origin, `<p>first</p>`))
+            yield* page.locator("p").pipe(Expect.toHaveText("first"))
+            yield* page.evaluateInMainWorld(() => {
+              window.name = "top"
+            })
+            const named = fixtureUrl(origin, `<p>uno</p>`)
+            const unnamed = fixtureUrl(origin, `<p>dos</p>`)
+            const identified = fixtureUrl(origin, `<p>tres</p>`)
+            yield* page.goto(
+              fixtureUrl(
+                origin,
+                `<iframe name="uno" src="${named}"></iframe><iframe src="${unnamed}"></iframe>` +
+                  `<iframe id="tres" src="${identified}"></iframe>`
+              )
+            )
+            const unnamedFrame = page.frame(page.locator("iframe:not([name]):not([id])"))
+            yield* unnamedFrame.locator("p").pipe(Expect.toHaveText("dos"))
+            const before = yield* page.frames.waitFor((tree) =>
+              tree.children.length === 3 && tree.children.every((frame) => frame.url !== "about:blank")
+            )
+            // A frame's window.name, set by its own script, before its next navigation
+            const frame = yield* unnamedFrame.resolve
+            yield* frame.evaluateInMainWorld(() => {
+              window.name = "dos"
+            })
+            const next = fixtureUrl(origin, `<p>next</p>`)
+            yield* frame.goto(next)
+            const after = yield* page.frames.waitFor((tree) => tree.children[1]?.url === next)
+            // An iframe is named by its element's name, or its id where it has none; Chromium follows its
+            // window.name at each navigation, stock WebKit doesn't, and Firefox reports no names
+            const source = frameNameSource[name]
+            const reported = (value: string) => source === "none" ? Option.none() : Option.some(value)
+            assert.deepStrictEqual({
+              page: after.name,
+              before: before.children.map((frame) => frame.name),
+              after: after.children.map((frame) => frame.name)
+            }, {
+              page: Option.none(),
+              before: [reported("uno"), Option.none(), reported("tres")],
+              after: [reported("uno"), source === "window" ? Option.some("dos") : Option.none(), reported("tres")]
+            })
           }))
         }), timeout)
 

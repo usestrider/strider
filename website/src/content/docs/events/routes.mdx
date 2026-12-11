@@ -14,7 +14,7 @@ A declaration is a setting held for a scope: a route, an [init script](/docs/eve
 [emulated setting or a granted permission](/docs/pages/contexts#settings-for-a-while), a
 [dialog or file chooser handler](/docs/events/kinds#dialogs-and-file-choosers).
 
-- The browser confirms it before the call returns, except a route's [cache setting](#routes-and-the-cache) during a navigation. A route is in force for requests that start after its declaration returns.
+- The browser confirms it before the call returns, except a route's [cache setting](#routes-and-the-cache) during a navigation or while a dialog is open. A route is in force for requests that start after its declaration returns, except on Chromium for the request a page's script starts as a dialog returns, when the route was added while that dialog was open on a page with no route yet.
 - It's removed when its scope closes, or earlier with its handle's `remove`.
 
 ## Handlers and decisions
@@ -56,25 +56,38 @@ const asTestAccount = Effect.fn("asTestAccount")(function*(page: Page.Page) {
 - A pattern is a glob, a URL, or a `URLPattern` string, or a `RegExp` or `URLPattern` object ([patterns](#patterns)).
 - A `data:` or `blob:` URL can't be routed: the browser answers it without the network, so no route sees it.
 - A handler runs in the request phase, before the request is sent, unless given a `phase`.
+- A fulfilled response can have any status from 100 to 599, an informational one such as 100 included. The page
+  reads its `statusText`, or without one the status's standard phrase (`Unprocessable Content` for 422), or
+  `Unknown` for a status with none, such as 430.
 - On Chromium, a request already underway without response interception may miss a later response route, even
   before its headers arrive. Existing response pauses select the current routes by precedence.
 - On Chromium, a route also sees a cross-origin request's CORS preflight, an `OPTIONS` request, which Firefox and
   WebKit don't show.
 - On Chromium, a prefetch sent through `<script type="speculationrules">` isn't passed to the page's or context's
   routes and reaches the server as the page sent it.
+- On stock WebKit, a route doesn't see a synchronous XHR: the request goes to the network unrouted. A route whose
+  pattern matches the URL of a `<link rel=preload>` stops the preload from loading at all, and no request, response,
+  or failure is reported for it.
 - The page's routes are asked before its context's, the newest first; `fallthrough` passes to the next.
 - A route's handle counts the requests it was asked about in [`hits`](/docs/pages/attaching#access-levels), a
   watchable number.
+- A `continueWith` can't set or remove a header the browser owns, such as `Cookie`, `Origin`, `Host`, or a `Sec-`
+  header: the request keeps the browser's value. To send another cookie, set it in the context's
+  [cookie jar](/docs/pages/contexts#cookies-and-storage) before the request. Chromium and WebKit send the context's
+  cookies as they are when the request goes; on Firefox, a request whose headers a route changed sends the cookies
+  it had when it paused.
 - A request header a `continueWith` sets or removes carries to the request's redirects, so the redirect's target
   gets it too; headers it leaves alone follow the browser's redirect rules. On Chromium and Firefox, while a page
   has such a request in flight, every request of the page pauses for a round trip, matched or not. On Firefox a
   redirect with a `Location` that a `redirect: "manual"` fetch doesn't follow keeps that up until the page closes
   or Strider lets the request go. WebKit pauses only a redirect's first hop, so there the change reaches only that
   hop.
-- A handler that fails, is interrupted, or times out lets the request continue. So does a decision the browser
+- A handler that fails, is interrupted, or times out lets the request continue. So does a continue to a new URL
+  with another scheme than the request's, such as `http:` to `https:` or `file:`, which Strider refuses on every browser; a
+  route below a `fallthroughWith` still sees the new URL and can fulfill or abort it. So does a decision the browser
   can't apply, which fails with `Unsupported`: a `continueWith` to a new URL on Firefox, for anything but a
-  navigation that keeps its scheme and host, or an `abort` reason other than `"failed"` anywhere but Chromium. The
-  failure is logged and reported as an [`AutoResolution`](/docs/events/events#event-modules) event.
+  navigation that keeps its host, or an `abort` reason other than `"failed"` anywhere but Chromium. The failure is
+  logged and reported as an [`AutoResolution`](/docs/events/events#event-modules) event.
 
 Each decision is an Effect, so a handler returns it directly. After other work in a generator, use
 `return yield*` to return its decision, as in the response handler below.
@@ -157,7 +170,9 @@ request a route lets through reaches the server. Once the last such route is rem
 authentication route leaves the cache alone.
 
 - On Chromium, the setting is confirmed before the route's declaration returns, unless a navigation is under way in
-  the page. Then it is sent before the declaration returns, and the new document has it from its commit.
+  the page or a dialog is open on it. Then it is sent before the declaration returns, and the page has it from the
+  dialog's close, or shortly after the new document commits. A route added while the page is navigating may not keep
+  that new document's earliest requests out of the cache; add the route before navigating to be sure.
 - On Firefox, a dedicated worker's requests still use the cache.
 - On Firefox, while a context's route is in force, a popup that another context opens may send its first requests
   past the cache, before it gets its own context's setting.
@@ -254,8 +269,10 @@ Stock WebKit refuses the option with `Unsupported`.
 For a handler that chooses credentials per challenge, register an auth route. Page routes run first, then context
 routes, then configured credentials if every route falls through. `Route.continue` cancels authentication and
 prevents the configured pair from being used; a failed handler also keeps the existing cancellation behavior.
-With neither credentials nor an auth route, the page gets the server's own `401` response on Chromium and Firefox,
-and `goto` returns it; on WebKit the navigation waits until it times out.
+With neither credentials nor an auth route, the page gets the server's own `401` response on Firefox, and `goto`
+returns it. On Chromium the navigation fails with `net::ERR_INVALID_AUTH_CREDENTIALS`, unless the context was
+created with `cancelChallenges: true`, which gets the server's `401` there too, at the cost of pausing every document
+the context loads. On WebKit the navigation waits until it times out.
 
 ```ts
 import { Page, Route } from "@usestrider/browser"

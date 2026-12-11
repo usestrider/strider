@@ -5,6 +5,7 @@ import * as HttpClient from "effect/http/HttpClient"
 import * as HttpClientRequest from "effect/http/HttpClientRequest"
 import * as Schema from "effect/Schema"
 import * as Stream from "effect/Stream"
+import * as EndpointUrl from "../endpointUrl.ts"
 
 class DetectionError extends Data.TaggedError("DetectionError")<{ readonly message: string }> {}
 
@@ -25,7 +26,7 @@ export const detect = Effect.fnUntraced(
     }
     const client = yield* HttpClient.HttpClient
     const response = yield* HttpClient.withScope(client).execute(
-      HttpClientRequest.get(new URL("/json/version", url).href)
+      HttpClientRequest.get(EndpointUrl.under(url, "json/version").href)
     )
     // The exact product token is sent even on WebKit's 404 and when there are no targets.
     if (/(?:^|\s)WebKitInspectorHTTPServer(?:\s|$)/.test(response.headers.server ?? "")) {

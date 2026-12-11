@@ -413,7 +413,7 @@ export const tap = (
   wanted: ReadonlyArray<Keyboard.Modifier> = []
 ): Array<Adapter.InputEvent> => {
   const { after, before, flags } = withModifiers(state, wanted)
-  const points = [{ x: point.x, y: point.y, id: 1 }]
+  const points = [{ x: point.x, y: point.y, id: 0 }]
   return [
     ...before,
     { _tag: "Touch", type: "start", points, modifiers: flags },
