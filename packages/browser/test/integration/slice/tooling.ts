@@ -718,7 +718,7 @@ export const tooling = (name: string, backend: Layer.Layer<Browser.Browser, unkn
             )
             yield* Effect.scoped(Effect.gen(function*() {
               const page = yield* SharedContext.newPage
-              yield* page.goto(url)
+              yield* page.goto(url, { waitUntil: "load" })
               // A page prompts before unloading only after the user has interacted with it
               yield* page.getByRole("button", { name: "Edit" }).click()
               if (!(yield* supports("close.runBeforeUnload"))) {

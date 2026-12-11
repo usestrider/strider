@@ -11,6 +11,8 @@ import * as Automation from "../../webkit-automation-protocol/Automation.ts"
 import * as Network from "../../webkit-stock-protocol/Network.ts"
 import * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
+import * as HeaderFields from "../headerFields.ts"
+import * as StatusPhrases from "../statusPhrases.ts"
 import * as Urls from "../urls.ts"
 import { automationOf, knownPageHandleOf, processOfContext } from "./automation.ts"
 import { isConnectedLaunched, setInputFilesLaunched } from "./input.ts"
@@ -28,8 +30,8 @@ const pausedRequest = (
   new NetworkRequest.NetworkRequest({
     hop,
     method: Kit.methodOf(request.method),
-    url: Urls.reported(request.url),
-    headers: Kit.headersOf(request.headers),
+    url: Urls.reportedSent(request.url),
+    ...HeaderFields.of(HeaderFields.fieldsOfJoined(request.headers)),
     resourceType: entry?.resourceType ?? "other",
     initiator: entry?.frame !== undefined
       ? { _tag: "Document", navigable: entry.frame.id, navigation: Option.fromUndefinedOr(entry.navigation?.id) }
@@ -161,13 +163,13 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           response: Option.some(
             new NetworkResponse.NetworkResponse({
               hop,
-              url: Urls.reported(params.response.url),
+              url: Urls.reportedSent(params.response.url),
               status: Math.min(599, Math.max(100, params.response.status || 200)) as NetworkResponse.StatusCode,
               statusText: params.response.statusText,
               httpVersion: Option.none(),
               serverAddress: Option.none(),
               securityDetails: Option.none(),
-              headers: Kit.headersOf(params.response.headers),
+              ...HeaderFields.of(HeaderFields.fieldsOfJoined(params.response.headers)),
               servedBy: servedBy(request, params.response),
               at: Adapter.now()
             })
@@ -215,16 +217,24 @@ export const resolve = Effect.fnUntraced(function*(
           case "Fulfill": {
             const entry = state.requests.get(requestKey(obligation.target.session, obligation.requestId))
             if (entry !== undefined) entry.fulfilled = true
-            const headers = decision.headers
-            const mimeType = Object.entries(headers).find(([name]) => name.toLowerCase() === "content-type")?.[1]
-              ?.split(";")[0] ?? ""
+            // A field's value can't hold a newline, so several cookies on lines of one value would make WebKit
+            // refuse the response: they go joined with `, `, as the inspector reports repeated fields itself
+            const headers = Object.fromEntries(
+              Object.entries(decision.headers).map(([name, value]) => [name, value.split("\n").join(", ")])
+            )
+            // WebKit takes `mimeType` verbatim as the response's type and writes it over its Content-Type, so it
+            // gets the type alone, without parameters or spaces; with none, `text/plain`, since it doesn't sniff a
+            // fulfilled body and an empty type fails the load
+            const essence = Object.entries(headers).find(([name]) => name.toLowerCase() === "content-type")?.[1]
+              ?.split(";")[0]?.trim()
+            const mimeType = essence === undefined || essence === "" ? "text/plain" : essence
             const response = {
               requestId,
               content: Kit.encodeBase64(decision.body),
               base64Encoded: true,
               mimeType,
               status: decision.status,
-              statusText: "",
+              statusText: StatusPhrases.orStandard(decision.status, decision.statusText),
               headers: headers as Network.Headers
             }
             return obligation.phase === "response"
