@@ -1193,6 +1193,8 @@ interface History {
   readonly replaceable: boolean
   /** The scopes it is recorded for, each a creation or a control of the context: the last to close ends it. */
   holders: number
+  /** The scope its observer runs in, which lasts as long as the history, not the scope that started it. */
+  readonly observing: Scope.Closeable
 }
 const histories = new WeakMap<Model.ContextEntry, History>()
 
@@ -1274,28 +1276,26 @@ export const track = Effect.fnUntraced(
       cookieOrigins: new Set(),
       unsupportedHistory: false,
       replaceable: options.replaceable,
-      holders: 0
+      holders: 0,
+      observing: yield* Scope.make()
     }
     history.holders++
-    for (const origin of options.state?.origins ?? []) remember(history, chainOf(origin))
-    for (const cookie of options.state?.cookies ?? []) rememberCookie(history, cookie.domain)
-    if (known !== undefined) {
-      return yield* Effect.addFinalizer(() => Effect.sync(() => void history.holders--))
-    }
-    histories.set(entry, history)
-    // The observer lasts as long as the history, not the scope that started it
-    const observing = yield* Scope.make()
+    // Whichever scope closes last, the first or one that joined it, ends the history and its observer
     yield* Effect.addFinalizer(() =>
       Effect.suspend(() => {
         if (--history.holders > 0) return Effect.void
         if (histories.get(entry) === history) histories.delete(entry)
-        return Scope.close(observing, Exit.void)
+        return Scope.close(history.observing, Exit.void)
       })
     )
+    for (const origin of options.state?.origins ?? []) remember(history, chainOf(origin))
+    for (const cookie of options.state?.cookies ?? []) rememberCookie(history, cookie.domain)
+    if (known !== undefined) return
+    histories.set(entry, history)
     yield* runtime.model.observeStorageSources(entry, (origins, cookieOnly) => {
       for (const origin of origins) rememberCookieUrl(history, origin)
       if (!cookieOnly) remember(history, origins)
-    }).pipe(Scope.provide(observing))
+    }).pipe(Scope.provide(history.observing))
     // Documents committed before it observed
     for (const { chain } of yield* openDocuments(runtime, entry.id)) {
       if (chain.some((url) => url.protocol === "about:")) continue
