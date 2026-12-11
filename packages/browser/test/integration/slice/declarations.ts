@@ -569,21 +569,22 @@ export const declarations = (
           }
         }), timeout)
 
-      it.effect("continues a paused request when its last route is removed", () =>
+      it.effect("continues a paused request when its last route's scope closes", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
           const page = yield* SharedContext.newPage
           const entered = yield* Deferred.make<void>()
           const interrupted = yield* Deferred.make<void>()
+          const routeScope = yield* Scope.make()
           const route = yield* page.route(`${origin}/json*`, () =>
             Deferred.succeed(entered, undefined).pipe(
               Effect.andThen(Effect.never),
               Effect.ensuring(Deferred.succeed(interrupted, undefined))
-            ))
+            )).pipe(Scope.provide(routeScope))
           const decided = yield* AutoResolution.next(page)
           const fetching = yield* run(page, origin, `return fetch('/json').then(r => r.json())`).pipe(Effect.forkChild)
           yield* Deferred.await(entered).pipe(Effect.timeout("10 seconds"))
-          yield* route.remove
+          yield* Scope.close(routeScope, Exit.void)
           yield* Deferred.await(interrupted).pipe(Effect.timeout("10 seconds"))
           assert.deepStrictEqual(yield* Fiber.join(fetching), { hello: "world" })
           assert.strictEqual((yield* decided).decision, "continue")
