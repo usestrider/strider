@@ -477,7 +477,7 @@ contexts must not be enabled by a host until expiry cleanup is available.
   - **One winner.** An atomic transition selects at most one decision.
   - **Handler chain.** The chain is snapshotted when the obligation arrives and ordered by the precedence rule (§7). Only the current handler holds a decision token. `Fallthrough` passes a new token on, with the changes a route's `fallthroughWith` made to the request.
   - **One budget.** A total resolution deadline covers the whole chain.
-  - **Fallback.** Failure, interruption, scope exit, returning without a decision, or the deadline applies the phase-specific fallback, but only while the obligation is still pending.
+  - **Fallback.** Failure, interruption, scope exit, returning without a decision, or the deadline applies the phase-specific fallback, but only while the obligation is still pending. A route is the exception: one whose handler is interrupted by its own scope closing passes the token on, as `Fallthrough` does, so the routes below still decide; and removing a route stops it taking new tokens without interrupting the one it holds.
   - **Delivery.** A selected decision is delivered by a resolver independent of the handler fiber.
   - **No contradictions.** A timeout or disconnect after sending records `unknown` and never sends a contradictory fallback.
 

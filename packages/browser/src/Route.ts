@@ -3,9 +3,9 @@
  *
  * A route works at one phase: before the request is sent (the default), when its response starts, or at an
  * authentication challenge. Its handler returns an Effect that produces a `Decision` valid at that phase. A
- * handler that fails, is interrupted, runs out of time, or returns a decision the backend can't apply gets the
- * default, `continue`, and
- * its failure is logged. A fulfilled response is an `HttpServerResponse`, and a change to a request is a function
+ * handler that fails, interrupts itself, runs out of time, or returns a decision the backend can't apply gets the
+ * default, `continue`, and its failure is logged. A handler interrupted because its route's scope closed falls
+ * through to the routes below instead, with nothing logged. A fulfilled response is an `HttpServerResponse`, and a change to a request is a function
  * of `HttpClientRequest`. The page's routes are asked before its context's, the most recent first.
  * A route is in force for requests that start after its declaration returns. On Chromium, a request already
  * underway without response interception may miss a later response route. Existing response pauses select
@@ -725,6 +725,29 @@ export const provideCredentials = (credentials: {
  * its budget, and what it returns applies, so a `fallthrough` reaches the routes below; the route's interception
  * ends once those requests are decided. Closing the scope the route was registered in instead interrupts a handler
  * still running, and its request falls through to the routes below.
+ *
+ * **Example** (Removing a route without cutting off its handler)
+ *
+ * ```ts import.meta.vitest
+ * import { Page, Route } from "@usestrider/browser"
+ * import { Effect } from "effect"
+ * import { HttpServerResponse } from "effect/http"
+ *
+ * const slowThenLive = Effect.fn("slowThenLive")(function*(page: Page.Page) {
+ *   // Asked last: answers whatever the slow route passes on
+ *   yield* page.route(
+ *     "https://shop.example.com/api/**",
+ *     () => Route.fulfill(HttpServerResponse.jsonUnsafe({ stock: 3 }))
+ *   )
+ *   const slow = yield* page.route(
+ *     "https://shop.example.com/api/**",
+ *     () => Effect.sleep("2 seconds").pipe(Effect.andThen(Route.fallthrough))
+ *   )
+ *   yield* page.goto("https://shop.example.com")
+ *   // Requests still waiting on the slow handler finish it, then reach the route below
+ *   yield* slow.remove
+ * })
+ * ```
  *
  * @stability unstable
  * @category models

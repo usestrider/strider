@@ -1711,9 +1711,10 @@ interception ends once the requests it claimed are decided, as a route bounded b
 scope a route was registered in still interrupts what runs in it, and an interrupted handler's request falls through
 to the routes below without a log, as if the route had never matched. Removal is the user's own act on a request in
 flight, and Playwright's `unroute` lets the handler finish; the routes below are still in force, so a request should
-not skip them. Rejected: interrupting on removal, which treated the handler as failed, logged an error, and let the
-request go to the network past routes still in force; and continuing the request when its handler is interrupted by a
-scope closing, which skips those routes the same way.
+not skip them. A handler that interrupts itself while its scope is open keeps the default, `continue`. Rejected:
+interrupting on removal, which cut the handler off mid-decision, so the request took the default and went to the
+network without asking the routes below, still in force; and continuing the request when its handler is interrupted
+by a scope closing, which skips those routes the same way.
 
 ## Pay for what you use
 
