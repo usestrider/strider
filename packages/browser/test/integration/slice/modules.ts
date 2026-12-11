@@ -345,7 +345,7 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
         }), timeout)
 
       it.effect(
-        "keeps a download in a caller-owned directory after its context closes, until it is deleted",
+        "keeps a download in a caller-owned directory, named from the working directory, after its context closes, until it is deleted",
         () =>
           Effect.gen(function*() {
             if (yield* refused("downloads", (page) => Download.next(page))) return
@@ -355,13 +355,15 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
               (directory) => Effect.sync(() => fs.rmSync(directory, { recursive: true, force: true }))
             )
             const { file, written } = yield* Effect.scoped(Effect.gen(function*() {
-              const page = yield* Browser.newPage({ downloads: { directory } })
+              // Relative to the program's working directory, not the browser's
+              const page = yield* Browser.newPage({ downloads: { directory: path.relative(process.cwd(), directory) } })
               yield* page.goto(url)
               const download = yield* Download.next(page)
               yield* page.getByText("Export").click()
               const file = yield* download
               return { file, written: yield* file.path }
             }))
+            assert.strictEqual(path.dirname(written), directory)
             assert.isTrue(fs.existsSync(written))
             assert.strictEqual(yield* file.path, written)
             yield* file.delete
