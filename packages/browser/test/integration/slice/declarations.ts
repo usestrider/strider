@@ -595,6 +595,77 @@ export const declarations = (
           assert.strictEqual(yield* route.hits, 1)
         }), timeout)
 
+      it.effect("continues by default when a route handler interrupts itself in an open scope", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const page = yield* SharedContext.newPage
+          const below = yield* page.route(`${origin}/json*`, () =>
+            Route.fulfill(json({ from: "below" })))
+          const upper = yield* page.route(`${origin}/json*`, () =>
+            Effect.interrupt)
+          const result = yield* run(page, origin, `return fetch('/json').then((r) => r.json())`)
+          assert.deepStrictEqual(result, { hello: "world" })
+          assert.strictEqual(yield* upper.hits, 1)
+          assert.strictEqual(yield* below.hits, 0)
+        }), timeout)
+
+      it.effect("removes a times route during a decision without interrupting it or claiming another request", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const page = yield* SharedContext.newPage
+          const release = yield* Deferred.make<void>()
+          const entered = yield* Deferred.make<void>()
+          const below = yield* page.route(`${origin}/json*`, () =>
+            Route.fulfill(json({ from: "below" })))
+          const upper = yield* page.route(`${origin}/json*`, () =>
+            Deferred.succeed(entered, undefined).pipe(
+              Effect.andThen(Deferred.await(release)),
+              Effect.andThen(Route.fulfill(json({ from: "upper" })))
+            ), { times: 2 })
+          const fetching = yield* run(page, origin, `return fetch('/json').then((r) => r.json())`).pipe(
+            Effect.forkChild
+          )
+          yield* Deferred.await(entered)
+          yield* upper.remove
+          yield* upper.remove
+          assert.deepStrictEqual(
+            yield* page.evaluateInMainWorld(() =>
+              fetch("/json?next").then((r) =>
+                r.json()
+              )
+            ),
+            {
+              from: "below"
+            }
+          )
+          yield* Deferred.succeed(release, undefined)
+          assert.deepStrictEqual(yield* Fiber.join(fetching), { from: "upper" })
+          yield* upper.remove
+          assert.strictEqual(yield* upper.hits, 1)
+          assert.strictEqual(yield* below.hits, 1)
+        }), timeout)
+
+      it.effect("continues a removed route's request when its running handler exhausts its budget", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const page = yield* SharedContext.newPage
+          const entered = yield* Deferred.make<void>()
+          const route = yield* page.route(`${origin}/json*`, () =>
+            Deferred.succeed(entered, undefined).pipe(Effect.andThen(Effect.never))).pipe(
+              Deadline.withDefaultBudget("1 second")
+            )
+          const fetching = yield* run(page, origin, `return fetch('/json').then((r) => r.json())`).pipe(
+            Effect.forkChild
+          )
+          yield* Deferred.await(entered)
+          yield* route.remove
+          assert.deepStrictEqual(yield* Fiber.join(fetching).pipe(Effect.timeout("5 seconds")), { hello: "world" })
+          assert.deepStrictEqual(yield* run(page, origin, `return fetch('/json?next').then((r) => r.json())`), {
+            hello: "world"
+          })
+          assert.strictEqual(yield* route.hits, 1)
+        }), timeout)
+
       // A handler still running when its route goes finishes, and its fallthrough reaches the routes below
       for (const ends of ["remove", "close its scope"] as const) {
         it.effect(`falls through to the route below when a running handler's route is removed: ${ends}`, () =>
