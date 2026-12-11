@@ -6428,6 +6428,30 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           }))
         }), timeout)
 
+      it.effect("clicks with exactly the modifiers given while a modifier is held, then carries it again", () =>
+        Effect.gen(function*() {
+          const { url } = yield* fixture(() =>
+            `<button id="m" onclick="${say("'shift ' + event.shiftKey")}">Modified</button>${out}`
+          )
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            yield* page.keyboard.hold("Shift")
+            // An empty list lifts the held Shift for the click, on every backend
+            yield* page.locator("#m").click({ modifiers: [] })
+            yield* page.getByText("shift false").pipe(Expect.toBeVisible)
+            const plain = page.locator("#m").click()
+            if (!(yield* supports("input.pointerModifiers"))) {
+              const error = yield* Effect.flip(plain)
+              assert(Locator.isLocatorError(error) && error.reason._tag === "Unsupported", String(error))
+              assert.strictEqual(error.reason.capability, "input.pointerModifiers")
+            } else {
+              yield* plain
+              yield* page.getByText("shift true").pipe(Expect.toBeVisible)
+            }
+          }))
+        }), timeout)
+
       it.effect(
         "taps with one identifier for a first touch, 0 where the backend names it",
         () =>

@@ -343,3 +343,159 @@ describe("Input key events", () => {
     ])
   })
 })
+
+describe("modifiers given to a gesture while modifiers are held", () => {
+  const shiftLeft = () => Keys.definition("Shift")!
+  const held = (...definitions: ReadonlyArray<Keys.Definition>) => {
+    const state = Input.make()
+    state.keys.push(...definitions)
+    return state
+  }
+  const flags = (modifiers: Adapter.Modifiers) =>
+    (["alt", "control", "meta", "shift"] as const).filter((name) => modifiers[name]).join("+")
+  const shown = (events: ReadonlyArray<Adapter.InputEvent> | undefined) =>
+    (events ?? []).map((event) =>
+      event._tag === "Key"
+        ? `${event.type}:${event.code}:${flags(event.modifiers)}`
+        : event._tag === "Mouse"
+        ? `mouse.${event.type}:${flags(event.modifiers)}`
+        : event._tag
+    )
+
+  it("carries what is held when the gesture names no modifiers", () => {
+    const state = held(shiftLeft())
+    assert.deepStrictEqual(shown(Input.click(state, { x: 1, y: 2 }, "left", 1)), [
+      "mouse.move:shift",
+      "mouse.down:shift",
+      "mouse.up:shift"
+    ])
+    assert.isTrue(Input.anyModifier(state))
+  })
+
+  it("lifts a held modifier for a gesture with an empty list, and presses it again after", () => {
+    const state = held(shiftLeft())
+    assert.deepStrictEqual(shown(Input.click(state, { x: 1, y: 2 }, "left", 1, [])), [
+      "up:ShiftLeft:",
+      "mouse.move:",
+      "mouse.down:",
+      "mouse.up:",
+      "down:ShiftLeft:shift"
+    ])
+    assert.isFalse(Input.anyModifier(state, []))
+    // The state is the caller's: building the gesture changes nothing in it
+    assert.deepStrictEqual(state.keys, [shiftLeft()])
+  })
+
+  it("replaces a held modifier with the ones given, restoring the held one last", () => {
+    const state = held(shiftLeft())
+    assert.deepStrictEqual(shown(Input.click(state, { x: 1, y: 2 }, "left", 1, ["Control"])), [
+      "up:ShiftLeft:",
+      "down:ControlLeft:control",
+      "mouse.move:control",
+      "mouse.down:control",
+      "mouse.up:control",
+      "up:ControlLeft:",
+      "down:ShiftLeft:shift"
+    ])
+  })
+
+  it("keeps a held modifier the list names, without sending its key", () => {
+    const state = held(shiftLeft())
+    assert.deepStrictEqual(shown(Input.click(state, { x: 1, y: 2 }, "left", 1, ["Shift"])), [
+      "mouse.move:shift",
+      "mouse.down:shift",
+      "mouse.up:shift"
+    ])
+  })
+
+  it("lifts and restores a modifier by the side held", () => {
+    const state = held(Keys.definition("ShiftRight")!)
+    assert.deepStrictEqual(shown(Input.click(state, { x: 1, y: 2 }, "left", 1, [])), [
+      "up:ShiftRight:",
+      "mouse.move:",
+      "mouse.down:",
+      "mouse.up:",
+      "down:ShiftRight:shift"
+    ])
+  })
+
+  it("leaves a held key that isn't a modifier alone", () => {
+    const state = held(Keys.definition("a", "us")!, shiftLeft())
+    assert.deepStrictEqual(shown(Input.click(state, { x: 1, y: 2 }, "left", 1, [])), [
+      "up:ShiftLeft:",
+      "mouse.move:",
+      "mouse.down:",
+      "mouse.up:",
+      "down:ShiftLeft:shift"
+    ])
+  })
+
+  it("types the unshifted character for a press with an empty list while Shift is held", () => {
+    const state = held(shiftLeft())
+    const events = Input.type(state, "a", "us", [])!
+    assert.deepStrictEqual(shown(events), ["up:ShiftLeft:", "down:KeyA:", "up:KeyA:", "down:ShiftLeft:shift"])
+    const typed = events.find((event) => event._tag === "Key" && event.type === "down" && event.code === "KeyA")
+    assert.deepStrictEqual(typed?._tag === "Key" ? typed.text : undefined, Option.some("a"))
+  })
+
+  it("keeps the other held modifiers for a character its layout shifts, when the press names none", () => {
+    const state = held(Keys.definition("Control")!)
+    assert.deepStrictEqual(shown(Input.type(state, "A", "us")), [
+      "down:ShiftLeft:control+shift",
+      "down:KeyA:control+shift",
+      "up:KeyA:control+shift",
+      "up:ShiftLeft:control"
+    ])
+  })
+
+  it("lifts and restores held modifiers for a hover, a drag and a tap", () => {
+    const state = held(shiftLeft())
+    for (
+      const events of [
+        Input.move(state, { x: 3, y: 4 }, 1, []),
+        Input.drag(state, { x: 1, y: 2 }, { x: 5, y: 6 }, 1, []),
+        Input.tap(state, { x: 1, y: 2 }, [])
+      ]
+    ) {
+      const shownEvents = shown(events)
+      assert.strictEqual(shownEvents[0], "up:ShiftLeft:")
+      assert.strictEqual(shownEvents.at(-1), "down:ShiftLeft:shift")
+      assert.isTrue(
+        events.every((event) => event._tag === "Key" || ("modifiers" in event && !event.modifiers.shift))
+      )
+    }
+  })
+
+  it("records pressing a lifted modifier again when the gesture fails, after releasing what it pressed", () => {
+    const state = held(shiftLeft())
+    Input.uncertain(state, "Mouse.click", Input.click(state, { x: 1, y: 2 }, "left", 1, ["Control"]))
+    assert.deepStrictEqual(shown(Option.getOrThrow(state.broken).release), [
+      "mouse.up:control",
+      "up:ControlLeft:",
+      "down:ShiftLeft:shift"
+    ])
+    // A gesture's own release of a held key isn't a lift: nothing presses it again
+    const plain = held(Keys.definition("Meta")!)
+    Input.uncertain(plain, "Keyboard.press", Input.type(plain, "Meta", "us")!)
+    assert.isTrue(Option.isNone(plain.broken))
+  })
+
+  it.effect("presses the lifted modifier again before the next gesture, or leaves the state unknown", () =>
+    Effect.gen(function*() {
+      const state = held(shiftLeft())
+      Input.uncertain(state, "Mouse.click", Input.click(state, { x: 1, y: 2 }, "left", 1, []))
+      const failing = yield* Input.recover(state, () => Effect.fail("refused"))
+      assert.isTrue(Option.isSome(failing))
+      const sent: Array<ReadonlyArray<Adapter.InputEvent>> = []
+      const unknown = yield* Input.recover(state, (events) => Effect.sync(() => void sent.push(events)))
+      assert.isTrue(Option.isNone(unknown))
+      assert.deepStrictEqual(sent.map(shown), [["mouse.up:", "down:ShiftLeft:shift"]])
+    }))
+
+  it("forgets pressing a held key again once that key is released", () => {
+    const state = held(shiftLeft())
+    Input.uncertain(state, "Mouse.click", Input.click(state, { x: 1, y: 2 }, "left", 1, []))
+    Input.released(state, state.keys[0]!)
+    assert.deepStrictEqual(shown(Option.getOrThrow(state.broken).release), ["mouse.up:"])
+  })
+})
