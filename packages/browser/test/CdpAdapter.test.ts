@@ -3249,7 +3249,74 @@ describe("Chromium video writer lifetime", () => {
       })
     ).pipe(onTestClock))
 
-  it.effect("closes a recording that never received a frame without waiting for the finish budget", () =>
+  it.effect("writes a viewport still when a recording closes before the screencast sent a frame", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const written: Array<VideoWriter.Frame> = []
+        const h = yield* sentHeaders().pipe(Effect.provideService(VideoWriter.VideoWriter, {
+          write: (frames, target) =>
+            frames.pipe(Stream.runForEach((frame) => Effect.sync(() => written.push(frame))), Effect.as(target.path))
+        }))
+        yield* h.connection.declare({ _tag: "UserContext", context: h.connection.defaultContext }, {
+          _tag: "Downloads",
+          behavior: { _tag: "Allow", directory: "/tmp" }
+        })
+        const page = yield* h.page.control
+        const scope = yield* Scope.make()
+        const video = yield* page.capability(Capability.Video, { size: { width: 800, height: 600 } }).pipe(
+          Scope.provide(scope)
+        )
+        yield* drain
+        // No Page.screencastFrame arrives before the scope closes, as for a static page that doesn't repaint.
+        const closing = yield* Effect.forkScoped(Scope.close(scope, Exit.void))
+        yield* drain
+        const still = yield* Queue.take(h.captures)
+        assert.deepStrictEqual(still.params, { format: "jpeg", quality: 90, fromSurface: true })
+        yield* h.browser.receive({ id: still.id, sessionId: still.sessionId, result: { data: "/9j/2Q==" } })
+        yield* drain
+        yield* Fiber.join(closing)
+        assert.match(yield* video.file, /^\/tmp\/strider-.*\.webm$/)
+        assert.isAbove(written.length, 0)
+        assert.strictEqual(written[0]!.at, 0)
+        assert.isTrue(written.every((frame) => frame.format === "jpeg"))
+      })
+    ).pipe(onTestClock))
+
+  it.effect("keeps the empty-recording error when the page closes during its first still", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const written: Array<VideoWriter.Frame> = []
+        const h = yield* sentHeaders().pipe(Effect.provideService(VideoWriter.VideoWriter, {
+          write: (frames, target) =>
+            frames.pipe(Stream.runForEach((frame) => Effect.sync(() => written.push(frame))), Effect.as(target.path))
+        }))
+        yield* h.connection.declare({ _tag: "UserContext", context: h.connection.defaultContext }, {
+          _tag: "Downloads",
+          behavior: { _tag: "Allow", directory: "/tmp" }
+        })
+        const page = yield* h.page.control
+        const scope = yield* Scope.make()
+        const video = yield* page.capability(Capability.Video, { size: { width: 800, height: 600 } }).pipe(
+          Scope.provide(scope)
+        )
+        yield* drain
+        // No Page.screencastFrame arrives before the scope closes, as for a static page that doesn't repaint.
+        const closing = yield* Effect.forkScoped(Scope.close(scope, Exit.void))
+        yield* drain
+        yield* Queue.take(h.captures)
+        yield* h.browser.receive({
+          method: "Target.detachedFromTarget",
+          params: { sessionId: "S1", targetId: "76F3487A52CF4F79FE4AD28961E44D32" }
+        })
+        yield* drain
+        yield* Fiber.join(closing)
+        const error = yield* Effect.flip(video.file)
+        assert.match(error.message, /ended before receiving a frame; no writer was started/)
+        assert.strictEqual(written.length, 0)
+      })
+    ).pipe(onTestClock))
+
+  it.effect("fails a frameless recording whose still never answers once the finish budget passes", () =>
     withProtocolScheduler((drain) =>
       Effect.gen(function*() {
         let writes = 0
@@ -3266,19 +3333,16 @@ describe("Chromium video writer lifetime", () => {
           Scope.provide(scope)
         )
         yield* drain
-        // No Page.screencastFrame arrives before the scope closes, as when the page never paints.
         const closing = yield* Effect.forkScoped(Scope.close(scope, Exit.void))
         yield* drain
-        yield* TestClock.adjust("1 second")
+        yield* Queue.take(h.captures)
+        yield* TestClock.adjust("31 seconds")
         yield* drain
-        const closedPromptly = closing.pollUnsafe() !== undefined
-        yield* TestClock.adjust("30 seconds")
         yield* Fiber.join(closing)
-        assert(closedPromptly, "closing a frameless recording must not wait out the writer's finish budget")
         assert.strictEqual(writes, 0)
         const error = yield* Effect.flip(video.file)
         assert(Capability.isCapabilityError(error))
-        assert.notMatch(error.message, /did not finish within/)
+        assert.match(error.message, /before receiving a frame, and none arrived within 30s/)
       })
     ).pipe(onTestClock))
 

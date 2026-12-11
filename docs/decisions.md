@@ -1530,7 +1530,7 @@ or normal source termination ends input and allows `Deadline.DefaultBudget`, as 
 acquired, on the browser clock to finish a started writer, even while the caller scope stays open. The finish stays
 bounded because scope close waits for the writer; a fixed five seconds is rejected because what is left to encode
 at the end depends on the machine's load, not on Strider, and a limit only while input is read is rejected because
-the writer's progress after input ends is not visible. An empty recording fails promptly without starting a writer; source failures
+the writer's progress after input ends is not visible. A recording that ends before its first image while its source is live gets one, a Chromium screenshot or WebKit's capture in flight, within the same budget and stamped no later than the stop time, so a static page or a short recording still writes a file that runs from start to stop; failing at once is rejected because whether a frame has arrived is a race the caller can't control. A source that ended before any image fails without starting a writer; source failures
 retain their errors. A failed or unfinished writer fails
 `file` with `BackendFailure`. Native traces select video when available. Rejected: adding the writer to the
 capability's requirement channel, which would require Firefox callers to provide an unused service; naming the

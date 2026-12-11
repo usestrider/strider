@@ -116,6 +116,10 @@ in the directory its `video` option names.
   repaints. Without `fps`, the file is variable-rate: each frame keeps its time and stays on screen until the next,
   as on Firefox.
   The last picture lasts until recording stops. WebKit keeps each polled sample until the next sample.
+- **A recording closed before its first frame still shows the page.** A static page sends Chromium no frame, and
+  closing a WebKit recording at once leaves its first capture under way, so the recording takes the page's picture
+  as it closes, or lets that capture finish, within the same default budget. The file shows that picture from start
+  to stop. If the page closes first or no picture comes in time, `file` fails; a capture that fails keeps its error.
 - **A resize is fitted, not followed.** The recording carries on through a resize, but the file keeps its size:
   on Chromium and WebKit, every frame is scaled to fit it, centred, with black bars.
 - **A slow writer slows the frames, not the page.** Chromium holds its next frame until the writer takes the last
