@@ -351,11 +351,17 @@ const decide = (
           ) => header.name.toLowerCase() !== "content-length"),
           { name: "content-length", value: { type: "string", value: String(overrides.body.length) } } as const
         ]
+      // Firefox attaches none of its store's cookies to the headers a continue gives, so the request keeps the
+      // Cookie Firefox chose for it when it paused, by its credentials mode, SameSite, and partition
+      const withCookie = headers === undefined ? undefined : [
+        ...headers.filter((header) => header.name.toLowerCase() !== "cookie"),
+        ...obligation.headers.filter((header) => header.name.toLowerCase() === "cookie")
+      ]
       const send = state.send(Network.continueRequest({
         request,
         ...(overrides?.url === undefined ? {} : { url: overrides.url }),
         ...(overrides?.method === undefined ? {} : { method: overrides.method }),
-        ...(headers === undefined ? {} : { headers }),
+        ...(withCookie === undefined ? {} : { headers: withCookie }),
         ...(overrides?.body === undefined ? {} : { body: { type: "base64", value: Kit.encodeBase64(overrides.body) } })
       }))
       // A route's change is measured against the headers it saw, the carried change already applied

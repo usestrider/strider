@@ -13,6 +13,7 @@ import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import * as FiberSet from "effect/FiberSet"
+import * as Headers from "effect/http/Headers"
 import * as HttpBody from "effect/http/HttpBody"
 import * as HttpClientRequest from "effect/http/HttpClientRequest"
 import * as HttpServerResponse from "effect/http/HttpServerResponse"
@@ -30,6 +31,7 @@ import type * as Url from "../Url.ts"
 import type * as Adapter from "./adapter.ts"
 import * as BaseUrl from "./baseUrl.ts"
 import * as BrowserClock from "./browserClock.ts"
+import * as BrowserOwnedHeaders from "./browserOwnedHeaders.ts"
 import * as Handlers from "./handlers.ts"
 import * as HeaderFields from "./headerFields.ts"
 import type * as Model from "./model.ts"
@@ -127,11 +129,38 @@ const unchanged = (paused: Model.PausedRequestEvent): HttpClientRequest.HttpClie
 }
 
 /**
+ * `request` with the browser's own headers as `original` has them: a change can't set or remove one. Each header but
+ * `Content-Length`, which follows the body a change sets.
+ */
+const keepingBrowserOwned = (
+  request: HttpClientRequest.HttpClientRequest,
+  original: HttpClientRequest.HttpClientRequest
+): HttpClientRequest.HttpClientRequest => {
+  const owned = (headers: Headers.Headers) =>
+    Object.entries(plain(headers)).filter(([name, value]) =>
+      name.toLowerCase() !== "content-length" && BrowserOwnedHeaders.owned(name, value)
+    )
+  const changed = owned(request.headers)
+  const kept = owned(original.headers)
+  if (changed.length === 0 && kept.length === 0) return request
+  return HttpClientRequest.makeWith(
+    request.method,
+    request.url,
+    request.urlParams,
+    request.hash,
+    Headers.setAll(Headers.removeMany(request.headers, changed.map(([name]) => name)), Object.fromEntries(kept)),
+    request.body
+  )
+}
+
+/**
  * A paused request, changed by `change` on top of the changes before it: what the routes below see, and what
  * continuing it sends, which is only what differs from the request the browser paused, so a header added doesn't
  * resend the body. A body a change set, an empty one included, is read once, and reused while later changes keep it.
  * A new URL with another scheme than the paused request's is never continued to, so the request continues unchanged;
  * the routes below still see it, and one of them may fulfill it.
+ * The browser's own headers stay as it paused them, and a continue leaves out `Cookie`, so the browser sends its
+ * store's cookies as they are when the request goes.
  */
 const changedTo = (
   paused: Model.PausedRequestEvent,
@@ -141,7 +170,7 @@ const changedTo = (
   Effect.gen(function*() {
     const original = unchanged(paused)
     const base = previous?.request ?? original
-    const request = change(base)
+    const request = keepingBrowserOwned(change(base), original)
     const url = (request: HttpClientRequest.HttpClientRequest) =>
       Effect.map(HttpClientRequest.toWeb(request), (web) => web.url).pipe(
         Effect.mapError((error) => new Undecidable({ message: `its URL doesn't parse: ${error.message}` }))
@@ -170,10 +199,15 @@ const changedTo = (
         !Object.keys(request.headers).some((name) => name.toLowerCase() === "content-type")
       ? { ...(headers ?? plain(original.headers)), "content-type": contentType }
       : headers
-    // The browser says a body's length: Chromium refuses the header from a client
+    // The browser says a body's length: Chromium refuses the header from a client. Without a cookie, it sends the
+    // store's current ones
     const withType = typed === undefined
       ? typed
-      : Object.fromEntries(Object.entries(typed).filter(([name]) => name.toLowerCase() !== "content-length"))
+      : Object.fromEntries(
+        Object.entries(typed).filter(([name]) =>
+          name.toLowerCase() !== "content-length" && name.toLowerCase() !== "cookie"
+        )
+      )
     return {
       request,
       seen: new NetworkRequest.NetworkRequest({
