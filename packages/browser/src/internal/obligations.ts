@@ -10,6 +10,7 @@ import * as Exit from "effect/Exit"
 import * as Option from "effect/Option"
 import * as Queue from "effect/Queue"
 import * as References from "effect/References"
+import * as Result from "effect/Result"
 import * as Diagnostics from "../Diagnostics.ts"
 import * as Adapter from "./adapter.ts"
 import type * as Fold from "./fold.ts"
@@ -169,8 +170,8 @@ const decidePrompt = Effect.fnUntraced(function*(
 })
 
 /**
- * A file chooser, as a dialog is decided: the handler the fold chose, else cancel, reported as an `AutoResolution`,
- * in a context the library created. A chooser in another context is left as the browser has it.
+ * A file chooser, as a dialog is decided: the handler the fold chose, else, or if the backend refuses its decision,
+ * cancel, reported as an `AutoResolution`, in a context the library created. A chooser in another context is left as the browser has it.
  */
 const decideChooser = Effect.fnUntraced(function*(
   fold: Fold.Fold,
@@ -179,9 +180,17 @@ const decideChooser = Effect.fnUntraced(function*(
 ) {
   if (Option.isSome(handler)) {
     const decision = yield* handler.value.decide(chooser, obligation)
-    // A handler's files are set under its deadline, as part of its decision, which leaves nothing to send
     if (Option.isSome(decision)) {
-      return decision.value._tag === "SetFiles" ? undefined : yield* resolve(adapter, obligation, decision.value)
+      // A handler's files are set under its deadline, as part of its decision, which leaves nothing to send; a
+      // refusal there fails the handler, which reports it, and the chooser is canceled below
+      if (decision.value._tag === "SetFiles") return
+      const sent = yield* Effect.exit(adapter.resolve(obligation, decision.value))
+      const why = refused(sent)
+      if (Option.isNone(why)) return
+      // Not applied, so the chooser is canceled as for a handler that failed
+      yield* logUnhandled(
+        `FileChooser.handle: the handler's decision for the file chooser couldn't be applied, so canceling it decides: ${why.value}`
+      )
     }
   }
   if (Option.isNone(page) || Option.isNone(context) || !owned) return
@@ -249,8 +258,9 @@ const decideByRoutes = Effect.fnUntraced(function*(
     at: Adapter.now()
   })
   if (changed !== undefined) {
-    const sent = yield* Effect.exit(adapter.resolve(obligation, changed.decision))
-    const why = refused(sent)
+    const why = Result.isFailure(changed.decision)
+      ? Option.some(changed.decision.failure)
+      : refused(yield* Effect.exit(adapter.resolve(obligation, changed.decision.success)))
     if (Option.isNone(why)) return
     yield* logUnhandled(
       `The changes routes made to ${shown} couldn't be applied, so it continues unchanged: ${why.value}`

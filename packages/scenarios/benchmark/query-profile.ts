@@ -101,7 +101,7 @@ const instrument = (underlying: Transport.Transport): Transport.Transport => ({
   }))
 })
 const layer = BrowserImpl.layer(Effect.fnUntraced(function*(sink) {
-  const launched = yield* Launcher.launch({ executablePath })
+  const launched = yield* Launcher.launch({ startupWindow: true, executablePath })
   transport = launched.transport
   return yield* CdpAdapter.connect(instrument(transport), { sink, ownership: "launched" })
 })).pipe(Layer.provideMerge(NodeServices.layer))

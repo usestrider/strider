@@ -5,7 +5,7 @@
  */
 import * as NodeServices from "@effect/platform-node/NodeServices"
 import { assert, describe, layer } from "@effect/vitest"
-import { Browser, Dialog, Expect, FileInput, Route } from "@usestrider/browser"
+import { AutoResolution, Browser, Dialog, Expect, FileChooser, FileInput, Route } from "@usestrider/browser"
 import { WebKit } from "@usestrider/browser/webkit"
 import * as Cause from "effect/Cause"
 import * as Deferred from "effect/Deferred"
@@ -145,6 +145,37 @@ const silentListenerCases = [
 
 describe("Stock WebKit, launched in automation mode", () => {
   layer(NodeServices.layer, { excludeTestServices: true, timeout })((it) => {
+    it.effect(
+      "reports refusal when a chooser's input cannot be identified",
+      () =>
+        launched(Effect.gen(function*() {
+          const served = yield* site
+          const page = yield* Browser.newPage()
+          yield* page.goto(
+            fixtureUrl(
+              served.origin,
+              `<div id="host"></div><button>Pick</button><p id="out">none</p><script>
+            const root = document.getElementById("host").attachShadow({ mode: "closed" })
+            root.innerHTML = '<label for="file">File</label><input id="file" type="file">'
+            document.querySelector("button").onclick = () => root.querySelector("label").click()
+            root.querySelector("input").onchange = (event) => {
+              document.getElementById("out").textContent = event.target.files[0].name
+            }
+          </script>`
+            ),
+            { waitUntil: "load" }
+          )
+          yield* FileChooser.handle(page, FileChooser.choose(FileInput.local(import.meta.filename)))
+          // A label activates the input without calling its wrapped click method, and a closed shadow root hides
+          // the input from the window's click listener
+          const resolution = yield* AutoResolution.next(page, { subject: "FileChooser" })
+          yield* page.getByRole("button", { name: "Pick", exact: true }).click()
+          assert.strictEqual((yield* resolution).decision, "cancel")
+          assert.strictEqual(yield* page.locator("#out").readText, "none")
+        })),
+      timeout
+    )
+
     it.effect(
       "keeps an upload on its bound input when another element is removed during node resolution",
       () =>
@@ -806,10 +837,13 @@ describe("Stock WebKit, launched in automation mode", () => {
           const made = yield* page.goto(`${origin}/made-up`)
           assert(made._tag === "Committed" && Option.isSome(made.response))
           assert.strictEqual(made.response.value.status, 201)
-          yield* page.goto(fixtureUrl(
-            origin,
-            `<title>Upload</title><input type=file id=f><p id=out></p><script>f.onchange = () => { out.textContent = [...f.files].map((file) => file.name + ':' + file.size).join(',') }</script>`
-          ))
+          yield* page.goto(
+            fixtureUrl(
+              origin,
+              `<title>Upload</title><input type=file id=f><p id=out></p><script>f.onchange = () => { out.textContent = [...f.files].map((file) => file.name + ':' + file.size).join(',') }</script>`
+            ),
+            { waitUntil: "load" }
+          )
           yield* page.locator("#f").setInputFiles(FileInput.local(`${dir}/note.txt`))
           yield* page.locator("#out").pipe(Expect.toHaveText("note.txt:3"))
         }))

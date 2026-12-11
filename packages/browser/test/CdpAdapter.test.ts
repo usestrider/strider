@@ -33,6 +33,7 @@ import * as Cleanup from "../src/internal/declarationCleanup.ts"
 import * as Fold from "../src/internal/fold.ts"
 import * as Handles from "../src/internal/handles.ts"
 import * as Har from "../src/internal/har.ts"
+import * as HeaderFields from "../src/internal/headerFields.ts"
 import * as ProtocolClient from "../src/internal/protocolClient.ts"
 import * as Readable from "../src/internal/readable.ts"
 import * as Protocol from "../src/protocol/Protocol.ts"
@@ -708,7 +709,7 @@ describe("CDP combined locale and user-agent declarations", () => {
                 params: {
                   userAgent,
                   ...(locale === undefined ? {} : { acceptLanguage: locale }),
-                  ...(platform === undefined ? {} : { platform })
+                  ...(platform === undefined ? {} : { platform, userAgentMetadata: hints(platform) })
                 }
               })
             }
@@ -723,7 +724,8 @@ describe("CDP combined locale and user-agent declarations", () => {
           const ua = (value: string): Adapter.Override => ({
             _tag: "UserAgent",
             userAgent: `${value} UA`,
-            platform: Option.some(`${value} platform`)
+            platform: Option.some(`${value} platform`),
+            clientHints: Option.some(hints(`${value} platform`))
           })
           const browserScope: Adapter.DeclarationScope = { _tag: "Browser" }
           const contextScope: Adapter.DeclarationScope = { _tag: "UserContext", context: adapter.defaultContext }
@@ -732,7 +734,7 @@ describe("CDP combined locale and user-agent declarations", () => {
           const releaseFirst = yield* install(browserScope, first)
           yield* snapshot(
             "first kind",
-            order === "Locale first" ? "HeadlessChrome" : "Browser UA",
+            order === "Locale first" ? "" : "Browser UA",
             order === "Locale first" ? "en-GB" : undefined,
             order === "Locale first" ? undefined : "Browser platform"
           )
@@ -775,13 +777,13 @@ describe("CDP combined locale and user-agent declarations", () => {
           yield* releaseSecond
           yield* snapshot(
             "release second kind",
-            order === "Locale first" ? "HeadlessChrome" : "Browser UA",
+            order === "Locale first" ? "" : "Browser UA",
             order === "Locale first" ? "en-GB" : undefined,
             order === "Locale first" ? undefined : "Browser platform"
           )
           // A fresh target with no declarations needs no command; restoration is checked on the existing target.
           yield* releaseFirst
-          if (timing === "existing target") yield* snapshot("release last kind", "HeadlessChrome")
+          if (timing === "existing target") yield* snapshot("release last kind", "")
           assert.deepStrictEqual(observed, expected)
         }))
     }
@@ -877,7 +879,8 @@ describe("CDP complete intermediate locale and user-agent payloads", () => {
           const ua = (value: string): Adapter.Override => ({
             _tag: "UserAgent",
             userAgent: `${value} UA`,
-            platform: Option.some(`${value} platform`)
+            platform: Option.some(`${value} platform`),
+            clientHints: Option.none()
           })
           const browserScope: Adapter.DeclarationScope = { _tag: "Browser" }
           const first = order === "Locale first" ? locale("en-GB") : ua("Browser")
@@ -885,7 +888,7 @@ describe("CDP complete intermediate locale and user-agent payloads", () => {
           const releaseFirst = yield* install(browserScope, first)
           yield* snapshot(
             "first kind",
-            order === "Locale first" ? "HeadlessChrome" : "Browser UA",
+            order === "Locale first" ? "" : "Browser UA",
             order === "Locale first" ? "en-GB" : undefined,
             order === "Locale first" ? undefined : "Browser platform"
           )
@@ -894,7 +897,8 @@ describe("CDP complete intermediate locale and user-agent payloads", () => {
           const releaseReplacement = yield* install(browserScope, {
             _tag: "UserAgent",
             userAgent: "Replacement UA",
-            platform: Option.none()
+            platform: Option.none(),
+            clientHints: Option.none()
           })
           yield* snapshot("replace without platform", "Replacement UA", "en-GB")
           const releaseLocale = yield* install(browserScope, locale("fr-FR"))
@@ -906,7 +910,7 @@ describe("CDP complete intermediate locale and user-agent payloads", () => {
           yield* releaseSecond
           yield* snapshot(
             "release second kind",
-            order === "Locale first" ? "HeadlessChrome" : "Browser UA",
+            order === "Locale first" ? "" : "Browser UA",
             order === "Locale first" ? "en-GB" : undefined,
             order === "Locale first" ? undefined : "Browser platform"
           )
@@ -1023,7 +1027,7 @@ describe("CDP locale declaration release", () => {
             assert.deepStrictEqual(localeCommands.at(-1)?.params, remaining === undefined ? {} : { locale: remaining })
             const languageCommands = commands.filter((command) => command.method === "Emulation.setUserAgentOverride")
             assert.deepStrictEqual(languageCommands.at(-1)?.params, {
-              userAgent: "HeadlessChrome",
+              userAgent: "",
               ...(remaining === undefined ? {} : { acceptLanguage: remaining })
             })
             assert.strictEqual(languageCommands.at(-1)?.sessionId, "S1")
@@ -1129,7 +1133,7 @@ describe("CDP locale declaration release", () => {
         )
         assert.deepStrictEqual(
           commands.filter((command) => command.method === "Emulation.setUserAgentOverride").at(-1)?.params,
-          { userAgent: "HeadlessChrome" }
+          { userAgent: "" }
         )
       })
     ))
@@ -1523,17 +1527,20 @@ describe("CDP adapter redirect headers", () => {
           )
           assert.strictEqual(requests.length, 2)
           if (ordering === "ambiguous prefix") {
-            assert.deepStrictEqual(headers.map((fact) => ({ hop: fact.hop, cookie: fact.headers.cookie })), [
-              { hop: requests[0]!.request.hop, cookie: undefined },
-              { hop: requests[1]!.request.hop, cookie: "flavor=oat" }
-            ])
+            assert.deepStrictEqual(
+              headers.map((fact) => ({ hop: fact.hop, cookie: HeaderFields.headersOf(fact.fields).cookie })),
+              [
+                { hop: requests[0]!.request.hop, cookie: undefined },
+                { hop: requests[1]!.request.hop, cookie: "flavor=oat" }
+              ]
+            )
           }
           if (assertion === "per-hop headers") {
             const received = facts.filter((fact): fact is Extract<Adapter.Fact, { _tag: "HopHeaders" }> =>
               fact._tag === "HopHeaders" && fact.phase === "response"
             )
             assert.deepStrictEqual(
-              received.map((fact) => ({ hop: fact.hop, value: fact.headers["x-hop"] })),
+              received.map((fact) => ({ hop: fact.hop, value: HeaderFields.headersOf(fact.fields)["x-hop"] })),
               (ordering === "first without ExtraInfo" || ordering === "ambiguous prefix") ?
                 [{ hop: requests[1]!.request.hop, value: "last" }]
                 : ordering === "last without ExtraInfo" ?
@@ -1541,7 +1548,10 @@ describe("CDP adapter redirect headers", () => {
                 : [{ hop: requests[0]!.request.hop, value: "first" }, { hop: requests[1]!.request.hop, value: "last" }]
             )
             assert.deepStrictEqual(
-              headers.map((fact) => ({ hop: fact.hop, contentType: fact.headers["content-type"] })),
+              headers.map((fact) => ({
+                hop: fact.hop,
+                contentType: HeaderFields.headersOf(fact.fields)["content-type"]
+              })),
               [
                 { hop: requests[0]!.request.hop, contentType: "application/json" },
                 { hop: requests[1]!.request.hop, contentType: "application/json" }
@@ -1560,7 +1570,7 @@ describe("CDP adapter redirect headers", () => {
                       yield* SubscriptionRef.make({
                         response: Option.none(),
                         received: Option.none(),
-                        sent: Option.fromUndefinedOr(headers.findLast((fact) => fact.hop === request.hop)?.headers)
+                        sent: Option.fromUndefinedOr(headers.findLast((fact) => fact.hop === request.hop)?.fields)
                       })
                     ),
                     sentKnown: Deferred.makeUnsafe(),
@@ -1594,7 +1604,8 @@ describe("CDP adapter redirect headers", () => {
 
 // A script a declaration installs, not the folder watch every page and frame target gets in the utility world
 const declaredScript = (command: Sent) =>
-  command.method === "Page.addScriptToEvaluateOnNewDocument" && command.params?.worldName !== "__strider_utility__"
+  command.method === "Page.addScriptToEvaluateOnNewDocument" &&
+  !String(command.params?.worldName).startsWith("__strider_utility__")
 
 const metrics = {
   cssLayoutViewport: { pageX: 0, pageY: 0, clientWidth: 800, clientHeight: 600 },
@@ -1609,6 +1620,9 @@ const metrics = {
   },
   cssContentSize: { x: 0, y: 0, width: 900, height: 1800 }
 }
+/** Client hints named for the platform they describe. */
+const hints = (platform: string) => ({ platform, platformVersion: "1", architecture: "", model: "", mobile: false })
+
 const replyMetrics = (browser: Effect.Success<typeof makeBrowser>, command: Sent) =>
   browser.receive({ id: command.id, sessionId: command.sessionId, result: metrics })
 
@@ -1995,7 +2009,10 @@ describe("Chromium public sent-header waiting", () => {
         { detail: "full", include: new Set(), bodies: { _tag: "Embed" } }
       )
       const retained = Option.getOrThrow(hop)
-      assert.strictEqual(Option.getOrThrow(retained.state.getUnsafe().sent).cookie, "flavor=oat")
+      assert.strictEqual(
+        HeaderFields.headersOf(Option.getOrThrow(retained.state.getUnsafe().sent)).cookie,
+        "flavor=oat"
+      )
       assert.deepStrictEqual(yield* Fiber.join(waiting), request.headers)
       const recorded = entry.request
       assert.deepStrictEqual({

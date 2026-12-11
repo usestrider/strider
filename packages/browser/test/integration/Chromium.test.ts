@@ -91,7 +91,7 @@ describe("Chromium over CDP", () => {
               })
               yield* Effect.scoped(Effect.gen(function*() {
                 const launcher = debugging === "pipe" ? ChromiumLauncher.launch : ChromiumLauncher.launchWithPort
-                const { transport } = yield* launcher({ executablePath: executable })
+                const { transport } = yield* launcher({ startupWindow: true, executablePath: executable })
                 const cdp = yield* CdpConnection.make(transport)
                 const { page } = yield* openPage(cdp)
                 const result = yield* Runtime.evaluate({

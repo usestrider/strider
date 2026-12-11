@@ -151,6 +151,24 @@ export type Status = typeof Status.Type
 /**
  * A snapshot of a page's frame tree.
  *
+ * **Example** (Reading frame names)
+ *
+ * ```ts import.meta.vitest
+ * import { Page } from "@usestrider/browser"
+ * import { Effect, Option } from "effect"
+ *
+ * const frameNames = (tree: Page.FrameTree): ReadonlyArray<string> =>
+ *   tree.children.flatMap((frame) => [
+ *     ...Option.toArray(frame.name),
+ *     ...frameNames(frame)
+ *   ])
+ *
+ * const listFrameNames = Effect.fn("listFrameNames")(function*(page: Page.ObservedPage) {
+ *   const tree = yield* page.frames
+ *   return frameNames(tree)
+ * })
+ * ```
+ *
  * @stability unstable
  * @category models
  * @since 0.1.0
@@ -158,6 +176,13 @@ export type Status = typeof Status.Type
 export interface FrameTree {
   readonly id: Target.NavigableId
   readonly url: Url.Url
+  /**
+   * The frame's name, as the browser reports it each time the frame navigates: its `<iframe>` element's `name`
+   * attribute, or its `id` where it has no `name`. Chromium reports the frame's `window.name` instead once the frame
+   * has set it and navigated, and gives a cross-site frame no `id` fallback; stock WebKit keeps the element's name.
+   * `None` for a frame the browser reports no name for, for the page itself on every browser, and for every frame on
+   * Firefox, which reports no frame's name.
+   */
   readonly name: Option.Option<string>
   readonly children: ReadonlyArray<FrameTree>
 }
@@ -253,8 +278,12 @@ export const FrameTree: Schema.Codec<FrameTree, FrameTreeEncoded> = Schema.Struc
 export type ScreenshotOptions = ScreenshotFormat & {
   /**
    * What to capture: `"viewport"`, `"fullPage"`, `{ clip }`, a rectangle of the page in CSS pixels, or
-   * `{ element }`, the one element a locator matches. A clip or an element is captured beyond the viewport if
-   * needed, unless `beyondViewport` is `false`, never by scrolling.
+   * `{ element }`, the one element a locator matches: the smallest rectangle of whole CSS pixels that holds its box
+   * to within a thousandth of a pixel, at least one pixel on each side, so an element with fractional edges keeps its
+   * last row and column. A clip is captured as given. A clip or an element is captured beyond the viewport if needed,
+   * unless `beyondViewport` is `false`, never by scrolling. A clip, or an element's box, without a positive width and
+   * height fails the capture with `InvalidInput`. Firefox can't capture an image wider or taller than 65535 pixels: a
+   * larger area fails the capture with `InvalidInput` naming `area`, with Firefox's message.
    *
    * @default "viewport"
    */
@@ -312,12 +341,13 @@ export type ScreenshotOptions = ScreenshotFormat & {
  * `animations: "disabled"` gives a capture that doesn't depend on when it was taken.
  *
  * Each locator in `mask` hides every element it matches, in its own frame, behind a box of `maskColor` over the
- * element's border box, in every area a capture takes: the viewport, the full page or an element. A locator that
+ * element's border box, in every area a capture takes: the viewport, the full page, or an element, except in a
+ * frame from another site on Chromium (see Gotchas). A locator that
  * matches nothing hides nothing and isn't an error. A `maskColor` that isn't a CSS color fails the capture with
  * `InvalidInput` before any box is drawn.
  *
  * A capture hides the blinking caret of a focused field unless `caret` is `"initial"`, so two captures of the
- * same page give the same image. A focused element whose own `!important` caret color the stylesheet can't
+ * same page give the same image, apart from frames from another site on Chromium (see Gotchas). A focused element whose own `!important` caret color the stylesheet can't
  * override, or one focused during the capture, gets a transparent caret in its inline style, and its style is put
  * back once no capture of the page is hiding the caret.
  * `style` is a stylesheet applied to every frame's document and each open shadow root for the capture, before
@@ -325,6 +355,11 @@ export type ScreenshotOptions = ScreenshotFormat & {
  * CSS it can't parse is dropped, as the browser drops it, and `@import` rules are ignored.
  *
  * **Gotchas**
+ *
+ * On Chromium, a frame from another site draws in a process of its own, and a capture shows that frame as it last
+ * drew it, which may not have the masks, `style`, or hidden caret yet. A mask in such a frame doesn't guarantee
+ * that what it covers is hidden, and the frame's caret or changing content may make two captures differ. The
+ * capability table says so as `screenshot.crossSiteFrames`.
  *
  * The boxes and the stylesheet are put into the page for the capture, so a headed browser shows them for that
  * long, and the page's scripts can see the change: the stylesheet is in `adoptedStyleSheets`. They are removed
@@ -857,7 +892,7 @@ export interface ObservedPage extends Pipeable.Pipeable, Equal.Equal, Inspectabl
    */
   readonly frames: Watchable.Watchable<FrameTree>
   /**
-   * The page's dedicated workers.
+   * The page's dedicated workers, including those its dedicated workers start.
    *
    * **Example** (Listing the page's workers)
    *
@@ -1040,7 +1075,8 @@ export interface ReadonlyPage extends ObservedPage, Locator.Queries<Locator.Read
    */
   readonly title: Effect.Effect<string, PageError | Target.TargetGone | Deadline.Timeout>
   /**
-   * The document's serialized HTML, its doctype first.
+   * The document's serialized HTML: each of its top-level nodes in order, such as the doctype, the `<html>` element,
+   * and any comment before or after it.
    *
    * **Details**
    *
@@ -1112,7 +1148,8 @@ export interface ReadonlyPage extends ObservedPage, Locator.Queries<Locator.Read
    * On Chromium, an iframe from another site is drawn by a process of its own, and a screenshot shows what that
    * process last drew. So a change made in such an iframe just before the capture can be missing from it, including
    * the capture's own `style`, its masks, and the caret it hides. A mask over content in such an iframe is not a
-   * guarantee that the content is hidden in the image.
+   * guarantee that the content is hidden in the image. The capability table says so as `screenshot.crossSiteFrames`,
+   * partial on Chromium.
    *
    * Every Chromium screenshot first reads renderer layout metrics, including viewport captures. This adds a
    * renderer round trip and style/layout work within the existing deadline; a paused or slow renderer can
@@ -1126,17 +1163,18 @@ export interface ReadonlyPage extends ObservedPage, Locator.Queries<Locator.Read
    * was interrupted or timed out, or until the page's main document is replaced. Screenshots of different pages
    * still run together.
    *
-   * On Chromium, committed main-document replacement before the native capture reply fails with
-   * `CaptureInvalidated`, naming both documents, including a same-URL reload. Preparation belongs to the
-   * original document too. Same-document changes and canceled navigations do not invalidate capture. The
-   * first received native reply keeps its result across a later replacement, even while decoding.
-   * Once the capture was sent, the error returns only after an `omitBackground` capture's background is reset
-   * and the next screenshot of the page may start, as a screenshot that succeeds does. This does not cancel
-   * Chromium's pending command or retry. A caller
-   * may explicitly capture again. In a controlled overlap on Chromium 155.0.8059.79, an immediate second
-   * capture returned replacement-document pixels at the requested viewport dimensions. Completion and
-   * unchanged dimensions are not guaranteed for every invalidation.
-   * Other backends, subframe replacement, and hangs without a main-document commit keep the existing deadline.
+   * On Chromium and Firefox, committed main-document replacement before the native capture reply fails with
+   * `CaptureInvalidated`, naming both documents, including a same-URL reload, whether the browser then answered
+   * with an image or an error. Preparation belongs to the original document too. Same-document changes and
+   * canceled navigations do not invalidate capture. The first received native reply keeps its result across a
+   * later replacement, even while decoding. On Chromium, once the capture was sent, the error returns only after
+   * an `omitBackground` capture's background is reset and the next screenshot of the page may start, as a
+   * screenshot that succeeds does. This does not cancel the browser's pending command or retry. A caller may
+   * explicitly capture again. In a controlled overlap on Chromium 155.0.8059.79, an immediate second capture
+   * returned replacement-document pixels at the requested viewport dimensions. Completion and unchanged
+   * dimensions are not guaranteed for every invalidation. On a page that keeps replacing its document, most
+   * captures fail this way. Stock WebKit, subframe replacement, and hangs without a main-document commit keep the
+   * existing deadline.
    *
    * **Example** (Capturing one element)
    *
@@ -1216,9 +1254,12 @@ export interface ReadonlyPage extends ObservedPage, Locator.Queries<Locator.Read
    *
    * Arguments cross by value: undefined, null, strings, numbers (including NaN, -0, and infinities), booleans,
    * bigints, Date, RegExp, Map, and Set retain their types recursively inside arrays and objects. Objects copy
-   * their own enumerable string keys, except that Firefox currently drops an own `__proto__` key.
-   * Handles passed as arguments refer to their existing values in the same realm. These argument rules are
-   * separate from `JSHandle.Serialized`, which describes the returned value.
+   * their own enumerable string keys, except that Firefox currently drops an own `__proto__` key. A function or
+   * symbol anywhere in an argument fails with `NotSerializable` at its path, such as `args[0].cb`.
+   * A handle, whether it is an argument or nested anywhere inside one (in an array, an object, a `Map`, or a `Set`),
+   * refers to its existing value, in its own realm only; one from another realm fails with `NotSerializable`, naming
+   * its path. These argument rules are separate from `JSHandle.Serialized`, which describes the returned value and
+   * leaves functions out.
    *
    * **Gotchas**
    *
@@ -1333,6 +1374,12 @@ export interface Page extends ReadonlyPage {
   /**
    * A screenshot; the viewport as PNG unless options say otherwise. With control, it can also hide elements
    * behind a box (`mask`).
+   *
+   * **Gotchas**
+   *
+   * On Chromium, a frame from another site shows as it last drew, which may not have the capture's masks, `style`,
+   * or hidden caret yet, so a mask there doesn't guarantee that what it covers is hidden. `ControlScreenshotOptions`
+   * says more, and the capability table says so as `screenshot.crossSiteFrames`.
    *
    * **Example** (Hiding a timestamp that changes on every run)
    *
@@ -1502,9 +1549,12 @@ export interface Page extends ReadonlyPage {
    *
    * Arguments cross by value: undefined, null, strings, numbers (including NaN, -0, and infinities), booleans,
    * bigints, Date, RegExp, Map, and Set retain their types recursively inside arrays and objects. Objects copy
-   * their own enumerable string keys, except that Firefox currently drops an own `__proto__` key.
-   * Handles passed as arguments refer to their existing values in the same realm. These argument rules are
-   * separate from `JSHandle.Serialized`, which describes the returned value.
+   * their own enumerable string keys, except that Firefox currently drops an own `__proto__` key. A function or
+   * symbol anywhere in an argument fails with `NotSerializable` at its path, such as `args[0].cb`.
+   * A handle, whether it is an argument or nested anywhere inside one (in an array, an object, a `Map`, or a `Set`),
+   * refers to its existing value, in its own realm only; one from another realm fails with `NotSerializable`, naming
+   * its path. These argument rules are separate from `JSHandle.Serialized`, which describes the returned value and
+   * leaves functions out.
    *
    * **Gotchas**
    *
@@ -1622,11 +1672,22 @@ export interface Page extends ReadonlyPage {
    * route, even before its headers arrive. A response that does pause selects the current routes by precedence.
    *
    * On Chromium, the cache setting is confirmed before this returns, except while a navigation is under way in
-   * the page: then it is sent before this returns, and the new document has it from its commit. On Firefox, a
-   * dedicated worker's requests still use the cache.
+   * the page or a dialog is open on it: then it is sent before this returns, and the page has it from the dialog's
+   * close, or shortly after the new document commits. A route added while the page is navigating may not keep that
+   * new document's earliest requests out of the HTTP cache, so one its first script sends can still be answered
+   * from the cache; add the route before navigating to be sure. On Firefox, a dedicated worker's requests still use
+   * the cache.
+   *
+   * On Chromium, a route added while a dialog is open, on a page with no route yet, can miss the request the
+   * page's script starts as that dialog returns, such as a `fetch` right after `alert`. Requests that start later
+   * are routed.
    *
    * On Chromium, a route that matches a cross-origin request also sees its CORS preflight, an `OPTIONS`
    * request, which Firefox and WebKit don't show. WebKit pauses only a redirect's first hop.
+   *
+   * On stock WebKit, a route doesn't see a synchronous XHR: the request goes to the network unrouted. A route
+   * whose pattern matches the URL of a `<link rel=preload>` stops the preload from loading at all, and no
+   * request, response, or failure is reported for it.
    *
    * The phase defaults to `"request"`. Response-only handlers require `{ phase: "response" }`, and
    * authentication handlers require `{ phase: "auth" }`. When options may omit the phase, the handler must
@@ -1794,7 +1855,14 @@ export interface Page extends ReadonlyPage {
     options?: {
       /** Maximum invocations, a positive safe integer. @default unlimited */
       readonly times?: number | undefined
-      /** Skip waiting for the trigger to become hidden after the callback. @default false */
+      /**
+       * Skip waiting for the trigger to become hidden after the callback. Such a handler runs at most once per
+       * action attempt, and once per assertion check. An action's later checks don't run it again while its trigger
+       * stays visible; the action runs it again when it tries again, after its last check before input found the
+       * target not ready or its input guard stopped the gesture before the page saw it. An assertion's check after
+       * the callback runs without it, and a later check runs it again if its trigger is visible.
+       * @default false
+       */
       readonly noWaitAfter?: boolean | undefined
     } | undefined
   ): Effect.Effect<Declaration.Registration, PageError | Target.TargetGone | Deadline.Timeout, Scope.Scope | R>
@@ -1938,6 +2006,13 @@ export interface Page extends ReadonlyPage {
    *
    * A page's overrides take precedence over its context's. One call is one registration: if the backend can't
    * apply a field, the call fails with `Unsupported` before applying any (see `Emulation`).
+   *
+   * **Gotchas**
+   *
+   * - On Firefox, a dedicated worker's requests send the browser's own `user-agent` header, though its
+   *   `navigator.userAgent` is emulated (`emulation.userAgent.dedicatedWorkerRequests`).
+   * - A dedicated worker that's already running keeps the `navigator.userAgent` it started with; its languages and
+   *   request headers follow a new or removed declaration.
    *
    * **Example** (A phone-sized viewport for one step)
    *
@@ -2226,15 +2301,31 @@ export class CloseCanceled extends Schema.Error<CloseCanceled>("@usestrider/brow
 }
 
 /**
- * A Chromium `page.screenshot` call's main document was replaced before its native capture reply arrived.
+ * A `page.screenshot` call's main document was replaced before its native capture reply arrived, on Chromium or
+ * Firefox.
  *
  * **Details**
  *
- * The capture is not retried, and Chromium's outstanding command cannot be canceled. A capture already sent
- * returns this error only after its transparent background, if it asked for one, is reset. A caller may explicitly capture the replacement document, but this error does
- * not guarantee that a subsequent capture will complete. An immediate explicit replacement capture completed
+ * The capture is not retried, and the browser's outstanding command cannot be canceled. On Chromium, a capture
+ * already sent returns this error only after its transparent background, if it asked for one, is reset. A caller
+ * may explicitly capture the replacement document, but this error does not guarantee that a subsequent capture
+ * will complete. An immediate explicit replacement capture completed
  * with the expected pixels and viewport dimensions in a controlled Chromium 155.0.8059.79 overlap.
- * Other backends retain their existing behavior.
+ * Stock WebKit retains its existing behavior.
+ *
+ * **Example** (Skipping a screenshot the page navigated away from)
+ *
+ * ```ts import.meta.vitest
+ * import { Page } from "@usestrider/browser"
+ * import { Effect, Option } from "effect"
+ *
+ * const snapshot = Effect.fn("snapshot")(function*(page: Page.Page) {
+ *   return yield* page.screenshot().pipe(
+ *     Effect.map(Option.some),
+ *     Effect.catchReason("PageError", "CaptureInvalidated", () => Effect.succeedNone)
+ *   )
+ * })
+ * ```
  *
  * @stability unstable
  * @category errors

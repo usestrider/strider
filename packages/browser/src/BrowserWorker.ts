@@ -4,8 +4,8 @@
  * A worker has its owner's access: waiting on a `Page` or a `UserContext` gives a `BrowserWorker` you can evaluate
  * in, and waiting on a page or context you only observe gives an `ObservedBrowserWorker`.
  *
- * A worker is reported when it starts: a dedicated worker to its page and context, and a shared or service worker
- * to its context. Shared and service workers are reported on Chromium only; asking for them on Firefox or WebKit
+ * A worker is reported when it starts: a dedicated worker to its page and context, including one that another
+ * dedicated worker of the page starts, and a shared or service worker to its context. Shared and service workers are reported on Chromium only; asking for them on Firefox or WebKit
  * fails with `Unsupported` (`workers.shared`, `workers.service`).
  *
  * @stability unstable
@@ -99,8 +99,8 @@ export interface BrowserWorker extends ObservedBrowserWorker {
    *
    * Arguments cross by value, as `Page.evaluate`'s do: primitives, `Date`, `RegExp`, `Map`, `Set`, arrays, and
    * plain objects, recursively. A `JSHandle` from the worker's realm, such as one `evaluateHandle` returned,
-   * crosses as the value it refers to; one from another realm, or a value that can't cross, fails with
-   * `NotSerializable`, naming the argument's path.
+   * crosses as the value it refers to, whether it is an argument or nested anywhere inside one; one from another
+   * realm, or a value that can't cross, fails with `NotSerializable`, naming its path.
    *
    * On Chromium, an evaluation in a dedicated worker that has just started waits until the worker's script has
    * loaded and any init scripts for it have run, then goes ahead; if the worker ends first, it fails with the

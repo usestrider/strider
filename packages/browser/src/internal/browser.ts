@@ -737,6 +737,7 @@ export const make = Effect.fnUntraced(function*(model: Model.Model) {
       if (options?.storageState !== undefined) {
         yield* StorageStates.refuseUnsupportedOpfs(runtime, options.storageState, id, operation)
         yield* StorageStates.refuseNamelessCookies(runtime, options.storageState, id, operation)
+        yield* StorageStates.refuseInsecureSameSiteNone(options.storageState, id, operation)
         const partitions = yield* StorageStates.unsupportedPartitions(runtime, options.storageState)
         if (partitions.length > 0) {
           return yield* Effect.fail(contextError(
@@ -788,6 +789,17 @@ export const make = Effect.fnUntraced(function*(model: Model.Model) {
             backend: runtime.backend,
             hint: capabilities.find((entry) => entry.name === "bypassCSP")?.limitations.join("; ") ||
               "This backend can't set a page's Content Security Policy aside"
+          }),
+          id
+        ))
+      }
+      if (options?.cancelChallenges === true && !reports("network.challenges")) {
+        return yield* Effect.fail(contextError(
+          operation,
+          new Reason.Unsupported({
+            capability: "network.challenges",
+            backend: runtime.backend,
+            hint: "This backend can't pause an authentication challenge"
           }),
           id
         ))
@@ -870,7 +882,8 @@ export const make = Effect.fnUntraced(function*(model: Model.Model) {
               ? undefined
               : options.emulation.viewport.deviceScaleFactor ?? 1,
             requestTiming: options?.requestTiming,
-            requestSizes: options?.requestSizes
+            requestSizes: options?.requestSizes,
+            downloadsDeclared: asked === "deny" || Option.isSome(downloads)
           })).pipe(
             Effect.catch(failed),
             Effect.flatMap((id) =>
@@ -945,8 +958,11 @@ export const make = Effect.fnUntraced(function*(model: Model.Model) {
         )
       }
       // A challenge no route answers gets the server's response, never the browser's prompt, which nothing answers
-      // headless, wherever the backend can pause one (QUIRKS.md, Q95 and Q252)
-      if (!adopt && reports("network.challenges")) {
+      // headless (QUIRKS.md, Q95 and Q252). By default only where pausing challenges pauses nothing else: on
+      // Chromium it pauses every document, which keeps request interception on and slows every request
+      const fully = capabilities.some((entry) => entry.name === "network.challenges" && entry.status === "supported")
+      const cancelsChallenges = reports("network.challenges") && (options?.cancelChallenges ?? fully)
+      if (cancelsChallenges && !adopt) {
         yield* adapter.declare(scope, { _tag: "Challenges", retiring: () => retiring }).pipe(Effect.catch(failed))
       }
       if (asked === "deny") {
@@ -965,11 +981,16 @@ export const make = Effect.fnUntraced(function*(model: Model.Model) {
       // This setup's directory replaces an earlier setup's, as a reclaim's does; its downloads keep their own.
       // A reclaim that fails before it commits rolls its declarations back, and the earlier directory with them
       const priorDownloads = entry.downloads
+      const priorChallenges = entry.cancelsChallenges
       yield* Effect.addFinalizer(() =>
         Effect.sync(() => {
-          if (!committed()) entry.downloads = priorDownloads
+          if (committed()) return
+          entry.downloads = priorDownloads
+          entry.cancelsChallenges = priorChallenges
         })
       )
+      // An adopted context declares nothing here, but it records what its claim said, so a later claim keeps it
+      entry.cancelsChallenges = cancelsChallenges
       entry.downloads = asked !== "deny" && Option.isSome(downloads)
         ? { path: downloads.value, temporary: asked === "temporary" }
         : undefined
