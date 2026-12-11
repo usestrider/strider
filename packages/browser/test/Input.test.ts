@@ -3,10 +3,18 @@
  * and the page's input is known again once it gets through.
  */
 import { assert, describe, it } from "@effect/vitest"
+import { Browser, Deadline, Reason } from "@usestrider/browser"
+import * as Clock from "effect/Clock"
+import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Fiber from "effect/Fiber"
 import * as Option from "effect/Option"
-import type * as Adapter from "../src/internal/adapter.ts"
+import { TestClock } from "effect/testing"
+import * as Adapter from "../src/internal/adapter.ts"
+import * as BrowserImpl from "../src/internal/browser.ts"
+import * as BrowserClock from "../src/internal/browserClock.ts"
+import * as Fake from "../src/internal/fake.ts"
+import * as Handles from "../src/internal/handles.ts"
 import * as Input from "../src/internal/input.ts"
 import * as Keys from "../src/internal/keys.ts"
 import * as Operation from "../src/internal/operation.ts"
@@ -448,6 +456,29 @@ describe("modifiers given to a gesture while modifiers are held", () => {
     ])
   })
 
+  it("does not repeat a modifier key that the gesture just lifted", () => {
+    const state = held(shiftLeft())
+    for (const events of [Input.type(state, "Shift", "us", [])!, Input.press(state, shiftLeft(), [])]) {
+      const pressed = events.find((event) => event._tag === "Key" && event.type === "down")
+      assert.strictEqual(pressed?._tag === "Key" ? pressed.autoRepeat : undefined, false)
+    }
+  })
+
+  it("keeps a character's layout Shift while replacing the caller's held modifiers", () => {
+    const state = held(Keys.definition("Control")!)
+    const events = Input.type(state, "A", "us", [])!
+    assert.deepStrictEqual(shown(events), [
+      "up:ControlLeft:",
+      "down:ShiftLeft:shift",
+      "down:KeyA:shift",
+      "up:KeyA:shift",
+      "up:ShiftLeft:",
+      "down:ControlLeft:control"
+    ])
+    const typed = events.find((event) => event._tag === "Key" && event.code === "KeyA" && event.type === "down")
+    assert.deepStrictEqual(typed?._tag === "Key" ? typed.text : undefined, Option.some("A"))
+  })
+
   it("lifts and restores held modifiers for a hover, a drag and a tap", () => {
     const state = held(shiftLeft())
     for (
@@ -498,4 +529,89 @@ describe("modifiers given to a gesture while modifiers are held", () => {
     Input.released(state, state.keys[0]!)
     assert.deepStrictEqual(shown(Option.getOrThrow(state.broken).release), ["mouse.up:"])
   })
+})
+
+describe("restoring held modifiers after a partial dispatch", () => {
+  for (const failure of ["rejected", "timeout", "release"] as const) {
+    const failedRelease = failure === "release"
+    it.effect(
+      failedRelease
+        ? "preserves a pending modifier restore when another held key's release fails"
+        : `starts restoring a lifted modifier after ${failure} without waiting for another gesture`,
+      () =>
+        Effect.gen(function*() {
+          const clock = BrowserClock.fromClock(yield* Effect.service(Clock.Clock))
+          const reached = yield* Deferred.make<void>()
+          const physicalKeys = new Set<string>()
+          let failGesture = false
+          let refuseRestore = false
+          let refuseRelease = false
+          const rejected = () =>
+            Effect.fail(
+              new Adapter.AdapterError({
+                reason: new Reason.BackendFailure({ kind: "Rejected", method: "input", hint: "test rejection" })
+              })
+            )
+          const layer = BrowserImpl.layer((sink) =>
+            Fake.connect([], {
+              info: new Browser.Info(Fake.info),
+              capabilities: new Browser.CapabilitySet({ entries: Fake.capabilities })
+            })(sink).pipe(Effect.map((adapter): Adapter.AdapterConnection => ({
+              ...adapter,
+              dispatchInput: Effect.fnUntraced(function*(_page, events) {
+                for (const event of events) {
+                  if (event._tag === "Mouse" && failGesture) {
+                    failGesture = false
+                    if (failure === "timeout") {
+                      yield* Deferred.succeed(reached, undefined)
+                      return yield* Effect.never
+                    }
+                    return yield* rejected()
+                  }
+                  if (event._tag !== "Key") continue
+                  if (event.code === "ShiftLeft" && event.type === "down" && refuseRestore) {
+                    return yield* rejected()
+                  }
+                  if (event.code === "KeyX" && event.type === "up" && refuseRelease) {
+                    refuseRelease = false
+                    return yield* rejected()
+                  }
+                  if (event.type === "down") physicalKeys.add(event.code)
+                  else physicalKeys.delete(event.code)
+                }
+              })
+            })))
+          )
+          yield* Effect.gen(function*() {
+            const page = yield* Browser.newPage()
+            const other = yield* page.keyboard.hold("x")
+            yield* page.keyboard.hold("Shift")
+            failGesture = true
+            refuseRestore = failedRelease
+            const click = page.mouse.click({ x: 1, y: 2 }, { modifiers: [] }).pipe(
+              Deadline.within("1 second"),
+              Effect.result
+            )
+            const pending = yield* click.pipe(Effect.forkScoped)
+            if (failure === "timeout") {
+              yield* Deferred.await(reached)
+              yield* TestClock.adjust("1 second")
+            }
+            const result = yield* Fiber.join(pending)
+            assert.strictEqual(result._tag, "Failure")
+            if (failure === "timeout" && result._tag === "Failure") assert.isTrue(Deadline.isTimeout(result.failure))
+            const state = Handles.page(page).entry.inputState
+            // A detached cleanup is allowed, but it must already have been started by the failed gesture.
+            for (const cleanup of state.cleanups) yield* Deferred.await(cleanup.done)
+            if (failedRelease) {
+              refuseRelease = true
+              yield* other.release
+              refuseRestore = false
+              yield* page.keyboard.press("b")
+            }
+            assert.isTrue(physicalKeys.has("ShiftLeft"), "the scoped Shift must be restored on the page")
+          }).pipe(Effect.scoped, Effect.provide(layer), Effect.provideService(BrowserClock.CurrentClock, clock))
+        }).pipe(Effect.scoped)
+    )
+  }
 })
