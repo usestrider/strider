@@ -1043,9 +1043,7 @@ export interface ReadonlyLocator
    * Native checkbox and radio inputs use their checked property, including when indeterminate.
    * ARIA roles checkbox, radio, switch, menuitemcheckbox, menuitemradio, option, and treeitem use
    * aria-checked keywords ASCII case-insensitively, without trimming. True reads true; false and
-   * mixed read false. Absent, empty, undefined, and unrecognized values read false on the first five
-   * roles; on option/treeitem they fail with WrongElement, as do check/uncheck before input.
-   * Use explicit true, false, or mixed tokens to make option/treeitem checkable.
+   * mixed read false, as do absent, empty, undefined, and unrecognized values.
    * Selection through aria-selected is independent. Other elements fail with WrongElement.
    *
    * **Example** (Reading a preference)
