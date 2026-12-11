@@ -254,7 +254,7 @@ export interface Options<P extends Phase = "request"> {
    *
    * Requests the route matches at the same time each take one of its uses before its handler runs, so the handler
    * runs no more than `times` times; once they are taken, the route falls through at once. It removes itself after
-   * the last request it handled is decided, and `remove` then does nothing.
+   * the last request it handled is decided, so a handler still running finishes, and `remove` then does nothing.
    *
    * **Gotchas**
    *
@@ -718,6 +718,13 @@ export const provideCredentials = (credentials: {
 
 /**
  * The handle `route` returns.
+ *
+ * **Details**
+ *
+ * `remove` stops the route matching new requests at once. A handler already running for a request finishes within
+ * its budget, and what it returns applies, so a `fallthrough` reaches the routes below; the route's interception
+ * ends once those requests are decided. Closing the scope the route was registered in instead interrupts a handler
+ * still running, and its request falls through to the routes below.
  *
  * @stability unstable
  * @category models
