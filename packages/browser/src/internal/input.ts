@@ -78,16 +78,17 @@ export const owing = (events: ReadonlyArray<Adapter.InputEvent>): Array<Owed> =>
   )
 
 /**
- * The events of what the page is owed, built from the input state now: the page holds the keys held, less those
- * owed a press again, and with those owed a release, and each event's flags and buttons follow the ones before it.
+ * The events of what the page is owed, built from the input state now: the page holds the keys held, less one hold
+ * for each key owed a press again, and with one hold for each key owed a release, and each event's flags and buttons
+ * follow the ones before it. Each owed event presses or releases one hold, so another hold of the same key keeps its
+ * modifier's flag.
  */
 export const owedEvents = (state: State, owed: ReadonlyArray<Owed>): Array<Adapter.InputEvent> => {
-  const pressing = new Set(owed.flatMap((each) => each._tag === "Key" && each.type === "down" ? [each.code] : []))
-  let keys: Array<Keys.Definition> = state.keys.filter((held) => !pressing.has(held.code))
+  let keys: Array<Keys.Definition> = [...state.keys]
   for (const each of owed) {
-    if (each._tag === "Key" && each.type === "up" && !keys.some((held) => held.code === each.code)) {
-      keys.push({ key: each.key, code: each.code, text: undefined })
-    }
+    if (each._tag !== "Key") continue
+    if (each.type === "down") keys = withoutOne(keys, each.code)
+    else keys.push({ key: each.key, code: each.code, text: undefined })
   }
   const held = new Set<Mouse.Button>(state.buttons)
   for (const each of owed) if (each._tag === "Mouse") held.add(each.button)
@@ -103,9 +104,15 @@ export const owedEvents = (state: State, owed: ReadonlyArray<Owed>): Array<Adapt
       keys = [...keys, definition]
       return event
     }
-    keys = keys.filter((held) => held.code !== each.code)
+    keys = withoutOne(keys, each.code)
     return key(at(), "up", definition, modifiers(at()))
   })
+}
+
+/** The keys less the last hold of a key with this code, if any. */
+const withoutOne = (keys: Array<Keys.Definition>, code: string): Array<Keys.Definition> => {
+  const index = keys.findLastIndex((held) => held.code === code)
+  return index < 0 ? keys : [...keys.slice(0, index), ...keys.slice(index + 1)]
 }
 
 export const make = (): State => ({
