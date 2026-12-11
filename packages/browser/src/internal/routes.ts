@@ -421,8 +421,17 @@ export const register = <E, R, P extends Route.Phase>(
     const close = Effect.suspend(() =>
       deciding === 0 && left === 0 ? Operation.detached(Scope.close(scope, Exit.void)) : Effect.void
     )
-    // A request paused before the scope closed may still ask the route; it claims nothing then, and falls through
-    yield* Scope.addFinalizer(scope, Effect.sync(() => (left = 0)))
+    // A request paused before the scope closed may still ask the route; it claims nothing then, and falls through.
+    // Added after the handlers' FiberSet, so it runs before they are interrupted, and a handler interrupted then can
+    // be told from one that interrupted itself.
+    let closed = false
+    yield* Scope.addFinalizer(
+      scope,
+      Effect.sync(() => {
+        left = 0
+        closed = true
+      })
+    )
     const settled = Effect.suspend(() => {
       deciding--
       return close
@@ -463,9 +472,9 @@ export const register = <E, R, P extends Route.Phase>(
           yield* Fiber.interrupt(fiber)
           return yield* failed(`it took more than ${Duration.format(budget)}`)
         }
-        // Interrupted, its route's scope closed while it ran: the routes below decide, as they would had it
-        // never matched
-        if (Exit.isFailure(exit.value) && Cause.hasInterruptsOnly(exit.value.cause)) {
+        // Interrupted by its route's scope closing while it ran: the routes below decide, as they would had it
+        // never matched. A handler that interrupted itself gets the default, as for any other failure.
+        if (closed && Exit.isFailure(exit.value) && Cause.hasInterruptsOnly(exit.value.cause)) {
           return { _tag: "Fallthrough" } as const
         }
         if (Exit.isFailure(exit.value)) return yield* failed("it failed", exit.value.cause)
