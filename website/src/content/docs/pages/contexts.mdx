@@ -533,8 +533,9 @@ const withWidgetSession = Effect.fn("withWidgetSession")(function*(page: Page.Pa
 ## Replacing storage in a live context
 
 `context.setStorageState` replaces a live context's cookies and storage with a saved state, such as another user's
-login, and keeps its pages open. It works only on a context created with `storageStateTracking: true`, which
-records the origins and partitions the context visits so replacement can clear them after their pages close:
+login, and keeps its pages open. It works only on a context created with `storageStateTracking: true`. Every
+context records the origins and partitions it visits; the option lets replacement clear them, after their pages
+close too:
 
 ```ts
 import { Browser, StorageState } from "@usestrider/browser"

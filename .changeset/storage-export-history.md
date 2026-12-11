@@ -11,4 +11,9 @@ context's `pages` briefly list it. An origin that holds no `localStorage`, Index
 where before an open one was listed with empty storage.
 
 Every context Strider creates records its origins from creation, and a context it controls later, such as the
-browser's default, from when control begins. `storageStateTracking` now only enables `setStorageState`.
+browser's default, from when control begins, starting with the documents it has open then, until the last control
+of it ends. `storageStateTracking` now only enables `setStorageState`.
+
+On Chromium and Firefox, a frame on the page's own site below a cross-site frame has storage of its own; it is now
+exported as a partition on that site with `crossSiteAncestor: true`, where before the page's own storage was read in
+its place, and `setStorageState` and `storageState` restore it there.

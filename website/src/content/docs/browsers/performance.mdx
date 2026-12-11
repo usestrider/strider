@@ -199,8 +199,9 @@ const checkoutRequest = Effect.fn("checkoutRequest")(function*() {
 - `requestTiming` and `requestSizes` keep a record for each of the context's requests, read as
   [request timings](/docs/events/request-timings) and [byte counts](/docs/events/request-sizes). On Chromium,
   `requestSizes` also counts every chunk of each response as it arrives.
-- `storageStateTracking` keeps every origin and partition the context visits, for the context's life, so
-  [replacing its storage](/docs/pages/contexts#replacing-storage-in-a-live-context) can clear them.
+- `storageStateTracking` costs nothing more to record: every context records the origins and partitions it visits,
+  for [exporting its storage](/docs/pages/contexts#logging-in-once), and the option only lets
+  [replacing its storage](/docs/pages/contexts#replacing-storage-in-a-live-context) clear them.
 - A [`body` decoder](/docs/events/network#decoding-bodies) copies each matching response's body out of the browser,
   up to 10 MiB. On WebKit, while one is open, a navigation waits for its main document to finish loading.
 - [`routeWebSocket`](/docs/events/websockets) puts its script in pages only once a route is registered.
