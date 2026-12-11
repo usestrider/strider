@@ -78,10 +78,20 @@ const setup = Effect.fnUntraced(function*(protocol: "cdp" | "bidi" | "webkit" = 
       hop: request.hop,
       transferBytes: Option.none(),
       bodyBytes: Option.none(),
+      requestHeadersBytes: Option.none(),
+      responseHeadersBytes: Option.none(),
       at: request.at
     })
   const fail = (request: NetworkRequest.NetworkRequest, error = "net::ERR_FAILED", canceled = false) =>
-    fold.sink({ _tag: "RequestFailed", hop: request.hop, error, canceled, at: request.at })
+    fold.sink({
+      _tag: "RequestFailed",
+      requestHeadersBytes: Option.none(),
+      responseHeadersBytes: Option.none(),
+      hop: request.hop,
+      error,
+      canceled,
+      at: request.at
+    })
   return { fold, page, context, send, respond, finish, fail }
 })
 

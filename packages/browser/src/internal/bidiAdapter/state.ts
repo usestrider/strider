@@ -26,6 +26,7 @@ import type * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import * as Declarations from "../declarations.ts"
 import type * as ProtocolClient from "../protocolClient.ts"
+import type * as RequestSizes from "../requestSizes.ts"
 import * as Retired from "../retired.ts"
 import * as WorldNames from "../worldNames.ts"
 import * as Carry from "./carry.ts"
@@ -198,6 +199,8 @@ export interface RequestEntry {
    * followed by a hop that goes to the network, so a successor starts unfulfilled.
    */
   fulfilled: boolean
+  /** The current hop's header blocks, as its response's start counted them, for a hop that then fails. */
+  headerBytes: RequestSizes.HeaderBytes
   /**
    * Each hop's request body size, `null` where Firefox doesn't say: a request's data is its first body, which a
    * hop that sent none still answers with (QUIRKS.md, Q183).

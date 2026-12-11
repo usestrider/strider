@@ -217,6 +217,10 @@ export type HopEnd =
     readonly transferBytes: Option.Option<number>
     /** The response body's own length, content-coded, without transfer framing, where the backend reports it. */
     readonly bodyBytes: Option.Option<number>
+    /** The request's header block as sent, in bytes, where the backend reports it. */
+    readonly requestHeadersBytes: Option.Option<number>
+    /** The response's header block as received, in bytes, where the backend reports it. */
+    readonly responseHeadersBytes: Option.Option<number>
     readonly at: MonotonicInstant.MonotonicInstant
     /** The protocol, where the backend says it only now (WebKit). */
     readonly httpVersion: Option.Option<string>
@@ -228,6 +232,10 @@ export type HopEnd =
   | {
     readonly _tag: "Failed"
     readonly error: string
+    /** The request's header block as sent, in bytes, where the backend reported it before the hop failed. */
+    readonly requestHeadersBytes: Option.Option<number>
+    /** The response's header block as received, in bytes, where the backend reported it before the hop failed. */
+    readonly responseHeadersBytes: Option.Option<number>
     /** Set only by connection teardown, never inferred from protocol error text. */
     readonly connectionLost?: true
     /** Canceled by a navigation or the page, which isn't a failure of the network (CLI.md, the digest). */

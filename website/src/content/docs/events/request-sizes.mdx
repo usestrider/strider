@@ -41,7 +41,7 @@ header evidence without inventing final totals. Missing values prove neither com
 
 | Field | Chromium | Firefox | Stock WebKit |
 | --- | --- | --- | --- |
-| `requestHeadersSize` | None | None | Native sent headers |
+| `requestHeadersSize` | None | Native sent headers | Native sent headers |
 | `requestBodySize` | None | None | Native sent body |
 | `responseHeadersSize` | Native received headers over HTTP/1.x, with any interim 103 response's; else None | Native received headers | Native received headers |
 | `responseBodySize` | Decoded size where not content-coded; total less headers where content-coded over HTTP/1.x unchunked; else None | Native content-encoded entity size | Decoded size where not content-coded; received body where content-coded over HTTP/1.x unchunked; else None |
