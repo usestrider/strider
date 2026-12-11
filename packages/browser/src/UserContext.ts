@@ -1017,6 +1017,9 @@ export interface Options {
    *
    * **Details**
    *
+   * - A relative `directory` is resolved against the program's working directory, not the browser's. That needs
+   *   Effect's `Path` in the browser's layer, as `NodeServices.layer` provides; without it, a relative directory
+   *   fails with `InvalidInput`.
    * - A browser the program shares no file system with saves downloads where it can't read them: on such a
    *   browser, `Download.stream` and `saveAs` fail with `Unsupported`.
    * - A backend without the `downloads` capability, such as WebKit, has no downloads by default, and any value
