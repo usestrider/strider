@@ -66,6 +66,8 @@ const setup = Effect.fnUntraced(function*(enabled = true) {
   const fail = (canceled = false, error = "net::ERR_FAILED") =>
     fold.sink({
       _tag: "RequestFailed",
+      requestHeadersBytes: Option.none(),
+      responseHeadersBytes: Option.none(),
       hop: request.hop,
       error,
       canceled,

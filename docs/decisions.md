@@ -1532,7 +1532,7 @@ codec dependency; no implicit external image tool is introduced.
 
 WebKit reads it only with an explicit polling interval and output directory on its layer; a writer alone
 leaves video unsupported. PNG polling has renderer cost and misses intermediate states, so it is never
-inferred from writer availability. The interval is finite and positive with no hidden default, and an absolute writable directory owned by the caller keeps video independent of unsupported WebKit downloads. The first PNG is
+inferred from writer availability. The interval is finite and positive with no hidden default, and a writable directory owned by the caller keeps video independent of unsupported WebKit downloads. The first PNG is
 immediate, subsequent serial captures wait the configured interval after completion and any backpressure, and
 navigation target replacement does not end the page proxy recording. Actual page, context, or connection end is
 observed independently of writer reads. Rejected: enabling polling whenever a writer is supplied, claiming
@@ -1654,9 +1654,15 @@ redirect hops was rejected because attribution must remain correct.
 
 ## Context proxy routing and authentication
 
-Route a context through an HTTP proxy at its creation, leaving omitted proxy settings unchanged and keeping
-loopback destinations direct. Link-local destinations go through the proxy like any other: Chromium, whose
-implicit direct rules cover them too, gets `<-loopback>` and an explicit loopback list. A launch's default context takes its proxy as the whole browser's (Chromium's command
+Route a context through an HTTP proxy at its creation, leaving omitted proxy settings unchanged. Loopback
+(`localhost`, `*.localhost`, `127.0.0.1`, and `::1`) and link-local destinations go through the proxy like any
+other, and only the context's `bypass` entries go direct, because a bypass the caller didn't write puts local test
+traffic outside the capture and egress control a test relies on a proxy for. Chromium gets `<-loopback>`, which
+lifts its implicit direct rules; a launched Firefox's profile lets a proxy carry loopback; stock WebKit's process
+environment lists only the bypass entries and its own inspector address, which the browser reaches through the same
+resolver. An attached Firefox carries loopback only if its own profile allows it, which a connection can't change.
+Rejected: keeping loopback direct, as each browser does by default, and a `bypassLoopback` flag, which would be a
+second way to say what a `bypass` entry already says. A launch's default context takes its proxy as the whole browser's (Chromium's command
 line, the Firefox session's capability, stock WebKit's first process), because the default context exists before any
 context option could reach it; Chromium and Firefox would give that proxy to every later context, so a context
 created without one is set explicitly to go direct rather than inherit a setting it never asked for. Rejected: a
@@ -1782,7 +1788,7 @@ backend; `FileInput.remote` paths therefore can't be dropped.
 
 ## Shared DOM roles
 
-Role assertions, role locators, and snapshots use one DOM role computation, retaining HTML-AAM `generic` roles for plain elements such as `div`. This keeps existing locator and snapshot meaning consistent even where Playwright omits generic roles. Presentation conflicts and required-child inheritance are resolved in that shared computation, including inherited-role exceptions on the child and cancellation on its parent. Tabindex focusability uses HTML integer parsing: skip ASCII whitespace, accept an optional sign and leading ASCII digits, and ignore trailing text. This agrees with native focus behavior for `0.5` and `2abc`; copying Playwright’s JavaScript number conversion would reject `2abc` and accept non-ASCII leading whitespace. Rejected: a matcher-specific role model that changes the meaning of the same element between querying, asserting, and inspecting it, and copying upstream inheritance where it conflicts with ARIA's focusability or global-property exceptions.
+Role assertions, role locators, and snapshots use one DOM role computation, retaining HTML-AAM `generic` roles for plain elements such as `div`. This keeps existing locator and snapshot meaning consistent even where Playwright omits generic roles. An implicit `generic` is only HTML-AAM's fallback for an element with no role of its own, such as a bare `a`, a `span`, or an element whose role token is unknown, so it takes the name its author gives it with `aria-label`, `aria-labelledby`, or `title`, as in the browsers and Playwright; only an explicit `role="generic"` prohibits a name, and a presentation conflict on an element whose implicit role is `generic` is resolved as for an element with no role. Presentation conflicts and required-child inheritance are resolved in that shared computation, including inherited-role exceptions on the child and cancellation on its parent. Tabindex focusability uses HTML integer parsing: skip ASCII whitespace, accept an optional sign and leading ASCII digits, and ignore trailing text. This agrees with native focus behavior for `0.5` and `2abc`; copying Playwright’s JavaScript number conversion would reject `2abc` and accept non-ASCII leading whitespace. Rejected: a matcher-specific role model that changes the meaning of the same element between querying, asserting, and inspecting it; copying upstream inheritance where it conflicts with ARIA's focusability or global-property exceptions; dropping the implicit `generic` role to match Playwright, which would change what role locators and snapshots find; and prohibiting a name on an implicit `generic`, which drops labels the browsers and Playwright keep.
 
 ## Retrying CSS assertion cardinality
 

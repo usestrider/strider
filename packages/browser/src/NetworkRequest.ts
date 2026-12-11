@@ -1025,7 +1025,8 @@ export class RequestError
  *
  * | Field | Chromium | Firefox | Stock WebKit |
  * | --- | --- | --- | --- |
- * | Request headers/body | None | None | Native sent bytes |
+ * | Request headers | None | Native sent headers | Native sent bytes |
+ * | Request body | None | None | Native sent bytes |
  * | Response headers | Received headers over HTTP/1.x, with any interim 103 response's; else None | Native headers | Native headers |
  * | Response body | Decoded size where not content-coded; total less headers where content-coded over HTTP/1.x unchunked; else None | Native encoded size | Decoded size where not content-coded; received body where content-coded over HTTP/1.x unchunked; else None |
  * | Encoded entity | None | Native encoded size | None |

@@ -15,7 +15,8 @@
  *   textual and its bytes are valid UTF-8, and base64 otherwise. A request's `bodySize` is 0 where it sent no
  *   body and -1 where its body wasn't read. A `Set-Cookie`'s `Max-Age` gives its `expires`, ahead of `Expires`,
  *   and a cookie with no `=` has the name `""`. A response's `bodySize` is its body as sent, content-coded,
- *   without transfer framing, and `_transferSize` the whole response as received: the hop's end's counts, by
+ *   without transfer framing, `_transferSize` the whole response as received, and each `headersSize` its
+ *   header block as sent or received: the hop's end's counts, by
  *   `requestSizes.ts`'s rules, and -1 where the backend has none; `compression` follows from the body's. The creator's version is the package's, generated into `version.ts`.
  * - **Minimal detail** keeps what a timeline needs: it leaves out headers, cookies, `postData`, timings, pages,
  *   the server's address and TLS details, and sizes: both `bodySize`s are -1, and neither `_transferSize` nor
@@ -502,6 +503,11 @@ export const entryOf = (
   const requestHeaders = HeaderFields.headersOf(requestFields) as Readonly<Record<string, string>>
   const responseHeaders: Readonly<Record<string, string | undefined>> = HeaderFields.headersOf(responseFields)
   const finished = Option.flatMap(end, (end) => end._tag === "Finished" ? Option.some(end) : Option.none())
+  // A failed hop keeps the header blocks counted before it failed, but no body or transfer total
+  const headerBytes = Option.flatMap(
+    end,
+    (end) => end._tag === "Finished" || end._tag === "Failed" ? Option.some(end) : Option.none()
+  )
   const bodyBytes = Option.flatMap(finished, (end) => end.bodyBytes)
   const endedAt = Option.flatMap(end, (end) => end._tag === "Forgotten" ? Option.none() : Option.some(end.at))
   const wait = Option.match(response, {
@@ -603,7 +609,9 @@ export const entryOf = (
       headers: minimal ? [] : headersOf(requestFields, writing),
       queryString: queryOf(request.url),
       ...(Option.isSome(sentBody) ? { postData: sentBody.value.postData } : {}),
-      headersSize: -1,
+      headersSize: minimal
+        ? -1
+        : Option.getOrElse(Option.flatMap(headerBytes, (end) => end.requestHeadersBytes), () => -1),
       // 0 for a request that sent no body, and -1 where its body wasn't read or the HAR is minimal
       bodySize: minimal ? -1 : Option.match(recorded.requestBody, {
         onNone: () => -1,
@@ -622,7 +630,9 @@ export const entryOf = (
       headers: minimal ? [] : headersOf(responseFields, writing),
       content,
       redirectURL: status >= 300 && status < 400 ? (responseHeaders.location ?? "") : "",
-      headersSize: -1,
+      headersSize: minimal
+        ? -1
+        : Option.getOrElse(Option.flatMap(headerBytes, (end) => end.responseHeadersBytes), () => -1),
       bodySize: minimal ? -1 : Option.getOrElse(bodyBytes, () => -1),
       ...(minimal ? {} : {
         _transferSize: Option.getOrElse(

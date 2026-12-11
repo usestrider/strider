@@ -370,6 +370,10 @@ export type Fact =
      * report it.
      */
     readonly bodyBytes: Option.Option<number>
+    /** The request's header block as sent, in bytes; `None` where the backend doesn't report it. */
+    readonly requestHeadersBytes: Option.Option<number>
+    /** The response's header block as received, in bytes; `None` where the backend doesn't report it. */
+    readonly responseHeadersBytes: Option.Option<number>
     /** The response's protocol, where the backend says it only as the response ends (WebKit). */
     readonly httpVersion?: string | undefined
     /** The server's address, where the backend says it only as the response ends (WebKit). */
@@ -393,6 +397,10 @@ export type Fact =
     readonly _tag: "RequestFailed"
     readonly hop: NetworkRequest.HopId
     readonly error: string
+    /** The request's header block as sent, in bytes, where the backend reported it before the hop failed. */
+    readonly requestHeadersBytes: Option.Option<number>
+    /** The response's header block as received, in bytes, where the backend reported it before the hop failed. */
+    readonly responseHeadersBytes: Option.Option<number>
     readonly canceled: boolean
     readonly at: MonotonicInstant.MonotonicInstant
   }

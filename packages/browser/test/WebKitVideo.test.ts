@@ -17,6 +17,7 @@ import * as Queue from "effect/Queue"
 import * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
 import * as TestClock from "effect/testing/TestClock"
+import * as nodePath from "node:path"
 import * as Deadline from "../src/Deadline.ts"
 import * as Adapter from "../src/internal/adapter.ts"
 import * as BrowserClock from "../src/internal/browserClock.ts"
@@ -102,6 +103,11 @@ describe("WebKit video settings", () => {
         directory
       })
       assert.deepStrictEqual(yield* fs.readDirectory(directory), [])
+      // A relative directory is taken from the working directory
+      assert.deepStrictEqual(
+        yield* WebKitVideo.settings({ polled: 100, directory: nodePath.relative(process.cwd(), directory) }),
+        { polled: 100, directory }
+      )
       for (const path of ["relative", `${directory}/missing`]) {
         const error = yield* Effect.flip(WebKitVideo.settings({ polled: 100, directory: path }))
         assert.strictEqual(error.reason._tag, "InvalidInput")
@@ -111,6 +117,12 @@ describe("WebKit video settings", () => {
       const error = yield* Effect.flip(WebKitVideo.settings({ polled: 100, directory: file }))
       assert.strictEqual(error.reason._tag, "InvalidInput")
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)))
+  it.effect("refuses a relative directory without Effect's Path to resolve it with", () =>
+    Effect.gen(function*() {
+      const error = yield* Effect.flip(WebKitVideo.settings({ polled: 100, directory: "videos" }))
+      assert(error.reason._tag === "InvalidInput", String(error))
+      assert.include(error.reason.hint, "provide Path")
+    }))
 })
 
 describe("Shared video lifetime", () => {
