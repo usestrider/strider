@@ -50,37 +50,47 @@ export const instrument = (source: string, id: string) => {
     // The wait takes a recorder of how it ended, and `reached` gives it one with the operation it runs in
     replace("export const reached = (", "const __reachedProbed = (", 1)
     replace(
-      "deadline: Option.Option<MonotonicInstant.MonotonicInstant>\n): Effect.Effect<boolean> => {",
-      "deadline: Option.Option<MonotonicInstant.MonotonicInstant>, __end: (branch: string, detail?: object) => void\n): Effect.Effect<boolean> => {",
+      "deadline: Option.Option<MonotonicInstant.MonotonicInstant>\n): Effect.Effect<Reached> => {",
+      "deadline: Option.Option<MonotonicInstant.MonotonicInstant>, __end: (branch: string, detail?: object) => void\n): Effect.Effect<Reached> => {",
       1
     )
     replace(
-      "if (waitUntil === \"commit\" || result._tag !== \"Committed\") return Effect.succeed(true)",
-      "if (waitUntil === \"commit\" || result._tag !== \"Committed\") return (__end(\"no-wait\"), Effect.succeed(true))",
+      "if (waitUntil === \"commit\" || result._tag !== \"Committed\") return Effect.succeed(reachedNow)",
+      "if (waitUntil === \"commit\" || result._tag !== \"Committed\") return (__end(\"no-wait\"), Effect.succeed(reachedNow))",
       1
     )
     replace(
-      "if (Option.isNone(found)) return Effect.succeed(true)",
-      "if (Option.isNone(found)) return (__end(\"document-missing\"), Effect.succeed(true))",
+      "if (Option.isNone(found)) return Effect.succeed<Reached>(",
+      "if (Option.isNone(found)) return (__end(\"document-missing\"), Effect.succeed<Reached>(",
       1
     )
     replace(
-      "Effect.map(Deferred.await(document.ended), () => Option.none<Model.DocumentState>())),\n    Effect.as(true)",
-      "Effect.map(Deferred.await(document.ended), (reason) => (__end(\"document-ended\", { reason }), Option.none<Model.DocumentState>()))),\n    Effect.tap((state) => Effect.sync(() => Option.isSome(state) ? __end(\"readiness-reached\", { readiness: state.value.readiness }) : __end(\"changes-ended\"))), Effect.as(true)",
+      "{ _tag: \"Ended\", reason: Option.none() })\n",
+      "{ _tag: \"Ended\", reason: Option.none() }))\n",
       1
     )
     replace(
-      "Effect.map(Option.getOrElse(() => false))",
-      "Effect.map(Option.getOrElse(() => (__end(\"deadline\"), false)))",
+      "Stream.runHead,\n    Effect.as(reachedNow),",
+      "Stream.runHead,\n    Effect.tap((state) => Effect.sync(() => Option.isSome(state) ? __end(\"readiness-reached\", { readiness: state.value.readiness }) : __end(\"changes-ended\"))), Effect.as(reachedNow),",
+      1
+    )
+    replace(
+      "(reason): Reached => ({ _tag: \"Ended\", reason: Option.some(reason) })",
+      "(reason): Reached => (__end(\"document-ended\", { reason }), { _tag: \"Ended\", reason: Option.some(reason) })",
+      1
+    )
+    replace(
+      "Option.getOrElse((): Reached => ({ _tag: \"Deadline\" }))",
+      "Option.getOrElse((): Reached => (__end(\"deadline\"), { _tag: \"Deadline\" }))",
       1
     )
     source +=
-      "export const reached = (model: Model.Model, result: PageNavigation.PageNavigation, waitUntil: PageNavigation.LoadState, deadline: Option.Option<MonotonicInstant.MonotonicInstant>): Effect.Effect<boolean> => Effect.flatMap(__currentOperation, (operation) => { const end = __navigationProbe.waitEnd(operation, result, waitUntil, deadline); return __reachedProbed(model, result, waitUntil, deadline, end).pipe(Effect.onInterrupt(() => Effect.sync(() => end(\"interrupted\")))) })"
+      "export const reached = (model: Model.Model, result: PageNavigation.PageNavigation, waitUntil: PageNavigation.LoadState, deadline: Option.Option<MonotonicInstant.MonotonicInstant>): Effect.Effect<Reached> => Effect.flatMap(__currentOperation, (operation) => { const end = __navigationProbe.waitEnd(operation, result, waitUntil, deadline); return __reachedProbed(model, result, waitUntil, deadline, end).pipe(Effect.onInterrupt(() => Effect.sync(() => end(\"interrupted\")))) })"
   }
   if (page) {
     replace(
-      "if (!(yield* Navigated.reached(model, result, waitUntil, Option.some(budget.at)))) {",
-      "__navigationProbe.settled(id, result, waitUntil); if (!(yield* Navigated.reached(model, result, waitUntil, Option.some(budget.at)))) {",
+      "const reached = yield* Navigated.reached(model, result, waitUntil, Option.some(budget.at))",
+      "__navigationProbe.settled(id, result, waitUntil); const reached = yield* Navigated.reached(model, result, waitUntil, Option.some(budget.at))",
       1
     )
   }

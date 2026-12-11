@@ -21,10 +21,13 @@ import * as Operation from "./operation.ts"
 import type * as Runtime from "./runtime.ts"
 import * as Spans from "./spans.ts"
 
-/** One field's override, with the capability it needs, and a script it installs in each document in scope. */
+/**
+ * One field's override, with the capability it needs, and a script it installs in each document in scope. A field
+ * another field's override carries has no override of its own.
+ */
 interface Field {
   readonly capability: string
-  readonly override: Adapter.Override
+  readonly override?: Adapter.Override | undefined
   readonly script?: string | undefined
 }
 
@@ -100,10 +103,29 @@ export const fields = (settings: Emulation.Emulation, fresh = false): ReadonlyAr
       override: { _tag: "Viewport", width, height, deviceScaleFactor, mobile }
     })
   }
+  if (settings.clientHints !== undefined && settings.userAgent === undefined) {
+    return invalid(
+      "clientHints",
+      "a userAgent for the client hints to describe",
+      "clientHints is set without userAgent"
+    )
+  }
   if (settings.userAgent !== undefined) {
+    const hints = settings.clientHints
     list.push({
       capability: "emulation.userAgent",
-      override: { _tag: "UserAgent", userAgent: settings.userAgent, platform: Option.none() }
+      override: {
+        _tag: "UserAgent",
+        userAgent: settings.userAgent,
+        platform: Option.none(),
+        clientHints: hints === undefined ? Option.none() : Option.some({
+          platform: hints.platform,
+          platformVersion: hints.platformVersion ?? "",
+          architecture: hints.architecture ?? "",
+          model: hints.model ?? "",
+          mobile: hints.mobile
+        })
+      }
     })
   }
   if (settings.locale !== undefined) {
@@ -204,6 +226,8 @@ export const fields = (settings: Emulation.Emulation, fresh = false): ReadonlyAr
       override: { _tag: "Touch", enabled: settings.touch, maxTouchPoints: settings.touch ? 5 : 0 }
     })
   }
+  // Checked last, so a device's mobile viewport or touch is the refusal a backend without client hints names
+  if (settings.clientHints !== undefined) list.push({ capability: "emulation.clientHints" })
   return list
 }
 
@@ -248,19 +272,22 @@ export const declare = (
     yield* Effect.forEach(
       overrides,
       (field) =>
-        adapter.declare(owner.scope, { _tag: "Override", override: field.override, retiring: owner.retiring }).pipe(
-          Effect.andThen(
-            field.script === undefined ? Effect.void : adapter.declare(owner.scope, {
-              _tag: "InitScript",
-              source: field.script,
-              world: { _tag: "Main" },
-              phase: "environment",
-              workers: false,
-              timing: "beforeAuthorScript",
-              after: []
-            })
-          )
-        ),
+        (field.override === undefined
+          ? Effect.void
+          : adapter.declare(owner.scope, { _tag: "Override", override: field.override, retiring: owner.retiring }))
+          .pipe(
+            Effect.andThen(
+              field.script === undefined ? Effect.void : adapter.declare(owner.scope, {
+                _tag: "InitScript",
+                source: field.script,
+                world: { _tag: "Main" },
+                phase: "environment",
+                workers: false,
+                timing: "beforeAuthorScript",
+                after: []
+              })
+            )
+          ),
       { discard: true }
     ).pipe(
       Scope.provide(scope),
