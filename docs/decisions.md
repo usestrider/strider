@@ -1921,12 +1921,18 @@ than falling back to the script silently, since the script is visible to the pag
 doesn't reach.
 ## Existing-context storage replacement
 
-Replacement requires creation-time tracking and preserves live pages. Native protocols cannot enumerate closed
-origins across backends, so only opted-in contexts retain history, following [Pay for what you use](#pay-for-what-you-use).
-Untracked contexts have only context-local dispatch checks. Replacement refuses live authenticator handles and
-unreproducible histories, and clears origins before cookies. Running writers and open storage handles can cause typed partial failure;
-pending deletions cannot be cancelled. Always-on history, context replacement, silent merging, and atomic rollback
-were rejected.
+Native protocols cannot enumerate closed origins across backends, so every context the connection controls records
+the origins its documents commit at, with their ancestors, and those of the state imported into it: from creation for
+a context it creates, from when control begins for any other. `exportStorageState` reads every recorded origin, an
+origin no document has open from a page whose documents routes fulfill, and leaves out an origin that holds nothing,
+as Playwright does; reading only open documents exported an imported state as empty and dropped an origin a login
+navigated away from while keeping its cookies, which breaks saving a login. History was first kept only for contexts
+that opted in, under [Pay for what you use](#pay-for-what-you-use); that was reversed because the export needs it in
+every context, and recording an origin costs a map entry. Replacement still requires creation-time
+`storageStateTracking` and preserves live pages. Replacement refuses live authenticator handles and unreproducible
+histories, and clears origins before cookies. Running writers and open storage handles can cause typed partial
+failure; pending deletions cannot be cancelled. Exporting only open documents' origins, context replacement, silent
+merging, and atomic rollback were rejected.
 
 ## Origin-private files in storage state
 

@@ -279,8 +279,11 @@ export interface UserContext extends ObservedUserContext {
    *
    * **Details**
    *
-   * It reads the cookies, and the `localStorage`, IndexedDB, and private files (`opfs`) of every origin open in
-   * the context's pages and frames.
+   * It reads the cookies, and the `localStorage`, IndexedDB, and private files (`opfs`) of every origin the
+   * context has seen: those of its pages and frames, open or since closed or navigated away from, and those of the
+   * storage state it started from. An origin no page has open is read from a page Strider opens and closes before
+   * the export returns. An origin with nothing stored is left out. A context Strider didn't create, such as the
+   * browser's default, has its origins recorded from when it is controlled.
    * A file a worker holds open through a sync access handle is read as it stands.
    *
    * **Example** (Saving a login as JSON)
@@ -834,12 +837,14 @@ export interface Options {
   } | undefined
 
   /**
-   * Retains visited origins and partitions so `setStorageState` can clear them after their pages close.
+   * Lets `setStorageState` replace the context's storage, clearing the origins and partitions it has visited,
+   * including those whose pages have closed.
    *
    * **Details**
    *
    * Enabled only when creating a context; reclaiming accepts false or omission and refuses true as invalid input.
-   * Contexts that omit this option collect no storage-replacement history.
+   * A context that omits it refuses `setStorageState`. Every context records the origins it visits, for
+   * `exportStorageState`, with or without it.
    *
    * @default false
    */
