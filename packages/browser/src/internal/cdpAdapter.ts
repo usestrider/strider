@@ -169,6 +169,7 @@ export const capabilities = (
         "opaque partition reachability across surviving descendants and workers is not established; replacement conservatively refuses for the context lifetime"
       ]),
       entry("storageState.partitioned", "supported"),
+      entry("storageState.partitioned.crossSiteAncestor", "supported"),
       entry("popups.opener", "supported"),
       entry("network.responseBody.terminalRedirect", "supported"),
       entry("network.responseBody.textBytes", "supported"),

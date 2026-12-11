@@ -545,8 +545,8 @@ export const make = Effect.fnUntraced(function*(model: Model.Model) {
       const created = contexts.get(entry.id)
       if (created !== undefined) return created
       const grant = yield* Access.acquire("control", { _tag: "UserContext" })
-      // Its storage's history is recorded while it is controlled
-      if (!StorageStates.tracked(entry)) yield* StorageStates.track(runtime, entry, { replaceable: false })
+      // Its storage's history is recorded while any control of it lasts
+      yield* StorageStates.track(runtime, entry, { replaceable: false })
       const pages = new WeakMap<Model.PageEntry, Page.Page>()
       const context: UserContext.UserContext = makeContext(runtime, entry, {
         grant: Option.some(grant),

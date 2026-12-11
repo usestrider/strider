@@ -437,11 +437,15 @@ const evaluationFailure = (operation: string, record: Operation.Record) => (fail
 
 // ── Export ────────────────────────────────────────────────────────────────────────────────────────────────
 
-/** An origin whose storage is exported, the partition it is in, and the origin of the page it is under. */
+/**
+ * An origin whose storage is exported, the partition it is in, the origin of the page it is under, and the origins
+ * of the documents from that page's down to it, which reach the partition again.
+ */
 interface Source {
   readonly origin: string
   readonly partition: CookieJar.PartitionKey
   readonly topLevelOrigin: string
+  readonly chain: ReadonlyArray<string>
 }
 
 /** A source with a document open on it, which its storage is read from. */
@@ -459,50 +463,96 @@ export const related = (domain: string, host: string): boolean => {
   return bare === host || bare.endsWith(`.${host}`) || host.endsWith(`.${bare}`)
 }
 
-/** An HTTP(S) document's origin under a top-level URL, as a source: partitioned where its site isn't the top's. */
-const sourceAt = (top: URL, url: URL, hosts: ReadonlyArray<string> | undefined): Source | undefined => {
+/** A document's origin as its context's history records it: a file's is `file://`. */
+const originOfUrl = (url: URL): string => url.protocol === "file:" ? "file://" : url.origin
+
+/**
+ * An HTTP(S) document's origin under the documents above it, from its page's down, as a source: partitioned where
+ * its site isn't the top's, or, where the backend keys storage by it (`ancestorKeyed`), where a document between
+ * them is on another site.
+ */
+const sourceAt = (
+  chain: ReadonlyArray<URL>,
+  hosts: ReadonlyArray<string> | undefined,
+  ancestorKeyed: boolean
+): Source | undefined => {
+  const top = chain[0]
+  const url = chain[chain.length - 1]
+  if (top === undefined || url === undefined) return undefined
   if (hosts !== undefined && !hosts.some((host) => related(top.hostname, host))) return undefined
   if (url.protocol !== "http:" && url.protocol !== "https:") return undefined
   // A page that isn't on a site, such as about:blank, has no site to key a frame's partition by
   const topSite = Schema.decodeUnknownOption(Url.Site)(siteOf(top))
   if (Option.isNone(topSite)) return undefined
+  const crossSite = (each: URL) => siteOf(each) !== topSite.value
+  const partitioned = crossSite(url) || (ancestorKeyed && chain.slice(1, -1).some(crossSite))
   return {
     origin: url.origin,
-    partition: siteOf(url) === topSite.value
-      ? { _tag: "Unpartitioned" }
-      : { _tag: "Partitioned", topLevelSite: topSite.value, crossSiteAncestor: Option.some(true) },
-    topLevelOrigin: top.origin
+    partition: partitioned
+      ? { _tag: "Partitioned", topLevelSite: topSite.value, crossSiteAncestor: Option.some(true) }
+      : { _tag: "Unpartitioned" },
+    topLevelOrigin: top.origin,
+    chain: chain.map(originOfUrl)
   }
 }
 
 const keyOf = (source: Source) =>
   `${source.origin} ${source.partition._tag === "Partitioned" ? source.partition.topLevelSite : ""}`
 
-/** One document per origin and partition, of the documents open in the context's pages and frames. */
-const sourcesOf = Effect.fnUntraced(function*(
-  runtime: Runtime.Runtime,
-  context: UserContext.Id,
-  hosts: ReadonlyArray<string> | undefined
-) {
-  const sources = new Map<string, OpenSource>()
+/** Whether a backend keys a same-site frame's storage by whether a document above it is on another site. */
+const ancestorKeyed = (runtime: Runtime.Runtime) =>
+  Effect.map(
+    SubscriptionRef.get(runtime.model.adapter.capabilities),
+    (capabilities) =>
+      capabilities.entries.some((each) =>
+        each.name === "storageState.partitioned.crossSiteAncestor" && each.status === "supported"
+      )
+  )
+
+/** Each document open in a context's pages and frames, with the URLs of the documents from its page's down to it. */
+const openDocuments = Effect.fnUntraced(function*(runtime: Runtime.Runtime, context: UserContext.Id) {
+  const open: Array<{ readonly document: Target.DocumentId; readonly chain: ReadonlyArray<URL> }> = []
   for (const page of yield* runtime.model.pages.get) {
     if (page.context !== context) continue
     const { frames, status: state } = yield* page.state.get
     if (state._tag !== "Open") continue
     const top = URL.parse(state.url)
     if (top === null) continue
-    const documents = [
-      state.document.id,
-      ...frames.flatMap((frame) => Option.toArray(frame.document))
-    ]
-    for (const document of documents) {
-      const entry = runtime.model.document(document)
+    open.push({ document: state.document.id, chain: [top] })
+    const byId = new Map(frames.map((frame) => [frame.id, frame]))
+    for (const frame of frames) {
+      if (Option.isNone(frame.document)) continue
+      const entry = runtime.model.document(frame.document.value)
       if (Option.isNone(entry)) continue
       const url = URL.parse((yield* entry.value.state.get).url)
       if (url === null) continue
-      const source = sourceAt(top, url, hosts)
-      if (source !== undefined && !sources.has(keyOf(source))) sources.set(keyOf(source), { ...source, document })
+      // The URLs of the frames above it, up to the page's
+      const chain = [url]
+      let parent = frame.parent
+      while (parent !== page.id) {
+        const above = byId.get(parent)
+        const at = above === undefined ? null : URL.parse(above.url)
+        if (above === undefined || at === null) break
+        chain.unshift(at)
+        parent = above.parent
+      }
+      if (parent === page.id) open.push({ document: frame.document.value, chain: [top, ...chain] })
     }
+  }
+  return open
+})
+
+/** One document per origin and partition, of the documents open in the context's pages and frames. */
+const sourcesOf = Effect.fnUntraced(function*(
+  runtime: Runtime.Runtime,
+  context: UserContext.Id,
+  hosts: ReadonlyArray<string> | undefined,
+  ancestorKeyed: boolean
+) {
+  const sources = new Map<string, OpenSource>()
+  for (const { chain, document } of yield* openDocuments(runtime, context)) {
+    const source = sourceAt(chain, hosts, ancestorKeyed)
+    if (source !== undefined && !sources.has(keyOf(source))) sources.set(keyOf(source), { ...source, document })
   }
   return [...sources.values()]
 })
@@ -511,13 +561,16 @@ const sourcesOf = Effect.fnUntraced(function*(
  * One source per origin and partition the context's documents committed at, as its history records them, or that a
  * storage state imported into it held: the top of each chain of origins is the partition's top-level origin.
  */
-const historyOf = (entry: Model.ContextEntry, hosts: ReadonlyArray<string> | undefined): Array<Source> => {
+const historyOf = (
+  entry: Model.ContextEntry,
+  hosts: ReadonlyArray<string> | undefined,
+  ancestorKeyed: boolean
+): Array<Source> => {
   const sources = new Map<string, Source>()
   for (const chain of histories.get(entry)?.origins.values() ?? []) {
-    const top = URL.parse(chain[0]!)
-    const url = URL.parse(chain[chain.length - 1]!)
-    if (top === null || url === null) continue
-    const source = sourceAt(top, url, hosts)
+    const urls = chain.map((origin) => URL.parse(origin))
+    if (!urls.every(Predicate.isNotNull)) continue
+    const source = sourceAt(urls, hosts, ancestorKeyed)
     if (source !== undefined && !sources.has(keyOf(source))) sources.set(keyOf(source), source)
   }
   return [...sources.values()]
@@ -562,7 +615,8 @@ export const exportState = (
           origins.push(origin)
         }
       })
-    const open = yield* sourcesOf(runtime, context.id, hosts)
+    const keyed = yield* ancestorKeyed(runtime)
+    const open = yield* sourcesOf(runtime, context.id, hosts, keyed)
     for (const source of open) {
       const text = yield* readDocument(runtime, source.document, Option.none(), id).pipe(
         Effect.map(Option.some),
@@ -575,7 +629,7 @@ export const exportState = (
     const listed = new Set(open.map(keyOf))
     const past = options?.history === false
       ? []
-      : historyOf(entry, hosts).filter((source) => !listed.has(keyOf(source)))
+      : historyOf(entry, hosts, keyed).filter((source) => !listed.has(keyOf(source)))
     if (past.length > 0) {
       yield* withSeedPage(context, operation, id, (page, pageEntry) =>
         Effect.forEach(past, (source, index) =>
@@ -584,6 +638,7 @@ export const exportState = (
               seedFailure(failure, record, id, operation, "read", source.origin)
             const document = yield* seedDocument(runtime, page, pageEntry, source, {
               path: `export/${index}`,
+              chain: source.chain,
               operation,
               fail: read
             })
@@ -933,8 +988,8 @@ const withSeedPage = <A, E>(
 
 /**
  * Navigates a seed page to a document of `origin`, which a route fulfills, and returns it: the origin itself, or for
- * a partition a frame of a page at its top-level origin, or, given a chain of ancestor origins, the last of frames
- * nested down it.
+ * a partition the last of frames nested down a chain of ancestor origins, the one given or the one `chainOf` reaches
+ * it by.
  */
 const seedDocument = Effect.fnUntraced(function*<E>(
   runtime: Runtime.Runtime,
@@ -953,7 +1008,8 @@ const seedDocument = Effect.fnUntraced(function*<E>(
   }
 ) {
   const { budget, id } = yield* Operation.record
-  const { chain, fail, path } = options
+  const { fail, path } = options
+  const chain = options.chain ?? chainOf(origin)
   const routeFailure = setupFailure(options.operation, id)
   const html = (body: string) => Route.fulfill(HttpServerResponse.text(body, { contentType: "text/html" }))
   const route = (url: string, body: string) => page.route(url, () => html(body)).pipe(Effect.mapError(routeFailure))
@@ -980,30 +1036,10 @@ const seedDocument = Effect.fnUntraced(function*<E>(
     if (found._tag !== "Found") return yield* Effect.fail(fail(new Error("the frame has no document")))
     return found.routed.document
   }
-  if (origin.partition._tag === "Unpartitioned") {
-    yield* page.goto(seed, { waitUntil: "load" }).pipe(Effect.mapError(fail))
-    const state = (yield* entry.state.get).status
-    if (state._tag !== "Open") return yield* Effect.fail(fail(new Error("the page closed")))
-    return state.document.id
-  }
-  // A partition is reached from a frame of a page at its top-level site
-  // At the top-level origin it was read under, or, saved without one, its site's default port
-  const top = `${origin.topLevelOrigin ?? origin.partition.topLevelSite}${seedPath}/${path}/top`
-  yield* route(top, `<!DOCTYPE html><title>storage state</title><iframe src="${seed}"></iframe>`)
-  yield* page.goto(top, { waitUntil: "load" }).pipe(Effect.mapError(fail))
-  const found = yield* Runtime.element(
-    runtime,
-    entry,
-    [
-      { _tag: "Css", selector: "iframe" },
-      { _tag: "Frame" },
-      { _tag: "Css", selector: "html" }
-    ],
-    id,
-    budget.at
-  ).pipe(Effect.mapError(fail))
-  if (found._tag !== "Found") return yield* Effect.fail(fail(new Error("the frame has no document")))
-  return found.routed.document
+  yield* page.goto(seed, { waitUntil: "load" }).pipe(Effect.mapError(fail))
+  const state = (yield* entry.state.get).status
+  if (state._tag !== "Open") return yield* Effect.fail(fail(new Error("the page closed")))
+  return state.document.id
 })
 
 /**
@@ -1141,6 +1177,8 @@ interface History {
   unsupportedHistory: boolean
   /** Whether `setStorageState` may replace the context's storage: it was created with `storageStateTracking`. */
   readonly replaceable: boolean
+  /** The scopes it is recorded for, each a creation or a control of the context: the last to close ends it. */
+  holders: number
 }
 const histories = new WeakMap<Model.ContextEntry, History>()
 
@@ -1183,14 +1221,30 @@ export const cookieRecorder = (entry: Model.ContextEntry): ((cookie: Adapter.Coo
   return history === undefined ? undefined : (cookie) => rememberCookie(history, cookie.domain)
 }
 
-const chainOf = (origin: typeof StorageState.OriginState.Type): ReadonlyArray<string> =>
-  origin.partition._tag === "Unpartitioned"
-    ? [origin.origin]
-    : [origin.topLevelOrigin ?? origin.partition.topLevelSite, origin.origin]
+/**
+ * The origins of the documents that reach a saved origin's partition, from the page's down: a partition on the
+ * top-level site itself is reached below a frame on another, a loopback host, which a route fulfills.
+ */
+const chainOf = (origin: {
+  readonly origin: string
+  readonly partition: CookieJar.PartitionKey
+  readonly topLevelOrigin?: string | undefined
+}): ReadonlyArray<string> => {
+  if (origin.partition._tag === "Unpartitioned") return [origin.origin]
+  const top = origin.topLevelOrigin ?? origin.partition.topLevelSite
+  const url = URL.parse(origin.origin)
+  if (url === null || siteOf(url) !== origin.partition.topLevelSite) return [top, origin.origin]
+  const across = new URL(top)
+  across.hostname = siteOf(new URL(`${url.protocol}//127.0.0.1`)) === origin.partition.topLevelSite
+    ? "localhost"
+    : "127.0.0.1"
+  return [top, across.origin, origin.origin]
+}
 
 /**
- * Records a context's history from now on, seeded with the state imported into it: from its creation for a context
- * the connection creates, before import and its first page, or from when control of it begins.
+ * Records a context's history for the scope, seeded with the state imported into it and the documents it has open:
+ * from its creation for a context the connection creates, before import and its first page, or from when control
+ * of it begins. A history already recorded is kept until the last scope it is recorded for closes.
  */
 export const track = Effect.fnUntraced(
   function*(
@@ -1198,29 +1252,43 @@ export const track = Effect.fnUntraced(
     entry: Model.ContextEntry,
     options: { readonly state?: StorageState.StorageState | undefined; readonly replaceable: boolean }
   ) {
-    const history: History = {
+    const known = histories.get(entry)
+    const history: History = known ?? {
       origins: new Map(),
       cookieOrigins: new Set(),
       unsupportedHistory: false,
-      replaceable: options.replaceable
+      replaceable: options.replaceable,
+      holders: 0
     }
+    history.holders++
     for (const origin of options.state?.origins ?? []) remember(history, chainOf(origin))
     for (const cookie of options.state?.cookies ?? []) rememberCookie(history, cookie.domain)
+    if (known !== undefined) {
+      return yield* Effect.addFinalizer(() => Effect.sync(() => void history.holders--))
+    }
     histories.set(entry, history)
+    // The observer lasts as long as the history, not the scope that started it
+    const observing = yield* Scope.make()
     yield* Effect.addFinalizer(() =>
-      Effect.sync(() => {
+      Effect.suspend(() => {
+        if (--history.holders > 0) return Effect.void
         if (histories.get(entry) === history) histories.delete(entry)
+        return Scope.close(observing, Exit.void)
       })
     )
     yield* runtime.model.observeStorageSources(entry, (origins, cookieOnly) => {
       for (const origin of origins) rememberCookieUrl(history, origin)
       if (!cookieOnly) remember(history, origins)
-    })
+    }).pipe(Scope.provide(observing))
+    // Documents committed before it observed
+    for (const { chain } of yield* openDocuments(runtime, entry.id)) {
+      if (chain.some((url) => url.protocol === "about:")) continue
+      const origins = chain.map(originOfUrl)
+      for (const origin of origins) rememberCookieUrl(history, origin)
+      remember(history, origins)
+    }
   }
 )
-
-/** Whether a context's history is being recorded. */
-export const tracked = (entry: Model.ContextEntry): boolean => histories.has(entry)
 
 export const replaceState = (
   runtime: Runtime.Runtime,
@@ -1305,14 +1373,15 @@ export const replaceState = (
               const within = (host: string) => host === site.hostname || host.endsWith(`.${site.hostname}`)
               if (
                 top.protocol !== site.protocol || !within(top.hostname) ||
-                (child.protocol === site.protocol && within(child.hostname))
+                (child.protocol === site.protocol && within(child.hostname) &&
+                  !Option.getOrElse(origin.partition.crossSiteAncestor, () => false))
               ) {
                 return yield* Effect.fail(contextError(
                   new Reason.Unsupported({
                     capability: "storageState.partition",
                     backend: runtime.backend,
                     hint:
-                      "The top-level origin must match its declared site, and a same-site partition needs an ancestor chain the saved format does not carry"
+                      "The top-level origin must match its declared site, and a same-site partition needs crossSiteAncestor: true"
                   }),
                   id,
                   operation
