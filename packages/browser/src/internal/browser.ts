@@ -746,8 +746,9 @@ export const make = Effect.fnUntraced(function*(model: Model.Model) {
             operation,
             new StorageState.Incompatible({
               partitions,
-              hint: `${runtime.backend} can't set a cookie in these partitions (cookies.partitioned, or ` +
-                `cookies.partitioned.crossSiteAncestor for one with a cross-site ancestor)`
+              hint: `${runtime.backend} can't restore these partitions (cookies.partitioned, ` +
+                `cookies.partitioned.crossSiteAncestor for a cookie with a cross-site ancestor, or ` +
+                `storageState.partitioned.crossSiteAncestor for an origin partitioned on its own site)`
             }),
             id
           ))

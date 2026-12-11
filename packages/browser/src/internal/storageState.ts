@@ -783,9 +783,10 @@ const opfsEntry = (source: Source, id: Diagnostics.OperationId) =>
 const seedPath = "/__strider_storage_state__"
 
 /**
- * The partitions a backend can't set: those of partitioned cookies where `cookies.partitioned` is unsupported, and
- * those with a cross-site ancestor where `cookies.partitioned.crossSiteAncestor` is. Checked before the context is
- * created, so nothing is applied partly.
+ * The partitions a backend can't set: those of partitioned cookies where `cookies.partitioned` is unsupported, those
+ * with a cross-site ancestor where `cookies.partitioned.crossSiteAncestor` is, and an origin's partition on its own
+ * site where `storageState.partitioned.crossSiteAncestor` is, since the backend keys that storage as the site's own.
+ * Checked before the context is created, so nothing is applied partly.
  */
 export const unsupportedPartitions = (runtime: Runtime.Runtime, state: StorageState.StorageState) =>
   Effect.map(SubscriptionRef.get(runtime.model.adapter.capabilities), (capabilities) => {
@@ -793,15 +794,23 @@ export const unsupportedPartitions = (runtime: Runtime.Runtime, state: StorageSt
       capabilities.entries.some((each) => each.name === name && each.status === "unsupported")
     const partitions = lacks("cookies.partitioned")
     const ancestors = lacks("cookies.partitioned.crossSiteAncestor")
+    const sameSite = lacks("storageState.partitioned.crossSiteAncestor")
     return [
-      ...new Set(
-        state.cookies.flatMap((cookie) =>
+      ...new Set([
+        ...state.cookies.flatMap((cookie) =>
           cookie.partitionKey._tag === "Partitioned" &&
             (partitions || (ancestors && Option.getOrElse(cookie.partitionKey.crossSiteAncestor, () => false)))
             ? [cookie.partitionKey.topLevelSite]
             : []
-        )
-      )
+        ),
+        ...state.origins.flatMap((origin) => {
+          const url = URL.parse(origin.origin)
+          return sameSite && origin.partition._tag === "Partitioned" && url !== null &&
+              siteOf(url) === origin.partition.topLevelSite
+            ? [origin.partition.topLevelSite]
+            : []
+        })
+      ])
     ]
   })
 
@@ -814,6 +823,11 @@ const trustworthy = (origin: string): boolean => {
   if (url === null) return false
   if (url.protocol === "https:" || url.protocol === "wss:") return true
   if (url.protocol !== "http:" && url.protocol !== "ws:") return false
+  return loopback(url)
+}
+
+/** Whether a URL's host is a loopback one. */
+const loopback = (url: URL): boolean => {
   // `localhost.` and `*.localhost.` are loopback too: a trailing dot names the same host
   const host = url.hostname.toLowerCase().replace(/\.$/, "")
   return host === "localhost" || host.endsWith(".localhost") || /^127\.\d+\.\d+\.\d+$/.test(host) ||
@@ -1223,7 +1237,9 @@ export const cookieRecorder = (entry: Model.ContextEntry): ((cookie: Adapter.Coo
 
 /**
  * The origins of the documents that reach a saved origin's partition, from the page's down: a partition on the
- * top-level site itself is reached below a frame on another, a loopback host, which a route fulfills.
+ * top-level site itself is reached below a frame on another site, which a route fulfills. That frame is a loopback
+ * host under a loopback page and a reserved `.example` host under any other, so a public page never frames a local
+ * one.
  */
 const chainOf = (origin: {
   readonly origin: string
@@ -1234,10 +1250,10 @@ const chainOf = (origin: {
   const top = origin.topLevelOrigin ?? origin.partition.topLevelSite
   const url = URL.parse(origin.origin)
   if (url === null || siteOf(url) !== origin.partition.topLevelSite) return [top, origin.origin]
+  const site = origin.partition.topLevelSite
   const across = new URL(top)
-  across.hostname = siteOf(new URL(`${url.protocol}//127.0.0.1`)) === origin.partition.topLevelSite
-    ? "localhost"
-    : "127.0.0.1"
+  const hosts = loopback(across) ? ["127.0.0.1", "localhost"] : ["storage-state.example", "storage-state-2.example"]
+  across.hostname = hosts.find((host) => siteOf(new URL(`${url.protocol}//${host}`)) !== site)!
   return [top, across.origin, origin.origin]
 }
 
@@ -1347,7 +1363,7 @@ export const replaceState = (
               contextError(
                 new StorageState.Incompatible({
                   partitions,
-                  hint: "The backend cannot restore these cookie partitions"
+                  hint: "The backend cannot restore these partitions"
                 }),
                 id,
                 operation
