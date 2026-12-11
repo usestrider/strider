@@ -1653,6 +1653,41 @@ export const engine = (backend: Backend) =>
             }), timeout)
         }
 
+        it.effect("keeps a node's sole text child at the depth limit, and no mixed children", () =>
+          Effect.gen(function*() {
+            const { call, send } = yield* open(
+              backend,
+              `<ul><li>Sole <b>text</b></li><li>Mixed <button>Go</button></li></ul>`
+            )
+            const shape = (node: Engine.SnapNode): unknown => ({
+              role: node.role.role,
+              ...(node.name._tag === "None" ? {} : { name: node.name.value }),
+              children: node.children.map(shape)
+            })
+            const list = yield* send({
+              op: "snapshot",
+              steps: [{ _tag: "Css", selector: "ul" }],
+              interactivity: false,
+              depth: 1
+            })
+            assert(list._tag === "Snapshot")
+            assert.deepStrictEqual(shape(list.root), {
+              role: "list",
+              children: [
+                { role: "listitem", children: [{ role: "text", name: "Sole text", children: [] }] },
+                { role: "listitem", children: [] }
+              ]
+            })
+            // The document's root at depth 0 is cut the same way
+            const mixed = yield* send({ op: "snapshot", steps: null, interactivity: false, depth: 0 })
+            assert(mixed._tag === "Snapshot")
+            assert.deepStrictEqual(mixed.root.children, [])
+            yield* call(`() => { document.body.innerHTML = "Only <i>text</i>" }`, [])
+            const sole = yield* send({ op: "snapshot", steps: null, interactivity: false, depth: 0 })
+            assert(sole._tag === "Snapshot")
+            assert.deepStrictEqual(sole.root.children.map(shape), [{ role: "text", name: "Only text", children: [] }])
+          }), timeout)
+
         it.effect("uses native option selection before aria-selected in snapshots as in role filters", () =>
           Effect.gen(function*() {
             const { send } = yield* open(

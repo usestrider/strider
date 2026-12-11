@@ -4996,6 +4996,19 @@ export function engine(render: (root: SnapNode) => string) {
     return out
   }
 
+  /**
+   * The nodes under a node at `level`. At the depth limit they are dropped, unless they are a single text run, which
+   * reads as the node's own text; past it they aren't walked.
+   */
+  const childrenWithin = (parent: Node, level: number, walk: Walk): Array<SnapNode> => {
+    if (walk.depth !== null && level > walk.depth) return []
+    const children = childrenOf(parent, level + 1, walk)
+    if (walk.depth === null || level < walk.depth) return children
+    return children.length === 1 && children[0]!.role._tag === "Aria" && children[0]!.role.role === "text"
+      ? children
+      : []
+  }
+
   /** An element's own node, or `null` when it has no role and shows no interactivity. */
   const elementNode = (element: Element, level: number, walk: Walk): SnapNode | null => {
     const frame = element instanceof HTMLIFrameElement || element instanceof HTMLFrameElement
@@ -5042,7 +5055,7 @@ export function engine(render: (root: SnapNode) => string) {
       }
     // Only a role that takes a level has one, so an h2 with role="tab" has none
     const level_ = role._tag === "Aria" && LEVEL_ROLES.has(role.role) ? levelOf(element) : 0
-    let children = frame || (walk.depth !== null && level >= walk.depth) ? [] : childrenOf(element, level + 1, walk)
+    let children = frame ? [] : childrenWithin(element, level, walk)
     // Text that only repeats the node's name isn't a node of its own
     if (
       name._tag !== "None" && children.length === 1 && children[0]!.role._tag === "Aria" &&
@@ -5076,7 +5089,7 @@ export function engine(render: (root: SnapNode) => string) {
       name: title === "" ? { _tag: "None" } : { _tag: "Accessible", value: title },
       states: [],
       validationMessage: null,
-      children: root === null || (walk.depth !== null && walk.depth < 1) ? [] : childrenOf(root, 1, walk),
+      children: root === null ? [] : childrenWithin(root, 0, walk),
       frame: false
     }
   }
