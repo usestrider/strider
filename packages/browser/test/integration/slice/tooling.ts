@@ -182,6 +182,34 @@ export const tooling = (name: string, backend: Layer.Layer<Browser.Browser, unkn
         )
       }
 
+      it.effect("clears a single file input through a chooser given no files", () =>
+        Effect.gen(function*() {
+          if (!(yield* supports("fileChooser"))) return
+          const url = yield* fixture(`<input type="file" id="file" aria-label="File"><button>Choose</button>
+<p id="out">none</p><script>
+  const input = document.getElementById("file")
+  const events = []
+  document.querySelector("button").onclick = () => input.click()
+  for (const type of ["input", "change"]) {
+    input.addEventListener(type, () => {
+      events.push(type)
+      document.getElementById("out").textContent = input.files.length + ":" + events.join(",")
+    })
+  }
+</script>`)
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            const out = page.locator("#out")
+            yield* page.getByLabel("File").setInputFiles(made[0]!)
+            yield* out.pipe(Expect.toHaveText("1:input,change"))
+            const clear = yield* FileChooser.handle(page, FileChooser.choose([]))
+            yield* page.getByRole("button", { name: "Choose" }).click()
+            yield* out.pipe(Expect.toHaveText("0:input,change,input,change"))
+            assert.strictEqual(yield* clear.handled, 1)
+          }))
+        }), timeout)
+
       it.effect("replaces and clears browser-host paths and made files in either order", () =>
         Effect.gen(function*() {
           const url = yield* fixture(files)
