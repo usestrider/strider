@@ -416,6 +416,11 @@ export interface Options {
   /**
    * Levels below the root to include.
    *
+   * **Details**
+   *
+   * A node at the last level keeps its children only when they are a single run of text, so a list item or
+   * paragraph there still shows its text; any other children are left out.
+   *
    * @default every level
    */
   readonly depth?: number | undefined
