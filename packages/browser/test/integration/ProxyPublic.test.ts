@@ -109,14 +109,33 @@ for (
               assert.isFalse(a.requests.some((request) => request.url.endsWith("/excluded")))
               const direct = yield* Browser.newPage()
               yield* direct.goto(`${served.origin}/direct`)
-              // Loopback destinations always remain direct, including on WebKit's process environment.
-              yield* first.goto(`${served.crossSite}/loopback`)
-              assert.isFalse(a.requests.some((request) => request.url.endsWith("/loopback")))
               return first
             }))
             const error = yield* closed.goto(`${served.origin}/after-close`).pipe(Effect.flip)
             assert.strictEqual(error._tag, "TargetGone")
             assert.isFalse(served.served.some((request) => request.path === "/after-close"))
+          }),
+        60_000
+      )
+
+      it.effect(
+        "routes loopback destinations through the proxy, and sends a bypassed one direct",
+        () =>
+          Effect.gen(function*() {
+            const served = yield* site
+            const local = yield* proxy()
+            const port = new URL(served.origin).port
+            const page = yield* Browser.newPage(options(local.address))
+            for (const host of ["localhost", "127.0.0.1", "[::1]", "sub.localhost"]) {
+              const url = `http://${host}:${port}/loopback`
+              // The proxy answers 502 for any host but proxy.test; only whether it was asked matters here
+              yield* page.goto(url).pipe(Deadline.within("5 seconds"), Effect.exit)
+              assert.isTrue(local.requests.some((request) => request.url === url), url)
+            }
+            const bypassed = yield* Browser.newPage(options(local.address, ["localhost"]))
+            yield* bypassed.goto(`http://localhost:${port}/bypassed-loopback`)
+            assert.isTrue(served.served.some((request) => request.path === "/bypassed-loopback"))
+            assert.isFalse(local.requests.some((request) => request.url.endsWith("/bypassed-loopback")))
           }),
         60_000
       )
@@ -576,7 +595,8 @@ for (
               )
             )
             yield* page.goto(`${served.origin}/socks5-loopback`)
-            assert.isFalse(local.requests.some((request) => request.host === "127.0.0.1"))
+            assert.isTrue(served.served.some((request) => request.path === "/socks5-loopback"))
+            assert.isTrue(local.requests.some((request) => request.host === "127.0.0.1"))
             yield* refused(
               options(`socks5://${local.address}`, [], "socks-secret"),
               "userContexts.proxy.socksCredentials"
@@ -599,7 +619,7 @@ for (
             local.requests.some((request) => request.version === "socks4a" && request.host === "proxy.test")
           )
           yield* page.goto(`${served.origin}/socks4-loopback`)
-          assert.isFalse(local.requests.some((request) => request.host === "127.0.0.1"))
+          assert.isTrue(local.requests.some((request) => request.host === "127.0.0.1"))
         }), 60_000)
 
       it.effect("bypasses a domain's subdomains for a leading-dot entry, or refuses it", () =>
@@ -667,7 +687,7 @@ describe("Chromium proxy implicit bypass replacement", () => {
   layer(services, { excludeTestServices: true })((it) => {
     for (const mode of ["context", "launch"] as const) {
       it.effect(
-        `keeps loopback direct and proxies IPv6 link-local through the ${mode} proxy`,
+        `proxies every loopback form and IPv6 link-local through the ${mode} proxy`,
         () =>
           Effect.gen(function*() {
             const local = yield* proxy()
@@ -677,7 +697,7 @@ describe("Chromium proxy implicit bypass replacement", () => {
               const page = mode === "context"
                 ? yield* Browser.newPage(options(local.address))
                 : yield* (yield* (yield* Browser.Browser).defaultContext.control).newPage
-              const routed: Array<string> = []
+              const direct: Array<string> = []
               for (
                 const host of [
                   "localhost",
@@ -690,16 +710,15 @@ describe("Chromium proxy implicit bypass replacement", () => {
                 ]
               ) {
                 const url = new URL(`http://${host}:${port}/loopback`).href
-                // A direct address without a listening fixture may refuse the connection; it must never reach the proxy.
                 yield* page.goto(url).pipe(Deadline.within("5 seconds"), Effect.exit)
-                if (local.requests.some((request) => request.url === url)) routed.push(host)
+                if (!local.requests.some((request) => request.url === url)) direct.push(host)
               }
               for (const host of ["[fe80::1234]", "[febf::1234]"]) {
                 const url = `http://${host}/link-local`
                 yield* page.goto(url).pipe(Deadline.within("5 seconds"), Effect.exit)
                 assert.isTrue(local.requests.some((request) => request.url === url), url)
               }
-              assert.deepStrictEqual(routed, [], "loopback destinations sent to the proxy")
+              assert.deepStrictEqual(direct, [], "loopback destinations kept from the proxy")
             }).pipe(Effect.provide(
               Chromium.layer({
                 executablePath: chromium.executable,
@@ -738,7 +757,7 @@ describe("Chromium trusted TLS proxy", () => {
                 local.requests.some((request) => request.url.endsWith("/trusted-proxy") && request.authenticated)
               )
               yield* page.goto(`${served.origin}/tls-proxy-loopback`)
-              assert.isFalse(local.requests.some((request) => request.url.endsWith("/tls-proxy-loopback")))
+              assert.isTrue(local.requests.some((request) => request.url.endsWith("/tls-proxy-loopback")))
               if (authenticated) {
                 const secure = yield* tlsSite
                 const combinedProxy = yield* proxy({ username: "proxy-user", password: "tls-secret" }, { tls })
