@@ -8,6 +8,7 @@ import type * as Network from "../../bidi-protocol/Network.ts"
 import type * as NetworkRequest from "../../NetworkRequest.ts"
 import type * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
+import * as HeaderFields from "../headerFields.ts"
 
 const destinations: Readonly<Record<string, NetworkRequest.ResourceType>> = {
   document: "document",
@@ -26,16 +27,16 @@ const destinations: Readonly<Record<string, NetworkRequest.ResourceType>> = {
   manifest: "manifest"
 }
 
+const hasHeader = (request: Network.RequestData, name: string, value: string): boolean =>
+  request.headers.some((header) =>
+    header.name.toLowerCase() === name && header.value.type === "string" && header.value.value === value
+  )
+
 export const resourceType = (request: Network.RequestData): NetworkRequest.ResourceType => {
   const known = destinations[request.destination]
   if (known !== undefined) return known
   // A WebSocket's handshake has no destination or initiator type; Firefox names its fetch mode in this header
-  if (
-    request.headers.some((header) =>
-      header.name.toLowerCase() === "sec-fetch-mode" && header.value.type === "string" &&
-      header.value.value === "websocket"
-    )
-  ) return "webSocket"
+  if (hasHeader(request, "sec-fetch-mode", "websocket")) return "webSocket"
   switch (request.initiatorType) {
     case "fetch":
       return "fetch"
@@ -43,8 +44,10 @@ export const resourceType = (request: Network.RequestData): NetworkRequest.Resou
       return "xhr"
     case "beacon":
       return "ping"
+    // An EventSource's request has no destination or initiator type either; the browser sets this Accept header on
+    // it. A fetch() that sets the same header keeps its own initiator type, so it is classified above
     default:
-      return "other"
+      return hasHeader(request, "accept", "text/event-stream") ? "eventSource" : "other"
   }
 }
 
@@ -59,8 +62,13 @@ export const bytesText = (value: Network.BytesValue): string =>
 export const bytesOf = (value: Network.BytesValue, method: string): Effect.Effect<Uint8Array, Adapter.AdapterError> =>
   Kit.bodyBytes(value.value, value.type === "base64", method)
 
+/** The header fields of BiDi's list of them, in its order. */
+export const fieldsOf = (headers: ReadonlyArray<Network.Header>): Array<NetworkRequest.HeaderField> =>
+  HeaderFields.fieldsOfList(headers.map((header) => ({ name: header.name, value: bytesText(header.value) })))
+
+/** The headers of BiDi's list of them, a name's repeats joined. */
 export const headersOf = (headers: ReadonlyArray<Network.Header>): Headers.Headers =>
-  Headers.fromInput(Object.fromEntries(headers.map((header) => [header.name, bytesText(header.value)])))
+  HeaderFields.headersOf(fieldsOf(headers))
 
 // Several cookies come as one value, a line each (routes.ts)
 export const bidiHeaders = (headers: Readonly<Record<string, string>>): Array<Network.Header> =>

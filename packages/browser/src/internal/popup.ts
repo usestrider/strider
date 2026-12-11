@@ -33,6 +33,7 @@ export const { history, next, stream } = EventModule.make<
 >({
   name: "Popup",
   noun: "a popup",
+  describe: (filter) => Filters.described([Filters.describeUrl(filter?.url)]),
   prepare: (target, filter, operation) => {
     const behind = Handles.page(target)
     // A backend that can't say which page opened a page reports no popups (QUIRKS.md, Q212)

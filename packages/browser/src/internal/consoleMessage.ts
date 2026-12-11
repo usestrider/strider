@@ -34,6 +34,8 @@ export const { clearHistory, history, next, nextIn, stream } = EventModule.make<
 >({
   name: "ConsoleMessage",
   noun: "a console message",
+  describe: (filter) =>
+    Filters.described([Filters.describeAmong("at level", filter?.level), Filters.describeText("text", filter?.text)]),
   prepare: (target, filter) => {
     const takes = accepts(filter)
     return Effect.succeed({

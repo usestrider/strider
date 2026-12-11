@@ -71,6 +71,16 @@ export const responseRouteInFlight: Readonly<Record<"Chromium" | "Firefox" | "We
 }
 
 /**
+ * Whether a request a route continues with changed headers sends the context's cookies as they are when it goes:
+ * Firefox attaches none of its store's to the headers given, so it sends the ones it chose when the request paused.
+ */
+export const continueSendsCurrentCookies: Readonly<Record<"Chromium" | "Firefox" | "WebKit", boolean>> = {
+  Chromium: true,
+  Firefox: false,
+  WebKit: true
+}
+
+/**
  * Whether a page's second fetch of a cacheable URL, with no route in force, is answered from the HTTP cache: stock
  * WebKit's MiniBrowser sends it to the server again.
  */
@@ -169,10 +179,53 @@ export const requestCausesInPart: Readonly<Record<string, "other" | "noColumn">>
 }
 
 /**
+ * Where a frame's name in the frame tree comes from: Chromium reports the frame's `window.name` at each of its
+ * navigations, starting from its element's `name`, or its `id` where it has none; stock WebKit reports the element's
+ * `name`, or its `id`, and not a `window.name` set since; Firefox reports no frame's name.
+ */
+export const frameNameSource: Readonly<Record<"Chromium" | "Firefox" | "WebKit", "window" | "element" | "none">> = {
+  Chromium: "window",
+  Firefox: "none",
+  WebKit: "element"
+}
+
+/**
+ * Whether a cross-site iframe with an `id` and no `name` is named by its `id`: Chromium runs such a frame in a process
+ * of its own, which reports only the frame's `window.name`.
+ */
+export const crossSiteFrameNamedById: Readonly<Record<"Chromium" | "Firefox" | "WebKit", boolean>> = {
+  Chromium: false,
+  Firefox: false,
+  WebKit: true
+}
+
+/**
  * Whether a reload past the cache asks for a fresh copy (`cache-control: no-cache`) of what a frame of the page
  * loads: stock WebKit fetches it again without that header.
  */
 export const reloadAsksFramesForFresh: Readonly<Record<"Chromium" | "Firefox" | "WebKit", boolean>> = {
+  Chromium: true,
+  Firefox: true,
+  WebKit: false
+}
+
+/**
+ * Whether a declared viewport gives `window.screen` its size: Firefox and stock WebKit leave the screen at the real
+ * window's.
+ */
+export const screenFollowsViewport: Readonly<Record<"Chromium" | "Firefox" | "WebKit", boolean>> = {
+  Chromium: true,
+  Firefox: false,
+  WebKit: false
+}
+
+/**
+ * Whether the dialog policy answers an alert a script raises in a popup it has just opened, which shares the
+ * opener's process: stock WebKit's inspector answers nothing for a process whose alert is open, so the popup is
+ * never set up or paired with its Automation window, the only place its dialogs can be seen, and the alert stays
+ * open while the opener's script waits on it.
+ */
+export const answersAlertInSameProcessPopup: Readonly<Record<"Chromium" | "Firefox" | "WebKit", boolean>> = {
   Chromium: true,
   Firefox: true,
   WebKit: false

@@ -11,8 +11,19 @@
  *   version. An empty user agent, a laptop's, is the browser's own, so it is left out.
  * - **Touch** is kept only when the device has it, since a browser that can't emulate touch refuses the setting even
  *   when it is off.
+ * - **Client hints** are DevTools' `user-agent-metadata`, kept where the device has it and a user agent of its own,
+ *   as DevTools applies it.
  */
 import ts from "typescript"
+
+/** A device's user-agent client hints, as DevTools lists them. */
+export interface ClientHints {
+  readonly platform: string
+  readonly platformVersion: string
+  readonly architecture: string
+  readonly model: string
+  readonly mobile: boolean
+}
 
 /** One orientation's viewport, in CSS pixels. */
 export interface Size {
@@ -30,6 +41,7 @@ export interface Device {
   readonly mobile: boolean
   readonly touch: boolean
   readonly userAgent: string
+  readonly clientHints?: ClientHints | undefined
 }
 
 /** A named descriptor, as Strider emits it. */
@@ -42,6 +54,7 @@ export interface Descriptor {
     readonly mobile: boolean
   }
   readonly userAgent?: string | undefined
+  readonly clientHints?: ClientHints | undefined
   readonly touch?: true | undefined
 }
 
@@ -107,6 +120,20 @@ const size = (value: Value | undefined, title: string, which: string): Size => {
   return { width: object.width, height: object.height }
 }
 
+/** A device's `user-agent-metadata`, with each field DevTools gives it. */
+const hints = (value: Value | undefined, title: string): ClientHints | undefined => {
+  if (value === undefined || value === null) return undefined
+  const object = value as Record<string, Value>
+  const { architecture, mobile, model, platform, platformVersion } = object
+  if (
+    typeof platform !== "string" || typeof platformVersion !== "string" || typeof architecture !== "string" ||
+    typeof model !== "string" || typeof mobile !== "boolean"
+  ) {
+    throw new Error(`${title} has user-agent metadata without a platform, version, architecture, model and mobile`)
+  }
+  return { platform, platformVersion, architecture, model, mobile }
+}
+
 /** The devices in DevTools' source, in its order. */
 export const parse = (text: string): ReadonlyArray<Device> => {
   const source = ts.createSourceFile("EmulatedDevices.ts", text, ts.ScriptTarget.Latest, true)
@@ -133,6 +160,7 @@ export const parse = (text: string): ReadonlyArray<Device> => {
     )
     const userAgent = json["user-agent"]
     if (typeof userAgent !== "string") throw new Error(`${title} has no user agent`)
+    const clientHints = hints(json["user-agent-metadata"], title)
     return {
       title,
       deviceScaleFactor,
@@ -141,7 +169,8 @@ export const parse = (text: string): ReadonlyArray<Device> => {
       orientations,
       mobile: capabilities.includes("mobile"),
       touch: capabilities.includes("touch"),
-      userAgent
+      userAgent,
+      ...(clientHints === undefined ? {} : { clientHints })
     }
   })
 }
@@ -165,6 +194,7 @@ export const descriptors = (devices: ReadonlyArray<Device>, chromeVersion: strin
         name,
         viewport: { ...device[orientation], deviceScaleFactor: device.deviceScaleFactor, mobile: device.mobile },
         ...(userAgent === "" ? {} : { userAgent }),
+        ...(userAgent === "" || device.clientHints === undefined ? {} : { clientHints: device.clientHints }),
         ...(device.touch ? { touch: true as const } : {})
       })
     })

@@ -30,6 +30,7 @@ import * as Declarations from "../declarations.ts"
 import * as Operation from "../operation.ts"
 import * as ProtocolClient from "../protocolClient.ts"
 import * as TimeZone from "../timeZone.ts"
+import * as WorldNames from "../worldNames.ts"
 import * as HostBridge from "./hostBridge.ts"
 import { contextLock, downloadDirectory, forgetRetiredFrames } from "./state.ts"
 import {
@@ -86,11 +87,11 @@ const networkCommands = (
 
 const network = (...args: Parameters<typeof networkCommands>) => Effect.all(networkCommands(...args), { discard: true })
 
-const dimensions = Effect.fnUntraced(function*(target: TargetEntry) {
+const dimensions = Effect.fnUntraced(function*(state: State, target: TargetEntry) {
   const on = Protocol.on(target.session)
   const { executionContextId } = yield* Page.createIsolatedWorld({
     frameId: (target.frame?.frameId ?? target.targetId) as Page.FrameId,
-    worldName: "__strider_viewport"
+    worldName: WorldNames.wire(state.worlds, "__strider_viewport")
   }).pipe(on)
   if (!Number.isFinite(executionContextId)) {
     return yield* Effect.fail(
@@ -121,6 +122,25 @@ const dimensions = Effect.fnUntraced(function*(target: TargetEntry) {
   return { width: value[0], height: value[1] }
 })
 
+// The screen takes the viewport's size, and a mobile viewport's orientation follows its shape: without them, Chromium
+// keeps the real window's screen, so `screen`, `screen.orientation` and `window.orientation` ignore the viewport and
+// no `orientationchange` fires when it turns. Clearing the override restores the screen with the rest.
+const deviceMetrics = (override: Extract<Adapter.Override, { readonly _tag: "Viewport" }>) => ({
+  width: override.width,
+  height: override.height,
+  deviceScaleFactor: override.deviceScaleFactor,
+  mobile: override.mobile,
+  screenWidth: override.width,
+  screenHeight: override.height,
+  ...(override.mobile
+    ? {
+      screenOrientation: override.width > override.height
+        ? { type: "landscapePrimary" as const, angle: 90 }
+        : { type: "portraitPrimary" as const, angle: 0 }
+    }
+    : {})
+})
+
 const viewport = (
   state: State,
   target: TargetEntry,
@@ -138,16 +158,11 @@ const viewport = (
     if (override?._tag === "Viewport") {
       return Effect.gen(function*() {
         if (target.viewport === undefined) {
-          target.viewport = yield* dimensions(target).pipe(
+          target.viewport = yield* dimensions(state, target).pipe(
             Effect.match({ onFailure: () => null, onSuccess: (value) => value })
           )
         }
-        yield* Emulation.setDeviceMetricsOverride({
-          width: override.width,
-          height: override.height,
-          deviceScaleFactor: override.deviceScaleFactor,
-          mobile: override.mobile
-        }).pipe(Protocol.on(target.session))
+        yield* Emulation.setDeviceMetricsOverride(deviceMetrics(override)).pipe(Protocol.on(target.session))
       })
     }
     return Effect.gen(function*() {
@@ -167,7 +182,7 @@ const viewport = (
       }
       yield* Stream.concat(Stream.succeed(undefined), resized).pipe(
         Stream.mapEffect(() =>
-          dimensions(target).pipe(Effect.tap((value) =>
+          dimensions(state, target).pipe(Effect.tap((value) =>
             Effect.sync(() => {
               if (Option.isSome(operation)) operation.value.observe(value)
             })
@@ -187,6 +202,20 @@ const zoneForCdp = (timeZone: string) => {
   const zone = TimeZone.parse(timeZone)
   return zone === undefined ? timeZone : TimeZone.cdp(zone)
 }
+
+/**
+ * A user-agent override's string, platform, and client hints, as both domains take them. Without
+ * `userAgentMetadata`, Chromium sends no client hints for an override; with it and no brands, it keeps its own
+ * brands. With no override in force the string is empty, which Chromium takes as none, so its own user agent and
+ * client hints come back while `acceptLanguage` still applies: sending its default string would be an override
+ * without client hints.
+ */
+const userAgentFields = (userAgent: Adapter.Override | undefined) =>
+  userAgent?._tag !== "UserAgent" ? { userAgent: "" } : {
+    userAgent: userAgent.userAgent,
+    ...(Option.isSome(userAgent.platform) ? { platform: userAgent.platform.value } : {}),
+    ...(Option.isSome(userAgent.clientHints) ? { userAgentMetadata: userAgent.clientHints.value } : {})
+  }
 
 const applyOverride = (
   state: State,
@@ -211,10 +240,7 @@ const applyOverride = (
     const userAgent = effective.get("UserAgent")
     const locale = effective.get("Locale")
     const combined = Emulation.setUserAgentOverride({
-      userAgent: userAgent?._tag === "UserAgent" ? userAgent.userAgent : state.defaultUserAgent,
-      ...(userAgent?._tag === "UserAgent" && Option.isSome(userAgent.platform)
-        ? { platform: userAgent.platform.value }
-        : {}),
+      ...userAgentFields(userAgent),
       ...(locale?._tag === "Locale" ? { acceptLanguage: locale.locale } : {})
     }).pipe(on)
     if (kind === "UserAgent") return combined
@@ -338,10 +364,13 @@ const navigationPending = (state: State, target: TargetEntry) =>
 /**
  * The cache setting a declaration or its release changes, sent to a live target and confirmed, except while a
  * navigation is under way in it or a dialog is open on it. The renderer answers the command, and Chromium holds the
- * reply while a cross-process navigation is under way, until the new document commits, and while a dialog is open,
- * until it closes: a route declared while the navigation waits on its server, or the dialog on a handler, either of
- * which may wait on the caller, would never return. So the wait for the reply ends once a navigation is pending in
- * the target or a dialog is open on it; the command, written before, takes effect at the commit or the close. The
+ * reply while a cross-document navigation is under way, same-origin or not, until the new document commits, and
+ * while a dialog is open, until it closes: a route declared while the navigation waits on its server, or the dialog
+ * on a handler, either of which may wait on the caller, would never return. So the wait for the reply ends once a
+ * navigation is pending in the target or a dialog is open on it. The command, written before, takes effect at the
+ * close of a dialog, but for a navigation only once the browser has handled the commit: by then the new document's
+ * first script may have issued requests under the old setting, so a route declared mid-navigation may not keep that
+ * document's earliest requests out of the HTTP cache. The
  * reply is awaited apart from the declaration, under the connection's own deadline for a command: one that fails
  * or never comes leaves the setting unknown, so the next change sends it again. A declaration that wants the value
  * a command still unanswered sent waits for that reply, by the same rule, rather than sending it again.
@@ -485,7 +514,7 @@ const writeScripts = Effect.fnUntraced(function*(state: State, target: TargetEnt
     if (previous !== undefined) yield* removeScript(target, previous, key)
     const command = Page.addScriptToEvaluateOnNewDocument({
       source: bundle.source,
-      ...(bundle.world._tag === "Isolated" ? { worldName: bundle.world.name } : {})
+      ...(bundle.world._tag === "Isolated" ? { worldName: WorldNames.wire(state.worlds, bundle.world.name) } : {})
     })
     if (setup === undefined) {
       const { identifier } = yield* command.pipe(Protocol.on(target.session))
@@ -747,22 +776,31 @@ const popupBaseline = Effect.fnUntraced(function*(
   return mate?.viewport ?? null
 })
 
-/** What a new page or frame gets before its scripts run: the declarations in force for its page. */
 /**
- * The cache setting a dedicated worker starts with, written before it resumes, with the replies of its other
- * domains: by the rule a page's follows.
+ * What a dedicated worker starts with, from its page's declarations: its cache setting, by the rule a page's
+ * follows, and its user agent and languages, which set its `navigator.languages` and the headers of its requests.
+ * Chromium takes its locale, time zone and `navigator.userAgent` from its page, but not its languages. Each is one
+ * command, written before it resumes with its other domains' (`workerGate`).
  */
-export const workerCache = (state: State, target: TargetEntry, on: Send) =>
-  Effect.suspend(() => {
-    const where = placementOf(state, target)
-    return where === undefined
-      ? Effect.void
-      : sendCache(target, cacheDisabled(state, target, state.registry.overrides(where)), on)
-  })
+export const configureDedicatedWorker = (
+  state: State,
+  target: TargetEntry,
+  on: Send
+): ReadonlyArray<Effect.Effect<void, Protocol.ProtocolError>> => {
+  const where = placementOf(state, target)
+  if (where === undefined) return []
+  const overrides = state.registry.overrides(where)
+  return [
+    sendCache(target, cacheDisabled(state, target, overrides), on),
+    ...(overrides.has("UserAgent") || overrides.has("Locale")
+      ? [workerOverride(state, target, "UserAgent", overrides, on)]
+      : [])
+  ]
+}
 
 /**
- * The overrides a service or shared worker takes from its context: those of its network, which it makes requests
- * on. Its user agent and languages go through the Network domain, as a worker has no Emulation.
+ * The overrides a worker takes from its context or page: those of its network, which it makes requests on. Its
+ * user agent and languages go through the Network domain, as a worker has no Emulation.
  */
 const workerOverride = (
   state: State,
@@ -782,10 +820,7 @@ const workerOverride = (
       const userAgent = effective.get("UserAgent")
       const locale = effective.get("Locale")
       return Network.setUserAgentOverride({
-        userAgent: userAgent?._tag === "UserAgent" ? userAgent.userAgent : state.defaultUserAgent,
-        ...(userAgent?._tag === "UserAgent" && Option.isSome(userAgent.platform)
-          ? { platform: userAgent.platform.value }
-          : {}),
+        ...userAgentFields(userAgent),
         ...(locale?._tag === "Locale" ? { acceptLanguage: locale.locale } : {})
       }).pipe(on)
     }
@@ -835,6 +870,7 @@ export const configureWorker = (
   ]
 }
 
+/** What a new page or frame gets before its scripts run: the declarations in force for its page. */
 export const configureTarget = Effect.fnUntraced(
   function*(state: State, target: TargetEntry, page: PageEntry, setup?: Setup) {
     if (setup === undefined) {
@@ -887,9 +923,9 @@ export const configureTarget = Effect.fnUntraced(
             // `innerWidth` and `innerHeight`: the layout viewport's client size leaves out a scrollbar, and at a
             // fractional device scale rounds 1 px away. It reads the main world, where no page script has run before
             // the page resumes. A renderer that answers only after the override applies, as the headless shell does,
-            // shows the override in its size or its screen: a desktop override sets the size, and a mobile one lays
-            // the page out at another size but reports the override as the screen. Either can't be told from a page
-            // of that size or screen, so either, and any reading that isn't four sizes, leaves the dimensions unknown.
+            // shows the override in its size or its screen: the override sets the screen, a desktop one sets the size
+            // too, and a mobile one may lay the page out at another size. Either can't be told from a page of that
+            // size or screen, so either, and any reading that isn't four sizes, leaves the dimensions unknown.
             target.viewport = null
             yield* setup.read(
               Runtime.evaluate({
@@ -907,12 +943,7 @@ export const configureTarget = Effect.fnUntraced(
               }
             )
           }
-          yield* setup.send(Emulation.setDeviceMetricsOverride({
-            width: override.width,
-            height: override.height,
-            deviceScaleFactor: override.deviceScaleFactor,
-            mobile: override.mobile
-          }))
+          yield* setup.send(Emulation.setDeviceMetricsOverride(deviceMetrics(override)))
         })
       ], { concurrency: "unbounded", discard: true })
     }
@@ -923,12 +954,16 @@ export const configureTarget = Effect.fnUntraced(
     }
     yield* applyIntercepts(state, target, page, setup?.send)
     yield* keepBodies(state, target, placement(page), setup?.send)
-    if (state.registry.fileChooser(placement(page)) && target.kind === "page") {
+    // An out-of-process frame's chooser opens in its own target, which intercepts it as a page's does
+    if (state.registry.fileChooser(placement(page)) && choosesFiles(target)) {
       const command = Page.setInterceptFileChooserDialog({ enabled: true })
       yield* setup === undefined ? command.pipe(Protocol.on(target.session)) : setup.send(command)
     }
   }
 )
+
+/** A target whose documents open file choosers: a page, or an out-of-process frame. */
+const choosesFiles = (target: TargetEntry) => target.kind === "page" || target.kind === "iframe"
 
 const targetsInScope = (state: State, scope: Adapter.DeclarationScope) =>
   [...state.targets.values()].filter((target) => {
@@ -941,12 +976,24 @@ const applyToTarget = (state: State, declaration: Adapter.Declaration, target: T
   // A service or shared worker takes what its network needs, from its context
   if (pageless(target)) return applyToWorker(state, declaration, target)
   const page = target.page!
-  // A dedicated worker keeps a cache setting of its own, and takes no other declaration through here
+  // A dedicated worker keeps a cache setting, user agent and languages of its own, and takes no other declaration
+  // through here
   if (target.kind === "worker") {
-    return declaration._tag === "Intercept" ||
-        (declaration._tag === "Override" && declaration.override._tag === "CacheDisabled")
-      ? applyCache(state, target)
-      : Effect.void
+    if (
+      declaration._tag === "Intercept" ||
+      (declaration._tag === "Override" && declaration.override._tag === "CacheDisabled")
+    ) return applyCache(state, target)
+    if (
+      declaration._tag === "Override" &&
+      (declaration.override._tag === "UserAgent" || declaration.override._tag === "Locale")
+    ) {
+      const kind = declaration.override._tag
+      return withOverrides(
+        target,
+        Effect.suspend(() => workerOverride(state, target, kind, state.registry.overrides(placement(page))))
+      )
+    }
+    return Effect.void
   }
   switch (declaration._tag) {
     case "InitScript":
@@ -967,7 +1014,7 @@ const applyToTarget = (state: State, declaration: Adapter.Declaration, target: T
         )
       )
     case "FileChooser":
-      return target.kind === "page"
+      return choosesFiles(target)
         ? Page.setInterceptFileChooserDialog({ enabled: state.registry.fileChooser(placement(page)) }).pipe(
           Protocol.on(target.session)
         ) :
@@ -1094,7 +1141,7 @@ export const restoreContext = (state: State, context: ContextEntry) => {
             ? workerIntercepts(state, target).pipe(releaseErrors)
             : applyIntercepts(state, target, target.page!).pipe(releaseErrors),
           applyCache(state, target).pipe(releaseErrors),
-          target.kind === "page"
+          choosesFiles(target)
             ? Page.setInterceptFileChooserDialog({
               enabled: state.registry.fileChooser(placement(target.page!))
             }).pipe(Protocol.on(target.session), releaseErrors)
