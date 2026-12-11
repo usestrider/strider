@@ -594,6 +594,36 @@ export const declarations = (
           assert.strictEqual(yield* route.hits, 1)
         }), timeout)
 
+      // A handler still running when its route goes finishes, and its fallthrough reaches the routes below
+      for (const ends of ["remove", "close its scope"] as const) {
+        it.effect(`falls through to the route below when a running handler's route is removed: ${ends}`, () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              const below = yield* page.route(`${origin}/api/**`, () =>
+                Route.fulfill(json({ from: "below" })))
+              const release = yield* Deferred.make<void>()
+              const upperScope = yield* Scope.make()
+              const upper = yield* page.route(`${origin}/api/**`, () =>
+                Effect.andThen(Deferred.await(release), Route.fallthrough)).pipe(Scope.provide(upperScope))
+              const { value: result, warnings } = yield* withWarnings(Effect.gen(function*() {
+                const fetching = yield* run(page, origin, `return fetch('/api/user').then((r) => r.json())`).pipe(
+                  Effect.forkChild
+                )
+                yield* upper.hits.waitFor((hits) =>
+                  hits >= 1
+                )
+                yield* ends === "remove" ? upper.remove : Scope.close(upperScope, Exit.void)
+                yield* Deferred.succeed(release, undefined)
+                return yield* Fiber.join(fetching)
+              }))
+              assert.deepStrictEqual(result, { from: "below" })
+              assert.strictEqual(yield* below.hits, 1)
+              assert.deepStrictEqual(warnings, [])
+            }))
+          }), timeout)
+      }
       for (const transition of ["install", "replace"] as const) {
         it.effect(
           `respects response interception capability after ${transition} while the server holds a response`,
