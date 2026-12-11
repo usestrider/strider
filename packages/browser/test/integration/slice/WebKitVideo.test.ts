@@ -507,7 +507,11 @@ describe("WebKit polled video", () => {
         yield* Effect.gen(function*() {
           const page = yield* Browser.newPage()
           const scope = yield* Effect.acquireRelease(Scope.make(), (s) => Scope.close(s, Exit.void))
-          const video = yield* page.capability(Capability.Video).pipe(Scope.provide(scope))
+          // A capture that never answers holds a closed recording until its finish budget passes
+          const video = yield* page.capability(Capability.Video).pipe(
+            Scope.provide(scope),
+            Deadline.withDefaultBudget("1 second")
+          )
           yield* Deferred.await(dispatched)
           if (mode === "earlyClose") yield* Scope.close(scope, Exit.void)
           const error = yield* Effect.flip(video.file)
@@ -515,7 +519,9 @@ describe("WebKit polled video", () => {
           assert.strictEqual(error.reason._tag, "BackendFailure")
           assert.match(
             error.message,
-            mode === "earlyClose" ? /before receiving a frame/ : /injected PNG capture failure/
+            mode === "earlyClose"
+              ? /before receiving a frame, and none arrived within 1s/
+              : /injected PNG capture failure/
           )
           assert.strictEqual(writes, 0)
         }).pipe(Effect.provide(backend))

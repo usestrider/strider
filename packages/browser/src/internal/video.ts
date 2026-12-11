@@ -26,6 +26,8 @@ export interface Source {
   readonly frames: Stream.Stream<Delivery, Adapter.AdapterError>
   /** Observed independently of pulls, including when a writer blocks. */
   readonly ended: Effect.Effect<void, Adapter.AdapterError>
+  /** A picture of the page now, for a recording that ends before `frames` sent one; without it, `frames` is awaited. */
+  readonly still?: Effect.Effect<VideoWriter.Frame, Adapter.AdapterError> | undefined
 }
 
 export const record = Effect.fnUntraced(function*(
@@ -45,7 +47,7 @@ export const record = Effect.fnUntraced(function*(
   let stopped = started
   const scope = yield* Effect.acquireRelease(Scope.make(), (scope) => Scope.close(scope, Exit.void))
   const sourceScope = yield* Scope.fork(scope)
-  const { frames, ended: termination } = yield* source.pipe(
+  const { frames, ended: termination, still } = yield* source.pipe(
     Scope.provide(sourceScope),
     Effect.onError(() => Scope.close(sourceScope, Exit.void))
   )
@@ -70,19 +72,18 @@ export const record = Effect.fnUntraced(function*(
     Deferred.doneUnsafe(ended, Effect.void)
   })
   let latest: VideoWriter.Frame | undefined
+  const deliver = Effect.fnUntraced(function*(delivery: Delivery) {
+    const accepted = Deferred.makeUnsafe<void>()
+    latest = { ...delivery.frame, at: Math.max(latest?.at ?? 0, delivery.frame.at - started) }
+    yield* Queue.offer(input, {
+      frame: latest,
+      accept: delivery.take.pipe(Effect.andThen(Deferred.succeed(accepted, undefined)), Effect.asVoid)
+    })
+    Deferred.doneUnsafe(first, Effect.succeed(delivery.frame))
+    yield* Deferred.await(accepted)
+  })
   yield* frames.pipe(
-    Stream.runForEach((delivery) =>
-      Effect.gen(function*() {
-        const accepted = Deferred.makeUnsafe<void>()
-        latest = { ...delivery.frame, at: Math.max(latest?.at ?? 0, delivery.frame.at - started) }
-        yield* Queue.offer(input, {
-          frame: latest,
-          accept: delivery.take.pipe(Effect.andThen(Deferred.succeed(accepted, undefined)), Effect.asVoid)
-        })
-        Deferred.doneUnsafe(first, Effect.succeed(delivery.frame))
-        yield* Deferred.await(accepted)
-      })
-    ),
+    Stream.runForEach(deliver),
     Effect.catch((error) =>
       Effect.sync(() => {
         Deferred.doneUnsafe(first, Effect.fail(error))
@@ -173,8 +174,48 @@ export const record = Effect.fnUntraced(function*(
     Effect.interruptible,
     Effect.forkIn(scope)
   )
+  // A recording that ends before its first image while its source is still live gets one before it gives up: a
+  // static page paints none on its own, and a capture already in flight completes. The source's still, where it has
+  // one, is taken now, and the wait is bounded by the finish budget. Only a source that ended has no picture to give.
+  const firstImage = Effect.suspend(() => {
+    if (stopping) return Effect.void
+    stopping = true
+    stopped = clock.now()
+    return Effect.gen(function*() {
+      if (still !== undefined && latest === undefined) {
+        yield* still.pipe(
+          Effect.flatMap((frame) =>
+            Effect.suspend(() => latest === undefined ? deliver({ frame, take: Effect.void }) : Effect.void)
+          ),
+          Effect.catch((error) => Effect.sync(() => Deferred.doneUnsafe(first, Effect.fail(error)))),
+          Operation.detached,
+          Effect.forkIn(sourceScope)
+        )
+      }
+      yield* Deferred.await(first).pipe(
+        Effect.ignore,
+        Effect.raceFirst(
+          clock.sleep(Duration.toMillis(finishBudget)).pipe(
+            Effect.andThen(Effect.sync(() =>
+              Deferred.doneUnsafe(
+                first,
+                Effect.fail(
+                  backendFailure(
+                    `The recording ended before receiving a frame, and none arrived within ${
+                      Duration.format(finishBudget)
+                    }; no writer was started`
+                  )
+                )
+              )
+            ))
+          )
+        )
+      )
+    })
+  })
   yield* Effect.addFinalizer(() =>
     Effect.gen(function*() {
+      yield* firstImage
       yield* end
       yield* Scope.close(sourceScope, Exit.void)
       yield* Fiber.await(running)
