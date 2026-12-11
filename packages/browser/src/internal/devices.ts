@@ -135,17 +135,8 @@ const unsupported = (owner: Owner, capability: string) =>
   })
 
 /**
- * The keys a gesture holds before its key: those held already, and the modifiers it presses around the key, which
- * are the left-hand keys, pressed only where no key of that modifier is held.
- */
-const gestureHolds = (state: Input.State, wanted: ReadonlyArray<Keyboard.Modifier>): ReadonlyArray<Keys.Definition> => [
-  ...state.keys,
-  ...wanted.filter((modifier) => !state.keys.some((held) => held.key === modifier)).map(Keys.modifier)
-]
-
-/**
  * What refuses a key the backend can't send as asked, read from its capability table before the input permit and
- * applied to the input state under it, with the modifiers held and asked for:
+ * applied to the input state under it, with the modifiers the gesture holds:
  *
  * - a code naming a layout's place where a US keyboard types its character, with Shift or not, on another key, on
  *   a backend that sends characters rather than places, which would type it at its US place (`input.keyboardLayout`);
@@ -164,9 +155,9 @@ export const keyRefusal = (owner: Owner) =>
       state: Input.State,
       key: string,
       layout: Keyboard.Layout,
-      wanted: ReadonlyArray<Keyboard.Modifier> = []
+      wanted?: ReadonlyArray<Keyboard.Modifier> | undefined
     ): Reason.Unsupported | undefined => {
-      const shift = Input.modifiers(state, wanted).shift
+      const shift = Input.gestureModifiers(state, wanted).shift
       if (
         layoutEntry !== undefined && layoutEntry.status !== "supported" && Keys.placedOffUs(key, layout, shift)
       ) {
@@ -178,7 +169,7 @@ export const keyRefusal = (owner: Owner) =>
       const definition = Keys.definition(key, layout)
       if (
         sidesEntry !== undefined && sidesEntry.status === "unsupported" && definition !== undefined &&
-        Keys.otherSideHeld(gestureHolds(state, wanted), definition)
+        Keys.otherSideHeld(Input.gestureKeys(state, wanted), definition)
       ) {
         return refusal(
           "input.modifierSides",
@@ -251,7 +242,7 @@ export const keyboard = (owner: Owner): Keyboard.Keyboard => ({
   press: Effect.fnUntraced(function*(key: Keyboard.Key | string, options?: Keyboard.PressOptions) {
     const layout = layoutOf(owner.runtime, owner.page)
     const refused = yield* keyRefusal(owner)
-    const wanted = options?.modifiers ?? []
+    const wanted = options?.modifiers
     yield* sending(
       owner,
       "Keyboard.press",
@@ -309,6 +300,8 @@ export const keyboard = (owner: Owner): Keyboard.Keyboard => ({
     const release = releasing(owner, `the ${key} key`, (state) => [Input.keyUp(state, definition)], (state) => {
       const index = state.keys.indexOf(definition)
       if (index >= 0) state.keys.splice(index, 1)
+      // A failed gesture that lifted the key owes pressing it again, which would now leave it down
+      if (!state.keys.some((held) => held.code === definition.code)) Input.released(state, definition)
     })
     yield* Effect.addFinalizer(() => release)
     return { release } satisfies Keyboard.HeldKey
@@ -328,7 +321,7 @@ export const mouse = (owner: Owner): Mouse.Mouse => ({
       }
     ),
   click: Effect.fnUntraced(function*(at: Mouse.Point, options?: Mouse.ClickOptions) {
-    const modifiers = options?.modifiers ?? []
+    const modifiers = options?.modifiers
     if (Input.anyModifier(owner.page.inputState, modifiers)) {
       const missing = yield* unsupported(owner, "input.pointerModifiers")
       if (Option.isSome(missing)) {

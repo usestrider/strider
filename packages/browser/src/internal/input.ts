@@ -5,8 +5,10 @@
  * exception is which side of a modifier is held, which an event's flags don't say: stock WebKit's adapter keeps
  * the modifier keys a page holds by code, since each of Automation's states names the keys held.
  *
- * Modifiers are keys. A gesture with modifiers presses the ones not already held before it and releases them
- * after, in the same dispatch, and also sets the events' flags, which Firefox ignores.
+ * Modifiers are keys. A gesture that names no modifiers carries the ones held. One that names a list has exactly
+ * those: in the same dispatch, it releases the held modifier keys the list leaves out and presses the listed ones not
+ * held before it, then undoes both after it, the held keys pressed again last, by the side held. It also sets the
+ * events' flags, which Firefox ignores.
  *
  * Callers hold the page's input permit while they build and send, so the state matches what was sent.
  */
@@ -26,9 +28,9 @@ export interface State {
   readonly buttons: Set<Mouse.Button>
   position: { readonly x: number; readonly y: number }
   /**
-   * A held input whose release failed, so the page may still have it down, and the release that failed. The
-   * next gesture sends that release again first, and fails if it fails again (CONCEPTS.md §5, Compensation;
-   * QUIRKS.md, Q84).
+   * A held input whose release failed, so the page may still have it down, and the release that failed, with the
+   * press again of a held modifier a failed gesture lifted. The next gesture sends them again first, and fails if
+   * that fails again (CONCEPTS.md §5, Compensation; QUIRKS.md, Q84).
    */
   broken: Option.Option<Broken>
   /**
@@ -149,6 +151,8 @@ export const uncertain = (state: State, description: string, events: ReadonlyArr
 
 const record = (state: State, description: string, events: ReadonlyArray<Adapter.InputEvent>): void => {
   const release: Array<Adapter.InputEvent> = []
+  // Held modifier keys the gesture lifted, which it may not have pressed again
+  const lifted: Array<Adapter.InputEvent & { readonly _tag: "Key" }> = []
   const held: ReadonlySet<string> = state.buttons
   const buttonsSeen = new Set<string>()
   const keysSeen = new Set<string>()
@@ -157,6 +161,8 @@ const record = (state: State, description: string, events: ReadonlyArray<Adapter
       if (held.has(event.button) || buttonsSeen.has(event.button)) continue
       buttonsSeen.add(event.button)
       release.push({ ...event, type: "up", buttons: buttons(state) })
+    } else if (event._tag === "Key" && lifts.has(event)) {
+      if (!lifted.some((each) => each.code === event.code)) lifted.push(event)
     } else if (event._tag === "Key" && event.type === "down") {
       if (state.keys.some((held) => held.code === event.code) || keysSeen.has(event.code)) continue
       keysSeen.add(event.code)
@@ -170,12 +176,33 @@ const record = (state: State, description: string, events: ReadonlyArray<Adapter
       })
     }
   }
-  if (release.length === 0) return
+  // Pressed again after what the gesture pressed is released, the first lifted last, as the gesture does
+  const pressAgain = lifted.reverse().map((event): Adapter.InputEvent => ({
+    ...event,
+    type: "down",
+    text: Option.none(),
+    autoRepeat: false,
+    modifiers: modifiers(state)
+  }))
+  if (release.length === 0 && pressAgain.length === 0) return
   const earlier = Option.isSome(state.broken) ? state.broken.value.release : []
   state.broken = Option.some({
     description: Option.isSome(state.broken) ? state.broken.value.description : description,
-    release: [...earlier, ...release.reverse()]
+    release: [...earlier, ...release.reverse(), ...pressAgain]
   })
+}
+
+/**
+ * A held key released: a failed gesture's pending press of it again, which would leave it down, is dropped from
+ * what the next gesture sends first.
+ */
+export const released = (state: State, definition: Keys.Definition): void => {
+  if (Option.isNone(state.broken)) return
+  const broken = state.broken.value
+  const release = broken.release.filter((event) =>
+    !(event._tag === "Key" && event.type === "down" && event.code === definition.code)
+  )
+  state.broken = release.length === 0 ? Option.none() : Option.some({ ...broken, release })
 }
 
 const bits: Readonly<Record<Mouse.Button, number>> = { left: 1, right: 2, middle: 4, back: 8, forward: 16 }
@@ -218,10 +245,36 @@ export const buttons = (state: State, extra?: Mouse.Button): number => {
   return extra === undefined ? mask : mask | bits[extra]
 }
 
-/** Whether any modifier is held, or asked for: what a backend without `input.pointerModifiers` can't carry. */
-export const anyModifier = (state: State, extra: ReadonlyArray<Keyboard.Modifier> = []): boolean => {
-  const flags = modifiers(state, extra)
+/** The modifier flags of a gesture: what is held, or exactly `wanted` when it names a list. */
+export const gestureModifiers = (
+  state: State,
+  wanted: ReadonlyArray<Keyboard.Modifier> | undefined
+): Adapter.Modifiers => wanted === undefined ? modifiers(state) : modifiers({ ...state, keys: [] }, wanted)
+
+/** Whether a gesture has any modifier: what a backend without `input.pointerModifiers` can't carry. */
+export const anyModifier = (state: State, wanted?: ReadonlyArray<Keyboard.Modifier> | undefined): boolean => {
+  const flags = gestureModifiers(state, wanted)
   return flags.alt || flags.control || flags.meta || flags.shift
+}
+
+/**
+ * The keys held during a gesture: those held, less the modifier keys a list of modifiers leaves out, with the
+ * listed modifiers not held, which are the left-hand keys, added in the list's order.
+ */
+export const gestureKeys = (
+  state: State,
+  wanted: ReadonlyArray<Keyboard.Modifier> | undefined,
+  extra: ReadonlyArray<Keyboard.Modifier> = []
+): Array<Keys.Definition> => {
+  const kept = state.keys.filter((held) => {
+    const modifier = Keys.modifierOf(held.key)
+    return wanted === undefined || modifier === undefined || wanted.includes(modifier) || extra.includes(modifier)
+  })
+  const added: Array<Keys.Definition> = []
+  for (const modifier of [...(wanted ?? []), ...extra]) {
+    if (![...kept, ...added].some((held) => held.key === modifier)) added.push(Keys.modifier(modifier))
+  }
+  return [...kept, ...added]
 }
 
 /**
@@ -249,18 +302,50 @@ const key = (
   }
 }
 
-/** Presses the modifiers asked for that aren't held: the events to send before a gesture, and after it. */
-const withModifiers = (state: State, wanted: ReadonlyArray<Keyboard.Modifier>) => {
-  const added = wanted.filter((modifier) => !state.keys.some((held) => held.key === modifier))
+/** The keyups that lift a held modifier for a gesture, which a failed gesture's accounting presses again. */
+const lifts = new WeakSet<Adapter.InputEvent>()
+
+/**
+ * The events to send before a gesture and after it for its modifiers, and its flags: with `wanted` a list, the held
+ * modifier keys it leaves out are released, the last pressed first, and pressed again after; the listed modifiers
+ * not held are pressed, and released after. `extra` adds modifiers to either, as a layout's Shift does.
+ */
+const withModifiers = (
+  state: State,
+  wanted: ReadonlyArray<Keyboard.Modifier> | undefined,
+  extra: ReadonlyArray<Keyboard.Modifier> = []
+) => {
+  const during = gestureKeys(state, wanted, extra)
+  const lifted: Array<Keys.Definition> = []
+  for (const held of [...state.keys].reverse()) {
+    if (!during.includes(held) && !lifted.some((each) => each.code === held.code)) lifted.push(held)
+  }
+  const added = during.filter((each) => !state.keys.includes(each))
+  // The keys the page holds as each event is built
+  let keys = [...state.keys]
+  const at = (): State => ({ ...state, keys })
   const before: Array<Adapter.InputEvent> = []
   const after: Array<Adapter.InputEvent> = []
-  for (const [index, modifier] of added.entries()) {
-    before.push(key(state, "down", Keys.modifier(modifier), modifiers(state, added.slice(0, index))))
+  for (const held of lifted) {
+    keys = keys.filter((each) => each.code !== held.code)
+    const event = key(at(), "up", held, modifiers(at()))
+    lifts.add(event)
+    before.push(event)
   }
-  for (const [index, modifier] of [...added].reverse().entries()) {
-    after.push(key(state, "up", Keys.modifier(modifier), modifiers(state, [...added].reverse().slice(index + 1))))
+  for (const definition of added) {
+    before.push(key(at(), "down", definition, modifiers(at())))
+    keys = [...keys, definition]
   }
-  return { before, after, flags: modifiers(state, wanted) }
+  const flags = modifiers(at())
+  for (const definition of [...added].reverse()) {
+    keys = keys.filter((each) => each !== definition)
+    after.push(key(at(), "up", definition, modifiers(at())))
+  }
+  for (const held of [...lifted].reverse()) {
+    after.push(key(at(), "down", held, modifiers(at())))
+    keys = [...keys, held]
+  }
+  return { before, after, flags }
 }
 
 /** The text a key inserts: none with Control, Alt or Meta, which make it a shortcut. */
@@ -271,7 +356,7 @@ const textOf = (definition: Keys.Definition, flags: Adapter.Modifiers) =>
 export const press = (
   state: State,
   definition: Keys.Definition,
-  wanted: ReadonlyArray<Keyboard.Modifier> = [],
+  wanted?: ReadonlyArray<Keyboard.Modifier> | undefined,
   layout: Keyboard.Layout = "us"
 ): Array<Adapter.InputEvent> => {
   const { after, before, flags } = withModifiers(state, wanted)
@@ -292,15 +377,12 @@ export const type = (
   state: State,
   typed: string,
   layout: Keyboard.Layout,
-  wanted: ReadonlyArray<Keyboard.Modifier> = []
+  wanted?: ReadonlyArray<Keyboard.Modifier> | undefined
 ): Array<Adapter.InputEvent> | undefined => {
   const strokes = Keys.strokes(typed, layout)
   if (strokes === undefined) return undefined
   return strokes.flatMap((stroke) => {
-    const all: ReadonlyArray<Keyboard.Modifier> = stroke.shift && !wanted.includes("Shift")
-      ? [...wanted, "Shift"]
-      : wanted
-    const { after, before, flags } = withModifiers(state, all)
+    const { after, before, flags } = withModifiers(state, wanted, stroke.shift ? ["Shift"] : [])
     // A layout's own Shift already made the character: the caller's turns an unshifted one, as `press` does
     const pressed = flags.shift && !stroke.shift ? Keys.withShift(stroke.definition, layout) : stroke.definition
     return [
@@ -359,10 +441,14 @@ export const move = (
   state: State,
   to: Point,
   steps: number,
-  wanted: ReadonlyArray<Keyboard.Modifier> = []
+  wanted?: ReadonlyArray<Keyboard.Modifier> | undefined
 ): Array<Adapter.InputEvent> => {
-  const flags = modifiers(state, wanted)
-  return path(state.position, to, steps).map((point) => mouse("move", point, "none", 0, flags, buttons(state)))
+  const { after, before, flags } = withModifiers(state, wanted)
+  return [
+    ...before,
+    ...path(state.position, to, steps).map((point) => mouse("move", point, "none", 0, flags, buttons(state))),
+    ...after
+  ]
 }
 
 /** A move to `point` in `steps` events, then `clickCount` clicks there, the n-th with `clickCount: n`. */
@@ -371,7 +457,7 @@ export const click = (
   point: Point,
   button: Mouse.Button,
   clickCount: number,
-  wanted: ReadonlyArray<Keyboard.Modifier> = [],
+  wanted?: ReadonlyArray<Keyboard.Modifier> | undefined,
   steps = 1
 ): Array<Adapter.InputEvent> => {
   const { after, before, flags } = withModifiers(state, wanted)
@@ -392,7 +478,7 @@ export const drag = (
   from: Point,
   to: Point,
   steps: number,
-  wanted: ReadonlyArray<Keyboard.Modifier> = []
+  wanted?: ReadonlyArray<Keyboard.Modifier> | undefined
 ): Array<Adapter.InputEvent> => {
   const { after, before, flags } = withModifiers(state, wanted)
   const held = buttons(state, "left")
@@ -410,7 +496,7 @@ export const drag = (
 export const tap = (
   state: State,
   point: Point,
-  wanted: ReadonlyArray<Keyboard.Modifier> = []
+  wanted?: ReadonlyArray<Keyboard.Modifier> | undefined
 ): Array<Adapter.InputEvent> => {
   const { after, before, flags } = withModifiers(state, wanted)
   const points = [{ x: point.x, y: point.y, id: 0 }]
