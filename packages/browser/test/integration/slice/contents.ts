@@ -3727,7 +3727,7 @@ export const contents = (
           }))
         }), timeout)
 
-      it.effect("stitches a frame's tree under its iframe, with refs that act in it", () =>
+      it.effect("stitches a frame's tree under its iframe, with refs that act in it, and stops at it with frames off", () =>
         Effect.gen(function*() {
           const { crossSite, origin } = yield* site
           yield* Effect.scoped(Effect.gen(function*() {
@@ -3749,6 +3749,11 @@ export const contents = (
             )!
             yield* snapshot.ref(add[0]).click()
             yield* page.frame(page.locator("#cross")).locator("#count").pipe(Expect.toHaveText("1"))
+            // With frames off, the snapshot stops at the iframe: it keeps its ref and has no children
+            const single = yield* page.snapshot({ frames: false })
+            assert.match(single.text, /- iframe "Payment" \[ref=e\d+\]$/m)
+            assert.notInclude(single.text, "Inner")
+            assert.isFalse([...single.refs.keys()].some((ref) => ref.startsWith("f")))
           }))
         }), timeout)
 
