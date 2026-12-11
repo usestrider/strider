@@ -314,9 +314,10 @@ export interface Queries<L> {
    * item's group, or an `alert` inside a heading, adds nothing. An embedded combobox or listbox adds its selected
    * options. Soft hyphens and zero-width spaces are dropped from a name, and non-breaking spaces are kept.
    *
-   * Roles that prohibit naming, such as generic, paragraph, and code, have an empty name even with an author
-   * label. Their descendants and referenced labels can still contribute to another element's name; an explicit
-   * nameable role overrides the implicit role.
+   * Roles that prohibit naming, such as paragraph, code, and an explicit `role="generic"`, have an empty name even
+   * with an author label. Their descendants and referenced labels can still contribute to another element's name;
+   * an explicit nameable role overrides the implicit role. A plain element whose `generic` role is implicit, such
+   * as a `div`, a `span`, or an `a` without `href`, takes its `aria-label`, `aria-labelledby`, or `title`.
    *
    * **Example** (Clicking Save, not Save draft)
    *

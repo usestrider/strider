@@ -2521,8 +2521,8 @@ describe("Launch proxies", () => {
 
   it.effect("gives Chromium the proxy and its bypass list before the caller's arguments, and nothing without one", () =>
     Effect.sync(() => {
-      // Chromium's implicit rules lifted, so link-local goes through the proxy, and loopback listed to stay direct
-      const loopback = "<-loopback>;localhost;*.localhost;localhost.;*.localhost.;127.0.0.0/8;[::1]"
+      // Chromium's implicit rules lifted, so loopback and link-local go through the proxy
+      const loopback = "<-loopback>"
       assert.deepStrictEqual(ChromiumLauncher.proxyArgs(http), [
         "--proxy-server=http://proxy.test:8080",
         `--proxy-bypass-list=${loopback};skip.test;.internal`
@@ -2543,13 +2543,13 @@ describe("Launch proxies", () => {
       )
     }))
 
-  it.effect("gives Firefox's session the proxy with loopback and the bypass list left direct", () =>
+  it.effect("gives Firefox's session the proxy with only the bypass list left direct", () =>
     Effect.sync(() => {
       assert.deepStrictEqual(BidiContexts.bidiProxy(http), {
         proxyType: "manual",
         httpProxy: "proxy.test:8080",
         sslProxy: "proxy.test:8080",
-        noProxy: ["localhost", "127.0.0.1", "::1", "skip.test", ".internal"]
+        noProxy: ["skip.test", ".internal"]
       })
       assert.deepInclude(BidiContexts.bidiProxy({ ...http, scheme: "socks4", bypass: [] }), {
         socksProxy: "proxy.test:8080",

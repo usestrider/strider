@@ -788,8 +788,9 @@ export interface Options {
    * `bypass` lists hostnames or IP addresses to connect to directly, without URLs, ports, wildcards, or CIDR.
    * A hostname matches that host; `.example.com` matches the subdomains of `example.com`, not `example.com`
    * itself. Launched stock WebKit refuses the leading-dot form, and also bypasses a hostname's subdomains. Loopback
-   * destinations (`localhost`, `127.0.0.1`, and `::1`) remain direct on every backend; link-local ones, such as
-   * `169.254.0.0/16`, go through the proxy.
+   * destinations (`localhost`, `*.localhost`, `127.0.0.1`, and `::1`) and link-local ones, such as `169.254.0.0/16`,
+   * go through the proxy unless `bypass` lists them, except on an attached Firefox, which sends loopback directly
+   * unless its own profile sets `network.proxy.allow_hijacking_localhost`.
    * Credentials answer proxy challenges once per request; website authentication still uses auth routes.
    * Stock WebKit supports proxies only when launched, and refuses credentials with `Unsupported`.
    * A launch's `defaultContext` takes a proxy for the browser's default context; a context created without one then
@@ -1017,6 +1018,9 @@ export interface Options {
    *
    * **Details**
    *
+   * - A relative `directory` is resolved against the program's working directory, not the browser's. That needs
+   *   Effect's `Path` in the browser's layer, as `NodeServices.layer` provides; without it, a relative directory
+   *   fails with `InvalidInput`.
    * - A browser the program shares no file system with saves downloads where it can't read them: on such a
    *   browser, `Download.stream` and `saveAs` fail with `Unsupported`.
    * - A backend without the `downloads` capability, such as WebKit, has no downloads by default, and any value

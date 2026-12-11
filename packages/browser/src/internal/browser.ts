@@ -65,6 +65,7 @@ import * as Model from "./model.ts"
 import * as Navigation from "./navigation.ts"
 import * as Operation from "./operation.ts"
 import * as PageImpl from "./page.ts"
+import * as Paths from "./paths.ts"
 import * as Proxy from "./proxy.ts"
 import * as Routes from "./routes.ts"
 import * as Runtime from "./runtime.ts"
@@ -806,17 +807,21 @@ export const make = Effect.fnUntraced(function*(model: Model.Model) {
       }
       const reportsDownloads = reports("downloads")
       const asked = options?.downloads ?? (!adopt && reportsDownloads ? "temporary" : "none")
-      if (typeof asked === "object" && !/^(\/|[A-Za-z]:[\\/])/.test(asked.directory)) {
-        return yield* Effect.fail(contextError(
+      // The browser runs in a working directory of its own, so a relative directory is resolved here, against the
+      // program's, before the browser sees it
+      const directory = typeof asked !== "object" || Paths.isAbsolute(asked.directory)
+        ? undefined
+        : Option.isSome(runtime.path)
+        ? runtime.path.value.resolve(asked.directory)
+        : yield* Effect.fail(contextError(
           operation,
           new Reason.InvalidInput({
             input: "downloads",
-            expected: "an absolute directory, which the browser writes to",
-            hint: `${asked.directory} isn't one`
+            expected: "an absolute directory, or a relative one with Effect's Path in the browser's layer",
+            hint: `${asked.directory} is relative, and the browser's layer was built without Effect's Path`
           }),
           id
         ))
-      }
       // A temporary one is in the ledger while it exists, forgotten after it is removed
       const ledger = yield* Ledger.CurrentLedger
       let made: string | undefined
@@ -826,7 +831,7 @@ export const make = Effect.fnUntraced(function*(model: Model.Model) {
       const downloads = asked === "deny" || asked === "none"
         ? Option.none<string>()
         : typeof asked === "object"
-        ? Option.some(asked.directory)
+        ? Option.some(directory ?? asked.directory)
         : Option.isNone(runtime.fileSystem)
         ? Option.none<string>()
         : Option.some(
