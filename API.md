@@ -442,6 +442,7 @@ interface ReadonlyPage extends ObservedPage, Locator.Queries<Locator.ReadonlyLoc
     // default: the accessibility tree plus inferred interactivity, every inferred node tagged with its evidence;
     // { sources: "aria" } is the accessibility tree only, what assistive technology sees.
     // depth and interactiveOnly narrow it: size is explicit, never truncated automatically
+    // each iframe's content is stitched under it; { frames: false } stops at each iframe, which has no children
   screenshot(options?: ScreenshotOptions | undefined): Effect<Uint8Array, PageError>   // default: the viewport, PNG
   pdf(options?: PdfOptions | undefined): Effect<Uint8Array, PageError>
   pdfStream(options?: PdfOptions | undefined): Stream<Uint8Array, PageError>   // chunks as pulled; one chunk on BiDi
