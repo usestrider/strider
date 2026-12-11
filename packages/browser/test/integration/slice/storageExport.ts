@@ -1,6 +1,7 @@
 /**
  * Storage export of origins no document has open: a state imported into a new context, an origin a page navigated
- * away from, a closed page's origin, and a removed cross-site frame's partition, each in a context of its own.
+ * away from, a closed page's origin, and a removed cross-site frame's partition, each in a context of its own; and an
+ * origin that holds nothing, which is left out.
  */
 import { assert, describe, layer } from "@effect/vitest"
 import { Browser, Expect, StorageState, Url } from "@usestrider/browser"
@@ -89,6 +90,22 @@ export const storageExport = (name: string, backend: Layer.Layer<Browser.Browser
             partition: "Partitioned",
             localStorage: [["widget", "w1"]]
           })
+        })))
+
+      it.effect("leaves out an origin visited with nothing stored", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const { origin, crossSite } = yield* site
+          const context = yield* Browser.newContext()
+          const page = yield* context.newPage
+          yield* page.goto(origin, { waitUntil: "load" })
+          yield* page.goto(crossSite, { waitUntil: "load" })
+          yield* page.evaluateInMainWorld(() => localStorage.setItem("kept", "1"))
+          const exported = listed(yield* context.exportStorageState)
+          assert.deepStrictEqual(exported, [{
+            origin: crossSite,
+            partition: "Unpartitioned",
+            localStorage: [["kept", "1"]]
+          }])
         })))
     })
   })
