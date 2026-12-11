@@ -522,6 +522,24 @@ describe("WebKit polled video", () => {
       })), 60_000)
   }
 
+  it.live(
+    "writes the first PNG of a recording closed right after it is acquired",
+    () =>
+      run(launched(Effect.gen(function*() {
+        const page = yield* Browser.newPage({ emulation: { viewport: { width: 640, height: 480 } } })
+        yield* page.setContent("<style>html{background:rgb(0,200,0)}</style>")
+        const recording = yield* Effect.scoped(page.capability(Capability.Video))
+        const file = yield* recording.file
+        const video = probe(file).streams[0]
+        assert.deepStrictEqual([video.width, video.height], [640, 480])
+        const pixels = lastVideoFrame(file, frameTimes(file).length)
+        const center = (240 * 640 + 320) * 3
+        assert.isAbove(pixels[center + 1]!, 150, "the picture is the page's green")
+        assert.isBelow(pixels[center]!, 60)
+      }))),
+    30_000
+  )
+
   it.live("records an attached browser without requiring download support", () =>
     run(Effect.gen(function*() {
       const fs = yield* FileSystem.FileSystem

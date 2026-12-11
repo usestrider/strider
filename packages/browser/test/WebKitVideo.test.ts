@@ -316,6 +316,42 @@ describe("Shared video lifetime", () => {
       assert.strictEqual(writes, 0)
     }))
 
+  it.effect("writes the image in flight when a live source is closed before its first image", () =>
+    Effect.gen(function*() {
+      const gate = yield* Deferred.make<void>()
+      const written: Array<number> = []
+      let closing = false
+      const scope = yield* Scope.make()
+      const file = yield* Video.record(
+        Effect.succeed({
+          frames: Stream.fromEffect(Deferred.await(gate).pipe(Effect.as({ ...image, at: 10e9 }))),
+          ended: Effect.never
+        }),
+        {
+          write: (frames, destination) =>
+            frames.pipe(
+              Stream.runForEach((frame) => Effect.sync(() => written.push(frame.at))),
+              Effect.as(destination.path)
+            )
+        },
+        "/tmp"
+      ).pipe(
+        Scope.provide(scope),
+        Effect.provideService(BrowserClock.CurrentClock, {
+          // The recording reads the clock as it is told to end: the capture in flight completes only then.
+          now: () => {
+            if (closing) Deferred.doneUnsafe(gate, Effect.void)
+            return 10e9 as ReturnType<BrowserClock.BrowserClock["now"]>
+          },
+          sleep: () => Effect.never
+        })
+      )
+      closing = true
+      yield* Scope.close(scope, Exit.void)
+      assert.match(yield* file, /^\/tmp\/strider-.*\.webm$/)
+      assert.strictEqual(written[0], 0)
+    }))
+
   it.effect("retains capture failures and releases their source", () =>
     Effect.gen(function*() {
       const failure = new Adapter.AdapterError({
