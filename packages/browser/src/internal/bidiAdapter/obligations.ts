@@ -17,6 +17,7 @@ import * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import * as Declarations from "../declarations.ts"
 import * as HeaderFields from "../headerFields.ts"
+import * as StatusPhrases from "../statusPhrases.ts"
 import * as Urls from "../urls.ts"
 import * as Carry from "./carry.ts"
 import { bidiHeaders, bytesOf, bytesText, fieldsOf, headersOf, originOf, resourceType } from "./mapping.ts"
@@ -350,11 +351,17 @@ const decide = (
           ) => header.name.toLowerCase() !== "content-length"),
           { name: "content-length", value: { type: "string", value: String(overrides.body.length) } } as const
         ]
+      // Firefox attaches none of its store's cookies to the headers a continue gives, so the request keeps the
+      // Cookie Firefox chose for it when it paused, by its credentials mode, SameSite, and partition
+      const withCookie = headers === undefined ? undefined : [
+        ...headers.filter((header) => header.name.toLowerCase() !== "cookie"),
+        ...obligation.headers.filter((header) => header.name.toLowerCase() === "cookie")
+      ]
       const send = state.send(Network.continueRequest({
         request,
         ...(overrides?.url === undefined ? {} : { url: overrides.url }),
         ...(overrides?.method === undefined ? {} : { method: overrides.method }),
-        ...(headers === undefined ? {} : { headers }),
+        ...(withCookie === undefined ? {} : { headers: withCookie }),
         ...(overrides?.body === undefined ? {} : { body: { type: "base64", value: Kit.encodeBase64(overrides.body) } })
       }))
       // A route's change is measured against the headers it saw, the carried change already applied
@@ -373,7 +380,9 @@ const decide = (
     case "ContinueResponse":
       return state.send(Network.continueResponse({
         request,
-        ...(Option.isSome(decision.status) ? { statusCode: decision.status.value } : {}),
+        ...(Option.isSome(decision.status)
+          ? { statusCode: decision.status.value, reasonPhrase: StatusPhrases.of(decision.status.value) }
+          : {}),
         ...(Option.isSome(decision.headers) ? { headers: bidiHeaders(decision.headers.value) } : {})
       }))
     case "Fulfill": {
@@ -385,6 +394,7 @@ const decide = (
       return state.send(Network.provideResponse({
         request,
         statusCode: decision.status,
+        reasonPhrase: StatusPhrases.orStandard(decision.status, decision.statusText),
         headers: bidiHeaders(decision.headers),
         body: { type: "base64", value: Kit.encodeBase64(decision.body) }
       }))

@@ -61,6 +61,16 @@ export const responseRouteInFlight: Readonly<Record<"Chromium" | "Firefox" | "We
 }
 
 /**
+ * Whether a request a route continues with changed headers sends the context's cookies as they are when it goes:
+ * Firefox attaches none of its store's to the headers given, so it sends the ones it chose when the request paused.
+ */
+export const continueSendsCurrentCookies: Readonly<Record<"Chromium" | "Firefox" | "WebKit", boolean>> = {
+  Chromium: true,
+  Firefox: false,
+  WebKit: true
+}
+
+/**
  * Whether a page's second fetch of a cacheable URL, with no route in force, is answered from the HTTP cache: stock
  * WebKit's MiniBrowser sends it to the server again.
  */
@@ -196,5 +206,17 @@ export const reloadAsksFramesForFresh: Readonly<Record<"Chromium" | "Firefox" | 
 export const screenFollowsViewport: Readonly<Record<"Chromium" | "Firefox" | "WebKit", boolean>> = {
   Chromium: true,
   Firefox: false,
+  WebKit: false
+}
+
+/**
+ * Whether the dialog policy answers an alert a script raises in a popup it has just opened, which shares the
+ * opener's process: stock WebKit's inspector answers nothing for a process whose alert is open, so the popup is
+ * never set up or paired with its Automation window, the only place its dialogs can be seen, and the alert stays
+ * open while the opener's script waits on it.
+ */
+export const answersAlertInSameProcessPopup: Readonly<Record<"Chromium" | "Firefox" | "WebKit", boolean>> = {
+  Chromium: true,
+  Firefox: true,
   WebKit: false
 }

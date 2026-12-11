@@ -56,6 +56,9 @@ const asTestAccount = Effect.fn("asTestAccount")(function*(page: Page.Page) {
 - A pattern is a glob, a URL, or a `URLPattern` string, or a `RegExp` or `URLPattern` object ([patterns](#patterns)).
 - A `data:` or `blob:` URL can't be routed: the browser answers it without the network, so no route sees it.
 - A handler runs in the request phase, before the request is sent, unless given a `phase`.
+- A fulfilled response can have any status from 100 to 599, an informational one such as 100 included. The page
+  reads its `statusText`, or without one the status's standard phrase (`Unprocessable Content` for 422), or
+  `Unknown` for a status with none, such as 430.
 - On Chromium, a request already underway without response interception may miss a later response route, even
   before its headers arrive. Existing response pauses select the current routes by precedence.
 - On Chromium, a route also sees a cross-origin request's CORS preflight, an `OPTIONS` request, which Firefox and
@@ -68,16 +71,23 @@ const asTestAccount = Effect.fn("asTestAccount")(function*(page: Page.Page) {
 - The page's routes are asked before its context's, the newest first; `fallthrough` passes to the next.
 - A route's handle counts the requests it was asked about in [`hits`](/docs/pages/attaching#access-levels), a
   watchable number.
+- A `continueWith` can't set or remove a header the browser owns, such as `Cookie`, `Origin`, `Host`, or a `Sec-`
+  header: the request keeps the browser's value. To send another cookie, set it in the context's
+  [cookie jar](/docs/pages/contexts#cookies-and-storage) before the request. Chromium and WebKit send the context's
+  cookies as they are when the request goes; on Firefox, a request whose headers a route changed sends the cookies
+  it had when it paused.
 - A request header a `continueWith` sets or removes carries to the request's redirects, so the redirect's target
   gets it too; headers it leaves alone follow the browser's redirect rules. On Chromium and Firefox, while a page
   has such a request in flight, every request of the page pauses for a round trip, matched or not. On Firefox a
   redirect with a `Location` that a `redirect: "manual"` fetch doesn't follow keeps that up until the page closes
   or Strider lets the request go. WebKit pauses only a redirect's first hop, so there the change reaches only that
   hop.
-- A handler that fails, is interrupted, or times out lets the request continue. So does a decision the browser
+- A handler that fails, is interrupted, or times out lets the request continue. So does a continue to a new URL
+  with another scheme than the request's, such as `http:` to `https:` or `file:`, which Strider refuses on every browser; a
+  route below a `fallthroughWith` still sees the new URL and can fulfill or abort it. So does a decision the browser
   can't apply, which fails with `Unsupported`: a `continueWith` to a new URL on Firefox, for anything but a
-  navigation that keeps its scheme and host, or an `abort` reason other than `"failed"` anywhere but Chromium. The
-  failure is logged and reported as an [`AutoResolution`](/docs/events/events#event-modules) event.
+  navigation that keeps its host, or an `abort` reason other than `"failed"` anywhere but Chromium. The failure is
+  logged and reported as an [`AutoResolution`](/docs/events/events#event-modules) event.
 
 Each decision is an Effect, so a handler returns it directly. After other work in a generator, use
 `return yield*` to return its decision, as in the response handler below.

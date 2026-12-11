@@ -341,7 +341,15 @@ export type Fact =
     readonly document: Target.DocumentId
     readonly navigation: PageNavigation.Id
   }
-  | { readonly _tag: "RequestSent"; readonly request: NetworkRequest.NetworkRequest }
+  | {
+    readonly _tag: "RequestSent"
+    readonly request: NetworkRequest.NetworkRequest
+    /**
+     * The context of a request whose initiator names no frame or realm but that the backend knows to be the
+     * context's, as stock WebKit's download of a service worker's script: its events reach the context alone.
+     */
+    readonly context?: UserContext.Id | undefined
+  }
   /**
    * A hop named before its request event, as when a Fetch pause comes before it: the hop's `RequestSent` follows,
    * or its `HopWithdrawn` if the request event never comes.
@@ -552,7 +560,8 @@ export const describedNode = (
 
 /**
  * An argument for an evaluation: a value to serialize, a handle the caller holds, or a node by its binding,
- * resolved in the realm called, whichever world it came from.
+ * resolved in the realm called, whichever world it came from. A remote value nested in a value that carries a
+ * handle crosses as that handle, as BiDi's `script.LocalValue` takes a remote reference at any depth.
  */
 export type LocalValue =
   | { readonly _tag: "Value"; readonly value: RemoteValue }
@@ -608,7 +617,21 @@ export type Override =
     readonly deviceScaleFactor: number
     readonly mobile: boolean
   }
-  | { readonly _tag: "UserAgent"; readonly userAgent: string; readonly platform: Option.Option<string> }
+  | {
+    readonly _tag: "UserAgent"
+    readonly userAgent: string
+    readonly platform: Option.Option<string>
+    /** The user-agent client hints that describe it; CDP's alone. */
+    readonly clientHints: Option.Option<
+      {
+        readonly platform: string
+        readonly platformVersion: string
+        readonly architecture: string
+        readonly model: string
+        readonly mobile: boolean
+      }
+    >
+  }
   | { readonly _tag: "Locale"; readonly locale: string }
   | { readonly _tag: "TimeZone"; readonly timeZone: string }
   | {
@@ -754,16 +777,24 @@ export type Decision =
       readonly body?: Uint8Array | undefined
     }>
   }
+  /**
+   * The request is answered with this response, never reaching the server. Without a `statusText`, or with an
+   * empty one, the adapter sends the status's standard reason phrase, or `Unknown` for an unassigned status
+   * (`statusPhrases.ts`): Firefox and WebKit would report an empty one, and Chromium refuses a status it has
+   * no phrase for.
+   */
   | {
     readonly _tag: "Fulfill"
     readonly status: number
+    readonly statusText?: string | undefined
     readonly headers: Readonly<Record<string, string>>
     readonly body: Uint8Array
   }
   /**
    * A response paused at the response phase continues with its status or headers replaced, and its body as the
    * server sent it (`interception.responseHeaders`, Q93). Several cookies are one `set-cookie` value,
-   * a line each.
+   * a line each. A changed status is sent with its standard reason phrase, as a fulfilled one without a status
+   * text is.
    */
   | {
     readonly _tag: "ContinueResponse"

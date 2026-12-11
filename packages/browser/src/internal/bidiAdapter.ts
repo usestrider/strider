@@ -33,6 +33,7 @@ import * as L1Target from "../Target.ts"
 import * as Adapter from "./adapter.ts"
 import * as Kit from "./adapterKit.ts"
 import * as Capture from "./bidiAdapter/capture.ts"
+import * as CaptureGuard from "./bidiAdapter/captureGuard.ts"
 import * as Contexts from "./bidiAdapter/contexts.ts"
 import * as Declare from "./bidiAdapter/declare.ts"
 import * as Evaluation from "./bidiAdapter/evaluation.ts"
@@ -185,6 +186,9 @@ export const capabilities = (
       entry("network.responseBody.terminalRedirect", "unsupported", [
         "Firefox does not answer network.getData for a terminal response with status 301, 302, 303, 307, or 308 without a Location header"
       ]),
+      entry("network.responseBody.textBytes", "unsupported", [
+        "Firefox sends a textual response's body as text, a body that is not valid UTF-8 as Latin-1 text, and can drop final bytes that look like an unfinished UTF-8 character"
+      ]),
       entry("network.requestBody.redirects", "unsupported", ["redirected hops cannot be addressed independently"]),
       entry("network.requestBody.absence", "partial", ["zero body size conflates empty payload with absence"]),
       entry("network.requestBody.empty", "unsupported", ["empty payload and no payload both report zero body size"]),
@@ -286,6 +290,12 @@ export const capabilities = (
       ]),
       entry("emulation.viewport.deviceScaleFactor", "supported"),
       entry("emulation.userAgent", "supported"),
+      entry("emulation.userAgent.sharedWorkers", "unsupported", ["service and shared workers aren't attached"]),
+      entry("emulation.userAgent.dedicatedWorkerRequests", "unsupported", [
+        "a dedicated worker's requests send the browser's own user-agent header; its navigator.userAgent is emulated " +
+        "as the worker starts"
+      ]),
+      entry("emulation.clientHints", "unsupported", ["Firefox doesn't implement user-agent client hints"]),
       entry("emulation.locale", "supported"),
       entry("emulation.timezone", "supported"),
       entry("emulation.geolocation", "supported"),
@@ -405,6 +415,7 @@ const fold = (state: State.State): ProtocolClient.Fold => ({
   apply: (_session, method, params, received) =>
     Effect.suspend(() => {
       handlers.apply(method, params, { state, received })
+      CaptureGuard.observe(state, received)
       return state.buffer.flush
     }),
   lost: (session) =>
@@ -416,6 +427,7 @@ const fold = (state: State.State): ProtocolClient.Fold => ({
           through: received,
           apply: Effect.suspend(() => {
             Tree.reconcile(state, tree, blanks)
+            CaptureGuard.observe(state, received)
             return state.buffer.flush
           })
         }))
@@ -608,6 +620,7 @@ export const connect: (
       pausedRequestBody: (obligation) => Obligations.pausedRequestBody(state, obligation),
       pausedResponseBody: (obligation) => Obligations.pausedResponseBody(state, obligation),
       declare: (scope, declaration) => Declare.declare(state, scope, declaration),
+      captureGuard: { run: (page, effect) => CaptureGuard.guard(state, page, effect) },
       screenshot: (page, options) => Capture.screenshot(state, page, options),
       pdf: (page, options) => Capture.pdf(state, page, options),
       pdfStream: (page, options) => Capture.pdfStream(state, page, options),

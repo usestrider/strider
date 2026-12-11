@@ -17,6 +17,7 @@ import * as Effect from "effect/Effect"
 import type * as Fiber from "effect/Fiber"
 import type * as HttpClientRequest from "effect/http/HttpClientRequest"
 import * as Option from "effect/Option"
+import type * as Result from "effect/Result"
 import * as Scope from "effect/Scope"
 import type * as Semaphore from "effect/Semaphore"
 import type * as BrowserWorker from "../BrowserWorker.ts"
@@ -153,8 +154,11 @@ export interface ChangedRequest {
   readonly seen: NetworkRequest.NetworkRequest
   /** Its body, when a change set one: empty when a change cleared it. */
   readonly body: Option.Option<Uint8Array>
-  /** Continuing it: only what changed from the request the browser paused. */
-  readonly decision: Adapter.Decision
+  /**
+   * Continuing it: only what changed from the request the browser paused, or why it can't be continued with these
+   * changes, so it continues unchanged.
+   */
+  readonly decision: Result.Result<Adapter.Decision, string>
 }
 
 /** What a route said about a paused request. */

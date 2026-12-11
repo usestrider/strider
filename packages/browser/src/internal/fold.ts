@@ -726,6 +726,15 @@ export const make = Effect.fnUntraced(function*(options: {
       : nobody
   }
 
+  /**
+   * Where a kept hop's events belong now: its initiator's owner, or for an unattributed request, the context its
+   * request event named, which nothing later changes.
+   */
+  const ownerOfHop = (hop: Model.HopEntry): Model.Owner =>
+    hop.request.initiator._tag === "Unattributed"
+      ? { page: Option.none(), context: hop.context }
+      : ownerOfRequest(hop.request)
+
   // ── Facts ──
 
   const fold = (fact: Adapter.Fact): Effect.Effect<void> =>
@@ -1079,7 +1088,9 @@ export const make = Effect.fnUntraced(function*(options: {
           if (initiator._tag === "Document" && Option.isSome(initiator.navigation)) {
             navigationHops.add(fact.request.hop)
           }
-          const owner = ownerOfRequest(fact.request)
+          const owner = fact.request.initiator._tag === "Unattributed" && fact.context !== undefined
+            ? { page: Option.none(), context: Option.fromNullishOr(contexts.get(fact.context)) }
+            : ownerOfRequest(fact.request)
           if (Option.isSome(owner.context)) {
             const listener = owner.context.value.storageSources
             if (listener !== undefined) {
@@ -1121,7 +1132,7 @@ export const make = Effect.fnUntraced(function*(options: {
           const found = hops.get(fact.hop)
           if (Option.isSome(found) && Option.isSome(found.value.context)) {
             const context = found.value.context.value
-            const current = ownerOfRequest(found.value.request)
+            const current = ownerOfHop(found.value)
             if (
               Option.getOrUndefined(current.context) !== context ||
               Option.getOrUndefined(current.page) !== Option.getOrUndefined(found.value.page)
@@ -1139,7 +1150,7 @@ export const make = Effect.fnUntraced(function*(options: {
           const found = hops.get(fact.hop)
           if (Option.isSome(found) && Option.isSome(found.value.context)) {
             const context = found.value.context.value
-            const current = ownerOfRequest(found.value.request)
+            const current = ownerOfHop(found.value)
             if (
               Option.getOrUndefined(current.context) !== context ||
               Option.getOrUndefined(current.page) !== Option.getOrUndefined(found.value.page)

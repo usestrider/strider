@@ -13,6 +13,7 @@ import * as Option from "effect/Option"
 import * as Predicate from "effect/Predicate"
 import * as Schema from "effect/Schema"
 import * as Scope from "effect/Scope"
+import * as Stream from "effect/Stream"
 import * as Deadline from "./Deadline.ts"
 import type * as Declaration from "./Declaration.ts"
 import * as Diagnostics from "./Diagnostics.ts"
@@ -177,6 +178,13 @@ export interface Recording extends Declaration.Registration {
   /**
    * Writes the HAR to `path`, redacted except for the classes of secret `include` names.
    *
+   * **Gotchas**
+   *
+   * The HAR is written to `path` a piece at a time, so a failed or interrupted export removes the file it was
+   * writing and doesn't restore one that was there before; with `resourcesDir`, the body files it wrote stay. With
+   * `content: "attach"` and no `resourcesDir`, the zip is built in memory first, so a HAR that can't be encoded
+   * leaves a file already at `path` as it was.
+   *
    * **Example** (Exporting a sign-up with the bodies it sent)
    *
    * ```ts import.meta.vitest
@@ -213,6 +221,9 @@ export interface Recording extends Declaration.Registration {
  *   unless `include` names their class.
  * - A response's body, where it is embedded, is `text` when its MIME type is textual and its bytes are valid UTF-8,
  *   and base64 otherwise. A `mimeType` is the `Content-Type` as sent, with parameters such as its charset.
+ * - On Firefox and WebKit, a textual response body, embedded or attached, is the text the browser decoded, so bytes
+ *   that aren't valid text in its encoding aren't recorded exactly, and an embedded one is written as `text`
+ *   (`NetworkResponse.CapturedResponse`, `network.responseBody.textBytes`).
  * - The body each request sent is recorded whatever `content` says, and written as `postData` only when
  *   `include` names `"requestBodies"`. A text body that is valid UTF-8 is written as `text`, with a form's
  *   `params`; any other is base64 (marked with `_encoding`) or a file beside the HAR when bodies are attached. A
@@ -419,11 +430,13 @@ export const record = (
             },
             { name: info.product, version: info.version }
           )
-          const text = yield* Schema.encodeEffect(HarLog.LogJson)(log).pipe(
-            Effect.mapError((error): Recordings.WriteFailure => ({
-              path: "",
-              hint: `The HAR couldn't be encoded: ${error.message}`
-            }))
+          const unencoded = (error: { readonly message: string }): Recordings.WriteFailure => ({
+            path: "",
+            hint: `The HAR couldn't be encoded: ${error.message}`
+          })
+          const text = (yield* Effect.mapError(HarLog.text(log), unencoded)).pipe(
+            Stream.encodeText,
+            Stream.mapError(unencoded)
           )
           if (resources !== undefined) {
             // A body file that is already there may be a link out of the directory
@@ -439,12 +452,14 @@ export const record = (
             yield* Effect.forEach(targets, (file) => Recordings.write(runtime, file.path, file.content), {
               discard: true
             })
-            return yield* Recordings.write(runtime, resolved, new TextEncoder().encode(text))
+            return yield* Recordings.writeStream(runtime, resolved, text)
           }
-          const bytes = options.content === "attach"
-            ? yield* Recordings.zip([{ path: "har.har", content: text }, ...files])
-            : new TextEncoder().encode(text)
-          return yield* Recordings.write(runtime, resolved, bytes)
+          if (options.content === "attach") {
+            const content = yield* Stream.mkUint8Array(text)
+            const bytes = yield* Recordings.zip([{ path: "har.har", content }, ...files])
+            return yield* Recordings.write(runtime, resolved, bytes)
+          }
+          return yield* Recordings.writeStream(runtime, resolved, text)
         }).pipe(
           Effect.mapError((failure) =>
             new HarError({
