@@ -4016,6 +4016,38 @@ export const contents = (
           )
         }), timeout)
 
+      it.effect("snapshots keep a roleless element with a name or its own text as a generic node", () =>
+        Effect.gen(function*() {
+          const page = yield* SharedContext.newPage
+          yield* page.setContent(
+            "<main><div title=\"Element title\">Element content</div>" +
+              "<section><div>First block</div><div>Second block</div></section>" +
+              "<p>a <span>b</span> c</p>" +
+              "<div><div><button>Go</button></div></div></main>"
+          )
+          const snapshot = yield* page.getByRole("main").snapshot()
+          assert.strictEqual(
+            snapshot.text.replace(/ \[ref=e\d+\]/g, ""),
+            [
+              "- main:",
+              "  - generic \"Element title\":",
+              "    - text: \"Element content\"",
+              "  - generic:",
+              "    - text: \"First block\"",
+              "  - generic:",
+              "    - text: \"Second block\"",
+              "  - paragraph:",
+              "    - text: \"a b c\"",
+              "  - button \"Go\""
+            ].join("\n")
+          )
+          assert.match(snapshot.text, /- generic "Element title" \[ref=e\d+\]:/)
+          // The accessibility tree alone keeps giving a roleless element's children to its parent
+          const aria = yield* page.getByRole("main").snapshot({ sources: "aria" })
+          assert.notInclude(aria.text, "generic")
+          assert.match(aria.text, /^- main:\n {2}- text: "Element content/)
+        }), timeout)
+
       it.effect("snapshots reject aria-owns of a DOM ancestor after the owner is reparented", () =>
         Effect.gen(function*() {
           const page = yield* SharedContext.newPage
