@@ -4045,7 +4045,7 @@ export const contents = (
           // The accessibility tree alone keeps giving a roleless element's children to its parent
           const aria = yield* page.getByRole("main").snapshot({ sources: "aria" })
           assert.notInclude(aria.text, "generic")
-          assert.match(aria.text, /^- main:\n {2}- text: "Element content/)
+          assert.match(aria.text, /^- main \[ref=e\d+\]:\n {2}- text: "Element content/)
         }), timeout)
 
       it.effect("snapshots reject aria-owns of a DOM ancestor after the owner is reparented", () =>
