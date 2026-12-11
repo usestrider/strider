@@ -12,7 +12,9 @@ import * as Option from "effect/Option"
 import * as Redacted from "effect/Redacted"
 import * as Schema from "effect/Schema"
 import * as Scope from "effect/Scope"
+import * as Handles from "../../../src/internal/handles.ts"
 import { site } from "../adapter/harness.ts"
+import { supports } from "./capabilities.ts"
 
 const fixture = (origin: string, html: string) => `${origin}/fixture?html=${encodeURIComponent(html)}`
 
@@ -121,6 +123,67 @@ export const storageExport = (name: string, backend: Layer.Layer<Browser.Browser
             partition: "Unpartitioned",
             localStorage: [["second-scope", "retained"]]
           })
+        })))
+
+      it.effect("releases the history observer when the last overlapping control ends", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const browser = yield* Browser.Browser
+          const first = yield* Scope.make()
+          const second = yield* Scope.make()
+          yield* Effect.addFinalizer(() => Scope.close(first, Exit.void))
+          yield* Effect.addFinalizer(() => Scope.close(second, Exit.void))
+          const context = yield* browser.defaultContext.control.pipe(Scope.provide(first))
+          yield* browser.defaultContext.control.pipe(Scope.provide(second))
+          const { entry } = Handles.context(context)
+          yield* Scope.close(first, Exit.void)
+          assert.isDefined(entry.storageSources)
+          yield* Scope.close(second, Exit.void)
+          assert.isUndefined(entry.storageSources)
+        })))
+
+      it.effect("restores a public HTTPS same-site ancestor partition or refuses it before mutation", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const state = new StorageState.StorageState({
+            cookies: [],
+            origins: [{
+              origin: Url.Origin.make("https://login.example.com"),
+              topLevelOrigin: Url.Origin.make("https://login.example.com"),
+              partition: {
+                _tag: "Partitioned",
+                topLevelSite: Url.Site.make("https://example.com"),
+                crossSiteAncestor: Option.some(true)
+              },
+              localStorage: [["token", Redacted.make("saved")]],
+              indexedDb: []
+            }]
+          })
+          const supported = yield* supports("storageState.partitioned.crossSiteAncestor")
+          const imported = yield* Browser.newContext({ storageState: state }).pipe(Effect.exit)
+          const target = yield* Browser.newContext({ storageStateTracking: true })
+          const { origin } = yield* site
+          const existing = yield* target.newPage
+          yield* existing.goto(origin, { waitUntil: "load" })
+          yield* target.cookies.set({ name: "kept", value: "yes", scope: { url: origin } })
+          assert.deepStrictEqual((yield* target.cookies.list).map((cookie) => cookie.name), ["kept"])
+          const replaced = yield* target.setStorageState(state).pipe(Effect.exit)
+          if (supported) {
+            assert.isTrue(Exit.isSuccess(imported))
+            assert.isTrue(Exit.isSuccess(replaced))
+            if (Exit.isSuccess(imported)) {
+              const encode = Schema.encodeEffect(StorageState.Json)
+              assert.strictEqual(yield* encode(yield* imported.value.exportStorageState), yield* encode(state))
+              assert.strictEqual(yield* encode(yield* target.exportStorageState), yield* encode(state))
+            }
+          } else {
+            for (const result of [Exit.map(imported, () => undefined), replaced]) {
+              assert.isTrue(Exit.isFailure(result))
+              const error = Option.getOrThrow(Exit.findErrorOption(result))
+              assert.strictEqual(error._tag, "UserContextError")
+              if (error._tag === "UserContextError") assert.strictEqual(error.reason._tag, "Incompatible")
+            }
+            assert.deepStrictEqual((yield* target.cookies.list).map((cookie) => cookie.name), ["kept"])
+            assert.deepStrictEqual((yield* target.pages).map((page) => page.id), [existing.id])
+          }
         })))
 
       it.effect("remembers documents already open when context control begins", () =>
