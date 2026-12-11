@@ -1796,7 +1796,6 @@ export function engine(render: (root: SnapNode) => string) {
   }
 
   const roleCache = new Map<Element, string | null>()
-  /** Shared role computation, including ARIA presentation conflict resolution and required-child inheritance. */
   /** The first role token of the `role` attribute that is a known role. */
   const explicitRole = (element: Element): string | null => {
     for (const token of (dom.getAttribute(element, "role") ?? "").split(/\s+/)) {
@@ -1805,6 +1804,7 @@ export function engine(render: (root: SnapNode) => string) {
     return null
   }
 
+  /** Shared role computation, including ARIA presentation conflict resolution and required-child inheritance. */
   const roleOf = (element: Element): string | null => {
     if (roleCache.has(element)) return roleCache.get(element)!
     const explicit = explicitRole(element)
