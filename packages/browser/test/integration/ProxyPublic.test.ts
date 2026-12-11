@@ -391,7 +391,7 @@ for (
           Effect.gen(function*() {
             const served = yield* site
             const local = yield* proxy({ username: "proxy-user", password: "worker-proxy" })
-            const page = yield* Browser.newPage(options(local.address, [], "worker-proxy"))
+            const page = yield* Browser.newPage(options(local.address, ["127.0.0.1"], "worker-proxy"))
             const worker = `fetch(${
               JSON.stringify(`${served.origin.replace("127.0.0.1", "proxy.test")}/worker-request`)
             }, { mode: "no-cors" }).then(() => postMessage("proxied"), () => postMessage("failed"))`
