@@ -1251,8 +1251,10 @@ and visibility filters count the element as hidden. Opacity alone does not make 
 
 **Focus and scrolling don't wait for a visible element.** `focus`, `press`, and `pressSequentially` check only not
 inert by default, and `scrollIntoView` only stability, as Playwright's do: a zero-height `tabindex` sentinel focuses,
-and a `visibility: hidden` or zero-height anchor scrolls. Scrolling still needs a box, so `scrollIntoView` waits with
-`NotVisible` while its element has none (`display: none`), whatever its checks. `checks: { visible: true }` opts back in.
+and a `visibility: hidden` or zero-height anchor scrolls. Scrolling still needs a layout box, so `scrollIntoView` waits
+with `NotVisible` while its element has none (`display: none`), whatever its checks; a `display: contents` element
+passes when content it shows has one, though, unlike Playwright, Strider doesn't scroll to that content.
+`checks: { visible: true }` opts back in.
 
 - **Rejected:** waiting for visibility by default, which made a zero-size focusable element or a hidden scroll target
   time out where the browser can act on it; and dropping the wait for a box as well, which would report a scroll of a

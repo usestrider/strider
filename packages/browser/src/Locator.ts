@@ -1192,7 +1192,8 @@ export interface ReadonlyLocator
  * `display: contents` has no box, so it needs a visible child element or visible text instead. Pointer actions
  * also check that the point receives input. Non-pointer actions do not hit-test: `fill` and `clear` check enabled,
  * editable, and not inert; `focus`, `press`, and `pressSequentially` check not inert; `blur` has no checks by default; `selectOption` checks enabled;
- * `selectText` checks only visibility; `scrollIntoView` checks stability, and waits for the element to have a box.
+ * `selectText` checks only visibility; `scrollIntoView` checks stability, and waits for the element to have a layout box,
+ * or a `display: contents` element for content it shows to have one.
  * `setInputFiles` runs no readiness checks.
  *
  * **Gotchas**
@@ -1970,9 +1971,14 @@ export interface Locator extends ReadonlyLocator {
    *
    * **Details**
    *
-   * An element with `visibility: hidden` or no height is scrolled to. One with no box at all, such as one under
-   * `display: none`, has nowhere to scroll to, so the action waits for it to get one, whatever its `checks`, and
-   * times out with "The element isn't visible".
+   * An element with `visibility: hidden` or no height is scrolled to. One with no layout box, such as one under
+   * `display: none`, makes the action wait for it to get one, whatever its `checks`, and time out with "The element
+   * isn't visible".
+   *
+   * **Gotchas**
+   *
+   * A `display: contents` element has no box of its own. When content it shows has one, the action succeeds but
+   * doesn't scroll to that content.
    *
    * **Example** (Scrolling to the footer)
    *
