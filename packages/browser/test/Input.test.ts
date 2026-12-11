@@ -709,6 +709,33 @@ it("does not restore a released modifier through another pending key's flags", (
   assert.isTrue(Input.owedEvents(state, remaining).every((event) => !("modifiers" in event) || !event.modifiers.shift))
 })
 
+it.effect("restores a lifted modifier without repeat or stale flags when the same key has two holds", () =>
+  Effect.gen(function*() {
+    const state = Input.make()
+    state.keys.push(Keys.definition("Shift")!, Keys.definition("Shift")!)
+    const events = Input.click(state, { x: 1, y: 2 }, "left", 1, [])
+    // Both acquisitions share one physical key: the gesture lifts it once before the mouse input fails.
+    assert.strictEqual(events.filter((event) => event._tag === "Key" && event.type === "up").length, 1)
+    Input.uncertain(state, "failed plain click during two Shift holds", events)
+    const sent: Array<ReadonlyArray<Adapter.InputEvent>> = []
+    yield* Input.restore(state, events, (owed) => Effect.sync(() => void sent.push(owed)))
+    yield* Input.settle(state)
+    assert.deepStrictEqual(
+      sent.flat().map((event) =>
+        event._tag === "Key"
+          ? { type: event.type, shift: event.modifiers.shift, repeat: event.autoRepeat }
+          : event._tag === "Mouse"
+          ? { type: event.type, shift: event.modifiers.shift }
+          : { type: event._tag }
+      ),
+      [
+        { type: "up", shift: false },
+        { type: "down", shift: true, repeat: false }
+      ]
+    )
+    assert.strictEqual(state.keys.length, 2)
+  }))
+
 for (const remainingCode of ["ShiftRight", "ShiftLeft"] as const) {
   it.effect(`keeps ${remainingCode} held when retrying another hold's failed release`, () =>
     Effect.gen(function*() {
