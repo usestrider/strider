@@ -163,11 +163,27 @@ export const storageExport = (name: string, backend: Layer.Layer<Browser.Browser
           const frame = page.frame(page.locator("iframe"))
           yield* frame.frame(frame.locator("iframe")).locator("#out").pipe(Expect.toHaveText("stored"))
           yield* page.close()
-          const exported = listed(yield* context.exportStorageState)
+          const state = yield* context.exportStorageState
+          const exported = listed(state)
           assert.isTrue(exported.some((entry) =>
             entry.origin === origin &&
             entry.localStorage.some(([key, value]) => key === "nested" && value === "retained")
           ))
+          // Restored, it is read where it was written
+          const restored = yield* Browser.newContext({ storageState: state })
+          const again = yield* restored.newPage
+          const read = fixture(
+            origin,
+            "<pre id=\"out\"></pre><script>document.querySelector(\"#out\").textContent = String(localStorage.getItem(\"nested\"))</script>"
+          )
+          yield* again.goto(
+            fixture(origin, `<iframe src="${fixture(crossSite, `<iframe src="${read}"></iframe>`)}"></iframe>`),
+            {
+              waitUntil: "load"
+            }
+          )
+          const outer = again.frame(again.locator("iframe"))
+          yield* outer.frame(outer.locator("iframe")).locator("#out").pipe(Expect.toHaveText("retained"))
         })))
 
       it.effect("leaves out an origin visited with nothing stored", () =>
