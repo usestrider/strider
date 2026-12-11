@@ -91,9 +91,10 @@ export interface ClickOptions {
    */
   readonly steps?: number | undefined
   /**
-   * Modifiers held for the click.
+   * The modifiers the click has: exactly these, replacing the ones held, which are released before it and pressed
+   * again after. Leave it out to carry the modifiers held; `[]` has none, even while Shift is held.
    *
-   * @default none
+   * @default the modifiers held
    */
   readonly modifiers?: ReadonlyArray<Keyboard.Modifier> | undefined
 }
