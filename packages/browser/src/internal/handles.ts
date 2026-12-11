@@ -34,6 +34,12 @@ export const page = (handle: Page.ObservedPage): Behind<Model.PageEntry> => {
   return behind
 }
 
+export const context = (handle: UserContext.ObservedUserContext): Behind<Model.ContextEntry> => {
+  const behind = contexts.get(handle)
+  if (behind === undefined) throw new Error(`${String(handle)} isn't a context this package made`)
+  return behind
+}
+
 /** A page's or a context's entry, for modules that take either. */
 export const target = (
   handle: Page.ObservedPage | UserContext.ObservedUserContext

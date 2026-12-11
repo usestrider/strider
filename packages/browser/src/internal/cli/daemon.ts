@@ -1153,7 +1153,10 @@ const exportState = Effect.fnUntraced(function*(
       ? daemon.context.exportStorageState
       : Effect.flatMap(
         source.control,
-        (controlled) => StorageStates.exportState(Handles.target(controlled).behind.runtime, controlled.id, hosts)
+        (controlled) => {
+          const { entry, runtime } = Handles.context(controlled)
+          return StorageStates.exportState(runtime, controlled, entry, { hosts })
+        }
       )
   ).pipe(Effect.mapError(ToolkitImpl.toFailure))
   const empty = state.cookies.length === 0 && state.origins.length === 0

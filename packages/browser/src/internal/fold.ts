@@ -1450,15 +1450,18 @@ export const make = Effect.fnUntraced(function*(options: {
 
   const self: Fold = {
     sink: (fact) => apply(fold(fact)),
-    observeStorageSources: (context, observe) =>
-      scoped(
+    observeStorageSources: (context, observe) => {
+      const observer: Model.StorageSourceObserver = { observe, origins: new Map() }
+      return scoped(
         Effect.sync(() => {
-          context.storageSources = { observe, origins: new Map() }
+          context.storageSources = observer
         }),
+        // One that replaced it stays
         Effect.sync(() => {
-          delete context.storageSources
+          if (context.storageSources === observer) delete context.storageSources
         })
-      ),
+      )
+    },
     obligations,
     pages: pageList,
     contexts: contextList,

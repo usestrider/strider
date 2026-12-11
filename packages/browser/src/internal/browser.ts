@@ -232,7 +232,7 @@ const makeContext = (
     cookies: Storage.cookieJar(runtime, entry.id, StorageStates.cookieRecorder(entry)),
     setStorageState: (state) =>
       StorageStates.replaceState(runtime, context, entry, state, { recovered: access.recovered }),
-    exportStorageState: StorageStates.exportState(runtime, entry.id),
+    exportStorageState: Effect.suspend(() => StorageStates.exportState(runtime, context, entry)),
     clock: Clock.make({
       runtime,
       scope: declared,
@@ -545,6 +545,8 @@ export const make = Effect.fnUntraced(function*(model: Model.Model) {
       const created = contexts.get(entry.id)
       if (created !== undefined) return created
       const grant = yield* Access.acquire("control", { _tag: "UserContext" })
+      // Its storage's history is recorded while it is controlled
+      if (!StorageStates.tracked(entry)) yield* StorageStates.track(runtime, entry, { replaceable: false })
       const pages = new WeakMap<Model.PageEntry, Page.Page>()
       const context: UserContext.UserContext = makeContext(runtime, entry, {
         grant: Option.some(grant),
@@ -905,7 +907,10 @@ export const make = Effect.fnUntraced(function*(model: Model.Model) {
       if (mode === undefined || !("context" in mode)) {
         model.removedWith(entry, ownerScope, () => committed() && !(reclaimable && Handoff.leavesOpen(ownerScope)))
       }
-      if (options?.storageStateTracking === true) yield* StorageStates.track(runtime, entry, options.storageState)
+      yield* StorageStates.track(runtime, entry, {
+        state: options?.storageState,
+        replaceable: options?.storageStateTracking === true
+      })
       const created = entry.id
       // Owned contexts decide dialogs no handler claims at once, and cancel file choosers no handler answers
       // (CONCEPTS.md §5)
