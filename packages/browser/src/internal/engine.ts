@@ -1984,6 +1984,19 @@ export function engine(render: (root: SnapNode) => string) {
 
   const visible = (element: Element): boolean => rendered(element, true)
 
+  /**
+   * Whether the element, or for `display: contents` the flat-tree content it shows, has a layout box, whatever its CSS
+   * visibility or size: what a scroll needs. An element under `display: none` has none.
+   */
+  const hasBox = (element: Element): boolean => {
+    if (dom.getClientRects(element).length > 0) return true
+    if (getComputedStyle(element).display !== "contents") return false
+    for (const child of flatChildNodes(element)) {
+      if (child instanceof Element ? hasBox(child) : child instanceof Text && renderedText(child)) return true
+    }
+    return false
+  }
+
   // Accessible names (accname 1.2)
   /**
    * Where an element's own name came from, of the sources its description could otherwise come from, or `label`
@@ -3805,8 +3818,9 @@ export function engine(render: (root: SnapNode) => string) {
       if (element === undefined) reason = { _tag: "NoMatch" }
       else if (checks.visible && !rendered(element, false)) reason = { _tag: "NotVisible" }
       // Scrolling needs a box to bring into view, whatever the checks: an element with none (display:none, or
-      // outside the rendering) waits for one. A zero-size or visibility:hidden element has one and scrolls.
-      else if (action._tag === "Scroll" && dom.getClientRects(element).length === 0) reason = { _tag: "NotVisible" }
+      // outside the rendering) waits for one. A zero-size or visibility:hidden element has one and scrolls, and a
+      // display:contents element passes when content it shows has one.
+      else if (action._tag === "Scroll" && !hasBox(element)) reason = { _tag: "NotVisible" }
       else if (
         checks.enabled && (
           !enabledControl(element) || (action._tag === "Point" && action.checked === true &&
