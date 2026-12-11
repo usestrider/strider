@@ -571,10 +571,12 @@ authenticator's scope before replacement. Tracking is chosen at creation and can
 context. Non-HTTP(S) storage and opaque ancestor partitions cannot be replayed. Those histories remain refused after their pages close: file storage persists, and complete opaque-partition
 unreachability across descendants and workers has not been established. Unreproducible incoming metadata also
 refuses before mutation, including a partition explicitly marked
-`crossSiteAncestor: false`. A top-level origin must belong to its declared site, and incoming same-site partitions
-requiring a cross-site ancestor refuse because the saved format carries no ancestor chain. Nested partition history is replayed with its ancestor origins. No storage history is
-collected for contexts that omit the option.
+`crossSiteAncestor: false`. A top-level origin must belong to its declared site. A partition on the page's own site
+below a frame on another site needs `crossSiteAncestor: true`, and only a browser that keys such a frame's storage
+apart from the site's own restores it: Chromium and Firefox do, and stock WebKit, which doesn't, refuses it with
+`Incompatible` (the capability `storageState.partitioned.crossSiteAncestor`). Nested partition history is replayed
+with its ancestor origins.
 
 This is **not full Playwright equivalence**: it requires opt-in, preserves cache and service-worker registrations,
-and refuses held virtual authenticators. It does not import saved OPFS files or credentials. Existing new-context
-storage import and storage export keep their existing behavior and format.
+and refuses held virtual authenticators. On WebKit, which has no origin-private files, a state that has some is
+refused before anything changes.

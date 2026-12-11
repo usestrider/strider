@@ -90,7 +90,8 @@ export const OpfsEntry = Schema.Union([
  *
  * Chromium and Firefox also give a frame on the page's own site a partition of its own when a frame above it is on
  * another site. Such an origin is saved partitioned on its own site, with `crossSiteAncestor` true, and restored
- * from a frame below a frame on another site.
+ * from a frame below a frame on another site. Stock WebKit keys that frame's storage as the site's own, so there a
+ * state with such a partition fails `newContext` and `setStorageState` with `Incompatible` before anything changes.
  *
  * `opfs` holds the origin's private file system, where it has entries. It is absent for an origin with none, for
  * one whose browser has no private file system (stock WebKit), and in a state saved before Strider carried it.

@@ -16,4 +16,6 @@ of it ends. `storageStateTracking` now only enables `setStorageState`.
 
 On Chromium and Firefox, a frame on the page's own site below a cross-site frame has storage of its own; it is now
 exported as a partition on that site with `crossSiteAncestor: true`, where before the page's own storage was read in
-its place, and `setStorageState` and `storageState` restore it there.
+its place, and `setStorageState` and `storageState` restore it there. Stock WebKit keys that frame's storage as the site's own, so
+there a state with such a partition now fails `newContext` and `setStorageState` with `Incompatible` before anything
+changes.
