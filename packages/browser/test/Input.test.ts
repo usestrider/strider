@@ -32,7 +32,7 @@ const release: ReadonlyArray<Adapter.InputEvent> = [{
 
 const broken = (): Input.State => {
   const state = Input.make()
-  state.broken = Option.some({ description: "mouse.up: the page didn't answer", release })
+  state.broken = Option.some({ description: "mouse.up: the page didn't answer", release: Input.owing(release) })
   return state
 }
 
@@ -160,9 +160,7 @@ describe("Input.click", () => {
 describe("Input.uncertain", () => {
   const releases = (state: Input.State) =>
     Option.isSome(state.broken)
-      ? state.broken.value.release.map((event) =>
-        event._tag === "Mouse" || event._tag === "Key" ? event.type : event._tag
-      )
+      ? state.broken.value.release.map((event) => event.type)
       : []
 
   it("releases the button a double click pressed, once, and leaves the observed state alone", () => {
@@ -203,7 +201,7 @@ describe("uncertain modifier releases", () => {
     const events = Input.type(state, "A", "us")!
     Input.uncertain(state, "Keyboard.press", events)
     const expected = events.filter((event) => event._tag === "Key" && event.type === "up")
-    assert.deepStrictEqual(Option.getOrThrow(state.broken).release, expected)
+    assert.deepStrictEqual(Input.owedEvents(state, Option.getOrThrow(state.broken).release), expected)
   })
 })
 
@@ -224,7 +222,7 @@ describe("Input handover settlement", () => {
       }
       assert.deepStrictEqual(Option.getOrThrow(state.broken), {
         description: "mouse.up: the page didn't answer",
-        release
+        release: Input.owing(release)
       })
     })
   }
@@ -318,7 +316,9 @@ describe("Input key events", () => {
   it("records a modifier keyup without its own flag and leaves an existing hold alone", () => {
     const state = Input.make()
     Input.uncertain(state, "Keyboard.press", Input.type(state, "Meta", "us")!)
-    assert.deepStrictEqual(keys(Option.getOrThrow(state.broken).release), ["up:Meta:false:false"])
+    assert.deepStrictEqual(keys(Input.owedEvents(state, Option.getOrThrow(state.broken).release)), [
+      "up:Meta:false:false"
+    ])
     const held = Input.make()
     held.keys.push(Keys.definition("Meta")!)
     Input.uncertain(held, "Keyboard.press", Input.type(held, "Meta", "us")!)
@@ -500,7 +500,7 @@ describe("modifiers given to a gesture while modifiers are held", () => {
   it("records pressing a lifted modifier again when the gesture fails, after releasing what it pressed", () => {
     const state = held(shiftLeft())
     Input.uncertain(state, "Mouse.click", Input.click(state, { x: 1, y: 2 }, "left", 1, ["Control"]))
-    assert.deepStrictEqual(shown(Option.getOrThrow(state.broken).release), [
+    assert.deepStrictEqual(shown(Input.owedEvents(state, Option.getOrThrow(state.broken).release)), [
       "mouse.up:control",
       "up:ControlLeft:",
       "down:ShiftLeft:shift"
@@ -526,8 +526,9 @@ describe("modifiers given to a gesture while modifiers are held", () => {
   it("forgets pressing a held key again once that key is released", () => {
     const state = held(shiftLeft())
     Input.uncertain(state, "Mouse.click", Input.click(state, { x: 1, y: 2 }, "left", 1, []))
-    Input.released(state, state.keys[0]!)
-    assert.deepStrictEqual(shown(Option.getOrThrow(state.broken).release), ["mouse.up:"])
+    const [shift] = state.keys.splice(0, 1)
+    Input.released(state, shift!)
+    assert.deepStrictEqual(shown(Input.owedEvents(state, Option.getOrThrow(state.broken).release)), ["mouse.up:"])
   })
 })
 
@@ -704,5 +705,6 @@ it("does not restore a released modifier through another pending key's flags", (
   assert.isTrue(
     remaining.some((event) => event._tag === "Key" && event.type === "down" && event.code === "ControlLeft")
   )
-  assert.isTrue(remaining.every((event) => !("modifiers" in event) || !event.modifiers.shift))
+  // What is owed is built into events when sent, from the keys held then
+  assert.isTrue(Input.owedEvents(state, remaining).every((event) => !("modifiers" in event) || !event.modifiers.shift))
 })

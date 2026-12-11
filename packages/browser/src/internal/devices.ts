@@ -196,27 +196,33 @@ const releasing = (
   forget: (state: Input.State) => void
 ) => {
   let released = false
+  // A failed gesture's restore still in flight goes first, so the release follows the keys it presses again. Only
+  // once the input is forgotten is it released: a call interrupted before then, while it waits, leaves the release to
+  // the next call, such as its scope's finalizer, and one past it runs to the end.
   const release = Effect.suspend(() => {
     if (released) return Effect.void
-    released = true
-    // A failed gesture's restore still in flight goes first, so the release follows the keys it presses again
-    return owner.page.input.withPermit(Effect.andThen(Input.settle(owner.page.inputState), () => {
-      const state = owner.page.inputState
-      const sent = events(state)
-      forget(state)
-      return owner.runtime.model.adapter.dispatchInput(owner.page.id, sent).pipe(
-        Effect.catch((error) =>
-          Effect.sync(() => {
-            // A page that is gone took its input with it
-            if (Deadline.isTimeout(error) || error.reason._tag !== "Gone") {
-              Input.owe(state, `${describe}: ${error.message}`, sent)
-            }
-          })
-        ),
-        // A release is cleanup, which no operation's deadline ends
-        Operation.detached
-      )
-    }))
+    return owner.page.input.withPermit(Effect.andThen(
+      Input.settle(owner.page.inputState),
+      Effect.uninterruptible(Effect.suspend(() => {
+        if (released) return Effect.void
+        released = true
+        const state = owner.page.inputState
+        const sent = events(state)
+        forget(state)
+        return owner.runtime.model.adapter.dispatchInput(owner.page.id, sent).pipe(
+          Effect.catch((error) =>
+            Effect.sync(() => {
+              // A page that is gone took its input with it
+              if (Deadline.isTimeout(error) || error.reason._tag !== "Gone") {
+                Input.owe(state, `${describe}: ${error.message}`, Input.owing(sent))
+              }
+            })
+          ),
+          // A release is cleanup, which no operation's deadline ends
+          Operation.detached
+        )
+      }))
+    ))
   })
   return release
 }

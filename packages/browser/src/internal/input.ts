@@ -28,9 +28,11 @@ export interface State {
   readonly buttons: Set<Mouse.Button>
   position: { readonly x: number; readonly y: number }
   /**
-   * A held input whose release failed, so the page may still have it down, and the release that failed, with the
-   * press again of a held modifier a failed gesture lifted, which `restore` starts sending at once. The next gesture
-   * sends what is still owed first, and fails if that fails again (CONCEPTS.md §5, Compensation; QUIRKS.md, Q84).
+   * What the page is owed after input failed: the release of what a failed gesture pressed or a held input's failed
+   * release, and the press again of a held modifier a failed gesture lifted, which `restore` starts sending at once.
+   * It is kept as intents, which key or button goes up or down, and their events are built from the input state
+   * when they are sent, so a key released meanwhile isn't carried by another's flags. The next gesture sends what is
+   * still owed first, and fails if that fails again (CONCEPTS.md §5, Compensation; QUIRKS.md, Q84).
    */
   broken: Option.Option<Broken>
   /**
@@ -40,10 +42,70 @@ export interface State {
   cleanups: Array<Handover>
 }
 
-/** A release that failed: what it was, and its events. */
+/** Input that failed: what it was, and what the page is owed for it, in order. */
 export interface Broken {
   readonly description: string
-  readonly release: ReadonlyArray<Adapter.InputEvent>
+  readonly release: ReadonlyArray<Owed>
+}
+
+/** A key or button the page is owed: pressed again, or released. Its flags and buttons are built when it is sent. */
+export type Owed =
+  | { readonly _tag: "Key"; readonly type: "down" | "up"; readonly key: string; readonly code: string }
+  | {
+    readonly _tag: "Mouse"
+    readonly type: "up"
+    readonly button: Mouse.Button
+    readonly x: number
+    readonly y: number
+    readonly clickCount: number
+  }
+
+/** What the page is owed for an event that failed to release, if it releases or presses anything. */
+export const owing = (events: ReadonlyArray<Adapter.InputEvent>): Array<Owed> =>
+  events.flatMap((event): Array<Owed> =>
+    event._tag === "Key"
+      ? [{ _tag: "Key", type: event.type, key: event.key, code: event.code }]
+      : event._tag === "Mouse" && event.type === "up" && event.button !== "none"
+      ? [{
+        _tag: "Mouse",
+        type: "up",
+        button: event.button,
+        x: event.x,
+        y: event.y,
+        clickCount: event.clickCount
+      }]
+      : []
+  )
+
+/**
+ * The events of what the page is owed, built from the input state now: the page holds the keys held, less those
+ * owed a press again, and with those owed a release, and each event's flags and buttons follow the ones before it.
+ */
+export const owedEvents = (state: State, owed: ReadonlyArray<Owed>): Array<Adapter.InputEvent> => {
+  const pressing = new Set(owed.flatMap((each) => each._tag === "Key" && each.type === "down" ? [each.code] : []))
+  let keys: Array<Keys.Definition> = state.keys.filter((held) => !pressing.has(held.code))
+  for (const each of owed) {
+    if (each._tag === "Key" && each.type === "up" && !keys.some((held) => held.code === each.code)) {
+      keys.push({ key: each.key, code: each.code, text: undefined })
+    }
+  }
+  const held = new Set<Mouse.Button>(state.buttons)
+  for (const each of owed) if (each._tag === "Mouse") held.add(each.button)
+  const at = (): State => ({ ...state, keys, buttons: held })
+  return owed.map((each) => {
+    if (each._tag === "Mouse") {
+      held.delete(each.button)
+      return mouse("up", each, each.button, each.clickCount, modifiers(at()), buttons(at()))
+    }
+    const definition: Keys.Definition = { key: each.key, code: each.code, text: undefined }
+    if (each.type === "down") {
+      const event = key(at(), "down", definition, modifiers(at()))
+      keys = [...keys, definition]
+      return event
+    }
+    keys = keys.filter((held) => held.code !== each.code)
+    return key(at(), "up", definition, modifiers(at()))
+  })
 }
 
 export const make = (): State => ({
@@ -66,7 +128,7 @@ export const recover = <E>(
     if (Option.isNone(state.broken)) return Effect.succeed(Option.none())
     const broken = state.broken.value
     return Effect.flatMap(Operation.current, (current) =>
-      dispatch(broken.release).pipe(
+      dispatch(owedEvents(state, broken.release)).pipe(
         Effect.onExit((exit) =>
           Effect.sync(() => {
             if (Option.isSome(current)) {
@@ -114,7 +176,8 @@ export const restore = <E>(
     const owed = state.broken.value.release
     const handover: Handover = { settled: false, finished: false, done: Deferred.makeUnsafe<void>(), afterwards: [] }
     state.cleanups.push(handover)
-    return dispatch(owed).pipe(
+    // Built when it runs, from the input state then
+    return Effect.suspend(() => dispatch(owedEvents(state, owed))).pipe(
       Effect.andThen(Effect.sync(() => {
         handover.settled = true
         if (Option.isNone(state.broken)) return
@@ -134,7 +197,7 @@ export const restore = <E>(
   })
 
 /** A release that failed: what the page is owed is kept, and the release is added after it. */
-export const owe = (state: State, description: string, release: ReadonlyArray<Adapter.InputEvent>): void => {
+export const owe = (state: State, description: string, release: ReadonlyArray<Owed>): void => {
   state.broken = Option.isSome(state.broken)
     ? Option.some({ ...state.broken.value, release: [...state.broken.value.release, ...release] })
     : Option.some({ description, release })
@@ -196,7 +259,7 @@ export const uncertain = (state: State, description: string, events: ReadonlyArr
 }
 
 const record = (state: State, description: string, events: ReadonlyArray<Adapter.InputEvent>): void => {
-  const release: Array<Adapter.InputEvent> = []
+  const release: Array<Owed> = []
   // Held modifier keys the gesture lifted, which it may not have pressed again
   const lifted: Array<Adapter.InputEvent & { readonly _tag: "Key" }> = []
   const held: ReadonlySet<string> = state.buttons
@@ -206,29 +269,28 @@ const record = (state: State, description: string, events: ReadonlyArray<Adapter
     if (event._tag === "Mouse" && event.type === "down" && event.button !== "none") {
       if (held.has(event.button) || buttonsSeen.has(event.button)) continue
       buttonsSeen.add(event.button)
-      release.push({ ...event, type: "up", buttons: buttons(state) })
+      release.push({
+        _tag: "Mouse",
+        type: "up",
+        button: event.button,
+        x: event.x,
+        y: event.y,
+        clickCount: event.clickCount
+      })
     } else if (event._tag === "Key" && lifts.has(event)) {
       if (!lifted.some((each) => each.code === event.code)) lifted.push(event)
     } else if (event._tag === "Key" && event.type === "down") {
       if (state.keys.some((held) => held.code === event.code) || keysSeen.has(event.code)) continue
       keysSeen.add(event.code)
-      const modifier = Keys.modifierOf(event.key)
-      release.push({
-        ...event,
-        type: "up",
-        text: Option.none(),
-        autoRepeat: false,
-        modifiers: modifier === undefined ? event.modifiers : { ...event.modifiers, [modifier.toLowerCase()]: false }
-      })
+      release.push({ _tag: "Key", type: "up", key: event.key, code: event.code })
     }
   }
   // Pressed again after what the gesture pressed is released, the first lifted last, as the gesture does
-  const pressAgain = lifted.reverse().map((event): Adapter.InputEvent => ({
-    ...event,
+  const pressAgain = lifted.reverse().map((event): Owed => ({
+    _tag: "Key",
     type: "down",
-    text: Option.none(),
-    autoRepeat: false,
-    modifiers: modifiers(state)
+    key: event.key,
+    code: event.code
   }))
   if (release.length === 0 && pressAgain.length === 0) return
   const earlier = Option.isSome(state.broken) ? state.broken.value.release : []
@@ -240,7 +302,7 @@ const record = (state: State, description: string, events: ReadonlyArray<Adapter
 
 /**
  * A held key released: a failed gesture's pending press of it again, which would leave it down, is dropped from
- * what the next gesture sends first.
+ * what the next gesture sends first. The other events owed are built when sent, without its flag.
  */
 export const released = (state: State, definition: Keys.Definition): void => {
   if (Option.isNone(state.broken)) return
