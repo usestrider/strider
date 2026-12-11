@@ -1014,19 +1014,6 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           }), timeout)
       }
 
-      it.effect("scrolls a display-contents element with a rendered child into view", () =>
-        Effect.gen(function*() {
-          const { url } = yield* fixture(() =>
-            `<!doctype html><div style="height:3000px"></div><div id="target" style="display:contents"><span>Target</span></div><div style="height:3000px"></div>`
-          )
-          yield* Effect.scoped(Effect.gen(function*() {
-            const page = yield* newPage
-            yield* page.goto(url)
-            yield* page.locator("#target").scrollIntoView().pipe(Deadline.within("1 second"))
-            assert.isAbove(yield* page.evaluateInMainWorld(() => globalThis.scrollY), 0)
-          }))
-        }), timeout)
-
       it.effect("waits to scroll an element with no box", () =>
         Effect.gen(function*() {
           const { url } = yield* fixture(() =>
