@@ -4048,6 +4048,17 @@ export const contents = (
           assert.match(aria.text, /^- main \[ref=e\d+\]:\n {2}- text: "Element content/)
         }), timeout)
 
+      it.effect("snapshots flatten a named inline element whose only child is text", () =>
+        Effect.gen(function*() {
+          const page = yield* SharedContext.newPage
+          yield* page.setContent("<p>a <span title=\"Tip\">b</span> c</p>")
+          const snapshot = yield* page.getByRole("paragraph").snapshot()
+          assert.strictEqual(
+            snapshot.text.replace(/ \[ref=e\d+\]/g, ""),
+            "- paragraph:\n  - text: \"a b c\""
+          )
+        }), timeout)
+
       it.effect("snapshots reject aria-owns of a DOM ancestor after the owner is reparented", () =>
         Effect.gen(function*() {
           const page = yield* SharedContext.newPage
