@@ -7786,9 +7786,10 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
         "expects no accessible name where the element's role prohibits naming",
         () =>
           Effect.gen(function*() {
-            // Roles such as generic, paragraph and code cannot be named, so their author label is not their name.
+            // Roles such as an explicit generic, paragraph and code cannot be named, so their author label is not
+            // their name.
             const { url } = yield* fixture(() =>
-              `<div id="generic" aria-label="Region">Text</div><p id="paragraph" aria-labelledby="reference">Text</p><code id="code" title="Snippet">x</code><span id="reference" aria-label="Reference override">Reference text</span><p id="override" role="button" aria-label="Allowed">Ignored</p><button id="content"><strong>Confirm</strong><code>code</code></button><button id="referenced" aria-labelledby="reference">Ignored</button><label for="native"><span>Native label</span></label><input id="native">`
+              `<div id="generic" role="generic" aria-label="Region">Text</div><p id="paragraph" aria-labelledby="reference">Text</p><code id="code" title="Snippet">x</code><span id="reference" aria-label="Reference override">Reference text</span><p id="override" role="button" aria-label="Allowed">Ignored</p><button id="content"><strong>Confirm</strong><code>code</code></button><button id="referenced" aria-labelledby="reference">Ignored</button><label for="native"><span>Native label</span></label><input id="native">`
             )
             yield* Effect.scoped(Effect.gen(function*() {
               const page = yield* newPage
