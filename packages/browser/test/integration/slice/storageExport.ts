@@ -6,10 +6,12 @@
 import { assert, describe, layer } from "@effect/vitest"
 import { Browser, Expect, StorageState, Url } from "@usestrider/browser"
 import * as Effect from "effect/Effect"
+import * as Exit from "effect/Exit"
 import type * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
 import * as Redacted from "effect/Redacted"
 import * as Schema from "effect/Schema"
+import * as Scope from "effect/Scope"
 import { site } from "../adapter/harness.ts"
 
 const fixture = (origin: string, html: string) => `${origin}/fixture?html=${encodeURIComponent(html)}`
@@ -90,6 +92,82 @@ export const storageExport = (name: string, backend: Layer.Layer<Browser.Browser
             partition: "Partitioned",
             localStorage: [["widget", "w1"]]
           })
+        })))
+
+      it.effect("keeps history while a second control scope remains open", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const { origin } = yield* site
+          const browser = yield* Browser.Browser
+          const first = yield* Scope.make()
+          yield* Effect.addFinalizer(() => Scope.close(first, Exit.void))
+          yield* browser.defaultContext.control.pipe(Scope.provide(first))
+          const context = yield* browser.defaultContext.control
+          yield* Scope.close(first, Exit.void)
+          const page = yield* context.newPage
+          yield* page.goto(origin, { waitUntil: "load" })
+          yield* page.evaluateInMainWorld(() => localStorage.setItem("second-scope", "retained"))
+          yield* Effect.addFinalizer(() =>
+            Effect.scoped(
+              Effect.gen(function*() {
+                const cleanup = yield* context.newPage
+                yield* cleanup.goto(origin, { waitUntil: "load" })
+                yield* cleanup.evaluateInMainWorld(() => localStorage.clear())
+              }).pipe(Effect.orDie)
+            )
+          )
+          yield* page.close()
+          assert.deepInclude(listed(yield* context.exportStorageState), {
+            origin,
+            partition: "Unpartitioned",
+            localStorage: [["second-scope", "retained"]]
+          })
+        })))
+
+      it.effect("remembers documents already open when context control begins", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const { origin } = yield* site
+          const browser = yield* Browser.Browser
+          const observed = (yield* browser.defaultContext.pages)[0]!
+          const page = yield* observed.control
+          yield* page.goto(origin, { waitUntil: "load" })
+          yield* page.evaluateInMainWorld(() => localStorage.setItem("already-open", "retained"))
+          const context = yield* browser.defaultContext.control
+          yield* Effect.addFinalizer(() =>
+            Effect.scoped(
+              Effect.gen(function*() {
+                const cleanup = yield* context.newPage
+                yield* cleanup.goto(origin, { waitUntil: "load" })
+                yield* cleanup.evaluateInMainWorld(() => localStorage.clear())
+              }).pipe(Effect.orDie)
+            )
+          )
+          yield* page.goto("about:blank", { waitUntil: "load" })
+          assert.deepInclude(listed(yield* context.exportStorageState), {
+            origin,
+            partition: "Unpartitioned",
+            localStorage: [["already-open", "retained"]]
+          })
+        })))
+
+      it.effect("exports storage below a cross-site ancestor back on the top-level site", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const { origin, crossSite } = yield* site
+          const context = yield* Browser.newContext()
+          const page = yield* context.newPage
+          const leaf = fixture(
+            origin,
+            "<pre id=\"out\"></pre><script>localStorage.setItem(\"nested\", \"retained\"); document.querySelector(\"#out\").textContent = \"stored\"</script>"
+          )
+          const middle = fixture(crossSite, `<iframe src="${leaf}"></iframe>`)
+          yield* page.goto(fixture(origin, `<iframe src="${middle}"></iframe>`), { waitUntil: "load" })
+          const frame = page.frame(page.locator("iframe"))
+          yield* frame.frame(frame.locator("iframe")).locator("#out").pipe(Expect.toHaveText("stored"))
+          yield* page.close()
+          const exported = listed(yield* context.exportStorageState)
+          assert.isTrue(exported.some((entry) =>
+            entry.origin === origin &&
+            entry.localStorage.some(([key, value]) => key === "nested" && value === "retained")
+          ))
         })))
 
       it.effect("leaves out an origin visited with nothing stored", () =>
