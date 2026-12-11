@@ -497,13 +497,15 @@ Chromium, whose SOCKS4 resolves names locally, refuses it. CDP and BiDi set the 
 TLS connection to a proxy, so only CDP takes `https`. Launched stock WebKit sets proxy environment variables on that
 context's process, overriding inherited ones without changing the parent environment: `http_proxy` and
 `https_proxy` for every scheme, and `all_proxy` for SOCKS (cleared for HTTP), with `socks4` written as `socks4a`;
-it refuses `https`, whose certificate its context settings don't reach. Localhost, 127.0.0.1, and ::1 remain direct,
-including control connections. A bypass hostname matches that host and `.example.com` the domain's subdomains, not
+it refuses `https`, whose certificate its context settings don't reach. Loopback goes through the proxy like any
+other destination unless `bypass` lists it; stock WebKit's `no_proxy` also lists its own inspector address, which
+the browser's control connection reaches through the same resolver. A bypass hostname matches that host and `.example.com` the domain's subdomains, not
 the domain; stock WebKit's resolver matches a hostname's subdomains too and can't express the suffix form, so it
 refuses it. Unknown schemes, SOCKS credentials, WebKit credentials, and settings for an existing WebKit process are
 explicit refusals, each naming its capability.
-Launched Firefox profiles let a context's proxy carry loopback, so the BiDi adapter adds the three loopback hosts
-to every user proxy's bypass, HTTP and SOCKS alike.
+Launched Firefox profiles let a context's proxy carry loopback (`network.proxy.allow_hijacking_localhost`), so the
+BiDi adapter's `noProxy` is the bypass list alone; an attached Firefox's own profile decides whether loopback is
+proxied.
 
 Client certificates are a context-owned TLS proxy. A context created with `clientCertificates` starts a proxy on
 127.0.0.1 in the context's scope, before the context, so it closes after the context is removed, with every socket

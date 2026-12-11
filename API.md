@@ -408,7 +408,7 @@ interface Emulation {
   fragments, and non-host bypass entries fail `InvalidInput` without reflecting their text. Bypass entries are
   hostnames or IP addresses, without URL, port, wildcard, or CIDR syntax: a hostname matches itself, and
   `.example.com` matches its subdomains only. Launched WebKit's resolver matches a hostname's subdomains too, so it
-  refuses the leading-dot form with `Unsupported{userContexts.proxy.bypassSuffix}`. Localhost, 127.0.0.1, and ::1 stay direct. Omitting the proxy leaves
+  refuses the leading-dot form with `Unsupported{userContexts.proxy.bypassSuffix}`. Loopback (`localhost`, `*.localhost`, `127.0.0.1`, and `::1`) goes through the proxy unless `bypass` lists it; an attached Firefox sends it direct unless its own profile sets `network.proxy.allow_hijacking_localhost`. Omitting the proxy leaves
   system settings unchanged, but never takes a launch's `defaultContext.proxy`: Chromium and Firefox would apply it
   to every context, so a context created without a proxy is set to connect directly (`direct://` on Chromium, the
   `direct` proxy type on Firefox); each stock WebKit context is a process of its own. The context and its pages release proxy connections with their scope.
