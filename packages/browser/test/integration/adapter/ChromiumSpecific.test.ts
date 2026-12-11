@@ -73,7 +73,7 @@ describe("Chromium adapter, CDP only", () => {
           const served = yield* site
           const capturing = yield* Deferred.make<void>()
           const backend = BrowserImpl.layer(Effect.fnUntraced(function*(sink) {
-            const { transport } = yield* ChromiumLauncher.launch({ executablePath: executable })
+            const { transport } = yield* ChromiumLauncher.launch({ startupWindow: true, executablePath: executable })
             return yield* CdpAdapter.connect({
               ...transport,
               send: Effect.fnUntraced(function*(message: string) {
@@ -113,12 +113,14 @@ describe("Chromium adapter, CDP only", () => {
             const directory = yield* fs.makeTempDirectoryScoped({ prefix: "strider-locked-profile-" })
             yield* fs.writeFileString(`${directory}/caller-owned`, "keep")
             const { transport } = yield* ChromiumLauncher.launchWithPort({
+              startupWindow: true,
               executablePath: executable,
               userDataDir: directory
             })
             const cdp = yield* CdpConnection.make(transport)
             const previous = yield* fs.readFileString(`${directory}/DevToolsActivePort`)
             const failure = yield* ChromiumLauncher.launchWithPort({
+              startupWindow: true,
               executablePath: executable,
               userDataDir: directory,
               timeout: "3 seconds"
@@ -143,6 +145,7 @@ describe("Chromium adapter, CDP only", () => {
             for (let round = 0; round < 10; round++) {
               const result = yield* Effect.scoped(Effect.gen(function*() {
                 const { transport } = yield* ChromiumLauncher.launchWithPort({
+                  startupWindow: true,
                   executablePath: executable,
                   userDataDir: directory
                 })
@@ -168,7 +171,7 @@ describe("Chromium adapter, CDP only", () => {
           Effect.gen(function*() {
             const served = yield* site
             const facts = makeRecorder()
-            const { transport } = yield* ChromiumLauncher.launch({ executablePath: executable })
+            const { transport } = yield* ChromiumLauncher.launch({ startupWindow: true, executablePath: executable })
             const adapter = yield* CdpAdapter.connect(transport, { sink: facts.sink, ownership: "launched" })
             assertPinned("Chromium", adapter.info.version, chromium.version)
             const page = yield* adapter.createPage(adapter.defaultContext)
@@ -211,8 +214,8 @@ describe("Chromium adapter, CDP only", () => {
         () =>
           Effect.gen(function*() {
             const { transport } = yield* ChromiumLauncher.launch({
-              executablePath: executable,
-              args: ["--no-startup-window"]
+              startupWindow: false,
+              executablePath: executable
             })
             const cdp = yield* CdpConnection.make(transport)
             const { targetInfos } = yield* Target.getTargets({}).pipe(Protocol.on(cdp.browser))
@@ -237,9 +240,9 @@ describe("Chromium adapter, CDP only", () => {
                     Effect.gen(function*() {
                       const launched =
                         yield* (debugging === "pipe" ? ChromiumLauncher.launch : ChromiumLauncher.launchWithPort)({
+                          startupWindow: false,
                           executablePath: executable,
-                          headless,
-                          args: ["--no-startup-window"]
+                          headless
                         })
                       const cdp = yield* CdpConnection.make(launched.transport)
                       const version = yield* BrowserCdp.getVersion().pipe(Protocol.on(cdp.browser))
@@ -301,8 +304,8 @@ describe("Chromium adapter, CDP only", () => {
               const backend = BrowserImpl.layer(Effect.fnUntraced(function*(sink) {
                 const { transport } =
                   yield* (debugging === "pipe" ? ChromiumLauncher.launch : ChromiumLauncher.launchWithPort)({
-                    executablePath: executable,
-                    args: ["--no-startup-window"]
+                    startupWindow: false,
+                    executablePath: executable
                   })
                 return yield* CdpAdapter.connect(transport, { sink, ownership: "launched" })
               }))
@@ -384,8 +387,8 @@ describe("Chromium adapter, CDP only", () => {
                 const backend = BrowserImpl.layer(Effect.fnUntraced(function*(sink) {
                   const { launched, transport } =
                     yield* (round === 0 ? ChromiumLauncher.launchWithPort : ChromiumLauncher.launch)({
+                      startupWindow: !candidate,
                       executablePath: executable,
-                      args: candidate ? ["--no-startup-window"] : [],
                       userDataDir: directory
                     })
                   child = launched
@@ -437,6 +440,7 @@ describe("Chromium adapter, CDP only", () => {
             const directory = yield* fs.makeTempDirectoryScoped({ prefix: "strider-session-cookie-test-" })
             const backend = BrowserImpl.layer(Effect.fnUntraced(function*(sink) {
               const { transport } = yield* ChromiumLauncher.launch({
+                startupWindow: true,
                 executablePath: executable,
                 userDataDir: directory
               })
@@ -468,7 +472,7 @@ describe("Chromium adapter, CDP only", () => {
           Effect.gen(function*() {
             const served = yield* site
             const facts = makeRecorder()
-            const { transport } = yield* ChromiumLauncher.launch({ executablePath: executable })
+            const { transport } = yield* ChromiumLauncher.launch({ startupWindow: true, executablePath: executable })
             const adapter = yield* CdpAdapter.connect(transport, { sink: facts.sink, ownership: "launched" })
             assertPinned("Chromium", adapter.info.version, chromium.version)
             const page = yield* adapter.createPage(adapter.defaultContext)
@@ -521,7 +525,7 @@ describe("Chromium adapter, CDP only", () => {
       // A Chromium layer that logs, in order, each message sent and received with its session.
       const loggedBackend = (log: Array<{ readonly sent: boolean; readonly wire: any }>) =>
         BrowserImpl.layer(Effect.fnUntraced(function*(sink) {
-          const { transport } = yield* ChromiumLauncher.launch({ executablePath: executable })
+          const { transport } = yield* ChromiumLauncher.launch({ startupWindow: true, executablePath: executable })
           return yield* CdpAdapter.connect({
             ...transport,
             send: (message: string) =>
@@ -671,7 +675,7 @@ describe("Chromium adapter, CDP only", () => {
             let releaseQueued = false
             let releaseId: number | undefined
             const backend = BrowserImpl.layer(Effect.fnUntraced(function*(sink) {
-              const { transport } = yield* ChromiumLauncher.launch({ executablePath: executable })
+              const { transport } = yield* ChromiumLauncher.launch({ startupWindow: true, executablePath: executable })
               return yield* CdpAdapter.connect({
                 ...transport,
                 send: Effect.fnUntraced(function*(message: string) {
@@ -730,7 +734,7 @@ describe("Chromium adapter, CDP only", () => {
             let pressId: number | undefined
             let pressAcknowledged = false
             const backend = BrowserImpl.layer(Effect.fnUntraced(function*(sink) {
-              const { transport } = yield* ChromiumLauncher.launch({ executablePath: executable })
+              const { transport } = yield* ChromiumLauncher.launch({ startupWindow: true, executablePath: executable })
               return yield* CdpAdapter.connect({
                 ...transport,
                 send: Effect.fnUntraced(function*(message: string) {
@@ -787,7 +791,7 @@ describe("Chromium adapter, CDP only", () => {
             let interceptionEnabled = false
             let check = false
             const backend = BrowserImpl.layer(Effect.fnUntraced(function*(sink) {
-              const { transport } = yield* ChromiumLauncher.launch({ executablePath: executable })
+              const { transport } = yield* ChromiumLauncher.launch({ startupWindow: true, executablePath: executable })
               return yield* CdpAdapter.connect({
                 ...transport,
                 send: (message) =>
@@ -829,7 +833,7 @@ describe("Chromium adapter, CDP only", () => {
             const served = yield* site
             const sent: Array<string> = []
             const backend = BrowserImpl.layer(Effect.fnUntraced(function*(sink) {
-              const { transport } = yield* ChromiumLauncher.launch({ executablePath: executable })
+              const { transport } = yield* ChromiumLauncher.launch({ startupWindow: true, executablePath: executable })
               return yield* CdpAdapter.connect({
                 ...transport,
                 send: (message) =>
@@ -847,7 +851,7 @@ describe("Chromium adapter, CDP only", () => {
               const childUrl = `${served.crossSite}/fixture?html=${encodeURIComponent(child)}`
               const parent =
                 `<body style="margin:0"><script>window.events=[];addEventListener('message',e=>events.push(e.data))</script><iframe style="border:0;width:200px;height:150px" src="${childUrl}"></iframe><button id="next" onmouseup="events.push('parent up')">Next</button>`
-              yield* page.goto(`${served.origin}/fixture?html=${encodeURIComponent(parent)}`)
+              yield* page.goto(`${served.origin}/fixture?html=${encodeURIComponent(parent)}`, { waitUntil: "load" })
               const frame = page.frame(page.locator("iframe"))
               // A frame that paints nothing isn't in the page's hit-test data, but input on its own session reaches it
               yield* frame.locator("#target").click().pipe(Deadline.within("5 seconds"))
@@ -867,7 +871,7 @@ describe("Chromium adapter, CDP only", () => {
           Effect.gen(function*() {
             const served = yield* site
             const backend = BrowserImpl.layer(Effect.fnUntraced(function*(sink) {
-              const { transport } = yield* ChromiumLauncher.launch({ executablePath: executable })
+              const { transport } = yield* ChromiumLauncher.launch({ startupWindow: true, executablePath: executable })
               return yield* CdpAdapter.connect(transport, { sink, ownership: "launched" })
             }))
             yield* Effect.gen(function*() {
@@ -892,7 +896,7 @@ describe("Chromium adapter, CDP only", () => {
             const served = yield* site
             let rejected = false
             const backend = BrowserImpl.layer(Effect.fnUntraced(function*(sink) {
-              const { transport } = yield* ChromiumLauncher.launch({ executablePath: executable })
+              const { transport } = yield* ChromiumLauncher.launch({ startupWindow: true, executablePath: executable })
               return yield* CdpAdapter.connect({
                 ...transport,
                 send: Effect.fnUntraced(function*(message: string) {
@@ -917,7 +921,8 @@ describe("Chromium adapter, CDP only", () => {
                 fixture(
                   served.origin,
                   `<body style="margin:0"><script>window.events=[];addEventListener('message',e=>events.push(e.data))</script><iframe style="border:0;width:200px;height:150px" src="${child}"></iframe><button id="next">Next</button>`
-                )
+                ),
+                { waitUntil: "load" }
               )
               const frame = page.frame(page.locator("iframe"))
               const error = yield* frame.locator("#target").click().pipe(Effect.flip)
@@ -940,7 +945,7 @@ describe("Chromium adapter, CDP only", () => {
           Effect.gen(function*() {
             const served = yield* site
             const backend = BrowserImpl.layer(Effect.fnUntraced(function*(sink) {
-              const { transport } = yield* ChromiumLauncher.launch({ executablePath: executable })
+              const { transport } = yield* ChromiumLauncher.launch({ startupWindow: true, executablePath: executable })
               return yield* CdpAdapter.connect(transport, { sink, ownership: "launched" })
             }))
             yield* Effect.gen(function*() {
@@ -964,7 +969,7 @@ describe("Chromium adapter, CDP only", () => {
       // Records the order of input commands sent and drag interceptions received, to show where each falls
       const recordingDrags = (order: Array<string>) =>
         BrowserImpl.layer(Effect.fnUntraced(function*(sink) {
-          const { transport } = yield* ChromiumLauncher.launch({ executablePath: executable })
+          const { transport } = yield* ChromiumLauncher.launch({ startupWindow: true, executablePath: executable })
           return yield* CdpAdapter.connect({
             ...transport,
             send: (message) =>
@@ -994,7 +999,7 @@ describe("Chromium adapter, CDP only", () => {
             let sourceObject: string | undefined
             let releaseId: number | undefined
             const backend = BrowserImpl.layer(Effect.fnUntraced(function*(sink) {
-              const { transport } = yield* ChromiumLauncher.launch({ executablePath: executable })
+              const { transport } = yield* ChromiumLauncher.launch({ startupWindow: true, executablePath: executable })
               return yield* CdpAdapter.connect({
                 ...transport,
                 send: Effect.fnUntraced(function*(message: string) {
@@ -1528,7 +1533,7 @@ describe("Chromium adapter, CDP only", () => {
           Effect.gen(function*() {
             const served = yield* site
             const backend = BrowserImpl.layer(Effect.fnUntraced(function*(sink) {
-              const { transport } = yield* ChromiumLauncher.launch({ executablePath: executable })
+              const { transport } = yield* ChromiumLauncher.launch({ startupWindow: true, executablePath: executable })
               return yield* CdpAdapter.connect(transport, { sink, ownership: "launched" })
             }))
             yield* Effect.gen(function*() {
@@ -1563,7 +1568,10 @@ describe("Chromium adapter, CDP only", () => {
               const pending = new Set<number>()
               const sent: Array<string> = []
               const backend = BrowserImpl.layer(Effect.fnUntraced(function*(sink) {
-                const { transport } = yield* ChromiumLauncher.launch({ executablePath: executable })
+                const { transport } = yield* ChromiumLauncher.launch({
+                  startupWindow: true,
+                  executablePath: executable
+                })
                 return yield* CdpAdapter.connect({
                   ...transport,
                   send: (message) =>
@@ -1635,7 +1643,7 @@ describe("Chromium adapter, CDP only", () => {
             let cleanupId: number | undefined
             const sent: Array<string> = []
             const backend = BrowserImpl.layer(Effect.fnUntraced(function*(sink) {
-              const { transport } = yield* ChromiumLauncher.launch({ executablePath: executable })
+              const { transport } = yield* ChromiumLauncher.launch({ startupWindow: true, executablePath: executable })
               return yield* CdpAdapter.connect({
                 ...transport,
                 send: Effect.fnUntraced(function*(message: string) {
@@ -1708,7 +1716,10 @@ describe("Chromium adapter, CDP only", () => {
               let cleanupRejected = false
               const sent: Array<string> = []
               const backend = BrowserImpl.layer(Effect.fnUntraced(function*(sink) {
-                const { transport } = yield* ChromiumLauncher.launch({ executablePath: executable })
+                const { transport } = yield* ChromiumLauncher.launch({
+                  startupWindow: true,
+                  executablePath: executable
+                })
                 return yield* CdpAdapter.connect({
                   ...transport,
                   send: Effect.fnUntraced(function*(message: string) {
@@ -1831,7 +1842,10 @@ describe("Chromium adapter, CDP only", () => {
               let pendingId: number | undefined
               const sent: Array<string> = []
               const backend = BrowserImpl.layer(Effect.fnUntraced(function*(sink) {
-                const { transport } = yield* ChromiumLauncher.launch({ executablePath: executable })
+                const { transport } = yield* ChromiumLauncher.launch({
+                  startupWindow: true,
+                  executablePath: executable
+                })
                 return yield* CdpAdapter.connect({
                   ...transport,
                   send: Effect.fnUntraced(function*(message: string) {
@@ -1933,7 +1947,10 @@ describe("Chromium adapter, CDP only", () => {
           Effect.gen(function*() {
             const served = yield* site
             const facts = makeRecorder()
-            const { launched, transport } = yield* ChromiumLauncher.launchWithPort({ executablePath: executable })
+            const { launched, transport } = yield* ChromiumLauncher.launchWithPort({
+              startupWindow: true,
+              executablePath: executable
+            })
             const adapter = yield* CdpAdapter.connect(transport, { sink: facts.sink, ownership: "launched" })
             assertPinned("Chromium", adapter.info.version, chromium.version)
             // Probe 25: CDP takes several clients at once. Capture creation identity before navigation.
@@ -1980,7 +1997,10 @@ describe("Chromium adapter, CDP only", () => {
             const crashed = yield* Deferred.make<string>()
             let evaluating = false
             let evaluationSession: string | undefined
-            const { launched, transport } = yield* ChromiumLauncher.launchWithPort({ executablePath: executable })
+            const { launched, transport } = yield* ChromiumLauncher.launchWithPort({
+              startupWindow: true,
+              executablePath: executable
+            })
             const { port, browserPath } = yield* DevToolsActivePort.read(launched.userDataDir)
             const other = yield* CdpConnection.make(yield* Transport.webSocket(`ws://127.0.0.1:${port}${browserPath}`))
             const backend = BrowserImpl.layer(Effect.fnUntraced(function*(sink) {
@@ -2076,7 +2096,10 @@ describe("Chromium adapter, CDP only", () => {
 
       it.effect("replays browser console entries when attaching to a loaded page", () =>
         Effect.gen(function*() {
-          const { launched, transport } = yield* ChromiumLauncher.launchWithPort({ executablePath: executable })
+          const { launched, transport } = yield* ChromiumLauncher.launchWithPort({
+            startupWindow: true,
+            executablePath: executable
+          })
           const cdp = yield* CdpConnection.make(transport)
           const targets = yield* Target.getTargets({}).pipe(Protocol.on(cdp.browser))
           const target = targets.targetInfos.find((target) => target.type === "page")!
@@ -2115,7 +2138,10 @@ describe("Chromium adapter, CDP only", () => {
           Effect.gen(function*() {
             const served = yield* site
             const facts = makeRecorder()
-            const { transport } = yield* ChromiumLauncher.launchWithPort({ executablePath: executable })
+            const { transport } = yield* ChromiumLauncher.launchWithPort({
+              startupWindow: true,
+              executablePath: executable
+            })
             const adapter = yield* CdpAdapter.connect(transport, { sink: facts.sink, ownership: "attached" })
             assertPinned("Chromium", adapter.info.version, chromium.version)
             assert.strictEqual(adapter.pauseScope, "related")
@@ -2140,7 +2166,10 @@ describe("Chromium adapter, CDP only", () => {
           Effect.gen(function*() {
             const served = yield* site
             const facts = makeRecorder()
-            const { transport } = yield* ChromiumLauncher.launchWithPort({ executablePath: executable })
+            const { transport } = yield* ChromiumLauncher.launchWithPort({
+              startupWindow: true,
+              executablePath: executable
+            })
             const adapter = yield* CdpAdapter.connect(transport, { sink: facts.sink, ownership: "launched" })
             const page = yield* adapter.createPage(adapter.defaultContext)
             const navigation = yield* adapter.navigate(page, `${served.origin}/hello`, {

@@ -31,6 +31,7 @@ import { makeBrowser } from "./utils/FakeBrowser.ts"
 /** A client's control whose `run` runs `before` first, as events received ahead of it would be folded. */
 const control = (before: () => void = () => {}): ProtocolClient.FoldControl => ({
   sync: () => {},
+  settled: () => Effect.void,
   session: () => undefined,
   received: () => undefined,
   end: () => {},
@@ -136,6 +137,29 @@ describe("AdapterKit", () => {
         yield* buffer.flush
         assert.strictEqual(removed, 1)
         assert.strictEqual(facts.length, 2)
+      }))
+
+    it.effect("delivers what a hold's release emits in the place it took, before the facts held behind it", () =>
+      Effect.gen(function*() {
+        const { buffer, facts } = yield* recording()
+        const ids = Kit.makeIds()
+        const fact = (): Adapter.Fact => ({ _tag: "PageReady", page: ids.navigable() })
+        const [before, first, after, inner, last] = [fact(), fact(), fact(), fact(), fact()]
+        buffer.emit(before)
+        const release = buffer.hold()
+        buffer.emit(after)
+        const nested = buffer.hold()
+        buffer.emit(last)
+        yield* buffer.flush
+        assert.deepStrictEqual(facts, [before])
+        nested(() => buffer.emit(inner))
+        yield* buffer.flush
+        assert.deepStrictEqual(facts, [before])
+        release(() => buffer.emit(first))
+        // A second release changes nothing
+        release(() => buffer.emit(fact()))
+        yield* buffer.flush
+        assert.deepStrictEqual(facts, [before, first, after, inner, last])
       }))
 
     it.effect("wakes a wait after the flush that satisfies it, with what it found", () =>
@@ -359,6 +383,52 @@ describe("AdapterKit", () => {
         assert.strictEqual(yield* resolve({ _tag: "Value", value: { type: "null" } }), "value")
       }))
 
+    it.effect("fails a value whose nested handle it can't resolve as Gone", () =>
+      Effect.gen(function*() {
+        const ids = Kit.makeIds()
+        const realm = ids.realm()
+        const held = ids.handle()
+        const resolve = (local: Adapter.LocalValue) =>
+          Kit.argument(local, {
+            ids,
+            realm,
+            value: () => "value",
+            handle: (handle) => handle === held ? "held" : undefined,
+            node: () => undefined
+          })
+        const nested = (handle: Adapter.HandleId): Adapter.LocalValue => ({
+          _tag: "Value",
+          value: { type: "object", value: [["foo", { type: "object", handle }]] }
+        })
+        assert.strictEqual(yield* resolve(nested(held)), "value")
+        const released = yield* resolve(nested(ids.handle())).pipe(Effect.flip)
+        assert.deepStrictEqual(released.reason, {
+          _tag: "Gone",
+          target: { _tag: "Realm", id: realm },
+          reason: new Target.RealmDestroyed({})
+        })
+      }))
+
+    it("numbers the handles nested in a value from where the call's last argument left off", () => {
+      const a = "H1" as Adapter.HandleId
+      const b = "H2" as Adapter.HandleId
+      const { handles, value } = Kit.withReferences({
+        type: "array",
+        value: [
+          { type: "object", handle: a },
+          { type: "map", value: [[{ type: "node", handle: b }, { type: "string", value: "x" }]] }
+        ]
+      }, 2)
+      assert.deepStrictEqual(handles, [a, b])
+      assert.deepStrictEqual(value, {
+        type: "array",
+        value: [
+          { type: "handle", index: 2 },
+          { type: "map", value: [[{ type: "handle", index: 3 }, { type: "string", value: "x" }]] }
+        ]
+      })
+    })
+
     it("matches an intercept's glob over the whole URL, `/` included, and gives its source escaped as text", () => {
       const pattern = "https://*.example.com/api/*?q=(1)"
       assert.isTrue(Declarations.glob(pattern).test("https://a.example.com/api/v1/users?q=(1)"))
@@ -475,13 +545,13 @@ describe("carried header changes", () => {
     assert.deepStrictEqual(Kit.headerChange({}, before), { set: {}, removed: ["constructor", "__proto__"] })
   })
 
-  it("compares header names without case and preserves the complete Cookie value", () => {
+  it("compares header names without case and leaves the browser's own headers out", () => {
     assert.deepStrictEqual(
       Kit.headerChange(
-        { Cookie: "a=1; b=2", "X-KEEP": "same", "Content-Length": "20" },
-        { cookie: "a=0", "x-keep": "same", "content-length": "10" }
+        { Cookie: "a=1; b=2", "X-KEEP": "same", "X-New": "a; b", "Content-Length": "20", "Sec-Fetch-Mode": "cors" },
+        { cookie: "a=0", "x-keep": "same", "content-length": "10", origin: "http://localhost" }
       ),
-      { set: { cookie: "a=1; b=2" }, removed: [] }
+      { set: { "x-new": "a; b" }, removed: [] }
     )
   })
 })

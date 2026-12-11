@@ -265,9 +265,15 @@
  * cross-site frame that has not drawn its first frame yet", record Chromium's own trace of where it routed their
  * input. It exists because the first case failed in some macOS nightlies with the press reaching the parent `iframe`
  * element, and the protocol and the pointer recipients cannot say whether the child's hit-test region was published
- * before the press. Every run of either case, passing or failing, writes
- * `.data/integration-failures/iframe-native-<pid>-<uuid>/`, which CI uploads with the other failure traces
- * (Linux: every job, always; macOS: every run, passing ones included, as the upload step runs `if: always()`):
+ * before the press. It is off unless `STRIDER_IFRAME_NATIVE_CAPTURE=1` is set; without it, both cases launch as
+ * every other case does. To turn it on for those two cases:
+ *
+ *     STRIDER_IFRAME_NATIVE_CAPTURE=1 pnpm test:integration \
+ *       packages/browser/test/integration/adapter/Chromium.adapter.test.ts -t "iframe|cross-site frame"
+ *
+ * With it set, every run of either case, passing or failing, writes
+ * `.data/integration-failures/iframe-native-<pid>-<uuid>/`, which CI's upload step would include with the other
+ * failure traces (it uploads that directory with `if: always()`), though no CI job sets the variable:
  * `trace.json` (a CDP `Tracing` JSON trace, categories `input`, `latencyInfo`, `viz.hit_testing_flow`,
  * `disabled-by-default-viz.hit_testing_flow`, `viz` and `devtools`, no argument filtering), `browser.stderr.log`
  * (the browser's complete stderr, from `--enable-logging=stderr`, the only extra launch flag), `metadata.json`
@@ -280,9 +286,12 @@
  * unchanged. Limits: the routing and hit-test events carry no frame-sink, widget or command IDs, so they join to the
  * protocol by time and coordinates only, on separate clocks, and show order, not identity. The `devtools` category does
  * record each DevTools command's call ID and method. Chromium's routing and hit-test sources have no
- * verbose logging, so `--v` and `--vmodule` add nothing. Cost: about 5 seconds more for the case (draining the trace
- * after the gesture) and about 0.6 MB of artifact per run; the tracing itself runs inside the browser and may change
- * timing, which the protocol timestamps cannot show. The capture attaches before the test creates its page.
+ * verbose logging, so `--v` and `--vmodule` add nothing. Cost: about 0.6 MB of artifact per run, and on CI's
+ * hosted Linux runners up to 5 seconds more per case: there, on Chromium 155, renderer processes don't acknowledge
+ * their first stop of the trace's `track_event` source, so `Tracing.end` waits for the tracing service's 5-second
+ * stop timeout (the browser's stderr logs `Timeout while waiting for ACKs`). Locally the trace stops in about 30 ms,
+ * and the wait loses no trace content. The tracing itself runs inside the browser and may change timing, which the
+ * protocol timestamps cannot show. The capture attaches before the test creates its page.
  */
 import { Buffer } from "node:buffer"
 export interface Origin {
