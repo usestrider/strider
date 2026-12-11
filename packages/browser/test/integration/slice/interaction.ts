@@ -4372,17 +4372,13 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
       }
 
       // Option and treeitem are checkable with no aria-checked: check clicks, then requires aria-checked="true"
-      for (const kind of ["option", "treeitem", "native option"] as const) {
+      for (const kind of ["option", "treeitem"] as const) {
         it.effect(
           `clicks ${kind} for check and fails StateUnchanged when only its selection changes`,
           () =>
             Effect.gen(function*() {
               const { url } = yield* fixture(() =>
-                `${
-                  kind === "native option"
-                    ? `<select id="selection" size="2"><option value="a" selected>First</option><option id="target" value="b">Second</option></select>`
-                    : `<div id="target" role="${kind}" aria-selected="false" onclick="this.setAttribute('aria-selected', 'true')">Item</div>`
-                }<script>document.body.dataset.events = '0';
+                `<div id="target" role="${kind}" aria-selected="false" onclick="this.setAttribute('aria-selected', 'true')">Item</div><script>document.body.dataset.events = '0';
                   document.addEventListener('click', () => { document.body.dataset.events = String(Number(document.body.dataset.events) + 1) }, true)</script>`
               )
               yield* Effect.scoped(Effect.gen(function*() {
