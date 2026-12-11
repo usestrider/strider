@@ -1532,7 +1532,7 @@ codec dependency; no implicit external image tool is introduced.
 
 WebKit reads it only with an explicit polling interval and output directory on its layer; a writer alone
 leaves video unsupported. PNG polling has renderer cost and misses intermediate states, so it is never
-inferred from writer availability. The interval is finite and positive with no hidden default, and an absolute writable directory owned by the caller keeps video independent of unsupported WebKit downloads. The first PNG is
+inferred from writer availability. The interval is finite and positive with no hidden default, and a writable directory owned by the caller keeps video independent of unsupported WebKit downloads. The first PNG is
 immediate, subsequent serial captures wait the configured interval after completion and any backpressure, and
 navigation target replacement does not end the page proxy recording. Actual page, context, or connection end is
 observed independently of writer reads. Rejected: enabling polling whenever a writer is supplied, claiming

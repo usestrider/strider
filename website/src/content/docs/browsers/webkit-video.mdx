@@ -37,7 +37,7 @@ const record = Effect.scoped(Effect.gen(function*() {
 ```
 
 Provide both `video` options and a [`VideoWriter`](/docs/api/browser/VideoWriter) to the WebKit layer. Create the
-absolute output directory first; it must be writable. The writer installs nothing and uses the ffmpeg path you name.
+output directory first; it must be writable, and a relative one is taken from your program's working directory. The writer installs nothing and uses the ffmpeg path you name.
 
 `"100 millis"` is an explicit starting point, not a default or a responsiveness guarantee. The first screenshot
 is immediate; later captures wait the interval after capture completes, and a slow writer can hold them back.
