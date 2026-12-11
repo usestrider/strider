@@ -4745,7 +4745,15 @@ export function engine(render: (root: SnapNode) => string) {
         else list.push(target)
       }
     }
-    return { interactivity, depth, owns, owned: new Set(owners.keys()), visited: new Set(), kept: new Map(), texts: new Map() }
+    return {
+      interactivity,
+      depth,
+      owns,
+      owned: new Set(owners.keys()),
+      visited: new Set(),
+      kept: new Map(),
+      texts: new Map()
+    }
   }
 
   const statesOf = (element: Element): Array<string> => {
