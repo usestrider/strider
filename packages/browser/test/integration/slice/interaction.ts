@@ -978,6 +978,60 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
         }
       }
 
+      it.effect("focuses a zero-height element, and waits for it with visible opted in", () =>
+        Effect.gen(function*() {
+          const { url } = yield* fixture(() => `<!doctype html><div id="target" tabindex="0"></div><input id="other">`)
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* newPage
+            yield* page.goto(url)
+            const target = page.locator("#target")
+            yield* target.focus().pipe(Deadline.within("1 second"))
+            assert.isTrue(
+              yield* page.evaluateInMainWorld(() => document.activeElement === document.getElementById("target"))
+            )
+            yield* page.locator("#other").focus()
+            const error = yield* target.focus({ checks: { visible: true } }).pipe(
+              Deadline.within("1 second"),
+              Effect.flip
+            )
+            assert(Deadline.isTimeout(error), String(error))
+            assert.include(String(error.hint.pipe(Option.getOrUndefined)), "isn't visible")
+          }))
+        }), timeout)
+
+      for (const style of ["visibility:hidden", "height:0"] as const) {
+        it.effect(`scrolls an element with ${style} into view`, () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<!doctype html><div style="height:3000px"></div><div id="target" style="${style}">Target</div><div style="height:3000px"></div>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url)
+              yield* page.locator("#target").scrollIntoView().pipe(Deadline.within("1 second"))
+              assert.isAbove(yield* page.evaluateInMainWorld(() => globalThis.scrollY), 0)
+            }))
+          }), timeout)
+      }
+
+      it.effect("waits to scroll an element with no box", () =>
+        Effect.gen(function*() {
+          const { url } = yield* fixture(() =>
+            `<!doctype html><div style="height:3000px"></div><div id="target" style="display:none">Target</div>`
+          )
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* newPage
+            yield* page.goto(url)
+            const error = yield* page.locator("#target").scrollIntoView().pipe(
+              Deadline.within("1 second"),
+              Effect.flip
+            )
+            assert(Deadline.isTimeout(error), String(error))
+            assert.include(String(error.hint.pipe(Option.getOrUndefined)), "isn't visible")
+            assert.strictEqual(yield* page.evaluateInMainWorld(() => globalThis.scrollY), 0)
+          }))
+        }), timeout)
+
       for (
         const [layout, html] of [
           [
