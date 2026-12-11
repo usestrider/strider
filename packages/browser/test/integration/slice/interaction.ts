@@ -1014,23 +1014,49 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           }), timeout)
       }
 
-      it.effect("waits to scroll an element with no box", () =>
-        Effect.gen(function*() {
-          const { url } = yield* fixture(() =>
-            `<!doctype html><div style="height:3000px"></div><div id="target" style="display:none">Target</div>`
-          )
-          yield* Effect.scoped(Effect.gen(function*() {
-            const page = yield* newPage
-            yield* page.goto(url)
-            const error = yield* page.locator("#target").scrollIntoView().pipe(
-              Deadline.within("1 second"),
-              Effect.flip
+      for (
+        const [label, html] of [
+          ["display:none", `<div id="target" style="display:none">Target</div>`],
+          [
+            "display:contents under display:none",
+            `<div style="display:none"><div id="target" style="display:contents"><p>Target</p></div></div>`
+          ]
+        ] as const
+      ) {
+        it.effect(`waits to scroll an element with no box: ${label}`, () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture(() => `<!doctype html><div style="height:3000px"></div>${html}`)
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url)
+              const error = yield* page.locator("#target").scrollIntoView().pipe(
+                Deadline.within("1 second"),
+                Effect.flip
+              )
+              assert(Deadline.isTimeout(error), String(error))
+              assert.include(String(error.hint.pipe(Option.getOrUndefined)), "isn't visible")
+              assert.strictEqual(yield* page.evaluateInMainWorld(() => globalThis.scrollY), 0)
+            }))
+          }), timeout)
+      }
+
+      // A display: contents element has no box of its own, but its rendered content does, so the scroll doesn't wait.
+      // Whether the page then scrolls to that content isn't this case's rule.
+      it.effect(
+        "lets a display:contents element with rendered content through the scroll's box guard",
+        () =>
+          Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<!doctype html><div style="height:3000px"></div><div id="target" style="display:contents"><p>Target</p></div>`
             )
-            assert(Deadline.isTimeout(error), String(error))
-            assert.include(String(error.hint.pipe(Option.getOrUndefined)), "isn't visible")
-            assert.strictEqual(yield* page.evaluateInMainWorld(() => globalThis.scrollY), 0)
-          }))
-        }), timeout)
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* newPage
+              yield* page.goto(url)
+              yield* page.locator("#target").scrollIntoView().pipe(Deadline.within("1 second"))
+            }))
+          }),
+        timeout
+      )
 
       for (
         const [layout, html] of [
