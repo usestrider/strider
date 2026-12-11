@@ -3282,6 +3282,40 @@ describe("Chromium video writer lifetime", () => {
       })
     ).pipe(onTestClock))
 
+  it.effect("keeps the empty-recording error when the page closes during its first still", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const written: Array<VideoWriter.Frame> = []
+        const h = yield* sentHeaders().pipe(Effect.provideService(VideoWriter.VideoWriter, {
+          write: (frames, target) =>
+            frames.pipe(Stream.runForEach((frame) => Effect.sync(() => written.push(frame))), Effect.as(target.path))
+        }))
+        yield* h.connection.declare({ _tag: "UserContext", context: h.connection.defaultContext }, {
+          _tag: "Downloads",
+          behavior: { _tag: "Allow", directory: "/tmp" }
+        })
+        const page = yield* h.page.control
+        const scope = yield* Scope.make()
+        const video = yield* page.capability(Capability.Video, { size: { width: 800, height: 600 } }).pipe(
+          Scope.provide(scope)
+        )
+        yield* drain
+        // No Page.screencastFrame arrives before the scope closes, as for a static page that doesn't repaint.
+        const closing = yield* Effect.forkScoped(Scope.close(scope, Exit.void))
+        yield* drain
+        yield* Queue.take(h.captures)
+        yield* h.browser.receive({
+          method: "Target.detachedFromTarget",
+          params: { sessionId: "S1", targetId: "76F3487A52CF4F79FE4AD28961E44D32" }
+        })
+        yield* drain
+        yield* Fiber.join(closing)
+        const error = yield* Effect.flip(video.file)
+        assert.match(error.message, /ended before receiving a frame; no writer was started/)
+        assert.strictEqual(written.length, 0)
+      })
+    ).pipe(onTestClock))
+
   it.effect("fails a frameless recording whose still never answers once the finish budget passes", () =>
     withProtocolScheduler((drain) =>
       Effect.gen(function*() {
