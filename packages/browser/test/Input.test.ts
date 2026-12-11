@@ -615,3 +615,94 @@ describe("restoring held modifiers after a partial dispatch", () => {
     )
   }
 })
+
+describe("a held release during detached restoration", () => {
+  for (const interruptRelease of [false, true]) {
+    it.effect(
+      interruptRelease
+        ? "still releases the scoped key after its explicit release is interrupted waiting for restoration"
+        : "bounds the next gesture while detached restoration has not answered",
+      () =>
+        Effect.gen(function*() {
+          const clock = BrowserClock.fromClock(yield* Effect.service(Clock.Clock))
+          const restoring = yield* Deferred.make<void>()
+          const answered = yield* Deferred.make<void>()
+          let shiftDown = false
+          let failed = false
+          const layer = BrowserImpl.layer((sink) =>
+            Fake.connect([], {
+              info: new Browser.Info(Fake.info),
+              capabilities: new Browser.CapabilitySet({ entries: Fake.capabilities })
+            })(sink).pipe(Effect.map((adapter): Adapter.AdapterConnection => ({
+              ...adapter,
+              dispatchInput: Effect.fnUntraced(function*(_page, events) {
+                if (
+                  failed &&
+                  events.some((event) => event._tag === "Key" && event.type === "down" && event.code === "ShiftLeft")
+                ) {
+                  yield* Deferred.succeed(restoring, undefined)
+                  yield* Deferred.await(answered)
+                }
+                for (const event of events) {
+                  if (!failed && event._tag === "Mouse") {
+                    failed = true
+                    return yield* Effect.fail(
+                      new Adapter.AdapterError({
+                        reason: new Reason.BackendFailure({ kind: "Rejected", method: "input", hint: "test rejection" })
+                      })
+                    )
+                  }
+                  if (event._tag === "Key" && event.code === "ShiftLeft") shiftDown = event.type === "down"
+                }
+              })
+            })))
+          )
+          yield* Effect.gen(function*() {
+            const page = yield* Browser.newPage()
+            yield* Effect.scoped(Effect.gen(function*() {
+              const held = yield* page.keyboard.hold("Shift")
+              const clicked = yield* page.mouse.click({ x: 1, y: 2 }, { modifiers: [] }).pipe(Effect.result)
+              assert.strictEqual(clicked._tag, "Failure")
+              yield* Deferred.await(restoring)
+              // Always unblock the detached task, including when an assertion fails.
+              yield* Effect.gen(function*() {
+                if (interruptRelease) {
+                  const releasing = yield* held.release.pipe(Effect.forkScoped)
+                  // TestClock waits for the fibers to suspend; release is waiting for the restore's answer.
+                  yield* TestClock.adjust("1 millis")
+                  yield* Fiber.interrupt(releasing)
+                } else {
+                  const next = yield* page.keyboard.press("a").pipe(
+                    Deadline.within("1 second"),
+                    Effect.result,
+                    Effect.forkScoped
+                  )
+                  yield* TestClock.adjust("1 second")
+                  const result = yield* Fiber.join(next)
+                  assert(result._tag === "Failure" && Deadline.isTimeout(result.failure))
+                }
+              }).pipe(Effect.ensuring(Deferred.succeed(answered, undefined)))
+              yield* Input.settle(Handles.page(page).entry.inputState)
+            }))
+            assert.isFalse(shiftDown, "scope close must release Shift even after an interrupted explicit release")
+            assert.strictEqual(Handles.page(page).entry.inputState.keys.length, 0)
+          }).pipe(Effect.scoped, Effect.provide(layer), Effect.provideService(BrowserClock.CurrentClock, clock))
+        }).pipe(Effect.scoped)
+    )
+  }
+})
+
+it("does not restore a released modifier through another pending key's flags", () => {
+  const state = Input.make()
+  const shift = Keys.definition("Shift")!
+  const control = Keys.definition("Control")!
+  state.keys.push(shift, control)
+  Input.uncertain(state, "failed click", Input.click(state, { x: 1, y: 2 }, "left", 1, []))
+  state.keys.splice(state.keys.indexOf(shift), 1)
+  Input.released(state, shift)
+  const remaining = Option.getOrThrow(state.broken).release
+  assert.isTrue(
+    remaining.some((event) => event._tag === "Key" && event.type === "down" && event.code === "ControlLeft")
+  )
+  assert.isTrue(remaining.every((event) => !("modifiers" in event) || !event.modifiers.shift))
+})
