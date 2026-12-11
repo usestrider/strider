@@ -88,13 +88,13 @@ const sending = <E>(
             if (Deadline.isTimeout(error) || (error.reason._tag !== "Gone" && error.unsent !== true)) {
               Input.uncertain(state, `${operation}: ${error.message}`, events as ReadonlyArray<Adapter.InputEvent>)
             }
-          })
+          }).pipe(Effect.andThen(restoring(owner, events as ReadonlyArray<Adapter.InputEvent>)))
         ),
         // Cut short, by a deadline or a dialog, it may still have pressed something
         Effect.onInterrupt(() =>
           Effect.sync(() =>
             Input.uncertain(state, `${operation}: interrupted`, events as ReadonlyArray<Adapter.InputEvent>)
-          )
+          ).pipe(Effect.andThen(restoring(owner, events as ReadonlyArray<Adapter.InputEvent>)))
         ),
         Effect.catch((error) => {
           const mapped = Operation.fromAdapter(error, id, owner.runtime.backend)
@@ -111,6 +111,14 @@ const sending = <E>(
         ))
     )
   }).pipe(Operation.named(operation, { attributes: { "browser.page.id": owner.page.id } }))
+
+/** Starts pressing again at once the held keys a failed gesture lifted, with what else the page is owed. */
+export const restoring = (owner: Owner, events: ReadonlyArray<Adapter.InputEvent>) =>
+  Input.restore(
+    owner.page.inputState,
+    events,
+    (owed) => owner.runtime.model.adapter.dispatchInput(owner.page.id, owed)
+  )
 
 /** Fails with `Unsupported`, before anything is sent, for a side button the backend can't deliver. */
 const sideButton = Effect.fnUntraced(function*(owner: Owner, operation: string, button: Mouse.Button | undefined) {
@@ -191,7 +199,8 @@ const releasing = (
   const release = Effect.suspend(() => {
     if (released) return Effect.void
     released = true
-    return owner.page.input.withPermit(Effect.suspend(() => {
+    // A failed gesture's restore still in flight goes first, so the release follows the keys it presses again
+    return owner.page.input.withPermit(Effect.andThen(Input.settle(owner.page.inputState), () => {
       const state = owner.page.inputState
       const sent = events(state)
       forget(state)
@@ -200,7 +209,7 @@ const releasing = (
           Effect.sync(() => {
             // A page that is gone took its input with it
             if (Deadline.isTimeout(error) || error.reason._tag !== "Gone") {
-              state.broken = Option.some({ description: `${describe}: ${error.message}`, release: sent })
+              Input.owe(state, `${describe}: ${error.message}`, sent)
             }
           })
         ),

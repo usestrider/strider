@@ -29,8 +29,8 @@ export interface State {
   position: { readonly x: number; readonly y: number }
   /**
    * A held input whose release failed, so the page may still have it down, and the release that failed, with the
-   * press again of a held modifier a failed gesture lifted. The next gesture sends them again first, and fails if
-   * that fails again (CONCEPTS.md §5, Compensation; QUIRKS.md, Q84).
+   * press again of a held modifier a failed gesture lifted, which `restore` starts sending at once. The next gesture
+   * sends what is still owed first, and fails if that fails again (CONCEPTS.md §5, Compensation; QUIRKS.md, Q84).
    */
   broken: Option.Option<Broken>
   /**
@@ -62,15 +62,7 @@ export const recover = <E>(
   state: State,
   dispatch: (events: ReadonlyArray<Adapter.InputEvent>) => Effect.Effect<void, E>
 ): Effect.Effect<Option.Option<string>> =>
-  Effect.suspend(() => {
-    // Cleanups stay listed until they finish, so a waiter that is interrupted leaves the wait to the next gesture
-    const flying = state.cleanups.filter((handover) => !handover.finished)
-    return Effect.forEach(flying, (handover) => Deferred.await(handover.done), { discard: true }).pipe(
-      Effect.andThen(Effect.sync(() => {
-        state.cleanups = state.cleanups.filter((handover) => !handover.finished)
-      }))
-    )
-  }).pipe(Effect.andThen(Effect.suspend(() => {
+  settle(state).pipe(Effect.andThen(Effect.suspend(() => {
     if (Option.isNone(state.broken)) return Effect.succeed(Option.none())
     const broken = state.broken.value
     return Effect.flatMap(Operation.current, (current) =>
@@ -93,6 +85,60 @@ export const recover = <E>(
         Effect.orElseSucceed(() => Option.some(broken.description))
       ))
   })))
+
+/** Waits for the cleanups still in flight for gestures that failed, so what is sent next follows them. */
+export const settle = (state: State): Effect.Effect<void> =>
+  Effect.suspend(() => {
+    // Cleanups stay listed until they finish, so a waiter that is interrupted leaves the wait to the next gesture
+    const flying = state.cleanups.filter((handover) => !handover.finished)
+    return Effect.forEach(flying, (handover) => Deferred.await(handover.done), { discard: true }).pipe(
+      Effect.andThen(Effect.sync(() => {
+        state.cleanups = state.cleanups.filter((handover) => !handover.finished)
+      }))
+    )
+  })
+
+/**
+ * After a gesture that lifted held modifiers failed: starts sending what the page is owed at once, the lifted keys
+ * pressed again included, apart from the failed operation and its deadline. The next gesture, or a release, waits
+ * for it; what it doesn't get through stays owed, so the next gesture sends it again first and fails if it fails
+ * again. A gesture that lifted nothing leaves what it owes to the next gesture.
+ */
+export const restore = <E>(
+  state: State,
+  events: ReadonlyArray<Adapter.InputEvent>,
+  dispatch: (events: ReadonlyArray<Adapter.InputEvent>) => Effect.Effect<void, E>
+): Effect.Effect<void> =>
+  Effect.suspend(() => {
+    if (Option.isNone(state.broken) || !events.some((event) => lifts.has(event))) return Effect.void
+    const owed = state.broken.value.release
+    const handover: Handover = { settled: false, finished: false, done: Deferred.makeUnsafe<void>(), afterwards: [] }
+    state.cleanups.push(handover)
+    return dispatch(owed).pipe(
+      Effect.andThen(Effect.sync(() => {
+        handover.settled = true
+        if (Option.isNone(state.broken)) return
+        const sent = new Set(owed)
+        const rest = state.broken.value.release.filter((event) => !sent.has(event))
+        state.broken = rest.length === 0 ? Option.none() : Option.some({ ...state.broken.value, release: rest })
+      })),
+      Effect.ignore,
+      Effect.ensuring(Effect.sync(() => {
+        handover.finished = true
+        Deferred.doneUnsafe(handover.done, Effect.void)
+      })),
+      Operation.detached,
+      Effect.forkDetach,
+      Effect.asVoid
+    )
+  })
+
+/** A release that failed: what the page is owed is kept, and the release is added after it. */
+export const owe = (state: State, description: string, release: ReadonlyArray<Adapter.InputEvent>): void => {
+  state.broken = Option.isSome(state.broken)
+    ? Option.some({ ...state.broken.value, release: [...state.broken.value.release, ...release] })
+    : Option.some({ description, release })
+}
 
 export interface Handover {
   settled: boolean
@@ -315,12 +361,12 @@ const withModifiers = (
   wanted: ReadonlyArray<Keyboard.Modifier> | undefined,
   extra: ReadonlyArray<Keyboard.Modifier> = []
 ) => {
-  const during = gestureKeys(state, wanted, extra)
+  const kept = gestureKeys(state, wanted, extra)
   const lifted: Array<Keys.Definition> = []
   for (const held of [...state.keys].reverse()) {
-    if (!during.includes(held) && !lifted.some((each) => each.code === held.code)) lifted.push(held)
+    if (!kept.includes(held) && !lifted.some((each) => each.code === held.code)) lifted.push(held)
   }
-  const added = during.filter((each) => !state.keys.includes(each))
+  const added = kept.filter((each) => !state.keys.includes(each))
   // The keys the page holds as each event is built
   let keys = [...state.keys]
   const at = (): State => ({ ...state, keys })
@@ -337,6 +383,7 @@ const withModifiers = (
     keys = [...keys, definition]
   }
   const flags = modifiers(at())
+  const during: State = at()
   for (const definition of [...added].reverse()) {
     keys = keys.filter((each) => each !== definition)
     after.push(key(at(), "up", definition, modifiers(at())))
@@ -345,7 +392,7 @@ const withModifiers = (
     after.push(key(at(), "down", held, modifiers(at())))
     keys = [...keys, held]
   }
-  return { before, after, flags }
+  return { before, after, flags, during }
 }
 
 /** The text a key inserts: none with Control, Alt or Meta, which make it a shortcut. */
@@ -359,12 +406,13 @@ export const press = (
   wanted?: ReadonlyArray<Keyboard.Modifier> | undefined,
   layout: Keyboard.Layout = "us"
 ): Array<Adapter.InputEvent> => {
-  const { after, before, flags } = withModifiers(state, wanted)
+  const { after, before, during, flags } = withModifiers(state, wanted)
   const pressed = flags.shift ? Keys.withShift(definition, layout) : definition
   return [
     ...before,
-    key(state, "down", pressed, flags, textOf(pressed, flags)),
-    key(state, "up", pressed, flags),
+    // Repeats read the keys held during the gesture: a key it just lifted is pressed afresh
+    key(during, "down", pressed, flags, textOf(pressed, flags)),
+    key(during, "up", pressed, flags),
     ...after
   ]
 }
@@ -382,15 +430,15 @@ export const type = (
   const strokes = Keys.strokes(typed, layout)
   if (strokes === undefined) return undefined
   return strokes.flatMap((stroke) => {
-    const { after, before, flags } = withModifiers(state, wanted, stroke.shift ? ["Shift"] : [])
+    const { after, before, during, flags } = withModifiers(state, wanted, stroke.shift ? ["Shift"] : [])
     // A layout's own Shift already made the character: the caller's turns an unshifted one, as `press` does
     const pressed = flags.shift && !stroke.shift ? Keys.withShift(stroke.definition, layout) : stroke.definition
     return [
       ...before,
-      ...(stroke.altGraph ? [key(state, "down", Keys.altGraph, flags)] : []),
-      key(state, "down", pressed, flags, textOf(pressed, flags)),
-      key(state, "up", pressed, flags),
-      ...(stroke.altGraph ? [key(state, "up", Keys.altGraph, flags)] : []),
+      ...(stroke.altGraph ? [key(during, "down", Keys.altGraph, flags)] : []),
+      key(during, "down", pressed, flags, textOf(pressed, flags)),
+      key(during, "up", pressed, flags),
+      ...(stroke.altGraph ? [key(during, "up", Keys.altGraph, flags)] : []),
       ...after
     ]
   })

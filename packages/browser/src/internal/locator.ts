@@ -2359,11 +2359,13 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
                   if (Deadline.isTimeout(error) || (error.reason._tag !== "Gone" && error.unsent !== true)) {
                     Input.uncertain(owner.page.inputState, `${operation}: ${error.message}`, events)
                   }
-                })
+                }).pipe(Effect.andThen(Devices.restoring(owner, events)))
               ),
               // Cut short, by a deadline or a dialog, it may still have pressed something
               Effect.onInterrupt(() =>
-                Effect.sync(() => Input.uncertain(owner.page.inputState, `${operation}: interrupted`, events))
+                Effect.sync(() => Input.uncertain(owner.page.inputState, `${operation}: interrupted`, events)).pipe(
+                  Effect.andThen(Devices.restoring(owner, events))
+                )
               ),
               Effect.mapError((error) => Runtime.fromAdapter(error, id, owner.runtime.backend)),
               Effect.raceFirst(Runtime.promptBlocked(owner.page, true)),
