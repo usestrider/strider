@@ -24,6 +24,7 @@ import * as Predicate from "effect/Predicate"
 import * as Redacted from "effect/Redacted"
 import * as Schema from "effect/Schema"
 import * as Scope from "effect/Scope"
+import * as Semaphore from "effect/Semaphore"
 import * as SubscriptionRef from "effect/SubscriptionRef"
 import * as CookieJar from "../CookieJar.ts"
 import * as Deadline from "../Deadline.ts"
@@ -1197,6 +1198,13 @@ interface History {
   readonly observing: Scope.Closeable
 }
 const histories = new WeakMap<Model.ContextEntry, History>()
+/** Serializes the scopes acquiring a context's history, so concurrent controls find or create the same one. */
+const acquiring = new WeakMap<Model.ContextEntry, Semaphore.Semaphore>()
+const acquiringLock = (entry: Model.ContextEntry) => {
+  let lock = acquiring.get(entry)
+  if (lock === undefined) acquiring.set(entry, lock = Semaphore.makeUnsafe(1))
+  return lock
+}
 
 /** A native partition is reproduced by its ancestor origins, including their ports and cross-site ancestors. */
 const remember = (history: History, chain: ReadonlyArray<string>) => {
@@ -1270,39 +1278,57 @@ export const track = Effect.fnUntraced(
     entry: Model.ContextEntry,
     options: { readonly state?: StorageState.StorageState | undefined; readonly replaceable: boolean }
   ) {
-    const known = histories.get(entry)
-    const history: History = known ?? {
-      origins: new Map(),
-      cookieOrigins: new Set(),
-      unsupportedHistory: false,
-      replaceable: options.replaceable,
-      holders: 0,
-      observing: yield* Scope.make()
-    }
-    history.holders++
-    // Whichever scope closes last, the first or one that joined it, ends the history and its observer
-    yield* Effect.addFinalizer(() =>
-      Effect.suspend(() => {
-        if (--history.holders > 0) return Effect.void
-        if (histories.get(entry) === history) histories.delete(entry)
-        return Scope.close(history.observing, Exit.void)
+    const lock = acquiringLock(entry)
+    const scope = yield* Scope.Scope
+    yield* Effect.uninterruptibleMask((restore) =>
+      Effect.gen(function*() {
+        const known = histories.get(entry)
+        const history: History = known ?? {
+          origins: new Map(),
+          cookieOrigins: new Set(),
+          unsupportedHistory: false,
+          replaceable: options.replaceable,
+          holders: 0,
+          observing: Scope.makeUnsafe()
+        }
+        history.holders++
+        if (known === undefined) histories.set(entry, history)
+        // Whichever scope closes last, the first or one that joined it, ends the history and its observer
+        yield* Scope.addFinalizer(
+          scope,
+          Effect.suspend(() => {
+            if (--history.holders > 0) return Effect.void
+            if (histories.get(entry) === history) histories.delete(entry)
+            return Scope.close(history.observing, Exit.void)
+          })
+        )
+        for (const origin of options.state?.origins ?? []) remember(history, chainOf(origin))
+        for (const cookie of options.state?.cookies ?? []) rememberCookie(history, cookie.domain)
+        if (known !== undefined) return
+        yield* restore(
+          Effect.gen(function*() {
+            yield* runtime.model.observeStorageSources(entry, (origins, cookieOnly) => {
+              for (const origin of origins) rememberCookieUrl(history, origin)
+              if (!cookieOnly) remember(history, origins)
+            }).pipe(Scope.provide(history.observing))
+            // Documents committed before it observed
+            for (const { chain } of yield* openDocuments(runtime, entry.id)) {
+              if (chain.some((url) => url.protocol === "about:")) continue
+              const origins = chain.map(originOfUrl)
+              for (const origin of origins) rememberCookieUrl(history, origin)
+              remember(history, origins)
+            }
+          })
+        ).pipe(
+          // A history whose observer didn't start isn't one a later control may join
+          Effect.onExit((exit) =>
+            Effect.sync(() => {
+              if (Exit.isFailure(exit) && histories.get(entry) === history) histories.delete(entry)
+            })
+          )
+        )
       })
-    )
-    for (const origin of options.state?.origins ?? []) remember(history, chainOf(origin))
-    for (const cookie of options.state?.cookies ?? []) rememberCookie(history, cookie.domain)
-    if (known !== undefined) return
-    histories.set(entry, history)
-    yield* runtime.model.observeStorageSources(entry, (origins, cookieOnly) => {
-      for (const origin of origins) rememberCookieUrl(history, origin)
-      if (!cookieOnly) remember(history, origins)
-    }).pipe(Scope.provide(history.observing))
-    // Documents committed before it observed
-    for (const { chain } of yield* openDocuments(runtime, entry.id)) {
-      if (chain.some((url) => url.protocol === "about:")) continue
-      const origins = chain.map(originOfUrl)
-      for (const origin of origins) rememberCookieUrl(history, origin)
-      remember(history, origins)
-    }
+    ).pipe(lock.withPermits(1))
   }
 )
 
