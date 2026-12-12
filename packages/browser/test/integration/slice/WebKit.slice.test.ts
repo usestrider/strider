@@ -36,6 +36,7 @@ import { serviceWorkerBlocking } from "./serviceWorkerBlocking.ts"
 import { serviceWorkers } from "./serviceWorkers.ts"
 import { sharedContextChecks } from "./sharedContextChecks.ts"
 import { slice } from "./slice.ts"
+import { storageExport } from "./storageExport.ts"
 import { storageReplacement } from "./storageReplacement.ts"
 import { styleTags } from "./styleTags.ts"
 import { tooling } from "./tooling.ts"
@@ -73,6 +74,7 @@ locatorHandlers("WebKit", backend)
 requestBodies("WebKit", backend)
 requestTiming("WebKit", backend)
 
+storageExport("WebKit", backend)
 storageReplacement("WebKit", backend)
 requestSizes("WebKit", backend)
 repeatedHeaders("WebKit", backend)

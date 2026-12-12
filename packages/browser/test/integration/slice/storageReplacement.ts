@@ -197,10 +197,11 @@ export const storageReplacement = (name: string, backend: Layer.Layer<Browser.Br
               new StorageState.StorageState({
                 cookies: [],
                 origins: [{
-                  origin: Url.Origin.make("http://example.com"),
+                  // On a loopback host, which Chromium doesn't upgrade to HTTPS as it loads the restoring page
+                  origin: Url.Origin.make("http://127.0.0.1"),
                   partition: {
                     _tag: "Partitioned",
-                    topLevelSite: Url.Site.make("http://example.com"),
+                    topLevelSite: Url.Site.make("http://127.0.0.1"),
                     crossSiteAncestor: Option.some(true)
                   },
                   localStorage: [],
@@ -208,10 +209,13 @@ export const storageReplacement = (name: string, backend: Layer.Layer<Browser.Br
                 }]
               })
             ).pipe(Effect.exit)
-            assert.isTrue(
+            // Where the browser keys a same-site frame's storage by a cross-site ancestor, any one reaches it
+            assert.equal(
               Exit.isFailure(ambiguous),
-              "An incoming same-site partition cannot recreate an unrepresented cross-site ancestor"
+              !(yield* supports("storageState.partitioned.crossSiteAncestor")),
+              "An incoming same-site partition is restored only where the browser keys one"
             )
+            const cleared = clear.mock.calls.length
             const mismatched = yield* context.setStorageState(
               new StorageState.StorageState({
                 cookies: [],
@@ -229,7 +233,7 @@ export const storageReplacement = (name: string, backend: Layer.Layer<Browser.Br
               })
             ).pipe(Effect.exit)
             assert.isTrue(Exit.isFailure(mismatched))
-            assert.equal(clear.mock.calls.length, 0)
+            assert.equal(clear.mock.calls.length, cleared)
             assert.lengthOf(yield* context.pages, 0)
           })),
         60000

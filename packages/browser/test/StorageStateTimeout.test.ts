@@ -4,6 +4,7 @@ import { Deadline, Page, Reason, Target, Url, UserContext } from "@usestrider/br
 import * as Effect from "effect/Effect"
 import * as Option from "effect/Option"
 import * as SubscriptionRef from "effect/SubscriptionRef"
+import type * as Model from "../src/internal/model.ts"
 import * as Operation from "../src/internal/operation.ts"
 import type * as Runtime from "../src/internal/runtime.ts"
 import * as Storage from "../src/internal/storageState.ts"
@@ -46,7 +47,10 @@ for (const step of ["cookies", "realm", "evaluate", "evaluation timer"] as const
           document: () => Option.some({ state: { get: Effect.succeed({ url: "https://example.com/" }) } })
         }
       } as unknown as Runtime.Runtime
-      const error = yield* Storage.exportState(runtime, contextId).pipe(
+      const context = { id: contextId } as UserContext.UserContext
+      // A context with no history: only its open document's origin is read
+      const entry = {} as Model.ContextEntry
+      const error = yield* Storage.exportState(runtime, context, entry).pipe(
         Deadline.within("20 millis"),
         Effect.flip
       )
