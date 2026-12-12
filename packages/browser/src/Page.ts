@@ -224,7 +224,9 @@ export const FrameTree: Schema.Codec<FrameTree, FrameTreeEncoded> = Schema.Struc
  * Visible means it has a box with a positive width and height and isn't `visibility: hidden`; an element with no
  * width or height isn't visible, so a capture of it waits for it. Stable means its box stayed the same across
  * `frames` animation frames. The capture checks at each animation frame until both pass, within its deadline, and
- * captures the box the passing check measured. It never scrolls. A locator that matches nothing waits too, since
+ * captures the box the passing check measured. It never scrolls. A frame that renders nothing, as an iframe out of
+ * view does on Chromium and Firefox, still runs its timers: once 100 ms pass without a frame, the capture compares
+ * the box every 100 ms on a timer instead, and a box that keeps changing times out. A locator that matches nothing waits too, since
  * nothing is visible yet; one that matches several fails at once with `StrictViolation`. Turning both off measures
  * the element once, now, so a capture of an element mid-transition is possible, and a locator that matches nothing
  * then fails at once with `NoMatch`.
