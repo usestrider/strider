@@ -64,7 +64,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       // already ended. A document request aborted before any response, as for a URL whose scheme the browser
       // won't load, then ended its navigation. A download is decided from a response, so it isn't one of these.
       // An error status with no body whose error page never committed ended its navigation too
-      for (const navigation of [...frame.navigations.values()]) {
+      for (const navigation of Array.from(frame.navigations.values())) {
         if (navigation.sameDocument || navigation.failed === undefined) continue
         if (navigation.failed === "net::ERR_ABORTED" && navigation.responded) continue
         endNavigation(

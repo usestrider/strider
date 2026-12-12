@@ -1,6 +1,14 @@
 /** Request ends are published from the model's existing facts, and one hop's end can be awaited. */
 import { assert, describe, it } from "@effect/vitest"
-import { NetworkRequest, NetworkRequestEnd, NetworkResponse, Page, Target, Url, UserContext } from "@usestrider/browser"
+import {
+  NetworkRequest,
+  NetworkRequestEnd,
+  NetworkResponse,
+  type Page,
+  Target,
+  type Url,
+  type UserContext
+} from "@usestrider/browser"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"

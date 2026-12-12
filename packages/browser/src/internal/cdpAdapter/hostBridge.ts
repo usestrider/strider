@@ -8,6 +8,8 @@ import * as Page from "../../cdp/Page.ts"
 import * as Runtime from "../../cdp/Runtime.ts"
 import * as Target from "../../cdp/Target.ts"
 import * as Protocol from "../../protocol/Protocol.ts"
+import type * as L1Target from "../../Target.ts"
+import type * as WebSocketRoute from "../../WebSocketRoute.ts"
 import type * as Adapter from "../adapter.ts"
 import type * as Kit from "../adapterKit.ts"
 import * as Declarations from "../declarations.ts"
@@ -22,7 +24,7 @@ import {
   type TargetEntry
 } from "./state.ts"
 
-const origin = (realm: RealmEntry): import("../../WebSocketRoute.ts").Initiator =>
+const origin = (realm: RealmEntry): WebSocketRoute.Initiator =>
   realm.frame === undefined
     ? { _tag: "Worker", realm: realm.id }
     : { _tag: "Frame", page: realm.frame.page.id, frame: realm.frame.id }
@@ -41,7 +43,7 @@ let pending:
         readonly bridge: Adapter.HostBridge
         readonly events: Array<Runtime.BindingCalledParams>
         readonly captures: Array<Runtime.ConsoleAPICalledParams>
-        readonly known: Map<string, import("../../Target.ts").RealmId>
+        readonly known: Map<string, L1Target.RealmId>
         overflow: boolean
       }
     >
@@ -136,7 +138,7 @@ export const prepare = Effect.fnUntraced(
         deferred = new Map()
         awaiting.set(target, deferred)
       }
-      const known = new Map<string, import("../../Target.ts").RealmId>()
+      const known = new Map<string, L1Target.RealmId>()
       const holder = {
         bridge,
         events: [] as Array<Runtime.BindingCalledParams>,

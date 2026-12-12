@@ -30,6 +30,7 @@ import type * as RequestSizes from "../requestSizes.ts"
 import * as Retired from "../retired.ts"
 import * as WorldNames from "../worldNames.ts"
 import * as Carry from "./carry.ts"
+import type * as Input from "./input.ts"
 import * as SystemAccess from "./systemAccess.ts"
 
 // ── Entries ───────────────────────────────────────────────────────────────────────────────────────────────
@@ -303,9 +304,9 @@ export interface State extends Kit.Ending {
    * The context, and its origin and size, that a page's pointer input naming no frame went to when a button was
    * pressed, until every button is up; the mouse input between goes there too, while it lasts.
    */
-  readonly mouseCapture: Map<L1Target.NavigableId, import("./input.ts").PointerTarget>
+  readonly mouseCapture: Map<L1Target.NavigableId, Input.PointerTarget>
   /** The same for a touch, from its start until it ends or is canceled. */
-  readonly touchCapture: Map<L1Target.NavigableId, import("./input.ts").PointerTarget>
+  readonly touchCapture: Map<L1Target.NavigableId, Input.PointerTarget>
   /**
    * The context each page's last mouse event went to, until the page ends. The next one that goes to another first
    * moves the pointer out of each frame of another origin it leaves, and into each it enters (`crossFrames`).

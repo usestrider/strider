@@ -12,7 +12,7 @@ import {
   BrowserWorker,
   ConsoleMessage,
   Deadline,
-  Declaration,
+  type Declaration,
   Download,
   Expect,
   FileChooser,
@@ -652,6 +652,7 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
               const page = yield* SharedContext.newPage
               yield* page.goto(url)
               const logged = yield* ConsoleMessage.next(page, { text: "evaluated" })
+              // oxlint-disable-next-line eslint/no-eval -- tests console stack trace from in-page eval
               yield* page.evaluateInMainWorld(() => globalThis.eval("console.log('evaluated')"))
               const message = yield* logged
               const top = message.stackTrace[0]
@@ -824,6 +825,7 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
               const collected = yield* messages.pipe(Stream.take(2), Stream.runCollect, Effect.forkScoped)
               const thrown = yield* UncaughtException.next(page, { message: "clearing before" })
               yield* page.evaluateInMainWorld(() =>
+                // oxlint-disable-next-line eslint/no-eval -- evaluates page-side console and exception trigger
                 globalThis.eval(
                   `console.log("clearing before"); setTimeout(() => { throw new Error("clearing before") })`
                 )
@@ -840,6 +842,7 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
               assert.strictEqual(kept.entries.length, 1)
               const keptErrors = yield* UncaughtException.history(page.context, { message: "clearing before" })
               assert.strictEqual(keptErrors.entries.length, 1)
+              // oxlint-disable-next-line eslint/no-eval -- evaluates page-side console log after clearing
               yield* page.evaluateInMainWorld(() => globalThis.eval(`console.log("clearing after")`))
               const after = yield* ConsoleMessage.history(page)
               assert.deepStrictEqual(after.entries.map((message) => message.text), ["clearing after"])
@@ -895,6 +898,7 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
             yield* page.goto(url)
             yield* logged
             yield* page.evaluateInMainWorld(() =>
+              // oxlint-disable-next-line eslint/no-eval -- evaluates page-side navigation and console log
               globalThis.eval(
                 `history.pushState(null, "", "#moved"); location.hash = "again"; console.log("same after")`
               )

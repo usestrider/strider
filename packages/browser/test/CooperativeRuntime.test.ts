@@ -11,7 +11,7 @@ import * as BrowserImpl from "../src/internal/browser.ts"
 import * as BrowserClock from "../src/internal/browserClock.ts"
 import * as Engine from "../src/internal/engine.ts"
 import * as Fake from "../src/internal/fake.ts"
-import { LocatorImpl } from "../src/internal/locator.ts"
+import type { LocatorImpl } from "../src/internal/locator.ts"
 import * as Operation from "../src/internal/operation.ts"
 import * as Runtime from "../src/internal/runtime.ts"
 

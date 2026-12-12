@@ -30,6 +30,8 @@ import * as Kit from "../adapterKit.ts"
 import * as Declarations from "../declarations.ts"
 import * as Groups from "../objectGroups.ts"
 import type * as ProtocolClient from "../protocolClient.ts"
+import type * as RequestSizes from "../requestSizes.ts"
+import type * as RequestTiming from "../requestTiming.ts"
 import * as Retired from "../retired.ts"
 import type * as WebKitAutomation from "../webkitAutomation.ts"
 import * as WebKitWire from "../webkitWire.ts"
@@ -37,8 +39,8 @@ import * as WebKitWire from "../webkitWire.ts"
 // ── Entries ───────────────────────────────────────────────────────────────────────────────────────────────
 
 export interface ContextEntry {
-  readonly requestSizes?: Map<string, import("../requestSizes.ts").Collector> | undefined
-  readonly requestTiming?: Map<string, import("../requestTiming.ts").Collector> | undefined
+  readonly requestSizes?: Map<string, RequestSizes.Collector> | undefined
+  readonly requestTiming?: Map<string, RequestTiming.Collector> | undefined
   readonly id: UserContext.Id
   /** WebKit's id; the default context's too, once a page in it reports it. */
   browserContextId: string | undefined

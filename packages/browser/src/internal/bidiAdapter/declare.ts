@@ -309,11 +309,10 @@ export const applyKind = (
   scope: Adapter.DeclarationScope
 ): Effect.Effect<void, Protocol.ProtocolError> => {
   const latest = state.registry.all()
-    .filter((entry) =>
+    .findLast((entry) =>
       entry.declaration._tag === "Override" && entry.declaration.override._tag === kind &&
       JSON.stringify(entry.scope) === JSON.stringify(scope)
     )
-    .at(-1)
   const override = latest?.declaration._tag === "Override" ? latest.declaration.override : undefined
   const where = scopeParams(state, scope)
   switch (kind) {

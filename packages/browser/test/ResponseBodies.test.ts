@@ -1,6 +1,6 @@
 /** Response body subscriptions without a browser: collection ends with borrowed inspect access. */
 import { assert, describe, it } from "@effect/vitest"
-import { Deadline, NetworkResponse, Page, Target, Url } from "@usestrider/browser"
+import { Deadline, NetworkResponse, type Page, type Target, type Url } from "@usestrider/browser"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"

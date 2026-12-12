@@ -1,18 +1,49 @@
 {
   "$schema": "https://raw.githubusercontent.com/oxc-project/oxc/main/npm/oxlint/configuration_schema.json",
+  "extends": ["./packages/tools/oxc/oxlintrc.json"],
   "ignorePatterns": [
     "**/node_modules",
     "**/dist",
     "**/*.tsbuildinfo",
     "packages/tools/docs/src/jsdocs/**",
+    "packages/tools/oxc/src/**",
     "packages/scenarios/upstream/*/fixture/**",
     "packages/tools/codegen/devices/source/**",
     "**/.*"
   ],
+  "jsPlugins": ["@usestrider/oxc/oxlint"],
+  "rules": {
+    "effect/no-import-from-barrel-package": ["error", {
+      "checkPatterns": [
+        "^effect$",
+        "^effect/(.+/)?[a-z][a-z0-9]*$",
+        "^@effect/[^/]+$",
+        "^@effect/[^/]+/(.+/)?[a-z][a-z0-9]*$",
+        "^@usestrider/[^/]+$",
+        "^@usestrider/[^/]+/(.+/)?[a-z][a-z0-9]*$"
+      ],
+      "checkRelativeIndexImports": true
+    }],
+    "import/no-unassigned-import": ["error", {
+      "allow": ["**/*.css"]
+    }]
+  },
   "overrides": [{
-    "files": ["**/{test,typetest,scenarios,scripts}/**", "packages/tools/**"],
+    "files": ["**/{test,typetest,scenarios,scripts}/**", "vitest.*.ts"],
+    "rules": {
+      "effect/no-bigint-literals": "off",
+      "eslint/no-console": "off",
+      "effect/no-import-from-barrel-package": "off"
+    }
+  }, {
+    "files": ["packages/tools/**"],
     "rules": {
       "eslint/no-console": "off"
+    }
+  }, {
+    "files": ["**/*.mjs", "**/*.cjs"],
+    "rules": {
+      "effect/no-js-extension-imports": "off"
     }
   }]
 }

@@ -1,6 +1,6 @@
 /** Immediate failure observations use existing model facts, without browser work. */
 import { assert, describe, it } from "@effect/vitest"
-import { NetworkRequest, NetworkResponse, Page, Target, Url, UserContext } from "@usestrider/browser"
+import { NetworkRequest, NetworkResponse, type Page, Target, type Url, type UserContext } from "@usestrider/browser"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Headers from "effect/http/Headers"

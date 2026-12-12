@@ -26,6 +26,7 @@ import * as BrowserImpl from "../../../src/internal/browser.ts"
 import * as CdpAdapter from "../../../src/internal/cdpAdapter.ts"
 import * as ChromiumLauncher from "../../../src/internal/chromiumLauncher.ts"
 import * as DevToolsActivePort from "../../../src/internal/devToolsActivePort.ts"
+import type * as Launch from "../../../src/internal/launch.ts"
 import { LocatorImpl } from "../../../src/internal/locator.ts"
 import * as L1Target from "../../../src/Target.ts"
 import { assertPinned, chromium } from "../browsers.ts"
@@ -380,7 +381,7 @@ describe("Chromium adapter, CDP only", () => {
               yield* fs.writeFileString(`${directory}/caller-owned`, "keep")
               for (const round of [0, 1]) {
                 let gracefulClose: Effect.Effect<unknown, unknown> = Effect.void
-                let child: import("../../../src/internal/launch.ts").Launched | undefined
+                let child: Launch.Launched | undefined
                 const backend = BrowserImpl.layer(Effect.fnUntraced(function*(sink) {
                   const { launched, transport } =
                     yield* (round === 0 ? ChromiumLauncher.launchWithPort : ChromiumLauncher.launch)({

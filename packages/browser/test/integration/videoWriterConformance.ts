@@ -16,7 +16,7 @@ import * as BrowserClock from "../../src/internal/browserClock.ts"
 import * as Video from "../../src/internal/video.ts"
 import { lastVideoFrame } from "./videoFrames.ts"
 
-const png = (width: number, height: number, color: readonly number[]) =>
+const png = (width: number, height: number, color: ReadonlyArray<number>) =>
   pngFromRows(width, height, () => Buffer.from(Array.from({ length: width }, () => color).flat()))
 
 const pngFromRows = (width: number, height: number, rowAt: (y: number) => Buffer) => {

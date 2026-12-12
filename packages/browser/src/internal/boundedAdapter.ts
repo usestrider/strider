@@ -25,6 +25,7 @@ import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import * as Option from "effect/Option"
 import * as Deadline from "../Deadline.ts"
+import type * as Dialog from "../Dialog.ts"
 import type * as Target from "../Target.ts"
 import type * as UserContext from "../UserContext.ts"
 import * as Adapter from "./adapter.ts"
@@ -258,7 +259,7 @@ export const make = (adapter: Connection): Bounded => {
       })
     bounded.claims = {
       browser: claims.browser,
-      dismiss: (id: Target.NavigableId, prompt: import("../Dialog.ts").PromptId) =>
+      dismiss: (id: Target.NavigableId, prompt: Dialog.PromptId) =>
         bound(claims.dismiss(id, prompt), write("handoff dialog dismissal")),
       dialogs: (id: Target.NavigableId) => bound(claims.dialogs(id)),
       page: (id: Target.NavigableId) => bound(claims.page(id)),

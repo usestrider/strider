@@ -17,7 +17,7 @@
 import * as Data from "effect/Data"
 import type * as Effect from "effect/Effect"
 import * as Option from "effect/Option"
-import * as Redacted from "effect/Redacted"
+import type * as Redacted from "effect/Redacted"
 import type * as Scope from "effect/Scope"
 import type * as Stream from "effect/Stream"
 import type * as SubscriptionRef from "effect/SubscriptionRef"
@@ -41,6 +41,7 @@ import type * as UncaughtException from "../UncaughtException.ts"
 import type * as Url from "../Url.ts"
 import type * as UserContext from "../UserContext.ts"
 import type * as WebAuthn from "../WebAuthn.ts"
+import type * as WebSocketRoute from "../WebSocketRoute.ts"
 import * as BrowserClock from "./browserClock.ts"
 import type * as Geometry from "./geometry.ts"
 
@@ -674,7 +675,7 @@ export interface HostBridge {
   readonly receive: (
     realm: Target.RealmId,
     payload: Effect.Effect<string, AdapterError>,
-    origin: import("../WebSocketRoute.ts").Initiator,
+    origin: WebSocketRoute.Initiator,
     // On true, ownership of release transfers to the host, even if fetch never starts.
     // isAlive reads the originating adapter realm entry, never a replacement entry.
     ownership: { readonly isAlive: () => boolean; readonly release?: Effect.Effect<void> | undefined }

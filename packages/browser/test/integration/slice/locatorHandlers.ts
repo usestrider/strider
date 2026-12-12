@@ -1,6 +1,6 @@
 /** Overlay handling through public actions and waiting assertions on every backend. */
 import { assert, describe, layer } from "@effect/vitest"
-import { Browser, Deadline, Expect, FileInput, Route } from "@usestrider/browser"
+import { type Browser, Deadline, Expect, FileInput, Route } from "@usestrider/browser"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"

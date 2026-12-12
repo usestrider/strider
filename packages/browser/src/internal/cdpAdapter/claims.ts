@@ -6,6 +6,7 @@ import type * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
 import * as Page from "../../cdp/Page.ts"
 import * as Target from "../../cdp/Target.ts"
+import type * as L1Page from "../../Page.ts"
 import type * as CdpConnection from "../../protocol/CdpConnection.ts"
 import * as Protocol from "../../protocol/Protocol.ts"
 import type * as Adapter from "../adapter.ts"
@@ -13,7 +14,7 @@ import * as Kit from "../adapterKit.ts"
 import { contextOf, pageNow, pageOf, type State } from "./state.ts"
 import { contextFor } from "./tree.ts"
 
-const dialogKind = (value: string): import("../../Page.ts").Prompt["kind"] =>
+const dialogKind = (value: string): L1Page.Prompt["kind"] =>
   value === "alert" || value === "confirm" || value === "prompt" || value === "beforeunload" ? value : "unknown"
 
 export const make = (
@@ -85,7 +86,7 @@ export const make = (
           flatten: true
         }).pipe(Protocol.on(identity.browser))
         const session = yield* identity.session(sessionId)
-        const found: Array<{ readonly kind: import("../../Page.ts").Prompt["kind"]; readonly message: string }> = []
+        const found: Array<{ readonly kind: L1Page.Prompt["kind"]; readonly message: string }> = []
         const opened = yield* session.subscribe(Page.javascriptDialogOpening)
         yield* Stream.runForEach(opened, (event) =>
           Effect.sync(() => {

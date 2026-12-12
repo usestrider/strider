@@ -10,6 +10,7 @@ import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
+import type * as Scope from "effect/Scope"
 import { firefox, webkitgtk } from "../browsers.ts"
 import { socketConnector } from "../sockets.ts"
 import { useXvfb } from "../stockWebKit.ts"
@@ -37,7 +38,7 @@ for (const [name, backend] of backends) {
         Effect.gen(function*() {
           const browser = yield* Browser.Browser
           const page = yield* Browser.newPage()
-          const calls: Array<Effect.Effect<unknown, unknown, Browser.Browser | import("effect/Scope").Scope>> = [
+          const calls: Array<Effect.Effect<unknown, unknown, Browser.Browser | Scope.Scope>> = [
             Claims.UserContext.create({ reclaimable: true }),
             Claims.Page.claim(page),
             Claims.UserContext.claim(page.context),

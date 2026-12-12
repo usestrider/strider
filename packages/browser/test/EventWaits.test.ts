@@ -1,6 +1,6 @@
 /** A wait whose event came just before its target ended gets the event, not `TargetGone`. */
 import { assert, describe, it } from "@effect/vitest"
-import { ConsoleMessage, Page, Target, Url, UserContext } from "@usestrider/browser"
+import { ConsoleMessage, type Page, Target, type Url, type UserContext } from "@usestrider/browser"
 import * as DateTime from "effect/DateTime"
 import * as Effect from "effect/Effect"
 import * as Option from "effect/Option"

@@ -25,7 +25,7 @@ import type * as Model from "./model.ts"
 import * as Operation from "./operation.ts"
 import * as PageImpl from "./page.ts"
 import type { Readable } from "./readable.ts"
-import * as Runtime from "./runtime.ts"
+import type * as Runtime from "./runtime.ts"
 import * as Urls from "./urls.ts"
 import * as Watchable from "./watchable.ts"
 

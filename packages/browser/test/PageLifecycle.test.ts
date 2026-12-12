@@ -1,6 +1,6 @@
 /** Frames added and removed, loads, and closes, on a page or every page of a context. */
 import { assert, describe, it } from "@effect/vitest"
-import { Page, PageLifecycle, Target, Url, UserContext } from "@usestrider/browser"
+import { type Page, PageLifecycle, Target, type Url, type UserContext } from "@usestrider/browser"
 import * as Effect from "effect/Effect"
 import * as Fiber from "effect/Fiber"
 import * as Option from "effect/Option"

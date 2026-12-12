@@ -9,7 +9,7 @@ import * as State from "../src/internal/cdpAdapter/state.ts"
 import * as Ingestion from "../src/internal/ingestion.ts"
 import type * as ProtocolClient from "../src/internal/protocolClient.ts"
 import * as Sizes from "../src/internal/requestSizes.ts"
-import * as Request from "../src/NetworkRequest.ts"
+import type * as Request from "../src/NetworkRequest.ts"
 import * as Protocol from "../src/protocol/Protocol.ts"
 
 const method = "Network.dataReceived"

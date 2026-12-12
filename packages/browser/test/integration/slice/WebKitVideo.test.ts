@@ -11,6 +11,7 @@ import * as Zip from "effect/encoding/Zip"
 import * as Exit from "effect/Exit"
 import * as FileSystem from "effect/FileSystem"
 import * as Layer from "effect/Layer"
+import type * as ChildProcessSpawner from "effect/process/ChildProcessSpawner"
 import * as Queue from "effect/Queue"
 import * as Result from "effect/Result"
 import * as Scope from "effect/Scope"
@@ -32,7 +33,7 @@ const run = <A, E, R>(effect: Effect.Effect<A, E, R>) => effect.pipe(Effect.scop
 const launched = Effect.fnUntraced(function*<A, E, R>(
   effect: Effect.Effect<A, E, R>,
   writer:
-    | Layer.Layer<VideoWriter.VideoWriter, never, import("effect/process/ChildProcessSpawner").ChildProcessSpawner>
+    | Layer.Layer<VideoWriter.VideoWriter, never, ChildProcessSpawner.ChildProcessSpawner>
     | null = encoder,
   enabled = true,
   polled: Duration.Input = "100 millis"

@@ -559,7 +559,8 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       const answer = yield* Runtime.sendRouted(runtime, page, request(this.steps), id, record.budget.at).pipe(
         Effect.mapError(failed)
       )
-      let steps = yield* named(answer.response)
+      const inner = yield* named(answer.response)
+      const prefixes: Array<ReadonlyArray<Engine.Step>> = []
       // Each iframe on the way, named in the document it is in, innermost first: each document is asked in its own
       // realm, so a cross-origin frame's iframe is named by its parent
       for (const hop of [...answer.routed.hops].reverse()) {
@@ -567,8 +568,13 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           Effect.mapError(failed)
         )
         const iframe = yield* named(Option.getOrElse(response, (): Engine.Response => ({ _tag: "NoMatch" })))
-        steps = [...iframe, { _tag: "Frame" }, ...steps]
+        prefixes.push([...iframe, { _tag: "Frame" }])
       }
+      const steps: Array<Engine.Step> = []
+      for (let i = prefixes.length - 1; i >= 0; i--) {
+        steps.push(...prefixes[i]!)
+      }
+      steps.push(...inner)
       return new LocatorImpl(this.owner, steps)
     }).pipe(Operation.named(operation, {
       attributes: { "browser.page.id": this.owner.page.id, "browser.locator": this.displayName }
@@ -1910,9 +1916,9 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           }
           const events = gesture(state, ready.point!, target)
           yield* io.send(events, target === undefined ? [] : [target.frame ?? this.owner.page.id])
-          const last = events.filter((event): event is Extract<Adapter.InputEvent, { _tag: "Mouse" }> =>
+          const last = events.findLast((event): event is Extract<Adapter.InputEvent, { _tag: "Mouse" }> =>
             event._tag === "Mouse"
-          ).at(-1)
+          )
           if (last !== undefined) {
             state.position = { x: last.x, y: last.y }
           }

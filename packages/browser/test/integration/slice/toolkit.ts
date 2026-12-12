@@ -158,7 +158,7 @@ export const toolkit = (name: string, backend: Layer.Layer<Browser.Browser, unkn
                 { waitUntil: "load" }
               )
               const snapshot = yield* page.snapshot()
-              const [field] = [...snapshot.refs.values()].filter((node) =>
+              const field = [...snapshot.refs.values()].find((node) =>
                 node.role._tag === "Inferred" && node.role.evidence.includes("password")
               )
               assert.deepEqual(field!.name, { _tag: "Accessible", value: "Secret hint" })
@@ -552,7 +552,7 @@ export const toolkit = (name: string, backend: Layer.Layer<Browser.Browser, unkn
             const field = "<label>Late secret<input type=\"password\"></label>"
             yield* page.goto(`${served.origin}/fixture?html=${encodeURIComponent(field)}`, { waitUntil: "load" })
             const snapshot = yield* page.snapshot()
-            const [node] = [...snapshot.refs.values()].filter((each) =>
+            const node = [...snapshot.refs.values()].find((each) =>
               each.role._tag === "Inferred" && each.role.evidence.includes("password")
             )
             const query = ExportTest.locatorOf("page", Option.getOrThrow(node!.ref), snapshot)
@@ -602,7 +602,7 @@ export const toolkit = (name: string, backend: Layer.Layer<Browser.Browser, unkn
             )
             yield* Expect.toHaveCount(page.frame(page.locator("iframe")).getByLabel("Framed secret"), 1)
             const snapshot = yield* page.snapshot()
-            const [node] = [...snapshot.refs.values()].filter((each) =>
+            const node = [...snapshot.refs.values()].find((each) =>
               each.role._tag === "Inferred" && each.role.evidence.includes("password")
             )
             const query = ExportTest.locatorOf("page", Option.getOrThrow(node!.ref), snapshot)
