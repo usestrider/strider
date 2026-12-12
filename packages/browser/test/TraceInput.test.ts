@@ -55,6 +55,7 @@ it.effect("bounds target resolution at the input phase independently of the acti
     }, yield* Effect.scope)
     yield* Effect.gen(function*() {
       const record = yield* Operation.record
+      yield* Operation.applyingInput
       yield* Operation.answered(record, Effect.void)
     }).pipe(
       Operation.named("Locator.click", { attributes: { "browser.page.id": owner.page.id } }),

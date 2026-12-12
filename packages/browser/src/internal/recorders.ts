@@ -115,7 +115,7 @@ export interface Began {
   /** Runs before the operation, once every covering recording has begun it. */
   readonly before: Effect.Effect<void>
   /**
-   * Runs once, as the operation, or a step of it, is about to write its first input or call to the browser, once its
+   * Runs once, as the operation, or a step of it, is about to apply its input (`Operation.applyingInput`), once its
    * target is found and ready: the moment an action acts.
    */
   readonly atInput?: Effect.Effect<void> | undefined

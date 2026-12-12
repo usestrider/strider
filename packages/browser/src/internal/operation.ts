@@ -90,45 +90,37 @@ export const diagnostics = (
 }
 
 /**
- * The moment an operation is about to send what may change the page, a native input write or an engine round that
- * applies an action: the recordings of the operations it runs in see it the first time, before anything is sent, apart
- * from the operation's record and deadline.
+ * The moment an action's input is about to be applied: a native input write, a dispatching evaluation, or the
+ * cooperative engine round authorized to check and apply the action. The recordings of the operations it runs in see
+ * it the first time, before the input is sent, apart from the operation's record and deadline. Only those call sites
+ * run it; delivery tracking (`sending`, `answered`) doesn't, so creations, dismissals, and an engine round's other
+ * commands never consume it.
  */
-const inputMoment: Effect.Effect<void> = Recorders.atInput((self) => detached(self))
+export const applyingInput: Effect.Effect<void> = Recorders.atInput((self) => detached(self))
 
-/**
- * Marks `record` sent, as `Record.markSent` does, once the recordings of the operations it runs in have seen the
- * moment of input: the dispatch every sending step goes through, a native write's and an engine round's alike.
- */
-export const sending = (record: Record): Effect.Effect<void> =>
-  Effect.andThen(inputMoment, Effect.sync(() => record.markSent()))
+/** Marks `record` sent, as `Record.markSent` does. */
+export const sending = (record: Record): Effect.Effect<void> => Effect.sync(() => record.markSent())
 
-/**
- * A reply confirms only this call; interruption and arbitrary failures leave its delivery uncertain. Like `sending`,
- * it begins its dispatch after the moment of input.
- */
+/** A reply confirms only this call; interruption and arbitrary failures leave its delivery uncertain. */
 export const answered = <A, E, R>(record: Record, call: Effect.Effect<A, E, R>) =>
-  Effect.andThen(
-    inputMoment,
-    Effect.acquireUseRelease(
-      Effect.sync(() => record.beginDispatch()),
-      () => call,
-      (finish, exit) =>
-        Effect.sync(() => {
-          if (Exit.isSuccess(exit)) return finish({ _tag: "Acknowledged", result: "ok" })
-          const reason = exit.cause.reasons.length === 1 ? exit.cause.reasons[0] : undefined
-          const error = reason !== undefined && Cause.isFailReason(reason) ? reason.error : undefined
-          finish(
-            // An input write that failed before writing any input sent nothing
-            error instanceof AdapterError && error.unsent === true
-              ? { _tag: "NotSent" }
-              : error instanceof AdapterError && error.reason._tag === "Protocol" &&
-                  error.reason.error.reason._tag === "Rejected"
-              ? { _tag: "Acknowledged", result: "rejected" }
-              : { _tag: "MayHaveBeenSent" }
-          )
-        })
-    )
+  Effect.acquireUseRelease(
+    Effect.sync(() => record.beginDispatch()),
+    () => call,
+    (finish, exit) =>
+      Effect.sync(() => {
+        if (Exit.isSuccess(exit)) return finish({ _tag: "Acknowledged", result: "ok" })
+        const reason = exit.cause.reasons.length === 1 ? exit.cause.reasons[0] : undefined
+        const error = reason !== undefined && Cause.isFailReason(reason) ? reason.error : undefined
+        finish(
+          // An input write that failed before writing any input sent nothing
+          error instanceof AdapterError && error.unsent === true
+            ? { _tag: "NotSent" }
+            : error instanceof AdapterError && error.reason._tag === "Protocol" &&
+                error.reason.error.reason._tag === "Rejected"
+            ? { _tag: "Acknowledged", result: "rejected" }
+            : { _tag: "MayHaveBeenSent" }
+        )
+      })
   )
 
 /** An unanswered member keeps an overlapping group's delivery uncertain; otherwise retain a known rejection. */
