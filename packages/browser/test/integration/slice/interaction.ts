@@ -2923,13 +2923,12 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
             )
             const page = yield* newPage
             yield* page.goto(url)
-            const hovered = (id: string) =>
-              page.evaluate((id) => document.getElementById(id)!.matches(":hover"), id)
+            // The browser updates :hover after the move, so the expectations wait for it
             yield* page.getByRole("button", { name: "Plain" }).hover().pipe(Deadline.within("1 second"))
-            assert.isTrue(yield* hovered("a"))
+            yield* page.locator("#a:hover").pipe(Expect.toBeVisible, Deadline.within("1 second"))
             yield* page.getByText("Inner").hover().pipe(Deadline.within("1 second"))
-            assert.isTrue(yield* hovered("b"))
-            assert.isFalse(yield* hovered("a"))
+            yield* page.locator("#b:hover").pipe(Expect.toBeVisible, Deadline.within("1 second"))
+            yield* page.locator("#a:hover").pipe(Expect.toHaveCount(0), Deadline.within("1 second"))
           })),
         timeout
       )
