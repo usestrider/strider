@@ -54,8 +54,8 @@ export type Options = CaptureOptions & (NetworkOptions | SnapshotOptions)
  */
 export interface CaptureOptions {
   /**
-   * A screenshot after each action, navigation, and page-associated expectation, whether it succeeds or fails.
-   * Each capture has a fixed one-second budget on the browser's clock, independent of the operation's deadline.
+   * Screenshots of each action before it, as it writes its input, and after it, of each navigation before and
+   * after it, and of each page-associated expectation after it, whether it succeeds or fails. Each capture has a fixed one-second budget on the browser's clock, independent of the operation's deadline.
    * The caller waits for capture; a failed or timed-out capture is omitted without changing the operation's result.
    *
    * @default "off"
@@ -101,8 +101,8 @@ export interface NetworkOptions {
  */
 export interface SnapshotOptions {
   /**
-   * DOM snapshots of every frame of the page before and after each action and navigation, which the trace
-   * viewer renders.
+   * DOM snapshots of every frame of the page before and after each action, navigation, and page screenshot, and as
+   * an action writes its input, which the trace viewer renders.
    */
   readonly domSnapshots: true
   /**
@@ -152,8 +152,9 @@ export interface Recording extends Declaration.Registration {
  * - Export includes the local files referenced by those locations, read at export time. Source contents and file
  *   paths are included unchanged under every diagnostics preset; review the archive before sharing it.
  * - Console messages and uncaught exceptions are always recorded.
- * - `screenshots: "perAction"` adds a screenshot after each action, navigation, and page-associated expectation,
- *   whether it succeeds or fails. Value expectations without a page do not capture screenshots. The caller waits
+ * - `screenshots: "perAction"` adds screenshots of each action before it, as it writes its input, and after it,
+ *   of each navigation before and after it, and of each page-associated expectation after it, whether it succeeds
+ *   or fails. A navigation writes no input, so it has no screenshot in between. Value expectations without a page do not capture screenshots. The caller waits
  *   for capture, with a fixed one-second budget on the browser's clock independent of the operation's deadline.
  *   A failed or timed-out capture is omitted without changing the operation's result.
  * - `screencast` adds frames: the page's video where `Capability.Video` is supported, native frames otherwise
@@ -163,8 +164,9 @@ export interface Recording extends Declaration.Registration {
  *   `observeWebSockets` is in place, where the handshake's entry carries `_observedBy: "script"`. On Firefox and
  *   WebKit, a textual response body is the text the browser decoded, not always the bytes the server sent, as in
  *   a `Har` (`network.responseBody.textBytes`).
- * - `domSnapshots` adds a snapshot of each frame of the page before and after each action and navigation, which
- *   the viewer renders with the recorded network and the action's target highlighted.
+ * - `domSnapshots` adds a snapshot of each frame of the page before and after each action, navigation, and
+ *   `Page.screenshot`, and as an action writes its input, which the viewer renders with the recorded network and
+ *   the action's target highlighted in the snapshots at its input and after it.
  * - Times come from Strider's clock, never Effect's, so a trace made under `TestClock` still has a timeline.
  * - The trace's header states the viewport, device scale factor, mobile flag, and user agent the context was
  *   created with (`UserContext.Options.emulation`), or its page's context was; a setting it wasn't created with is

@@ -89,26 +89,32 @@ export const diagnostics = (
   })
 }
 
-/** A reply confirms only this call; interruption and arbitrary failures leave its delivery uncertain. */
+/**
+ * A reply confirms only this call; interruption and arbitrary failures leave its delivery uncertain. Before the call,
+ * the recordings of the operations it runs in see the moment of input, the first time one does.
+ */
 export const answered = <A, E, R>(record: Record, call: Effect.Effect<A, E, R>) =>
-  Effect.acquireUseRelease(
-    Effect.sync(() => record.beginDispatch()),
-    () => call,
-    (finish, exit) =>
-      Effect.sync(() => {
-        if (Exit.isSuccess(exit)) return finish({ _tag: "Acknowledged", result: "ok" })
-        const reason = exit.cause.reasons.length === 1 ? exit.cause.reasons[0] : undefined
-        const error = reason !== undefined && Cause.isFailReason(reason) ? reason.error : undefined
-        finish(
-          // An input write that failed before writing any input sent nothing
-          error instanceof AdapterError && error.unsent === true
-            ? { _tag: "NotSent" }
-            : error instanceof AdapterError && error.reason._tag === "Protocol" &&
-                error.reason.error.reason._tag === "Rejected"
-            ? { _tag: "Acknowledged", result: "rejected" }
-            : { _tag: "MayHaveBeenSent" }
-        )
-      })
+  Effect.andThen(
+    Recorders.atInput(detached),
+    Effect.acquireUseRelease(
+      Effect.sync(() => record.beginDispatch()),
+      () => call,
+      (finish, exit) =>
+        Effect.sync(() => {
+          if (Exit.isSuccess(exit)) return finish({ _tag: "Acknowledged", result: "ok" })
+          const reason = exit.cause.reasons.length === 1 ? exit.cause.reasons[0] : undefined
+          const error = reason !== undefined && Cause.isFailReason(reason) ? reason.error : undefined
+          finish(
+            // An input write that failed before writing any input sent nothing
+            error instanceof AdapterError && error.unsent === true
+              ? { _tag: "NotSent" }
+              : error instanceof AdapterError && error.reason._tag === "Protocol" &&
+                  error.reason.error.reason._tag === "Rejected"
+              ? { _tag: "Acknowledged", result: "rejected" }
+              : { _tag: "MayHaveBeenSent" }
+          )
+        })
+    )
   )
 
 /** An unanswered member keeps an overlapping group's delivery uncertain; otherwise retain a known rejection. */

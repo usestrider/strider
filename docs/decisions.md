@@ -1643,6 +1643,13 @@ disabling snapshots. These defaults make failed-test traces useful without chang
 Rejected: changing the general recording defaults, which adds capture cost outside tests, and owning recordings
 in the memoized browser layer, which shares one callback's identity with later callbacks.
 
+A trace captures an action in Playwright's three phases: before it, as it writes its first input, and after it, each
+with a screenshot under `screenshots: "perAction"` and DOM snapshots under `domSnapshots`, the target marked in the
+last two. A navigation writes no input and has two phases; `Page.screenshot` gets snapshots before and after. The
+trace viewer, a trace's only consumer, is built around these phases and shows empty Before and Action tabs without
+them. Rejected: one screenshot after each action, which the earlier screenshot would mostly repeat but leaves the
+viewer unable to show the page as the input landed.
+
 ## Operation caller stacks
 
 Capture six caller frames in the operation constructor before calling the formatting helper,

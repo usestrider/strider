@@ -114,9 +114,43 @@ export interface Started {
 export interface Began {
   /** Runs before the operation, once every covering recording has begun it. */
   readonly before: Effect.Effect<void>
+  /**
+   * Runs once, as the operation, or a step of it, is about to write its first input or call to the browser, once its
+   * target is found and ready: the moment an action acts.
+   */
+  readonly atInput?: Effect.Effect<void> | undefined
   /** Runs as the operation ends, before the caller sees its result. */
   readonly end: (exit: Exit.Exit<unknown, unknown>) => Effect.Effect<void>
 }
+
+/** A recorded operation's input hooks, not yet run. */
+interface InputHook {
+  fired: boolean
+  readonly run: Effect.Effect<void>
+}
+
+/** The input hooks of the recorded operations the current one runs in. */
+const InputHooks: Context.Reference<ReadonlyArray<InputHook>> = Context.Reference<ReadonlyArray<InputHook>>(
+  "@usestrider/browser/internal/recorders/InputHooks",
+  { defaultValue: () => [] }
+)
+
+/**
+ * Runs the input hooks of the recorded operations the current one runs in that haven't run yet, through `apart`,
+ * which runs them apart from the operation. They run uninterruptibly: a capture cut off midway would leave the page's
+ * numbering of captures ahead of the recording's.
+ */
+export const atInput = (apart: (self: Effect.Effect<void>) => Effect.Effect<void>): Effect.Effect<void> =>
+  Effect.flatMap(InputHooks, (hooks) => {
+    const pending = hooks.filter((hook) => !hook.fired)
+    if (pending.length === 0) return Effect.void
+    for (const hook of pending) hook.fired = true
+    return Effect.forEach(pending, (hook) => hook.run, { discard: true }).pipe(
+      Effect.provideService(InputHooks, []),
+      apart,
+      Effect.uninterruptible
+    )
+  })
 
 /** A live recording. */
 export interface Recorder {
@@ -156,7 +190,12 @@ export const observe = <A, E, R>(
       // Every recording holds the operation before any of them waits on the browser for its own work
       const began = covering.map((recorder) => recorder.begin(started))
       for (const { before } of began) yield* before
-      const exit = yield* Effect.exit(self)
+      const inputs = began.flatMap(({ atInput }): Array<InputHook> =>
+        atInput === undefined ? [] : [{ fired: false, run: atInput }]
+      )
+      const exit = yield* Effect.exit(
+        inputs.length === 0 ? self : Effect.updateService(self, InputHooks, (hooks) => [...hooks, ...inputs])
+      )
       for (const { end } of began) yield* end(exit)
       return yield* exit
     })
