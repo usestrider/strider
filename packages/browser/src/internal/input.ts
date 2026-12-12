@@ -78,17 +78,25 @@ export const owing = (events: ReadonlyArray<Adapter.InputEvent>): Array<Owed> =>
   )
 
 /**
- * The events of what the page is owed, built from the input state now: the page holds the keys held, less one hold
- * for each key owed a press again, and with one hold for each key owed a release, and each event's flags and buttons
- * follow the ones before it. Each owed event presses or releases one hold, so another hold of the same key keeps its
- * modifier's flag.
+ * The events of what the page is owed, built from the input state now, and each event's flags and buttons follow the
+ * ones before it. A key owed a press again was lifted for every hold of it, since a gesture sends one keyup for a key
+ * however many holds it has: the page starts without any hold of it, and the press brings them all back. A key owed a
+ * release is owed it for one hold: the page starts with one hold for each, and the release takes one away, so another
+ * hold of the same key keeps its modifier's flag.
  */
 export const owedEvents = (state: State, owed: ReadonlyArray<Owed>): Array<Adapter.InputEvent> => {
-  let keys: Array<Keys.Definition> = [...state.keys]
+  const lifted = new Map<string, Array<Keys.Definition>>()
   for (const each of owed) {
-    if (each._tag !== "Key") continue
-    if (each.type === "down") keys = withoutOne(keys, each.code)
-    else keys.push({ key: each.key, code: each.code, text: undefined })
+    if (each._tag === "Key" && each.type === "down") lifted.set(each.code, [])
+  }
+  let keys: Array<Keys.Definition> = state.keys.filter((held) => {
+    const holds = lifted.get(held.code)
+    if (holds === undefined) return true
+    holds.push(held)
+    return false
+  })
+  for (const each of owed) {
+    if (each._tag === "Key" && each.type === "up") keys.push({ key: each.key, code: each.code, text: undefined })
   }
   const held = new Set<Mouse.Button>(state.buttons)
   for (const each of owed) if (each._tag === "Mouse") held.add(each.button)
@@ -101,7 +109,9 @@ export const owedEvents = (state: State, owed: ReadonlyArray<Owed>): Array<Adapt
     const definition: Keys.Definition = { key: each.key, code: each.code, text: undefined }
     if (each.type === "down") {
       const event = key(at(), "down", definition, modifiers(at()))
-      keys = [...keys, definition]
+      const holds = lifted.get(each.code)
+      lifted.delete(each.code)
+      keys = [...keys, ...(holds === undefined || holds.length === 0 ? [definition] : holds)]
       return event
     }
     keys = withoutOne(keys, each.code)
