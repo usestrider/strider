@@ -18,6 +18,7 @@ import * as BrowserClock from "../src/internal/browserClock.ts"
 import * as Input from "../src/internal/input.ts"
 import * as Operation from "../src/internal/operation.ts"
 import * as ProtocolClient from "../src/internal/protocolClient.ts"
+import * as Recorders from "../src/internal/recorders.ts"
 import type * as MonotonicInstant from "../src/MonotonicInstant.ts"
 import type * as Target from "../src/Target.ts"
 import type * as UserContext from "../src/UserContext.ts"
@@ -38,6 +39,33 @@ const stub = (overrides: Partial<Adapter.AdapterConnection>) =>
   } as unknown as Adapter.AdapterConnection)
 
 describe("BoundedAdapter", () => {
+  for (const kind of ["creation", "claim dismissal"] as const) {
+    it.effect(`does not consume a pending action input hook for ${kind}`, () =>
+      Effect.scoped(Effect.gen(function*() {
+        let captures = 0
+        yield* Recorders.register({
+          covers: () => true,
+          begin: () => ({
+            before: Effect.void,
+            atInput: Effect.sync(() => {
+              captures++
+            }),
+            end: () => Effect.void
+          })
+        })
+        const adapter = stub({
+          createPage: () => Effect.succeed(page),
+          closePage: () => Effect.void,
+          claims: { dismiss: () => Effect.succeed(true) } as unknown as Adapter.Claims
+        })
+        const call = kind === "creation"
+          ? adapter.createPage(context).pipe(Effect.asVoid)
+          : adapter.claims!.dismiss(page, "prompt" as import("../src/Dialog.ts").PromptId).pipe(Effect.asVoid)
+        yield* call.pipe(Operation.named("Test.pendingAction"))
+        assert.strictEqual(captures, 0, `${kind} is not the action's input`)
+      })))
+  }
+
   it.effect("ends a read at the operation's deadline, as never found, with a hint naming it", () =>
     Effect.gen(function*() {
       const adapter = stub({})

@@ -13,6 +13,7 @@ import * as Engine from "../src/internal/engine.ts"
 import * as Fake from "../src/internal/fake.ts"
 import { LocatorImpl } from "../src/internal/locator.ts"
 import * as Operation from "../src/internal/operation.ts"
+import * as Recorders from "../src/internal/recorders.ts"
 import * as Runtime from "../src/internal/runtime.ts"
 
 const request: Engine.CooperativeRequest = {
@@ -86,6 +87,48 @@ const run = Effect.fnUntraced(function*<E, R>(
 }, Operation.named("Test.cooperative"))
 
 describe("cooperative runtime", () => {
+  it.effect("does not capture input when an applying round is refused before its check", () =>
+    Effect.gen(function*() {
+      const { layer, commands } = scenario()
+      yield* Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        const owner = (page.locator("#ready") as LocatorImpl).owner
+        let captures = 0
+        yield* Recorders.register({
+          covers: () => true,
+          begin: () => ({
+            before: Effect.void,
+            atInput: Effect.sync(() => {
+              captures++
+            }),
+            end: () => Effect.void
+          })
+        })
+        const action: Engine.CooperativeRequest = {
+          op: "act",
+          steps: request.steps!,
+          cap: 1000,
+          apply: true,
+          checks: {
+            rendered: false,
+            visible: true,
+            enabled: true,
+            editable: false,
+            notInert: true,
+            inViewport: false,
+            stable: 0,
+            receivesPointer: false
+          },
+          action: { _tag: "Focus" }
+        }
+        const refused = { _tag: "RefusedBeforeCheck" } as const
+        const error = yield* run(owner, () => Effect.fail(refused), action, true).pipe(Effect.flip)
+        assert.strictEqual(error, refused)
+        assert.deepStrictEqual(commands.map((command) => command.command), ["start", "cancel"])
+        assert.strictEqual(captures, 0, "start/cancel never applied the action")
+      }).pipe(Effect.scoped, Effect.provide(layer))
+    }))
+
   it.effect("passes typed hook errors unchanged and cancels without resuming", () =>
     Effect.gen(function*() {
       const { layer, commands } = scenario()
