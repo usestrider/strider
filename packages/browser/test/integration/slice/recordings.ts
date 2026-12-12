@@ -1367,7 +1367,7 @@ export const recordings = (name: string, backend: Layer.Layer<Browser.Browser, u
       )
 
       it.effect(
-        "records DOM snapshots of every frame before and after each action, its target marked and its secrets redacted",
+        "records DOM snapshots of every frame before, at the input of, and after each action, its target marked and its secrets redacted, and screenshots in each phase",
         () =>
           Effect.gen(function*() {
             const served = yield* site
@@ -1384,11 +1384,12 @@ export const recordings = (name: string, backend: Layer.Layer<Browser.Browser, u
             const local = path.join(directory(), "local.zip")
             yield* Effect.scoped(Effect.gen(function*() {
               const page = yield* SharedContext.newPage
-              const trace = yield* Trace.record(page, { domSnapshots: true, network: true })
+              const trace = yield* Trace.record(page, { domSnapshots: true, network: true, screenshots: "perAction" })
               yield* page.goto(url, { waitUntil: "load" })
               yield* page.locator("#name").fill("Ada")
               yield* page.locator("#secret").fill(Redacted.make("hunter2"))
               yield* page.getByRole("button", { name: "Go" }).click()
+              yield* page.screenshot()
               yield* page.setContent("<h1>Replacement fixture</h1>")
               yield* trace.exportTrace(strict)
               yield* trace.exportTrace(local).pipe(Diagnostics.withPreset("local"))
@@ -1419,10 +1420,36 @@ export const recordings = (name: string, backend: Layer.Layer<Browser.Browser, u
             assert.isDefined(after, seen)
             const tree = (snapshot: Record<string, any>) => expand(snapshots, snapshot)
             const button = (snapshot: Record<string, any>) => find(tree(snapshot), (node) => node[0] === "BUTTON")!
+            const action = main("action")
+            assert.isDefined(action, seen)
             assert.strictEqual(textOf(button(before)), "Go")
+            assert.strictEqual(textOf(button(action)), "Go")
             assert.strictEqual(textOf(button(after)), "Done")
+            assert.strictEqual(button(action)[1]["__playwright_target__"], "")
             assert.strictEqual(button(after)[1]["__playwright_target__"], "")
             assert.isUndefined(button(before)[1]["__playwright_target__"])
+            // An action's screenshots are taken in each of its phases; a navigation writes no input, so has no action
+            // phase, and a read such as Page.screenshot takes snapshots around it but no screenshot of its own
+            const files = yield* unzip(strict)
+            const phasesOf = (type: "screenshot" | "frame-snapshot", step: Record<string, any>) =>
+              events.filter((event) =>
+                event.type === type &&
+                (type === "screenshot" ? event.callId : event.snapshot.callId) === step.callId &&
+                (type === "screenshot" || event.snapshot.isMainFrame)
+              ).map((event) => type === "screenshot" ? event.phase : event.snapshot.phase)
+            assert.deepStrictEqual(phasesOf("screenshot", click), ["before", "action", "after"])
+            for (const shot of events.filter((event) => event.type === "screenshot" && event.callId === click.callId)) {
+              assert.strictEqual(shot.file, `screenshots/${click.callId}-${shot.phase}.png`)
+              assert.deepStrictEqual(Array.from(files.get(shot.file)!.slice(1, 4)), [0x50, 0x4e, 0x47])
+            }
+            assert.deepStrictEqual(phasesOf("frame-snapshot", click), ["before", "action", "after"])
+            const navigation = events.find((event) => event.type === "before" && event.title === "Page.goto")!
+            assert.deepStrictEqual(phasesOf("screenshot", navigation), ["before", "after"])
+            assert.deepStrictEqual(phasesOf("frame-snapshot", navigation), ["before", "after"])
+            const screenshot = events.find((event) => event.type === "before" && event.title === "Page.screenshot")!
+            assert.isDefined(screenshot)
+            assert.deepStrictEqual(phasesOf("frame-snapshot", screenshot), ["before", "after"])
+            assert.deepStrictEqual(phasesOf("screenshot", screenshot), [])
             // Live state, in the viewer's attributes
             const input = (id: string) => find(tree(after), (node) => node[0] === "INPUT" && node[1].id === id)!
             assert.strictEqual(input("name")[1]["__playwright_value_"], "Ada")
