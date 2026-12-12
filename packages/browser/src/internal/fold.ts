@@ -108,7 +108,7 @@ export interface Fold {
   readonly configure: (context: Model.ContextEntry, settings: Model.ContextSettings) => Effect.Effect<void>
   readonly observeStorageSources: (
     context: Model.ContextEntry,
-    observe: (origins: ReadonlyArray<string>, cookieOnly?: boolean) => void
+    observe: (origins: ReadonlyArray<string>, cookieOnly?: boolean, page?: Model.PageEntry) => void
   ) => Effect.Effect<void, never, Scope.Scope>
   readonly navigation: (id: PageNavigation.Id) => Effect.Effect<Model.NavigationEntry>
   readonly forget: (id: PageNavigation.Id) => Effect.Effect<void>
@@ -449,7 +449,7 @@ export const make = Effect.fnUntraced(function*(options: {
       if (url !== null) {
         if (url.protocol === "ws:") url.protocol = "http:"
         else if (url.protocol === "wss:") url.protocol = "https:"
-        if (url.protocol === "http:" || url.protocol === "https:") listener.observe([url.origin], true)
+        if (url.protocol === "http:" || url.protocol === "https:") listener.observe([url.origin], true, page)
       }
     }
     const connection: Model.ConnectionEntry = {
@@ -1095,7 +1095,7 @@ export const make = Effect.fnUntraced(function*(options: {
             const listener = owner.context.value.storageSources
             if (listener !== undefined) {
               const url = URL.parse(fact.request.url)
-              if (url !== null) listener.observe([url.origin], true)
+              if (url !== null) listener.observe([url.origin], true, Option.getOrUndefined(owner.page))
             }
           }
           hops.keep(fact.request.hop, {
@@ -1445,7 +1445,7 @@ export const make = Effect.fnUntraced(function*(options: {
       chain.unshift(origin)
       current = parent
     }
-    listener.observe(chain)
+    listener.observe(chain, false, page)
   }
 
   const self: Fold = {

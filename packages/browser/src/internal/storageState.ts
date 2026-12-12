@@ -991,7 +991,9 @@ const withSeedPage = <A, E>(
   Effect.acquireUseRelease(Scope.make(), (scope) =>
     Effect.gen(function*() {
       const page = yield* context.newPage.pipe(Effect.mapError(setupFailure(operation, id)))
-      const result = yield* use(page, Handles.page(page).entry)
+      const { entry } = Handles.page(page)
+      seedPages.add(entry)
+      const result = yield* use(page, entry)
       // Closed and confirmed before it returns: Firefox fails a tab created while one closes (QUIRKS.md)
       yield* page.close().pipe(
         Effect.mapError((error) =>
@@ -1198,6 +1200,11 @@ interface History {
   readonly observing: Scope.Closeable
 }
 const histories = new WeakMap<Model.ContextEntry, History>()
+/**
+ * The pages storage state opens to read and write origins, whose documents routes fulfill: what they reach is
+ * already in the history or holds nothing, so neither their routed ancestors nor their requests are recorded.
+ */
+const seedPages = new WeakSet<Model.PageEntry>()
 /** Serializes the scopes acquiring a context's history, so concurrent controls find or create the same one. */
 const acquiring = new WeakMap<Model.ContextEntry, Semaphore.Semaphore>()
 const acquiringLock = (entry: Model.ContextEntry) => {
@@ -1307,7 +1314,8 @@ export const track = Effect.fnUntraced(
         if (known !== undefined) return
         yield* restore(
           Effect.gen(function*() {
-            yield* runtime.model.observeStorageSources(entry, (origins, cookieOnly) => {
+            yield* runtime.model.observeStorageSources(entry, (origins, cookieOnly, page) => {
+              if (page !== undefined && seedPages.has(page)) return
               for (const origin of origins) rememberCookieUrl(history, origin)
               if (!cookieOnly) remember(history, origins)
             }).pipe(Scope.provide(history.observing))
@@ -1481,6 +1489,7 @@ export const replaceState = (
                       )
                   ))
                   : undefined
+                if (page !== undefined) seedPages.add(Handles.page(page).entry)
                 const clear = () =>
                   runtime.model.adapter.clearCookies(entry.id, page === undefined ? undefined : { page: page.id })
                     .pipe(Effect.mapError((error) => {

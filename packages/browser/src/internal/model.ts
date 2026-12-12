@@ -508,7 +508,8 @@ export interface ContextState {
 }
 
 export interface StorageSourceObserver {
-  readonly observe: (origins: ReadonlyArray<string>, cookieOnly?: boolean) => void
+  /** Called with the page whose document or request reached the origins, where one did. */
+  readonly observe: (origins: ReadonlyArray<string>, cookieOnly?: boolean, page?: PageEntry) => void
   readonly origins: Map<Target.NavigableId, string>
 }
 
@@ -634,7 +635,7 @@ export interface Model {
   /** Observes storage sources only within the requesting context's scope. */
   readonly observeStorageSources: (
     context: ContextEntry,
-    observe: (origins: ReadonlyArray<string>, cookieOnly?: boolean) => void
+    observe: StorageSourceObserver["observe"]
   ) => Effect.Effect<void, never, Scope.Scope>
   /** The navigation's entry, created by whichever comes first: its first fact, or the caller waiting for it. */
   readonly navigation: (id: PageNavigation.Id) => Effect.Effect<NavigationEntry>
