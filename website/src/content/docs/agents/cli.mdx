@@ -175,7 +175,7 @@ describe("shop", () => {
   layer(browser, { excludeTestServices: true })((it) => {
     it.effect("shop", () =>
       Effect.scoped(Effect.gen(function*() {
-        const context = yield* Browser.newContext({ focus: "emulated" })
+        const context = yield* Browser.newContext()
         const main = yield* context.newPage
         yield* main.goto("https://shop.example.com", { waitUntil: "domContentLoaded" })
         yield* main.getByRole("button", { name: "Add to cart", exact: true }).click()

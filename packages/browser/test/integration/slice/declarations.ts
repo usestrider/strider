@@ -2870,6 +2870,8 @@ export const declarations = (
             )
             assert(UserContext.isUserContextError(error), String(error))
             assert.deepInclude(error.reason, { _tag: "Unsupported", capability: "emulation.focus" })
+            // An omitted focus is the backend's own default, system focus here, which it never refuses
+            yield* Effect.scoped(Browser.newContext().pipe(Deadline.within("1 second")))
             return
           }
           yield* Effect.scoped(Effect.gen(function*() {

@@ -92,9 +92,10 @@ const openHelp = Effect.fn("openHelp")(function*(page: Page.Page) {
 Subscribe after the click and the wait times out with a hint: "waited for a popup; a popup came 12 ms before
 Popup.next subscribed; call Popup.next before the action that causes it".
 
-Playwright emulates focus for every page. Strider doesn't by default, so on Chromium the opener stops rendering
-once the popup opens, and actions on it time out until [`page.activate`](/docs/api/browser/Page#Page.activate).
-`Browser.newContext({ focus: "emulated" })` does as Playwright does, on Chromium and a WebKit Strider launches. WebKit doesn't say which
+Playwright emulates focus for every page. Strider does too on Chromium, by default, so the opener keeps rendering
+once the popup opens. A context made with `focus: "system"` keeps real focus instead, and there the opener stops
+rendering, and actions on it time out until [`page.activate`](/docs/api/browser/Page#Page.activate).
+`Browser.newContext({ focus: "emulated" })` emulates focus on a WebKit Strider launches too. WebKit doesn't say which
 page opened a popup, so there `Popup.next` fails with `Unsupported`:
 [wait for the context's new page](/docs/browsers/webkit#differences) instead.
 
