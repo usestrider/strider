@@ -365,6 +365,11 @@ when it ends, moving the enclosing dispatch as far as its own went.
   chosen by hand; the record as a parameter of the body, which would make the signature differ from `Effect.fn`'s and
   leave a helper unable to find the operation around it; and new phases for users' operations, since the five say
   where any operation stops and its steps say the rest.
+- **A `Timeout` names the URL its operation was asked to load,** in its `url` field and its message, as Playwright's
+  message does, read from the operation's `url.full` attribute and redacted by the diagnostics preset in force when
+  the operation opens, as its span is. Why: someone reading a timed-out `goto` from a log needs to know which URL was
+  loading. Rejected: the raw URL, which would carry credentials and query values past the preset; and leaving the
+  URL to the span alone, which a log of the error doesn't show.
 
 **Init scripts are ordered, not overridden.** A later script wins only a last-write-wins assignment. It can't undo an
 earlier script's listeners, requests, captured references, or clock. So scripts are an explicitly ordered bundle per

@@ -305,10 +305,10 @@ declare const observe: (value: unknown) => Effect<void, never, Current>   // why
 declare const bound: <A, E, R>(self: Effect<A, E, R>) => Effect<A, E | Deadline.Timeout, R | Current>   // a wait of its own, ended at the deadline
 class Current extends Context.Service<Current, Operation>()("@usestrider/browser/Operation/Current") {}   // provided only by fn and named
 interface Operation { readonly name: string; readonly id: Diagnostics.OperationId }
-interface Options { readonly attributes?: Readonly<Record<string, unknown>> | undefined }   // the span's
+interface Options { readonly attributes?: Readonly<Record<string, unknown>> | undefined }   // the span's; a url.full is also the Timeout's url
 
 // Diagnostics
-declare const withPreset: Dual<"local" | "strict">      // how Redactable values render inside; "strict" unless set
+declare const withPreset: Dual<"local" | "strict">      // how Redactable values, span URLs, and a Timeout's url render inside; "strict" unless set
 declare const CurrentPreset: Context.Reference<"local" | "strict">
 // Dual<X> = { (x: X): <A, E, R>(self: Effect<A, E, R>) => Effect<A, E, R>; <A, E, R>(self: Effect<A, E, R>, x: X): Effect<A, E, R> }
 
@@ -1534,7 +1534,10 @@ class Timeout extends Schema.TaggedError<Timeout>(TimeoutTypeId)("Timeout", {
   phase: Schema.Literals(["resolving", "waitingForCondition", "dispatchedUnconfirmed", "postcondition", "waitingForEvent"]),
   budget: Schema.Duration,
   last: Schema.Option(Diagnostics.ObservedValue), history: Schema.Array(Diagnostics.ObservedValue),
-  hint: Schema.Option(Schema.String), diagnostics: Diagnostics.Diagnostics }) {}
+  hint: Schema.Option(Schema.String),
+  url: Schema.Option(Schema.String),   // the URL the operation was asked to load, as the preset shows it; the message names it
+  diagnostics: Diagnostics.Diagnostics }) {}
+// "Page.goto timed out while dispatchedUnconfirmed, navigating to \"https://shop.example.com/cart?session=REDACTED\""
 
 // recovery reads naturally:
 locator.click().pipe(

@@ -206,7 +206,8 @@ export type Preset = typeof Preset.Type
  * **Details**
  *
  * The default is `"strict"`, tests included; set it with `withPreset`. Each operation's span reads it as it
- * opens, for its `url.full` and a connection's `browser.endpoint`.
+ * opens, for its `url.full` and a connection's `browser.endpoint`, and so does the operation's `Deadline.Timeout`,
+ * for the URL it names in its `url` field and its message.
  *
  * @stability unstable
  * @category references
