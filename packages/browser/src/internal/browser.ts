@@ -65,6 +65,7 @@ import * as Model from "./model.ts"
 import * as Navigation from "./navigation.ts"
 import * as Operation from "./operation.ts"
 import * as PageImpl from "./page.ts"
+import * as Paths from "./paths.ts"
 import * as Proxy from "./proxy.ts"
 import * as Routes from "./routes.ts"
 import * as Runtime from "./runtime.ts"
@@ -733,6 +734,8 @@ export const make = Effect.fnUntraced(function*(model: Model.Model) {
       const adopt = mode !== undefined && "context" in mode && mode.adopt === true
       const ownership = mode !== undefined && "context" in mode ? mode.ownership : undefined
       const committed = () => ownership === undefined || ownership.committed
+      // A context Strider creates takes the backend's focus where its options name none; one it adopts keeps its own
+      const focus = mode !== undefined && "context" in mode ? options?.focus : options?.focus ?? adapter.defaultFocus
       let handle: UserContext.UserContext | undefined
       let previous: UserContext.UserContext | undefined
       // A partition the backend can't set fails the context before it exists: nothing is applied partly
@@ -809,17 +812,21 @@ export const make = Effect.fnUntraced(function*(model: Model.Model) {
       }
       const reportsDownloads = reports("downloads")
       const asked = options?.downloads ?? (!adopt && reportsDownloads ? "temporary" : "none")
-      if (typeof asked === "object" && !/^(\/|[A-Za-z]:[\\/])/.test(asked.directory)) {
-        return yield* Effect.fail(contextError(
+      // The browser runs in a working directory of its own, so a relative directory is resolved here, against the
+      // program's, before the browser sees it
+      const directory = typeof asked !== "object" || Paths.isAbsolute(asked.directory)
+        ? undefined
+        : Option.isSome(runtime.path)
+        ? runtime.path.value.resolve(asked.directory)
+        : yield* Effect.fail(contextError(
           operation,
           new Reason.InvalidInput({
             input: "downloads",
-            expected: "an absolute directory, which the browser writes to",
-            hint: `${asked.directory} isn't one`
+            expected: "an absolute directory, or a relative one with Effect's Path in the browser's layer",
+            hint: `${asked.directory} is relative, and the browser's layer was built without Effect's Path`
           }),
           id
         ))
-      }
       // A temporary one is in the ledger while it exists, forgotten after it is removed
       const ledger = yield* Ledger.CurrentLedger
       let made: string | undefined
@@ -829,7 +836,7 @@ export const make = Effect.fnUntraced(function*(model: Model.Model) {
       const downloads = asked === "deny" || asked === "none"
         ? Option.none<string>()
         : typeof asked === "object"
-        ? Option.some(asked.directory)
+        ? Option.some(directory ?? asked.directory)
         : Option.isNone(runtime.fileSystem)
         ? Option.none<string>()
         : Option.some(
@@ -878,7 +885,7 @@ export const make = Effect.fnUntraced(function*(model: Model.Model) {
             certificateProxy,
             acceptInsecureCerts: options?.acceptInsecureCerts ?? false,
             reclaimable,
-            focusEmulated: options?.focus === "emulated",
+            focusEmulated: focus === "emulated",
             // A viewport without a scale declares the default of 1; with no viewport, the context takes the scale of a
             // viewport for every context
             deviceScaleFactor: options?.emulation?.viewport === undefined
@@ -1001,8 +1008,8 @@ export const make = Effect.fnUntraced(function*(model: Model.Model) {
         ? { path: downloads.value, temporary: asked === "temporary" }
         : undefined
       // The options that are declarations, held for the context's life, before its first page
-      if (options?.emulation !== undefined || options?.focus === "emulated" || options?.bypassCSP === true) {
-        const fields = Emulation.fields(options.emulation ?? {}, !(mode !== undefined && "context" in mode))
+      if (options?.emulation !== undefined || focus === "emulated" || options?.bypassCSP === true) {
+        const fields = Emulation.fields(options?.emulation ?? {}, !(mode !== undefined && "context" in mode))
         if (!Array.isArray(fields)) {
           return yield* Effect.fail(contextError(operation, fields as Reason.InvalidInput, id))
         }
@@ -1010,10 +1017,10 @@ export const make = Effect.fnUntraced(function*(model: Model.Model) {
           { runtime, scope, operation, retiring: () => retiring },
           [
             ...fields,
-            ...(options.focus === "emulated"
+            ...(focus === "emulated"
               ? [{ capability: "emulation.focus", override: { _tag: "FocusEmulation", enabled: true } } as const]
               : []),
-            ...(options.bypassCSP === true
+            ...(options?.bypassCSP === true
               ? [{ capability: "bypassCSP", override: { _tag: "BypassCsp", enabled: true } } as const]
               : [])
           ],

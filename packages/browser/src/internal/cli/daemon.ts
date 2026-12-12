@@ -1868,9 +1868,10 @@ const serve = Effect.fnUntraced(
       Effect.mapError(failedWith)
     )
     const instance = Context.get(services, Browser.Browser)
-    // Every page of the session keeps rendering while another is in front, as a person's would: focus is
-    // emulated where the backend can, and Firefox opens new pages as windows (QUIRKS.md, Q19 and Q71)
-    const focus = ExportTest.focusFor(browser)
+    // The context takes the backend's own focus, as the exported test's does: emulated on Chromium, which opens its
+    // pages as tabs that keep rendering behind one another; the system's on Firefox, which opens them as windows,
+    // and on stock WebKit, whose emulation holds only where no window manager takes focus (QUIRKS.md, Q19 and Q71)
+    const focus = browser.backend === "chromium" ? "emulated" : "system"
     const capabilities = yield* instance.capabilities
     const reportsDownloads = capabilities.entries.every((entry) =>
       entry.name !== "downloads" || entry.status !== "unsupported"
@@ -1887,7 +1888,6 @@ const serve = Effect.fnUntraced(
     }
     const context = yield* (inspector ? instance.defaultContext.control : instance.newContext({
       ...Option.match(initial, { onNone: () => ({}), onSome: (storageState) => ({ storageState }) }),
-      focus,
       ...(viewport === undefined ? {} : { emulation: { viewport } }),
       // The session's own directory, which strider stop --keep keeps
       downloads: reportsDownloads ? { directory: paths.downloads } : undefined

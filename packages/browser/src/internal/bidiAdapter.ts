@@ -97,7 +97,7 @@ export const capabilities = (
         "a loopback proxy per context, which forwards plain HTTP unchanged; needs a launched Firefox; not with proxy"
       ]),
       entry("userContexts.proxy", "supported", [
-        "http, socks5 and socks4 endpoints for HTTP, HTTPS and WebSocket destinations; .domain bypass matches subdomains only; loopback stays direct, link-local goes through the proxy"
+        "http, socks5 and socks4 endpoints for HTTP, HTTPS and WebSocket destinations; .domain bypass matches subdomains only; loopback and link-local go through the proxy, except loopback on an attached Firefox whose profile doesn't set network.proxy.allow_hijacking_localhost"
       ]),
       entry("userContexts.proxy.socks4", "supported", ["names are resolved at the proxy (SOCKS4a)"]),
       entry("userContexts.proxy.https", "unsupported", ["BiDi proxy settings have no TLS connection to the proxy"]),
@@ -581,6 +581,7 @@ export const connect: (
       info,
       capabilities: capabilitySet,
       pauseScope: "context",
+      defaultFocus: "system",
       closing: Kit.closing(state),
       closeBrowser: () =>
         Kit.closeBrowser(

@@ -44,7 +44,6 @@ import * as Launch from "./launch.ts"
 import * as Link from "./link.ts"
 import * as Operation from "./operation.ts"
 import * as ProtocolClient from "./protocolClient.ts"
-import * as Proxy from "./proxy.ts"
 import * as Envelope from "./webkitEnvelope.ts"
 import * as InspectorSocket from "./webkitInspectorSocket.ts"
 import * as WebKitWire from "./webkitWire.ts"
@@ -378,9 +377,11 @@ const spawnProcess = Effect.fnUntraced(function*(
           WEBKIT_INSPECTOR_SERVER: `127.0.0.1:${port}`,
           GDK_SCALE: String(launchScale(options)),
           ...(options.proxy === undefined ? {} : proxyEnvironment(options.proxy)),
+          // The browser reaches its own inspector server through GLib's proxy resolver, so that one address stays
+          // direct; every other loopback destination goes through the proxy
           ...(options.proxy === undefined ? {} : {
-            no_proxy: [...Proxy.loopback, ...options.proxy.bypass].join(","),
-            NO_PROXY: [...Proxy.loopback, ...options.proxy.bypass].join(",")
+            no_proxy: [`127.0.0.1:${port}`, ...options.proxy.bypass].join(","),
+            NO_PROXY: [`127.0.0.1:${port}`, ...options.proxy.bypass].join(",")
           }),
           XDG_DATA_HOME: `${directory}/data`,
           XDG_CACHE_HOME: `${directory}/cache`,

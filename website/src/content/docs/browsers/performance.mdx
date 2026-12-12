@@ -32,8 +32,9 @@ const ChromiumLive = Chromium.layer({
 
 ## Focus
 
-On Chromium only the page in front has focus, and a page behind a popup stops rendering, so actions on it time out.
-`focus: "emulated"` makes every page of a context behave as if focused, so several can run at once:
+Under the system's focus, only the page in front has focus, and on Chromium a page behind a popup stops rendering, so
+actions on it time out. `focus: "emulated"` makes every page of a context behave as if focused, so several can run at
+once. It is the default for a context Strider creates on Chromium; elsewhere, ask for it:
 
 ```ts
 import { Browser, Expect } from "@usestrider/browser"
@@ -58,8 +59,9 @@ only on a display with no window manager, such as Xvfb; where a window manager t
 emulated pages, in any of its contexts, the page fails with [`Unsupported`](/docs/browsers/choosing#checking-capabilities). Firefox, and a WebKit
 Strider attaches to, refuse it with `Unsupported`, and keep rendering a page behind a popup without it.
 
-On Chromium, `focus: "emulated"` also opens each page you create as a tab instead of a window of its own. Creating twenty
-pages in one context, using them and closing the context took 44% less time that way.
+On Chromium, `focus: "emulated"` also opens each page you create as a tab instead of a window of its own, as
+`focus: "system"` does. Creating twenty pages in one context, using them and closing the context took 44% less time
+that way.
 
 ## Launch profiles
 
