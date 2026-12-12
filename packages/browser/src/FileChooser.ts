@@ -307,6 +307,19 @@ export const handle = <E, R>(
  * to the browser, or that `document.open()` replaced, where the page's listener was added first; and a page or
  * frame that refused Strider's setup script.
  *
+ * **Example** (Choosing two photos)
+ *
+ * ```ts import.meta.vitest
+ * import { FileChooser, FileInput, Page } from "@usestrider/browser"
+ * import { Effect } from "effect"
+ *
+ * const addPhotos = Effect.fn("addPhotos")(function*(page: Page.Page) {
+ *   const photos = [FileInput.local("./front.jpg"), FileInput.local("./back.jpg")]
+ *   yield* FileChooser.handle(page, FileChooser.choose(photos))
+ *   yield* page.getByRole("button", { name: "Add photos" }).click()
+ * })
+ * ```
+ *
  * **Example** (Clearing a file input through its chooser)
  *
  * ```ts import.meta.vitest
