@@ -377,6 +377,7 @@ export const connect = (
       info: describe.info,
       capabilities: yield* SubscriptionRef.make(describe.capabilities),
       pauseScope: "browser",
+      defaultFocus: "system",
       closing: () => Effect.void,
       reportsDocumentOpen: false,
       writesJpeg: false,
