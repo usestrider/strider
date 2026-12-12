@@ -243,6 +243,9 @@ export const attachedCapabilities = (info: Browser.Info, video = false) => {
       entry("storageState.partitioned", "supported", [
         "stock WebKit keys a frame's storage by its top-level origin, port included: a state saved without one is restored at its site's default port"
       ]),
+      entry("storageState.partitioned.crossSiteAncestor", "unsupported", [
+        "stock WebKit keys a frame on its top-level site as first-party, whatever the frames above it"
+      ]),
       entry("permissions", "unsupported", [noPermissions]),
       entry("permissions.anyOrigin", "unsupported", [noPermissions]),
       ...[

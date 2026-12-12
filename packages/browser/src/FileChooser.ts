@@ -283,18 +283,18 @@ export const handle = <E, R>(
 /** Sets made files on a chooser's input, then lets the chooser go. */
 
 /**
- * A handler that selects `files`.
+ * A handler that selects `files`, or clears the input when `files` is empty.
  *
  * **Gotchas**
  *
  * A `Single` chooser given several files fails the handler with `InvalidInput`, so the chooser is canceled
- * rather than given the first file.
+ * rather than given the first file. Given none, it clears the input, as a `Multiple` chooser does.
  *
  * Launched local files use native paths, with `Path` needed only for relative paths, and may combine with
  * remote paths. Attached local files transfer through captured `FileSystem` and `Path` services and may combine
  * with bytes. Native paths and transferred files cannot be mixed. Transfer and reads share the handler's original
- * deadline; failures are reported and cancel the chooser. Transferred files and empty multiple selections need
- * the browser to identify the chooser input; otherwise the decision fails with `Unsupported`. See `FileInput.local`
+ * deadline; failures are reported and cancel the chooser. Transferred files and empty selections need the
+ * browser to identify the chooser input; otherwise the decision fails with `Unsupported`. See `FileInput.local`
  * for deployment caveats and the known stock WebKit native replacement limitation.
  *
  * On Chromium, a folder's files arrive once the browser has listed the folder, and the handler's decision learns
@@ -317,6 +317,19 @@ export const handle = <E, R>(
  *   const photos = [FileInput.local("./front.jpg"), FileInput.local("./back.jpg")]
  *   yield* FileChooser.handle(page, FileChooser.choose(photos))
  *   yield* page.getByRole("button", { name: "Add photos" }).click()
+ * })
+ * ```
+ *
+ * **Example** (Clearing a file input through its chooser)
+ *
+ * ```ts import.meta.vitest
+ * import { FileChooser, Page } from "@usestrider/browser"
+ * import { Effect } from "effect"
+ *
+ * const removeAvatar = Effect.fn("removeAvatar")(function*(page: Page.Page) {
+ *   // The avatar input takes one file; choosing none empties it
+ *   yield* FileChooser.handle(page, FileChooser.choose([]))
+ *   yield* page.getByRole("button", { name: "Change avatar" }).click()
  * })
  * ```
  *

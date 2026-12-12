@@ -233,7 +233,7 @@ const makeContext = (
     cookies: Storage.cookieJar(runtime, entry.id, StorageStates.cookieRecorder(entry)),
     setStorageState: (state) =>
       StorageStates.replaceState(runtime, context, entry, state, { recovered: access.recovered }),
-    exportStorageState: StorageStates.exportState(runtime, entry.id),
+    exportStorageState: Effect.suspend(() => StorageStates.exportState(runtime, context, entry)),
     clock: Clock.make({
       runtime,
       scope: declared,
@@ -546,6 +546,8 @@ export const make = Effect.fnUntraced(function*(model: Model.Model) {
       const created = contexts.get(entry.id)
       if (created !== undefined) return created
       const grant = yield* Access.acquire("control", { _tag: "UserContext" })
+      // Its storage's history is recorded while any control of it lasts
+      yield* StorageStates.track(runtime, entry, { replaceable: false })
       const pages = new WeakMap<Model.PageEntry, Page.Page>()
       const context: UserContext.UserContext = makeContext(runtime, entry, {
         grant: Option.some(grant),
@@ -747,8 +749,9 @@ export const make = Effect.fnUntraced(function*(model: Model.Model) {
             operation,
             new StorageState.Incompatible({
               partitions,
-              hint: `${runtime.backend} can't set a cookie in these partitions (cookies.partitioned, or ` +
-                `cookies.partitioned.crossSiteAncestor for one with a cross-site ancestor)`
+              hint: `${runtime.backend} can't restore these partitions (cookies.partitioned, ` +
+                `cookies.partitioned.crossSiteAncestor for a cookie with a cross-site ancestor, or ` +
+                `storageState.partitioned.crossSiteAncestor for an origin partitioned on its own site)`
             }),
             id
           ))
@@ -912,7 +915,10 @@ export const make = Effect.fnUntraced(function*(model: Model.Model) {
       if (mode === undefined || !("context" in mode)) {
         model.removedWith(entry, ownerScope, () => committed() && !(reclaimable && Handoff.leavesOpen(ownerScope)))
       }
-      if (options?.storageStateTracking === true) yield* StorageStates.track(runtime, entry, options.storageState)
+      yield* StorageStates.track(runtime, entry, {
+        state: options?.storageState,
+        replaceable: options?.storageStateTracking === true
+      })
       const created = entry.id
       // Owned contexts decide dialogs no handler claims at once, and cancel file choosers no handler answers
       // (CONCEPTS.md §5)

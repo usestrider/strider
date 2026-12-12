@@ -182,6 +182,7 @@ export const capabilities = (
         "opaque partition reachability across surviving descendants and workers is not established; replacement conservatively refuses for the context lifetime"
       ]),
       entry("storageState.partitioned", "supported"),
+      entry("storageState.partitioned.crossSiteAncestor", "supported"),
       entry("popups.opener", "supported"),
       entry("network.responseBody.terminalRedirect", "unsupported", [
         "Firefox does not answer network.getData for a terminal response with status 301, 302, 303, 307, or 308 without a Location header"

@@ -62,28 +62,39 @@ for the DOM to stay quiet. The agent digest's boundaries are calls, not time, an
 DOM changed is an explicit `snapshot.diff`. Evidence supports recovery, but it never proves the business action
 happened: a fully acknowledged gesture doesn't show the application acted on it.
 
-**The library changes nothing the caller didn't ask for.** Contexts don't emulate focus by default
-(`UserContext.Options.focus` is `"system"`), because every page would then report focus and visibility it doesn't
-have. The library doesn't bring a page to the front before acting, because that changes which page is in front
-without the caller asking. A page that can't render says so (`NoRenderingOpportunity`) and names the two remedies.
-The default has a cost on Chromium: it opens each page it creates in a window of its own, so a page in the
-background still renders, and creating and closing windows is slower than tabs. The twenty-page scenario (one
-context, twenty pages created, navigated and clicked, then closed) takes about 1.5 times Playwright's time on the
-default path, mostly for this (the measurements are in `packages/scenarios/BENCHMARKS.md`). That stays: the alternative, tabs with emulated
-focus by default as Playwright does, changes what every page sees of focus and visibility without being asked.
-`focus: "emulated"` opens the pages the library creates as tabs on Chromium, so a suite that doesn't depend on focus
-takes the fast path by asking for it; the context holds focus emulation for its whole life, which is what keeps a tab
+**The library changes nothing the caller didn't ask for.** The library doesn't bring a page to the front before
+acting, because that changes which page is in front without the caller asking. A page that can't render says so
+(`NoRenderingOpportunity`) and names the remedies. What focus a context's pages have is the backend's default, the
+behavior closest to Playwright's that the browser can hold: on Chromium, contexts the library creates emulate focus
+(`UserContext.Options.focus` is `"emulated"`) and open the pages it creates as tabs; on Firefox and launched stock
+WebKit they keep the system's focus (`"system"`), with a window per page. An omitted `focus` means that default; an
+explicit `"emulated"` or `"system"` is strict, and fails with `Unsupported` where the backend can't hold it, so
+`"system"` stays one option away on Chromium, with a window per page. Every page the library creates starts focused,
+on every launched backend; on stock WebKit that is one `Automation.switchToBrowsingContext` as it is created, with no
+step to confirm it. An attached browser's existing pages are left as they are, and a context the library takes over
+rather than creates keeps the system's focus. The benefit is Playwright's behavior wherever the browser allows it:
+Playwright makes every page focused and visible on all three engines, and emulated Chromium tabs are focused and
+visible, render every frame, and keep their timers unthrottled, headless and headed, so a popup's opener keeps
+rendering and a suite runs many pages at once. Tabs are also cheaper than windows: the twenty-page scenario (one
+context, twenty pages created, navigated and clicked, then closed) takes about 0.85 times Playwright's time on
+Chromium's default, against 1.22 times with a window per page. The context holds focus emulation for its whole life, which is what keeps a tab
 behind another rendering, and a page-level setting can't turn it off there. Popups follow Chromium's own placement.
-Firefox's pages are windows too, since a background tab there renders about once a second, and building a window is
-the heaviest work its main process does while a new page's first commands wait on it. So a closed page's window is
-kept for the next page in any user context, which opens as a tab in front of a blank tab the adapter keeps there, in
-the default user context, and never reports. Idle windows outlive the context whose page closed, because tests and
-scripts make a context per case: a pool per context is empty when the next context's first page comes. The browser keeps at most two, which close with the browser,
-or as Strider disconnects from a browser it didn't launch, so a headed Firefox shows up to two blank windows. Rejected
-on Firefox: a tab per page, which leaves the pages behind it barely rendering; a pool per user context, for the reason
-above; a longer deadline for the calls that wait, which hides the wait.
-Rejected: tabs and emulated focus by default; choosing tabs from a focus declaration that can be released later;
-closing a context's pages concurrently, which saved nothing.
+Firefox's pages are windows, since a background tab there renders about once a second and reports itself hidden, and
+building a window is the heaviest work its main process does while a new page's first commands wait on it. So a
+closed page's window is kept for the next page in any user context, which opens as a tab in front of a blank tab the
+adapter keeps there, in the default user context, and never reports. Idle windows outlive the context whose page
+closed, because tests and scripts make a context per case: a pool per context is empty when the next context's first
+page comes. The browser keeps at most two, which close with the browser, or as Strider disconnects from a browser it
+didn't launch, so a headed Firefox shows up to two blank windows. Rejected on Firefox: a tab per page, which leaves
+the pages behind it barely rendering; a pool per user context, for the reason above; a longer deadline for the calls
+that wait, which hides the wait.
+Rejected: emulated focus on every backend, which stock Firefox can't hold (it can't give two windows focus, even with
+`focusmanager.testmode`) and launched WebKit under a window manager loses, since a later window takes focus and
+activating an earlier one doesn't restore it; system focus by default on Chromium, which reports the focus and
+visibility the browser gives but leaves a popup's opener rendering nothing and costs a window per page; a public
+option to choose tabs or windows in 1.0; tabs on Firefox and WebKit, whose background tabs render too seldom or not
+at all; choosing tabs from a focus declaration that can be released later; closing a context's pages concurrently,
+which saved nothing.
 
 **Nothing of the library's runs in a page's world unless the caller declared it, or the browser leaves no other way.**
 "Never a wrapper in the page." A page can see a wrapper, for example that `alert` isn't the browser's, and a script
@@ -531,7 +542,7 @@ gives back a session cookie. The browsers' defaults differ, so a caller who need
 names it. Rejected: keeping Lax as the default and also accepting an `Option` to ask for unset, which gives the
 field a second shape and makes a round trip pass the `Option` rather than the value `list` holds.
 
-**Checked and selected are independent states.** The seven supported ARIA checkable roles share checked parsing across reads, expectations, filters, actions, and snapshots. ARIA keywords `true`, `false`, `mixed`, and `undefined` are recognized ASCII case-insensitively, without trimming. `mixed` is false on radio, menuitemradio, and switch; on checkbox, menuitemcheckbox, option, and treeitem it matches neither boolean filter and reads false for boolean reads and actions. Absent, empty, undefined, and unrecognized values use the role default: unsupported checking on option/treeitem, false on the other five roles. Unsupported reads and check/uncheck fail with `WrongElement` before input. This invalid-token fallback is Strider policy, so malformed optional state cannot authorize a click; it does not claim browser accessibility parity. Snapshots mark checked for boolean true and `checked=mixed` for mixed. Keyword recognition follows HTML enumerated keyword matching without trimming; role-specific mixed behavior follows [WAI-ARIA checked](https://www.w3.org/TR/wai-aria-1.2/#aria-checked). Native checkbox/radio checked and indeterminate properties retain precedence; native options keep selected independent from checked. Rejected: accepting arbitrary nonempty optional state, which allows malformed markup to authorize input; mirroring Chromium's arbitrary-invalid-to-true accessibility mapping, which grants that input and is not evidence of cross-browser parity; treating mixed identically on all roles, which loses the two-state roles' false state; using selected as checked or suppressing checked snapshots on selectable roles, which conflates or hides independent states; one `mixed` snapshot marker whose meaning is read from the role, which loses a native indeterminate checkbox's checked state when its role is button. Snapshots mark `checked=mixed`, from the checked reader, and `pressed=mixed`, from the pressed reader, so ARIA patterns can state them; each comes from its own reader, and the role isn't used to tell them apart.
+**Checked and selected are independent states.** The seven supported ARIA checkable roles share checked parsing across reads, expectations, filters, actions, and snapshots. ARIA keywords `true`, `false`, `mixed`, and `undefined` are recognized ASCII case-insensitively, without trimming. `mixed` is false on radio, menuitemradio, and switch; on checkbox, menuitemcheckbox, option, and treeitem it matches neither boolean filter and reads false for boolean reads and actions. Absent, empty, undefined, and unrecognized values read false on all seven roles, as Playwright reads them, so `check` on an option or treeitem without `aria-checked` clicks it and then requires `aria-checked="true"`, failing with `StateUnchanged` when the page doesn't set it. Snapshots mark checked for boolean true and `checked=mixed` for mixed. Keyword recognition follows HTML enumerated keyword matching without trimming; role-specific mixed behavior follows [WAI-ARIA checked](https://www.w3.org/TR/wai-aria-1.2/#aria-checked). Native checkbox/radio checked and indeterminate properties retain precedence; native options keep selected independent from checked. Rejected: refusing check and uncheck on an option or treeitem without a valid `aria-checked` before input, which keeps a click from changing the selection of an item that only toggles `aria-selected` but blocks widgets that set `aria-checked` only once an item is checked, while the click-then-verify failure is loud either way; mirroring Chromium's arbitrary-invalid-to-true accessibility mapping, which reads malformed markup as checked and is not evidence of cross-browser parity; treating mixed identically on all roles, which loses the two-state roles' false state; using selected as checked or suppressing checked snapshots on selectable roles, which conflates or hides independent states; one `mixed` snapshot marker whose meaning is read from the role, which loses a native indeterminate checkbox's checked state when its role is button. Snapshots mark `checked=mixed`, from the checked reader, and `pressed=mixed`, from the pressed reader, so ARIA patterns can state them; each comes from its own reader, and the role isn't used to tell them apart.
 
 **Checking a label prefers its own checked state and clicks the label.** `check` and `uncheck` read the
 selected element's own checked state first, preserving ARIA checkable labels even when an associated control has
@@ -1955,12 +1966,18 @@ than falling back to the script silently, since the script is visible to the pag
 doesn't reach.
 ## Existing-context storage replacement
 
-Replacement requires creation-time tracking and preserves live pages. Native protocols cannot enumerate closed
-origins across backends, so only opted-in contexts retain history, following [Pay for what you use](#pay-for-what-you-use).
-Untracked contexts have only context-local dispatch checks. Replacement refuses live authenticator handles and
-unreproducible histories, and clears origins before cookies. Running writers and open storage handles can cause typed partial failure;
-pending deletions cannot be cancelled. Always-on history, context replacement, silent merging, and atomic rollback
-were rejected.
+Native protocols cannot enumerate closed origins across backends, so every context the connection controls records
+the origins its documents commit at, with their ancestors, and those of the state imported into it: from creation for
+a context it creates, from when control begins for any other. `exportStorageState` reads every recorded origin, an
+origin no document has open from a page whose documents routes fulfill, and leaves out an origin that holds nothing,
+as Playwright does; reading only open documents exported an imported state as empty and dropped an origin a login
+navigated away from while keeping its cookies, which breaks saving a login. History was first kept only for contexts
+that opted in, under [Pay for what you use](#pay-for-what-you-use); that was reversed because the export needs it in
+every context, and recording an origin costs a map entry. Replacement still requires creation-time
+`storageStateTracking` and preserves live pages. Replacement refuses live authenticator handles and unreproducible
+histories, and clears origins before cookies. Running writers and open storage handles can cause typed partial
+failure; pending deletions cannot be cancelled. Exporting only open documents' origins, context replacement, silent
+merging, and atomic rollback were rejected.
 
 ## Origin-private files in storage state
 

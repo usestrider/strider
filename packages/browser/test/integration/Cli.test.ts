@@ -652,11 +652,12 @@ describe("strider", () => {
                   assert.notInclude(result.out, "private-labeled")
                   assert.notInclude(result.out, "private-explicit")
                 }
+                // The label holds its text, so its generic node is the nearest ref for that text, beside the field it names
                 for (
                   const [query, extra, expected] of [
                     ["password", ["--exact"], 2],
                     ["Password", ["--exact"], 0],
-                    ["Account password", ["--exact"], 1],
+                    ["Account password", ["--exact"], 2],
                     ["password", ["--role", "textbox"], 0],
                     ["password", ["--role", "editable"], 2],
                     ["private-unlabeled", [], 0],
@@ -671,7 +672,7 @@ describe("strider", () => {
                 const matches = JSON.parse(found.out).outcome.value as ReadonlyArray<unknown>
                 assert.strictEqual(
                   matches.length,
-                  2,
+                  3,
                   JSON.stringify({ snapshot: snapshot.out, all: all.out, found: found.out, labeled: labeled.out })
                 )
               } finally {

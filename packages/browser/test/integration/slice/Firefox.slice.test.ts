@@ -35,6 +35,7 @@ import { serviceWorkers } from "./serviceWorkers.ts"
 import { sharedContextChecks } from "./sharedContextChecks.ts"
 import { slice } from "./slice.ts"
 import { stalledReadProbes } from "./stalledReadProbes.ts"
+import { storageExport } from "./storageExport.ts"
 import { storageReplacement } from "./storageReplacement.ts"
 import { styleTags } from "./styleTags.ts"
 import { tooling } from "./tooling.ts"
@@ -79,6 +80,7 @@ locatorHandlers("Firefox", backend)
 requestBodies("Firefox", backend)
 requestTiming("Firefox", backend)
 
+storageExport("Firefox", backend)
 storageReplacement("Firefox", backend)
 requestSizes("Firefox", backend)
 repeatedHeaders("Firefox", backend)
