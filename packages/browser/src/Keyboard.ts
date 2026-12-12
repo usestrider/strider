@@ -70,7 +70,8 @@ export const Key = Schema.String.pipe(Schema.brand("~@usestrider/browser/Keyboar
  * - On Firefox, `"NumpadEnter"` reports its `location` as left (1), as WebDriver's own key table places it.
  * - Firefox and WebKit can't hold both sides of a modifier: a hold or press of `"ShiftRight"` while `"ShiftLeft"` is
  *   held or asked for as a modifier (`{ modifiers: ["Shift"] }`), or the reverse, fails with `Unsupported`
- *   (`input.modifierSides`) before anything is sent.
+ *   (`input.modifierSides`) before anything is sent. A press given `modifiers` releases the held modifier keys its
+ *   list leaves out first, so `"ShiftRight"` with `{ modifiers: [] }` while `"ShiftLeft"` is held is sent.
  *
  * **Example** (Steering with the keys a game reads by place)
  *
@@ -278,6 +279,13 @@ export interface Keyboard {
   /**
    * Holds a key down until the returned handle is released or its scope closes. Input sent meanwhile carries it,
    * so a click while Shift is held is a Shift-click.
+   *
+   * **Gotchas**
+   *
+   * A gesture given `modifiers` carries exactly those: a held modifier key its list leaves out is released before
+   * the gesture and pressed again after, so `{ modifiers: [] }` makes a plain click while Shift is held. Holding
+   * one side of a modifier while its other side is held fails with `Unsupported` on Firefox and WebKit
+   * (`input.modifierSides`); a gesture whose `modifiers` leave the held side out isn't refused.
    *
    * **Example** (Selecting several options with Shift held)
    *
