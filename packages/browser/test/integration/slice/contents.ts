@@ -3727,30 +3727,41 @@ export const contents = (
           }))
         }), timeout)
 
-      it.effect("stitches a frame's tree under its iframe, with refs that act in it", () =>
-        Effect.gen(function*() {
-          const { crossSite, origin } = yield* site
-          yield* Effect.scoped(Effect.gen(function*() {
-            const page = yield* SharedContext.newPage
-            yield* page.goto(fixtureUrl(
-              origin,
-              `<h1>Outer</h1><iframe id="cross" title="Payment" src="${
-                fixtureUrl(crossSite, counter("Inner"))
-              }"></iframe>`
-            ))
-            yield* page.frame(page.locator("#cross")).getByRole("heading").pipe(Expect.toHaveText("Inner"))
-            const snapshot = yield* page.snapshot()
-            assert.match(
-              snapshot.text,
-              /- iframe "Payment" \[ref=e\d+\]:\n {4}- heading "Inner" \[level=1\] \[ref=f1e\d+\]\n {4}- button "Add" \[ref=f1e\d+\]/
-            )
-            const add = [...snapshot.refs].find(([ref, node]) =>
-              ref.startsWith("f1") && node.role.role === "button"
-            )!
-            yield* snapshot.ref(add[0]).click()
-            yield* page.frame(page.locator("#cross")).locator("#count").pipe(Expect.toHaveText("1"))
-          }))
-        }), timeout)
+      it.effect(
+        "stitches a frame's tree under its iframe, with refs that act in it, and stops at it with frames off",
+        () =>
+          Effect.gen(function*() {
+            const { crossSite, origin } = yield* site
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              yield* page.goto(fixtureUrl(
+                origin,
+                `<h1>Outer</h1><iframe id="cross" title="Payment" src="${
+                  fixtureUrl(crossSite, counter("Inner"))
+                }"></iframe>`
+              ))
+              yield* page.frame(page.locator("#cross")).getByRole("heading").pipe(Expect.toHaveText("Inner"))
+              const snapshot = yield* page.snapshot()
+              assert.match(
+                snapshot.text,
+                /- iframe "Payment" \[ref=e\d+\]:\n {4}- heading "Inner" \[level=1\] \[ref=f1e\d+\]\n {4}- button "Add" \[ref=f1e\d+\]/
+              )
+              const add = [...snapshot.refs].find(([ref, node]) =>
+                ref.startsWith("f1") && node.role.role === "button"
+              )!
+              yield* snapshot.ref(add[0]).click()
+              yield* page.frame(page.locator("#cross")).locator("#count").pipe(Expect.toHaveText("1"))
+              // With frames off, the snapshot stops at the iframe: it keeps its ref and has no children
+              const single = yield* page.snapshot({ frames: false })
+              assert.match(single.text, /- iframe "Payment" (\[focused\] )?\[ref=e\d+\]$/m)
+              assert.notInclude(single.text, "Inner")
+              assert.isFalse([...single.refs.keys()].some((ref) =>
+                ref.startsWith("f")
+              ))
+            }))
+          }),
+        timeout
+      )
 
       it.effect("matches structure with toMatchAria, waiting in the page (call site 16)", () =>
         Effect.gen(function*() {
@@ -3854,8 +3865,7 @@ export const contents = (
             const page = yield* SharedContext.newPage
             yield* page.goto(fixtureUrl(origin, todos), { waitUntil: "load" })
             yield* page.evaluateInMainWorld(() => {
-              setTimeout(() =>
-                document.querySelector("h1")!.remove(), 300)
+              setTimeout(() => document.querySelector("h1")!.remove(), 300)
             })
             yield* page.pipe(Expect.toMatchAria(
               AriaPattern.anywhere(AriaPattern.including(AriaPattern.node("heading", "todos", AriaPattern.unchecked))),
@@ -5167,9 +5177,7 @@ export const contents = (
               Deferred.succeed(ready, undefined).pipe(Effect.andThen(Effect.never))
             )
             yield* Effect.addFinalizer(() =>
-              Effect.sync(() =>
-                hook.mockRestore()
-              )
+              Effect.sync(() => hook.mockRestore())
             )
             const pending = yield* page.screenshot().pipe(Effect.forkChild)
             yield* Deferred.await(ready)
@@ -5251,7 +5259,9 @@ export const contents = (
             const hook = vi.spyOn(adapter, "screenshot").mockImplementation(() =>
               Deferred.succeed(ready, undefined).pipe(Effect.andThen(Effect.never))
             )
-            yield* Effect.addFinalizer(() => Effect.sync(() => hook.mockRestore()))
+            yield* Effect.addFinalizer(() =>
+              Effect.sync(() => hook.mockRestore())
+            )
             const pending = yield* page.screenshot().pipe(Effect.forkChild)
             yield* Deferred.await(ready)
             yield* page.locator("#second").focus()
@@ -5864,9 +5874,7 @@ export const contents = (
             assert.deepStrictEqual(names(yield* jar.listFor(crossSite)), ["other"])
             yield* page.reload()
             assert.include(
-              yield* page.evaluateInMainWorld(() =>
-                document.cookie
-              ),
+              yield* page.evaluateInMainWorld(() => document.cookie),
               "plain=1"
             )
             assert.include(
@@ -5974,7 +5982,9 @@ export const contents = (
             // Where a context's list is the cookies its pages are sent (QUIRKS.md, Q225), this page is sent all four
             yield* page.goto(`${origin}/app/page`)
             const names = Effect.map(jar.list, (cookies) =>
-              cookies.map((cookie) => cookie.name).sort())
+              cookies.map((cookie) =>
+                cookie.name
+              ).sort())
             assert.deepStrictEqual(yield* names, ["keep", "pref_a", "pref_b", "scoped"])
             yield* jar.remove({ name: /^pref_/g })
             assert.deepStrictEqual(yield* names, ["keep", "scoped"])
@@ -6017,9 +6027,9 @@ export const contents = (
               })
               yield* jar.remove({ name: "chip", partitionKey: news })
               const values = Effect.map(jar.list, (cookies) =>
-                cookies.filter((cookie) =>
-                  cookie.name !== "keep"
-                ).map((cookie) => Redacted.value(cookie.value))
+                cookies.filter((cookie) => cookie.name !== "keep").map((cookie) =>
+                  Redacted.value(cookie.value)
+                )
                   .sort())
               assert.deepStrictEqual(yield* values, ["1", "unpartitioned"])
               // With no partition, a remove reaches every one
@@ -6540,9 +6550,7 @@ document.getElementById("form").addEventListener("submit", (event) => {
             )
             if (yield* supports("isolatedWorlds")) {
               assert.strictEqual(
-                yield* frame.evaluate(() =>
-                  Reflect.get(window, "innerGlobal") ?? null
-                ),
+                yield* frame.evaluate(() => Reflect.get(window, "innerGlobal") ?? null),
                 null
               )
               assert.strictEqual(

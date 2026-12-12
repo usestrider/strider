@@ -3,7 +3,8 @@
  *
  * Routes, dialog and file-chooser handlers, init scripts, emulation, permission grants and denials, and page clocks are all
  * declarations. Each needs a `Scope`, returns a handle whose `remove` is safe to call more than once, and is undone
- * when its scope closes. Removing one early leaves nothing for the scope to undo.
+ * when its scope closes. Removing one early leaves nothing for the scope to undo, except a route whose handler is
+ * still running: it stops matching at once, and its scope ends it once that handler has decided.
  *
  * @stability unstable
  * @since 0.1.0
@@ -25,7 +26,8 @@ import type * as Watchable from "./Watchable.ts"
  */
 export interface Registration {
   /**
-   * Removes the declaration early. Running it again does nothing, and neither does closing the scope.
+   * Removes the declaration early. Running it again does nothing, and neither does closing the scope, except for a
+   * route whose handler is still running, which closing the scope interrupts.
    *
    * **Example** (Going back online after the first load)
    *

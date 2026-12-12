@@ -1718,6 +1718,19 @@ A snapshot's `depth` counts text runs as nodes, but a node at the last level kee
 A route is in force for requests that start after its declaration returns. On Chromium, requests already underway without response interception may miss a later response route; existing response pauses select the current routes by precedence. On Chromium, a route added while a dialog is open, on a page with no route yet, can miss the request the page's script starts as that dialog returns (Chromium's request interception, below). This follows the browser's selection of interception stages at request start while keeping later handler selection current. Requiring retroactive response interception was rejected because it would require pausing responses from the start even without response routes.
 
 
+## Removing a route lets its running handlers decide
+
+`remove` on a route stops it claiming new requests, and a handler already running finishes within its budget, its
+decision applied as if the route were still there, so a `fallthrough` reaches the routes below; the route's
+interception ends once the requests it claimed are decided, as a route bounded by `times` already ended. Closing the
+scope a route was registered in still interrupts what runs in it, and an interrupted handler's request falls through
+to the routes below without a log, as if the route had never matched. Removal is the user's own act on a request in
+flight, and Playwright's `unroute` lets the handler finish; the routes below are still in force, so a request should
+not skip them. A handler that interrupts itself while its scope is open keeps the default, `continue`. Rejected:
+interrupting on removal, which cut the handler off mid-decision, so the request took the default and went to the
+network without asking the routes below, still in force; and continuing the request when its handler is interrupted
+by a scope closing, which skips those routes the same way.
+
 ## Pay for what you use
 
 Optional browser features do work only when requested, within the owning context or operation. Contexts that
