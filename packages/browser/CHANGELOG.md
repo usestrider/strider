@@ -1,8 +1,10 @@
 # @usestrider/browser
 
+Before 1.0, each minor release may change behavior. Code that must be edited is listed only under Breaking API changes.
+
 ## 0.19.0
 
-### Breaking changes
+### Behavior changes
 
 - **An endpoint's path and query are kept in the URLs asked under it** (#586), so a browser served under a path prefix by a proxy or gateway can be reached. `Chromium.layerConnect` and `strider --attach` ask an HTTP endpoint such as `http://host:9222/browser?token=t` at `/browser/json/version?token=t`, where they asked `/json/version` and dropped the query; `WebKit.layerAttach` reads its page list and opens each page's WebSocket under the endpoint's path and with its query; and `Firefox.layerConnect` and `strider --attach` keep the query of a WebSocket endpoint with no path when they add `/session`. An HTTP endpoint given with a path that used to be ignored, such as `http://127.0.0.1:9222/json/version`, is now asked under that path and fails: pass the browser's origin (`http://127.0.0.1:9222`) or its WebSocket URL instead.
 - **On Chromium, a proxy carries link-local destinations** (#589), such as `http://169.254.3.4/`, whether it was given to a context or to a launch's default context. Chromium's implicit bypass rules sent them direct; Strider now lifts those rules with `<-loopback>` and lists loopback explicitly (`localhost` and its subdomains, with or without a trailing dot, `127.0.0.0/8`, and `[::1]`), so loopback still connects directly. A link-local request from a proxied Chromium context now goes through the proxy and fails if the proxy can't reach it. To keep one direct, list its address in `proxy.bypass`, such as `169.254.169.254`.
@@ -37,7 +39,7 @@
 
 ## 0.18.0
 
-### Breaking changes
+### Behavior changes
 
 - **`selectOption` on a `<select>` without `multiple` selects the first matching option** (#558), in document order, where it kept the last. An empty list of choices leaves the select with no option selected (`selectedIndex` -1), where the browser selected its first option again although the action gave `[]`.
 - **`Expect.toBeFocused` passes for a shadow host whose shadow tree holds the focused element** (#559), as `document.activeElement` counts it, instead of only for the deepest focused element reachable through open shadow roots. So `not.toBeFocused` on such a host, which passed, now fails: where a test expected the host not to be focused while an element inside it was, expect that element to be focused instead.
@@ -79,7 +81,7 @@
 
 ## 0.17.0
 
-### Breaking changes
+### Behavior changes
 
 - **A `color` or `range` input with the `readonly` attribute is editable** (#544), since HTML applies `readonly` only to textareas and to text-like, number, and date and time inputs. `fill` sets such an input at once, where it waited until its deadline and failed with `ReadOnly`, and `isEditable` and `Expect.toBeEditable` find it editable, where `isEditable` returned `false`. A readonly text, number, or date input is still refused as before. To make a `color` or `range` input read as not editable, disable it.
 
@@ -93,7 +95,7 @@
 
 ## 0.16.0
 
-### Breaking changes
+### Behavior changes
 
 - **Chromium launches without its startup window** (#540): `Chromium.LaunchOptions` gains `startupWindow`, `false` by default, so a launch passes `--no-startup-window` and starts with no page. `browser.defaultContext.pages` is empty at launch, and the default context's session cookies are cleared when its last page closes while the browser runs. Open a first page with `Browser.newPage`, or launch with `startupWindow: true` to open the first tab in the default context as before. `startupWindow: true` with `--no-startup-window` in `args` fails with `InvalidInput` before the browser starts. The `strider` command keeps the first tab.
 - **On Chromium, a navigation whose HTTP authentication challenge no route answers fails** (#536), with `net::ERR_INVALID_AUTH_CREDENTIALS`, where it committed at the server's `401`. The new `UserContext.Options.cancelChallenges` cancels a challenge no route answers, so the page gets the server's response. It defaults to `true` on Firefox and `false` on Chromium, where it keeps request interception on for every document the context loads, and it fails with `Unsupported` on stock WebKit (`network.challenges`). Pass `cancelChallenges: true` to keep Chromium's old behavior. A reclaimed context keeps the setting it was claimed with, unless the reclaim sets it.
@@ -119,12 +121,11 @@
 
 ## 0.15.0
 
-### Breaking changes
+### Breaking API changes
 
 - **A console message carries the `console` method the page called** (#425): `ConsoleMessage.Source`'s `Page` case has a required `method`, a `ConsoleMessage.Method` named as the Console Standard names it (`log`, `warn`, `dir`, `trace`, `group`, `groupEnd`, `count`, `timeLog`, `timeEnd`, and the rest). `level` keeps its five values and stays the one the browser reports. Code that builds a `Page` source must now give its `method`. Where a browser reports two methods alike, or sends no message, the new `console.method` capability is `partial` and says how: Chromium's `timeLog` reads as `log`, stock WebKit's `timeLog` reads as `timeEnd` and its `count` as `debug`, Firefox sends nothing for `groupEnd` or `clear`, and a missing timer or counter reads as `warn` on Chromium, as a missing counter does on stock WebKit.
 - **A console message carries the browser's timestamp** (#413): `ConsoleMessage.timestamp` is when the browser logged the message, by its wall clock, as a `DateTime.Utc` to the millisecond, on Chromium, Firefox, and stock WebKit. `at`, Strider's monotonic instant of receipt, is unchanged. A message stock WebKit reports as a repeat of the one before it has the time it was logged again. The field is required, so code that constructs a `ConsoleMessage`, as a test fixture might, must give one, and a console history encoded before this release no longer decodes.
 - **Console messages and uncaught exceptions say where they came from** (#457). `ConsoleMessage` gains `stackTrace`, the stack the message was written from as `ConsoleMessage.StackFrame`s (function name, URL, 1-based line and column, `0` where the browser doesn't know one, and script id), and `frame`, the id of the frame whose document wrote it, which compares with `Frame.id` and is `none` for a worker's message. `ConsoleMessage.SourceLocation` gains `scriptId`, and `UncaughtException` gains `stackTrace` and `location`, which for a script that doesn't parse is the script's URL and line. Frames of code run by `eval` that names no source URL have no URL. Firefox sends no script ids (`console.scriptIds`) and no location for a syntax error (`exceptions.location`). Stock WebKit names no frame for a console message, so `frame` is always `none` there. On Firefox, a frame's messages have no `frame` while it has a dedicated worker running, since Firefox sends the worker's messages as the frame's (`console.frame`). Constructing a `ConsoleMessage`, an `UncaughtException`, or a `SourceLocation` directly now needs the new fields.
-- **A console message's `text` previews objects** (#420) as the browser's developer tools print them, on every backend: `console.log([1, 2, 3], {a: 1}, window)` reads `[1, 2, 3] {a: 1} Window`, where it read `Array(3) Object Window` on Chromium, `Array Object Window` on WebKit, and `Array(3) Object(1) window` on Firefox. Code that matched the old text, such as a filter on `Object`, needs the preview instead.
 - **Every `PageNavigation` names its page** (#412) in a required `page`, the id of the page the navigation happened in; for a page's own navigation it is the same as `frame`. Code that builds or decodes `PageNavigation` values has to give it.
 - **A `Dialog.BeforeUnload` has a `message`** (#483), the text the browser reports for the prompt: empty on Chromium, and Firefox's fixed sentence. It is the browser's own text, not the one a page's `beforeunload` listener sets. A `Dialog.BeforeUnload` built or decoded without `message` no longer matches `Dialog.Dialog`, and neither do the `BeforeUnload` entries of dialog histories saved with `Subscription.History(Dialog.Dialog)`: add `message: ""` to such values.
 - **A response carries the server's address and its TLS details** (#423): `NetworkResponse` has `serverAddress`, the IP address and port of the server that answered, and `securityDetails`, an HTTPS response's TLS protocol, certificate subject, issuer, and validity, each an `Option`. `securityDetails` is `None` for plain HTTP. Chromium reports both with each response; WebKit reports the certificate without its issuer, and the address and TLS version only as the response ends; Firefox reports neither. HAR entries now write `serverIPAddress`, `_serverPort`, and `_securityDetails`, leaving out what the browser didn't report. Both fields are required: code that builds a `NetworkResponse` itself, or decodes one encoded before this release, supplies them, as `Option.none()` when they aren't known.
@@ -134,15 +135,19 @@
 - **`Locator.StrictViolation` has a required `count`** (#422), the total number of matches, which its message states; `candidates` describes the first ten. Code that constructs a `StrictViolation` must pass `count`. Its `.filter({ visible: true })` suggestion now appears only when exactly one of all the matches is visible, not one of the ten described.
 - **`page.readHtml` is called as a function** (#486), since it takes options now: `yield* page.readHtml` becomes `yield* page.readHtml()`. `Locator.readHtml` is unchanged.
 - **`Expect.withChecks` replaces `Expect.withCheckInterval`** (#440). It sets when `Expect.that` checks a subject that isn't a `Watchable` again, and when `toHaveJSProperty` reads its property again: `Expect.Checks.animationFrame(page)` after each of the page's animation frames, `Expect.Checks.mutation(page)` after each DOM mutation of the page and only then, or `Expect.Checks.interval(duration)`, every 100 ms unless set. Every strategy ends at the expectation's deadline, including on a page that renders no frames. Replace `Expect.withCheckInterval("250 millis")` with `Expect.withChecks(Expect.Checks.interval("250 millis"))`; nothing replaces reading or providing `Expect.CheckInterval`. An interval that isn't positive and finite now fails with `ExpectError` and `InvalidInput` when the expectation runs, where zero re-checked back to back and a negative interval counted as zero.
-- **The accessible-text expectations fold case the same way in every locale** (#424): with `ignoreCase`, `toHaveAccessibleName`, `toHaveAccessibleDescription`, and `toHaveAccessibleErrorMessage` no longer use the browser's locale to fold case. In a locale with its own casing rules, such as Turkish, where `I` lowercases to `ı`, they can pass or fail differently than before.
-- **An expectation whose deadline passes while locator handlers run fails with `ExpectationFailed`** (#497), with its observations, as it does without handlers, where it failed with `Timeout`: for example, `Expect.toSatisfy` with a handler whose callback was still running at the expectation's deadline. A callback that runs out of a shorter deadline of its own still ends the expectation with that `Timeout`, unwrapped. Code that caught `Timeout` from an expectation in that case catches `ExpectationFailed` instead.
-- **Snapshots and `Expect.toMatchAria` follow `aria-owns`** (#488): an element another names in `aria-owns` appears under its owner, after the owner's own children, instead of where it is in the document. The first element in the document to name it owns it, its ids resolve in the owner's own document or shadow root, an element can't own itself or an element above it by its parents, its owners, or any mix of the two, and an owned element stays out of the tree when where it is hides it, as under an `aria-hidden` ancestor. A locator's snapshot includes the elements its subtree owns and leaves out one inside it that an element outside owns. A `toMatchAria` pattern that expected an owned element where it is in the document needs it moved under its owner.
 - **`PageClock.WrongMode` is removed** (#452), with its place in `PageClockErrorReason`, since every clock operation now accepts every mode. Code that matches it, such as `Effect.catchReason("PageClockError", "WrongMode", …)`, no longer compiles and can drop that branch.
 - **The launch layers can fail with the default context's errors** (#429): Chromium's, Firefox's, and WebKit's launch layers now fail with `BrowserError | UserContextError | Deadline.Timeout` instead of `BrowserError` alone, since setting up the default context can fail. Code that names their error type needs the wider one.
 - **`BrowserError` has two new reasons, and attaching over HTTP honors the proxy variables** (#445). `Unsupported` and `BackendFailure` are for a `browser.close` that fails, so an exhaustive match on the reason needs cases for both. `Chromium.layerConnect` and `strider attach` now look up an HTTP endpoint's WebSocket through the proxy that `HTTP_PROXY` or `HTTPS_PROXY` names (or their lower-case forms), unless `NO_PROXY` lists the host; the WebSocket is still connected to directly. Where one is set, a local endpoint's `/json/version` is asked through the proxy too: add its host, such as `localhost` or `127.0.0.1`, to `NO_PROXY` to keep asking it directly.
+- **`CookieJar.toCookie` returns a `Result`** (#482), `Result<Cookies.Cookie, Cookies.CookiesError>`, instead of throwing on a cookie `effect/http` can't represent. Browsers store names outside the HTTP token grammar, such as `""` or `cart[item]`, and those fail with the reason `InvalidCookieName`. To keep the cookies that convert, write `Array.filterMap(listed, (cookie) => CookieJar.toCookie(cookie))` in place of `listed.map(CookieJar.toCookie)`, or handle the failure with `Result.match`.
+
+### Behavior changes
+
+- **A console message's `text` previews objects** (#420) as the browser's developer tools print them, on every backend: `console.log([1, 2, 3], {a: 1}, window)` reads `[1, 2, 3] {a: 1} Window`, where it read `Array(3) Object Window` on Chromium, `Array Object Window` on WebKit, and `Array(3) Object(1) window` on Firefox. Code that matched the old text, such as a filter on `Object`, needs the preview instead.
+- **The accessible-text expectations fold case the same way in every locale** (#424): with `ignoreCase`, `toHaveAccessibleName`, `toHaveAccessibleDescription`, and `toHaveAccessibleErrorMessage` no longer use the browser's locale to fold case. In a locale with its own casing rules, such as Turkish, where `I` lowercases to `ı`, they can pass or fail differently than before.
+- **An expectation whose deadline passes while locator handlers run fails with `ExpectationFailed`** (#497), with its observations, as it does without handlers, where it failed with `Timeout`: for example, `Expect.toSatisfy` with a handler whose callback was still running at the expectation's deadline. A callback that runs out of a shorter deadline of its own still ends the expectation with that `Timeout`, unwrapped. Code that caught `Timeout` from an expectation in that case catches `ExpectationFailed` instead.
+- **Snapshots and `Expect.toMatchAria` follow `aria-owns`** (#488): an element another names in `aria-owns` appears under its owner, after the owner's own children, instead of where it is in the document. The first element in the document to name it owns it, its ids resolve in the owner's own document or shadow root, an element can't own itself or an element above it by its parents, its owners, or any mix of the two, and an owned element stays out of the tree when where it is hides it, as under an `aria-hidden` ancestor. A locator's snapshot includes the elements its subtree owns and leaves out one inside it that an element outside owns. A `toMatchAria` pattern that expected an owned element where it is in the document needs it moved under its owner.
 - **Time zone names that only ICU knew are refused** (#494): `emulate({ timezone })` and `Emulation.TimeZoneId` now check a zone against the IANA time zone database rather than the host's `Intl`, so names such as `IST`, `AET`, or `SystemV/AST4` fail with `InvalidInput`. Give the zone's IANA name or its UTC offset instead.
 - **Stock WebKit refuses a device scale under `emulation.viewport.deviceScaleFactor`** (#498), where it refused every scale other than 1 under `emulation.viewport.mobile`: code that matches that name for a scale refusal must match the new capability. Every backend's capability table now lists it, and a scale other than 1 is declared under it in place of `emulation.viewport`.
-- **`CookieJar.toCookie` returns a `Result`** (#482), `Result<Cookies.Cookie, Cookies.CookiesError>`, instead of throwing on a cookie `effect/http` can't represent. Browsers store names outside the HTTP token grammar, such as `""` or `cart[item]`, and those fail with the reason `InvalidCookieName`. To keep the cookies that convert, write `Array.filterMap(listed, (cookie) => CookieJar.toCookie(cookie))` in place of `listed.map(CookieJar.toCookie)`, or handle the failure with `Result.match`.
 - **On Firefox, partitioned cookies are set and removed rather than refused** (#508). `CookieJar.set` with a `Partitioned` key succeeds where it failed with `Unsupported` (`cookies.partitioned`), and `newContext({ storageState })`, `newPage({ storageState })`, and `UserContext.setStorageState` with a partitioned cookie create the context or replace its storage where they failed with `Incompatible`. With a `crossSiteAncestor` of `true`, `set` fails with `Unsupported` (`cookies.partitioned.crossSiteAncestor`), `newContext` and `newPage` still fail with `Incompatible`, whose hint names that capability, and `setStorageState` still fails with `Incompatible` before changing anything. `CookieJar.remove` with no `partitionKey` now also removes a matching cookie in a partition, which it left before; with `Unpartitioned` it fails with `Unsupported` under `cookies.partitioned.reported` instead of `cookies.partitioned`, and with a `Partitioned` key it removes the partition's matching cookies where it failed, though it still fails with `Unsupported` (`cookies.partitioned.reported`) when a matching cookie may be the top-level site's own, and with `cookies.partitioned.crossSiteAncestor` for a `crossSiteAncestor` of `true`. `Browser.capabilities` lists `cookies.partitioned` as supported, and the two new capabilities as unsupported. Code that matched these refusals, or the old capability name, must follow.
 - **Exporting and loading a storage state can fail on origin-private files** (#477), which storage state now carries: an export from an origin with a private file the page can't read fails, naming the file's path, rather than leaving it out, and on stock WebKit, loading a state exported elsewhere that carries files fails with `Unsupported`.
 - **`Route.fromHar` refuses a missing or outside `_file`** (#460): a plain HAR whose entries name a `_file` that is missing, or outside its directory, made a handler that replayed those entries without a body, and now fails as the handler is made. Keep each named file beside the HAR, or remove the `_file` names. Among entries matching method, URL, and body, it now picks the one sharing the most request headers with the request, the latest on a tie, so the entry chosen can differ.
@@ -271,7 +276,7 @@
 
 ## 0.14.0
 
-### Breaking changes
+### Breaking API changes
 
 - **A `ConsoleMessage` says whether the page or the browser wrote it** (#398), in a required `source`: `{ _tag: "Page" }` for the page's own `console` calls, or `{ _tag: "Browser", category }` for what the browser writes itself, with `category` one of `network`, `security`, `deprecation`, `intervention`, `violation`, `rendering`, `storage`, or `other`. A program can check that a page caused no Content Security Policy violations without matching on the message's text. The new `console.source` capability says how far each browser tells them apart: fully on Chromium, partly on stock WebKit, and not on Firefox, where every console message is `Page`. Code that constructs a `ConsoleMessage` must give a `source`, and a console history encoded by an earlier release must be recorded again.
 - **Snapshots carry a node's level and mixed states** (#394). A heading, list item, row, or tree item has a `level`, rendered `[level=2]`, and `Snapshot.State` gains `"checked=mixed"` and `"pressed=mixed"`: an indeterminate checkbox, or `aria-checked="mixed"`, has `checked=mixed` in place of `checked`. Handle the two new states wherever you switch over every state, and update any snapshot text you compare against.
@@ -295,7 +300,7 @@
 
 ## 0.13.0
 
-### Breaking changes
+### Behavior changes
 
 - **Accessible names follow accname's traversal rules** (#379), as Chromium, Firefox, and Playwright compute them. A hidden descendant of a label or an `aria-labelledby` target counts only when that element is itself hidden, and with `includeHidden` everywhere. Only the whole name is trimmed, so a whitespace-only child keeps its space, and children that aren't `display: inline`, and `<br>`, are separated by spaces. Soft hyphens and zero-width spaces are dropped and non-breaking spaces kept; name matching treats a non-breaking space as a space, with `exact` too. Name from content skips descendants whose role doesn't allow it, an embedded combobox or listbox contributes its selected options and a range control its value, CSS `content` is parsed (alternative text after `/`, `attr()`), an element that lists itself in `aria-labelledby` gives its own label there, and `title` no longer names a `none` or `presentation` element. Snapshot text includes `::before` and `::after` content. Update an exact `name`, a `toHaveAccessibleName` expectation, or a saved snapshot that relied on an old name to the name the browser reports.
 - **A controlled page clock follows Playwright's timeline rules** (#372). `adjust` and a forward `setTime` let the page's queued tasks run after each timer they fire, waiting while the page keeps posting messages, up to the operation's deadline, so a timer set at the end of a chain of the page's own messages fires within the same call; a timer set then with no delay waits 1 ms. A timer that throws is still reported to the page and the other timers still run, but the operation now fails with `PageClockError` whose reason is the new `EvaluationThrown`. `adjust` rounds a fractional duration up to a whole millisecond and rejects negative durations and ones that aren't finite with `InvalidInput`. `performance.now()` counts from 0 where the clock reaches a document, `performance.timeOrigin` is the clock's time then, and both carry on after `resume`. Each fired timer now costs real time, so a long `adjust` over a frequent interval can outlast its deadline: move far with `setTime` instead.
@@ -321,7 +326,7 @@
 
 ## 0.12.0
 
-### Breaking changes
+### Behavior changes
 
 - **`fill` and `insertText` send no key events on Firefox and stock WebKit** (#366). Text goes into the focused element, in whichever frame has focus, through the page's editing command, as Chromium's `Input.insertText` does: the page gets one cancelable `beforeinput` with the whole text, then `input`, and a canceled `beforeinput` inserts nothing. On Firefox, whose editing command fires no `beforeinput`, Strider dispatches that event itself, untrusted, and `input.insertText` is `partial` there. On stock WebKit a newline goes into a textarea as a line break instead of pressing Enter. Code that needs key events should type with `pressSequentially` or `keyboard.press`.
 - **Role queries, accessible names, and snapshots leave out inert elements** (#355): an element under `inert`, and, while a `showModal()` dialog is open, everything outside the topmost one. Readiness follows the same rule, so a modal dialog opened inside an inert subtree escapes it, and only the topmost open modal blocks the rest. A role locator that matched a button behind an open modal now matches nothing; pass `includeHidden: true` to match it on purpose.
@@ -344,7 +349,7 @@
 
 ## 0.11.0
 
-### Breaking changes
+### Behavior changes
 
 - **A context or page still held when its browser closes ends with `BrowserClosed`** (#349). Its `closed` resolves instead of waiting forever, and pages and contexts the browser reports gone as it shuts down end with `BrowserClosed` rather than `PageClosed` or `ConnectionLost`. An evaluation pending when its page closes fails with `TargetGone` whose reason is the page's, such as `PageClosed` with `by: "command"`, instead of `RealmDestroyed`; a realm whose document went still ends with `RealmDestroyed`. Code that matched `PageClosed` or `ConnectionLost` to notice its browser closing should match `BrowserClosed`, and code that matched `RealmDestroyed` for a call cut short by its page closing should match `PageClosed` as well.
 - **`data:` and `blob:` URLs are no requests** (#333). A navigation to one, and a reload of it, commits with `response` `None` on every backend, as documented, instead of a status 200 response. They're no longer reported as requests, and routes no longer see them: such a load can't be intercepted or fulfilled, so check the page's content instead.
@@ -366,9 +371,12 @@
 
 ## 0.10.0
 
-### Breaking changes
+### Breaking API changes
 
 - **`selectOption` waits for a disabled option, and a choice names one attribute** (#317). A call whose chosen option, or its `<optgroup>`, is disabled now waits, and times out naming the option, instead of selecting it; pass `checks: { enabled: false }` to select it anyway. A `SelectOption` that names more than one of `value`, `label`, and `index` no longer compiles, where before only the first was used: name the one the call should match.
+
+### Behavior changes
+
 - **A timed-out action says what it waited on** (#323). A `Timeout`'s message now ends with its hint, so the CLI, the toolkit, and the library all say what an action last waited on. An inert target's hint names the element with the `inert` attribute and any open modal dialog, native or `aria-modal`. A pointer action on an element whose `pointer-events` is `none`, or inside an iframe whose is, waits on a new `NoPointerEvents` reason instead of calling what's beneath it a cover. Element descriptions in errors leave out field text under every capture policy. Code that matched a `Timeout`'s exact message, or a description's field text, should match the new wording.
 - **Pointer input waits for a cross-site frame's first paint on Chromium** (#322). An action aimed into an out-of-process frame that has just loaded waits, under its deadline, until the frame has been drawn; before, its click could reach the parent page's `iframe` element. `checks: { rendered: false }` doesn't turn this wait off.
 
@@ -394,7 +402,7 @@
 
 ## 0.9.0
 
-### Breaking changes
+### Breaking API changes
 
 - **Expectations can fail with `Deadline.Timeout`** (#299). Every `Expect` matcher, and `Expect.that`, has `Deadline.Timeout` in its error type, because a locator handler's callback that runs out of time fails the expectation with its own timeout. `LocatorError`'s reason gains `LocatorHandlerFailed`. An expectation whose condition never holds still fails with `ExpectationFailed`. To migrate, widen annotated error unions to include `Deadline.Timeout`, and handle `LocatorHandlerFailed` where you match reasons exhaustively.
 - **Storage export keeps its timeouts** (#292). `UserContext.exportStorageState` fails with `Deadline.Timeout` when its cookie or page read runs out of time, instead of a wrapped backend rejection, and its error type includes `Deadline.Timeout`. To migrate, handle `Timeout` on its own or widen annotated error unions.
@@ -527,9 +535,12 @@
 
 ## 0.8.0
 
-### Breaking changes
+### Breaking API changes
 
 - **Options you write take no `_tag`** (#210). A screenshot's `area` is `"viewport"`, `"fullPage"`, `{ clip }` or `{ element }`, and its format `"png"` or `"jpeg"` with `quality` beside it: `page.screenshot({ area: "fullPage", format: "jpeg", quality: 80 })`. A cookie's `scope` is `{ url }` or `{ domain, path }`, and `TestRun.attach` takes `{ trace }`, `{ har }` or `{ screenshot }`. To migrate, replace `{ _tag: "FullPage" }` with `"fullPage"`, `{ _tag: "Clip", rect }` with `{ clip: rect }`, `{ _tag: "Element", locator }` with `{ element: locator }`, `format: { _tag: "Jpeg", quality }` with `format: "jpeg", quality`, drop `_tag` from a cookie's `scope`, and replace `attach({ _tag: "Trace", path })` with `attach({ trace: path })`. The screenshot span's `browser.screenshot.area` and `browser.screenshot.format` attributes use the same lowercase names.
+
+### Behavior changes
+
 - **Only pointer actions wait for a drawn frame** (#213). A new per-action check, `checks.rendered`, is on by default for click, double-click, tap, hover, drag, check and uncheck, and off for fill, focus, press, type, select, file inputs and scrolling. Those now check the element's current layout at once and wait only while it isn't ready. If your app hydrates late and resets an early fill, wait for an app-defined readiness condition, or pass `checks: { rendered: true }` for that call. Actions with `rendered` off no longer give the "rendered no frame" hint.
 
 ### Performance
@@ -555,7 +566,7 @@
 
 ## 0.7.0
 
-### Breaking changes
+### Breaking API changes
 
 - **Requires Effect 4.1.2** (#188): `effect` and `@effect/platform-node` `^4.1.2`. A program on Effect 4.0 upgrades both, to the same version.
 
@@ -577,10 +588,13 @@
 
 ## 0.6.0
 
-### Breaking changes
+### Breaking API changes
+
+- **`isCapability` narrows to inspect or control capabilities** (#157). Check `capability.access === "inspect"` before passing its result to `ReadonlyPage.capability`.
+
+### Behavior changes
 
 - **Snapshot `pressed`, `expanded` and `selected` markers match role filters** (#165). Keywords are case-insensitive (`TRUE` now adds the marker), markers appear only for `true` on roles that support them, and a native `<option>`'s selection and a `<details>` element's open state take precedence over ARIA. Stored snapshot expectations may need updating.
-- **`isCapability` narrows to inspect or control capabilities** (#157). Check `capability.access === "inspect"` before passing its result to `ReadonlyPage.capability`.
 
 ### Added
 
@@ -601,10 +615,13 @@
 
 ## 0.5.0
 
-### Breaking changes
+### Breaking API changes
+
+- **`Target.PrerenderActivated` is removed** (#153). No backend could produce it; it returns when prerender activation is supported.
+
+### Behavior changes
 
 - **`aria-checked` keywords are case-insensitive** (#141). `TRUE` now reads as checked. `mixed` counts as unchecked on `radio`, `menuitemradio` and `switch`. On `option` and `treeitem`, a malformed `aria-checked` refuses `check`/`uncheck` with `WrongElement` before any input; use explicit `true`, `false` or `mixed` tokens to make them checkable.
-- **`Target.PrerenderActivated` is removed** (#153). No backend could produce it; it returns when prerender activation is supported.
 - **Attached Chromium refuses init-script timing it can't guarantee** (#153). A context-wide script that needs `beforeAuthorScript` timing fails with `TimingUnsupported`, because attached Chromium doesn't pause new popups. Use `timing: "bestEffort"`, or register on an existing page.
 
 ### Added
