@@ -142,9 +142,9 @@ const explain = (reason: Engine.NotReady, frames: number, emulatesFocus: boolean
     case "NotStable":
       return `The element kept moving: its box changed within ${frames} frames`
     case "NoRenderingOpportunity":
-      return "The page rendered no frame: a page in the background, such as the opener of a popup on Chromium, may render none; page.activate brings it to the front" +
+      return "The page rendered no frame: a page in the background under system focus, such as the opener of a popup on Chromium, may render none; page.activate brings it to the front" +
         (emulatesFocus
-          ? ", and a context made with newContext({ focus: \"emulated\" }) keeps every page rendering"
+          ? ", and a context with emulated focus, Chromium's default, keeps every page rendering: newContext({ focus: \"emulated\" }) asks for it"
           : "")
     case "Covered":
       return `Another element covers the element's action point: ${reason.by}`
