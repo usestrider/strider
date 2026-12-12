@@ -278,6 +278,11 @@ export interface TextOptions {
   /**
    * Match a string exactly and case-sensitively, instead of as a case-insensitive substring.
    *
+   * **Details**
+   *
+   * A string compares with whitespace collapsed on both sides; a `RegExp` is tested against the text, label, or
+   * attribute as written, line breaks and repeated spaces included.
+   *
    * @default false
    */
   readonly exact?: boolean | undefined
@@ -342,7 +347,8 @@ export interface Queries<L> {
    * An element's text is its text content through open shadow roots, without `script`, `style`,
    * `noscript`, and `template`, with a button-like `input`'s value, and with whitespace collapsed and trimmed; it
    * isn't `innerText`, which depends on layout and differs between browsers. A string matches as a case-insensitive
-   * substring, or with `exact` as the whole text, case-sensitively; a `RegExp` is tested as given. The document's
+   * substring, or with `exact` as the whole text, case-sensitively, with whitespace collapsed on both sides; a
+   * `RegExp` is tested against the text before it is collapsed, so it can match a line break. The document's
    * `head` isn't searched.
    *
    * Chained from a locator, it searches the locator's own element as well as the elements inside it, so
@@ -514,11 +520,13 @@ export interface FilterOptions {
    */
   readonly hasNot?: RelativeLocator | undefined
   /**
-   * Keep elements whose text contains this, case-insensitively.
+   * Keep elements whose text contains this, case-insensitively, with whitespace collapsed; a `RegExp` is tested
+   * against the text as written.
    */
   readonly hasText?: string | RegExp | undefined
   /**
-   * Keep elements whose text doesn't contain this, case-insensitively.
+   * Keep elements whose text doesn't contain this, case-insensitively, with whitespace collapsed; a `RegExp` is
+   * tested against the text as written.
    */
   readonly hasNotText?: string | RegExp | undefined
   /**

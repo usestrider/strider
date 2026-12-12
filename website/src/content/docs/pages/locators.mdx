@@ -143,7 +143,8 @@ const saveCart = Effect.fn("saveCart")(function*(page: Page.Page) {
 })
 ```
 
-Text is text content with whitespace collapsed, through open shadow roots, not `innerText`. `getByText` finds the
+Text is text content with whitespace collapsed, through open shadow roots, not `innerText`. A string matches it
+collapsed; a regular expression is tested against the text as written, so `/Line one\n/` can match a line break. `getByText` finds the
 smallest element that has it: `"1 item"` finds the `<p>` in `<p>1 <b>item</b></p>`.
 
 ## Role states
