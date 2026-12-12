@@ -4456,6 +4456,19 @@ describe("BidiAdapter state", () => {
         })
         yield* browser.delivered
         if (ending === "reply") {
+          // An awaited object might be a thenable: a second call settles it, and the first result's handle goes
+          const settle = yield* browser.next
+          assert.strictEqual(settle.method, "script.callFunction")
+          assert.deepStrictEqual((settle.params as { this: unknown }).this, { handle: "LATE" })
+          yield* browser.receive({
+            type: "success",
+            id: settle.id,
+            result: { type: "success", realm: realm.bidi, result: { type: "object", handle: "SETTLED" } }
+          })
+          const disown = yield* browser.next
+          assert.strictEqual(disown.method, "script.disown")
+          assert.deepStrictEqual((disown.params as { handles: unknown }).handles, ["LATE"])
+          yield* browser.receive({ type: "success", id: disown.id, result: {} })
           const result = yield* Fiber.join(running)
           assert.strictEqual(result._tag, "Success")
           assert.strictEqual(state.handles.size, 1)

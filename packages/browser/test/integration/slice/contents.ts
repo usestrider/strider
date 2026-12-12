@@ -2291,6 +2291,51 @@ export const contents = (
           }))
         }), timeout)
 
+      it.effect("waits for a returned thenable that isn't a native promise", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(fixtureUrl(origin, `<p>a</p>`), { waitUntil: "load" })
+            const evaluate = yield* evaluator(page)
+            assert.strictEqual(
+              yield* evaluate(() =>
+                ({
+                  then(resolve: (value: number) => void) {
+                    resolve(42)
+                  }
+                }) as unknown as Promise<number>
+              ),
+              42
+            )
+            // A page that replaces `Promise` with a thenable class of its own
+            yield* page.evaluateInMainWorld(() => {
+              const Native = window.Promise
+              class Thenable<T> {
+                _promise: Promise<T>
+                constructor(executor: (resolve: (value: T) => void, reject: (reason: unknown) => void) => void) {
+                  this._promise = new Native(executor)
+                }
+                then<R>(onFulfilled: (value: T) => R, onRejected?: (reason: unknown) => R) {
+                  return this._promise.then(onFulfilled, onRejected)
+                }
+                static resolve<T>(value: T) {
+                  return new Thenable<T>((resolve) =>
+                    resolve(value)
+                  )
+                }
+              }
+              Reflect.set(window, "Promise", Thenable)
+            })
+            assert.strictEqual(
+              yield* page.evaluateInMainWorld(() =>
+                Promise.resolve(42)
+              ),
+              42
+            )
+          }))
+        }), timeout)
+
       it.effect("hands out handles the scope releases, which end with their realm", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
