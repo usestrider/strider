@@ -1195,6 +1195,11 @@ export interface AdapterConnection {
    */
   readonly pauseScope: PauseScope
   /**
+   * The focus a context Strider creates has when its options name none: `"emulated"` where the backend can open its
+   * pages as tabs that keep rendering behind one another, `"system"` elsewhere.
+   */
+  readonly defaultFocus: "system" | "emulated"
+  /**
    * Whether the protocol reports a `document.open()` in a page, ordered after the old document's readiness and
    * before its replacement's, so `setContent` can wait for the replacement's readiness in the model. Where it
    * doesn't, `setContent` waits on a listener it registers from its own world, which runs with the page's scripts

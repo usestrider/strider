@@ -178,6 +178,7 @@ export const connect: (
       info,
       capabilities,
       pauseScope: "browser",
+      defaultFocus: "system",
       closing: Kit.closing(state),
       // Only the load events again (QUIRKS.md, Q11)
       reportsDocumentOpen: false,

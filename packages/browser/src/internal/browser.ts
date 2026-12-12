@@ -732,6 +732,8 @@ export const make = Effect.fnUntraced(function*(model: Model.Model) {
       const adopt = mode !== undefined && "context" in mode && mode.adopt === true
       const ownership = mode !== undefined && "context" in mode ? mode.ownership : undefined
       const committed = () => ownership === undefined || ownership.committed
+      // A context Strider creates takes the backend's focus where its options name none; one it adopts keeps its own
+      const focus = mode !== undefined && "context" in mode ? options?.focus : options?.focus ?? adapter.defaultFocus
       let handle: UserContext.UserContext | undefined
       let previous: UserContext.UserContext | undefined
       // A partition the backend can't set fails the context before it exists: nothing is applied partly
@@ -880,7 +882,7 @@ export const make = Effect.fnUntraced(function*(model: Model.Model) {
             certificateProxy,
             acceptInsecureCerts: options?.acceptInsecureCerts ?? false,
             reclaimable,
-            focusEmulated: options?.focus === "emulated",
+            focusEmulated: focus === "emulated",
             // A viewport without a scale declares the default of 1; with no viewport, the context takes the scale of a
             // viewport for every context
             deviceScaleFactor: options?.emulation?.viewport === undefined
@@ -1000,8 +1002,8 @@ export const make = Effect.fnUntraced(function*(model: Model.Model) {
         ? { path: downloads.value, temporary: asked === "temporary" }
         : undefined
       // The options that are declarations, held for the context's life, before its first page
-      if (options?.emulation !== undefined || options?.focus === "emulated" || options?.bypassCSP === true) {
-        const fields = Emulation.fields(options.emulation ?? {}, !(mode !== undefined && "context" in mode))
+      if (options?.emulation !== undefined || focus === "emulated" || options?.bypassCSP === true) {
+        const fields = Emulation.fields(options?.emulation ?? {}, !(mode !== undefined && "context" in mode))
         if (!Array.isArray(fields)) {
           return yield* Effect.fail(contextError(operation, fields as Reason.InvalidInput, id))
         }
@@ -1009,10 +1011,10 @@ export const make = Effect.fnUntraced(function*(model: Model.Model) {
           { runtime, scope, operation, retiring: () => retiring },
           [
             ...fields,
-            ...(options.focus === "emulated"
+            ...(focus === "emulated"
               ? [{ capability: "emulation.focus", override: { _tag: "FocusEmulation", enabled: true } } as const]
               : []),
-            ...(options.bypassCSP === true
+            ...(options?.bypassCSP === true
               ? [{ capability: "bypassCSP", override: { _tag: "BypassCsp", enabled: true } } as const]
               : [])
           ],

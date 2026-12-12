@@ -422,6 +422,28 @@ export interface Options {
   /**
    * Levels below the root to include.
    *
+   * **Details**
+   *
+   * A node at the last level keeps its children only when they are a single run of text, so a list item or
+   * paragraph there still shows its text; any other children are left out.
+   *
+   * **Example** (A list one level deep)
+   *
+   * ```ts import.meta.vitest
+   * import { Page } from "@usestrider/browser"
+   * import { Effect } from "effect"
+   *
+   * // <ul><li>Milk</li><li>Eggs <button>Remove</button></li></ul>
+   * const listItems = Effect.fn("listItems")(function*(page: Page.ReadonlyPage) {
+   *   const snapshot = yield* page.getByRole("list").snapshot({ depth: 1 })
+   *   // - list [ref=e1]:
+   *   //   - listitem [ref=e2]:
+   *   //     - text: "Milk"
+   *   //   - listitem [ref=e3]
+   *   return snapshot.text
+   * })
+   * ```
+   *
    * @default every level
    */
   readonly depth?: number | undefined
