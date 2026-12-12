@@ -13,6 +13,22 @@ declare const plainDialog: Dialog.Decision
 declare const plainChooser: FileChooser.Decision
 
 describe("decision Effects", () => {
+  it("accepts caller-built pending choosers with select and cancel", () => {
+    const single = {
+      _tag: "Single" as const,
+      select: (_file: Parameters<Extract<FileChooser.Pending, { _tag: "Single" }>["select"]>[0]) =>
+        Effect.succeed(plainChooser),
+      cancel: Effect.succeed(plainChooser)
+    }
+    const multiple = {
+      _tag: "Multiple" as const,
+      select: (_files: Parameters<Extract<FileChooser.Pending, { _tag: "Multiple" }>["select"]>[0]) =>
+        Effect.succeed(plainChooser),
+      cancel: Effect.succeed(plainChooser)
+    }
+    expect(single).type.toBeAssignableTo<FileChooser.Pending>()
+    expect(multiple).type.toBeAssignableTo<FileChooser.Pending>()
+  })
   it("preserves Route phases", () => {
     expect(Route.continue).type.toBe<Effect.Effect<Route.Decision<Route.Phase>>>()
     expect(Route.fallthrough).type.toBe<Effect.Effect<Route.Decision<Route.Phase>>>()
