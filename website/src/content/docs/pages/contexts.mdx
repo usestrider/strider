@@ -352,8 +352,10 @@ context's options included: a popup there doesn't get its context's settings, so
 
 ## Logging in once
 
-Storage state is a context's cookies, and the `localStorage`, IndexedDB, and origin-private files of each origin it
-has open.
+Storage state is a context's cookies, and the `localStorage`, IndexedDB, and origin-private files of every origin it
+has seen: those of its pages and frames, open or since closed or navigated away from, and those of the storage state
+it started from. An origin no page has open is read from a page Strider opens and closes itself, and an origin with
+nothing stored is left out.
 `exportStorageState` reads it after signing in, and the `storageState` option starts a later context from it,
 already signed in:
 

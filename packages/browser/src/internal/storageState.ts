@@ -1,10 +1,12 @@
 /**
  * Storage state: a context's cookies, and the `localStorage`, IndexedDB, and private file system of every origin
- * of a document open in its pages and frames, exported; and the same written into a new context before its first
- * page.
+ * the context has seen, in its pages and frames, open or since gone, or in a state imported into it, exported; and
+ * the same written into a new context before its first page.
  *
- * - **Export** reads each origin's storage in one of its documents, from the isolated world. A cross-site frame's
- *   storage is its page's top-level site's partition, and says so.
+ * - **Export** reads each origin's storage from the isolated world, in a document of the context open at it, or,
+ *   with none, in a page whose documents a route of ours fulfills, closed before the export returns. An origin
+ *   that holds nothing is left out. A cross-site frame's storage is its page's top-level site's partition, and
+ *   says so.
  * - **IndexedDB records** cross in an encoding of ours (`readOrigin`), so what JSON can't write survives. Firefox
  *   gives the isolated world the page's objects, so types are told by their tag, not `instanceof`. A value
  *   that can't be encoded fails the export with `Unsupported`, naming its database and store.
