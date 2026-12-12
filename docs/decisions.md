@@ -62,28 +62,39 @@ for the DOM to stay quiet. The agent digest's boundaries are calls, not time, an
 DOM changed is an explicit `snapshot.diff`. Evidence supports recovery, but it never proves the business action
 happened: a fully acknowledged gesture doesn't show the application acted on it.
 
-**The library changes nothing the caller didn't ask for.** Contexts don't emulate focus by default
-(`UserContext.Options.focus` is `"system"`), because every page would then report focus and visibility it doesn't
-have. The library doesn't bring a page to the front before acting, because that changes which page is in front
-without the caller asking. A page that can't render says so (`NoRenderingOpportunity`) and names the two remedies.
-The default has a cost on Chromium: it opens each page it creates in a window of its own, so a page in the
-background still renders, and creating and closing windows is slower than tabs. The twenty-page scenario (one
-context, twenty pages created, navigated and clicked, then closed) takes about 1.5 times Playwright's time on the
-default path, mostly for this (the measurements are in `packages/scenarios/BENCHMARKS.md`). That stays: the alternative, tabs with emulated
-focus by default as Playwright does, changes what every page sees of focus and visibility without being asked.
-`focus: "emulated"` opens the pages the library creates as tabs on Chromium, so a suite that doesn't depend on focus
-takes the fast path by asking for it; the context holds focus emulation for its whole life, which is what keeps a tab
+**The library changes nothing the caller didn't ask for.** The library doesn't bring a page to the front before
+acting, because that changes which page is in front without the caller asking. A page that can't render says so
+(`NoRenderingOpportunity`) and names the remedies. What focus a context's pages have is the backend's default, the
+behavior closest to Playwright's that the browser can hold: on Chromium, contexts the library creates emulate focus
+(`UserContext.Options.focus` is `"emulated"`) and open the pages it creates as tabs; on Firefox and launched stock
+WebKit they keep the system's focus (`"system"`), with a window per page. An omitted `focus` means that default; an
+explicit `"emulated"` or `"system"` is strict, and fails with `Unsupported` where the backend can't hold it, so
+`"system"` stays one option away on Chromium, with a window per page. Every page the library creates starts focused,
+on every launched backend; on stock WebKit that is one `Automation.switchToBrowsingContext` as it is created, with no
+step to confirm it. An attached browser's existing pages are left as they are, and a context the library takes over
+rather than creates keeps the system's focus. The benefit is Playwright's behavior wherever the browser allows it:
+Playwright makes every page focused and visible on all three engines, and emulated Chromium tabs are focused and
+visible, render every frame, and keep their timers unthrottled, headless and headed, so a popup's opener keeps
+rendering and a suite runs many pages at once. Tabs are also cheaper than windows: the twenty-page scenario (one
+context, twenty pages created, navigated and clicked, then closed) takes about 0.85 times Playwright's time on
+Chromium's default, against 1.22 times with a window per page. The context holds focus emulation for its whole life, which is what keeps a tab
 behind another rendering, and a page-level setting can't turn it off there. Popups follow Chromium's own placement.
-Firefox's pages are windows too, since a background tab there renders about once a second, and building a window is
-the heaviest work its main process does while a new page's first commands wait on it. So a closed page's window is
-kept for the next page in any user context, which opens as a tab in front of a blank tab the adapter keeps there, in
-the default user context, and never reports. Idle windows outlive the context whose page closed, because tests and
-scripts make a context per case: a pool per context is empty when the next context's first page comes. The browser keeps at most two, which close with the browser,
-or as Strider disconnects from a browser it didn't launch, so a headed Firefox shows up to two blank windows. Rejected
-on Firefox: a tab per page, which leaves the pages behind it barely rendering; a pool per user context, for the reason
-above; a longer deadline for the calls that wait, which hides the wait.
-Rejected: tabs and emulated focus by default; choosing tabs from a focus declaration that can be released later;
-closing a context's pages concurrently, which saved nothing.
+Firefox's pages are windows, since a background tab there renders about once a second and reports itself hidden, and
+building a window is the heaviest work its main process does while a new page's first commands wait on it. So a
+closed page's window is kept for the next page in any user context, which opens as a tab in front of a blank tab the
+adapter keeps there, in the default user context, and never reports. Idle windows outlive the context whose page
+closed, because tests and scripts make a context per case: a pool per context is empty when the next context's first
+page comes. The browser keeps at most two, which close with the browser, or as Strider disconnects from a browser it
+didn't launch, so a headed Firefox shows up to two blank windows. Rejected on Firefox: a tab per page, which leaves
+the pages behind it barely rendering; a pool per user context, for the reason above; a longer deadline for the calls
+that wait, which hides the wait.
+Rejected: emulated focus on every backend, which stock Firefox can't hold (it can't give two windows focus, even with
+`focusmanager.testmode`) and launched WebKit under a window manager loses, since a later window takes focus and
+activating an earlier one doesn't restore it; system focus by default on Chromium, which reports the focus and
+visibility the browser gives but leaves a popup's opener rendering nothing and costs a window per page; a public
+option to choose tabs or windows in 1.0; tabs on Firefox and WebKit, whose background tabs render too seldom or not
+at all; choosing tabs from a focus declaration that can be released later; closing a context's pages concurrently,
+which saved nothing.
 
 **Nothing of the library's runs in a page's world unless the caller declared it, or the browser leaves no other way.**
 "Never a wrapper in the page." A page can see a wrapper, for example that `alert` isn't the browser's, and a script
@@ -1717,6 +1728,19 @@ A snapshot's `depth` counts text runs as nodes, but a node at the last level kee
 
 A route is in force for requests that start after its declaration returns. On Chromium, requests already underway without response interception may miss a later response route; existing response pauses select the current routes by precedence. On Chromium, a route added while a dialog is open, on a page with no route yet, can miss the request the page's script starts as that dialog returns (Chromium's request interception, below). This follows the browser's selection of interception stages at request start while keeping later handler selection current. Requiring retroactive response interception was rejected because it would require pausing responses from the start even without response routes.
 
+
+## Removing a route lets its running handlers decide
+
+`remove` on a route stops it claiming new requests, and a handler already running finishes within its budget, its
+decision applied as if the route were still there, so a `fallthrough` reaches the routes below; the route's
+interception ends once the requests it claimed are decided, as a route bounded by `times` already ended. Closing the
+scope a route was registered in still interrupts what runs in it, and an interrupted handler's request falls through
+to the routes below without a log, as if the route had never matched. Removal is the user's own act on a request in
+flight, and Playwright's `unroute` lets the handler finish; the routes below are still in force, so a request should
+not skip them. A handler that interrupts itself while its scope is open keeps the default, `continue`. Rejected:
+interrupting on removal, which cut the handler off mid-decision, so the request took the default and went to the
+network without asking the routes below, still in force; and continuing the request when its handler is interrupted
+by a scope closing, which skips those routes the same way.
 
 ## Pay for what you use
 

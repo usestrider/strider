@@ -4026,6 +4026,52 @@ export const contents = (
           )
         }), timeout)
 
+      it.effect("snapshots keep a roleless element with a name or its own text as a generic node", () =>
+        Effect.gen(function*() {
+          const page = yield* SharedContext.newPage
+          yield* page.setContent(
+            "<main><div title=\"Element title\">Element content</div>" +
+              "<section><div>First block</div><div>Second block</div></section>" +
+              "<p>a <span>b</span> c</p>" +
+              "<div><div><button>Go</button></div></div></main>"
+          )
+          const snapshot = yield* page.getByRole("main").snapshot()
+          assert.strictEqual(
+            snapshot.text.replace(/ \[ref=e\d+\]/g, ""),
+            [
+              "- main:",
+              "  - generic \"Element title\":",
+              "    - text: \"Element content\"",
+              "  - generic:",
+              "    - text: \"First block\"",
+              "  - generic:",
+              "    - text: \"Second block\"",
+              "  - paragraph:",
+              "    - text: \"a b c\"",
+              "  - button \"Go\""
+            ].join("\n")
+          )
+          assert.match(snapshot.text, /- generic "Element title" \[ref=e\d+\]:/)
+          // At the depth limit a kept generic node keeps its sole text child, as any other node does
+          const limited = yield* page.getByRole("main").snapshot({ depth: 1 })
+          assert.strictEqual(limited.text, snapshot.text)
+          // The accessibility tree alone keeps giving a roleless element's children to its parent
+          const aria = yield* page.getByRole("main").snapshot({ sources: "aria" })
+          assert.notInclude(aria.text, "generic")
+          assert.match(aria.text, /^- main \[ref=e\d+\]:\n {2}- text: "Element content/)
+        }), timeout)
+
+      it.effect("snapshots flatten a named inline element whose only child is text", () =>
+        Effect.gen(function*() {
+          const page = yield* SharedContext.newPage
+          yield* page.setContent("<p>a <span title=\"Tip\">b</span> c</p>")
+          const snapshot = yield* page.getByRole("paragraph").snapshot()
+          assert.strictEqual(
+            snapshot.text.replace(/ \[ref=e\d+\]/g, ""),
+            "- paragraph:\n  - text: \"a b c\""
+          )
+        }), timeout)
+
       it.effect("snapshots reject aria-owns of a DOM ancestor after the owner is reparented", () =>
         Effect.gen(function*() {
           const page = yield* SharedContext.newPage
@@ -5101,7 +5147,9 @@ export const contents = (
             )
             yield* Fiber.interrupt(second)
             assert.strictEqual(
-              yield* page.evaluateInMainWorld(() => getComputedStyle(document.querySelector("input")!).caretColor),
+              yield* page.evaluateInMainWorld(() =>
+                getComputedStyle(document.querySelector("input")!).caretColor
+              ),
               "rgb(255, 0, 0)"
             )
             assert.strictEqual(during, "rgba(0, 0, 0, 0)")
@@ -5128,7 +5176,9 @@ export const contents = (
             const hook = vi.spyOn(adapter, "screenshot").mockImplementation(() =>
               Deferred.succeed(ready, undefined).pipe(Effect.andThen(Effect.never))
             )
-            yield* Effect.addFinalizer(() => Effect.sync(() => hook.mockRestore()))
+            yield* Effect.addFinalizer(() =>
+              Effect.sync(() => hook.mockRestore())
+            )
             const pending = yield* page.screenshot().pipe(Effect.forkChild)
             yield* Deferred.await(ready)
             yield* page.locator("#second").focus()

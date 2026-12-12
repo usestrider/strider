@@ -4702,6 +4702,10 @@ export function engine(render: (root: SnapNode) => string) {
     readonly owned: Set<Element>
     /** The elements the walk reached, so no element appears twice. */
     readonly visited: Set<Element>
+    /** Whether each plain element read so far is a node of the interactivity snapshot. */
+    readonly kept: Map<Element, boolean>
+    /** Whether each element read so far adds text to its parent's when shown. */
+    readonly texts: Map<Element, boolean>
   }
 
   /**
@@ -4740,7 +4744,15 @@ export function engine(render: (root: SnapNode) => string) {
         else list.push(target)
       }
     }
-    return { interactivity, depth, owns, owned: new Set(owners.keys()), visited: new Set() }
+    return {
+      interactivity,
+      depth,
+      owns,
+      owned: new Set(owners.keys()),
+      visited: new Set(),
+      kept: new Map(),
+      texts: new Map()
+    }
   }
 
   const statesOf = (element: Element): Array<string> => {
@@ -4953,20 +4965,16 @@ export function engine(render: (root: SnapNode) => string) {
       // An owned element appears under its owner instead of where it is
       if ((!owned && walk.owned.has(node)) || walk.visited.has(node)) return
       walk.visited.add(node)
-      if (dom.getAttribute(node, "aria-hidden") === "true") return
-      if (inert(node)) {
+      const present = presence(node)
+      if (present === "absent") return
+      if (present === "inert") {
         // An inert ancestor of the topmost modal dialog adds nothing of its own, but the dialog escapes it
         if (modalAncestors().has(node)) {
           for (const child of flatChildNodes(node)) visit(child, false)
         }
         return
       }
-      const display = getComputedStyle(node).display
-      if (display === "none") return
-      if (display !== "contents" && !dom.checkVisibility(node)) return
-      const shown = display === "contents"
-        ? contentsShown(node)
-        : dom.checkVisibility(node, { visibilityProperty: true })
+      const shown = present === "shown"
       const made = shown ? elementNode(node, level, walk) : null
       if (made === null) {
         if (shown) pending += cssContent(node, "::before") ?? ""
@@ -4996,6 +5004,80 @@ export function engine(render: (root: SnapNode) => string) {
   }
 
   /**
+   * How the walk reads an element: `absent` when it and its subtree add nothing, `inert` when it is inert, and
+   * otherwise whether it is shown or only holds what may be (`visibility: hidden`, a `display: contents` element).
+   */
+  const presence = (element: Element): "absent" | "inert" | "hidden" | "shown" => {
+    if (dom.getAttribute(element, "aria-hidden") === "true") return "absent"
+    if (inert(element)) return "inert"
+    const display = getComputedStyle(element).display
+    if (display === "none") return "absent"
+    if (display !== "contents" && !dom.checkVisibility(element)) return "absent"
+    const shown = display === "contents"
+      ? contentsShown(element)
+      : dom.checkVisibility(element, { visibilityProperty: true })
+    return shown ? "shown" : "hidden"
+  }
+
+  const showsText = (text: string | null | undefined): boolean =>
+    collapse((text ?? "").replace(/[\u200b\u00ad]/g, "")) !== ""
+
+  /** Whether an element's text, its pseudo-elements' and that of what gives its children to it, shows in its children. */
+  const holdsText = (element: Element, walk: Walk): boolean => {
+    const known = walk.texts.get(element)
+    if (known !== undefined) return known
+    // An aria-owns cycle reads as no text
+    walk.texts.set(element, false)
+    const holds = showsText(cssContent(element, "::before")) || showsText(cssContent(element, "::after")) ||
+      flatChildNodes(element).some((child) => textIn(child, true, walk, false)) ||
+      (walk.owns.get(element) ?? []).some((owned) => !hiddenFromAccessibility(owned) && textIn(owned, true, walk, true))
+    walk.texts.set(element, holds)
+    return holds
+  }
+
+  /** Whether a node adds text to its parent's in the snapshot, read as `childrenOf` reads it. */
+  const textIn = (node: Node, textShown: boolean, walk: Walk, owned: boolean): boolean => {
+    if (dom.nodeType(node) === 3) return textShown && showsText(dom.textContent(node))
+    if (!(node instanceof Element) || SKIPPED.has(dom.localName(node)) || drawn(node)) return false
+    if (!owned && walk.owned.has(node)) return false
+    const present = presence(node)
+    if (present === "absent" || present === "inert") return false
+    if (present === "hidden") {
+      return flatChildNodes(node).some((child) => textIn(child, false, walk, false)) ||
+        (walk.owns.get(node) ?? []).some((child) => !hiddenFromAccessibility(child) && textIn(child, true, walk, true))
+    }
+    return !isNode(node, walk) && holdsText(node, walk)
+  }
+
+  /** Whether an element shown in the interactivity snapshot is a node of its own. */
+  const isNode = (element: Element, walk: Walk): boolean => {
+    if (element instanceof HTMLIFrameElement || element instanceof HTMLFrameElement) return true
+    const role = roleOf(element)
+    if (role !== null && role !== "generic" && role !== "none" && role !== "presentation") return true
+    if (evidenceOf(element).length > 0) return true
+    return role !== "none" && role !== "presentation" && keptGeneric(element, walk)
+  }
+
+  /**
+   * Whether a plain element, with no role or `generic`, is a `generic` node of the interactivity snapshot: when it has
+   * a name, or text of its own shows among its children, except an inline element whose only child is text, which
+   * stays part of its parent's text even when it has a name. Any other plain element gives its children to its parent,
+   * so wrappers collapse. The document's `html` and `body` are the document node's.
+   */
+  const keptGeneric = (element: Element, walk: Walk): boolean => {
+    const known = walk.kept.get(element)
+    if (known !== undefined) return known
+    const local = dom.localName(element)
+    const children = flatChildNodes(element)
+    const inlineText = getComputedStyle(element).display === "inline" && children.length === 1 &&
+      dom.nodeType(children[0]!) === 3
+    const kept = local !== "html" && local !== "body" && !inlineText &&
+      (collapse(accessibleName(element, false)) !== "" || holdsText(element, walk))
+    walk.kept.set(element, kept)
+    return kept
+  }
+
+  /**
    * The nodes under a node at `level`. At the depth limit they are dropped, unless they are a single text run, which
    * reads as the node's own text; past it they aren't walked.
    */
@@ -5008,7 +5090,7 @@ export function engine(render: (root: SnapNode) => string) {
       : []
   }
 
-  /** An element's own node, or `null` when it has no role and shows no interactivity. */
+  /** An element's own node, or `null` when it gives its children to its parent. */
   const elementNode = (element: Element, level: number, walk: Walk): SnapNode | null => {
     const frame = element instanceof HTMLIFrameElement || element instanceof HTMLFrameElement
     const role = frame ? "iframe" : roleOf(element)
@@ -5028,7 +5110,10 @@ export function engine(render: (root: SnapNode) => string) {
         }
       }
     }
-    if (plain && inferred === null) return null
+    if (plain && inferred === null) {
+      if (!walk.interactivity || role === "none" || role === "presentation" || !keptGeneric(element, walk)) return null
+      return made(element, { _tag: "Aria", role: "generic" }, level, walk, false)
+    }
     return made(element, inferred ?? { _tag: "Aria", role: role! }, level, walk, frame)
   }
 
