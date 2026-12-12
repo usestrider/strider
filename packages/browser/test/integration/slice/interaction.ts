@@ -2913,6 +2913,28 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
       )
 
       it.effect(
+        "hovers a disabled button and a span inside one without waiting for enabled",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            // Browsers may not deliver mouse events to a disabled control, so the hover is read from its wrapper
+            const { url } = yield* fixture(() =>
+              `<div id="a"><button disabled>Plain</button></div>` +
+              `<div id="b"><button disabled><span>Inner</span></button></div>`
+            )
+            const page = yield* newPage
+            yield* page.goto(url)
+            const hovered = (id: string) =>
+              page.evaluate((id) => document.getElementById(id)!.matches(":hover"), id)
+            yield* page.getByRole("button", { name: "Plain" }).hover().pipe(Deadline.within("1 second"))
+            assert.isTrue(yield* hovered("a"))
+            yield* page.getByText("Inner").hover().pipe(Deadline.within("1 second"))
+            assert.isTrue(yield* hovered("b"))
+            assert.isFalse(yield* hovered("a"))
+          })),
+        timeout
+      )
+
+      it.effect(
         "refuses a pointer-events none element outside any button or link",
         () =>
           Effect.scoped(Effect.gen(function*() {
