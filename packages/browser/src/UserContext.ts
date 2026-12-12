@@ -866,10 +866,11 @@ export interface Options {
    */
   readonly dialogs?: "dismiss" | "accept" | "leaveOpen" | undefined
   /**
-   * `"emulated"` makes every page report focus, so many pages can run at once. On Chromium it also opens each
-   * page you create as a tab, not as a window of its own, and keeps focus emulated for the context's life, which
-   * makes creating a page and closing a context faster: use it for suites that don't depend on real focus.
-   * `"system"` keeps each page you create in a window of its own, so focus and visibility are the browser's.
+   * `"emulated"` makes every page report focus, so many pages can run at once, and a popup's opener keeps
+   * rendering. On Chromium it also opens each page you create as a tab, not as a window of its own, and keeps
+   * focus emulated for the context's life, which makes creating a page and closing a context faster. `"system"`
+   * keeps each page you create in a window of its own, so focus and visibility are the browser's: use it for
+   * suites that test real focus or visibility.
    * On a WebKit Strider launches, `"emulated"` gives each page of the context, and each popup it opens, the
    * system's focus. `Unsupported` on Firefox, and on a WebKit Strider attaches to (`emulation.focus`).
    *
@@ -881,7 +882,11 @@ export interface Options {
    * `Unsupported` (`emulation.focus`), and for a popup, every operation on it but closing it and answering its
    * dialogs does.
    *
-   * @default "system"
+   * The default applies to a context Strider creates. A context it takes over rather than creates, such as a
+   * launch's default context or one `UserContext.reclaim` returns, keeps the system's focus unless this names
+   * `"emulated"`.
+   *
+   * @default "emulated" on Chromium, "system" on Firefox and WebKit
    */
   readonly focus?: "system" | "emulated" | undefined
   /**

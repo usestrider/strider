@@ -1294,7 +1294,7 @@ describe("strider", () => {
         assert.strictEqual((yield* run("-s", "shop", "export", "test", test)).code, 0)
         const exported = fs.readFileSync(test, "utf8")
         // The test's context is made as the session's was, with every page rendering
-        assert.include(exported, `const context = yield* Browser.newContext({ focus: "emulated" })`)
+        assert.include(exported, `const context = yield* Browser.newContext()`)
         assert.include(exported, `const shop = yield* context.newPage`)
         assert.include(exported, `shop.getByRole("button", { name: "Sign in", exact: true }).click()`)
         assert.include(exported, `.fill(yield* Config.Redacted("SECRET_PW"))`)
@@ -1701,7 +1701,7 @@ describe("strider", () => {
             assert.strictEqual((yield* run("-s", "second", "export", "test", test)).code, 0)
             assert.include(
               fs.readFileSync(test, "utf8"),
-              `// The session started from session first's state (start --fork), which no file holds: this test's context starts empty\n        const context = yield* Browser.newContext({ focus: "emulated" })\n`
+              `// The session started from session first's state (start --fork), which no file holds: this test's context starts empty\n        const context = yield* Browser.newContext()\n`
             )
             const repo = path.join(env.XDG_RUNTIME_DIR, "export-repo")
             fs.mkdirSync(repo)

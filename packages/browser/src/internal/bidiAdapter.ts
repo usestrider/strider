@@ -580,6 +580,7 @@ export const connect: (
       info,
       capabilities: capabilitySet,
       pauseScope: "context",
+      defaultFocus: "system",
       closing: Kit.closing(state),
       closeBrowser: () =>
         Kit.closeBrowser(

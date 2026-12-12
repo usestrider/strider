@@ -399,8 +399,8 @@ export const isSnapshot = (u: unknown): u is Snapshot => Predicate.hasProperty(u
  *
  * **Details**
  *
- * Size is explicit: nothing is truncated automatically. Narrow a large page with `depth` or
- * `interactiveOnly`, or snapshot one element's subtree with `locator.snapshot()`.
+ * Size is explicit: nothing is truncated automatically. Narrow a large page with `depth`,
+ * `interactiveOnly`, or `frames`, or snapshot one element's subtree with `locator.snapshot()`.
  *
  * @stability unstable
  * @category models
@@ -447,6 +447,34 @@ export interface Options {
    * @default false
    */
   readonly interactiveOnly?: boolean | undefined
+  /**
+   * Include each iframe's content under its iframe node.
+   *
+   * **Details**
+   *
+   * By default the tree of the document in each visible iframe is read and placed under the iframe, with refs
+   * prefixed by the frame's place in the snapshot (`f1e3`). With `false`, no frame is read: each iframe is a node
+   * with its own ref and no children, so a snapshot of the page doesn't change when an embedded page does.
+   *
+   * **Example** (The page without its iframes' content)
+   *
+   * ```ts import.meta.vitest
+   * import { Page } from "@usestrider/browser"
+   * import { Effect } from "effect"
+   *
+   * // <h1>Checkout</h1><iframe title="Payment" src="https://pay.example/form"></iframe>
+   * const hostOnly = Effect.fn("hostOnly")(function*(page: Page.ReadonlyPage) {
+   *   const snapshot = yield* page.snapshot({ frames: false })
+   *   // - document:
+   *   //   - heading "Checkout" [level=1] [ref=e1]
+   *   //   - iframe "Payment" [ref=e2]
+   *   return snapshot.text
+   * })
+   * ```
+   *
+   * @default true
+   */
+  readonly frames?: boolean | undefined
 }
 
 /**
