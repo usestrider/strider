@@ -88,6 +88,8 @@ const pointerChecks: CheckSet = {
   stable: true,
   receivesPointer: true
 }
+// Hover activates nothing, so a disabled element is hovered like any other
+const hoverChecks: CheckSet = { ...pointerChecks, enabled: false }
 const editChecks: CheckSet = {
   rendered: false,
   visible: true,
@@ -972,7 +974,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       "Locator.hover",
       options,
       (state, point) => Input.move(state, point, 1, options?.modifiers ?? []),
-      { guard: false }
+      { guard: false, checks: hoverChecks }
     )
   }
   check(options?: Locator.PointerOptions) {
@@ -1849,6 +1851,8 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
     ) => ReadonlyArray<Adapter.InputEvent>,
     extra: {
       readonly guard?: boolean
+      /** The action's default checks, which `options.checks` overrides. */
+      readonly checks?: CheckSet
       readonly checked?: boolean
       /** The drag's destination point, checked in the action's attempt. */
       readonly target?: (attempt: object) => Effect.Effect<
@@ -1877,7 +1881,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
     return this.act(
       operation,
       options,
-      pointerChecks,
+      extra.checks ?? pointerChecks,
       { _tag: "Point", position, guard, checked: extra.checked },
       (ready, io, record) =>
         Effect.gen({ self: this }, function*() {

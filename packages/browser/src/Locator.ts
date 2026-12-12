@@ -1769,10 +1769,12 @@ export interface Locator extends ReadonlyLocator {
    */
   tap(options?: PointerOptions | undefined): ActionEffect
   /**
-   * Moves the pointer over the one match. Checks: visible, stable, enabled, notInert, inViewport,
-   * receivesPointer.
+   * Moves the pointer over the one match. Checks: visible, stable, notInert, inViewport, receivesPointer.
    *
    * **Details**
+   *
+   * It doesn't wait for the element to be enabled, since a move activates nothing: a disabled button, or text inside
+   * one, is hovered at once, as to show its tooltip. `checks: { enabled: true }` waits for it.
    *
    * Unlike `click`, it isn't guarded: if the page covers the element after the checks, whatever covers it gets the
    * move.
