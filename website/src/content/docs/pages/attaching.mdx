@@ -49,6 +49,29 @@ const openTabs = Effect.fn("openTabs")(
 - [`WebKit.layerAttach`](/docs/browsers/webkit#attaching): a WebKitGTK or WPE browser's inspector server. Its pages
   can be read and navigated, not typed into.
 
+### A hosted browser
+
+A hosted-browser service gives you a complete endpoint, such as `wss://browsers.example.com/session?token=…`. Pass
+it to `layerConnect` unchanged. Strider connects to a `ws:` or `wss:` endpoint directly, path and query included,
+so unlike the local Chrome above, there's no debugging port to open and nothing to look up first.
+
+The endpoint usually carries the token that lets you in, so treat it as a secret: read it from the environment, and
+don't log it or commit it:
+
+```ts
+import { NodeSocket } from "@effect/platform-node"
+import { Chromium } from "@usestrider/browser/chromium"
+import { Config, Effect, Layer, Redacted } from "effect"
+
+const Hosted = Layer.unwrap(Effect.gen(function*() {
+  const endpoint = yield* Config.Redacted("BROWSER_WS_ENDPOINT")
+  return Chromium.layerConnect(Redacted.value(endpoint))
+})).pipe(Layer.provide(NodeSocket.layerWebSocketConstructor))
+```
+
+The service runs the browser, so it decides when the browser ends: when the layer's scope closes, Strider only
+disconnects. To end the browser sooner, call [`browser.close`](#the-connection).
+
 ## Access levels
 
 An access level limits what a program can do to a tab it didn't open, which a person or another program may be
