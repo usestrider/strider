@@ -85,11 +85,18 @@ export interface NetworkOptions {
    */
   readonly domSnapshots?: false | undefined
   /**
-   * Network entries: the requests a `Har` would record, with their bodies.
+   * Network entries: the requests a `Har` would record, with their bodies, but for the scripts' unless
+   * `includeScriptBodies` is set.
    *
    * @default false
    */
   readonly network?: boolean | undefined
+  /**
+   * Keeps the bodies of the scripts a page loads, such as a `<script src>`'s, in the network entries.
+   *
+   * @default false
+   */
+  readonly includeScriptBodies?: boolean | undefined
 }
 
 /**
@@ -109,6 +116,13 @@ export interface SnapshotOptions {
    * Network entries, so DOM snapshots render with their resources.
    */
   readonly network: true
+  /**
+   * Keeps the bodies of the scripts a page loads, such as a `<script src>`'s, in the network entries. DOM
+   * snapshots render without them, since the viewer never runs a snapshot's scripts.
+   *
+   * @default false
+   */
+  readonly includeScriptBodies?: boolean | undefined
 }
 
 /**
@@ -163,6 +177,9 @@ export interface Recording extends Declaration.Registration {
  *   `observeWebSockets` is in place, where the handshake's entry carries `_observedBy: "script"`. On Firefox and
  *   WebKit, a textual response body is the text the browser decoded, not always the bytes the server sent, as in
  *   a `Har` (`network.responseBody.textBytes`).
+ * - The network leaves out the bodies of the scripts a page loads, such as a `<script src>`'s, which the viewer
+ *   never runs, unless `includeScriptBodies` is set; their entries stay, with their headers and sizes. JavaScript
+ *   fetched with `fetch` or `XMLHttpRequest` keeps its body. A `Har` recorded beside the trace keeps every body.
  * - `domSnapshots` adds a snapshot of each frame of the page before and after each action and navigation, which
  *   the viewer renders with the recorded network and the action's target highlighted.
  * - Times come from Strider's clock, never Effect's, so a trace made under `TestClock` still has a timeline.
@@ -254,7 +271,8 @@ export const record = (
       ))
     }
     if (options?.network === true) {
-      yield* HarImpl.collect(runtime, found, ["response"], yield* NetworkResponse.BodyLimit, id).pipe(
+      const skip = options.includeScriptBodies === true ? undefined : TraceImpl.scriptResources
+      yield* HarImpl.collect(runtime, found, ["response"], yield* NetworkResponse.BodyLimit, id, skip).pipe(
         Effect.mapError((error) => Deadline.isTimeout(error) ? error : fail(error))
       )
     }
@@ -267,6 +285,7 @@ export const record = (
         screenshots: options?.screenshots ?? "off",
         screencast,
         network: options?.network === true,
+        scriptBodies: options?.includeScriptBodies === true,
         domSnapshots: options?.domSnapshots === true
       },
       scope

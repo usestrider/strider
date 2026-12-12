@@ -748,6 +748,11 @@ export type Declaration =
     readonly bodies: ReadonlyArray<"request" | "response">
     /** Bytes kept per body, at most; larger ones aren't kept. */
     readonly maxBytes: number
+    /**
+     * Requests whose response bodies this collection doesn't want, by resource type, such as a trace's scripts.
+     * A backend that can tell keeps none of theirs for this collection; another collection may still keep them.
+     */
+    readonly skipResponses?: ReadonlyArray<NetworkRequest.ResourceType> | undefined
     /** Reserve native encoding overhead for decoded request-byte subscriptions; legacy collectors keep their encoded limit. */
     readonly decodedRequestBytes?: true | undefined
     /**

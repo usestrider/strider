@@ -117,7 +117,8 @@ Page captures are opt-in:
 | none                         | operations, available caller locations and sources, logs, errors, and console output                          |
 | `screenshots: "perAction"`   | a screenshot after each action, navigation, and page-associated expectation, on success or failure |
 | `screencast`                 | frames as the page renders: `"native"`, the browser's own: the page's [video](/docs/tools/video) where the browser can write one, Chromium's frames otherwise, and `Unsupported` on WebKit without video enabled and an attached Firefox; or `{ polled: "250 millis" }`, screenshots at an interval on any browser |
-| `network: true`              | the page's requests and responses                                     |
+| `network: true`              | the page's requests and responses, with their bodies, except those of the scripts the page loads, which the viewer never runs |
+| `includeScriptBodies: true`  | the bodies of the scripts the page loads, such as a `<script src>`'s; JavaScript fetched with `fetch` keeps its body without it |
 | `domSnapshots: true`         | each frame's DOM before and after every action, which the viewer renders; needs `network` |
 
 DOM snapshots change nothing in the page. They're taken in an
