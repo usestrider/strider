@@ -1367,6 +1367,35 @@ export const recordings = (name: string, backend: Layer.Layer<Browser.Browser, u
       )
 
       it.effect(
+        "captures the action phase when the page engine applies a select option",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(
+              yield* fixture("<select><option value=\"a\">A</option><option value=\"b\">B</option></select>")
+            )
+            const trace = yield* Trace.record(page, { domSnapshots: true, network: true, screenshots: "perAction" })
+            yield* page.locator("select").selectOption({ value: "b" })
+            const out = path.join(directory(), "select-action.zip")
+            yield* trace.exportTrace(out)
+            const events = lines((yield* unzip(out)).get("trace.trace"))
+            const step = events.find((event) => event.type === "before" && event.title === "Locator.selectOption")!
+            const snapshots = events.filter((event) => event.type === "frame-snapshot").map((event) => event.snapshot)
+            const phases = snapshots.filter((snapshot) => snapshot.callId === step.callId && snapshot.isMainFrame)
+            assert.deepStrictEqual(phases.map((snapshot) => snapshot.phase), ["before", "action", "after"])
+            const action = phases.find((snapshot) => snapshot.phase === "action")!
+            const select = find(expand(snapshots, action), (node) => node[0] === "SELECT")!
+            assert.strictEqual(select[1].__playwright_target__, "")
+            assert.deepStrictEqual(
+              events.filter((event) => event.type === "screenshot" && event.callId === step.callId)
+                .map((event) => event.phase),
+              ["before", "action", "after"]
+            )
+          })),
+        timeout
+      )
+
+      it.effect(
         "records DOM snapshots of every frame before, at the input of, and after each action, its target marked and its secrets redacted, and screenshots in each phase",
         () =>
           Effect.gen(function*() {
