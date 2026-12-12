@@ -365,7 +365,7 @@ const callInDocument = Effect.fnUntraced(function*(
           // Realm lookup and installation cannot apply this round. Its own evaluation may do so once started.
           if (!replay) {
             const record = yield* Operation.current
-            if (Option.isSome(record)) record.value.markSent()
+            if (Option.isSome(record)) yield* Operation.sending(record.value)
           }
           sent = true
           return yield* encoded === undefined

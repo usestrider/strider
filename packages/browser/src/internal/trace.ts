@@ -486,9 +486,11 @@ export const start = Effect.fnUntraced(function*(
         if (captures.length > 0) snapshots.push({ callId, phase, page: page.id, at: Adapter.now(), captures })
       }))
 
-  /** The action's target, by its locator, now: `None` where it matches no one element. */
+  /**
+   * The action's target, by its locator, now: `None` where it matches no one element, or isn't found within a second
+   * on the browser's clock, which bounds the whole lookup, its commands' replies included.
+   */
   const targetOf = (page: Model.PageEntry, subject: Recorders.Subject) =>
-    // A second on the browser's clock
     Effect.flatMap(
       BrowserClock.after(1000),
       (at) => Runtime.element(runtime, page, subject.steps, Operation.idNow(), at)
@@ -496,7 +498,9 @@ export const start = Effect.fnUntraced(function*(
       Effect.map((found): Option.Option<Capture.CaptureTarget> =>
         found._tag === "Found" ? Option.some({ node: found.node, secret: subject.secret }) : Option.none()
       ),
-      Effect.orElseSucceed(() => Option.none<Capture.CaptureTarget>())
+      Effect.orElseSucceed(() => Option.none<Capture.CaptureTarget>()),
+      BrowserClock.timeoutOption(1000),
+      Effect.map(Option.flatten)
     )
 
   const recorder: Recorders.Recorder = {

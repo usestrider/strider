@@ -185,6 +185,10 @@ export interface Recording extends Declaration.Registration {
  * - `domSnapshots` needs `network: true`, since a snapshot's images, fonts, and cross-origin styles come from the
  *   network recording. The types refuse one without the other; options that get past them, such as a cast, fail
  *   with `InvalidInput`.
+ * - The capture at an action's input runs before its input is sent, apart from its deadline, and can't be
+ *   interrupted, so it adds to the action's time: a lookup of its target within one second, its frames' snapshots
+ *   within five seconds together, and its screenshot within one second, about seven seconds at most for each
+ *   recording that covers the action. Each capture that doesn't finish in its budget is left out.
  * - Snapshots are taken in an isolated world of Strider's, which the page can't see, and each one reads every
  *   stylesheet again. Stock WebKit has no isolated worlds, so there they run in the page's own.
  * - The viewer draws a snapshot's canvas from the action's screenshot, so canvases need

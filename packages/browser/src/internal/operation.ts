@@ -90,12 +90,26 @@ export const diagnostics = (
 }
 
 /**
- * A reply confirms only this call; interruption and arbitrary failures leave its delivery uncertain. Before the call,
- * the recordings of the operations it runs in see the moment of input, the first time one does.
+ * The moment an operation is about to send what may change the page, a native input write or an engine round that
+ * applies an action: the recordings of the operations it runs in see it the first time, before anything is sent, apart
+ * from the operation's record and deadline.
+ */
+const inputMoment: Effect.Effect<void> = Recorders.atInput((self) => detached(self))
+
+/**
+ * Marks `record` sent, as `Record.markSent` does, once the recordings of the operations it runs in have seen the
+ * moment of input: the dispatch every sending step goes through, a native write's and an engine round's alike.
+ */
+export const sending = (record: Record): Effect.Effect<void> =>
+  Effect.andThen(inputMoment, Effect.sync(() => record.markSent()))
+
+/**
+ * A reply confirms only this call; interruption and arbitrary failures leave its delivery uncertain. Like `sending`,
+ * it begins its dispatch after the moment of input.
  */
 export const answered = <A, E, R>(record: Record, call: Effect.Effect<A, E, R>) =>
   Effect.andThen(
-    Recorders.atInput(detached),
+    inputMoment,
     Effect.acquireUseRelease(
       Effect.sync(() => record.beginDispatch()),
       () => call,

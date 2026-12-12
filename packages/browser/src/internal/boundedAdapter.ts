@@ -227,10 +227,9 @@ export const make = (adapter: Connection): Bounded => {
           case "Read":
             return noting(record, kind, record.bound(unbounded, hint(kind)))
           case "Write":
-            return Effect.suspend(() => {
-              record.markSent()
-              return noting(record, kind, record.bound(Operation.answered(record, unbounded), hint(kind)))
-            })
+            return Operation.sending(record).pipe(
+              Effect.andThen(noting(record, kind, record.bound(Operation.answered(record, unbounded), hint(kind))))
+            )
           case "Create":
             return creating(record, kind, unbounded, (made) => close!(adapter, made as never))
         }

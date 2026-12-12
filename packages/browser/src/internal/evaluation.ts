@@ -233,7 +233,7 @@ export interface Call {
 /** Calls a function in a realm, until the deadline: its result, or why there is none. */
 export const call = (runtime: Runtime.Runtime, options: Call): Effect.Effect<Adapter.RemoteValue, Failure> =>
   Effect.gen(function*() {
-    if (options.dispatch !== undefined) options.dispatch.markSent()
+    if (options.dispatch !== undefined) yield* Operation.sending(options.dispatch)
     const call = runtime.model.adapter.evaluate(options.realm, {
       functionDeclaration: options.functionDeclaration,
       arguments: options.arguments,
