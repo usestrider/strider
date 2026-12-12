@@ -12,6 +12,7 @@ import {
   Declaration,
   Device,
   Expect,
+  NetworkRequest,
   Page,
   PageClock,
   Pixels,
@@ -865,6 +866,92 @@ export const declarations = (
           }))
         }), timeout)
 
+      it.effect("gives the headers a continue changes as the ones the request was sent with", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.route(`${origin}/echo*`, () =>
+              Route.continueWith((request) =>
+                request.pipe(
+                  HttpClientRequest.removeHeader("x-removed"),
+                  HttpClientRequest.setHeader("x-added", "1")
+                )
+              ))
+            const request = yield* NetworkRequest.next(page, { url: `${origin}/echo` })
+            // The cookie is the echo's alone, and gone before the next case
+            const result = yield* run(
+              page,
+              origin,
+              `document.cookie = 'flavor=oat; path=/echo';
+               const echo = await fetch('/echo', { headers: { 'x-removed': '1', 'x-kept': '1' } }).then((r) => r.json());
+               document.cookie = 'flavor=; path=/echo; max-age=0';
+               return ['x-removed', 'x-kept', 'x-added'].map((name) => echo.headers[name] ?? null)`
+            )
+            const sent = yield* NetworkRequest.headersSent(page, yield* request).pipe(Deadline.within("1 second"))
+            assert.deepStrictEqual(
+              [
+                result,
+                ["x-removed", "x-kept", "x-added"].map((name) =>
+                  sent[name] ?? null
+                )
+              ],
+              [[null, "1", "1"], [null, "1", "1"]]
+            )
+            // WebKit's completion metrics include the cookie for a routed request that finishes.
+            assert.include(sent.cookie, "flavor=oat")
+          }))
+        }), timeout)
+
+      it.effect("settles changed sent headers when a response body is aborted", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.route(`${origin}/events`, () =>
+              Route.continueWith((request) =>
+                request.pipe(
+                  HttpClientRequest.removeHeader("x-removed"),
+                  HttpClientRequest.setHeader("x-added", "1")
+                )
+              ))
+            const request = yield* NetworkRequest.next(page, { url: `${origin}/events` })
+            const result = yield* run(
+              page,
+              origin,
+              `const controller = new AbortController();
+               const response = await fetch('/events', { signal: controller.signal, headers: { 'x-removed': '1' } });
+               const body = response.text();
+               controller.abort();
+               return body.then(() => 'finished', () => 'aborted')`
+            )
+            assert.strictEqual(result, "aborted")
+            const sent = yield* NetworkRequest.headersSent(page, yield* request).pipe(Deadline.within("1 second"))
+            assert.isUndefined(sent["x-removed"])
+            assert.strictEqual(sent["x-added"], "1")
+          }))
+        }), timeout)
+
+      it.effect("reports the body length after a header-only continue", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.route(`${origin}/echo*`, () =>
+              Route.continueWith(HttpClientRequest.setHeader("x-added", "1")))
+            const request = yield* NetworkRequest.next(page, { url: `${origin}/echo` })
+            const received = yield* run(
+              page,
+              origin,
+              `const echo = await fetch('/echo', { method: 'POST', body: 'hello' }).then((r) => r.json());
+               return [echo.headers['x-added'], echo.headers['content-length']]`
+            )
+            const sent = yield* NetworkRequest.headersSent(page, yield* request).pipe(Deadline.within("1 second"))
+            assert.deepStrictEqual(received, ["1", "5"])
+            assert.strictEqual(sent["content-length"], "5")
+          }))
+        }), timeout)
+
       it.effect("preserves content type for later routes and the server after a header-only change", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
@@ -1250,6 +1337,10 @@ export const declarations = (
               return Route.continueWith(HttpClientRequest.setHeader("x-chain", later ? "original" : "changed"))
             })
             const next = `/redirect-to?later=1&to=/echo`
+            const firstUrl = `${origin}/redirect-to?to=${encodeURIComponent(next)}`
+            const first = yield* NetworkRequest.next(page, { url: firstUrl })
+            const second = yield* NetworkRequest.next(page, { url: `${origin}${next}` })
+            const last = yield* NetworkRequest.next(page, { url: `${origin}/echo` })
             const result = yield* run(
               page,
               origin,
@@ -1257,9 +1348,12 @@ export const declarations = (
               headers: { 'x-chain': 'original' }
             }).then((r) => r.json()).then((r) => r.headers['x-chain'])`
             )
+            assert.strictEqual((yield* NetworkRequest.headersSent(page, yield* first))["x-chain"], "changed")
+            assert.strictEqual((yield* NetworkRequest.headersSent(page, yield* last))["x-chain"], result)
             if (yield* fullySupports("interception.redirects")) {
               assert.deepStrictEqual(seen, ["original", "changed"])
               assert.strictEqual(result, "original")
+              assert.strictEqual((yield* NetworkRequest.headersSent(page, yield* second))["x-chain"], "original")
             }
           }))
         }), timeout)
@@ -1321,12 +1415,18 @@ export const declarations = (
             })
             yield* page.route(`${origin}/echo*`, () =>
               Route.fallthroughWith(HttpClientRequest.setHeader("x-chain", "1")))
+            const fulfilled = yield* NetworkRequest.next(page, { url: `${origin}/echo?fulfill` })
+            const aborted = yield* NetworkRequest.next(page, { url: `${origin}/echo?abort` })
             const result = yield* run(
               page,
               origin,
               `const read = (url) => fetch(url).then((r) => r.json(), () => 'blocked');
                return [await read('/echo?fulfill'), await read('/echo?abort'), (await read('/echo?fail')).headers['x-chain'], (await read('/echo?default')).headers['x-chain']]`
             )
+            for (const observed of [yield* fulfilled, yield* aborted]) {
+              const sent = yield* NetworkRequest.headersSent(page, observed).pipe(Deadline.within("1 second"))
+              assert.strictEqual(sent["x-chain"], observed.headers["x-chain"])
+            }
             assert.deepStrictEqual(result, [{ seen: "1" }, "blocked", "1", "1"])
           }))
         }), timeout)

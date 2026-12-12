@@ -202,6 +202,18 @@ export interface RequestEntry {
   /** The current hop's headers as the request event gave them, which leave its cookies out (Q158). */
   requestHeaders: Network.Headers
   /**
+   * The hop a route paused at its request phase: its response carries no headers as sent, so they wait for
+   * `Network.loadingFinished`'s metrics.
+   */
+  pausedHop?: NetworkRequest.HopId | undefined
+  /**
+   * The headers WebKit accepted a route's continue of the paused hop with, which a redirect or a failure, reported
+   * with no headers as sent, falls back to. They lack what the network adds, such as `Content-Length` and `Host`.
+   */
+  routedHeaders?: Network.Headers | undefined
+  /** The paused hop's headers as sent are still to be reported. */
+  sentPending?: boolean | undefined
+  /**
    * A document's response body, read as its load finished where a body collection is declared: WebKit forgets it
    * once the page navigates on (Q179).
    */
