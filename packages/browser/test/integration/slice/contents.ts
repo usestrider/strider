@@ -4223,10 +4223,19 @@ export const contents = (
             assert.deepStrictEqual(box, { width: 120 * ratio, height: 80 * ratio })
             const frame = page.frame(page.locator("#frame"))
             yield* frame.locator("#inner").pipe(Expect.toBeVisible)
+            // The iframe is below the fold, where Chromium and Firefox render no frames for it, and the capture
+            // waits for its element to hold still without scrolling it into view
+            const inside = yield* frame.resolve
+            const scrolls = Effect.all([
+              page.evaluateInMainWorld(() => [scrollX, scrollY]),
+              inside.evaluateInMainWorld(() => [scrollX, scrollY])
+            ])
+            const before = yield* scrolls
             const inner = pngSize(
               yield* page.screenshot({ area: { element: frame.locator("#inner") } })
             )
             assert.deepStrictEqual(inner, { width: 50 * ratio, height: 40 * ratio })
+            assert.deepStrictEqual(yield* scrolls, before)
             const full = pngSize(yield* page.screenshot({ area: "fullPage" }))
             assert.strictEqual(full.height, (1500 + 80 + 200 + 1000) * ratio + (full.height % ratio))
             // Every backend writes JPEG: stock WebKit re-encodes its PNG with its own encoder, as it does WebP

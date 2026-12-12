@@ -2551,6 +2551,51 @@ export const engine = (backend: Backend) =>
             assert.strictEqual(response.reason._tag, "NoRenderingOpportunity")
           }), timeout)
 
+        const measure = (stable: number): Extract<Engine.Request, { op: "act" }> => ({
+          op: "act",
+          steps: [{ _tag: "Css", selector: "#go" }],
+          checks: {
+            ...all,
+            rendered: false,
+            enabled: false,
+            notInert: false,
+            inViewport: false,
+            receivesPointer: false,
+            stable
+          },
+          cap: 1000,
+          action: { _tag: "Measure" },
+          apply: false
+        })
+
+        it.effect("measures a still element on a timer when its document renders no frame", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<button id="go" style="position:absolute;left:10px;top:20px;width:30px;height:40px">Go</button>`,
+              "() => { globalThis.requestAnimationFrame = () => 0 }"
+            )
+            const response = yield* send(measure(2))
+            assert(response._tag === "Ready", JSON.stringify(response))
+            assert.deepInclude(response.box?.rect, { x: 10, y: 20, width: 30, height: 40 })
+          }), timeout)
+
+        it.effect("doesn't measure an element a timer keeps moving when its document renders no frame", () =>
+          Effect.gen(function*() {
+            const { send } = yield* open(
+              backend,
+              `<button id="go" style="position:absolute;left:10px;top:20px">Go</button>`,
+              `() => {
+                globalThis.requestAnimationFrame = () => 0
+                let left = 10
+                setInterval(() => { document.getElementById("go").style.left = (left += 1) + "px" }, 30)
+              }`
+            )
+            const response = yield* send(measure(2))
+            assert(response._tag === "NotReady", JSON.stringify(response))
+            assert.deepStrictEqual(response.reason, { _tag: "NotStable" })
+          }), timeout)
+
         it.effect("filters role queries by native and ARIA states", () =>
           Effect.gen(function*() {
             const { send } = yield* open(
