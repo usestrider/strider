@@ -8367,34 +8367,38 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
           yield* target.pipe(Expect.toContainText(["o W"], { useInnerText: true }))
         })), timeout)
 
-      it.effect("tests a regular expression against the text as written, and a string against it collapsed", () =>
-        Effect.scoped(Effect.gen(function*() {
-          const { url } = yield* fixture(() =>
-            `<p id="poem">Line one\n  line   two</p><label for="field">First   name</label>` +
-            `<input id="field" placeholder="Your   name"><pre id="code">a   b</pre>`
-          )
-          const page = yield* newPage
-          yield* page.goto(url)
-          const one = Expect.toHaveCount(1)
-          // Queries and filters: a pattern sees line breaks and repeated spaces, a string matches across them
-          yield* page.getByText(/one\n {2}line {3}two/).pipe(one)
-          yield* page.getByText("one line two").pipe(one)
-          yield* page.locator("p").filter({ hasText: /line {3}two/ }).pipe(one)
-          yield* page.locator("p").filter({ hasNotText: /line two/ }).pipe(one)
-          yield* page.getByLabel(/First {3}name/).pipe(one)
-          yield* page.getByLabel("First name").pipe(one)
-          yield* page.getByPlaceholder(/Your {3}name/).pipe(one)
-          yield* page.getByPlaceholder("Your name", { exact: true }).pipe(one)
-          // Expectations, on the text content and on the rendered text
-          const poem = page.locator("#poem")
-          yield* poem.pipe(Expect.toHaveText(/^Line one\n {2}line {3}two$/))
-          yield* poem.pipe(Expect.toContainText(/line {3}two/))
-          yield* poem.pipe(Expect.toHaveText("Line one line two"))
-          yield* poem.pipe(Expect.toContainText(["one line"]))
-          const code = page.locator("#code")
-          yield* code.pipe(Expect.toHaveText(/^a {3}b$/, { useInnerText: true }))
-          yield* code.pipe(Expect.toHaveText("a b", { useInnerText: true }))
-        })), timeout)
+      it.effect(
+        "tests a regular expression against the text as written, and a string against it collapsed",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<p id="poem">Line one\n  line   two</p><label for="field">First   name</label>` +
+              `<input id="field" placeholder="Your   name"><pre id="code">a   b</pre>`
+            )
+            const page = yield* newPage
+            yield* page.goto(url)
+            const one = Expect.toHaveCount(1)
+            // Queries and filters: a pattern sees line breaks and repeated spaces, a string matches across them
+            yield* page.getByText(/one\n {2}line {3}two/).pipe(one)
+            yield* page.getByText("one line two").pipe(one)
+            yield* page.locator("p").filter({ hasText: /line {3}two/ }).pipe(one)
+            yield* page.locator("p").filter({ hasNotText: /line two/ }).pipe(one)
+            yield* page.getByLabel(/First {3}name/).pipe(one)
+            yield* page.getByLabel("First name").pipe(one)
+            yield* page.getByPlaceholder(/Your {3}name/).pipe(one)
+            yield* page.getByPlaceholder("Your name", { exact: true }).pipe(one)
+            // Expectations, on the text content and on the rendered text
+            const poem = page.locator("#poem")
+            yield* poem.pipe(Expect.toHaveText(/^Line one\n {2}line {3}two$/))
+            yield* poem.pipe(Expect.toContainText(/line {3}two/))
+            yield* poem.pipe(Expect.toHaveText("Line one line two"))
+            yield* poem.pipe(Expect.toContainText(["one line"]))
+            const code = page.locator("#code")
+            yield* code.pipe(Expect.toHaveText(/^a {3}b$/, { useInnerText: true }))
+            yield* code.pipe(Expect.toHaveText("a b", { useInnerText: true }))
+          })),
+        timeout
+      )
 
       it.effect(
         "expects text, attributes and URLs ignoring case, rendered text, and contained lists",
