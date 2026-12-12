@@ -1118,6 +1118,64 @@ export const recordings = (name: string, backend: Layer.Layer<Browser.Browser, u
       )
 
       it.effect(
+        "leaves a script's body out of a trace unless asked, keeping a fetched script's, and a HAR's",
+        () =>
+          Effect.gen(function*() {
+            const tag = crypto.randomUUID()
+            const script = (js: string) => `/script?js=${encodeURIComponent(js)}`
+            const url = yield* fixture(
+              `<script src="${script(`window.loaded = "${tag}"`)}"></script>
+<script>window.fetched = fetch(${JSON.stringify(script(`"fetched ${tag}"`))}).then((r) => r.text())</script>`
+            )
+            const loaded = new URL(script(`window.loaded = "${tag}"`), url).href
+            const fetched = new URL(script(`"fetched ${tag}"`), url).href
+            const out = directory()
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              const omitting = yield* Trace.record(page, { network: true })
+              const including = yield* Trace.record(page, { network: true, includeScriptBodies: true })
+              const har = yield* Har.record(page, { content: "embed", url: /\/script\?/ })
+              yield* page.goto(url, { waitUntil: "load" })
+              yield* page.evaluateInMainWorld(() => (window as unknown as { fetched: Promise<string> }).fetched)
+              yield* har.entries.waitFor((count) => count === 2)
+              yield* omitting.exportTrace(path.join(out, "omitting.zip"))
+              yield* including.exportTrace(path.join(out, "including.zip"))
+              yield* har.exportHar(path.join(out, "scripts.har"))
+            }))
+            const bodies = Effect.fnUntraced(function*(file: string) {
+              const files = yield* unzip(path.join(out, file))
+              const entries = lines(files.get("trace.network"))
+                .filter((line) => line.type === "resource-snapshot")
+                .map((line) => line.snapshot)
+              const body = (url: string) => {
+                const entry = entries.find((entry) => entry.request.url === url)
+                assert.isDefined(entry, `${url} in ${file}: ${entries.map((entry) => entry.request.url).join(", ")}`)
+                return entry.response.content._file === undefined
+                  ? undefined
+                  : text(files.get(entry.response.content._file))
+              }
+              return { loaded: body(loaded), fetched: body(fetched) }
+            })
+            assert.deepStrictEqual(yield* bodies("omitting.zip"), {
+              loaded: undefined,
+              fetched: `"fetched ${tag}"`
+            })
+            assert.deepStrictEqual(yield* bodies("including.zip"), {
+              loaded: `window.loaded = "${tag}"`,
+              fetched: `"fetched ${tag}"`
+            })
+            const entries: ReadonlyArray<HarEntry> = JSON.parse(
+              fs.readFileSync(path.join(out, "scripts.har"), "utf8")
+            ).log.entries
+            assert.strictEqual(
+              entries.find((entry) => entry.request.url === loaded)?.response.content.text,
+              `window.loaded = "${tag}"`
+            )
+          }),
+        timeout
+      )
+
+      it.effect(
         "records the emulation its context was created with in a trace's header, and no secret",
         () =>
           Effect.gen(function*() {
