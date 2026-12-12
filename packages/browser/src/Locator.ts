@@ -124,7 +124,7 @@ export interface RoleOptions {
    * menuitemradio, option, or treeitem. ARIA keywords are ASCII case-insensitive without trimming.
    * Mixed matches false on radio, menuitemradio, and switch; on the other four roles it matches
    * neither boolean. Native indeterminate inputs match neither boolean. Absent, empty, undefined,
-   * and unrecognized values match neither boolean on option/treeitem and false on the other roles.
+   * and unrecognized values match false on every role.
    *
    * **Example** (Filter by checked)
    *
@@ -1043,9 +1043,7 @@ export interface ReadonlyLocator
    * Native checkbox and radio inputs use their checked property, including when indeterminate.
    * ARIA roles checkbox, radio, switch, menuitemcheckbox, menuitemradio, option, and treeitem use
    * aria-checked keywords ASCII case-insensitively, without trimming. True reads true; false and
-   * mixed read false. Absent, empty, undefined, and unrecognized values read false on the first five
-   * roles; on option/treeitem they fail with WrongElement, as do check/uncheck before input.
-   * Use explicit true, false, or mixed tokens to make option/treeitem checkable.
+   * mixed read false, as do absent, empty, undefined, and unrecognized values.
    * Selection through aria-selected is independent. Other elements fail with WrongElement.
    *
    * **Example** (Reading a preference)
@@ -1806,7 +1804,7 @@ export interface Locator extends ReadonlyLocator {
    *
    * **Details**
    *
-   * Checked state follows `isChecked`, including its supported ARIA roles and optional checkability. If
+   * Checked state follows `isChecked`, including its supported ARIA roles. If
    * it's already checked, nothing is sent. Otherwise it clicks and reads the state again; a click that
    * didn't check it fails with `StateUnchanged{expected: "checked"}`. The selected element's own checked
    * state takes precedence. Otherwise a selected label, or an ordinary descendant's nearest DOM label,
@@ -1854,7 +1852,7 @@ export interface Locator extends ReadonlyLocator {
    *
    * **Details**
    *
-   * It follows `check`, using the checked state and optional checkability described by `isChecked`. The
+   * It follows `check`, using the checked state described by `isChecked`. The
    * selected element's own checked state takes precedence. Otherwise a selected label, or an ordinary
    * descendant's nearest DOM label, supplies its associated control. The selected element remains the
    * click target and position origin. If already unchecked, nothing is sent. A checked native radio

@@ -3046,9 +3046,8 @@ export function engine(render: (root: SnapNode) => string) {
         checked: false
       }
     }
-    // Invalid optional state must not authorize check/uncheck input.
-    const fallback = role === "option" || role === "treeitem" ? null : false
-    return { state: fallback, checked: fallback }
+    // An absent or unrecognized value is unchecked on every checkable role, so check clicks and then verifies
+    return { state: false, checked: false }
   }
 
   const checkedOf = (element: Element): boolean | null => checkedState(element).checked
