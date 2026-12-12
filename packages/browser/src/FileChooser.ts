@@ -85,19 +85,12 @@ export const FileChooser = Schema.Union([Schema.TaggedStruct("Single", {}), Sche
 export type FileChooser = typeof FileChooser.Type
 
 /**
- * A file chooser as a handler receives it, with the decisions it offers: `select`, `clear`, and `cancel`.
+ * A file chooser as a handler receives it, with the decisions it offers: `select` and `cancel`.
  *
  * **Details**
  *
- * `select` gives the input the files, replacing what it held. `clear` empties the input, as an empty selection
- * does, and fires `input` and `change`. `cancel` leaves the input as it was. Each is an Effect: return one
- * directly from a handler, or use `return yield*` after other work in a generator. Its result is the decision the
- * handler machinery sends to the browser.
- *
- * **Gotchas**
- *
- * `clear` needs the browser to identify the chooser's input; otherwise the decision fails with `Unsupported`, and
- * the chooser is canceled.
+ * `select` and `cancel` are Effects: return one directly from a handler, or use `return yield*` after other
+ * work in a generator. Its result is the decision the handler machinery sends to the browser.
  *
  * @stability unstable
  * @category models
@@ -107,13 +100,11 @@ export type Pending =
   | {
     readonly _tag: "Single"
     select(file: FileInput.FileInput): Effect.Effect<Decision>
-    readonly clear: Effect.Effect<Decision>
     readonly cancel: Effect.Effect<Decision>
   }
   | {
     readonly _tag: "Multiple"
     select(files: ReadonlyArray<FileInput.FileInput>): Effect.Effect<Decision>
-    readonly clear: Effect.Effect<Decision>
     readonly cancel: Effect.Effect<Decision>
   }
 
@@ -316,16 +307,16 @@ export const handle = <E, R>(
  * to the browser, or that `document.open()` replaced, where the page's listener was added first; and a page or
  * frame that refused Strider's setup script.
  *
- * **Example** (Choosing two photos)
+ * **Example** (Clearing a file input through its chooser)
  *
  * ```ts import.meta.vitest
- * import { FileChooser, FileInput, Page } from "@usestrider/browser"
+ * import { FileChooser, Page } from "@usestrider/browser"
  * import { Effect } from "effect"
  *
- * const addPhotos = Effect.fn("addPhotos")(function*(page: Page.Page) {
- *   const photos = [FileInput.local("./front.jpg"), FileInput.local("./back.jpg")]
- *   yield* FileChooser.handle(page, FileChooser.choose(photos))
- *   yield* page.getByRole("button", { name: "Add photos" }).click()
+ * const removeAvatar = Effect.fn("removeAvatar")(function*(page: Page.Page) {
+ *   // The avatar input takes one file; choosing none empties it
+ *   yield* FileChooser.handle(page, FileChooser.choose([]))
+ *   yield* page.getByRole("button", { name: "Change avatar" }).click()
  * })
  * ```
  *

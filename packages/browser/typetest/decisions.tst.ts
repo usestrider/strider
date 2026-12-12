@@ -60,7 +60,6 @@ describe("decision Effects", () => {
       }
     }
     expect(chooser.cancel).type.toBe<Effect.Effect<FileChooser.Decision>>()
-    expect(chooser.clear).type.toBe<Effect.Effect<FileChooser.Decision>>()
     expect<ReturnType<typeof chooser.select>>().type.toBe<Effect.Effect<FileChooser.Decision>>()
   })
   it("requires Effect-only handler returns", () => {

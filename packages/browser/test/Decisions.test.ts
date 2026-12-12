@@ -357,7 +357,6 @@ describe("decision Effects", () => {
         for (
           const effect of [
             select,
-            pending.clear,
             pending.cancel,
             FileChooser.choose(file)(pending),
             FileChooser.choose([])(pending)
@@ -371,58 +370,53 @@ describe("decision Effects", () => {
   }
 
   for (const multiple of [false, true]) {
-    for (const direct of [false, true]) {
-      it.effect(`refuses ${direct ? "clear" : "choose([])"} on an unidentified ${multiple ? "multiple" : "single"} chooser`, () => {
-        let send!: Adapter.Sink
-        const calls: Array<Adapter.Decision> = []
-        const reports: Array<string> = []
-        const connection = BrowserImpl.layer((sink) => {
-          send = sink
-          return Fake.connect([], {
-            info: new Browser.Info(Fake.info),
-            capabilities: new Browser.CapabilitySet({
-              entries: Fake.capabilities.map((entry) =>
-                entry.name === "fileChooser" ? { ...entry, status: "supported", limitations: [] } : entry
-              )
-            })
-          })(sink).pipe(Effect.map((adapter) => ({
-            ...adapter,
-            resolve: (_obligation: Adapter.ObligationId, decision: Adapter.Decision) => {
-              calls.push(decision)
-              return Effect.void
-            }
-          })))
-        })
-        return Effect.scoped(Effect.gen(function*() {
-          const page = yield* Browser.newPage()
-          const registration = yield* FileChooser.handle(
-            page,
-            direct ? (pending) => pending.clear : FileChooser.choose([])
-          )
-          const resolution = yield* AutoResolution.next(page, { subject: "FileChooser" })
-          yield* send({
-            _tag: "ObligationOpened",
-            obligation: "chooser-unidentified" as Adapter.ObligationId,
-            subject: { _tag: "FileChooser", navigable: Handles.page(page).entry.id, multiple, element: Option.none() }
+    it.effect(`refuses choose([]) on an unidentified ${multiple ? "multiple" : "single"} chooser`, () => {
+      let send!: Adapter.Sink
+      const calls: Array<Adapter.Decision> = []
+      const reports: Array<string> = []
+      const connection = BrowserImpl.layer((sink) => {
+        send = sink
+        return Fake.connect([], {
+          info: new Browser.Info(Fake.info),
+          capabilities: new Browser.CapabilitySet({
+            entries: Fake.capabilities.map((entry) =>
+              entry.name === "fileChooser" ? { ...entry, status: "supported", limitations: [] } : entry
+            )
           })
-          assert.strictEqual((yield* resolution).decision, "cancel")
-          assert.deepStrictEqual(calls.map((call) => call._tag), ["Cancel"])
-          assert.strictEqual(yield* registration.handled, 0)
-          assert.isTrue(reports.some((report) => report.includes("Unsupported")))
-          assert.isTrue(
-            reports.some((report) => report.includes("The browser didn't say which input opened the chooser"))
-          )
-        })).pipe(
-          Effect.provide(connection),
-          Effect.provideService(
-            Logger.CurrentLoggers,
-            new Set([
-              Logger.make((entry) => reports.push(JSON.stringify(Logger.formatStructured.log(entry))))
-            ])
-          )
-        )
+        })(sink).pipe(Effect.map((adapter) => ({
+          ...adapter,
+          resolve: (_obligation: Adapter.ObligationId, decision: Adapter.Decision) => {
+            calls.push(decision)
+            return Effect.void
+          }
+        })))
       })
-    }
+      return Effect.scoped(Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        const registration = yield* FileChooser.handle(page, FileChooser.choose([]))
+        const resolution = yield* AutoResolution.next(page, { subject: "FileChooser" })
+        yield* send({
+          _tag: "ObligationOpened",
+          obligation: "chooser-unidentified" as Adapter.ObligationId,
+          subject: { _tag: "FileChooser", navigable: Handles.page(page).entry.id, multiple, element: Option.none() }
+        })
+        assert.strictEqual((yield* resolution).decision, "cancel")
+        assert.deepStrictEqual(calls.map((call) => call._tag), ["Cancel"])
+        assert.strictEqual(yield* registration.handled, 0)
+        assert.isTrue(reports.some((report) => report.includes("Unsupported")))
+        assert.isTrue(
+          reports.some((report) => report.includes("The browser didn't say which input opened the chooser"))
+        )
+      })).pipe(
+        Effect.provide(connection),
+        Effect.provideService(
+          Logger.CurrentLoggers,
+          new Set([
+            Logger.make((entry) => reports.push(JSON.stringify(Logger.formatStructured.log(entry))))
+          ])
+        )
+      )
+    })
   }
 
   it.effect("cancels a chooser whose handler's files the backend refuses, and reports it", () => {

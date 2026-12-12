@@ -35,15 +35,13 @@ const decision = (files: ReadonlyArray<FileInput.FileInput> | undefined): Effect
 
 const canceled = decision(undefined)
 
-const cleared = decision([])
-
 const toFileChooser = (chooser: Model.FileChooserEvent): FileChooser.FileChooser =>
   chooser.multiple ? { _tag: "Multiple" } : { _tag: "Single" }
 
 const toPending = (chooser: Model.FileChooserEvent): FileChooser.Pending =>
   chooser.multiple
-    ? { _tag: "Multiple", select: (files) => decision(files), clear: cleared, cancel: canceled }
-    : { _tag: "Single", select: (file) => decision([file]), clear: cleared, cancel: canceled }
+    ? { _tag: "Multiple", select: (files) => decision(files), cancel: canceled }
+    : { _tag: "Single", select: (file) => decision([file]), cancel: canceled }
 
 const isDecision = (u: unknown): u is FileChooser.Decision => Predicate.hasProperty(u, DecisionTypeId)
 
@@ -171,7 +169,8 @@ export const choose = (
 (chooser: FileChooser.Pending): Effect.Effect<FileChooser.Decision, FileChooser.FileChooserError> => {
   const list: ReadonlyArray<FileInput.FileInput> = Array.isArray(files) ? files : [files as FileInput.FileInput]
   if (chooser._tag === "Multiple") return chooser.select(list)
-  if (list.length === 0) return chooser.clear
+  // No files clears the input, through the same page-side path as an empty multiple selection
+  if (list.length === 0) return decision([])
   if (list.length === 1) return chooser.select(list[0]!)
   return Effect.fail(
     new FileChooser.FileChooserError({

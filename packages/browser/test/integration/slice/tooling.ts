@@ -183,7 +183,7 @@ export const tooling = (name: string, backend: Layer.Layer<Browser.Browser, unkn
       }
 
       it.effect(
-        "clears a single file input through a chooser given no files or told to clear, and cancels keeping it",
+        "clears a single file input through a chooser given no files, and cancels keeping it",
         () =>
           Effect.gen(function*() {
             if (!(yield* supports("fileChooser"))) return
@@ -225,10 +225,6 @@ export const tooling = (name: string, backend: Layer.Layer<Browser.Browser, unkn
               yield* page.locator("#selected").pipe(Expect.toHaveText("a.txt"))
               yield* decide(FileChooser.choose([]))
               yield* out.pipe(Expect.toHaveText("0:input,change,input,change"))
-              yield* page.getByLabel("File").setInputFiles(made[0]!)
-              yield* out.pipe(Expect.toHaveText("1:input,change,input,change,input,change"))
-              yield* decide((chooser) => chooser.clear)
-              yield* out.pipe(Expect.toHaveText("0:input,change,input,change,input,change,input,change"))
             }))
           }),
         timeout
