@@ -2,10 +2,15 @@
 // which GitHub takes by hand, in the repository's settings under Social preview. The fonts come from the
 // site's Fontsource packages in node_modules.
 // CHROMIUM_PATH=/path/to/chromium pnpm --filter @usestrider/website social
-import { NodeRuntime, NodeServices } from "@effect/platform-node"
-import { Browser } from "@usestrider/browser"
-import { Chromium } from "@usestrider/browser/chromium"
-import { Config, Console, Effect, FileSystem, Layer } from "effect"
+import * as NodeRuntime from "@effect/platform-node/NodeRuntime"
+import * as NodeServices from "@effect/platform-node/NodeServices"
+import * as Browser from "@usestrider/browser/Browser"
+import * as Chromium from "@usestrider/browser/chromium/Chromium"
+import * as Config from "effect/Config"
+import * as Console from "effect/Console"
+import * as Effect from "effect/Effect"
+import * as FileSystem from "effect/FileSystem"
+import * as Layer from "effect/Layer"
 
 const images = [
   { source: "og.html", viewport: { width: 1200, height: 630 }, output: "../public/og.png" },

@@ -1,4 +1,4 @@
-import { type Page } from "@usestrider/browser"
+import type { Page } from "@usestrider/browser"
 import * as Effect from "effect/Effect"
 import type * as Scope from "effect/Scope"
 import type { Page as PlaywrightPage } from "playwright-core"

@@ -19,7 +19,7 @@ import * as Recorders from "../src/internal/recorders.ts"
 import type * as Runtime from "../src/internal/runtime.ts"
 import * as Trace from "../src/internal/trace.ts"
 import * as Tracing from "../src/internal/tracing.ts"
-import * as Target from "../src/Target.ts"
+import type * as Target from "../src/Target.ts"
 
 const file = new URL(import.meta.url).pathname
 const sourcePath = `src/${createHash("sha1").update(file).digest("hex")}.ts`

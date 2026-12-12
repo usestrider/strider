@@ -1,5 +1,5 @@
-import { Dialog, FileChooser, Page, Route } from "@usestrider/browser"
-import { Effect } from "effect"
+import { Dialog, FileChooser, type Page, Route } from "@usestrider/browser"
+import type { Effect } from "effect"
 import * as HttpClientRequest from "effect/http/HttpClientRequest"
 import * as HttpServerResponse from "effect/http/HttpServerResponse"
 import * as Redacted from "effect/Redacted"

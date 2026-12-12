@@ -1,6 +1,6 @@
 /** Page rounds must use the time left after cold engine setup. */
 import { assert, describe, it } from "@effect/vitest"
-import { Browser, Condition, Deadline, Expect, type Locator, Target } from "@usestrider/browser"
+import { Browser, Condition, Deadline, Expect, type Locator, type Target } from "@usestrider/browser"
 import * as Clock from "effect/Clock"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"

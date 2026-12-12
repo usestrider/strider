@@ -1,7 +1,7 @@
 /** A WebSocket the browser closes during the connect handshake: the close code and reason reach `ConnectionFailed`. */
 import { NodeSocket } from "@effect/platform-node"
 import { assert, describe, it } from "@effect/vitest"
-import { Browser } from "@usestrider/browser"
+import type { Browser } from "@usestrider/browser"
 import { Chromium } from "@usestrider/browser/chromium"
 import { Firefox } from "@usestrider/browser/firefox"
 import * as Effect from "effect/Effect"

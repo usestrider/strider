@@ -13,8 +13,7 @@ import * as Layer from "effect/Layer"
 import * as ChildProcess from "effect/process/ChildProcess"
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner"
 import * as Schema from "effect/Schema"
-import type * as Stream from "effect/Stream"
-import * as Streams from "effect/Stream"
+import * as Stream from "effect/Stream"
 import * as BrowserClock from "./internal/browserClock.ts"
 import * as VideoContainer from "./internal/videoContainer.ts"
 import * as Reason from "./Reason.ts"
@@ -177,7 +176,7 @@ export const VideoWriter: Context.Service<VideoWriter, VideoWriter> = Context.Se
  * end marks where the file stops, lasting one millisecond, as the variable-rate end marker does.
  */
 const resample = (frames: Stream.Stream<Frame>, fps: number): Stream.Stream<Frame> =>
-  Streams.suspend(() => {
+  Stream.suspend(() => {
     const slot = (k: number) => (k * 1e9) / fps
     let next = 0
     let latest: Frame | undefined
@@ -185,9 +184,9 @@ const resample = (frames: Stream.Stream<Frame>, fps: number): Stream.Stream<Fram
     const due = (shown: Frame | undefined, before: number): Stream.Stream<Frame> => {
       if (shown === undefined) {
         while (slot(next) < before) next++
-        return Streams.empty
+        return Stream.empty
       }
-      return Streams.unfold(undefined, () =>
+      return Stream.unfold(undefined, () =>
         Effect.sync(() => {
           if (slot(next) >= before) return undefined
           const at = slot(next)
@@ -196,16 +195,16 @@ const resample = (frames: Stream.Stream<Frame>, fps: number): Stream.Stream<Fram
         }))
     }
     return frames.pipe(
-      Streams.flatMap((frame) => {
+      Stream.flatMap((frame) => {
         const shown = latest
         latest = frame
         return due(shown, frame.at)
       }),
-      Streams.concat(Streams.suspend(() => {
+      Stream.concat(Stream.suspend(() => {
         const last = latest
-        if (last === undefined) return Streams.empty
+        if (last === undefined) return Stream.empty
         const end = Math.max(1, next, Math.ceil((last.at * fps) / 1e9 - 1e-9))
-        return due(last, slot(end)).pipe(Streams.concat(Streams.sync(() => ({ ...last, at: slot(end) }))))
+        return due(last, slot(end)).pipe(Stream.concat(Stream.sync(() => ({ ...last, at: slot(end) }))))
       }))
     )
   })
@@ -301,7 +300,7 @@ export const layerFfmpeg = (
           ], { stdin: "pipe", stdout: "ignore", stderr: "pipe", forceKillAfter: "1 second" })).pipe(BrowserClock.onLive)
           let stderr = ""
           yield* process.stderr.pipe(
-            Streams.runForEach((chunk) =>
+            Stream.runForEach((chunk) =>
               Effect.sync(() => {
                 stderr = (stderr + new TextDecoder().decode(chunk)).slice(-8192)
               })
@@ -310,7 +309,7 @@ export const layerFfmpeg = (
           )
           let initialized = false
           yield* input.pipe(
-            Streams.map((frame) => {
+            Stream.map((frame) => {
               const image = VideoContainer.image(frame)
               if (initialized) return image
               initialized = true
@@ -320,7 +319,7 @@ export const layerFfmpeg = (
               bytes.set(image, header.length)
               return bytes
             }),
-            Streams.run(process.stdin),
+            Stream.run(process.stdin),
             Effect.mapError((error) => failure(`${error.message}; ${stderr}`))
           )
           const code = yield* process.exitCode

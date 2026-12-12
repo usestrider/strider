@@ -1,6 +1,6 @@
 /** Locator expectation history contains only replies received before its deadline. */
 import { assert, describe, it } from "@effect/vitest"
-import { Browser, Deadline, Expect, Target } from "@usestrider/browser"
+import { Browser, Deadline, Expect, type Target } from "@usestrider/browser"
 import * as Clock from "effect/Clock"
 import * as Effect from "effect/Effect"
 import * as Fiber from "effect/Fiber"

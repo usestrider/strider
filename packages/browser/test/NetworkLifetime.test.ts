@@ -1,6 +1,14 @@
 /** Deterministic terminal header settlement, without browser traffic or elapsed time. */
 import { assert, describe, it } from "@effect/vitest"
-import { Deadline, NetworkRequest, NetworkResponse, Page, Target, Url, UserContext } from "@usestrider/browser"
+import {
+  Deadline,
+  NetworkRequest,
+  NetworkResponse,
+  type Page,
+  Target,
+  type Url,
+  type UserContext
+} from "@usestrider/browser"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"

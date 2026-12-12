@@ -4,7 +4,7 @@ import * as Scope from "effect/Scope"
 import * as Protocol from "../../protocol/Protocol.ts"
 import * as Console from "../../webkit-stock-protocol/Console.ts"
 import * as Runtime from "../../webkit-stock-protocol/Runtime.ts"
-import * as Adapter from "../adapter.ts"
+import type * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import { contextKey, type Event, placement, type State, type TargetEntry, type WorkerEntry } from "./state.ts"
 

@@ -5,20 +5,20 @@
 import {
   Capability,
   ConsoleMessage,
-  Deadline,
+  type Deadline,
   Download,
   Expect,
-  JSHandle,
+  type JSHandle,
   Locator,
   NetworkRequest,
   NetworkResponse,
   Page,
-  Snapshot,
-  Subscription,
-  Target,
-  UserContext
+  type Snapshot,
+  type Subscription,
+  type Target,
+  type UserContext
 } from "@usestrider/browser"
-import { Context, Effect, Schema, Scope } from "effect"
+import { Context, type Effect, Schema, type Scope } from "effect"
 import { HttpIncomingMessage } from "effect/http"
 import { describe, expect, it } from "tstyche"
 

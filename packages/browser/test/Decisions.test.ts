@@ -8,7 +8,7 @@ import {
   FileInput,
   FilePath,
   NetworkRequest,
-  Page,
+  type Page,
   Route
 } from "@usestrider/browser"
 import * as Deferred from "effect/Deferred"

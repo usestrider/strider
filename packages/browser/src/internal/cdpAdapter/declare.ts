@@ -28,13 +28,15 @@ import * as Kit from "../adapterKit.ts"
 import * as Cleanup from "../declarationCleanup.ts"
 import * as Declarations from "../declarations.ts"
 import * as Operation from "../operation.ts"
-import * as ProtocolClient from "../protocolClient.ts"
+import type * as ProtocolClient from "../protocolClient.ts"
 import * as TimeZone from "../timeZone.ts"
 import * as WorldNames from "../worldNames.ts"
 import * as HostBridge from "./hostBridge.ts"
-import { contextLock, downloadDirectory, forgetRetiredFrames } from "./state.ts"
 import {
   type ContextEntry,
+  contextLock,
+  downloadDirectory,
+  forgetRetiredFrames,
   type PageEntry,
   pageless,
   placement,

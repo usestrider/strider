@@ -33,7 +33,7 @@ export const summarize = (samples: ReadonlyArray<PhaseSample>) => {
   const rows: Array<
     { scenario: string; phase: string; strider: number | null; playwright: number | null; gap: number | null }
   > = []
-  for (const scenario of [...new Set(measured.map((sample) => sample.scenario))]) {
+  for (const scenario of new Set(measured.map((sample) => sample.scenario))) {
     const of = (library: PhaseSample["library"]) =>
       measured.filter((sample) => sample.scenario === scenario && sample.library === library)
     const strider = of("strider")
@@ -157,7 +157,7 @@ const windowReport = (
 ): string => {
   const lines: Array<string> = []
   const traced = samples.filter((sample) => !sample.warmup && events(sample) !== undefined)
-  for (const scenario of [...new Set(traced.map((sample) => sample.scenario))]) {
+  for (const scenario of new Set(traced.map((sample) => sample.scenario))) {
     for (const library of ["strider", "playwright"] as const) {
       const group = traced.filter((sample) => sample.scenario === scenario && sample.library === library)
       if (group.length === 0) continue
