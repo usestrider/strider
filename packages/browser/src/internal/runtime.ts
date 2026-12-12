@@ -842,6 +842,7 @@ export const sendRouted = (
         // Plain title reads need the same isolated world and replay rules, but none of the query engine.
         // Backends without isolated worlds retain the existing shared-world engine path.
         const directTitle = request.op === "title" && !(yield* makesNoWorlds(runtime))
+        const applying = request.op === "act" && request.apply && Engine.appliesInRound(request.action)
         sending?.(routed.document)
         const pending = directTitle
           ? callInDocument(
@@ -877,7 +878,11 @@ export const sendRouted = (
             }),
             id,
             undefined,
-            request.op !== "act" || !request.apply || !Engine.appliesInRound(request.action)
+            !applying,
+            engineRealm(runtime, routed.document),
+            undefined,
+            // A round that applies an action checks and applies it in one call
+            applying
           )
         const owned = token === undefined ? pending : pending.pipe(
           Effect.onExit((exit) =>
