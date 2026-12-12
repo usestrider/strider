@@ -16,7 +16,7 @@ import {
   LaunchProfile,
   NetworkResponse,
   Operation as PublicOperation,
-  Page,
+  type Page,
   PageNavigation,
   Popup,
   Reason,

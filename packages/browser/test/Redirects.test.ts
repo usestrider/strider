@@ -1,6 +1,14 @@
 /** Redirect identity and bounded evidence access without browser traffic. */
 import { assert, describe, it } from "@effect/vitest"
-import { NetworkRequest, NetworkResponse, Page, PageNavigation, Target, Url, UserContext } from "@usestrider/browser"
+import {
+  NetworkRequest,
+  NetworkResponse,
+  type Page,
+  type PageNavigation,
+  Target,
+  type Url,
+  type UserContext
+} from "@usestrider/browser"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"

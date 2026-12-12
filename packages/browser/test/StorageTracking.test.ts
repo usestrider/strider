@@ -1,5 +1,12 @@
 import { assert, it } from "@effect/vitest"
-import { Browser, NetworkConnection, NetworkRequest, Target, Url, UserContext } from "@usestrider/browser"
+import {
+  Browser,
+  type NetworkConnection,
+  NetworkRequest,
+  Target,
+  type Url,
+  type UserContext
+} from "@usestrider/browser"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Headers from "effect/http/Headers"

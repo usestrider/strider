@@ -5230,6 +5230,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
               // Exercise the production watch with overlapping waits, independently of the locator input permit.
               // Completion still comes from Chromium's native events, not synthetic events or timers.
               yield* page.evaluate((source) => {
+                // oxlint-disable-next-line eslint/no-eval -- installs the helper script under test in the page
                 globalThis.eval(source)
                 const watch = Reflect.get(globalThis, "__striderFolderWatch") as (input: Element) => Promise<void>
                 const root = document.getElementById("host")!.shadowRoot!
@@ -5298,6 +5299,7 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
               yield* page.goto(url, { waitUntil: "load" })
               // The input's own root is open; its closed ancestor hides it from the window's event path.
               yield* page.evaluate((source) => {
+                // oxlint-disable-next-line eslint/no-eval -- installs the helper script under test in the page
                 globalThis.eval(source)
                 const outer = document.getElementById("host")!.attachShadow({ mode: "closed" })
                 const host = outer.appendChild(document.createElement("div"))

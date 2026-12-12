@@ -1,5 +1,5 @@
 /** Shared image timing, writer backpressure and bounded finish for native and polled video. */
-import * as Cause from "effect/Cause"
+import type * as Cause from "effect/Cause"
 import * as Deferred from "effect/Deferred"
 import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"

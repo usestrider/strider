@@ -1070,6 +1070,7 @@ export const contents = (
           const paragraph = page.locator("#p")
           assert.strictEqual(yield* paragraph.readInnerText, "One\nTwo")
           yield* page.evaluateInMainWorld(() => {
+            // oxlint-disable-next-line typescript/no-extraneous-class -- replaces window.HTMLElement with a dummy class
             Object.defineProperty(window, "HTMLElement", { value: class {}, configurable: true })
           })
           assert.strictEqual(yield* paragraph.readInnerText, "One\nTwo")
@@ -2423,6 +2424,7 @@ export const contents = (
                 resolved: Promise.resolve(42),
                 pending: new Promise(() => {}),
                 thenable: {
+                  // oxlint-disable-next-line unicorn/no-thenable -- tests serialization of a thenable object
                   then: () =>
                     void thens++
                 }
@@ -5029,6 +5031,7 @@ export const contents = (
             yield* page.locator("#seen").count
             yield* page.evaluateInMainWorld(() => {
               Object.defineProperty(globalThis, "IntersectionObserver", {
+                // oxlint-disable-next-line typescript/no-extraneous-class -- replaces IntersectionObserver with a throwing constructor
                 value: class {
                   constructor() {
                     throw new Error("page observer replacement")

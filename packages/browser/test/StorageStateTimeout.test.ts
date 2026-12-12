@@ -1,6 +1,6 @@
 /** Storage export must keep typed deadlines, and its cleanup diagnostics must recognize older wrapped deadlines. */
 import { assert, it } from "@effect/vitest"
-import { Deadline, Page, Reason, Target, Url, UserContext } from "@usestrider/browser"
+import { Deadline, type Page, Reason, type Target, type Url, UserContext } from "@usestrider/browser"
 import * as Effect from "effect/Effect"
 import * as Option from "effect/Option"
 import * as SubscriptionRef from "effect/SubscriptionRef"
