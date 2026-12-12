@@ -4245,11 +4245,66 @@ export const contents = (
                 capability: "screenshot.format"
               })
             }
-            const missing = reasonOf(
-              yield* Effect.exit(page.screenshot({ area: { element: page.locator("#none") } }))
+            // An element that isn't there isn't visible yet, so the capture waits for it until its deadline
+            const waited = reasonOf(
+              yield* Effect.exit(
+                page.screenshot({ area: { element: page.locator("#none") } }).pipe(Deadline.within("1 second"))
+              )
             )
-            // A capture never waits: an element that isn't there is the locator's NoMatch (QUIRKS.md, Q126)
+            assert(Deadline.isTimeout(waited), String(waited))
+            // With its checks off, it doesn't wait: an element that isn't there is the locator's NoMatch
+            const missing = reasonOf(
+              yield* Effect.exit(
+                page.screenshot({ area: { element: page.locator("#none") }, checks: { visible: false, stable: false } })
+              )
+            )
             assert.strictEqual((missing as unknown as Page.PageError).reason._tag, "NoMatch")
+          }))
+        }), timeout)
+
+      it.effect("waits for an element to be shown and to hold still before capturing it", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.goto(
+              fixtureUrl(
+                origin,
+                `<!DOCTYPE html><body style="margin:0"><div id="grow" style="display:none;width:10px;height:20px;background:red"></div></body>`
+              ),
+              { waitUntil: "load" }
+            )
+            const ratio = yield* page.evaluateInMainWorld(() =>
+              devicePixelRatio
+            )
+            // Shown after the capture starts, then widened from 10px to 120px by a transition
+            const grow = (delay: number, duration: number) =>
+              page.evaluateInMainWorld(([delay, duration]) => {
+                const element = document.querySelector<HTMLElement>("#grow")!
+                element.style.transition = "none"
+                element.style.display = "none"
+                element.style.width = "10px"
+                setTimeout(() => {
+                  element.style.display = "block"
+                  element.getBoundingClientRect()
+                  element.style.transition = `width ${duration}ms linear`
+                  element.style.width = "120px"
+                }, delay)
+              }, [delay, duration] as const)
+            const element = page.locator("#grow")
+            yield* grow(200, 400)
+            assert.deepStrictEqual(pngSize(yield* page.screenshot({ area: { element } })), {
+              width: 120 * ratio,
+              height: 20 * ratio
+            })
+            // With its checks off, the element is captured as it is, mid-transition
+            yield* grow(0, 3000)
+            yield* element.pipe(Expect.toBeVisible)
+            const now = pngSize(
+              yield* page.screenshot({ area: { element }, checks: { visible: false, stable: false } })
+            )
+            assert.isBelow(now.width, 120 * ratio)
+            assert.strictEqual(now.height, 20 * ratio)
           }))
         }), timeout)
 
@@ -4354,8 +4409,18 @@ export const contents = (
               ),
               { waitUntil: "load" }
             )
+            // An element with no height isn't visible, so by default the capture waits for it until its deadline
+            const waited = reasonOf(
+              yield* Effect.exit(
+                page.screenshot({ area: { element: page.locator("#flat") } }).pipe(Deadline.within("1 second"))
+              )
+            )
+            assert(Deadline.isTimeout(waited), String(waited))
+            assert.match(waited.message, /isn't visible/)
             for (const selector of ["#flat", "#fractional"]) {
-              const exit = yield* Effect.exit(page.screenshot({ area: { element: page.locator(selector) } }))
+              const exit = yield* Effect.exit(
+                page.screenshot({ area: { element: page.locator(selector) }, checks: { visible: false } })
+              )
               assert(Exit.isFailure(exit), `a capture of ${selector}, with no height, succeeded`)
               const error = reasonOf(exit)
               assert.strictEqual(error?._tag, "PageError", String(exit))
@@ -4375,7 +4440,9 @@ export const contents = (
             )
             const element = page.locator("#thin")
             for (const beyondViewport of [false, true]) {
-              const exit = yield* Effect.exit(page.screenshot({ area: { element }, beyondViewport }))
+              const exit = yield* Effect.exit(
+                page.screenshot({ area: { element }, beyondViewport, checks: { visible: false } })
+              )
               assert(Exit.isFailure(exit), "a capture of a zero-width element succeeded")
               const error = reasonOf(exit)
               if (!Page.isPageError(error) || error.reason._tag !== "InvalidInput") {
@@ -5176,9 +5243,7 @@ export const contents = (
             const hook = vi.spyOn(adapter, "screenshot").mockImplementation(() =>
               Deferred.succeed(ready, undefined).pipe(Effect.andThen(Effect.never))
             )
-            yield* Effect.addFinalizer(() =>
-              Effect.sync(() => hook.mockRestore())
-            )
+            yield* Effect.addFinalizer(() => Effect.sync(() => hook.mockRestore()))
             const pending = yield* page.screenshot().pipe(Effect.forkChild)
             yield* Deferred.await(ready)
             yield* page.locator("#second").focus()

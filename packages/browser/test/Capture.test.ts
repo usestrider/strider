@@ -25,6 +25,19 @@ it.effect("rejects an unknown screenshot format before asking for WebP quality",
     }
   })).pipe(Effect.provide(Browser.layerTest(""))))
 
+it.effect("refuses screenshot checks on an area that isn't an element", () =>
+  Effect.scoped(Effect.gen(function*() {
+    const page = yield* Browser.newPage()
+    for (const area of ["viewport", "fullPage", undefined] as const) {
+      const error = yield* page.screenshot({ area, checks: { visible: false } }).pipe(Effect.flip)
+      assert.strictEqual(error._tag, "PageError")
+      if (error._tag === "PageError") {
+        assert.strictEqual(error.reason._tag, "InvalidInput")
+        if (error.reason._tag === "InvalidInput") assert.strictEqual(error.reason.input, "checks")
+      }
+    }
+  })).pipe(Effect.provide(Browser.layerTest(""))))
+
 it.effect("refuses a PDF outline without tags, printed whole or streamed", () =>
   Effect.scoped(Effect.gen(function*() {
     const page = yield* Browser.newPage()
